@@ -506,6 +506,10 @@ impl Trees {
             handoff_seq: None,
             assign_done_seq: None,
             sequence_start: None,
+            ready_pr: None,
+            ready_comment_id: None,
+            ready_baseline: None,
+            pending_ready: None,
         })
     }
 
@@ -736,6 +740,10 @@ impl Trees {
             assign_done_seq: None,
             sequence_start: None,
             local_branch: None,
+            ready_pr: None,
+            ready_comment_id: None,
+            ready_baseline: None,
+            pending_ready: None,
         })
     }
 

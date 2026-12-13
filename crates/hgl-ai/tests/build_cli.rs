@@ -1565,6 +1565,10 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             class: None,
             class_seq: None,
             local_branch: None,
+            ready_pr: None,
+            ready_comment_id: None,
+            ready_baseline: None,
+            pending_ready: None,
         },
     )
     .unwrap();

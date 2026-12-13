@@ -24,6 +24,7 @@ pub use service::{Deps, Service};
 pub struct PostedReady {
     pub pr: u64,
     pub head: String,
+    pub comment_id: u64,
 }
 
 /// Answers an issue's GitHub title, which names a new implementor branch (WORK §2 step 3);
@@ -58,18 +59,41 @@ pub trait IssueTitle {
     ) -> std::result::Result<Option<String>, String> {
         Ok(None)
     }
+    /// Highest forge comment id on `repo#pr` (0 when none), for pre-turn Ready
+    /// attribution without relying on wall clocks (hgl-ai#1945).
+    fn pr_comment_watermark(&self, _repo: &str, _pr: u64) -> std::result::Result<u64, String> {
+        Ok(0)
+    }
     /// A standing fleet `Ready` comment on the open same-repository PR for `branch` at
-    /// `head`, posted at or after `since` (RFC 3339) and not signed by another seat
-    /// (hgl-ai#1945).
+    /// `head`, strictly after `after_comment_id`, signed by `seat` and naming that PR
+    /// (hgl-ai#1945). Uses `known_pr` directly when available; only scans open branch PRs
+    /// when `known_pr` is `None` and `allow_branch_scan` is `true`.
+    #[allow(clippy::too_many_arguments)]
     fn posted_ready(
         &self,
         _repo: &str,
         _branch: &str,
         _head: &str,
         _seat: &str,
-        _since: &str,
+        _known_pr: Option<u64>,
+        _after_comment_id: u64,
+        _allow_branch_scan: bool,
     ) -> std::result::Result<Option<PostedReady>, String> {
         Ok(None)
+    }
+    /// Fence immediately before Ready recovery publication: confirm `repo#pr` is still
+    /// open on `branch` at exact `head` and `comment_id` is still the standing fleet
+    /// `Ready` comment for `seat` naming `repo#pr` (hgl-ai#1945).
+    fn confirm_ready(
+        &self,
+        _repo: &str,
+        _pr: u64,
+        _branch: &str,
+        _head: &str,
+        _seat: &str,
+        _comment_id: u64,
+    ) -> std::result::Result<bool, String> {
+        Ok(true)
     }
 }
 

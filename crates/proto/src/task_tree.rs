@@ -78,6 +78,61 @@ pub struct TaskFile {
     /// Implementor trees: the local branch when it differs from the remote branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_branch: Option<String>,
+    /// Implementor trees: known PR number cached for bounded turn-end Ready recovery
+    /// (hgl-ai#1945).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_pr: Option<u64>,
+    /// Highest forge comment id on `ready_pr` already observed or delivered by Ready
+    /// recovery (hgl-ai#1945).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_comment_id: Option<u64>,
+    /// Pre-turn watermark for an in-flight or hold-deferred Ready recovery (hgl-ai#1945).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_baseline: Option<ReadyBaseline>,
+    /// Pending Ready recovery note persisted before hub send (hgl-ai#1945).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_ready: Option<PendingReady>,
+}
+
+/// Pre-turn watermark for turn-end Ready recovery (hgl-ai#1945): persisted before
+/// spawning the turn so redelivery after a bridge restart or forge hold keeps the
+/// original forge comment baseline instead of resetting to the new attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyBaseline {
+    /// Minimum stream sequence of the turn's trigger notes.
+    pub seq: u64,
+    /// Known PR number when the turn started, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    /// Highest forge comment id on `pr` observed before the turn started.
+    #[serde(default)]
+    pub comment_id: u64,
+    /// Tree `HEAD` before the turn started, if readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// Set once the agent turn finished cleanly and only the forge Ready-recovery check
+    /// was deferred by an active forge hold (so retrying after the hold does not re-run
+    /// the agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_head: Option<String>,
+    /// When `deferred_head` is set, any silent-ending failure reason to report if no
+    /// Ready comment is found once the hold clears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_silent: Option<String>,
+}
+
+/// Pending turn-end Ready handoff persisted before hub publication (hgl-ai#1945):
+/// survives a restart or lost acknowledgement and publishes at most once under `msg_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReady {
+    pub pr: u64,
+    pub head: String,
+    pub comment_id: u64,
+    pub msg_id: String,
+    pub recipient: Seat,
+    pub body: String,
+    #[serde(default)]
+    pub floor: u64,
 }
 
 impl TaskFile {

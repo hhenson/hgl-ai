@@ -3,17 +3,26 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::FutureExt as _;
 use hgl_ai_bridge::BusApi;
 use hgl_ai_bridge::note_send::{Draft, Handler, ImportedRecipe, ReviewRecipe, Sent, refusal};
+use hgl_ai_proto::task_tree::PendingReady;
 use hgl_ai_proto::{Kind, Note, NotePriority, ReadyAuthors, Seat};
 use hgl_ai_tree::{Git, TaskFile};
 
 /// Check the controller's stamped Land ask against the live forge and build records.
 pub trait LandCheck: Send + Sync {
     fn check<'a>(&'a self, note: &'a Note) -> futures::future::BoxFuture<'a, Result<(), String>>;
+}
+
+/// A Ready handoff confirmed on the hub during this turn (hgl-ai#1945).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfirmedReady {
+    pr: Option<u64>,
+    head: String,
 }
 
 /// What the bridge knows about the turn whose notes it stamps: the sender and binding
@@ -39,6 +48,10 @@ pub struct TurnContext {
     pub land_check: Option<std::sync::Arc<dyn LandCheck>>,
     /// Set once the turn publishes a note that [`hands_on`] its task (hgl-ai#1864).
     pub handed_on: AtomicBool,
+    /// Confirmed Ready handoffs sent during this turn, keyed by optional PR and head
+    /// (hgl-ai#1945): only a confirmed Ready for this PR and head suppresses turn-end
+    /// Ready recovery.
+    pub(crate) ready_sent: Mutex<Vec<ConfirmedReady>>,
 }
 
 /// The application supplies its dispatch policy. The turn handler passes
@@ -173,6 +186,11 @@ impl TurnContext {
         if hands_on(&note, &self.controller, self.coord.as_ref()) {
             self.handed_on.store(true, Ordering::Relaxed);
         }
+        if let Some(confirmed) =
+            confirmed_ready_from_note(&note, &self.controller, self.coord.as_ref())
+        {
+            self.record_confirmed_ready(confirmed);
+        }
         if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
             bus.publish_event_best_effort(event).boxed().await;
         }
@@ -185,6 +203,94 @@ impl TurnContext {
             model: self.model.clone(),
             runtime: self.runtime.clone(),
         })
+    }
+
+    fn record_confirmed_ready(&self, confirmed: ConfirmedReady) {
+        self.ready_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(confirmed);
+    }
+
+    /// Whether a confirmed Ready handoff was already published during this turn for
+    /// exact `pr` and `head` (hgl-ai#1945).
+    pub(crate) fn has_confirmed_ready_for(&self, pr: u64, head: &str) -> bool {
+        self.ready_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| r.head.eq_ignore_ascii_case(head) && r.pr.is_none_or(|p| p == pr))
+    }
+
+    /// Whether a confirmed Ready handoff already covers `head` for `known_pr` without
+    /// needing a forge lookup. When `known_pr` is `None`, only a Ready that did not name
+    /// a different PR suppresses discovery.
+    pub(crate) fn has_confirmed_ready_for_known(&self, known_pr: Option<u64>, head: &str) -> bool {
+        match known_pr {
+            Some(pr) => self.has_confirmed_ready_for(pr, head),
+            None => self
+                .ready_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|r| r.head.eq_ignore_ascii_case(head) && r.pr.is_none()),
+        }
+    }
+
+    /// Publish a persisted turn-end Ready recovery note with its stable `msg_id`,
+    /// reconciling against retained notes first so a restart after a lost acknowledgement
+    /// publishes at most once (hgl-ai#1945). Returns `Ok(true)` if newly published and
+    /// `Ok(false)` if already retained on the hub.
+    pub(crate) async fn publish_recovered_ready<B: BusApi>(
+        &self,
+        bus: &B,
+        task: &TaskFile,
+        pending: &PendingReady,
+    ) -> Result<bool, String> {
+        let existing = bus
+            .retained_note(&pending.recipient, pending.floor.max(1), &pending.msg_id)
+            .boxed()
+            .await
+            .map_err(|e| format!("checking retained Ready note: {e}"))?;
+        if existing.is_some() {
+            self.handed_on.store(true, Ordering::Relaxed);
+            self.record_confirmed_ready(ConfirmedReady {
+                pr: Some(pending.pr),
+                head: pending.head.to_ascii_lowercase(),
+            });
+            return Ok(false);
+        }
+        let mut note = Note::new(
+            self.seat.clone(),
+            pending.recipient.clone(),
+            Kind::Ready,
+            pending.body.clone(),
+        );
+        note.repo = Some(task.repo.clone());
+        note.issue = task.issue;
+        note.head = Some(pending.head.clone());
+        let mut families = task.families.clone();
+        families.sort();
+        families.dedup();
+        note.ready_authors = Some(ReadyAuthors {
+            task: task.task(),
+            families,
+        });
+        note.validate().map_err(refusal)?;
+        note.check_send().map_err(refusal)?;
+        bus.send_with_id(&note, &pending.msg_id)
+            .boxed()
+            .await
+            .map_err(|e| refusal(format!("the hub refused the note: {e}")))?;
+        self.handed_on.store(true, Ordering::Relaxed);
+        self.record_confirmed_ready(ConfirmedReady {
+            pr: Some(pending.pr),
+            head: pending.head.to_ascii_lowercase(),
+        });
+        if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
+            bus.publish_event_best_effort(event).boxed().await;
+        }
+        Ok(true)
     }
 
     /// `HGL_STATE` `main` at send, when it names the task's repository.
@@ -226,7 +332,7 @@ fn hands_on(note: &Note, controller: &Seat, coord: Option<&Seat>) -> bool {
 /// `Ready:`, `Blocked:`, `Done:`, `Receipt:` or `Signoff:` opens `body`, after any tags.
 /// Without the colon only a tagged word alone on its line counts (`[codex] Ready`), so
 /// progress such as `[codex] Ready to start` does not.
-fn names_a_handoff(body: &str) -> bool {
+fn handoff_action(body: &str) -> Option<(&str, &str)> {
     let mut line = body.trim_start().lines().next().unwrap_or("");
     let tagged = line.starts_with('[');
     while let Some(rest) = line
@@ -240,8 +346,88 @@ fn names_a_handoff(body: &str) -> bool {
         .find(|c: char| !c.is_ascii_alphabetic())
         .unwrap_or(line.len());
     let (word, rest) = line.split_at(end);
-    matches!(word, "Ready" | "Blocked" | "Done" | "Receipt" | "Signoff")
+    if matches!(word, "Ready" | "Blocked" | "Done" | "Receipt" | "Signoff")
         && (rest.starts_with(':') || tagged && rest.trim().is_empty())
+    {
+        Some((word, rest.strip_prefix(':').unwrap_or(rest).trim_start()))
+    } else {
+        None
+    }
+}
+
+fn names_a_handoff(body: &str) -> bool {
+    handoff_action(body).is_some()
+}
+
+/// Extract a confirmed Ready handoff (optional named PR + stamped full head) from a note
+/// that was just acknowledged by the hub (hgl-ai#1945).
+fn confirmed_ready_from_note(
+    note: &Note,
+    controller: &Seat,
+    coord: Option<&Seat>,
+) -> Option<ConfirmedReady> {
+    let to_coord = coord.is_some_and(|c| note.recipient == *c);
+    let is_ready = match note.kind {
+        Kind::Ready => note.recipient == *controller || to_coord,
+        Kind::Note => {
+            note.recipient == *controller
+                && matches!(handoff_action(&note.body), Some(("Ready", _)))
+        }
+        _ => false,
+    };
+    if !is_ready {
+        return None;
+    }
+    let stamped_head = note.head.as_deref()?;
+    let mut pr = None;
+    if let Some(("Ready", rest)) = handoff_action(&note.body) {
+        let mut words = rest.split_whitespace();
+        if let Some(first) = words.next() {
+            let token = first
+                .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':'));
+            if let Some((repo_part, num_part)) = token.rsplit_once('#')
+                && let Ok(n) = num_part.parse::<u64>()
+                && n > 0
+            {
+                let repo_matches = repo_part.is_empty()
+                    || note.repo.as_deref().is_some_and(|expected| {
+                        let bare = repo_part
+                            .rsplit_once('/')
+                            .map_or(repo_part, |(_, repo)| repo);
+                        hgl_ai_proto::repo_key(bare) == hgl_ai_proto::repo_key(expected)
+                    });
+                if repo_matches {
+                    pr = Some(n);
+                }
+            }
+        }
+        // If the first line declares `head <hex>` or `at <hex>`, require it to match the
+        // stamped head so a stale-head Ready note cannot suppress recovery for a new head.
+        let mut iter = rest.split_whitespace();
+        while let Some(w) = iter.next() {
+            if w.eq_ignore_ascii_case("head") || w.eq_ignore_ascii_case("at") {
+                if let Some(tok) = iter.next() {
+                    let sha = tok.trim_matches(|c: char| {
+                        matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':')
+                    });
+                    if sha.len() >= 7
+                        && sha.len() <= 40
+                        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                        && !stamped_head
+                            .get(..sha.len())
+                            .is_some_and(|p| p.eq_ignore_ascii_case(sha))
+                    {
+                        return None;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    Some(ConfirmedReady {
+        pr,
+        head: stamped_head.to_ascii_lowercase(),
+    })
 }
 
 /// The set member a receipt body (PROTO-19 JSON) names by repository and pull request.
@@ -385,6 +571,7 @@ mod tests {
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         }
     }
 
@@ -511,6 +698,7 @@ mod tests {
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let head = "c".repeat(40);
         let draft = Draft {
@@ -557,6 +745,7 @@ mod tests {
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let draft = Draft {
             repo: Some("alpha".into()),
@@ -597,6 +786,7 @@ mod tests {
             triage: false,
             land_check: Some(std::sync::Arc::new(Stale)),
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let mut draft = ready_draft();
         draft.kind = Kind::Note;
@@ -636,6 +826,7 @@ mod tests {
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let mut draft = ready_draft();
         draft.kind = Kind::Note;
@@ -674,6 +865,7 @@ mod tests {
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let head = "4a3a5337".repeat(5);
         let draft = |kind| Draft {
@@ -751,6 +943,7 @@ mod tests {
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let draft = Draft {
             over_cap: None,
@@ -801,6 +994,7 @@ mod tests {
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let receipt = |body: &str| Draft {
             over_cap: None,
@@ -912,6 +1106,7 @@ mod tests {
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let endpoint = Endpoint::bind().await.unwrap();
         let (address, token) = (endpoint.address(), endpoint.token().to_string());

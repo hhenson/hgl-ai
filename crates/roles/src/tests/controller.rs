@@ -208,7 +208,7 @@ read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; es
     receipt.issue = 1872;
     receipt.head = Some(fresh.clone());
     let id = h.bus.push("claude", receipt);
-    h.bus.wait_events(id, &[Ev::Ack]).await;
+    assert_eq!(h.bus.wait_settled(id).await, [Ev::Ack]);
 
     let calls = h.calls("codex");
     assert_eq!(calls.len(), 1);

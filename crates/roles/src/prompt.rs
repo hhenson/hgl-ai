@@ -808,6 +808,10 @@ mod tests {
             class: None,
             class_seq: None,
             local_branch: None,
+            ready_pr: None,
+            ready_comment_id: None,
+            ready_baseline: None,
+            pending_ready: None,
         }
     }
 

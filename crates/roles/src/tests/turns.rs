@@ -1342,41 +1342,84 @@ read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; es
 }
 
 /// hgl-ai#1945: an implementor turn that pushes its branch and posts a Ready comment on
-/// the PR without sending a handoff note delivers that Ready to the controller at turn
-/// end (across runtimes), or fails naming the missing send if publication fails.
+/// the PR without confirming a Ready handoff for that PR and head delivers it at turn end
+/// (across runtimes), fences withdrawal between lookup and send, preserves ls-remote and
+/// follow-up forge errors, defers under a forge hold, and finishes once across restart/lost-ack.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_turn_that_posts_ready_on_pr_without_note_delivers_it_or_fails_naming_send() {
-    type ReadyQuery = (String, String, String, String);
+    #[derive(Clone, Debug)]
+    struct ReadyQuery {
+        head: String,
+        known_pr: Option<u64>,
+        after_comment_id: u64,
+        allow_branch_scan: bool,
+    }
     struct ReadyOnPr {
         pr: u64,
+        comment_id: Arc<AtomicU64>,
+        watermark: u64,
+        confirm: bool,
+        posted_err: Option<String>,
         asked: Arc<std::sync::Mutex<Vec<ReadyQuery>>>,
+    }
+    impl ReadyOnPr {
+        fn new(pr: u64, comment_id: u64, asked: Arc<std::sync::Mutex<Vec<ReadyQuery>>>) -> Self {
+            Self {
+                pr,
+                comment_id: Arc::new(AtomicU64::new(comment_id)),
+                watermark: 0,
+                confirm: true,
+                posted_err: None,
+                asked,
+            }
+        }
     }
     impl crate::IssueTitle for ReadyOnPr {
         fn issue_title(&self, _: &str, issue: u64) -> Result<String, String> {
             Ok(format!("issue-{issue}"))
         }
+        fn pr_comment_watermark(&self, _: &str, _: u64) -> Result<u64, String> {
+            Ok(self.watermark)
+        }
         fn posted_ready(
             &self,
-            repo: &str,
-            branch: &str,
+            _: &str,
+            _: &str,
             head: &str,
-            seat: &str,
-            since: &str,
+            _: &str,
+            known_pr: Option<u64>,
+            after_comment_id: u64,
+            allow_branch_scan: bool,
         ) -> Result<Option<crate::PostedReady>, String> {
-            assert!(
-                chrono::DateTime::parse_from_rfc3339(since).is_ok(),
-                "expected RFC 3339 timestamp, got {since:?}"
-            );
-            self.asked.lock().unwrap().push((
-                repo.to_string(),
-                branch.to_string(),
-                head.to_string(),
-                seat.to_string(),
-            ));
+            self.asked.lock().unwrap().push(ReadyQuery {
+                head: head.to_string(),
+                known_pr,
+                after_comment_id,
+                allow_branch_scan,
+            });
+            if let Some(err) = &self.posted_err {
+                return Err(err.clone());
+            }
+            let comment_id = self.comment_id.load(Ordering::SeqCst);
+            if comment_id <= after_comment_id {
+                return Ok(None);
+            }
             Ok(Some(crate::PostedReady {
                 pr: self.pr,
                 head: head.to_string(),
+                comment_id,
             }))
+        }
+        fn confirm_ready(
+            &self,
+            _: &str,
+            _: u64,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: u64,
+        ) -> Result<bool, String> {
+            Ok(self.confirm)
         }
     }
 
@@ -1387,22 +1430,26 @@ async fn a_turn_that_posts_ready_on_pr_without_note_delivers_it_or_fails_naming_
             fixture(fixture_name)
         )
     };
+    let send_via_endpoint = |to: &str, kind: &str, body: &str| {
+        format!(
+            r#"bash -c 'exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
+printf "{{\"token\":\"%s\",\"draft\":{{\"to\":\"{to}\",\"kind\":\"{kind}\",\"body\":\"{body}\"}}}}\n" "$HGL_AI_NOTE_TOKEN" >&3
+read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; esac'"#
+        )
+    };
 
     // 1. Claude turn pushes and posts Ready on PR #1943, sends no note -> bridge delivers
-    //    Kind::Ready and the turn finishes clean.
+    //    Kind::Ready, caches ready_pr & ready_comment_id, and clears pending state.
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr {
-            pr: 1943,
-            asked: asked.clone(),
-        });
+        h.title = Arc::new(ReadyOnPr::new(1943, 55, asked.clone()));
         h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
         h.cfg.seats[0].fallback.clear();
         h.script("claude", &push_and("claude-ok.jsonl"));
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 1941, "Work"));
-        h.bus.wait_events(a, &[Ev::Ack]).await;
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
         assert!(
             h.bus.failed_events().is_empty(),
             "unexpected failure: {:?}",
@@ -1416,7 +1463,7 @@ async fn a_turn_that_posts_ready_on_pr_without_note_delivers_it_or_fails_naming_
             .collect();
         assert_eq!(ready.len(), 1, "expected bridge-sent Ready: {ready:?}");
         let sent = &ready[0];
-        let pushed_head = asked.lock().unwrap()[0].2.clone();
+        let pushed_head = asked.lock().unwrap()[0].head.clone();
         assert_eq!(sent.sender, seat("w1"));
         assert_eq!(sent.recipient, seat("claude"));
         assert_eq!(sent.repo.as_deref(), Some("demo"));
@@ -1425,26 +1472,28 @@ async fn a_turn_that_posts_ready_on_pr_without_note_delivers_it_or_fails_naming_
         assert!(sent.body.contains("demo#1943"), "{}", sent.body);
         assert!(sent.body.contains(&pushed_head), "{}", sent.body);
         assert!(sent.ready_authors.is_some());
+        let saved = hgl_ai_tree::read_task(&h.work().join("w1/demo-1941")).unwrap();
+        assert_eq!(saved.ready_pr, Some(1943));
+        assert_eq!(saved.ready_comment_id, Some(55));
+        assert!(saved.pending_ready.is_none());
+        assert!(saved.ready_baseline.is_none());
         stop(tx, j).await;
     }
 
-    // 2. When publishing that missing Ready note fails, the turn fails explicitly naming
-    //    the PR, head, and failed Ready send.
+    // 2. When publishing fails, the turn fails naming the PR, head, and failed send, and
+    //    retains `pending_ready` so restart/lost-ack recovery finishes exactly once.
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr {
-            pr: 1943,
-            asked: asked.clone(),
-        });
+        h.title = Arc::new(ReadyOnPr::new(1943, 60, asked.clone()));
         h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
         h.cfg.seats[0].fallback.clear();
         h.script("claude", &push_and("claude-ok.jsonl"));
-        h.bus.fail_sends(Kind::Ready, 1);
+        h.bus.lose_send_reply(Kind::Ready, 1);
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 1942, "Work"));
-        h.bus.wait_events(a, &[Ev::Ack]).await;
-        let pushed_head = asked.lock().unwrap()[0].2.clone();
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        let pushed_head = asked.lock().unwrap()[0].head.clone();
         let failed = h.bus.failed_events();
         assert_eq!(failed.len(), 1, "{failed:?}");
         match &failed[0].ending {
@@ -1461,21 +1510,49 @@ async fn a_turn_that_posts_ready_on_pr_without_note_delivers_it_or_fails_naming_
             }
             other => panic!("unexpected ending: {other:?}"),
         }
+        // The lost-reply send already committed once; expire the duplicate window and
+        // deliver a retry/follow-up. `pending_ready` reconciles via `retained_note`
+        // without publishing a second Ready or spawning a second agent turn.
+        let saved = hgl_ai_tree::read_task(&h.work().join("w1/demo-1942")).unwrap();
+        assert!(saved.pending_ready.is_some());
+        h.bus.expire_dup_window();
+        let b = h
+            .bus
+            .push("w1", note(Kind::Question, "w1", 1942, "Status?"));
+        assert_eq!(h.bus.wait_settled(b).await, [Ev::Ack]);
+        let ready: Vec<_> = h
+            .bus
+            .sent()
+            .into_iter()
+            .filter(|n| n.kind == Kind::Ready)
+            .collect();
+        assert_eq!(ready.len(), 1, "lost-ack reconciliation must publish once");
+        assert_eq!(h.calls("claude").len(), 1, "no duplicate agent turn");
+        let after = hgl_ai_tree::read_task(&h.work().join("w1/demo-1942")).unwrap();
+        assert!(after.pending_ready.is_none());
+        assert_eq!(after.ready_comment_id, Some(60));
         stop(tx, j).await;
     }
 
-    // 3. Non-Claude (Codex) turns also deliver a posted Ready comment at turn end.
+    // 3. Detached build (`turn-pending`) and an earlier Ready for head A must NOT suppress
+    //    Ready recovery for a newly pushed head B (P2 finding 1).
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr {
-            pr: 1944,
-            asked: asked.clone(),
-        });
-        h.script("codex", &push_and("codex-ok.jsonl"));
+        h.title = Arc::new(ReadyOnPr::new(1943, 70, asked.clone()));
+        let script = format!(
+            "echo a > work.txt && git add work.txt && git commit -q -m a && \
+             git push -q origin HEAD && {} && \
+             echo build > \"$HGL_AI_TASK_DIR/turn-pending\" && \
+             echo b > work.txt && git add work.txt && git commit -q -m b && \
+             git push -q origin HEAD && cat '{}'",
+            send_via_endpoint("claude", "ready", "[codex] Ready: demo#1943"),
+            fixture("codex-ok.jsonl")
+        );
+        h.script("codex", &script);
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 1945, "Work"));
-        h.bus.wait_events(a, &[Ev::Ack]).await;
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
         assert!(h.bus.failed_events().is_empty());
         let ready: Vec<_> = h
             .bus
@@ -1483,12 +1560,181 @@ async fn a_turn_that_posts_ready_on_pr_without_note_delivers_it_or_fails_naming_
             .into_iter()
             .filter(|n| n.kind == Kind::Ready)
             .collect();
-        assert_eq!(ready.len(), 1, "codex turn should also deliver Ready");
-        assert_eq!(ready[0].issue, 1945);
         assert_eq!(
-            ready[0].head.as_deref(),
-            Some(asked.lock().unwrap()[0].2.as_str())
+            ready.len(),
+            2,
+            "expected head A Ready plus recovered head B Ready: {ready:?}"
         );
+        let head_b = asked.lock().unwrap()[0].head.clone();
+        assert_ne!(ready[0].head.as_deref(), Some(head_b.as_str()));
+        assert_eq!(ready[1].head.as_deref(), Some(head_b.as_str()));
+        stop(tx, j).await;
+    }
+
+    // 4. Failed `ls-remote` after push must fail instead of returning Clean on Codex,
+    //    and a forge lookup error on a follow-up Question turn (outside `owes`) must fail
+    //    too (P2 finding 2).
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::new(1943, 80, asked.clone()));
+        let break_remote = format!(
+            "echo done > work.txt && git add work.txt && git commit -q -m work && \
+             git push -q origin HEAD && git remote set-url origin /nonexistent-remote-1945 && \
+             cat '{}'",
+            fixture("codex-ok.jsonl")
+        );
+        h.script("codex", &break_remote);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1946, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        let failed = h.bus.failed_events();
+        assert_eq!(failed.len(), 1, "broken ls-remote must fail: {failed:?}");
+        stop(tx, j).await;
+    }
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut title = ReadyOnPr::new(1943, 81, asked.clone());
+        title.posted_err = Some("forge 503".into());
+        h.title = Arc::new(title);
+        // Seed an implementor tree with an already-pushed branch, then send a follow-up
+        // Question (outside `owes`): forge error must still fail the turn.
+        h.script("codex", &push_and("codex-ok.jsonl"));
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1947, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert_eq!(h.bus.failed_events().len(), 1);
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let q = h
+            .bus
+            .push("w1", note(Kind::Question, "w1", 1947, "Still ok?"));
+        assert_eq!(h.bus.wait_settled(q).await, [Ev::Ack]);
+        assert_eq!(
+            h.bus.failed_events().len(),
+            2,
+            "follow-up forge error outside owes must fail"
+        );
+        stop(tx, j).await;
+    }
+
+    // 5. Same-head withdrawal / PR close between lookup and send is fenced by confirm_ready
+    //    (P2 finding 4): publishes zero Ready notes and advances ready_comment_id.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut title = ReadyOnPr::new(1943, 90, asked.clone());
+        title.confirm = false;
+        h.title = Arc::new(title);
+        h.script("codex", &push_and("codex-ok.jsonl"));
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1948, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert!(
+            h.bus.sent().iter().all(|n| n.kind != Kind::Ready),
+            "withdrawn Ready must not be published"
+        );
+        let saved = hgl_ai_tree::read_task(&h.work().join("w1/demo-1948")).unwrap();
+        assert_eq!(saved.ready_comment_id, Some(90));
+        assert!(saved.pending_ready.is_none());
+        stop(tx, j).await;
+    }
+
+    // 6. Active forge hold defers Ready recovery without calling the forge or re-running
+    //    the agent; once the hold clears, recovery delivers Ready and settles cleanly
+    //    (P2 finding 2).
+    {
+        let mut h = harness();
+        h.opts.hub_retry = Duration::from_millis(5);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::new(1943, 95, asked.clone()));
+        h.script("codex", &push_and("codex-ok.jsonl"));
+        // Hold active for the initial turn and one deferred retry, then cleared.
+        h.bus.set_state_for_reads("hold", "rate-limit", 2);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1949, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert!(h.bus.failed_events().is_empty());
+        assert_eq!(
+            h.calls("codex").len(),
+            1,
+            "deferred recovery must not spawn a second agent turn"
+        );
+        let ready: Vec<_> = h
+            .bus
+            .sent()
+            .into_iter()
+            .filter(|n| n.kind == Kind::Ready)
+            .collect();
+        assert_eq!(ready.len(), 1, "Ready should deliver once hold clears");
+        stop(tx, j).await;
+    }
+
+    // 7. Bridge restart between forge comment and hub send: redelivery of the same trigger
+    //    reconstructs the owed handoff from persisted `ready_baseline` without re-running
+    //    the agent or scanning open PRs (P2 finding 3 + P3 finding 7).
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut title = ReadyOnPr::new(1943, 0, asked.clone());
+        let comment_id = title.comment_id.clone();
+        title.watermark = 100;
+        h.title = Arc::new(title);
+        h.script("codex", &push_and("codex-ok.jsonl"));
+        // Seed the pushed tree with no Ready comment yet.
+        let (tx, j) = h.start(&["w1"]);
+        let seed_seq = h.bus.push("w1", note(Kind::Assign, "w1", 1950, "Work"));
+        assert_eq!(h.bus.wait_settled(seed_seq).await, [Ev::Ack]);
+        stop(tx, j).await;
+
+        // Simulate a crash after a redelivered trigger (seq 200) posted comment 101 on
+        // known PR #1943 (baseline watermark was 100 before the interrupted attempt).
+        comment_id.store(101, Ordering::SeqCst);
+        let dir = h.work().join("w1/demo-1950");
+        let mut saved = hgl_ai_tree::read_task(&dir).unwrap();
+        saved.ready_pr = Some(1943);
+        saved.ready_comment_id = Some(100);
+        saved.ready_baseline = Some(hgl_ai_proto::task_tree::ReadyBaseline {
+            seq: 200,
+            pr: Some(1943),
+            comment_id: 100,
+            head: None,
+            deferred_head: None,
+            deferred_silent: None,
+        });
+        hgl_ai_tree::write_task(&dir, &saved).unwrap();
+        let before_calls = h.calls("codex").len();
+        let before_ready = h
+            .bus
+            .sent()
+            .into_iter()
+            .filter(|n| n.kind == Kind::Ready)
+            .count();
+        assert_eq!(before_ready, 0);
+
+        let (tx, j) = h.start(&["w1"]);
+        h.bus
+            .redeliver("w1", 200, note(Kind::Sendback, "w1", 1950, "Fix demo#1943"));
+        assert_eq!(h.bus.wait_settled(200).await, [Ev::Ack]);
+        assert_eq!(
+            h.calls("codex").len(),
+            before_calls,
+            "restart recovery should not spawn a duplicate agent turn"
+        );
+        let after_ready = h
+            .bus
+            .sent()
+            .into_iter()
+            .filter(|n| n.kind == Kind::Ready)
+            .count();
+        assert_eq!(
+            after_ready, 1,
+            "restart recovery should deliver the owed Ready"
+        );
+        let last = asked.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.known_pr, Some(1943));
+        assert_eq!(last.after_comment_id, 100);
+        assert!(!last.allow_branch_scan, "known PR must avoid branch scan");
         stop(tx, j).await;
     }
 }

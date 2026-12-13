@@ -209,6 +209,7 @@ fn outcome_parts(outcome: &Outcome) -> (&'static str, Option<String>) {
         Outcome::Shutdown => ("shutdown", None),
         Outcome::Blocked(e) => ("blocked", Some(e.clone())),
         Outcome::Busy(e) => ("busy", Some(e.clone())),
+        Outcome::Deferred(e) => ("deferred", Some(e.clone())),
         Outcome::PrepFailed(e) => ("prep-failed", Some(e.clone())),
         Outcome::CannotStart(e) => ("cannot-start", Some(e.clone())),
     }
