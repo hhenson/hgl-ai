@@ -11,21 +11,13 @@ pub(super) enum Settlement {
 }
 
 impl Settlement {
-    // The broker's count survives restarts. Only consult it after a failed
-    // publication, never merely because a job was held or handed over.
-    pub(super) fn failed(delivered: u64, reason: String) -> Self {
-        if delivered < 3 {
-            Self::Retry
-        } else {
-            Self::Lost(reason)
-        }
-    }
-
-    pub(super) fn receipt_error(d: &Delivery, to: &Seat, e: StoreError) -> Self {
+    // A handover or a full queue can cause any number of deliveries before
+    // the first send. Only a definitive failure can establish a loss.
+    fn receipt_error(seq: u64, to: &Seat, e: StoreError) -> Self {
         let reason = format!("receipt for {to} failed");
-        tracing::warn!(seq = d.seq, "{reason}: {e}");
+        tracing::warn!(seq, "{reason}: {e}");
         if transient(&e) {
-            Self::failed(d.delivered, reason)
+            Self::Retry
         } else {
             Self::Lost(reason)
         }
@@ -95,14 +87,14 @@ async fn retained(
 
 /// Inspect both destinations before deciding. Either copy can survive a
 /// partial send. Never recreate logs or trust a mutable run row as a result.
-pub(super) async fn recover(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Settlement {
+pub(super) async fn recover(bus: &Bus, lane: &Lane, job: &BuildJob, seq: u64) -> Settlement {
     let mut source = None;
     let mut missing = None;
     for to in std::iter::once(&job.reply_to).chain(&job.notify) {
-        match retained(bus, lane, job, d.seq, to).await {
+        match retained(bus, lane, job, seq, to).await {
             Ok(Some(s)) => source = Some(s),
             Ok(None) => missing = Some(to),
-            Err(e) => return Settlement::receipt_error(d, to, e),
+            Err(e) => return Settlement::receipt_error(seq, to, e),
         }
     }
     let Some(to) = missing else {
@@ -111,29 +103,32 @@ pub(super) async fn recover(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery
     let Some(s) = source else {
         return Settlement::Lost("no saved result or matching receipt".into());
     };
-    match crate::request::owns_delivery(bus, job, &lane.label, d.seq).await {
+    match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
         Ok(true) => {}
         Ok(false) => return Settlement::Ack,
-        Err(e) => return Settlement::receipt_error(d, to, e),
+        Err(e) => return Settlement::receipt_error(seq, to, e),
     }
-    if let Err(e) = store::relay_receipt(bus, &lane.inbox, to, &s, job.issue, d.seq).await {
-        return Settlement::receipt_error(d, to, e);
+    if let Err(e) = store::relay_receipt(bus, &lane.inbox, to, &s, job.issue, seq).await {
+        return Settlement::receipt_error(seq, to, e);
     }
     // A duplicate publish ACK alone cannot prove the recipient got the
     // receipt. The broker deduplicates IDs across the entire stream.
-    match retained(bus, lane, job, d.seq, to).await {
+    match retained(bus, lane, job, seq, to).await {
         Ok(Some(copy)) if copy == s => Settlement::Ack,
         Ok(_) => Settlement::Lost(format!("missing or conflicting receipt for {to}")),
-        Err(e) => Settlement::receipt_error(d, to, e),
+        Err(e) => Settlement::receipt_error(seq, to, e),
     }
 }
 
 #[cfg(test)]
 #[test]
-fn publication_failures_stop_at_the_third_delivery() {
-    let failed = |n| Settlement::failed(n, "failed".into());
-    assert!(matches!(failed(1), Settlement::Retry));
-    assert!(matches!(failed(2), Settlement::Retry));
-    assert!(matches!(failed(3), Settlement::Lost(_)));
-    assert!(matches!(failed(u64::MAX), Settlement::Lost(_)));
+fn only_a_definitive_receipt_failure_is_a_loss() {
+    let seat = Seat::new("w5").unwrap();
+    let classify = |e| Settlement::receipt_error(42, &seat, e);
+    let reconnect = hgl_ai_bus::BusError::Nats("reconnecting".into());
+    assert!(matches!(classify(reconnect.into()), Settlement::Retry));
+    assert!(matches!(
+        classify(StoreError::Other("invalid".into())),
+        Settlement::Lost(_)
+    ));
 }

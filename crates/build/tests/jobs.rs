@@ -2520,7 +2520,9 @@ async fn a_finished_id_is_not_replayed_for_another_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reply_and_notify_share_one_verdict_event() {
-    let Some(r) = Rig::start().await else { return };
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
     let mut job = r.job("20261127-110100-aaaaaa", &r.heads[0]);
     job.notify = Some(Seat::new("w5").unwrap());
     let pause = r
@@ -2528,9 +2530,7 @@ async fn reply_and_notify_share_one_verdict_event() {
         .pause_write_fixture(&job.notify.as_ref().unwrap().subject(), 0);
     r.send(&job).await;
     assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
-    tokio::time::timeout(Duration::from_secs(60), pause.wait())
-        .await
-        .unwrap();
+    pause.wait().await;
     assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
     service::prune_logs(&r.lane.logs, 0);
     let dir = r.lane.logs.join(&job.id);
@@ -2539,10 +2539,9 @@ async fn reply_and_notify_share_one_verdict_event() {
         "notify still pending"
     );
     pause.wait().await;
-    until("notify receipt", || async {
-        r.last_seq("w5").await.is_some() && r.inbox_counts().await.0 == 0
-    })
-    .await;
+    r.halt().await;
+    assert!(r.last_seq("w5").await.is_some());
+    assert_eq!(r.inbox_counts().await.0, 0);
     service::prune_logs(&r.lane.logs, 0);
     assert!(!dir.exists(), "published results can be pruned");
     let events = r
@@ -2560,7 +2559,6 @@ async fn reply_and_notify_share_one_verdict_event() {
     assert_eq!(event.pr, None);
     assert_eq!(event.progress.as_deref(), Some(job.id.as_str()));
     assert!(!event.id.contains("w5") && !event.id.contains("r-"));
-    r.stop().await;
 }
 
 /// Finding 5: a second builder for the same label (a second `builder run`) refuses to

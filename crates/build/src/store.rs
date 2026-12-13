@@ -1088,8 +1088,12 @@ async fn publish_receipt_inner(
             .retained_note(Some(to), generation.sequence(), &msg_id)
             .await?
             .is_none()
+            && let Err(e) = bus.send_with_id(&n, &msg_id).await
         {
-            bus.send_with_id(&n, &msg_id).await?;
+            // The bus reports an oversized envelope as a NATS error too.
+            // A reconnect cannot repair an invalid receipt.
+            hgl_ai_bus::check_note(&n).map_err(|invalid| StoreError::Other(invalid.to_string()))?;
+            return Err(e.into());
         }
     } else {
         bus.send(&n).await?;

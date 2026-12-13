@@ -1675,7 +1675,10 @@ async fn lane_loop(
         };
         let required_delivery = match crate::request::movement(&bus, &job.id).await {
             Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
-                let _ = d.ack().await;
+                // The handoff may have followed an unconfirmed settlement.
+                if d.ack().await.is_ok() {
+                    publication_ended(&lane, &job, d.seq, false);
+                }
                 continue;
             }
             Err(_) => {
@@ -1819,11 +1822,13 @@ async fn lane_loop(
             };
             let settlement = match &out {
                 JobOutcome::Publish(s) => {
-                    budget.run(finish(&bus, &lane, &job, s, &cancel, &d)).await
+                    budget
+                        .run(finish(&bus, &lane, &job, s, &cancel, d.seq))
+                        .await
                 }
                 JobOutcome::Recover => {
                     budget
-                        .run(Box::pin(receipts::recover(&bus, &lane, &job, &d)))
+                        .run(Box::pin(receipts::recover(&bus, &lane, &job, d.seq)))
                         .await
                 }
                 JobOutcome::Done => Some(Settlement::Ack),
@@ -1836,10 +1841,6 @@ async fn lane_loop(
                     .await;
             }
             let terminal = !matches!(settlement, Settlement::Retry);
-            if terminal && matches!(out, JobOutcome::Publish(_) | JobOutcome::Recover) {
-                let _ = std::fs::remove_file(lane.logs.join(&job.id).join(PUBLISHING));
-                prune_logs(&lane.logs, LOGS_KEPT);
-            }
             keep.abort();
             // Bounded: a lane stopping for a partition must not wait on the hub.
             let bounded = Duration::from_secs(10);
@@ -1850,22 +1851,24 @@ async fn lane_loop(
                     .remove(&job.id);
                 drop(run);
             };
-            settle(
+            let confirmed = settle(
                 terminal,
                 forget,
                 || async {
                     if matches!(settlement, Settlement::Lost(_)) {
-                        hub_settle(&budget, bounded, d.term()).await;
+                        hub_settle(&budget, bounded, d.term()).await
                     } else {
-                        hub_settle(&budget, bounded, d.ack()).await;
+                        hub_settle(&budget, bounded, d.ack()).await
                     }
                 },
                 // A shutdown or transient failure returns the delivery.
                 || hub_settle(&budget, bounded, d.nak(Duration::from_secs(15))),
             )
             .await;
-            if !terminal {
+            if !confirmed {
                 snapshot.retain();
+            } else if matches!(out, JobOutcome::Publish(_) | JobOutcome::Recover) {
+                publication_ended(&lane, &job, d.seq, true);
             }
             lane.active_jobs
                 .lock()
@@ -2471,15 +2474,6 @@ async fn run_job(
                     return JobOutcome::Done;
                 }
                 if let Some(reason) = store::recorded_refusal(previous) {
-                    // A replay without logs only needs a directory if it
-                    // actually has a result to publish.
-                    if replay
-                        && !log_dir.exists()
-                        && let Err(e) = save_request(&log_dir, job)
-                    {
-                        tracing::warn!("saving the request for {}: {e}", job.id);
-                        return JobOutcome::Retry;
-                    }
                     // Construct the refusal from the validated job. Never publish a
                     // verdict or receipt derived from an untrusted hub run summary.
                     return JobOutcome::Publish(Box::new(driver::not_run(s0, reason)));
@@ -3728,34 +3722,39 @@ fn unaccounted(
 /// hgl-ai#1530 r23). An acknowledged delivery leaves the hub's count at once, so it is
 /// forgotten first. A returned one stays in that count until it is delivered again, so it
 /// is forgotten after, and its run marker keeps its unfinished record from looking
-/// orphaned until then.
+/// orphaned until then. Release saved evidence only on a confirmed ACK or TERM.
 async fn settle<A, N>(
     terminal: bool,
     forget: impl FnOnce(),
     ack: impl FnOnce() -> A,
     nak: impl FnOnce() -> N,
-) where
-    A: std::future::Future<Output = ()>,
-    N: std::future::Future<Output = ()>,
+) -> bool
+where
+    A: std::future::Future<Output = bool>,
+    N: std::future::Future<Output = bool>,
 {
     if terminal {
         forget();
-        ack().await;
+        ack().await
     } else {
         nak().await;
         forget();
+        false
     }
 }
 
 /// A delivery's ack or nak at the hub: given up after `bound`, and once the job is
 /// cancelled when its stop budget is spent, whichever comes first, so the wait for the
 /// final publication and for this one together are the budget (hgl-ai#1699).
-async fn hub_settle<T>(
+async fn hub_settle(
     budget: &StopBudget,
     bound: Duration,
-    fut: impl std::future::Future<Output = T>,
-) {
-    let _ = tokio::time::timeout(bound, budget.run(fut)).await;
+    fut: impl std::future::Future<Output = hgl_ai_bus::Result<()>>,
+) -> bool {
+    matches!(
+        tokio::time::timeout(bound, budget.run(fut)).await,
+        Ok(Some(Ok(())))
+    )
 }
 
 /// Return every held job to the inbox, at once and in order.
@@ -3876,6 +3875,9 @@ fn transient(e: &store::StoreError) -> bool {
 /// Protect a saved result from concurrent log pruning until all recipients
 /// have their receipts. The marker survives a restart and a retry.
 const PUBLISHING: &str = "publishing";
+/// A settled run whose summary did not fit on disk. Keep its step logs
+/// under the same retention limit as a run with a summary.
+const PUBLISHED: &str = "published";
 
 /// Keep the summary (log directory first, then a gate build's verdict, then the hub) and
 /// send the receipts. A local save failure alone must not discard the in-memory
@@ -3886,17 +3888,22 @@ async fn finish(
     job: &BuildJob,
     s: &Summary,
     cancel: &Cancel,
-    d: &Delivery,
+    seq: u64,
 ) -> Settlement {
-    let seq = d.seq;
     let dir = lane.logs.join(&job.id);
-    let protected = std::fs::write(dir.join(PUBLISHING), b"");
-    if let Err(e) = store::write_builder_final(&dir, s, seq) {
-        tracing::warn!("writing {}: {e}", dir.display());
-    }
-    if let Err(e) = protected {
-        tracing::warn!("protecting the result of {}: {e}", job.id);
-        return Settlement::failed(d.delivered, "cannot protect saved result".into());
+    // A queued refusal or a concurrent prune can leave no log directory.
+    // Never recreate one with just a summary and no binding to the request.
+    if !dir.exists()
+        && let Err(e) = save_request(&dir, job)
+    {
+        tracing::warn!("saving the request for {}: {e}", job.id);
+    } else {
+        if let Err(e) = std::fs::write(dir.join(PUBLISHING), seq.to_be_bytes()) {
+            tracing::warn!("protecting the result of {}: {e}", job.id);
+        }
+        if let Err(e) = store::write_builder_final(&dir, s, seq) {
+            tracing::warn!("writing {}: {e}", dir.display());
+        }
     }
     // The cancellation/recovery CAS already stored the full run. Preserve its steps
     // and timestamps when acknowledging a subsequent delivery.
@@ -3907,7 +3914,7 @@ async fn finish(
     let admission = crate::admit::bound_lead(&dir, s);
     let mut concluded = admission.is_none();
     let mut to: Vec<_> = std::iter::once(&job.reply_to).chain(&job.notify).collect();
-    let mut retries = 2;
+    let mut refused = Vec::new();
     let mut pause = Duration::from_secs(1);
     loop {
         // The verdict before the final run: a requester that sees the run ended finds its
@@ -3950,7 +3957,7 @@ async fn finish(
         if !run_kept && verdict_kept {
             match store::run_put_claimed(bus, s, job, seq).await {
                 Ok(true) => run_kept = true,
-                Ok(false) => return Settlement::Retry,
+                Ok(false) => return Settlement::Ack,
                 Err(e) if transient(&e) => tracing::warn!("writing run {}: {e}; retrying", s.id),
                 // A refusal or a malformed value stays so: not retried.
                 Err(e) => {
@@ -3960,8 +3967,8 @@ async fn finish(
             }
         }
         if run_kept && verdict_kept && concluded {
-            // Keep the in-memory copy across short outages, even when the
-            // disk was full. Don't count earlier handovers as send attempts.
+            // Keep the in-memory result through transport outages. A permanent
+            // refusal applies only to its recipient; finish the other sends.
             let mut left = Vec::new();
             for seat in to {
                 let sent = match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
@@ -3976,23 +3983,29 @@ async fn finish(
                         )
                         .await
                     }
-                    Ok(false) => return Settlement::Retry,
+                    Ok(false) => return Settlement::Ack,
                     Err(e) => Err(e),
                 };
                 match sent {
                     Ok(()) => {}
-                    Err(e) if transient(&e) && retries > 0 => {
+                    Err(e) if transient(&e) => {
                         tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
                         left.push(seat);
                     }
-                    Err(e) => return Settlement::receipt_error(d, seat, e),
+                    Err(e) => {
+                        tracing::warn!("sending the receipt of {} to {seat}: {e}", s.id);
+                        refused.push(seat.as_str());
+                    }
                 }
             }
             if left.is_empty() {
-                return Settlement::Ack;
+                return if refused.is_empty() {
+                    Settlement::Ack
+                } else {
+                    Settlement::Lost(format!("receipt for {} failed", refused.join(", ")))
+                };
             }
             to = left;
-            retries -= 1;
         }
         let deadline = std::time::Instant::now() + pause;
         while std::time::Instant::now() < deadline {
@@ -4003,6 +4016,43 @@ async fn finish(
         }
         pause = (pause * 2).min(Duration::from_secs(30));
     }
+}
+
+/// The hub confirmed ACK or TERM. We had to release the run before sending
+/// that signal, so exclude a new writer and leave a later delivery's marker
+/// alone. Before claiming the job we can only retire an exact match. After
+/// a claim, also handle failed writes and older builders' empty markers.
+fn publication_ended(lane: &Lane, job: &BuildJob, seq: u64, claimed: bool) {
+    let dir = lane.logs.join(&job.id);
+    if !dir.is_dir() {
+        return;
+    }
+    let Ok(Some(idle)) = lane.runs.try_idle(&job.id) else {
+        return;
+    };
+    let marker = dir.join(PUBLISHING);
+    match std::fs::read(&marker) {
+        Ok(owner) if owner == seq.to_be_bytes() || (claimed && owner.is_empty()) => {}
+        Err(e) if claimed && (e.kind() == std::io::ErrorKind::NotFound || marker.is_dir()) => {}
+        _ => return,
+    }
+    if dir.join(store::SUMMARY_FILE).is_file() {
+        let _ = std::fs::remove_file(marker);
+    } else {
+        // Rename needs no new inode on a full disk. If even the marker
+        // failed, try to leave the same evidence once the hub has settled.
+        let ended = dir.join(PUBLISHED);
+        let marked = if marker.is_file() {
+            std::fs::rename(marker, ended)
+        } else {
+            std::fs::write(ended, b"")
+        };
+        if let Err(e) = marked {
+            tracing::warn!("marking the logs of {} for retention: {e}", job.id);
+        }
+    }
+    drop(idle);
+    prune_logs(&lane.logs, LOGS_KEPT);
 }
 
 /// Keep the newest `keep` build log directories under `root` (ids sort by start).
@@ -4016,16 +4066,32 @@ pub fn prune_logs(root: &std::path::Path, keep: usize) {
             e.file_type().is_ok_and(|t| t.is_dir())
                 && hgl_ai_proto::build::check_build_id(&e.file_name().to_string_lossy()).is_ok()
                 // A build that has not ended (with `concurrency > 1`) keeps its logs.
-                && e.path().join(store::SUMMARY_FILE).is_file()
+                && (e.path().join(store::SUMMARY_FILE).is_file()
+                    || e.path().join(PUBLISHED).is_file()
+                    || e.path().join(PUBLISHING).is_file())
         })
         .map(|e| e.path())
         .collect();
     dirs.sort();
     let n = dirs.len().saturating_sub(keep);
+    let live = Live::new(root);
     for d in &dirs[..n] {
+        // A marker write can fail independently of a summary write.
+        let Some(id) = d.file_name().and_then(|id| id.to_str()) else {
+            continue;
+        };
+        let _idle = if live.dir().exists() {
+            let Ok(Some(idle)) = live.try_idle(id) else {
+                continue;
+            };
+            Some(idle)
+        } else {
+            None
+        };
         // The summary precedes the last notification. Allow redelivery
         // to finish publication as long as the stream can keep the job.
-        if marker_live(&d.join(PUBLISHING)) {
+        let marker = d.join(PUBLISHING);
+        if !marker.is_dir() && marker_live(&marker) {
             continue;
         }
         let _ = std::fs::remove_dir_all(d);
@@ -4571,15 +4637,36 @@ mod tests {
     async fn a_job_is_counted_as_ours_only_while_the_hub_counts_it() {
         for (published, want) in [(true, ["forget", "ack"]), (false, ["nak", "forget"])] {
             let seen = std::cell::RefCell::new(Vec::new());
-            settle(
+            let confirmed = settle(
                 published,
                 || seen.borrow_mut().push("forget"),
-                || async { seen.borrow_mut().push("ack") },
-                || async { seen.borrow_mut().push("nak") },
+                || async {
+                    seen.borrow_mut().push("ack");
+                    true
+                },
+                || async {
+                    seen.borrow_mut().push("nak");
+                    true
+                },
             )
             .await;
+            assert_eq!(confirmed, published);
             assert_eq!(seen.into_inner(), want, "published {published}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_termination_does_not_release_the_saved_result() {
+        let budget = StopBudget::new(&Cancel::default());
+        let disconnected = async { Err(hgl_ai_bus::BusError::Nats("disconnected".into())) };
+        let confirmed = settle(
+            true,
+            || {},
+            || hub_settle(&budget, HUB_SIGNALS, disconnected),
+            || async { unreachable!() },
+        )
+        .await;
+        assert!(!confirmed);
     }
 
     /// hgl-ai#1699: a nak (or ack) pending on a partitioned hub after the publication has
@@ -4604,13 +4691,14 @@ mod tests {
             let before = Instant::now();
             let seen = std::cell::RefCell::new(Vec::new());
             let bound = Duration::from_secs(10);
-            settle(
+            let confirmed = settle(
                 published,
                 || seen.borrow_mut().push("forget"),
-                || hub_settle(&budget, bound, std::future::pending::<()>()),
-                || hub_settle(&budget, bound, std::future::pending::<()>()),
+                || hub_settle(&budget, bound, std::future::pending()),
+                || hub_settle(&budget, bound, std::future::pending()),
             )
             .await;
+            assert!(!confirmed);
             assert_eq!(seen.into_inner(), ["forget"], "published {published}");
             assert_eq!(Instant::now(), before, "waited for the hub");
         }

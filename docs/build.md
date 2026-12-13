@@ -433,10 +433,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   A matching builder receipt can supply the missing copy. On an NKey hub it
   must be builder-protected or signed by this builder. Shared-token hubs retain
   ordinary receipt compatibility. This relay writes no run, verdict or event.
-  Without a usable copy, on permanent refusal, or if receipt retries still
-  fail on the third or later delivery, the builder logs the loss, records the
-  latest one in `HGL_BUILD/completion.loss.<label>` when available and
-  terminates the delivery so younger jobs can start.
+  A refused reply does not prevent sending the notification. Transport
+  failures remain retryable regardless of earlier handovers or queue returns.
+  Without a usable copy or on permanent refusal, the builder logs the loss,
+  records the latest one in `HGL_BUILD/completion.loss.<label>` when available
+  and terminates the delivery so younger jobs can start. The builder releases
+  saved logs for pruning after the hub confirms acknowledgement or termination.
   The bound: the builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
   64; held, running, handed back and held elsewhere alike), set on the durable as
   `max_ack_pending`, so the lane holds at most H and remembers at most that many handed
