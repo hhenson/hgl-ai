@@ -136,36 +136,39 @@ async fn scenarios() {
         },
     );
     s.gates.entry(REPO.into()).or_default().train = true;
-    b.host_put(&HostRecord {
-        host: "test".into(),
-        policy: Default::default(),
-        power: Default::default(),
-        min_free_gb: None,
-        free_measured: false,
-        seats: [(&r1, Role::Reviewer), (&a1, Role::Architect)]
-            .into_iter()
-            .map(|(seat, role)| SeatRecord {
-                profile: None,
-                seat: seat.clone(),
-                role,
-                runtime: Runtime::Agy,
-                family: Family::Claude,
-                model: "claude-test".into(),
-                effort: None,
-                turn: None,
-                held: None,
-                activity: None,
-            })
-            .collect(),
-        memcap_gb: 64,
-        work_root_free_gb: 200,
-        bridge: None,
-        accounts_capable: false,
-        updated_at: utc_now_stamp(),
-        seat_builds: None,
-    })
-    .await
-    .unwrap();
+    let refresh_host = async || {
+        b.host_put(&HostRecord {
+            host: "test".into(),
+            policy: Default::default(),
+            power: Default::default(),
+            min_free_gb: None,
+            free_measured: false,
+            seats: [(&r1, Role::Reviewer), (&a1, Role::Architect)]
+                .into_iter()
+                .map(|(seat, role)| SeatRecord {
+                    profile: None,
+                    seat: seat.clone(),
+                    role,
+                    runtime: Runtime::Agy,
+                    family: Family::Claude,
+                    model: "claude-test".into(),
+                    effort: None,
+                    turn: None,
+                    held: None,
+                    activity: None,
+                })
+                .collect(),
+            memcap_gb: 64,
+            work_root_free_gb: 200,
+            bridge: None,
+            accounts_capable: false,
+            updated_at: utc_now_stamp(),
+            seat_builds: None,
+        })
+        .await
+        .unwrap();
+    };
+    refresh_host().await;
     let tree = |families: Vec<Family>| TreeRecord {
         host: "test".into(),
         seat: w1.clone(),
@@ -208,8 +211,9 @@ async fn scenarios() {
         .0
     };
     let batch = |head: &str| batch_with(head, false);
-    let github_on = |head: &str, draft: bool, compare: &str| {
+    let github_reviews = |head: &str, draft: bool, compare: &str, reviews: &str| {
         FakeGh::default()
+            .on("pulls/7/reviews?", reviews)
             .on(
                 "pulls/7",
                 &fixture("pr-open.json")
@@ -227,6 +231,8 @@ async fn scenarios() {
                 &serde_json::json!({"status": compare}).to_string(),
             )
     };
+    let github_on =
+        |head: &str, draft: bool, compare: &str| github_reviews(head, draft, compare, "[]");
     let github_with = |head: &str, draft: bool| github_on(head, draft, "diverged");
     let github = |head: &str| github_with(head, false);
     let receipt_based = |head: &str, verdict, review_base: Option<String>| {
@@ -343,6 +349,9 @@ async fn scenarios() {
     })
     .await;
     Box::pin(async {
+        // Keep the host record fresh across long runs so KV_HOSTS's HOSTS_TTL cannot
+        // expire `r1`/`a1` mid-test under contention (hgl-ai#1972).
+        refresh_host().await;
         // Findings still apply to the unchanged diff: the controller gets them.
         let (_, notes) = route("findings", Verdict::Findings).await;
         forwarded(&notes, "findings");
@@ -420,6 +429,7 @@ async fn scenarios() {
     })
     .await;
     Box::pin(async {
+        refresh_host().await;
         // A merge of the car ahead counts for the car behind it, and only for it.
         let (_, notes) = route("ahead-car", Verdict::Clean).await;
         only_digest(&notes, dropped("ahead-car"));
@@ -496,6 +506,7 @@ async fn scenarios() {
     })
     .await;
     Box::pin(async {
+        refresh_host().await;
         // A receipt nobody asked for goes to the controller, as at the exact head.
         let seq = b
             .send(&receipt(&olds["unasked"], Verdict::Clean))
@@ -562,6 +573,7 @@ async fn scenarios() {
     })
     .await;
     Box::pin(async {
+        refresh_host().await;
         // A clean delta review whose base is off `main` clears no findings, as for the gate:
         // the coordinator and the gate agree the receipt does not reach the new head.
         ask("delta").await;
@@ -668,11 +680,18 @@ async fn scenarios() {
             .await
             .unwrap()
             .seq;
+        // Refresh the host heartbeat right before verifying architect signoff so `a1`
+        // cannot age out of KV_HOSTS before either the router or the gate reads it.
+        refresh_host().await;
         let gh = github(&heads["signer"]);
         crate::routing::round(&gh, &barred, &b, &batch(&heads["signer"]))
             .await
             .unwrap();
         forwarded(&after(seq).await, "signer");
+        assert_eq!(
+            b.routing_last(seq).await.unwrap().unwrap().rule,
+            "receipt-carried-forward"
+        );
         let (head, owner) = (&heads["signer"], &barred);
         let barred_carries =
             crate::gate::has_carried_receipt(&gh, owner, &b, REPO, 7, head, &main).await;
@@ -681,8 +700,28 @@ async fn scenarios() {
         assert!(!barred_carries.unwrap());
         assert!(open_carries.unwrap());
 
+        // Without a matching architect signoff, unreadable approval reviews fail closed
+        // instead of silently carrying or rejecting (hgl-ai#1972).
+        let bad_reviews = github_reviews(&heads["clean"], false, "diverged", "{}");
+        let err = crate::gate::has_carried_receipt(
+            &bad_reviews,
+            &barred,
+            &b,
+            REPO,
+            7,
+            &heads["clean"],
+            &main,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Invalid(ref msg) if msg == "unreadable approval reviews"),
+            "unexpected error for unreadable approval reviews: {err:?}"
+        );
+
         // The reviewer's family worked on the task: not a candidate. The ledger only grows,
         // so this goes last.
+        refresh_host().await;
         b.tree_put(&tree(vec![Family::Gpt, Family::Claude]))
             .await
             .unwrap();

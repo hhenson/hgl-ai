@@ -1573,6 +1573,18 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     let refs = git(&src, &["for-each-ref"]);
     let index = std::fs::read(src.join(".git/index")).unwrap();
 
+    // Subscribe to w1's durable inbox before submitting so all three session receipts
+    // are awaited event-driven and correlated by build id (hgl-ai#1973).
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let token = std::fs::read_to_string(&cfg.hub.token_file).unwrap();
+    let w1 = hgl_ai_proto::Seat::new("w1").unwrap();
+    let mut inbox = runtime.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&cfg.hub.url, Some(token.trim().to_string()))
+            .await
+            .unwrap();
+        bus.inbox(&w1).await.unwrap()
+    });
+
     let o = hub
         .cmd(&[
             "--json", "build", "run", "demo", "--steps", "snapshot", "--dir",
@@ -1587,6 +1599,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     let submitted: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(submitted["builder"], "lab1");
     assert_eq!(submitted["worktree"], true);
+    assert!(submitted.get("status").is_none(), "not a waited summary");
     let snapshot = submitted["head"].as_str().unwrap();
     assert_ne!(snapshot, pushed);
     let id = submitted["id"].as_str().unwrap();
@@ -1687,6 +1700,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     assert!(o.status.success(), "{}", text(&o));
     let changed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(changed["head"], snapshot);
+    assert!(changed.get("status").is_none(), "not a waited summary");
     let fresh = changed["id"].as_str().unwrap();
     assert_ne!(fresh, id);
     let o = hub.run(&["--json", "build", "wait", fresh, "--timeout", "60s"]);
@@ -1730,28 +1744,63 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     let o = hub.run(&["--json", "build", "wait", second, "--timeout", "60s"]);
     assert!(o.status.success(), "{}", text(&o));
 
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let token = std::fs::read_to_string(cfg.hub.token_file).unwrap();
-    let bus = runtime.block_on(async {
-        hgl_ai_bus::Bus::connect_url(&cfg.hub.url, Some(token.trim().to_string()))
-            .await
-            .unwrap()
+    let expected = [
+        (id, snapshot, true, "snapshot"),
+        (fresh, snapshot, true, "pushed"),
+        (second, pushed.as_str(), false, "pushed"),
+    ];
+    let received = runtime.block_on(async {
+        let mut by_id = std::collections::BTreeMap::new();
+        let mut msg_ids = std::collections::BTreeSet::new();
+        while by_id.len() < expected.len() {
+            let batch = inbox
+                .fetch(expected.len() - by_id.len(), Duration::MAX)
+                .await
+                .unwrap();
+            for delivery in batch {
+                let note = delivery.note.clone();
+                let msg_id = delivery.msg_id.clone().expect("receipt msg_id");
+                assert!(msg_ids.insert(msg_id), "duplicate session receipt delivery");
+                assert_eq!(note.kind, hgl_ai_proto::Kind::Receipt);
+                assert_eq!(note.recipient, w1);
+                assert_eq!(note.issue, 7);
+                assert_eq!(note.repo.as_deref(), Some("demo"));
+                assert_eq!(note.sender.as_str(), "builder-lab1");
+                let summary: serde_json::Value = serde_json::from_str(&note.body).unwrap();
+                let build_id = summary["id"].as_str().unwrap().to_string();
+                assert!(
+                    by_id.insert(build_id.clone(), summary).is_none(),
+                    "duplicate session receipt for build {build_id}"
+                );
+                delivery.ack().await.unwrap();
+            }
+        }
+        assert!(
+            inbox.fetch(1, Duration::ZERO).await.unwrap().is_empty(),
+            "unexpected extra session receipt"
+        );
+        by_id
     });
-    let notes = runtime
-        .block_on(bus.read_notes(
-            &[hgl_ai_proto::Seat::new("w1").unwrap()],
-            1,
-            10,
-            Duration::ZERO,
-        ))
-        .unwrap();
-    assert_eq!(notes.len(), 3, "{notes:?}");
-    for note in notes {
-        let note = note.note;
-        assert_eq!(note.kind, hgl_ai_proto::Kind::Receipt);
-        assert_eq!(note.issue, 7);
-        assert_eq!(note.repo.as_deref(), Some("demo"));
-        assert_eq!(note.sender.as_str(), "builder-lab1");
+    assert_eq!(received.len(), expected.len());
+    for (build_id, head, worktree, step) in expected {
+        let summary = received
+            .get(build_id)
+            .unwrap_or_else(|| panic!("missing session receipt for {build_id}: {received:?}"));
+        assert_eq!(summary["status"], "pass", "{summary}");
+        assert_eq!(summary["head"], head, "{summary}");
+        assert_eq!(
+            summary["worktree"].as_bool().unwrap_or(false),
+            worktree,
+            "{summary}"
+        );
+        assert!(
+            summary["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == step && s["status"] == "pass"),
+            "{summary}"
+        );
     }
 }
 
