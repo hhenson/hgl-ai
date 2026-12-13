@@ -135,6 +135,69 @@ impl Cancel {
     }
 }
 
+/// One bounded wait across cross-process file locks and step reservations.
+/// In-process releases and cancellation wake it immediately. An external
+/// holder has no channel here, so retry as for the scheduler's shared ledger.
+pub(crate) struct ResourceWait {
+    cancel: Cancel,
+    _hook: Hook,
+    tx: std::sync::mpsc::SyncSender<()>,
+    rx: std::sync::mpsc::Receiver<()>,
+    deadline: std::time::Instant,
+}
+
+impl ResourceWait {
+    pub fn new(cancel: &Cancel) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let wake = tx.clone();
+        let hook = cancel.hook(move || {
+            let _ = wake.try_send(());
+        });
+        Self {
+            cancel: cancel.clone(),
+            _hook: hook,
+            tx,
+            rx,
+            deadline: std::time::Instant::now() + crate::driver::SDK_WAIT,
+        }
+    }
+
+    pub fn wake(&self) -> std::sync::mpsc::SyncSender<()> {
+        self.tx.clone()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        self.remaining().map(drop)
+    }
+
+    pub fn remaining(&self) -> Result<Duration, String> {
+        if self.cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
+        self.deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "SDK preparation exceeded its wait budget".into())
+    }
+
+    pub fn again(&self) -> Result<(), String> {
+        let _ = self.rx.recv_timeout(Duration::from_millis(250));
+        self.check()
+    }
+
+    pub fn lock(&self, path: &Path) -> Result<crate::lock::FileLock, String> {
+        loop {
+            self.check()?;
+            if let Some(guard) =
+                crate::lock::FileLock::try_lock(path).map_err(|e| format!("SDK lock: {e}"))?
+            {
+                return Ok(guard);
+            }
+            self.again()?;
+        }
+    }
+}
+
 /// What to check out.
 #[derive(Debug, Clone)]
 pub struct Checkout {
@@ -248,6 +311,7 @@ pub struct StepRun {
 /// Health of an executor's host, for its builder record.
 #[derive(Debug, Clone, Default)]
 pub struct Probe {
+    pub hgraph_sdk_tags: Option<std::collections::BTreeSet<String>>,
     pub free_gb: Option<u64>,
     pub toolchains: std::collections::BTreeMap<String, String>,
     pub missing_toolchains: std::collections::BTreeSet<String>,
@@ -328,6 +392,21 @@ pub trait Executor: Send + Sync {
     /// Every SDK configured on the executor's host, by name: steps see them all
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
+    /// Verified tag -> commit, when this lane can provision tagged SDKs.
+    fn hgraph_inventory(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        None
+    }
+    /// Return the selected (tag, commit) for revalidation before each use.
+    fn provision_hgraph_sdk(
+        &self,
+        _ws: &Workspace,
+        _recipe: &crate::Recipe,
+        _opts: &crate::driver::Options,
+        _compiler: Option<&str>,
+        _cancel: &Cancel,
+    ) -> Result<Option<(String, String)>, String> {
+        Ok(None)
+    }
     fn has_tool(&self, tool: &str) -> Result<bool, HostError>;
     /// Why an installed `tool:` cannot run where steps do, such as a sandbox that denies
     /// what it writes (hgl-ai#1842). Its step is not run; the other steps still are.

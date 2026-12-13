@@ -1164,6 +1164,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         None
     };
     let opts = Options {
+        sdk_authority: Default::default(),
         admission: None,
         only: revision_steps(a.steps.clone(), a.recipe_rev, &recipe, Platform::current())?,
         keep_going: a.keep_going,
@@ -3426,6 +3427,8 @@ mod tests {
             toolchains: Default::default(),
             missing_toolchains: Default::default(),
             sdks: None,
+            hgraph_sdk_tags: None,
+            provisions: Default::default(),
             updated_at: String::new(),
             restarts: None,
             outgoing: None,

@@ -1347,3 +1347,312 @@ fn remote_macos_prepare_and_shell_refuse_before_ssh() {
         std::io::ErrorKind::Unsupported
     );
 }
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn builder_provisions_only_the_selected_hgraph_tag() {
+    use hgl_ai_build::driver::{
+        self, Meta, Options, SdkAuthority,
+        SdkAuthority::{Active, Current, ReadOnly},
+    };
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_build::recipe::Recipe;
+    use hgl_ai_proto::build::BuildStatus;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let checkout = root.join("job");
+    let compiler = root.join("hgl-compiler");
+    let hgraph = root.join("hgraph");
+    for dir in [&checkout, &compiler, &hgraph] {
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        git(dir, &["init", "--quiet", "-b", "main"]);
+    }
+    let commit = |dir: &Path| {
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "--quiet", "-m", "fixture"]);
+        git(dir, &["rev-parse", "HEAD"])
+    };
+    let script = "scripts/provision-hgraph-sdk.sh";
+    let installer = r#"set -eu
+test "$1" = "$(cat "$HGL_HGRAPH_SOURCE/version")"
+test ! -e "$HGL_HGRAPH_SOURCE/.git"
+test ! -w "$HGL_HGRAPH_SOURCE/version"
+test ! -w "$0"
+test -f "$HGL_HGRAPH_DATE_SOURCE/CMakeLists.txt"
+test -z "${FIXTURE_AUTH-}${CARGO_HOME-}"
+test "$HOME" = "$TMPDIR/home"
+test "$CMAKE_CXX_COMPILER_LAUNCHER" = /usr/bin/env
+if [ "$(uname -s)" = Darwin ]; then
+  test "$OPENSSL_CONF" = /dev/null
+  test -s "$SSL_CERT_FILE"
+  grep -Fx 'set(CMAKE_CXX_COMPILER_ID_FLAGS_ALWAYS -c)' "$CMAKE_TOOLCHAIN_FILE"
+  test "$CMAKE_CXX_LINKER_LAUNCHER" = "$(dirname "$0")/keep-lto-objects.sh"
+  xcrun --find clang++
+  printf '%s\n' 'int main() { return 0; }' > check.cpp
+  "$CXX" -g -flto=thin -c check.cpp -o check.o
+  mkdir check.lto
+  "$CXX" -g -flto=thin check.o "-Wl,-object_path_lto,$PWD/check.lto" -o check
+  test -n "$(ls check.lto)"
+  ./check
+fi
+if [ ! -d "$HGL_HGRAPH_DEPS" ]; then
+  mkdir -p "$HGL_HGRAPH_DEPS/bin"
+  touch "$HGL_HGRAPH_DEPS/bin/cmake" "$HGL_HGRAPH_DEPS/bin/ninja"
+fi
+mkdir "$2"
+printf 'tag=%s\ncommit=%s\narrow=off\ndependencies=%s\n' "$1" "$HGL_HGRAPH_COMMIT" "$HGL_HGRAPH_DEPS" > "$2/hgl-sdk.txt"
+"#;
+    fs::write(checkout.join("HGRAPH_TAG"), "1.2.3\n").unwrap();
+    fs::write(checkout.join(script), "exit 23").unwrap();
+    commit(&checkout);
+    fs::write(compiler.join("HGRAPH_TAG"), "1.2.4\n").unwrap();
+    fs::write(compiler.join(script), installer).unwrap();
+    for name in [
+        "hgraph-dependencies.sh",
+        "gather-dsyms.sh",
+        "keep-lto-objects.sh",
+    ] {
+        fs::write(compiler.join("scripts").join(name), "true").unwrap();
+    }
+    let pin = commit(&compiler);
+    let tree = git(&compiler, &["rev-parse", "HEAD:scripts"]);
+    fs::write(compiler.join(script), "exit 24").unwrap();
+    fs::write(compiler.join("HGRAPH_TAG"), "1.2.5\n").unwrap();
+    let review_pin = commit(&compiler);
+    fs::write(compiler.join("HGRAPH_TAG"), [b'1'; 67]).unwrap();
+    let oversized = commit(&compiler);
+    fs::remove_file(compiler.join("HGRAPH_TAG")).unwrap();
+    std::os::unix::fs::symlink("1.2.3", compiler.join("HGRAPH_TAG")).unwrap();
+    let linked = commit(&compiler);
+    fs::write(hgraph.join("version"), "1.2.3\n").unwrap();
+    let first = commit(&hgraph);
+    git(&hgraph, &["tag", "-a", "1.2.3", "-m", "release"]);
+    fs::write(hgraph.join("version"), "1.2.4\n").unwrap();
+    fs::write(hgraph.join(script), "exit 99").unwrap();
+    commit(&hgraph);
+    git(&hgraph, &["tag", "1.2.4"]);
+    fs::write(hgraph.join("version"), "1.2.5\n").unwrap();
+    let requested = commit(&hgraph);
+    git(&hgraph, &["tag", "1.2.5"]);
+    fs::write(hgraph.join("version"), "moved\n").unwrap();
+    commit(&hgraph);
+
+    // A real archive in the builder's cache. No external downloads.
+    let archives = root.join("builder/sources/archives");
+    fs::create_dir_all(&archives).unwrap();
+    fs::create_dir(root.join("date-3.0.4")).unwrap();
+    fs::write(root.join("date-3.0.4/CMakeLists.txt"), "date").unwrap();
+    assert!(
+        Command::new("tar")
+            .current_dir(root)
+            .args(["-cf", "date.tar", "date-3.0.4"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let archive = root.join("date.tar");
+    let digest = hex::encode(Sha256::digest(fs::read(&archive).unwrap()));
+    fs::rename(archive, archives.join(&digest)).unwrap();
+    let sdk = root.join("sdk root");
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(root, &alias).unwrap();
+    let configured = alias.join("sdk root");
+
+    let mut host_git = Git::default();
+    host_git
+        .env
+        .push(("FIXTURE_AUTH".into(), "transport-only".into()));
+    let ex = Local::new(
+        root.join("builder"),
+        [
+            ("hgraph-sdks".into(), configured.display().to_string()),
+            (
+                "hgraph-deps".into(),
+                configured.join("deps").display().to_string(),
+            ),
+        ]
+        .into(),
+        host_git,
+    );
+    // On a dedicated Mac outside an inherited sandbox, seed the profiled
+    // lane's own source store as well, so the test stays offline.
+    let ex = if hgl_ai_seatbelt::needs_profile(false).unwrap()
+        && !hgl_ai_seatbelt::is_console_developer(
+            hgl_ai_config::install::InstallProfile::load()
+                .unwrap()
+                .namespaces(),
+        )
+        .unwrap()
+    {
+        let lane = ex.recorded().unwrap();
+        let date = lane.fetch_dir().unwrap().join("sources").join(&digest);
+        fs::create_dir_all(&date).unwrap();
+        fs::rename(root.join("date-3.0.4"), date.join("date-3.0.4")).unwrap();
+        lane
+    } else {
+        ex
+    };
+    let mut recipe = Recipe::parse(&format!(
+        r#"
+repo = "demo"
+env = {{ HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "{tree}" }}
+[[git]]
+name = "compiler"
+repo = "hgl-compiler"
+rev = "{pin}"
+[[source]]
+name = "date"
+url = "https://unreachable.invalid/date.tar"
+sha256 = "{digest}"
+[[step]]
+name = "lint"
+run = "true"
+[[step]]
+name = "sdk"
+run = 'test "$HGL_AI_HGRAPH_TAG" = "$EXPECTED" && grep -Fx "dependencies=$HGL_SDK_HGRAPH_DEPS" "$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$EXPECTED/hgl-sdk.txt"'
+needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
+"#
+    ))
+    .unwrap();
+    let build = |recipe: &Recipe, authority: SdkAuthority, id: &str, step: &str, expected: &str| {
+        let urls = |r: &Recipe| driver::git_urls(r, |repo| root.join(repo).display().to_string());
+        let mut git_urls = urls(recipe);
+        if let Active(active) = &authority {
+            git_urls.extend(urls(active));
+        }
+        let job = root.join(id);
+        fs::create_dir_all(job.join("tmp")).unwrap();
+        fs::create_dir_all(job.join("build")).unwrap();
+        let ws = Workspace {
+            src: checkout.display().to_string(),
+            tmp: job.join("tmp").display().to_string(),
+            build: job.join("build").display().to_string(),
+            job: None,
+            slot: false,
+            clone: None,
+            base_sha: None,
+        };
+        let logs = job.join("logs");
+        let result = driver::drive(
+            &ex,
+            &ws,
+            recipe,
+            &Meta {
+                builder_job: true,
+                repo: "demo".into(),
+                head: Some(git(&checkout, &["rev-parse", "HEAD"])),
+                ..Default::default()
+            },
+            &Options {
+                sdk_authority: authority,
+                only: Some(vec![step.into()]),
+                log_dir: logs.clone(),
+                env: vec![("EXPECTED".into(), expected.into())],
+                git_urls,
+                ..Default::default()
+            },
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        let log = fs::read_to_string(logs.join("provision-hgraph-sdk.log")).unwrap_or_default();
+        if let Some(reason) = expected.strip_prefix("reject:") {
+            assert_eq!(
+                result.summary.status,
+                BuildStatus::NotRun,
+                "{:?}",
+                result.summary
+            );
+            assert!(
+                result.summary.reason.as_deref().unwrap().contains(reason),
+                "{:?}",
+                result.summary
+            );
+            return;
+        }
+        assert_eq!(
+            result.summary.status,
+            BuildStatus::Pass,
+            "{:?}\n{log}",
+            result.summary
+        );
+    };
+    build(&recipe, Current, "skip", "lint", "");
+    assert!(ex.probe(&[]).unwrap().hgraph_sdk_tags.unwrap().is_empty());
+    build(&recipe, ReadOnly, "review", "sdk", "reject:active recipe");
+    assert!(!sdk.exists());
+    fs::write(checkout.join("HGRAPH_TAG"), "../x\n").unwrap();
+    commit(&checkout);
+    build(&recipe, Current, "attack", "sdk", "reject:numeric release");
+    fs::write(checkout.join("HGRAPH_TAG"), "1.2.3\r\n").unwrap();
+    commit(&checkout);
+    let key = "HGL_HGRAPH_SCRIPTS_TREE".to_owned();
+    recipe.env.insert(key.clone(), "a".repeat(40));
+    build(&recipe, Current, "changed", "sdk", "reject:tree mismatch");
+    recipe.env.insert(key, tree);
+    recipe.steps[1].needs.push("git:compiler".into());
+    build(&recipe, Current, "cold", "sdk", "1.2.3");
+    assert_eq!(ex.hgraph_inventory().unwrap()["1.2.3"], first);
+    let mut review = recipe.clone();
+    review.git_dependencies[0].rev = review_pin;
+    review.sources.clear();
+    review.env.remove("HGL_HGRAPH_SCRIPTS_TREE");
+    review
+        .env
+        .insert("HGL_HGRAPH_REPO".into(), "unavailable".into());
+    recipe
+        .env
+        .insert("HGL_HGRAPH_TAG_FILE".into(), "compiler:HGRAPH_TAG".into());
+    // A Core/Std review builds its own compiler (1.2.5). Its installer
+    // exits 24, so only the active scripts can publish the requested SDK.
+    review
+        .env
+        .insert("HGL_HGRAPH_TAG_FILE".into(), "compiler:HGRAPH_TAG".into());
+    // A symlink's text even names a warm SDK. Neither invalid entry may
+    // reach tag parsing or cache selection.
+    for (rev, id, reason) in [
+        (
+            oversized,
+            "oversized",
+            "reject:HGRAPH_TAG blob is too large",
+        ),
+        (linked, "linked", "reject:regular HGRAPH_TAG blob"),
+    ] {
+        let mut bad = review.clone();
+        bad.git_dependencies[0].rev = rev;
+        build(&bad, Active(Box::new(recipe.clone())), id, "sdk", reason);
+    }
+    build(
+        &review,
+        Active(Box::new(recipe.clone())),
+        "review-cold",
+        "sdk",
+        "1.2.5",
+    );
+    let inventory = ex.hgraph_inventory().unwrap();
+    assert_eq!(inventory["1.2.5"], requested);
+    assert!(!inventory.contains_key("1.2.4"));
+    build(&recipe, Current, "pinned", "sdk", "1.2.4");
+    assert_eq!(
+        ex.probe(&[]).unwrap().hgraph_sdk_tags.unwrap(),
+        ["1.2.3".into(), "1.2.4".into(), "1.2.5".into()].into()
+    );
+    recipe.steps[1].needs.pop();
+    recipe
+        .env
+        .insert("HGL_HGRAPH_TAG_FILE".into(), "HGRAPH_TAG".into());
+    fs::rename(hgraph, root.join("offline")).unwrap();
+    build(&recipe, Current, "warm", "sdk", "1.2.3");
+    review.env.clear();
+    build(&review, Current, "legacy-core-active", "sdk", "1.2.5");
+    build(&review, ReadOnly, "legacy-core-review", "sdk", "1.2.5");
+    review.steps[1].needs.pop();
+    review.git_dependencies.clear();
+    let lock = sdk.join(".hgraph-sdk-1.2.3.lock");
+    fs::remove_file(&lock).unwrap();
+    build(&review, Current, "legacy-compiler", "sdk", "1.2.3");
+    build(&review, ReadOnly, "review-warm", "sdk", "1.2.3");
+    assert!(!lock.exists(), "read-only selection created a writer lock");
+}

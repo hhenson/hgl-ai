@@ -175,7 +175,9 @@ pub fn sdk_needs(recipe: &Recipe, platform: Platform, job: &BuildJob) -> SdkNeed
 /// Whether `b` advertises every key of `needs`; `None` for a builder that does not report
 /// its keys.
 pub fn serves(b: &BuilderRecord, needs: &BTreeSet<String>) -> Option<bool> {
-    b.sdks.as_ref().map(|have| needs.is_subset(have))
+    b.sdks
+        .as_ref()
+        .map(|have| needs.difference(have).all(|key| b.provisions.contains(key)))
 }
 
 /// [`choose`] among the builders that can serve `needs` (hgl-ai#1690): those advertising
@@ -244,7 +246,11 @@ fn sdk_refusal(
         .filter(|b| label.is_none_or(|l| b.label == l))
         .filter_map(|b| {
             let have = b.sdks.as_ref()?;
-            let missing: Vec<_> = needs.difference(have).map(|n| format!("sdk:{n}")).collect();
+            let missing: Vec<_> = needs
+                .difference(have)
+                .filter(|n| !b.provisions.contains(*n))
+                .map(|n| format!("sdk:{n}"))
+                .collect();
             (!missing.is_empty()).then(|| format!("{} lacks {}", b.label, missing.join(", ")))
         })
         .collect();
@@ -490,6 +496,23 @@ pub fn note_to(sender: Seat, inbox: Seat, job: &BuildJob) -> Result<Note, StoreE
 mod tests {
     use super::*;
     use hgl_ai_proto::build::{StepStatus, StepSummary};
+
+    #[test]
+    fn a_provisioner_can_take_a_cold_job() {
+        let mut b = builder("cold", 0, Some(&[]));
+        let needs = SdkNeeds {
+            hard: ["hgraph-sdks".into(), "hgraph-deps".into()].into(),
+            soft: Default::default(),
+        };
+        b.provisions = needs.hard.clone();
+        assert_eq!(
+            choose_serving(&[b], Platform::Macos, None, None, &needs)
+                .unwrap()
+                .unwrap()
+                .label,
+            "cold"
+        );
+    }
 
     fn builder(label: &str, busy: u32, sdks: Option<&[&str]>) -> BuilderRecord {
         let mut b: BuilderRecord = serde_json::from_value(serde_json::json!({
