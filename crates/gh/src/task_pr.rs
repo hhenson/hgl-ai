@@ -128,11 +128,13 @@ async fn open_pr_matches(
     Ok(source.eq_ignore_ascii_case(&format!("{owner}/{repo}")))
 }
 
-/// Check the standing fleet `Ready` comment record on `repo#pr` at `head`: must be strictly
-/// after `after_comment_id`, signed by `seat`, and name `repo#pr` on its first line.
+/// Check the standing fleet `Ready` comment record on `owner/repo#pr` at `head`: must be
+/// strictly after `after_comment_id`, signed by `seat`, and name that PR on its first line.
+#[allow(clippy::too_many_arguments)]
 fn matching_standing_ready<'a>(
     records: &'a [crate::forge::CommentRecord],
     note_authors: &[String],
+    owner: &str,
     repo: &str,
     pr: u64,
     head: &str,
@@ -153,7 +155,7 @@ fn matching_standing_ready<'a>(
         return None;
     }
     let first = standing.comment.body.lines().next()?.trim();
-    if crate::bot::ready_pr_ref(first, repo) != Some(pr) {
+    if crate::bot::ready_pr_ref(first, owner, repo) != Some(pr) {
         return None;
     }
     records.iter().find(|r| r.id == standing.id)
@@ -215,6 +217,7 @@ pub async fn posted_ready(
     let Some(standing) = matching_standing_ready(
         &records,
         note_authors,
+        owner,
         repo,
         pr,
         head,
@@ -252,7 +255,7 @@ pub async fn confirm_ready(
         .await
         .map_err(|_| "PR comment lookup failed".to_string())?;
     Ok(
-        matching_standing_ready(&records, note_authors, repo, pr, head, seat, 0)
+        matching_standing_ready(&records, note_authors, owner, repo, pr, head, seat, 0)
             .is_some_and(|standing| standing.id == comment_id),
     )
 }
@@ -492,6 +495,19 @@ mod tests {
             r#"[{{"id":13,"user":{{"login":"hgl-bot"}},"created_at":"2026-12-13T01:52:00Z","body":"[claude] (w35) Ready: other#1943 at {head}"}}]"#
         );
         assert_eq!(check("open", &head, &wrong_repo, 1, "w35").await, None);
+
+        let wrong_owner = format!(
+            r#"[{{"id":131,"user":{{"login":"hgl-bot"}},"created_at":"2026-12-13T01:52:00Z","body":"[claude] (w35) Ready: unrelated/r#1943 at {head}"}}]"#
+        );
+        assert_eq!(check("open", &head, &wrong_owner, 1, "w35").await, None);
+
+        let qualified_owner = format!(
+            r#"[{{"id":132,"user":{{"login":"hgl-bot"}},"created_at":"2026-12-13T01:52:00Z","body":"[claude] (w35) Ready: o/r#1943 at {head}"}}]"#
+        );
+        assert_eq!(
+            check("open", &head, &qualified_owner, 1, "w35").await,
+            Some((1943, head.clone(), 132))
+        );
 
         let no_pr = format!(
             r#"[{{"id":14,"user":{{"login":"hgl-bot"}},"created_at":"2026-12-13T01:52:00Z","body":"[claude] (w35) Ready at {head}"}}]"#

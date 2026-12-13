@@ -21,7 +21,7 @@ pub trait LandCheck: Send + Sync {
 /// A Ready handoff confirmed on the hub during this turn (hgl-ai#1945).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfirmedReady {
-    pr: Option<u64>,
+    pr: u64,
     head: String,
 }
 
@@ -37,6 +37,8 @@ pub struct TurnContext {
     /// and pushed branch the Ready check reads: `<task dir>/src`, or the inbox.
     pub checkout: PathBuf,
     pub git: Git,
+    /// Forge owner used to validate qualified `owner/repo#PR` references on Ready notes.
+    pub owner: String,
     pub family: String,
     pub model: String,
     pub runtime: String,
@@ -48,7 +50,7 @@ pub struct TurnContext {
     pub land_check: Option<std::sync::Arc<dyn LandCheck>>,
     /// Set once the turn publishes a note that [`hands_on`] its task (hgl-ai#1864).
     pub handed_on: AtomicBool,
-    /// Confirmed Ready handoffs sent during this turn, keyed by optional PR and head
+    /// Confirmed Ready handoffs sent during this turn, positively bound by PR and head
     /// (hgl-ai#1945): only a confirmed Ready for this PR and head suppresses turn-end
     /// Ready recovery.
     pub(crate) ready_sent: Mutex<Vec<ConfirmedReady>>,
@@ -187,7 +189,7 @@ impl TurnContext {
             self.handed_on.store(true, Ordering::Relaxed);
         }
         if let Some(confirmed) =
-            confirmed_ready_from_note(&note, &self.controller, self.coord.as_ref())
+            confirmed_ready_from_note(&note, &self.owner, &self.controller, self.coord.as_ref())
         {
             self.record_confirmed_ready(confirmed);
         }
@@ -219,22 +221,14 @@ impl TurnContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|r| r.head.eq_ignore_ascii_case(head) && r.pr.is_none_or(|p| p == pr))
+            .any(|r| r.head.eq_ignore_ascii_case(head) && r.pr == pr)
     }
 
     /// Whether a confirmed Ready handoff already covers `head` for `known_pr` without
-    /// needing a forge lookup. When `known_pr` is `None`, only a Ready that did not name
-    /// a different PR suppresses discovery.
+    /// needing a forge lookup. When `known_pr` is `None`, recovery is not suppressed
+    /// until the PR number is known and positively matched.
     pub(crate) fn has_confirmed_ready_for_known(&self, known_pr: Option<u64>, head: &str) -> bool {
-        match known_pr {
-            Some(pr) => self.has_confirmed_ready_for(pr, head),
-            None => self
-                .ready_sent
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|r| r.head.eq_ignore_ascii_case(head) && r.pr.is_none()),
-        }
+        known_pr.is_some_and(|pr| self.has_confirmed_ready_for(pr, head))
     }
 
     /// Publish a persisted turn-end Ready recovery note with its stable `msg_id`,
@@ -255,7 +249,7 @@ impl TurnContext {
         if existing.is_some() {
             self.handed_on.store(true, Ordering::Relaxed);
             self.record_confirmed_ready(ConfirmedReady {
-                pr: Some(pending.pr),
+                pr: pending.pr,
                 head: pending.head.to_ascii_lowercase(),
             });
             return Ok(false);
@@ -284,7 +278,7 @@ impl TurnContext {
             .map_err(|e| refusal(format!("the hub refused the note: {e}")))?;
         self.handed_on.store(true, Ordering::Relaxed);
         self.record_confirmed_ready(ConfirmedReady {
-            pr: Some(pending.pr),
+            pr: pending.pr,
             head: pending.head.to_ascii_lowercase(),
         });
         if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
@@ -359,10 +353,11 @@ fn names_a_handoff(body: &str) -> bool {
     handoff_action(body).is_some()
 }
 
-/// Extract a confirmed Ready handoff (optional named PR + stamped full head) from a note
+/// Extract a confirmed Ready handoff (positively bound PR + stamped full head) from a note
 /// that was just acknowledged by the hub (hgl-ai#1945).
 fn confirmed_ready_from_note(
     note: &Note,
+    expected_owner: &str,
     controller: &Seat,
     coord: Option<&Seat>,
 ) -> Option<ConfirmedReady> {
@@ -385,20 +380,31 @@ fn confirmed_ready_from_note(
         if let Some(first) = words.next() {
             let token = first
                 .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':'));
-            if let Some((repo_part, num_part)) = token.rsplit_once('#')
-                && let Ok(n) = num_part.parse::<u64>()
-                && n > 0
-            {
-                let repo_matches = repo_part.is_empty()
-                    || note.repo.as_deref().is_some_and(|expected| {
-                        let bare = repo_part
-                            .rsplit_once('/')
-                            .map_or(repo_part, |(_, repo)| repo);
-                        hgl_ai_proto::repo_key(bare) == hgl_ai_proto::repo_key(expected)
-                    });
-                if repo_matches {
-                    pr = Some(n);
+            if let Some((repo_part, num_part)) = token.split_once('#') {
+                let n = num_part.parse::<u64>().ok().filter(|n| *n > 0)?;
+                let repo_matches = if repo_part.is_empty() {
+                    note.repo.is_some()
+                } else {
+                    note.repo.as_deref().is_some_and(|expected_repo| {
+                        let bare = match repo_part.split_once('/') {
+                            Some((owner_part, repo_only)) => {
+                                if owner_part.is_empty()
+                                    || repo_only.contains('/')
+                                    || !owner_part.eq_ignore_ascii_case(expected_owner)
+                                {
+                                    return false;
+                                }
+                                repo_only
+                            }
+                            None => repo_part,
+                        };
+                        hgl_ai_proto::repo_key(bare) == hgl_ai_proto::repo_key(expected_repo)
+                    })
+                };
+                if !repo_matches {
+                    return None;
                 }
+                pr = Some(n);
             }
         }
         // If the first line declares `head <hex>` or `at <hex>`, require it to match the
@@ -424,6 +430,7 @@ fn confirmed_ready_from_note(
             }
         }
     }
+    let pr = pr.or_else(|| (note.repo.is_some() && note.issue > 0).then_some(note.issue))?;
     Some(ConfirmedReady {
         pr,
         head: stamped_head.to_ascii_lowercase(),
@@ -563,6 +570,7 @@ mod tests {
             set: Vec::new(),
             checkout: f.seed.clone(),
             git: f.git.clone(),
+            owner: "o".into(),
             family: "gpt".into(),
             model: "gpt-6.2-sol".into(),
             runtime: "codex".into(),
@@ -690,6 +698,7 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -737,6 +746,7 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -778,6 +788,7 @@ mod tests {
             set: Vec::new(),
             checkout: PathBuf::new(),
             git: Git::default(),
+            owner: "o".into(),
             family: "gpt".into(),
             model: "model".into(),
             runtime: "codex".into(),
@@ -818,6 +829,7 @@ mod tests {
             set: Vec::new(),
             checkout: PathBuf::new(),
             git: Git::default(),
+            owner: "o".into(),
             family: "claude".into(),
             model: "model".into(),
             runtime: "claude".into(),
@@ -857,6 +869,7 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -935,6 +948,7 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -986,6 +1000,7 @@ mod tests {
             set: vec![member],
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -1098,6 +1113,7 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -1185,5 +1201,76 @@ mod tests {
             err.contains(&pushed),
             "the pushed head must be named: {err}"
         );
+    }
+
+    /// hgl-ai#1945: confirmed Ready suppression requires positive PR binding (no wildcard).
+    #[tokio::test]
+    async fn confirmed_ready_requires_positive_pr_binding() {
+        let f = fixture();
+        let head = f.head.clone();
+        let other_head = "9".repeat(40);
+
+        // 1. Task is issue #1 (PR #1943): Ready naming another repo, another owner,
+        //    another PR, or no PR at all must NOT suppress recovery for PR #1943.
+        for body in [
+            "[codex] Ready: other#17\n",
+            "[codex] Ready: unrelated/demo#1943\n",
+            "[codex] Ready: demo#9999\n",
+            "[codex] Ready\n",
+            "[codex] Ready: all green\n",
+            &format!("[codex] Ready: demo#1943 at {other_head}\n"),
+        ] {
+            let ctx = context(&f, Some(task_file(false, &f.branch, None, &head)));
+            let mut draft = ready_draft();
+            draft.body = body.into();
+            ctx.send(&f.bus, draft).await.unwrap();
+            assert!(
+                !ctx.has_confirmed_ready_for(1943, &head),
+                "must not suppress PR #1943 for body {body:?}"
+            );
+            assert!(
+                !ctx.has_confirmed_ready_for_known(None, &head),
+                "must not suppress unknown PR for body {body:?}"
+            );
+        }
+
+        // 2. Explicit matching PR (`demo#1943`, `o/demo#1943`, `#1943`) positively binds to
+        //    #1943 at the stamped head, and never suppresses another PR, another head, or
+        //    an unknown PR.
+        for body in [
+            "[codex] Ready: demo#1943\n",
+            "[codex] Ready: o/demo#1943\n",
+            "[codex] Ready: #1943\n",
+        ] {
+            let ctx = context(&f, Some(task_file(false, &f.branch, None, &head)));
+            let mut draft = ready_draft();
+            draft.body = body.into();
+            ctx.send(&f.bus, draft).await.unwrap();
+            assert!(
+                ctx.has_confirmed_ready_for(1943, &head),
+                "should confirm PR #1943 for body {body:?}"
+            );
+            assert!(ctx.has_confirmed_ready_for_known(Some(1943), &head));
+            assert!(!ctx.has_confirmed_ready_for(1944, &head));
+            assert!(!ctx.has_confirmed_ready_for(1943, &other_head));
+            assert!(!ctx.has_confirmed_ready_for_known(None, &head));
+        }
+
+        // 3. When the task envelope itself identifies PR #1943 (`task.issue == 1943`), a
+        //    PR-less Ready binds to #1943, while a foreign-repo Ready still binds nothing.
+        let mut pr_task = task_file(false, &f.branch, None, &head);
+        pr_task.issue = 1943;
+        let ctx_pr = context(&f, Some(pr_task.clone()));
+        let mut bare_ready = ready_draft();
+        bare_ready.body = "[codex] Ready\n".into();
+        ctx_pr.send(&f.bus, bare_ready).await.unwrap();
+        assert!(ctx_pr.has_confirmed_ready_for(1943, &head));
+        assert!(!ctx_pr.has_confirmed_ready_for(1944, &head));
+
+        let ctx_foreign = context(&f, Some(pr_task));
+        let mut foreign_ready = ready_draft();
+        foreign_ready.body = "[codex] Ready: other#17\n".into();
+        ctx_foreign.send(&f.bus, foreign_ready).await.unwrap();
+        assert!(!ctx_foreign.has_confirmed_ready_for(1943, &head));
     }
 }

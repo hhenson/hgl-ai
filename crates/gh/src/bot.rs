@@ -511,9 +511,10 @@ pub fn standing_ready_record<'a>(
 }
 
 /// The pull request number a `Ready` comment's first line explicitly names for
-/// `expected_repo` (`Ready: repo#N ...`, `Ready: owner/repo#N ...`, or `Ready: #N ...`).
-/// Returns `None` when no PR is named or a different repository is named (hgl-ai#1945).
-pub fn ready_pr_ref(first: &str, expected_repo: &str) -> Option<u64> {
+/// `expected_owner`/`expected_repo` (`Ready: repo#N ...`, `Ready: owner/repo#N ...`,
+/// or `Ready: #N ...`). Returns `None` when no PR is named or a different owner or
+/// repository is named (hgl-ai#1945).
+pub fn ready_pr_ref(first: &str, expected_owner: &str, expected_repo: &str) -> Option<u64> {
     let m = NOTE_LINE.captures(first)?;
     if !m[1].eq_ignore_ascii_case("ready") {
         return None;
@@ -523,12 +524,21 @@ pub fn ready_pr_ref(first: &str, expected_repo: &str) -> Option<u64> {
         .split_whitespace()
         .next()?
         .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':'));
-    let (repo_part, num_part) = token.rsplit_once('#')?;
+    let (repo_part, num_part) = token.split_once('#')?;
     let pr = num_part.parse::<u64>().ok().filter(|n| *n > 0)?;
     if !repo_part.is_empty() {
-        let bare = repo_part
-            .rsplit_once('/')
-            .map_or(repo_part, |(_, repo)| repo);
+        let bare = match repo_part.split_once('/') {
+            Some((owner_part, repo_only)) => {
+                if owner_part.is_empty()
+                    || repo_only.contains('/')
+                    || !owner_part.eq_ignore_ascii_case(expected_owner)
+                {
+                    return None;
+                }
+                repo_only
+            }
+            None => repo_part,
+        };
         if hgl_ai_proto::repo_key(bare) != hgl_ai_proto::repo_key(expected_repo) {
             return None;
         }
@@ -930,5 +940,38 @@ mod unread_tests {
             unread_stamped(&notes, HEAD, Some("2026-12-12T12:00:00Z")),
             None
         );
+    }
+
+    /// hgl-ai#1945: qualified Ready PR references validate owner and repository together.
+    #[test]
+    fn ready_pr_ref_validates_owner_and_repo_together() {
+        assert_eq!(
+            ready_pr_ref("[claude] (w35) Ready: o/r#1943 at abc", "o", "r"),
+            Some(1943)
+        );
+        assert_eq!(
+            ready_pr_ref("[claude] (w35) Ready: O/R#1943 at abc", "o", "r"),
+            Some(1943)
+        );
+        assert_eq!(
+            ready_pr_ref("[claude] (w35) Ready: r#1943 at abc", "o", "r"),
+            Some(1943)
+        );
+        assert_eq!(
+            ready_pr_ref("[claude] (w35) Ready: #1943 at abc", "o", "r"),
+            Some(1943)
+        );
+        for bad in [
+            "[claude] (w35) Ready: unrelated/r#1943 at abc",
+            "[claude] (w35) Ready: /r#1943 at abc",
+            "[claude] (w35) Ready: o/sub/r#1943 at abc",
+            "[claude] (w35) Ready: o/other#1943 at abc",
+            "[claude] (w35) Ready: other#1943 at abc",
+            "[claude] (w35) Ready: o/r#0 at abc",
+            "[claude] (w35) Ready: r#1#1943 at abc",
+            "[claude] (w35) Ready at abc",
+        ] {
+            assert_eq!(ready_pr_ref(bad, "o", "r"), None, "{bad}");
+        }
     }
 }

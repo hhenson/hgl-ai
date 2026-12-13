@@ -1063,6 +1063,7 @@ impl<B: BusApi> Execution<'_, B> {
             set: set_trees.iter().map(|(_, t)| t.clone()).collect(),
             checkout: cwd.clone(),
             git: self.trees.git().clone(),
+            owner: self.cfg.github.owner.clone(),
             family: r.family.to_string(),
             model: r.model.clone(),
             runtime: r.runtime.as_str().to_string(),
