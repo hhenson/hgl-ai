@@ -477,7 +477,7 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
 fn web(list_only: bool) -> Result<Vec<Row>> {
     let root = Path::new("crates/console/web").canonicalize()?;
     let vitest = root.join("node_modules/.bin/vitest");
-    let run = |args: &[&str]| -> Result<Value> {
+    let run = |args: &[&str]| -> Result<Vec<u8>> {
         let mut cmd = child(&vitest);
         cmd.current_dir(&root)
             .env_remove("HGL_AI_LIVE_WS")
@@ -485,7 +485,7 @@ fn web(list_only: bool) -> Result<Vec<Row>> {
             .args(args);
         let output = cmd.output()?;
         ensure!(output.status.success(), "vitest {args:?} failed");
-        Ok(serde_json::from_slice(&output.stdout)?)
+        Ok(output.stdout)
     };
     let case = |file: &Value, name: String| -> Result<Case> {
         Ok(Case {
@@ -510,7 +510,7 @@ fn web(list_only: bool) -> Result<Vec<Row>> {
     viewer.step = "install-hub-integration".into();
     viewer.layout = "users_live".into();
     insert(&mut expected, viewer.clone(), "listed")?;
-    for item in run(&["list", "--json"])?
+    for item in serde_json::from_slice::<Value>(&run(&["list", "--json"])?)?
         .as_array()
         .context("Vitest list")?
     {
@@ -526,7 +526,15 @@ fn web(list_only: bool) -> Result<Vec<Row>> {
     ensure!(expected.len() > 1, "empty web selection");
     let mut actual = Cases::new();
     if !list_only {
-        let result = run(&["run", "--reporter=json"])?;
+        // Vitest writes JSON reports to a file by default. Use a fresh
+        // destination so a previous run cannot satisfy this one.
+        let report = tempfile::NamedTempFile::new()?;
+        run(&[
+            "run",
+            "--reporter=json",
+            &format!("--outputFile={}", report.path().display()),
+        ])?;
+        let result: Value = serde_json::from_slice(&fs::read(report.path())?)?;
         for file in result["testResults"].as_array().context("web results")? {
             for test in file["assertionResults"]
                 .as_array()
