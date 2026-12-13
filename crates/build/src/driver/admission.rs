@@ -333,17 +333,22 @@ impl Host {
 
     fn remove_waiters(&self, state: &mut State, remove: impl Fn((u64, usize)) -> bool) {
         let before = state.head();
+        let len = state.queue.len();
         state.queue.retain(|w| !remove(w.key));
-        if state.head() != before {
-            if let Some(l) = &self.ledger {
-                state.waiter_dirty = true;
-                if let Err(e) = l
-                    .gate()
-                    .and_then(|_gate| l.publish_waiter(state, self.backfill))
-                {
-                    tracing::warn!("step queue update: {e}");
-                }
+        if state.head() != before
+            && let Some(l) = &self.ledger
+        {
+            state.waiter_dirty = true;
+            if let Err(e) = l
+                .gate()
+                .and_then(|_gate| l.publish_waiter(state, self.backfill))
+            {
+                tracing::warn!("step queue update: {e}");
             }
+        }
+        // Any earlier fundable waiter can block backfill, even when the
+        // oldest timestamp published to peers stays the same.
+        if state.queue.len() != len {
             state.notify();
         }
     }
@@ -1480,6 +1485,30 @@ mod tests {
                 cores: 42
             }
         );
+    }
+
+    #[test]
+    fn cancelling_a_fundable_waiter_wakes_backfill_with_the_same_head_time() {
+        for order in [[80, 50], [50, 80]] {
+            let policy = Host::new(100, 8, true).build();
+            let busy = policy.client(|| {});
+            let _held = busy.take(40, false).unwrap();
+            let releasing = busy.take(20, false).unwrap();
+            let large = policy.client(|| {});
+            let cancelling = policy.client(|| {});
+            for bytes in order {
+                let client = if bytes == 80 { &large } else { &cancelling };
+                assert!(client.take(bytes, true).is_none());
+            }
+            // Both queued at time zero. Only the 50-byte waiter now fits.
+            drop(releasing);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let small = policy.client(move || tx.send(()).unwrap());
+            assert!(small.take(20, true).is_none());
+            drop(cancelling);
+            assert_eq!(rx.try_recv(), Ok(()));
+            assert!(small.take(20, false).is_some());
+        }
     }
 
     #[test]
