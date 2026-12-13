@@ -28,7 +28,32 @@ pub fn lose_seat(seat: &SeatRt) {
 pub fn holds_registry_lock<B: BusApi>(bridge: &Bridge<B>, key: &str) -> bool {
     lock(&bridge.registry)
         .get(key)
-        .is_some_and(|m| m.try_lock().is_err())
+        .is_some_and(|e| e.mutex.try_lock().is_err())
+}
+
+pub async fn wait_registry_lock<B: BusApi>(bridge: &Bridge<B>, key: &str) {
+    let mut rx = bridge.registry_notify.subscribe();
+    loop {
+        rx.borrow_and_update();
+        if holds_registry_lock(bridge, key) {
+            return;
+        }
+        rx.changed().await.expect("registry notify");
+    }
+}
+
+pub fn cleanup_retries<B: BusApi>(bridge: &Bridge<B>) -> u64 {
+    *bridge.cleanup_retried.borrow()
+}
+
+pub async fn wait_cleanup_retries<B: BusApi>(bridge: &Bridge<B>, min: u64) {
+    let mut rx = bridge.cleanup_retried.subscribe();
+    loop {
+        if *rx.borrow_and_update() >= min {
+            return;
+        }
+        rx.changed().await.expect("cleanup retried");
+    }
 }
 
 pub fn host_id<B: BusApi>(bridge: &Bridge<B>) -> &str {

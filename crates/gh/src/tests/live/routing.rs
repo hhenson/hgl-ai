@@ -134,6 +134,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         class_seq: None,
         seq: Some(handoff),
         handoff_seq: Some(handoff),
+        assign_seq: None,
         assign_done_seq: None,
         sequence_start: None,
     };
@@ -640,6 +641,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         class_seq: None,
         seq: Some(1),
         handoff_seq: Some(1),
+        assign_seq: None,
         assign_done_seq: None,
         sequence_start: None,
     })
@@ -791,6 +793,7 @@ impl Parked {
             class: None,
             class_seq: None,
             seq: Some(1),
+            assign_seq: None,
             handoff_seq: Some(1),
             assign_done_seq: None,
             sequence_start: None,
@@ -1313,6 +1316,7 @@ async fn a_reviewers_ready_on_its_reviewed_pr_is_review_done_not_an_escalation()
         class_seq: None,
         seq: Some(1),
         handoff_seq: Some(1),
+        assign_seq: None,
         assign_done_seq: None,
         sequence_start: None,
     })

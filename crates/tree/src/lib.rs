@@ -504,6 +504,7 @@ impl Trees {
             class: None,
             class_seq: None,
             handoff_seq: None,
+            assign_seq: None,
             assign_done_seq: None,
             sequence_start: None,
         })
@@ -733,6 +734,7 @@ impl Trees {
             class: None,
             class_seq: None,
             handoff_seq: None,
+            assign_seq: None,
             assign_done_seq: None,
             sequence_start: None,
             local_branch: None,
@@ -986,7 +988,21 @@ impl Trees {
         let record = dir.join(TASK_FILE);
         let removing = dir.join(REMOVING_FILE);
         let resumed = !record.is_file() && removing.is_file();
-        let file = read_task(&dir).or_else(|_| read_task_file(&removing)).ok();
+        let file = match read_task(&dir) {
+            Ok(f) => Some(f),
+            Err(_) if removing.is_file() => {
+                let f = read_task_file(&removing)?;
+                if (f.seat.as_str(), &f.task(), f.review) != (seat.as_str(), task, review) {
+                    return Err(TreeError::Invalid(format!(
+                        "{}: {} is not a readable record of this tree; the directory is kept",
+                        dir.display(),
+                        REMOVING_FILE
+                    )));
+                }
+                Some(f)
+            }
+            Err(_) => None,
+        };
         let freed_bytes = dir_size(&dir);
         let src = dir.join("src");
         let clone = self
@@ -1418,6 +1434,7 @@ impl Trees {
                     class: None,
                     class_seq: None,
                     handoff_seq: None,
+                    assign_seq: None,
                     assign_done_seq: None,
                     sequence_start: None,
                     seq: None,
@@ -1445,6 +1462,7 @@ impl Trees {
             class_seq: f.class_seq,
             seq: f.seq,
             handoff_seq: f.handoff_seq,
+            assign_seq: f.assign_seq,
             assign_done_seq: f.assign_done_seq,
             sequence_start: f.sequence_start.clone(),
         }

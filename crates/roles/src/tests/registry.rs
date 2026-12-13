@@ -198,10 +198,7 @@ async fn a_report_writing_a_tree_as_cleanup_removes_it_leaves_no_record() {
         h.bus.sent_containing("work_root uses").len() > reports
     })
     .await;
-    eventually("the report did not register the removed tree", || {
-        !h.bus.trees().contains_key(key)
-    })
-    .await;
+    h.bus.wait_until(|| !h.bus.trees().contains_key(key)).await;
     stop(tx, j).await;
 }
 
@@ -444,11 +441,10 @@ async fn same_tree_closed_defers_deregistration_while_report_holds_registry_lock
         "w1",
         note(Kind::Assign, "w1", 42, "[claude] Assign: demo#42 Idle"),
     );
-    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    paused_until("startup report", || {
-        !h.bus.sent_containing("work_root uses").is_empty()
-    })
-    .await;
+    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("work_root uses").is_empty())
+        .await;
 
     let key = "build-1.w1.demo-42";
     let dir = h.work().join("w1/demo-42");
@@ -462,52 +458,66 @@ async fn same_tree_closed_defers_deregistration_while_report_holds_registry_lock
         let bridge = bridge.clone();
         tokio::spawn(async move { hgl_ai_bridge::testing::report(&bridge).await })
     };
-    paused_until("report holds registry lock", || {
-        hgl_ai_bridge::testing::holds_registry_lock(&bridge, key)
-    })
-    .await;
+    hgl_ai_bridge::testing::wait_registry_lock(&bridge, key).await;
 
+    let retries_before = hgl_ai_bridge::testing::cleanup_retries(&bridge);
     let c = h.bus.push(
         "w1",
         note(Kind::Closed, "w1", 42, "[claude] Closed: demo#42"),
     );
-    paused_until("closed acked and local tree removed", || {
-        h.bus.events(c) == [Ev::Ack] && !dir.exists()
-    })
-    .await;
+    h.bus.wait_until(|| h.bus.events(c) == [Ev::Ack]).await;
+    assert!(!dir.exists(), "local tree removed before ack");
     assert!(
         h.bus.trees().contains_key(key),
         "deregistration waits while the registry mutex is held"
+    );
+    let receipt = h
+        .bus
+        .sent_containing("Cleanup: demo#42")
+        .pop()
+        .expect("cleanup receipt");
+    assert!(
+        receipt.body.contains("registry deregistration deferred")
+            && receipt.body.contains("releases or within"),
+        "{}",
+        receipt.body
     );
 
     let other = h
         .bus
         .push("w1", note(Kind::Closed, "w1", 988, "Unrelated close"));
-    paused_until("unrelated delivery served while lock held", || {
-        h.bus.events(other) == [Ev::Ack]
-    })
-    .await;
-    settle(h.opts.cleanup_retry * 2).await;
+    h.bus.wait_until(|| h.bus.events(other) == [Ev::Ack]).await;
+    hgl_ai_bridge::testing::wait_cleanup_retries(&bridge, retries_before + 2).await;
+    let dereg_path = h.root.join("data/bridge/cleanup/w1.deregister.json");
+    let dereg_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&dereg_path).unwrap()).unwrap();
+    assert!(
+        dereg_json[0]["tries"].as_u64().is_some_and(|t| t >= 2),
+        "cleanup retry must actually run while lock is held: {dereg_json}"
+    );
     let other2 = h.bus.push(
         "w1",
         note(Kind::Closed, "w1", 989, "Second unrelated close"),
     );
-    paused_until("unrelated delivery still served across retry", || {
-        h.bus.events(other2) == [Ev::Ack]
-    })
-    .await;
+    h.bus.wait_until(|| h.bus.events(other2) == [Ev::Ack]).await;
 
     drop(held);
-    paused_until("report finishes", || reporting.is_finished()).await;
     reporting.await.unwrap();
-    paused_until("tree deregistered after lock release", || {
-        !h.bus.trees().contains_key(key)
-    })
-    .await;
+    h.bus
+        .wait_until(|| {
+            !h.bus.trees().contains_key(key)
+                && !h
+                    .bus
+                    .sent_containing("deregistered build-1.w1.demo-42")
+                    .is_empty()
+        })
+        .await;
 
-    stop_paused(tx, j).await;
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
     let owed = h.root.join("data/bridge/cleanup/w1.json");
-    assert_eq!(std::fs::read_to_string(owed).unwrap().trim(), "[]");
+    assert!(!owed.exists(), "no local removal was ever owed");
+    assert_eq!(std::fs::read_to_string(dereg_path).unwrap().trim(), "[]");
 }
 
 /// hgl-ai#1887: the owed-cleanup retry path also defers deregistration when the registry
@@ -530,11 +540,10 @@ async fn owed_cleanup_defers_deregistration_and_preserves_newer_generation() {
         "w1",
         note(Kind::Assign, "w1", 43, "[claude] Assign: demo#43 Owed"),
     );
-    paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    paused_until("startup report", || {
-        !h.bus.sent_containing("work_root uses").is_empty()
-    })
-    .await;
+    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("work_root uses").is_empty())
+        .await;
 
     let key = "build-1.w1.demo-43";
     let dir = h.work().join("w1/demo-43");
@@ -544,10 +553,7 @@ async fn owed_cleanup_defers_deregistration_and_preserves_newer_generation() {
         "w1",
         note(Kind::Closed, "w1", 43, "[claude] Closed: demo#43"),
     );
-    paused_until("closed acked with owed removal", || {
-        h.bus.events(c) == [Ev::Ack]
-    })
-    .await;
+    h.bus.wait_until(|| h.bus.events(c) == [Ev::Ack]).await;
     assert!(dir.exists());
 
     let trees = trees_of(&h.cfg, h.git.clone());
@@ -558,26 +564,18 @@ async fn owed_cleanup_defers_deregistration_and_preserves_newer_generation() {
         let bridge = bridge.clone();
         tokio::spawn(async move { hgl_ai_bridge::testing::report(&bridge).await })
     };
-    paused_until("report holds registry lock", || {
-        hgl_ai_bridge::testing::holds_registry_lock(&bridge, key)
-    })
-    .await;
+    hgl_ai_bridge::testing::wait_registry_lock(&bridge, key).await;
 
+    let retries_before = hgl_ai_bridge::testing::cleanup_retries(&bridge);
     std::fs::remove_dir_all(&obstruction).unwrap();
-    paused_until("owed cleanup removes tree locally without blocking", || {
-        !dir.exists()
-    })
-    .await;
+    hgl_ai_bridge::testing::wait_cleanup_retries(&bridge, retries_before + 1).await;
+    assert!(!dir.exists(), "owed cleanup removes tree locally");
     assert!(h.bus.trees().contains_key(key));
 
     let other = h
         .bus
         .push("w1", note(Kind::Closed, "w1", 990, "Unrelated close"));
-    paused_until(
-        "unrelated delivery served while owed cleanup defers",
-        || h.bus.events(other) == [Ev::Ack],
-    )
-    .await;
+    h.bus.wait_until(|| h.bus.events(other) == [Ev::Ack]).await;
 
     // Register a newer generation at the same key before releasing the lock.
     let mut newer = h.bus.trees()[key].clone();
@@ -586,19 +584,215 @@ async fn owed_cleanup_defers_deregistration_and_preserves_newer_generation() {
     h.bus.tree_put(&newer).await.unwrap();
 
     drop(held);
-    paused_until("report finishes", || reporting.is_finished()).await;
     reporting.await.unwrap();
-    let owed = h.root.join("data/bridge/cleanup/w1.json");
-    paused_until("deferred deregistration settles", || {
-        std::fs::read_to_string(&owed).is_ok_and(|s| s.trim() == "[]")
-    })
-    .await;
+    h.bus
+        .wait_until(|| {
+            !h.bus
+                .sent_containing("deregistered build-1.w1.demo-43")
+                .is_empty()
+        })
+        .await;
     assert_eq!(
         h.bus.trees().get(key).and_then(|r| r.seq),
         Some(c + 10),
         "newer generation record must be preserved"
     );
 
-    stop_paused(tx, j).await;
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    let owed = h.root.join("data/bridge/cleanup/w1.json");
+    let dereg = h.root.join("data/bridge/cleanup/w1.deregister.json");
     assert_eq!(std::fs::read_to_string(owed).unwrap().trim(), "[]");
+    assert_eq!(std::fs::read_to_string(dereg).unwrap().trim(), "[]");
+}
+
+/// hgl-ai#1887 (r22 P2): a bus failure after acquiring the registry mutex does not wake its
+/// own retry when the guard drops; it retries only on the hub/cleanup backoff.
+#[tokio::test(start_paused = true)]
+async fn bus_error_during_deregistration_stays_on_backoff() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_secs(10);
+    h.opts.cleanup_retry = Duration::from_secs(300);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let (tx, rx) = watch::channel(RunState::Serving);
+    let j = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.run(&[seat("w1")], rx).await })
+    };
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 44, "[claude] Assign: demo#44 Bus"),
+    );
+    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("work_root uses").is_empty())
+        .await;
+
+    let key = "build-1.w1.demo-44";
+    h.bus.fail_tree_dels(1);
+    let retries_before = hgl_ai_bridge::testing::cleanup_retries(&bridge);
+    let c = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 44, "[claude] Closed: demo#44"),
+    );
+    h.bus.wait_until(|| h.bus.events(c) == [Ev::Ack]).await;
+    assert_eq!(h.bus.tree_del_attempts(), 1);
+    assert_eq!(
+        hgl_ai_bridge::testing::cleanup_retries(&bridge),
+        retries_before,
+        "guard drop after bus error must not wake retry immediately"
+    );
+    assert!(h.bus.trees().contains_key(key));
+
+    // Only one retry occurs after the backoff elapses, settling the tree cleanly.
+    hgl_ai_bridge::testing::wait_cleanup_retries(&bridge, retries_before + 1).await;
+    h.bus.wait_until(|| !h.bus.trees().contains_key(key)).await;
+    assert_eq!(h.bus.tree_del_attempts(), 2);
+
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    let dereg = h.root.join("data/bridge/cleanup/w1.deregister.json");
+    assert_eq!(std::fs::read_to_string(dereg).unwrap().trim(), "[]");
+}
+
+/// hgl-ai#1887 (r22 P2): a second generation B removed while A's deregistration is still
+/// deferred keeps both obligations separately so A's stale record is still deleted.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn multiple_generations_keep_separate_deregistration_debts() {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(200);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let (tx, rx) = watch::channel(RunState::Serving);
+    let j = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.run(&[seat("w1")], rx).await })
+    };
+    let a1 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 45, "[claude] Assign: demo#45 GenA"),
+    );
+    h.bus.wait_until(|| h.bus.events(a1) == [Ev::Ack]).await;
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("work_root uses").is_empty())
+        .await;
+
+    let key = "build-1.w1.demo-45";
+    let trees = trees_of(&h.cfg, h.git.clone());
+    let held = FileLock::registry(trees.layout().root(), key)
+        .await
+        .unwrap();
+    let reporting = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { hgl_ai_bridge::testing::report(&bridge).await })
+    };
+    hgl_ai_bridge::testing::wait_registry_lock(&bridge, key).await;
+
+    // Close gen A while report holds the mutex.
+    let c1 = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 45, "[claude] Closed: demo#45 A"),
+    );
+    h.bus.wait_until(|| h.bus.events(c1) == [Ev::Ack]).await;
+    assert!(h.bus.trees().contains_key(key));
+
+    // Create gen B locally without updating HGL_TREES (as when its registry write fails),
+    // leaving gen A's record in HGL_TREES.
+    trees
+        .create(
+            &seat("w1"),
+            &TaskKey {
+                repo: "demo".into(),
+                issue: 45,
+            },
+            &hgl_ai_tree::Create::Implement {
+                title: "GenB".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    let gen_b_dir = h.work().join("w1/demo-45");
+    let mut gen_b_file = hgl_ai_tree::read_task(&gen_b_dir).unwrap();
+    gen_b_file.created_at = "20990101T000000Z".into();
+    gen_b_file.seq = Some(c1);
+    hgl_ai_tree::write_task(&gen_b_dir, &gen_b_file).unwrap();
+
+    // Close gen B while the report still holds the mutex.
+    let c2 = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 45, "[claude] Closed: demo#45 B"),
+    );
+    h.bus.wait_until(|| h.bus.events(c2) == [Ev::Ack]).await;
+
+    let dereg_path = h.root.join("data/bridge/cleanup/w1.deregister.json");
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&dereg_path).unwrap()).unwrap();
+    assert_eq!(
+        entries.len(),
+        2,
+        "both generations must keep separate deregistration debts: {entries:?}"
+    );
+
+    drop(held);
+    reporting.await.unwrap();
+    h.bus.wait_until(|| !h.bus.trees().contains_key(key)).await;
+
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(dereg_path).unwrap().trim(), "[]");
+}
+
+/// hgl-ai#1887 (r22 P2): a pre-staged deregistration saved before local deletion recovers
+/// on restart when a stop interrupted cleanup after deleting the directory.
+#[tokio::test(start_paused = true)]
+async fn staged_deregistration_recovers_after_stop_between_delete_and_ack() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(50);
+    h.opts.cleanup_retry = Duration::from_millis(50);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 46, "[claude] Assign: demo#46 Crash"),
+    );
+    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+
+    let key = "build-1.w1.demo-46";
+    let rec = h.bus.trees()[key].clone();
+    let dir = h.work().join("w1/demo-46");
+    let dereg_path = h.root.join("data/bridge/cleanup/w1.deregister.json");
+    std::fs::create_dir_all(dereg_path.parent().unwrap()).unwrap();
+    let staged = serde_json::json!([{
+        "repo": "demo",
+        "issue": 46,
+        "review": false,
+        "end": a + 1,
+        "key": key,
+        "record": rec,
+        "deferred": false,
+        "tries": 0
+    }]);
+    std::fs::write(&dereg_path, serde_json::to_vec_pretty(&staged).unwrap()).unwrap();
+    trees_of(&h.cfg, h.git.clone())
+        .remove(
+            &seat("w1"),
+            &TaskKey {
+                repo: "demo".into(),
+                issue: 46,
+            },
+            false,
+        )
+        .unwrap();
+    assert!(!dir.exists());
+    assert!(h.bus.trees().contains_key(key));
+
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.wait_until(|| !h.bus.trees().contains_key(key)).await;
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(dereg_path).unwrap().trim(), "[]");
 }

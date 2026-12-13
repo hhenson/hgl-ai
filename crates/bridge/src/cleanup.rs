@@ -7,23 +7,25 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use hgl_ai_proto::{TaskKey, TreeRecord};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Largest file read back; a larger one is ignored.
 const MAX_FILE: u64 = 16 << 20;
 
-/// Registry deregistration owed after local removal already succeeded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Deregister {
-    pub key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub record: Option<TreeRecord>,
+fn cap_error(error: &str) -> String {
+    error
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(300)
+        .collect()
 }
 
-/// One removal (or post-removal deregistration) owed.
+/// One removal owed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Owed {
     pub repo: String,
@@ -34,9 +36,6 @@ pub struct Owed {
     /// Expected branch or review head for a branch-scoped landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<String>,
-    /// Removed tree waiting for registry deregistration (`HGL_TREES`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deregister: Option<Deregister>,
     /// The last error, one line.
     pub error: String,
     /// Tries so far.
@@ -61,17 +60,9 @@ pub struct Cleanup {
 impl Cleanup {
     /// The removals recorded at `path`; none when the file is missing or unreadable (logged).
     pub fn load(path: PathBuf) -> Cleanup {
-        let owed = match read(&path) {
-            Ok(o) => o,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => {
-                tracing::warn!(path = %path.display(), "ignoring the removals owed: {e}");
-                Vec::new()
-            }
-        };
         Cleanup {
+            owed: load_json(&path, "the removals owed"),
             path: Some(path),
-            owed,
         }
     }
 
@@ -81,18 +72,6 @@ impl Cleanup {
 
     pub fn is_empty(&self) -> bool {
         self.owed.is_empty()
-    }
-
-    pub fn has_deregister(&self) -> bool {
-        self.owed.iter().any(|o| o.deregister.is_some())
-    }
-
-    pub fn next_retry_delay(&self, cleanup_retry: Duration, hub_retry: Duration) -> Duration {
-        if self.owed.iter().all(|o| o.deregister.is_some()) {
-            hub_retry.min(cleanup_retry)
-        } else {
-            cleanup_retry
-        }
     }
 
     /// Record (or update) a failed removal of `task`'s tree.
@@ -108,50 +87,17 @@ impl Cleanup {
         error: &str,
         expected: Option<&str>,
     ) {
-        self.record_owed(task, review, end, error, expected, None);
-    }
-
-    /// Record (or update) a deferred registry deregistration after local removal succeeded.
-    pub fn owe_deregister(
-        &mut self,
-        task: &TaskKey,
-        review: bool,
-        end: u64,
-        deregister: Deregister,
-        error: &str,
-    ) {
-        self.record_owed(task, review, end, error, None, Some(deregister));
-    }
-
-    fn record_owed(
-        &mut self,
-        task: &TaskKey,
-        review: bool,
-        end: u64,
-        error: &str,
-        expected: Option<&str>,
-        deregister: Option<Deregister>,
-    ) {
-        let error: String = error
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(300)
-            .collect();
+        let error = cap_error(error);
         match self
             .owed
             .iter_mut()
             .find(|o| o.task() == *task && o.review == review)
         {
             Some(o) => {
-                if deregister.is_some() {
-                    o.expected = None;
-                } else if end > o.end || (end == o.end && expected.is_some()) {
+                if end > o.end || (end == o.end && expected.is_some()) {
                     o.expected = expected.map(str::to_owned);
                 }
                 o.end = o.end.max(end);
-                o.deregister = deregister;
                 o.error = error;
                 o.tries += 1;
             }
@@ -161,57 +107,198 @@ impl Cleanup {
                 review,
                 end,
                 expected: expected.map(str::to_owned),
-                deregister,
                 error,
                 tries: 1,
             }),
         }
-        self.save_logged();
+        save_logged(self.path.as_deref(), &self.owed, "the removals owed");
     }
 
-    /// The removal and deregistration of `task`'s tree are done, or no longer owed.
+    /// The removal of `task`'s tree is done, or no longer owed.
     pub fn settle(&mut self, task: &TaskKey, review: bool) {
-        self.settle_if(task, review, |_| true);
-    }
-
-    /// A local tree removal is done or superseded; an owed deregistration of an
-    /// already-removed generation remains owed until `tree_del_of` settles it.
-    pub fn settle_removal(&mut self, task: &TaskKey, review: bool) {
-        self.settle_if(task, review, |o| o.deregister.is_none());
-    }
-
-    fn settle_if(&mut self, task: &TaskKey, review: bool, pred: impl Fn(&Owed) -> bool) {
         let before = self.owed.len();
         self.owed
-            .retain(|o| !(o.task() == *task && o.review == review && pred(o)));
+            .retain(|o| !(o.task() == *task && o.review == review));
         if self.owed.len() != before {
-            self.save_logged();
+            save_logged(self.path.as_deref(), &self.owed, "the removals owed");
         }
-    }
-
-    fn save_logged(&self) {
-        if let Err(e) = self.save() {
-            tracing::warn!("saving the removals owed: {e}");
-        }
-    }
-
-    fn save(&self) -> std::io::Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        let dir = path.parent().unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
-        let tmp = path.with_extension("json.tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec_pretty(&self.owed)?)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, path)
     }
 }
 
-fn read(path: &Path) -> std::io::Result<Vec<Owed>> {
+/// Registry deregistration owed for one removed tree generation (`HGL_TREES`), kept
+/// independently of local removals so a newer generation never overwrites an older debt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeregisterOwed {
+    pub repo: String,
+    pub issue: u64,
+    pub review: bool,
+    pub end: u64,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<TreeRecord>,
+    /// True once local removal finished and deregistration was deferred (busy mutex or bus error).
+    #[serde(default)]
+    pub deferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub tries: u32,
+}
+
+impl DeregisterOwed {
+    pub fn task(&self) -> TaskKey {
+        TaskKey {
+            repo: self.repo.clone(),
+            issue: self.issue,
+        }
+    }
+
+    pub fn same_generation(&self, other: &Self) -> bool {
+        match (&self.record, &other.record) {
+            (Some(a), Some(b)) => {
+                (&self.key, &a.created_at, a.seq) == (&other.key, &b.created_at, b.seq)
+            }
+            (None, None) => (&self.key, self.end) == (&other.key, other.end),
+            _ => false,
+        }
+    }
+}
+
+/// Durable queue of post-removal registry deregistrations, stored in
+/// `<data_dir>/bridge/cleanup/<seat>.deregister.json`.
+#[derive(Debug, Default)]
+pub struct DeregisterQueue {
+    path: Option<PathBuf>,
+    owed: Vec<DeregisterOwed>,
+}
+
+impl DeregisterQueue {
+    pub fn load(path: PathBuf) -> Self {
+        DeregisterQueue {
+            owed: load_json(&path, "the deregistrations owed"),
+            path: Some(path),
+        }
+    }
+
+    pub fn list(&self) -> Vec<DeregisterOwed> {
+        self.owed.clone()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.owed.is_empty()
+    }
+
+    /// Persist a tree generation's deregistration intent before local deletion begins.
+    /// Returns `true` if newly staged (not already present).
+    pub fn stage(
+        &mut self,
+        task: &TaskKey,
+        review: bool,
+        end: u64,
+        key: String,
+        record: Option<TreeRecord>,
+    ) -> bool {
+        let entry = DeregisterOwed {
+            repo: task.repo.clone(),
+            issue: task.issue,
+            review,
+            end,
+            key,
+            record,
+            deferred: false,
+            error: None,
+            tries: 0,
+        };
+        if self.owed.iter().any(|o| o.same_generation(&entry)) {
+            return false;
+        }
+        self.owed.push(entry);
+        save_logged(self.path.as_deref(), &self.owed, "the deregistrations owed");
+        true
+    }
+
+    /// Remove a staged entry when local removal failed and kept the tree on disk.
+    pub fn unstage(&mut self, key: &str, record: Option<&TreeRecord>, end: u64) {
+        let probe = DeregisterOwed {
+            repo: String::new(),
+            issue: 0,
+            review: false,
+            end,
+            key: key.to_string(),
+            record: record.cloned(),
+            deferred: false,
+            error: None,
+            tries: 0,
+        };
+        let before = self.owed.len();
+        self.owed.retain(|o| !o.same_generation(&probe));
+        if self.owed.len() != before {
+            save_logged(self.path.as_deref(), &self.owed, "the deregistrations owed");
+        }
+    }
+
+    /// Mark an owed generation as deferred after local deletion succeeded.
+    pub fn defer(&mut self, entry: &DeregisterOwed, error: &str) {
+        let error = cap_error(error);
+        match self.owed.iter_mut().find(|o| o.same_generation(entry)) {
+            Some(o) => {
+                o.deferred = true;
+                o.error = Some(error);
+                o.tries += 1;
+            }
+            None => {
+                let mut added = entry.clone();
+                added.deferred = true;
+                added.error = Some(error);
+                added.tries = 1;
+                self.owed.push(added);
+            }
+        }
+        save_logged(self.path.as_deref(), &self.owed, "the deregistrations owed");
+    }
+
+    /// Settle one generation after `tree_del_of` succeeds (or confirms it is gone/superseded).
+    pub fn settle(&mut self, entry: &DeregisterOwed) {
+        let before = self.owed.len();
+        self.owed.retain(|o| !o.same_generation(entry));
+        if self.owed.len() != before {
+            save_logged(self.path.as_deref(), &self.owed, "the deregistrations owed");
+        }
+    }
+}
+
+fn load_json<T: DeserializeOwned>(path: &Path, what: &str) -> Vec<T> {
+    match read_json(path) {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), "ignoring {what}: {e}");
+            Vec::new()
+        }
+    }
+}
+
+fn save_logged<T: Serialize>(path: Option<&Path>, items: &[T], what: &str) {
+    if let Some(path) = path
+        && let Err(e) = save_json(path, items)
+    {
+        tracing::warn!("saving {what}: {e}");
+    }
+}
+
+fn save_json<T: Serialize>(path: &Path, items: &[T]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(items)?)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> std::io::Result<Vec<T>> {
     use std::io::Read as _;
     let mut buf = Vec::new();
     std::fs::File::open(path)?
@@ -251,19 +338,49 @@ mod tests {
         assert_eq!(owed[0].expected.as_deref(), Some("codex/q7-first"));
         let mut c = again;
         c.settle(&t, false);
-        assert!(Cleanup::load(p.clone()).is_empty());
-
-        let dereg = Deregister {
-            key: "build-1.w1.demo-7".into(),
-            record: None,
-        };
-        c.owe_deregister(&t, false, 15, dereg.clone(), "registry lock busy");
-        c.settle_removal(&t, false);
-        let reloaded = Cleanup::load(p.clone());
-        assert_eq!(reloaded.list().len(), 1);
-        assert_eq!(reloaded.list()[0].deregister, Some(dereg));
-        let mut c = reloaded;
-        c.settle(&t, false);
         assert!(Cleanup::load(p).is_empty());
+    }
+
+    #[test]
+    fn owed_deregistrations_keep_separate_generations() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("cleanup/w1.deregister.json");
+        let t = TaskKey {
+            repo: "demo".into(),
+            issue: 7,
+        };
+        let rec = |created_at: &str, seq: u64| TreeRecord {
+            host: "build-1".into(),
+            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
+            task: t.clone(),
+            review: false,
+            path: String::new(),
+            branch: None,
+            created_at: created_at.into(),
+            size_bytes: 0,
+            families: Vec::new(),
+            class: None,
+            class_seq: None,
+            seq: Some(seq),
+            handoff_seq: Some(seq),
+            assign_seq: Some(seq),
+            assign_done_seq: None,
+            sequence_start: None,
+        };
+        let mut q = DeregisterQueue::load(p.clone());
+        assert!(q.stage(&t, false, 2, "build-1.w1.demo-7".into(), Some(rec("t1", 1))));
+        let a = q.list()[0].clone();
+        q.defer(&a, "registry lock busy");
+        assert!(q.stage(&t, false, 5, "build-1.w1.demo-7".into(), Some(rec("t2", 3))));
+        let b = q.list()[1].clone();
+        q.defer(&b, "registry lock busy");
+        let reloaded = DeregisterQueue::load(p.clone());
+        assert_eq!(reloaded.list().len(), 2);
+        let mut q = reloaded;
+        q.settle(&b);
+        assert_eq!(q.list().len(), 1);
+        assert_eq!(q.list()[0].record.as_ref().unwrap().seq, Some(1));
+        q.settle(&a);
+        assert!(DeregisterQueue::load(p).is_empty());
     }
 }

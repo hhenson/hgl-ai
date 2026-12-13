@@ -490,6 +490,19 @@ impl Trees {
         self.resume_for_create(dir)?;
         let task_file = dir.join(TASK_FILE);
         if absent(&task_file) {
+            let removing = dir.join(crate::REMOVING_FILE);
+            if !absent(&removing) {
+                let ours = crate::read_task_file(&removing).is_ok_and(|f| {
+                    (f.seat.as_str(), &f.task(), f.review) == (seat.as_str(), task, review)
+                });
+                if !ours {
+                    return Err(TreeError::Invalid(format!(
+                        "{}: {} is not a readable record of this tree; the directory is kept",
+                        dir.display(),
+                        crate::REMOVING_FILE
+                    )));
+                }
+            }
             return Ok(());
         }
         let ours = read_task(dir)

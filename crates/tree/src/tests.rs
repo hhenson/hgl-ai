@@ -4384,3 +4384,28 @@ fn late_wake_salvages_only_its_own_tree_and_preserves_an_intervening_push() {
     assert_eq!(patches.len(), 1);
     assert!(patches[0].contains("private work") && patches[0].contains("scratch"));
 }
+
+#[test]
+fn resumed_removal_refuses_foreign_removing_record() {
+    let e = env();
+    let other = e
+        .trees
+        .create(&seat("w1"), &task(414), &implement("other"))
+        .unwrap();
+    let foreign = read_task(&other.dir).unwrap();
+    let dir = e
+        .trees
+        .layout()
+        .task_dir(&seat("w1"), &task(415), false)
+        .unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = serde_json::to_string_pretty(&foreign).unwrap();
+    std::fs::write(dir.join(REMOVING_FILE), text + "\n").unwrap();
+
+    let err = e.trees.remove(&seat("w1"), &task(415), false).unwrap_err();
+    assert!(
+        err.to_string().contains(REMOVING_FILE),
+        "unexpected error: {err}"
+    );
+    assert!(dir.exists(), "directory with foreign record must be kept");
+}

@@ -27,6 +27,7 @@ async fn a_recreated_tree_keeps_the_class_from_its_record() {
             class_seq,
             seq: None,
             handoff_seq: None,
+            assign_seq: None,
             assign_done_seq: None,
             sequence_start: None,
         };

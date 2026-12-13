@@ -334,6 +334,9 @@ pub struct TreeRecord {
     /// seat, which verdicts go to (PROTO-21). A reused tree takes the later handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_seq: Option<u64>,
+    /// The stream sequence of the newest `assign` admitted to this tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_seq: Option<u64>,
     /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
     /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,6 +374,7 @@ impl TreeRecord {
             }
         }
         self.handoff_seq = self.handoff_seq.max(held.handoff_seq);
+        self.assign_seq = self.assign_seq.max(held.assign_seq);
         self.assign_done_seq = self.assign_done_seq.max(held.assign_done_seq);
         if held.sequence_start.as_ref().map(|s| s.seq) > self.sequence_start.as_ref().map(|s| s.seq)
         {

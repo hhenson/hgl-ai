@@ -285,43 +285,89 @@ impl<B: BusApi> Bridge<B> {
     }
 }
 
-/// Guard holding an in-process registry mutex; notifies waiting seats on drop.
+pub(crate) struct RegistryEntry {
+    pub(crate) mutex: Arc<tokio::sync::Mutex<()>>,
+    released: watch::Sender<u64>,
+}
+
+impl RegistryEntry {
+    fn new() -> Self {
+        Self {
+            mutex: Arc::default(),
+            released: watch::channel(0).0,
+        }
+    }
+}
+
+/// Result of attempting to acquire an in-process registry mutex without blocking.
+pub(crate) enum RegistryTry {
+    Acquired(RegistryGuard),
+    Busy(watch::Receiver<u64>),
+}
+
+/// Guard holding an in-process registry mutex; notifies seats waiting on this key on drop.
 pub struct RegistryGuard {
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     released: watch::Sender<u64>,
+    #[cfg(any(test, feature = "test-util"))]
+    notify: watch::Sender<u64>,
 }
 
 impl Drop for RegistryGuard {
     fn drop(&mut self) {
         self.guard.take();
         self.released.send_modify(|n| *n = n.wrapping_add(1));
+        #[cfg(any(test, feature = "test-util"))]
+        self.notify.send_modify(|n| *n = n.wrapping_add(1));
     }
 }
 
 impl<B: BusApi> Bridge<B> {
-    /// The registry lock of the tree `key` (hgl-ai#58). Locks no one holds or waits for are
+    /// The registry lock of the tree `key` (hgl-ai#58). Entries no one holds or waits for are
     /// dropped here.
-    fn registry_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    fn registry_entry(&self, key: &str) -> Arc<RegistryEntry> {
         let mut reg = lock(&self.registry);
-        reg.retain(|_, m| Arc::strong_count(m) > 1);
-        reg.entry(key.to_string()).or_default().clone()
+        reg.retain(|_, e| Arc::strong_count(&e.mutex) > 1 || e.released.receiver_count() > 0);
+        reg.entry(key.to_string())
+            .or_insert_with(|| Arc::new(RegistryEntry::new()))
+            .clone()
+    }
+
+    fn build_guard(
+        &self,
+        entry: &RegistryEntry,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> RegistryGuard {
+        #[cfg(any(test, feature = "test-util"))]
+        self.registry_notify.send_modify(|n| *n = n.wrapping_add(1));
+        RegistryGuard {
+            guard: Some(guard),
+            released: entry.released.clone(),
+            #[cfg(any(test, feature = "test-util"))]
+            notify: self.registry_notify.clone(),
+        }
     }
 
     pub async fn registry_lock(&self, key: &str) -> RegistryGuard {
-        RegistryGuard {
-            guard: Some(self.registry_mutex(key).lock_owned().await),
-            released: self.registry_released.clone(),
+        let entry = self.registry_entry(key);
+        let guard = entry.mutex.clone().lock_owned().await;
+        self.build_guard(&entry, guard)
+    }
+
+    pub(crate) fn try_registry_lock_or_watch(&self, key: &str) -> RegistryTry {
+        let entry = self.registry_entry(key);
+        let rx = entry.released.subscribe();
+        match entry.mutex.clone().try_lock_owned() {
+            Ok(guard) => RegistryTry::Acquired(self.build_guard(&entry, guard)),
+            Err(_) => RegistryTry::Busy(rx),
         }
     }
 
     pub fn try_registry_lock(&self, key: &str) -> Option<RegistryGuard> {
-        self.registry_mutex(key)
-            .try_lock_owned()
-            .ok()
-            .map(|guard| RegistryGuard {
-                guard: Some(guard),
-                released: self.registry_released.clone(),
-            })
+        match self.try_registry_lock_or_watch(key) {
+            RegistryTry::Acquired(guard) => Some(guard),
+            RegistryTry::Busy(_) => None,
+        }
     }
 
     pub(crate) async fn report(&self, stopped: Option<watch::Receiver<bool>>) {
@@ -339,6 +385,7 @@ pub(crate) fn cleanup_body(
     removed: &[Removed],
     stopped: bool,
     errors: &[String],
+    deferred_deregister: &[String],
     root: &Path,
 ) -> String {
     let mut s = format!(
@@ -387,6 +434,13 @@ pub(crate) fn cleanup_body(
     }
     if !errors.is_empty() {
         let _ = write!(s, "; errors: {}", errors.join("; "));
+    }
+    if !deferred_deregister.is_empty() {
+        let _ = write!(
+            s,
+            "; registry deregistration deferred ({})",
+            deferred_deregister.join("; ")
+        );
     }
     s.push('.');
     s

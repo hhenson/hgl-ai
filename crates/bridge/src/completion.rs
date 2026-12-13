@@ -252,11 +252,11 @@ impl<B: BusApi> Bridge<B> {
         if let Target::Tree { task, review } = &target {
             // A turn of the task after its end is a restart: the tree is its now, not a
             // removal still owed (older notes of the task are moot, so these are later).
-            lock(&seat.cleanup).settle_removal(task, *review);
+            lock(&seat.cleanup).settle(task, *review);
         }
         for t in &set_targets {
             if let Target::Tree { task, review } = t {
-                lock(&seat.cleanup).settle_removal(task, *review);
+                lock(&seat.cleanup).settle(task, *review);
             }
         }
         let create = self.roles.choose_create(creates);
@@ -270,7 +270,7 @@ impl<B: BusApi> Bridge<B> {
                     Some(dir) if !fresh => self
                         .roles
                         .read_task(&dir)
-                        .and_then(|f| f.handoff_seq.max(f.seq))
+                        .and_then(|f| f.effective_seq())
                         .max(create.as_ref().map(|(seq, _)| *seq)),
                     _ => create.as_ref().map(|(seq, _)| *seq),
                 }

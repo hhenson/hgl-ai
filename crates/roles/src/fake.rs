@@ -59,6 +59,24 @@ type NoticeSlotState = (Option<hgl_ai_bus::PendingNotice>, u64);
 /// Simulated `HGL_BUILD` KV revisions per key: `key -> Vec<(revision, bytes)>`.
 type BuildEntries = HashMap<String, Vec<(u64, Vec<u8>)>>;
 
+struct StateWatch(tokio::sync::watch::Sender<u64>);
+
+impl Default for StateWatch {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(0).0)
+    }
+}
+
+impl StateWatch {
+    fn bump(&self) {
+        self.0.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.subscribe()
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
@@ -162,6 +180,8 @@ struct Inner {
     tree_scans: AtomicU64,
     tree_read_down: AtomicBool,
     tree_put_down: AtomicBool,
+    tree_del_failures: Mutex<usize>,
+    tree_del_attempts: AtomicU64,
     state_down: AtomicBool,
     /// Remaining `state_get` failures by key.
     state_get_failures: Mutex<HashMap<String, u64>>,
@@ -199,6 +219,7 @@ struct Inner {
     lease_max_age_ms: AtomicU64,
     /// Sends of these kinds fail, each the given number of times more.
     send_failures: Mutex<HashMap<Kind, u64>>,
+    watch: StateWatch,
 }
 
 #[derive(Clone, Default)]
@@ -812,6 +833,25 @@ impl FakeBus {
         g(&self.0.trees).clone()
     }
 
+    pub fn fail_tree_dels(&self, count: usize) {
+        *g(&self.0.tree_del_failures) = count;
+    }
+
+    pub fn tree_del_attempts(&self) -> u64 {
+        self.0.tree_del_attempts.load(Ordering::SeqCst)
+    }
+
+    pub async fn wait_until(&self, mut pred: impl FnMut() -> bool) {
+        let mut rx = self.0.watch.subscribe();
+        loop {
+            rx.borrow_and_update();
+            if pred() {
+                return;
+            }
+            rx.changed().await.expect("fake bus state watch");
+        }
+    }
+
     /// Hold every `tree_merge` before it reads the record, until [`FakeBus::release_tree_merges`].
     pub fn hold_tree_merges(&self) {
         *g(&self.0.merge_gate) = Some(Arc::new(tokio::sync::Semaphore::new(0)));
@@ -930,6 +970,7 @@ impl Registry for FakeBus {
             return Err(no_responders());
         }
         g(&self.0.trees).insert(rec.key(), rec.clone());
+        self.0.watch.bump();
         Ok(())
     }
     async fn tree_merge(&self, rec: &TreeRecord) -> Result<TreeRecord> {
@@ -939,6 +980,7 @@ impl Registry for FakeBus {
         let gate = g(&self.0.merge_gate).clone();
         if let Some(s) = gate {
             self.0.merges_held.fetch_add(1, Ordering::SeqCst);
+            self.0.watch.bump();
             let _ = s.acquire().await;
             self.0.merges_held.fetch_sub(1, Ordering::SeqCst);
         }
@@ -948,13 +990,32 @@ impl Registry for FakeBus {
             merged.merge_held(held);
         }
         trees.insert(rec.key(), merged.clone());
+        drop(trees);
+        self.0.watch.bump();
         Ok(merged)
     }
     async fn tree_del(&self, key: &str) -> Result<()> {
+        self.0.tree_del_attempts.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut left = g(&self.0.tree_del_failures);
+            if *left > 0 {
+                *left -= 1;
+                return Err(no_responders());
+            }
+        }
         g(&self.0.trees).remove(key);
+        self.0.watch.bump();
         Ok(())
     }
     async fn tree_del_of(&self, rec: &TreeRecord) -> Result<()> {
+        self.0.tree_del_attempts.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut left = g(&self.0.tree_del_failures);
+            if *left > 0 {
+                *left -= 1;
+                return Err(no_responders());
+            }
+        }
         let mut trees = g(&self.0.trees);
         if trees
             .get(&rec.key())
@@ -962,6 +1023,8 @@ impl Registry for FakeBus {
         {
             trees.remove(&rec.key());
         }
+        drop(trees);
+        self.0.watch.bump();
         Ok(())
     }
     async fn trees(&self) -> Result<Vec<TreeRecord>> {
@@ -1363,6 +1426,7 @@ impl BusApi for FakeBus {
             });
         }
         g(&self.0.sent).push(note.clone());
+        self.0.watch.bump();
         Ok(())
     }
     async fn send_receipt(&self, note: &Note) -> Result<hgl_ai_bus::SendReceipt> {
@@ -1378,6 +1442,7 @@ impl BusApi for FakeBus {
             });
         }
         g(&self.0.sent).push(note.clone());
+        self.0.watch.bump();
         let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(hgl_ai_bus::SendReceipt {
             seq,
@@ -1406,6 +1471,7 @@ impl BusApi for FakeBus {
                 seq,
                 id.to_string(),
             ));
+            self.0.watch.bump();
         }
         if let Some(n) = g(&self.0.send_lost_replies)
             .get_mut(&note.kind)
@@ -1602,6 +1668,7 @@ impl BusApi for FakeBus {
         {
             rec.assign_done_seq = rec.assign_done_seq.max(Some(seq));
         }
+        self.0.watch.bump();
         Ok(())
     }
     async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
@@ -1615,6 +1682,8 @@ impl BusApi for FakeBus {
             .entry(format!("{}.assign", ended_key(seat, task)))
             .or_insert(seq);
         *v = (*v).max(seq);
+        drop(e);
+        self.0.watch.bump();
         Ok(())
     }
     async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
@@ -1631,6 +1700,8 @@ impl BusApi for FakeBus {
         let mut e = g(&self.0.ended);
         let v = e.entry(ended_key(seat, task)).or_insert(seq);
         *v = (*v).max(seq);
+        drop(e);
+        self.0.watch.bump();
         Ok(())
     }
 }
@@ -1765,6 +1836,7 @@ pub struct FakeDelivery {
 impl FakeDelivery {
     fn record(&self, e: Ev) {
         g(&self.bus.0.events).push((self.seq, e));
+        self.bus.0.watch.bump();
     }
 }
 
