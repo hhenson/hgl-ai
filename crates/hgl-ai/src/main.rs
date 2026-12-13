@@ -1,11 +1,14 @@
 //! The `hgl-ai` command line (docs/design.md §2). Each command group lives in
 //! `cmd/<group>.rs` with its own arguments; this file only dispatches.
 
+// Let libtest capture diagnostics. Direct stdout writes can split result lines.
+#[cfg(not(test))]
 #[macro_use]
 extern crate hgl_ai_output;
 
 mod cmd;
 
+#[cfg(feature = "integration-tests")]
 use std::io::{self, Write as _};
 
 use clap::{Parser, Subcommand};

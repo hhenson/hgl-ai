@@ -1,37 +1,52 @@
 use std::collections::BTreeMap;
+#[cfg(feature = "integration-tests")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "integration-tests")]
 use std::process::Command;
 use std::sync::Mutex;
 
+#[cfg(feature = "integration-tests")]
 use chrono::{DateTime, TimeZone, Utc};
 use hgl_ai_config::{
-    CommitIdentity, Config, Forge, ForgeProfile, ForgeProvider, ForgeRepoOverride, Pin,
-    ReleaseConfig, ReleaseRepoConfig,
+    CommitIdentity, Config, Forge, ForgeProfile, ForgeProvider, ForgeRepoOverride, ReleaseConfig,
+    ReleaseRepoConfig,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::git::{GitAuth, GitEndpoint};
+use super::git::GitAuth;
+#[cfg(feature = "integration-tests")]
+use super::git::GitEndpoint;
 #[cfg(feature = "integration-tests")]
 use super::port::LocalGitProvider;
+#[cfg(feature = "integration-tests")]
+use super::port::{BoxFuture, MergedPullRequest, extract_closed_issues, extract_pr_number};
 use super::port::{
-    BoxFuture, ForgejoProvider, GithubProvider, IssueRef, MergeCommitHint, MergedPullRequest,
-    ReleaseForgePort, extract_closed_issues, extract_pr_number, providers_from_settings,
+    ForgejoProvider, GithubProvider, IssueRef, MergeCommitHint, ReleaseForgePort,
+    providers_from_settings,
 };
 #[cfg(feature = "integration-tests")]
 use super::store::BusReleaseStore;
-use super::store::{BumpBinding, IntakeRecord, MemoryReleaseStore, ReleaseStore};
+#[cfg(feature = "integration-tests")]
+use super::store::{BumpBinding, IntakeRecord};
+use super::store::{MemoryReleaseStore, ReleaseStore};
+#[cfg(feature = "integration-tests")]
 use super::{
     ConfirmedRelease, History, Manifest, PrepareOpts, ReleaseBackRecord, clean_title,
     ensure_baseline, plan_dry_run, prepare_release, write_baseline,
 };
+#[cfg(feature = "integration-tests")]
+use crate::Result;
+use crate::Settings;
 use crate::exec::fake::FakeGh;
-use crate::{Result, Settings};
+#[cfg(feature = "integration-tests")]
+use hgl_ai_config::Pin;
 
 mod live_scratch;
 mod promote;
 mod public;
 
+#[cfg(feature = "integration-tests")]
 fn fixed_time() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap()
 }
@@ -44,12 +59,14 @@ fn test_identity() -> CommitIdentity {
 }
 
 /// Local bare + working Git fixture for building fork and public histories.
+#[cfg(feature = "integration-tests")]
 struct GitFixture {
     _root: tempfile::TempDir,
     bare: PathBuf,
     work: PathBuf,
 }
 
+#[cfg(feature = "integration-tests")]
 impl GitFixture {
     fn new(name: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -224,6 +241,7 @@ impl GitFixture {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
@@ -302,6 +320,7 @@ async fn evicted_release_revision_follows_only_in_tree_release_links_at_base() {
 }
 
 /// Scripted `ReleaseForgePort` backed by local bare repositories and an in-memory PR table.
+#[cfg(feature = "integration-tests")]
 struct ScriptedPort {
     version_blocked: Mutex<bool>,
     closed_version: Mutex<Option<(u64, String, String)>>,
@@ -310,6 +329,7 @@ struct ScriptedPort {
     strict_prs: bool,
 }
 
+#[cfg(feature = "integration-tests")]
 impl ScriptedPort {
     fn new(urls: impl IntoIterator<Item = (&'static str, String)>) -> Self {
         Self {
@@ -334,6 +354,7 @@ impl ScriptedPort {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 impl ReleaseForgePort for ScriptedPort {
     fn check_version_blockers<'a>(&'a self, _repo: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
@@ -401,6 +422,7 @@ impl ReleaseForgePort for ScriptedPort {
 
 /// Simulate cut-over step 3 (§12.8): seed `public` from `fork`, record baseline `B`, and set
 /// fork's `refs/heads/public` to `B`.
+#[cfg(feature = "integration-tests")]
 fn seed_cutover_baseline(
     repo: &str,
     fork: &GitFixture,
@@ -416,6 +438,7 @@ fn seed_cutover_baseline(
 
 /// Simulate confirming a prepared release onto the local bare `public` repository, moving fork
 /// `refs/heads/public` to `R` (§12.6 step 7), and updating the hub store.
+#[cfg(feature = "integration-tests")]
 async fn confirm_on_public(
     prepared: &super::PreparedRelease,
     fork: &GitFixture,
@@ -448,6 +471,7 @@ async fn confirm_on_public(
 }
 
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn full_squash_full_trees_reachability_and_conflict_free() {
     let fork = GitFixture::new("alpha-fork");
     let public = GitFixture::new("alpha-public");
@@ -580,6 +604,7 @@ async fn full_squash_full_trees_reachability_and_conflict_free() {
 }
 
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn two_attempts_same_parents_tree_and_manifest_have_different_commits() {
     let fork = GitFixture::new("beta-fork");
     let public = GitFixture::new("beta-public");
@@ -638,6 +663,7 @@ async fn two_attempts_same_parents_tree_and_manifest_have_different_commits() {
 }
 
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn squash_then_next_release_and_record_removal_use_fork_commit_trailer() {
     let fork = GitFixture::new("gamma-fork");
     let public = GitFixture::new("gamma-public");
@@ -808,6 +834,7 @@ async fn squash_then_next_release_and_record_removal_use_fork_commit_trailer() {
 /// - Downstream pinned to commit omitted by earlier squash -> downstream release is REFUSED
 ///   until a full release of dependency AT THE SAME FORK TIP repairs reachability (Finding 8).
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn pins_downstream_public_vs_unreleased_and_same_tip_full_repair() {
     let dep_fork = GitFixture::new("dep-fork");
     let dep_pub = GitFixture::new("dep-public");
@@ -993,6 +1020,7 @@ async fn pins_downstream_public_vs_unreleased_and_same_tip_full_repair() {
 /// Finding 1: incomplete pin inventories (downstream with no fork main, inline comment in
 /// `.gitmodules`, or gitlink missing `.gitmodules` entry) MUST be enforced / refused.
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn incomplete_pin_inventory_and_gitmodules_inline_comment_enforced() {
     let dep_fork = GitFixture::new("dep1-fork");
     let dep_pub = GitFixture::new("dep1-pub");
@@ -1084,6 +1112,7 @@ async fn incomplete_pin_inventory_and_gitmodules_inline_comment_enforced() {
 /// Finding 3 + FORGE-17: bound version commit stays bound even when an unconfirmed candidate
 /// `release_commit` is recorded in `HGL_BUILD/bump.<repo>`.
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     let fork = GitFixture::new("delta-fork");
     let public = GitFixture::new("delta-public");
@@ -1219,6 +1248,7 @@ async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
 /// `Fixes #77` DO; `[skip ci]`, `skip-checks:`, forged trailers, and bare `#999` in titles
 /// are cleaned.
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn cross_repo_fixes_and_title_sanitization() {
     assert_eq!(clean_title("Fix parser [skip ci]"), "Fix parser");
     assert_eq!(clean_title("[CI SKIP] Add tests [no ci]"), "Add tests");
@@ -1843,6 +1873,7 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
 /// unrecognized `.gitmodules` mirror URL is classified as external, and conflicting fleet
 /// pin metadata MUST refuse in both releasing and downstream inventories.
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn wrapper_pin_beats_unknown_mirror_url_and_refuses_conflicts() {
     let dep_fork = GitFixture::new("r2-dep-fork");
     let dep_pub = GitFixture::new("r2-dep-pub");
@@ -1958,6 +1989,7 @@ async fn wrapper_pin_beats_unknown_mirror_url_and_refuses_conflicts() {
 /// owner and repository before joining to local intake; foreign `elsewhere/alpha#77` must never
 /// emit public `Fixes #501` for `acme/alpha`.
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn qualified_owner_issue_refs_require_matching_owner_before_intake_join() {
     let parsed = extract_closed_issues(
         "alpha",
@@ -2468,6 +2500,7 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
 /// - Row 4: conflicting `public` alerts and overwrites neither record nor `public`.
 /// - Row 1: confirmed release never reads archive (even when archive path is gone).
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn baseline_table_empty_scratch_legacy_archive_and_conflicts() {
     let fork = GitFixture::new("base-fork");
     let public = GitFixture::new("base-public");
@@ -2714,6 +2747,7 @@ async fn baseline_table_empty_scratch_legacy_archive_and_conflicts() {
 ///   - With `Fork-Commit` trailer: rebuilds confirmed release (checking tree & ancestry) without archive.
 ///   - Without trailer: takes B & P from `public` without archive.
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn baseline_contention_second_cutover_and_restore_cases() {
     use std::sync::Arc;
 
@@ -3518,6 +3552,7 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
 /// - At a third value X (`!= G && != B`), `write_baseline`, `ensure_baseline`, and `plan_dry_run`
 ///   each alert and preserve X and the record.
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn second_cutover_resumes_after_blocked_public_ref_and_rejects_unrelated_move() {
     use std::sync::Arc;
 
@@ -3799,6 +3834,7 @@ async fn second_cutover_resumes_after_blocked_public_ref_and_rejects_unrelated_m
 /// parent layouts — 1 parent (`squash`) or 2 parents with trailer second (`full`) — and refuse
 /// 0-parent (parentless), mismatched 2-parent, or 3-parent commits leaving the record empty.
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn restore_rejects_invalid_release_parent_layouts_and_accepts_valid_squash_and_full() {
     let fork = GitFixture::new("parent-fork");
     let c0 = fork.commit_file("a.txt", "0\n", "init");
@@ -4001,6 +4037,7 @@ async fn restore_rejects_invalid_release_parent_layouts_and_accepts_valid_squash
 ///   without another release) and the first new release's manifest starts at `R1`, excluding `R1`
 ///   and Epoch 1's PRs.
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn lost_record_at_old_full_release_vs_genuine_current_epoch_release() {
     let fork1 = GitFixture::new("epoch1-fork");
     let public = GitFixture::new("epoch-pub");
@@ -4359,6 +4396,7 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
 /// and `Fork-Commit: P` (while `History::Full` refuses duplicate parents `[P, P]`).
 /// Losing the record after publishing `R` MUST restore `ConfirmedRelease { R, P, History::Squash }`.
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn squash_after_fast_forward_to_full_release_round_trips_through_restore() {
     let fork = GitFixture::new("ff-squash-fork");
     let public = GitFixture::new("ff-squash-pub");
@@ -6103,6 +6141,7 @@ async fn virtual_lease_clock_waits_for_slow_holder_and_times_out_when_lease_cloc
 /// acquisition while advancing virtual lease time up to (but under) `LEASE_WAIT_TIMEOUT`, then
 /// letting it finish and release so the waiting caller succeeds cleanly (hgl-ai#1281).
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn lease_contention_survives_slow_active_holder_in_baseline_and_cutover() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

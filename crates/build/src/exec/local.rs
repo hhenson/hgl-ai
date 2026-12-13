@@ -2458,6 +2458,7 @@ mod tests {
     /// `worktrees` directory under the add. The cleanup prunes a clone only under its lock,
     /// and skips one a checkout holds.
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn a_cleanup_prunes_no_clone_a_checkout_holds() {
         let fixture = tempfile::tempdir().unwrap();
         let local = Local::new(
@@ -2563,6 +2564,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn confined_steps_drop_credentials_and_preserve_explicit_environment() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();

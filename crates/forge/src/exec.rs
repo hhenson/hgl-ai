@@ -17,11 +17,11 @@ pub mod actions;
 mod conditional;
 pub use conditional::Etags;
 mod controller_merge;
-pub use controller_merge::{LandingWrite, MergeRequest};
 #[cfg(any(test, feature = "test-util"))]
-pub use controller_merge::{
-    submit_under as submit_landing_under, test_fixture as test_merge_fixture,
-};
+pub use controller_merge::submit_under as submit_landing_under;
+#[cfg(feature = "test-util")]
+pub use controller_merge::test_fixture as test_merge_fixture;
+pub use controller_merge::{LandingWrite, MergeRequest};
 
 /// A conditional update of one branch of a repository's remote ([`Gh::update_branch_if`]).
 #[derive(Debug, Clone, Copy)]

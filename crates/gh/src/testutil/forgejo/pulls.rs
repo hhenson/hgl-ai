@@ -17,7 +17,7 @@ pub(crate) struct Pull {
 
 impl Repo {
     pub fn pull(&mut self, n: u64, head: &str) -> &mut Pull {
-        if self.local.is_none() {
+        if !self.has_local() {
             self.parents
                 .entry(head.into())
                 .or_insert_with(|| vec![self.main.clone()]);
@@ -78,6 +78,7 @@ impl Repo {
     }
 
     pub(super) fn head(&self, n: u64) -> String {
+        #[cfg(feature = "integration-tests")]
         if let Some(r) = &self.local {
             return r.head(n);
         }
@@ -105,7 +106,7 @@ impl Repo {
                 .filter_map(|f| f[field].as_u64())
                 .sum::<u64>()
         };
-        let web = if self.local.is_some() {
+        let web = if self.has_local() {
             "https://forge.example.test/forge"
         } else {
             FORGEJO_API.trim_end_matches("/api/v1")
@@ -118,7 +119,7 @@ impl Repo {
             "html_url": format!("{web}/{}/pulls/{n}", self.full),
             "head": {"ref": branch, "sha": head, "repo": {"full_name": p.head_repo.as_ref().unwrap_or(&self.full)}},
             "base": {"ref": "main", "sha": base, "repo": {"full_name": self.full}},
-            "labels": self.issue_labels(n), "user": {"login": p.author.as_deref().unwrap_or(if self.local.is_some() {"hgl-bot"} else {"octo"})},
+            "labels": self.issue_labels(n), "user": {"login": p.author.as_deref().unwrap_or(if self.has_local() {"hgl-bot"} else {"octo"})},
             "changed_files": p.files.len(), "additions": stats("additions"), "deletions": stats("deletions"),
             "merged_at": merged.as_ref().map(|_| "2026-12-04T10:00:00Z"),
             "merge_base": self.merge_base(&base, &head),
@@ -155,6 +156,7 @@ impl Repo {
             (Method::Get, [name]) if name.ends_with(".diff") => Reply::new(200, &p.diff),
             (Method::Get, [_]) => ok(self.pull_json(n)),
             (Method::Get, [_, "files"]) => self.page(req, p.files.clone()),
+            #[cfg(feature = "integration-tests")]
             (Method::Post, [_, "merge"]) => {
                 let body = req.body.unwrap();
                 assert_eq!(body["Do"], "manually-merged");
@@ -197,6 +199,7 @@ impl Repo {
 }
 
 impl Fake {
+    #[cfg(feature = "integration-tests")]
     pub fn merged(&self, n: u64) -> Option<String> {
         self.state().pulls[&n].merged.clone()
     }

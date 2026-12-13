@@ -1263,6 +1263,7 @@ fallback = [{ runtime = "codex", tier = "fast" }]
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn checks_running_uids_admin_owner_home_and_leftover_agents() {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::MacOs);

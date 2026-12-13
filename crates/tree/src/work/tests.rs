@@ -5,7 +5,9 @@
 //! `<root>/ancestry-off` fails the next `merge-base` once.
 //! `<root>/at-<arg>` runs once before the step's next git with that argument.
 
+#[cfg(feature = "integration-tests")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "integration-tests")]
 use std::sync::{Arc, Barrier};
 
 /// hgl-ai#907: the private index a step stages into keeps the index's timestamp. Git
@@ -24,9 +26,12 @@ fn a_staged_copy_keeps_the_index_timestamp() {
 }
 
 use super::*;
+#[cfg(feature = "integration-tests")]
 use crate::testing::{commit, git, remote};
+#[cfg(feature = "integration-tests")]
 use crate::{Create, Layout, Seat, TaskKey, Trees};
 
+#[cfg(feature = "integration-tests")]
 struct Env {
     _dir: tempfile::TempDir,
     git: crate::Git,
@@ -38,6 +43,7 @@ struct Env {
     file: TaskFile,
 }
 
+#[cfg(feature = "integration-tests")]
 fn rules() -> Rules {
     let cfg = hgl_ai_config::Config::new("build-1");
     let mut r = Rules::new(&cfg).unwrap();
@@ -45,6 +51,7 @@ fn rules() -> Rules {
     r
 }
 
+#[cfg(feature = "integration-tests")]
 fn stamp() -> Stamp {
     Stamp {
         seat: "w1".into(),
@@ -54,6 +61,7 @@ fn stamp() -> Stamp {
 }
 
 /// A task tree of `demo#7` on a new branch, its turn stamped.
+#[cfg(feature = "integration-tests")]
 fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -142,6 +150,7 @@ exec git "$@"
     }
 }
 
+#[cfg(feature = "integration-tests")]
 impl Env {
     fn src(&self) -> PathBuf {
         self.dir.join("src")
@@ -202,6 +211,7 @@ impl Env {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn turn_end_commits_what_is_left_as_wip_and_pushes() {
     let e = env();
@@ -228,6 +238,7 @@ fn turn_end_commits_what_is_left_as_wip_and_pushes() {
     assert_eq!(e.pushes(), 1);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_checkpoint_needs_a_message_and_stamps_its_own_trailers() {
     let e = env();
@@ -250,6 +261,7 @@ fn a_checkpoint_needs_a_message_and_stamps_its_own_trailers() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn hygiene_and_size_hits_are_refused_by_line_and_the_index_is_left_as_it_was() {
     let e = env();
@@ -293,6 +305,7 @@ fn hygiene_and_size_hits_are_refused_by_line_and_the_index_is_left_as_it_was() {
     assert_eq!(e.pushes(), 1);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn many_hits_are_bounded_and_escaped() {
     let e = env();
@@ -309,6 +322,7 @@ fn many_hits_are_bounded_and_escaped() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn unresolved_conflicts_and_their_markers_are_refused() {
     let e = env();
@@ -355,6 +369,7 @@ fn unresolved_conflicts_and_their_markers_are_refused() {
     assert_eq!(e.pushes(), pushed + 1);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_detached_head_another_branch_or_an_operation_in_progress_is_blocked() {
     let e = env();
@@ -387,6 +402,7 @@ fn a_detached_head_another_branch_or_an_operation_in_progress_is_blocked() {
     assert_eq!(e.origin(), None);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn the_agents_own_commits_are_adopted_and_its_own_push_is_not_repeated() {
     let e = env();
@@ -413,6 +429,7 @@ fn the_agents_own_commits_are_adopted_and_its_own_push_is_not_repeated() {
 }
 
 /// PC-10: a bridge stopped between its commit and its push finishes once.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_step_stopped_between_commit_and_push_pushes_once() {
     let e = env();
@@ -444,6 +461,7 @@ fn a_step_stopped_between_commit_and_push_pushes_once() {
 }
 
 /// PC-11: two checkpoints at once make one commit and one push.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn two_checkpoints_race_to_one_commit_and_one_push() {
     let e = Arc::new(env());
@@ -477,6 +495,7 @@ fn two_checkpoints_race_to_one_commit_and_one_push() {
     assert_eq!(e.origin().as_deref(), Some(done[0].head.as_str()));
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_refused_push_keeps_the_commit_local_and_names_both_commits() {
     let e = env();
@@ -519,6 +538,7 @@ fn a_refused_push_keeps_the_commit_local_and_names_both_commits() {
     assert_eq!(e.status(), "", "the commit was made");
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn rewritten_history_is_blocked_and_never_forced() {
     let e = env();
@@ -539,6 +559,7 @@ fn rewritten_history_is_blocked_and_never_forced() {
     assert_eq!(e.pushes(), 1);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn no_stamp_no_commit() {
     let e = env();
@@ -551,6 +572,7 @@ fn no_stamp_no_commit() {
     assert_eq!(e.pushes(), 0);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn status_reports_branch_heads_and_changed_files() {
     let e = env();
@@ -580,6 +602,7 @@ fn added_lines_are_numbered_in_the_new_file() {
     assert_eq!(got, ["0:1:new", "0:2:++x", "0:7:seven", "1:1:b1"]);
 }
 
+#[cfg(feature = "integration-tests")]
 impl Env {
     fn flag(&self, name: &str, on: bool) {
         let p = self.root.join(name);
@@ -599,6 +622,7 @@ impl Env {
 }
 
 /// Review 14993 P1: an owed commit is never replaced by one that lacks it.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_owed_commit_is_never_replaced_by_one_lacking_it() {
     let e = env();
@@ -641,6 +665,7 @@ fn an_owed_commit_is_never_replaced_by_one_lacking_it() {
 }
 
 /// Review 14993 P1: the debt is written before origin is read.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_unreachable_origin_leaves_the_new_commit_owed() {
     let e = env();
@@ -663,6 +688,7 @@ fn an_unreachable_origin_leaves_the_new_commit_owed() {
 }
 
 /// Review 14993 P1: a rewind past a pushed commit is blocked before anything is staged.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_rewind_past_a_pushed_commit_is_blocked_before_staging() {
     let e = env();
@@ -690,6 +716,7 @@ fn a_rewind_past_a_pushed_commit_is_blocked_before_staging() {
 
 /// Review 14993 P2: the tree's own index is not changed by a refusal, and a copy left by a
 /// step stopped after staging is not the index.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn the_trees_own_index_is_untouched_by_a_refusal_or_a_stopped_step() {
     let e = env();
@@ -714,6 +741,7 @@ fn the_trees_own_index_is_untouched_by_a_refusal_or_a_stopped_step() {
 }
 
 /// Review 14993 P2: markers of a path's own `conflict-marker-size`.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn conflict_markers_of_a_configured_size_are_refused() {
     let e = env();
@@ -752,6 +780,7 @@ fn conflict_markers_of_a_configured_size_are_refused() {
 }
 
 /// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn no_hook_runs_in_a_step() {
     use std::os::unix::fs::PermissionsExt;
@@ -792,6 +821,7 @@ fn no_hook_runs_in_a_step() {
     assert!(ran.exists());
 }
 
+#[cfg(feature = "integration-tests")]
 impl Env {
     /// A step stopped at `until`, as a bridge killed there would be.
     ///
@@ -825,6 +855,7 @@ impl Env {
 
 /// Review 15402 P1: killed after the branch moved and before the debt was written, then
 /// rewound: the commit is still owed, and the rewind is refused.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_commit_killed_before_its_record_stays_owed_after_a_rewind() {
     let e = env();
@@ -862,6 +893,7 @@ fn a_commit_killed_before_its_record_stays_owed_after_a_rewind() {
 
 /// Review 15402 P2: killed after the branch moved and before the index was replaced: the
 /// retry, with nothing new, finishes the index and pushes the commit once.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_commit_killed_before_its_index_is_finished_by_the_retry() {
     let e = env();
@@ -884,6 +916,7 @@ fn a_commit_killed_before_its_index_is_finished_by_the_retry() {
 
 /// Killed after the journal and before the branch moved: never applied, so the retry
 /// commits the same changes and pushes once.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_commit_killed_before_the_branch_moved_is_made_again() {
     let e = env();
@@ -906,6 +939,7 @@ fn a_commit_killed_before_the_branch_moved_is_made_again() {
 
 /// Review 15638 P1: rewound to the parent with the commit's changes still in the tree (and
 /// no reflog): the exact commit is applied again and reaches origin, the new work on it.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_rewind_keeping_the_commits_changes_applies_the_exact_commit() {
     let e = env();
@@ -930,6 +964,7 @@ fn a_rewind_keeping_the_commits_changes_applies_the_exact_commit() {
 /// Review 15638 P1: stopped after the index was replaced and before the debt was written,
 /// then a merge of the user's own conflicts: the retry leaves that merge and its unmerged
 /// index, refuses, and owes the commit; no markers are committed or pushed.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_users_merge_after_a_stopped_step_is_left_alone() {
     let e = env();
@@ -979,6 +1014,7 @@ fn a_users_merge_after_a_stopped_step_is_left_alone() {
 }
 
 /// Review 15638 P2: a tracked file turned into a symlink (two patch sections, one path).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_file_turned_into_a_symlink_is_committed() {
     let e = env();
@@ -995,6 +1031,7 @@ fn a_file_turned_into_a_symlink_is_committed() {
 
 /// Review 15402 P1: a HEAD moved by another process mid-step neither replaces the debt nor
 /// is pushed: the step pushes the exact head it checked, or commits nothing.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_head_moved_mid_step_is_never_the_one_recorded_or_pushed() {
     let e = env();
@@ -1032,6 +1069,7 @@ fn a_head_moved_mid_step_is_never_the_one_recorded_or_pushed() {
 
 /// Review 15402 P2: a staging-index lock left by a killed `git add` is recovered; one a
 /// running process holds is not taken.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_stale_staging_index_lock_is_recovered() {
     // Review 15895 P2: private index files and locks a stopped step left, even one still
@@ -1059,6 +1097,7 @@ fn a_stale_staging_index_lock_is_recovered() {
 }
 
 /// Review 15402 P2: the marker size of a path with a space (its patch header ends in a tab).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn marker_sizes_follow_the_exact_path() {
     let e = env();
@@ -1093,6 +1132,7 @@ fn marker_sizes_follow_the_exact_path() {
 }
 
 /// Review 15402 P2: no step invokes a configured file monitor.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn no_file_monitor_runs_in_a_step() {
     use std::os::unix::fs::PermissionsExt;
@@ -1119,6 +1159,7 @@ fn no_file_monitor_runs_in_a_step() {
     assert!(ran.exists());
 }
 
+#[cfg(feature = "integration-tests")]
 impl Env {
     fn owed_ref(&self) -> Option<String> {
         let r = format!("{OWED_REF}/{}", self.file.local().unwrap());
@@ -1132,6 +1173,7 @@ impl Env {
 
 /// Review 15787 P1: an ancestry lookup that fails during recovery keeps the journal and
 /// the debt, and the journaled commit stays reachable; the next step pushes it.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_failed_ancestry_lookup_keeps_the_journal_and_the_debt() {
     let e = env();
@@ -1162,6 +1204,7 @@ fn a_failed_ancestry_lookup_keeps_the_journal_and_the_debt() {
 }
 
 /// Review 15787 P1: a rewound journaled commit survives `gc --prune=now` while owed.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_owed_commit_stays_reachable_after_a_rewind() {
     let e = env();
@@ -1190,6 +1233,7 @@ fn an_owed_commit_stays_reachable_after_a_rewind() {
 
 /// Review 15787 P1: the same side merged again, unresolved, after a stopped merge commit:
 /// recovery neither moves HEAD nor quits that merge nor touches its index.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_repeated_merge_of_the_same_side_is_left_alone() {
     let e = env();
@@ -1239,6 +1283,7 @@ fn a_repeated_merge_of_the_same_side_is_left_alone() {
 
 /// Review 15787 P1: the index is replaced only under git's own `index.lock`, in both
 /// installation paths; staging that holds the lock is never overwritten.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn the_index_is_installed_only_under_its_lock() {
     let e = env();
@@ -1290,6 +1335,7 @@ fn the_index_is_installed_only_under_its_lock() {
 /// Review 15895 P1: the journal stays through the final ancestry check: when that check
 /// fails after the commit is installed, the commit stays journaled and pinned, and survives
 /// a rewind and `gc --prune=now` until it is the recorded debt.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn the_journal_stays_through_the_final_ancestry_check() {
     let e = env();
@@ -1337,6 +1383,7 @@ fn the_journal_stays_through_the_final_ancestry_check() {
 
 /// Review 15895 P1: the head a step adopts is pinned as it is read: a rewind and a gc
 /// during the step cannot prune it before it is owed and pushed.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_adopted_commit_is_pinned_as_it_is_read() {
     let e = env();
@@ -1354,6 +1401,7 @@ fn an_adopted_commit_is_pinned_as_it_is_read() {
 /// Review 15895 P1: a merge started while a recovery holds the index (here, during its
 /// check that the tree holds the commit) cannot begin, so the replay and its cleanup do not
 /// race it.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_merge_cannot_start_while_a_recovery_holds_the_index() {
     let e = env();
@@ -1397,6 +1445,7 @@ fn a_merge_cannot_start_while_a_recovery_holds_the_index() {
 }
 
 /// Review 15787 P2: a submodule update under `diff.submodule=log`.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_submodule_update_is_committed_whatever_diff_submodule_says() {
     let e = env();
@@ -1421,6 +1470,7 @@ fn a_submodule_update_is_committed_whatever_diff_submodule_says() {
 
 /// Review 15787 P1: a stopped merge commit whose conflict the user re-creates under the
 /// same `MERGE_HEAD` (`checkout -m`): recovery does not quit that merge or touch its index.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_conflict_recreated_under_the_same_merge_is_left_alone() {
     let e = env();
@@ -1466,6 +1516,7 @@ fn a_conflict_recreated_under_the_same_merge_is_left_alone() {
     assert_eq!(e.record().pending.as_deref(), Some(made.as_str()));
 }
 
+#[cfg(feature = "integration-tests")]
 impl Env {
     /// Run `script` once before the step's next git with `arg`.
     fn at(&self, arg: &str, script: &str) {
@@ -1489,6 +1540,7 @@ impl Env {
 /// Review 16151/16264 P1: a checkout switch tried while the step reads its head and stages
 /// cannot run (the step holds `index.lock` and `HEAD.lock`): the task branch's own tip and
 /// tree are the ones committed and pushed.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_switched_checkout_lends_neither_its_commit_nor_its_changes() {
     let e = env();
@@ -1530,6 +1582,7 @@ fn a_switched_checkout_lends_neither_its_commit_nor_its_changes() {
 /// compare-and-set: HEAD switched there (at the same commit) fails the step with the
 /// journal kept and the other branch's index untouched; back on the task branch, the next
 /// step finishes the commit.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_same_commit_switch_keeps_the_commit_out_of_the_other_index() {
     let e = env();
@@ -1572,6 +1625,7 @@ fn a_same_commit_switch_keeps_the_commit_out_of_the_other_index() {
 
 /// Review 16151/16264 P1: a switch tried while recovery holds the checkout cannot run;
 /// recovery finishes the journaled commit on the task branch.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn recovery_keeps_the_index_of_a_switched_checkout() {
     let e = env();
@@ -1589,6 +1643,7 @@ fn recovery_keeps_the_index_of_a_switched_checkout() {
 
 /// Review 16151/16264 P1: a merge abort tried while the step stages cannot run, and a merge
 /// state that disappears in the branch move's window (not by git) leaves the index as it is.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_aborted_merge_is_not_committed() {
     let e = env();
@@ -1639,6 +1694,7 @@ fn an_aborted_merge_is_not_committed() {
 
 /// Review 16151 P2: a step killed holding its own `index.lock` (here, before installing the
 /// index) leaves that lock; the next step recovers it, and the commit is finished once.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_steps_own_abandoned_index_lock_is_recovered() {
     let e = env();
@@ -1680,6 +1736,7 @@ fn a_steps_own_abandoned_index_lock_is_recovered() {
 /// Review 16151 P2: a merge made with `--autostash`: the commit's cleanup keeps the stashed
 /// edit (in the stash list, as `git merge --quit` keeps it), and a later autostashing merge
 /// runs.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_merge_autostash_is_kept_in_the_stash_list() {
     let e = env();
@@ -1731,6 +1788,7 @@ fn a_merge_autostash_is_kept_in_the_stash_list() {
 
 /// Review 16151 P2: recovery keeps the journal until every ancestry lookup the record needs
 /// (against the owed and the pushed commit) succeeds.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn recovery_keeps_the_journal_until_its_ancestry_lookups_succeed() {
     let e = env();
@@ -1748,6 +1806,7 @@ fn recovery_keeps_the_journal_until_its_ancestry_lookups_succeed() {
     assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
 }
 
+#[cfg(feature = "integration-tests")]
 impl Env {
     /// A script that runs `cmd` as a user would and records its exit code in `<name>` and
     /// its stderr in `<name>.err`; and the check that it failed on one of git's locks.
@@ -1775,6 +1834,7 @@ impl Env {
 /// Review 16438 P1: a checkout already past its index write when the step starts (its
 /// worktree and index are the other branch's; it is about to move HEAD) finishes while the
 /// step stages: the step sees HEAD left the task branch and writes nothing.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_checkout_in_flight_leaves_nothing_on_the_task_branch() {
     let e = env();
@@ -1804,6 +1864,7 @@ fn a_checkout_in_flight_leaves_nothing_on_the_task_branch() {
 /// Review 16438 P1: an abort already past its index reset when the step starts (the merge's
 /// changes gone from the tree, `MERGE_HEAD` not yet removed) finishes while the step stages:
 /// the step sees the merge state changed and publishes no merge.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_abort_in_flight_publishes_no_merge() {
     let e = env();
@@ -1848,6 +1909,7 @@ fn an_abort_in_flight_publishes_no_merge() {
     assert_eq!(e.pushes(), pushed);
 }
 
+#[cfg(feature = "integration-tests")]
 impl Env {
     /// The task branch's ref lock in the clone, as a git holding it would leave it.
     fn branch_ref_lock(&self) -> PathBuf {
@@ -1863,6 +1925,7 @@ impl Env {
 /// Review 16438 P2: the branch's ref locked for a moment by another git when a step moves
 /// it, from a replay or freshly: the journal is kept and the next step applies the exact
 /// commit.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_ref_lock_in_the_move_keeps_the_journal() {
     let e = env();
@@ -1904,6 +1967,7 @@ fn a_ref_lock_in_the_move_keeps_the_journal() {
 
 /// Review 16438 P2: a dead step's locks are reclaimed under `work.lock` at both entry
 /// paths: a step that returns early (HEAD off the branch), and the turn start's refresh.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_dead_steps_locks_are_reclaimed_at_both_entries() {
     let e = env();
@@ -1946,8 +2010,10 @@ fn a_dead_steps_locks_are_reclaimed_at_both_entries() {
 
 /// A git process running in the checkout until [`Writer::finish`]: a checkout or abort
 /// paused past its index write, as a still-active writer.
+#[cfg(feature = "integration-tests")]
 struct Writer(std::process::Child);
 
+#[cfg(feature = "integration-tests")]
 impl Writer {
     fn start(e: &Env) -> Writer {
         Writer(
@@ -1966,6 +2032,7 @@ impl Writer {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 impl Drop for Writer {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -1976,6 +2043,7 @@ impl Drop for Writer {
 /// Review 16601 P1: a checkout still running through the whole step (index and worktree
 /// already the other branch's, HEAD not moved yet): the step publishes nothing and is
 /// deferred; after the writer finishes, the remote has nothing of the other branch.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_checkout_still_running_through_the_step_is_deferred() {
     let e = env();
@@ -2018,6 +2086,7 @@ fn a_checkout_still_running_through_the_step_is_deferred() {
 /// Review 16601 P1: an abort still running through the whole step (the merge's changes
 /// already gone, `MERGE_HEAD` not yet dropped): the step publishes no merge and is
 /// deferred; after the writer finishes, the remote holds no merge.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_abort_still_running_through_the_step_is_deferred() {
     let e = env();
@@ -2069,6 +2138,7 @@ fn an_abort_still_running_through_the_step_is_deferred() {
 
 /// Review 16601 P1: a recovery defers too while a git runs in the checkout, keeping the
 /// journal; once it ends, the journaled commit is applied and pushed.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_running_git_defers_recovery_with_the_journal_kept() {
     let e = env();
@@ -2091,6 +2161,7 @@ fn a_running_git_defers_recovery_with_the_journal_kept() {
 /// Review 16722 P1 (Linux): a step outside the bridge's PID namespace (a sandboxed
 /// command's own), or given none, cannot see every git writer: fresh publication and a
 /// journal replay both defer, nothing published, the journal kept.
+#[cfg(feature = "integration-tests")]
 #[cfg(target_os = "linux")]
 #[test]
 fn a_step_outside_the_bridges_pid_namespace_defers() {

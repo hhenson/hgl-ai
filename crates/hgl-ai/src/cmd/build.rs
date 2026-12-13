@@ -3156,6 +3156,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn step_reaped_before_turn_signal_task_runs() {
         const CHILD: &str = "HGL_AI_TEST_LATE_TURN_SIGNAL";
         if std::env::var_os(CHILD).is_none() {
@@ -3208,6 +3209,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn exit_143_without_parent_signal_stays_failed() {
         let mut s = signal_summary();
         let mut state = TurnSignal {

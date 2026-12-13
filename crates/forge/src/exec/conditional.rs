@@ -502,6 +502,7 @@ mod tests {
     /// A `gh` that serves versioned resources with ETags as GitHub does: a request that names
     /// the current version gets a `304` (exit 1, as `gh api` ends), any other the body.
     /// `costly` lists the requests that would cost quota.
+    #[cfg(feature = "integration-tests")]
     fn served(dir: &std::path::Path) -> crate::exec::GhCli {
         use std::os::unix::fs::PermissionsExt as _;
         let d = dir.display();
@@ -558,6 +559,7 @@ printf '{{"v":%s}}' "$ver"
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     fn count(dir: &std::path::Path, file: &str) -> usize {
         std::fs::read_to_string(dir.join(file)).map_or(0, |t| t.lines().count())
     }
@@ -565,6 +567,7 @@ printf '{{"v":%s}}' "$ver"
     /// hgl-ai#753: a polled read of an unchanged resource costs quota once, not per round;
     /// a changed resource is read in full; a refusal is read as it always was.
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn rounds_over_unchanged_resources_cost_no_quota() {
         use crate::exec::{self, Gh as _};
         let dir = tempfile::tempdir().unwrap();
@@ -742,6 +745,7 @@ printf '{{"v":%s}}' "$ver"
     /// Refusals read as they did before, whatever their bytes; every attempted run is one
     /// count, a `204` is a success, and no path makes the runner panic (review of #757, P2).
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn failures_are_classified_and_counted_once() {
         use crate::exec::Gh as _;
         use crate::meter::{Outcome, total};

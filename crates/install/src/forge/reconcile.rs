@@ -3555,6 +3555,7 @@ admin_token_file = "{d}/admin.token"
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn push_create_only_branch_creates_once_and_refuses_concurrent_ancestor() {
         let td = tempfile::tempdir().unwrap();
         let remote = td.path().join("remote.git");

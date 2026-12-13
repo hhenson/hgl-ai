@@ -745,6 +745,7 @@ mod tests {
     /// The doctor entry reads the workflows at main through the concrete runner
     /// (hgl-ai#1198): a scripted `gh` answers the preflight's endpoints.
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn the_release_host_check_reads_the_workflows_at_main() {
         use std::os::unix::fs::PermissionsExt as _;
 

@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "integration-tests")]
 use std::time::Duration;
 
 use axum::Router;
@@ -14,11 +15,15 @@ use axum::extract::{Form, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use base64::Engine as _;
+#[cfg(feature = "integration-tests")]
 use hgl_ai_bus::Credential;
 use hgl_ai_config::{AppleOAuth, Config, Console, GithubOAuth, GoogleOAuth, Person, User};
 use hgl_ai_console::App;
+#[cfg(feature = "integration-tests")]
 use hgl_ai_install::nats::{Auth, Websocket, render_conf_ws};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_install::users::{Registry, Role};
+#[cfg(feature = "integration-tests")]
 use hgl_ai_test_hub::{HubOptions, TestHub};
 use webauthn_authenticator_rs::WebauthnAuthenticator as _;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
@@ -505,6 +510,7 @@ pub fn path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+#[cfg(feature = "integration-tests")]
 pub struct Hub {
     _inner: TestHub,
     _dir: tempfile::TempDir,
@@ -519,11 +525,13 @@ pub struct Hub {
 /// A hub on loopback with the `hub` (seat), `console`, `viewer` and `hub-admin` users;
 /// `None` (skipped in the unit tier; panics in the integration tier) without `nats-server`
 /// on `PATH`.
+#[cfg(feature = "integration-tests")]
 pub fn start_hub() -> Option<Hub> {
     start_hub_with(None)
 }
 
 /// [`start_hub`] with a WebSocket listener for pages of `ws_origin`.
+#[cfg(feature = "integration-tests")]
 pub fn start_hub_with(ws_origin: Option<&str>) -> Option<Hub> {
     hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
     let dir = tempfile::tempdir().unwrap();
@@ -572,6 +580,7 @@ pub fn start_hub_with(ws_origin: Option<&str>) -> Option<Hub> {
 }
 
 /// `f`'s value, polled for up to 10 s.
+#[cfg(feature = "integration-tests")]
 pub async fn until<T, F: std::future::Future<Output = Option<T>>>(
     what: &str,
     mut f: impl FnMut() -> F,
