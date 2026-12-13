@@ -937,10 +937,12 @@ impl Conn {
     }
 
     /// A session begun at generation `g` ended with ssh's own failure (255): it lost its
-    /// connection if the master changed since (a reconnect may already answer) or the
-    /// remote does not answer now.
+    /// connection if the master changed since (a reconnect may already answer), the owned
+    /// master or its control socket is gone, or the remote does not answer now.
     pub fn lost_since(&self, g: u64) -> bool {
-        self.generation() != g || (self.owned && !self.master_alive()) || !self.answers()
+        self.generation() != g
+            || (self.owned && (!self.master_alive() || !self.control("check")))
+            || !self.answers()
     }
 
     fn master_alive(&self) -> bool {
