@@ -10,6 +10,7 @@ use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
 use hgl_ai_proto::build::{StepStatus, StepSummary};
 
 pub(super) struct StepContext<'a> {
+    pub selected_sdk: Option<(String, String)>,
     pub exec: &'a dyn Executor,
     pub ws: &'a Workspace,
     pub recipe: &'a Recipe,
@@ -47,6 +48,14 @@ impl StepContext<'_> {
 
     pub fn prepare(&self, index: usize, step: &Step) -> Result<StepSpec, HostError> {
         let exec = self.exec;
+        if super::needs_hgraph(step)
+            && let Some((tag, commit)) = &self.selected_sdk
+            && exec.hgraph_inventory().as_ref().and_then(|m| m.get(tag)) != Some(commit)
+        {
+            return Err(HostError::Failed(format!(
+                "SDK {tag} is no longer marked at {commit}"
+            )));
+        }
         if step
             .cargo_group
             .as_deref()
@@ -130,6 +139,12 @@ impl StepContext<'_> {
             });
         env.push((CHANGED_ENV.into(), under));
         env.push((CHANGED_ALL_ENV.into(), all));
+        // Keep the recipe on the selected release even if an earlier step
+        // edits the checkout or a cached compiler's copy of HGRAPH_TAG.
+        if let Some((tag, _)) = &self.selected_sdk {
+            env.retain(|(key, _)| key != "HGL_AI_HGRAPH_TAG");
+            env.push(("HGL_AI_HGRAPH_TAG".into(), tag.clone()));
+        }
         if let Some(admission) = &self.opts.admission {
             admission.bound_jobs(&mut env);
         }

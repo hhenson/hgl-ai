@@ -52,6 +52,8 @@ pub struct Meta {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    /// Only the service sets this, after matching the current active revision.
+    pub active_recipe: bool,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
     /// Only these steps.
@@ -82,8 +84,19 @@ pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<S
         .collect()
 }
 
-fn needs_hgraph(step: &crate::Step) -> bool {
+pub(crate) fn needs_hgraph(step: &crate::Step) -> bool {
     step.needs.iter().any(|n| n == "sdk:hgraph-sdks")
+}
+
+pub(crate) const SDK_BUILD: std::time::Duration = std::time::Duration::from_secs(3600);
+pub(crate) const SDK_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
+
+pub(crate) fn plan_budget(plan: &[&crate::Step]) -> std::time::Duration {
+    let mut limit = plan.iter().map(|s| s.time_limit()).sum();
+    if plan.iter().any(|s| needs_hgraph(s)) {
+        limit += SDK_WAIT + SDK_BUILD;
+    }
+    limit
 }
 
 /// A summary with no steps yet.
@@ -569,6 +582,19 @@ fn drive_at_width<const WIDTH: usize>(
         })
         .cloned()
         .collect();
+    let needs_sdk = meta.builder_job
+        && planned
+            .iter()
+            .any(|(step, p)| !p.is_skipped() && needs_hgraph(step));
+    if needs_sdk && !opts.active_recipe && !cancel.is_cancelled() {
+        return Driven {
+            summary: not_run(
+                s,
+                "sdk:hgraph-sdks requires the current active recipe, not a review import or historical revision",
+            ),
+            unreachable: false,
+        };
+    }
     let mut mirrors = BTreeMap::new();
     for dep in &recipe.git_dependencies {
         if cancel.is_cancelled()
@@ -605,27 +631,30 @@ fn drive_at_width<const WIDTH: usize>(
             }
         }
     }
-    if runs_a_step && !cancel.is_cancelled() {
-        if meta.builder_job
-            && recipe.hgraph_repo().is_some()
-            && planned
-                .iter()
-                .any(|(step, p)| !p.is_skipped() && needs_hgraph(step))
-            && let Err(why) = exec.provision_hgraph_sdk(
-                ws,
-                recipe,
-                opts,
-                mirrors.get("HGL_AI_GIT_COMPILER").map(String::as_str),
-                cancel,
-            )
-        {
-            return Driven {
-                summary: not_run(s, format!("sdk:hgraph-sdks: {why}")),
-                unreachable: false,
-            };
+    let mut selected_sdk = None;
+    if needs_sdk && !cancel.is_cancelled() {
+        match exec.provision_hgraph_sdk(
+            ws,
+            recipe,
+            opts,
+            mirrors.get("HGL_AI_GIT_COMPILER").map(String::as_str),
+            cancel,
+        ) {
+            Ok(selected) => selected_sdk = selected,
+            Err(_) if cancel.is_cancelled() => {}
+            Err(why) => {
+                return Driven {
+                    summary: not_run(s, format!("sdk:hgraph-sdks: {why}")),
+                    unreachable: false,
+                };
+            }
         }
+    }
+    // A stop must reach the scheduler, which records the unfinished steps for requeue.
+    if runs_a_step && !cancel.is_cancelled() {
         match exec.fetch_dependencies(ws, opts.cargo.as_ref(), &sources, log_dir, cancel) {
             Ok(staged) => build_env.extend(staged),
+            Err(_) if cancel.is_cancelled() => {}
             Err(why) => {
                 return Driven {
                     summary: not_run(s, format!("dependency fetch: {why}")),
@@ -643,6 +672,7 @@ fn drive_at_width<const WIDTH: usize>(
                     &log_dir.join(format!("fetch-git-{}", dep.name)),
                     cancel,
                 )
+                && !cancel.is_cancelled()
             {
                 return Driven {
                     summary: not_run(s, format!("Git dependency {}: {why}", dep.name)),
@@ -690,6 +720,7 @@ fn drive_at_width<const WIDTH: usize>(
         }
     };
     let context = StepContext {
+        selected_sdk,
         exec,
         ws,
         recipe,

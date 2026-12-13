@@ -174,7 +174,7 @@ where
 }
 
 /// The incoming builder's self-checks before it signals readiness (hgl-ai#1122): every
-/// `[builder.sdk]` prefix is a directory, and this host's lanes find every
+/// non-provisionable `[builder.sdk]` prefix is a directory, and this host's lanes find every
 /// `[builder] toolchains` tool. A failing replacement leaves the incumbent selected.
 fn self_checks(cfg: &hgl_ai_config::Config, lanes: &[Arc<service::Lane>]) -> anyhow::Result<()> {
     sdk_check(&cfg.builder.sdk)?;
@@ -199,10 +199,19 @@ fn self_checks(cfg: &hgl_ai_config::Config, lanes: &[Arc<service::Lane>]) -> any
     Ok(())
 }
 
-/// Every `[builder.sdk]` prefix names a directory.
+/// Only the two first-use prefixes can be absent, and only as a pair in config.
 fn sdk_check(sdk: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
     for (name, prefix) in sdk {
         let path = hgl_ai_config::expand(prefix)?;
+        if matches!(name.as_str(), "hgraph-sdks" | "hgraph-deps")
+            && sdk.contains_key("hgraph-sdks")
+            && sdk.contains_key("hgraph-deps")
+            && path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
         anyhow::ensure!(
             path.is_dir(),
             "[builder.sdk] {name}: {} is not a directory",
@@ -666,6 +675,9 @@ fn sdk_text(b: &hgl_ai_proto::build::BuilderRecord) -> Option<String> {
         }
     };
     let mut text = format!("sdk: {}", list(b.sdks.as_ref()?));
+    if !b.provisions.is_empty() {
+        text.push_str(&format!("; provisions: {}", list(&b.provisions)));
+    }
     if let Some(tags) = &b.hgraph_sdk_tags {
         text.push_str(&format!("; hgraph-sdks tags: {}", list(tags)));
     }
@@ -833,6 +845,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut sdk = std::collections::BTreeMap::new();
         sdk.insert("hgraph".to_string(), d.path().display().to_string());
+        sdk_check(&sdk).unwrap();
+        for name in ["hgraph-sdks", "hgraph-deps"] {
+            sdk.insert(name.to_string(), d.path().join(name).display().to_string());
+        }
         sdk_check(&sdk).unwrap();
         sdk.insert(
             "missing".to_string(),

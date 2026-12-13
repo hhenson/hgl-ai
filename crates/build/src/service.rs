@@ -615,6 +615,11 @@ impl Lane {
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
             sdks: Some(self.exec.sdk_names().into_iter().collect()),
+            provisions: if probe.hgraph_sdk_tags.is_some() {
+                ["hgraph-sdks".to_owned(), "hgraph-deps".to_owned()].into()
+            } else {
+                BTreeSet::new()
+            },
             hgraph_sdk_tags: probe.hgraph_sdk_tags,
             updated_at: utc_now_stamp(),
             restarts: self.restarts.get().cloned(),
@@ -1498,6 +1503,15 @@ async fn lane_loop(
                         if let Ok(p) = result {
                             *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
                         }
+                    } else if lane.exec.sdk("hgraph-sdks").is_some() {
+                        // A successful install can precede the end of its build
+                        // by hours. Refresh just the markers on each heartbeat.
+                        let ex = lane.exec.clone();
+                        let inventory = blocking(move || ex.hgraph_inventory()).await;
+                        lane.probe
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .hgraph_sdk_tags = inventory.map(|m| m.into_keys().collect());
                     }
                 }
                 was_ready = ready;
@@ -2805,6 +2819,12 @@ async fn execute_job(
         ));
     }
     s0.recipe_rev = Some(stored.revision);
+    // Explicit revisions can be review-only imports, and even an old active
+    // revision must not authorize a writer of the host's shared SDK cache.
+    let active_recipe = job.recipe_rev.is_none()
+        || (stored.key == hgl_ai_proto::build::recipe_key(&job.repo)
+            && stored.recipe.steps.iter().any(driver::needs_hgraph)
+            && matches!(store::recipe_get(bus, &job.repo, None).await, Ok(Some(current)) if current.revision == stored.revision));
     match store::verdict_exists(bus, job, stored.revision).await {
         Ok(true) => return Some(driver::not_run(s0, "gate verdict already recorded")),
         Ok(false) => {}
@@ -2971,7 +2991,7 @@ async fn execute_job(
             let limit: Duration = stored
                 .recipe
                 .plan(lane.exec.platform(), None)
-                .map(|p| p.iter().map(|st| st.time_limit()).sum::<Duration>())
+                .map(|p| driver::plan_budget(&p))
                 .unwrap_or_default()
                 + RUNNING_MARGIN;
             let until = hgl_ai_proto::utc_stamp(
@@ -3007,6 +3027,7 @@ async fn execute_job(
             if job.cold { "1" } else { "0" }.into(),
         ));
         let opts = Options {
+            active_recipe,
             admission: lane
                 .step_pool
                 .as_ref()
@@ -3243,6 +3264,17 @@ fn identity(
         }
     }
     let facts = admit::LaneFacts {
+        // Admission precedes checkout, so bind the entire marked set. A
+        // changed commit under the same tag must invalidate a previous pass.
+        sdk_commits: if plan.iter().any(|s| driver::needs_hgraph(s)) {
+            let inventory = lane.exec.hgraph_inventory()?;
+            if inventory.is_empty() {
+                return None;
+            }
+            inventory
+        } else {
+            Default::default()
+        },
         label: lane.label.clone(),
         sdks: lane
             .exec
@@ -3265,7 +3297,7 @@ fn identity(
         has_slot: true,
         id: job.id.clone(),
         label: lane.label.clone(),
-        budget: plan.iter().map(|st| st.time_limit()).sum::<Duration>() + RUNNING_MARGIN,
+        budget: driver::plan_budget(&plan) + RUNNING_MARGIN,
     };
     Some((identity, me))
 }

@@ -707,9 +707,13 @@ mod tests {
     /// a child started, or a process signalled, other than through this launcher and its
     /// records' containers (BUILD-19). Code under
     /// `#[cfg(test)]` is not read.
-    const MODULES: [(&str, &str); 11] = [
+    const MODULES: [(&str, &str); 12] = [
         ("exec/mod.rs", include_str!("mod.rs")),
         ("exec/local.rs", include_str!("local.rs")),
+        (
+            "exec/local/hgraph_sdk.rs",
+            include_str!("local/hgraph_sdk.rs"),
+        ),
         ("exec/toolchain.rs", include_str!("toolchain.rs")),
         ("exec/fetch.rs", include_str!("fetch.rs")),
         ("exec/source.rs", include_str!("source.rs")),

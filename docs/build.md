@@ -161,14 +161,34 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   *not run*, not a failure. A `tool:podman` on `PATH` whose `podman info` fails, or takes
   over 60 s, where the Linux step runs, as in a seat's turn sandbox, leaves its step *not run* with that
   error and stops no other step (hgl-ai#1842).
-- For `sdk:hgraph-sdks`, native builders read `HGRAPH_TAG` from the job or its
-  staged `git:compiler` pin. On a miss the builder locks that tag, checks again,
-  fetches the release from the recipe's `env.HGL_HGRAPH_REPO` and stages
-  the recipe's `date` archive. It runs
-  `scripts/provision-hgraph-sdk.sh TAG DIR` from the release (from the recipe's
-  pinned compiler when absent) with `hgraph-deps`, then renames the stamped SDK
-  into place. The builder account needs write access to `hgraph-sdks`. Recipe
-  steps retain their existing access. See `build log ID provision-hgraph-sdk.log`.
+- For `sdk:hgraph-sdks`, configure both `hgraph-sdks` and `hgraph-deps`.
+  The native builder account needs write access to the SDK directory, its
+  parent and the dependency prefix. A missing prefix needs micromamba on PATH.
+  At first start the builder marks whole existing installations once.
+  `builder list` shows marked tags as of the latest builder heartbeat.
+  - Only the active recipe authorizes provisioning. `HGL_HGRAPH_TAG_FILE`
+    selects `HGRAPH_TAG` in the checkout or `compiler:HGRAPH_TAG` in the
+    compiler pin. The value must be three decimal numbers separated by dots.
+  - On a miss under the tag lock, the builder checks that the recipe's
+    `git:compiler` commit belongs to main and that its `scripts/` tree matches
+    `HGL_HGRAPH_SCRIPTS_TREE`. It exports those scripts and the peeled tag
+    from the configured `HGL_HGRAPH_REPO` read-only, without Git metadata.
+    It stages the recipe's `date` archive and runs the pinned
+    `scripts/provision-hgraph-sdk.sh TAG DIR` with the source, commit and
+    dependency path. A separate lock protects first creation of that prefix.
+  - The stage is a sibling of the SDK root. Release 0.9.35 uses relative
+    CMake install destinations and loader-relative library paths. The installer
+    also embeds the permanent dependency library path, so the SDK can move.
+    After exit zero the builder verifies the tag, commit, configuration and
+    dependency path, marks the installation and renames it into place. It
+    sets incomplete SDKs aside and sweeps abandoned stages on startup.
+  - The installer uses a private home and build-step limits. Multi-user macOS
+    uses the fetch profile with outbound HTTPS and DNS and writes confined
+    to staging, scratch and the dependency prefix during creation. Steps
+    get read grants only for verified, marked directories. Linux uses the
+    build account with no filesystem sandbox. The builder rechecks the
+    selected tag and commit before use. The marked inventory enters the pass
+    reuse key. See `build log ID provision-hgraph-sdk.log`.
 - `[[git]]` names a fleet repository (`repo`) and a full commit SHA (`rev`). The
   builder fetches each selected pin through its checkout transport into a job-local
   bare repository. Steps that need it receive `HGL_AI_GIT_NAME` with the mirror path

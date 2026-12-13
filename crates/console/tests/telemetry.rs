@@ -373,6 +373,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
             missing_toolchains: Default::default(),
             sdks: None,
             hgraph_sdk_tags: None,
+            provisions: Default::default(),
             updated_at: "20261207T180000Z".into(),
             restarts: None,
             outgoing: None,

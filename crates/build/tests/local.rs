@@ -1359,9 +1359,9 @@ fn builder_provisions_only_the_selected_hgraph_tag() {
     use std::fs;
 
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path();
+    let root = &tmp.path().canonicalize().unwrap();
     let checkout = root.join("job");
-    let compiler = root.join("compiler");
+    let compiler = root.join("hgl-compiler");
     let hgraph = root.join("hgraph");
     for dir in [&checkout, &compiler, &hgraph] {
         fs::create_dir_all(dir.join("scripts")).unwrap();
@@ -1375,35 +1375,41 @@ fn builder_provisions_only_the_selected_hgraph_tag() {
     let script = "scripts/provision-hgraph-sdk.sh";
     let installer = r#"set -eu
 test "$1" = "$(cat "$HGL_HGRAPH_SOURCE/version")"
-test "$(git -C "$HGL_HGRAPH_SOURCE" rev-parse HEAD)" = "$(git -C "$HGL_HGRAPH_SOURCE" rev-parse "refs/tags/$1^{commit}")"
-test -z "$(git -C "$HGL_HGRAPH_SOURCE" remote)"
+test ! -e "$HGL_HGRAPH_SOURCE/.git"
+test ! -w "$HGL_HGRAPH_SOURCE/version"
+test ! -w "$0"
 test -f "$HGL_HGRAPH_DATE_SOURCE/CMakeLists.txt"
-test -d "$HGL_HGRAPH_DEPS"
-test -z "${FIXTURE_AUTH-}"
+test -z "${FIXTURE_AUTH-}${CARGO_HOME-}"
+test "$HOME" = "$TMPDIR/home"
+test "$CMAKE_CXX_COMPILER_LAUNCHER" = /usr/bin/env
+if [ ! -d "$HGL_HGRAPH_DEPS" ]; then
+  mkdir -p "$HGL_HGRAPH_DEPS/bin"
+  touch "$HGL_HGRAPH_DEPS/bin/cmake" "$HGL_HGRAPH_DEPS/bin/ninja"
+fi
 mkdir "$2"
-printf 'tag=%s\n' "$1" > "$2/hgl-sdk.txt"
+printf 'tag=%s\ncommit=%s\narrow=off\ndependencies=%s\n' "$1" "$HGL_HGRAPH_COMMIT" "$HGL_HGRAPH_DEPS" > "$2/hgl-sdk.txt"
 "#;
     fs::write(checkout.join("HGRAPH_TAG"), "1.2.3\n").unwrap();
     fs::write(checkout.join(script), "exit 23").unwrap();
-    let head = commit(&checkout);
+    commit(&checkout);
     fs::write(compiler.join("HGRAPH_TAG"), "1.2.4\n").unwrap();
-    fs::write(
-        compiler.join(script),
-        format!("{installer}test \"$1\" = 1.2.3\n"),
-    )
-    .unwrap();
+    fs::write(compiler.join(script), installer).unwrap();
+    for name in [
+        "hgraph-dependencies.sh",
+        "gather-dsyms.sh",
+        "keep-lto-objects.sh",
+    ] {
+        fs::write(compiler.join("scripts").join(name), "true").unwrap();
+    }
     let pin = commit(&compiler);
+    let tree = git(&compiler, &["rev-parse", "HEAD:scripts"]);
     fs::write(compiler.join(script), "exit 24").unwrap();
     commit(&compiler);
     fs::write(hgraph.join("version"), "1.2.3\n").unwrap();
-    commit(&hgraph);
-    git(&hgraph, &["tag", "1.2.3"]);
+    let first = commit(&hgraph);
+    git(&hgraph, &["tag", "-a", "1.2.3", "-m", "release"]);
     fs::write(hgraph.join("version"), "1.2.4\n").unwrap();
-    fs::write(
-        hgraph.join(script),
-        format!("{installer}test \"$1\" = 1.2.4\n"),
-    )
-    .unwrap();
+    fs::write(hgraph.join(script), "exit 99").unwrap();
     commit(&hgraph);
     git(&hgraph, &["tag", "1.2.4"]);
     fs::write(hgraph.join("version"), "moved\n").unwrap();
@@ -1426,7 +1432,7 @@ printf 'tag=%s\n' "$1" > "$2/hgl-sdk.txt"
     let digest = hex::encode(Sha256::digest(fs::read(&archive).unwrap()));
     fs::rename(archive, archives.join(&digest)).unwrap();
     let sdk = root.join("sdk root");
-    fs::create_dir_all(sdk.join("deps")).unwrap();
+
     let mut host_git = Git::default();
     host_git
         .env
@@ -1443,10 +1449,10 @@ printf 'tag=%s\n' "$1" > "$2/hgl-sdk.txt"
     let mut recipe = Recipe::parse(&format!(
         r#"
 repo = "demo"
-env = {{ HGL_HGRAPH_REPO = "hgraph" }}
+env = {{ HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "{tree}" }}
 [[git]]
 name = "compiler"
-repo = "compiler"
+repo = "hgl-compiler"
 rev = "{pin}"
 [[source]]
 name = "date"
@@ -1457,7 +1463,7 @@ name = "lint"
 run = "true"
 [[step]]
 name = "sdk"
-run = 'test -f "$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$EXPECTED/hgl-sdk.txt"'
+run = 'test "$HGL_AI_HGRAPH_TAG" = "$EXPECTED" && test -f "$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$EXPECTED/hgl-sdk.txt"'
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 "#
     ))
@@ -1483,10 +1489,11 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
             &Meta {
                 builder_job: true,
                 repo: "demo".into(),
-                head: Some(head.clone()),
+                head: Some(git(&checkout, &["rev-parse", "HEAD"])),
                 ..Default::default()
             },
             &Options {
+                active_recipe: id != "review",
                 only: Some(vec![step.into()]),
                 log_dir: logs.clone(),
                 env: vec![("EXPECTED".into(), expected.into())],
@@ -1497,6 +1504,20 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
             &mut |_| {},
         );
         let log = fs::read_to_string(logs.join("provision-hgraph-sdk.log")).unwrap_or_default();
+        if let Some(reason) = expected.strip_prefix("reject:") {
+            assert_eq!(
+                result.summary.status,
+                BuildStatus::NotRun,
+                "{:?}",
+                result.summary
+            );
+            assert!(
+                result.summary.reason.as_deref().unwrap().contains(reason),
+                "{:?}",
+                result.summary
+            );
+            return;
+        }
         assert_eq!(
             result.summary.status,
             BuildStatus::Pass,
@@ -1506,14 +1527,31 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
     };
     build(&recipe, "skip", "lint", "");
     assert!(ex.probe(&[]).unwrap().hgraph_sdk_tags.unwrap().is_empty());
-    build(&recipe, "cold", "sdk", "1.2.3");
+    build(&recipe, "review", "sdk", "reject:active recipe");
+    fs::write(checkout.join("HGRAPH_TAG"), "../x\n").unwrap();
+    commit(&checkout);
+    build(&recipe, "attack", "sdk", "reject:numeric release");
+    fs::write(checkout.join("HGRAPH_TAG"), "1.2.3\r\n").unwrap();
+    commit(&checkout);
+    let key = "HGL_HGRAPH_SCRIPTS_TREE".to_owned();
+    recipe.env.insert(key.clone(), "a".repeat(40));
+    build(&recipe, "changed", "sdk", "reject:tree mismatch");
+    recipe.env.insert(key, tree);
     recipe.steps[1].needs.push("git:compiler".into());
+    build(&recipe, "cold", "sdk", "1.2.3");
+    assert_eq!(ex.hgraph_inventory().unwrap()["1.2.3"], first);
+    recipe
+        .env
+        .insert("HGL_HGRAPH_TAG_FILE".into(), "compiler:HGRAPH_TAG".into());
     build(&recipe, "pinned", "sdk", "1.2.4");
     assert_eq!(
         ex.probe(&[]).unwrap().hgraph_sdk_tags.unwrap(),
         ["1.2.3".into(), "1.2.4".into()].into()
     );
     recipe.steps[1].needs.pop();
+    recipe
+        .env
+        .insert("HGL_HGRAPH_TAG_FILE".into(), "HGRAPH_TAG".into());
     fs::rename(hgraph, root.join("offline")).unwrap();
     build(&recipe, "warm", "sdk", "1.2.3");
 }

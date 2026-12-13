@@ -631,7 +631,23 @@ impl Local {
             Some(CargoPaths::Task { home }) => grant(home, true)?,
             None => {}
         }
-        for sdk in self.sdk.keys().filter_map(|k| self.sdk(k)) {
+        let cache = hgraph_sdk::Cache::configured(self);
+        if let Some(cache) = &cache {
+            if cache.deps_ready() {
+                grant(&cache.deps, false)?;
+            }
+            for tag in cache.inventory().unwrap_or_default().keys() {
+                grant(&cache.sdk(tag), false)?;
+            }
+        }
+        for sdk in self
+            .sdk
+            .keys()
+            .filter(|key| {
+                key.as_str() != "hgraph-sdks" && (cache.is_none() || key.as_str() != "hgraph-deps")
+            })
+            .filter_map(|k| self.sdk(k))
+        {
             if Path::new(&sdk).try_exists()? {
                 grant(Path::new(&sdk), false)?;
             }
@@ -1304,6 +1320,10 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
 
+    fn hgraph_inventory(&self) -> Option<BTreeMap<String, String>> {
+        hgraph_sdk::Cache::configured(self)?.inventory()
+    }
+
     fn provision_hgraph_sdk(
         &self,
         ws: &Workspace,
@@ -1311,7 +1331,7 @@ impl Executor for Local {
         opts: &crate::driver::Options,
         compiler: Option<&str>,
         cancel: &Cancel,
-    ) -> Result<(), String> {
+    ) -> Result<Option<(String, String)>, String> {
         hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel)
     }
 
@@ -1777,6 +1797,11 @@ cargo fetch --offline --locked --target "$host""#;
         // Every writable root of this generation is a directory of the lane's own before
         // anything is made in it (hgl-ai#778 r3 7180 F4).
         self.own_roots()?;
+        if let Some(cache) = hgraph_sdk::Cache::configured(self)
+            && let Err(e) = cache.startup()
+        {
+            tracing::warn!("preparing SDK inventory: {e}");
+        }
         // A new toolchain root gets its default before the lane takes a job.
         if let Some(default) = self.provision(cancel)? {
             tracing::info!(toolchain = %default, root = ?self.toolchain_dir(), "the lane's rustup home");
@@ -1847,9 +1872,7 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
         let mut p = Probe {
-            hgraph_sdk_tags: self
-                .sdk("hgraph-sdks")
-                .and_then(|root| hgraph_sdk::installed(Path::new(&root))),
+            hgraph_sdk_tags: self.hgraph_inventory().map(|m| m.into_keys().collect()),
             free_gb: free_gb(&self.root),
             ..Probe::default()
         };

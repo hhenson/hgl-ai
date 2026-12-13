@@ -19,6 +19,17 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn sdk_names(&self) -> Vec<String> {
         Vec::new()
     }
+    fn provision_hgraph_sdk(
+        &self,
+        _: &Workspace,
+        _: &Recipe,
+        _: &Options,
+        _: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Option<(String, String)>, String> {
+        cancel.cancel();
+        Err("stopped".into())
+    }
     fn sdk(&self, _: &str) -> Option<String> {
         None
     }
@@ -182,12 +193,25 @@ impl Build {
             exec,
             &ws,
             &self.recipe,
-            &Meta::default(),
+            &Meta {
+                builder_job: self.opts.active_recipe,
+                ..Default::default()
+            },
             &self.opts,
             cancel,
             &mut progress,
         )
     }
+}
+
+#[test]
+fn cancellation_during_provisioning_stops_the_build() {
+    let mut b = Build::new(&[("sdk", &["sdk:hgraph-sdks"])]);
+    b.opts.active_recipe = true;
+    let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
+    let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.status, BuildStatus::Stopped);
+    assert_eq!(statuses(&s), [StepStatus::Stopped]);
 }
 
 #[test]

@@ -14,7 +14,7 @@
 # env file (the SDK of the pin's HGRAPH_TAG, under the builder's sdk table);
 # HGL_HGRAPH_DEPS comes from the same table.
 repo = "hgl_std"
-env = { HGL_HGRAPH_REPO = "hgraph", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "9e74478be20b6544d39e3e9b0aa1101da02a8160", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 # Files no step reads. Any other path no step names runs every step (hgl-ai#1742).
 inert = [".github/**", "AGENTS.md", "LICENSE", "README.md", "spec/**"]
 
@@ -73,7 +73,7 @@ if [ ! -f "$t/.complete" ]; then
   rm -rf "$src" "$HGL_AI_BUILD_DIR/hgl-compiler-target"
   touch "$t/.complete"
 fi
-tag=$(cat -- "$t/HGRAPH_TAG")
+tag=${HGL_AI_HGRAPH_TAG:-$(cat -- "$t/HGRAPH_TAG")}
 sdk="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag"
 [ -f "$sdk/hgl-sdk.txt" ] || { echo "no hgraph SDK $tag under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }
 {
