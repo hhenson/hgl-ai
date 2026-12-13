@@ -91,6 +91,13 @@ fn oom_tests(name: &str) -> bool {
     false
 }
 
+// The helper is another libtest harness. Keep its partial "test helper ..."
+// lines out of the parent results even when the helper is killed. CapCommand
+// builds its own stdio, so it needs the same redirect as direct spawns.
+fn capped_helper(spec: CapSpec, cmd: &Command) -> CapCommand {
+    CapCommand::new(spec, cmd).stdout(Stdio::null())
+}
+
 fn helper_cmd(mode: &str) -> Command {
     let mut c = Command::new(std::env::current_exe().unwrap());
     c.args(["--exact", "helper", "--nocapture", "--test-threads", "1"])
@@ -318,7 +325,7 @@ fn fallback_watchdog_kills_a_tree_over_the_cap() {
     }
     // Each process stays under its own address-space limit; together they pass the cap.
     let spec = CapSpec::new(300 * MIB);
-    let o = CapCommand::new(spec, &helper_cmd("tree:3:150:5000"))
+    let o = capped_helper(spec, &helper_cmd("tree:3:150:5000"))
         .method(Method::Rlimit)
         .spawn()
         .unwrap()
@@ -346,7 +353,7 @@ fn fallback_limits_one_process() {
         return;
     }
     let spec = CapSpec::new(200 * MIB);
-    let o = CapCommand::new(spec, &helper_cmd("alloc:512:0"))
+    let o = capped_helper(spec, &helper_cmd("alloc:512:0"))
         .method(Method::Rlimit)
         .stderr(Stdio::null())
         .spawn()
@@ -369,7 +376,7 @@ fn scope_kills_a_command_over_the_cap() {
         return;
     }
     let spec = CapSpec::new(100 * MIB);
-    let o = CapCommand::new(spec, &helper_cmd("alloc:512:1000"))
+    let o = capped_helper(spec, &helper_cmd("alloc:512:1000"))
         .method(Method::Scope)
         .spawn()
         .unwrap()
@@ -387,7 +394,7 @@ fn scope_kills_a_command_over_the_cap() {
     );
 
     // A run under the cap reports its peak.
-    let o = CapCommand::new(CapSpec::new(512 * MIB), &helper_cmd("alloc:64:0"))
+    let o = capped_helper(CapSpec::new(512 * MIB), &helper_cmd("alloc:64:0"))
         .method(Method::Scope)
         .spawn()
         .unwrap()
@@ -456,7 +463,7 @@ fn without_the_address_limit_only_the_watchdog_limits() {
     if !oom_tests("without_the_address_limit_only_the_watchdog_limits (its over-cap part)") {
         return;
     }
-    let o = CapCommand::new(
+    let o = capped_helper(
         CapSpec::new(200 * MIB).with_address_limit(false),
         &helper_cmd("alloc:400:5000"),
     )
@@ -544,7 +551,7 @@ fn a_cap_inside_a_turn_slice_is_held_to_the_turn_limit() {
     let slice = hgl_ai_cap::turn_slice(&format!("cap-test-{}", std::process::id()));
     let mut cmd = helper_cmd("nested:512:250");
     cmd.env("TMPDIR", tmp.path());
-    let o = CapCommand::new(CapSpec::new(128 * MIB), &cmd)
+    let o = capped_helper(CapSpec::new(128 * MIB), &cmd)
         .method(Method::Scope)
         .slice(&slice)
         .stderr(Stdio::null())
