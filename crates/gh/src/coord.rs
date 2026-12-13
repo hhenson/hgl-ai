@@ -830,9 +830,12 @@ mod tests {
     use super::*;
     use crate::exec::fake::FakeGh;
     use crate::forge::github::round::read_batch;
+    #[cfg(feature = "integration-tests")]
     use crate::forge::http::{Method, Reply};
+    #[cfg(feature = "integration-tests")]
     use crate::testutil::forgejo::{Fixture, Hook, Repo};
     use crate::testutil::{empty_intake, fixture, settings};
+    #[cfg(feature = "integration-tests")]
     use serde_json::{Value, json};
 
     fn three() -> Settings {
@@ -842,12 +845,14 @@ mod tests {
     }
 
     /// The three repositories on Forgejo.
+    #[cfg(feature = "integration-tests")]
     fn forgejo_three() -> Fixture {
         Fixture::new(&["alpha", "beta", "gamma"])
     }
 
     /// The open pull requests of `coord-batch.json` as Forgejo serves them; gamma does not
     /// answer the round's first read.
+    #[cfg(feature = "integration-tests")]
     fn coord_batch(fx: &Fixture) {
         let bot = fx.s.review_bot.clone();
         let state = |head: &str, findings: Value, status: &str| {
@@ -1063,6 +1068,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn dry_run_once_prints_the_table() {
         let fx = forgejo_three();
         coord_batch(&fx);
@@ -1100,6 +1106,7 @@ mod tests {
 
     /// The open issues of `backlog-batch.json` as Forgejo serves them, with beta's three
     /// issues closed on `today`.
+    #[cfg(feature = "integration-tests")]
     fn backlog_batch(fx: &Fixture, today: &str) {
         type Row = (u64, &'static str, &'static str, &'static [&'static str]);
         let issues: [(&str, &[Row]); 3] = [
@@ -1217,6 +1224,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn dry_run_once_prints_the_backlog_and_samples() {
         let fx = forgejo_three();
         coord_batch(&fx);
@@ -1332,6 +1340,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn a_failed_backlog_round_fails_once() {
         let fx = forgejo_three();
         coord_batch(&fx);

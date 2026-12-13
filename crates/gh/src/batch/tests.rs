@@ -1,3 +1,4 @@
+#[cfg(feature = "integration-tests")]
 use std::process::Command;
 #[cfg(feature = "integration-tests")]
 use std::sync::Mutex;
@@ -32,6 +33,7 @@ const FORGEJO_DRAFT: u64 = 4;
 #[cfg(feature = "integration-tests")]
 const SECRET: &str = concat!("ghp_", "123456789012345678901234567890123456");
 
+#[cfg(feature = "integration-tests")]
 fn git(path: &std::path::Path, args: &[&str]) -> String {
     let result = Command::new("git")
         .current_dir(path)
@@ -43,12 +45,14 @@ fn git(path: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(result.stdout).unwrap().trim().into()
 }
 
+#[cfg(feature = "integration-tests")]
 struct Repo {
     dir: tempfile::TempDir,
     main: String,
     members: Vec<MemberHead>,
 }
 
+#[cfg(feature = "integration-tests")]
 impl Repo {
     fn new(paths: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -637,6 +641,7 @@ async fn batch_hold_preserves_until_before_github_access() {
 }
 
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn batch_orders_two_parent_commits_and_skips_a_conflict() {
     let repo = Repo::new(&["one", "one", "two", "three"]);
     let members: Vec<_> = repo
@@ -1051,6 +1056,7 @@ async fn batch_refuses_push_between_member_checks_and_publication() {
 }
 
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn batch_rejects_stacked_members_in_either_order() {
     let mut repo = Repo::new(&["one", "two", "three", "four"]);
     git(repo.dir.path(), &["switch", "-q", "pr-1"]);

@@ -2,6 +2,8 @@
 //! against a live `nats-server -js`. The hub cases compile only in the integration tier
 //! (`--features integration-tests`), where a missing `nats-server` fails.
 
+#![cfg(feature = "integration-tests")]
+
 #[cfg(feature = "integration-tests")]
 #[path = "bus_cli/forge_backup.rs"]
 mod forge_backup;

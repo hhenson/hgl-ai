@@ -4217,7 +4217,6 @@ fn save_request(dir: &Path, job: &BuildJob) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", req.display()))
 }
 
-/// The hub may recover or the competing writer may finish before the next attempt.
 /// Transport failure on a hub read (not a permanent NATS error such as an invalid KV key
 /// or a permission violation).
 fn retryable_read(e: &store::StoreError) -> bool {
@@ -4227,6 +4226,7 @@ fn retryable_read(e: &store::StoreError) -> bool {
     )
 }
 
+/// The hub may recover or the competing writer may finish before the next attempt.
 fn transient(e: &store::StoreError) -> bool {
     matches!(
         e,

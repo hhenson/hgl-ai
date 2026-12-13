@@ -42,7 +42,11 @@ fn on_path_in(path: Option<&OsStr>, name: &str) -> Option<PathBuf> {
 /// In the integration tier (`require == true`), a missing `nats-server` panics.
 /// In the unit tier (`require == false`), it prints a skip notice and returns `None`.
 pub fn nats_server(require: bool) -> Option<PathBuf> {
-    nats_server_in(std::env::var_os("PATH").as_deref(), require)
+    let bin = nats_server_in(std::env::var_os("PATH").as_deref(), require);
+    if bin.is_none() {
+        eprintln!("skipped: nats-server is not on PATH");
+    }
+    bin
 }
 
 fn nats_server_in(path: Option<&OsStr>, require: bool) -> Option<PathBuf> {
@@ -52,7 +56,6 @@ fn nats_server_in(path: Option<&OsStr>, require: bool) -> Option<PathBuf> {
     if require {
         panic!("nats-server is required on PATH in the integration tier");
     }
-    eprintln!("skipped: nats-server is not on PATH");
     None
 }
 

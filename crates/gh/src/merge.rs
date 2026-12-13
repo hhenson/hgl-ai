@@ -420,8 +420,10 @@ pub(crate) async fn poll_on<F: Forge>(
     pending(format!("{poll}: {last} at the deadline"), None)
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) use tests::approve_and_merge;
 #[cfg(test)]
-pub(crate) use tests::{approve_and_merge, approve_and_merge_with_forge};
+pub(crate) use tests::approve_and_merge_with_forge;
 
 #[cfg(test)]
 mod tests {

@@ -416,16 +416,25 @@ async fn merge_shape(remote: &str, head: &str, main: &str, ready: &str) -> Resul
         if !diff.status.success() {
             return Err(invalid("could not compare merge tree"));
         }
-        for path in diff.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            if !conflicts.contains(&path) {
-                return Ok(false);
-            }
+        if !resolved_only(&conflicts, &diff.stdout, ready)? {
+            return Ok(false);
         }
-        for path in conflicts {
-            let path = std::str::from_utf8(path).map_err(|_| invalid("invalid conflict path"))?;
-            if !mentions_path(ready, path) {
-                return Ok(false);
-            }
+    }
+    Ok(true)
+}
+
+fn resolved_only(conflicts: &[&[u8]], diff: &[u8], ready: &str) -> Result<bool> {
+    if diff
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .any(|path| !conflicts.contains(&path))
+    {
+        return Ok(false);
+    }
+    for path in conflicts {
+        let path = std::str::from_utf8(path).map_err(|_| invalid("invalid conflict path"))?;
+        if !mentions_path(ready, path) {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -740,6 +749,17 @@ mod tests {
     }
 
     #[test]
+    fn replay_rejects_extra_edits_and_requires_each_conflict_in_ready() {
+        let conflicts: &[&[u8]] = &[b"src/a", b"src/b"];
+        assert!(resolved_only(&[], b"", "").unwrap());
+        assert!(!resolved_only(&[], b"extra\0", "extra").unwrap());
+        assert!(resolved_only(conflicts, b"src/b\0", "Resolved src/a and src/b.").unwrap());
+        assert!(!resolved_only(conflicts, b"src/b\0other\0", "src/a src/b other").unwrap());
+        assert!(!resolved_only(conflicts, b"src/a\0", "src/a src/b.rs").unwrap());
+        assert!(resolved_only(&[b"\xff"], b"", "").is_err());
+    }
+
+    #[test]
     fn ready_requires_a_full_current_head_from_an_allowed_author() {
         let head = "1234567890abcdef1234567890abcdef12345678";
         let authors = vec!["fleet".into()];
@@ -995,6 +1015,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn merge_shape_rejects_extra_changes_in_a_merge() {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str]| -> String {
@@ -1050,6 +1071,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn merge_shape_requires_conflicts_to_be_listed() {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str], success: bool| -> String {

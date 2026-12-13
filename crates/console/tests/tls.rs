@@ -1,6 +1,8 @@
 //! The console terminates TLS itself from configured certificate and key files: a
 //! certificate made for the test, a client that trusts only it. No hub.
 
+#![cfg(feature = "integration-tests")]
+
 mod common;
 
 use std::time::Duration;

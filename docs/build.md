@@ -144,6 +144,30 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
   defaults to `HGL_AI_CHANGED_PATHS` there).
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
+- To audit both tiers on one platform, run
+  `cargo run --locked -p hgl-ai-ci -- test-inventory inventory.json` at the
+  checkout root with the full recipe toolset. The command discovers and runs
+  each Cargo and Vitest selection, including the checkout-local Cargo layout
+  and the live viewer through `users_live`. Each JSON row identifies the
+  expected case, destination, outcome and any exclusion reason.
+  The audit uses the workspace runner, checks the unfiltered integration
+  build for unscheduled cases and lists ignored cases separately. A manual
+  exclusion needs a reason. A passing case never carries an exclusion.
+  For migration checks, run the same binary with
+  `test-inventory --list-only --baseline before.json` at the old checkout.
+  Only baseline discovery can record a legacy gap as `unscheduled`.
+  On the new checkout run
+  `test-inventory --list-only --before before.json --allow-new-tests after.json`.
+  By default parity rejects additions. The flag permits one selection per
+  genuinely new test name and rejects repeated selections of existing cases.
+  When auditing the pre-#1998 recipe, remove its empty
+  `coord::harvest::tests::harvest_two_coordinators_share_one_schedule_and_follow_period_changes`
+  filter first. It selected no cases and the audit rejects empty filters.
+  Share the JSON file on the same platform. Give each checkout separate
+  `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` directories so Cargo cannot
+  reuse the other checkout’s harnesses. Discovery alone gives no execution
+  evidence. A moved workspace case must retain its harness, profile, layout
+  and features with only `integration-tests` added.
 - BUILD-15 compares the exact base commit to the prepared pull request merge.
   For a local or CI pull request build, check out that merge with its base available
   and pass `hgl-ai build run --pr-base SHA`. An absent or unusable comparison, including
