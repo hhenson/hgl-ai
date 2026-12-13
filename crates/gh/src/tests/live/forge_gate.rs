@@ -453,3 +453,244 @@ async fn the_forge_remote_refuses_a_git_read_without_the_profile_header() {
     assert!(remote.seen().contains(&None));
     r.stop().await;
 }
+
+/// hgl-ai#1898: on a Forgejo repository whose Git remote refuses requests without the
+/// profile's `Authorization` header, the landing gate, mechanical pre-check (`PC-2`), and
+/// land check (`check` and `current_facts`) all read the landing tree with the profile
+/// header and reuse an ahead pass of the same tree after a predecessor lands. A projected
+/// local URL in the landing gate skips the remote header and never hits the HTTP remote.
+#[tokio::test]
+async fn forgejo_gate_precheck_and_land_check_read_landing_tree_with_profile_header() {
+    use crate::forge::Forge as _;
+    use crate::land::check::{Status as CheckStatus, Verdicts};
+    use crate::testutil::forgejo::Fixture;
+    use hgl_ai_proto::precheck::{Kind as RuleKind, Rule, Status as RuleStatus};
+
+    let r = GateRig::start_with_slots(0).await.unwrap();
+    super::train::parked_builder(&r).await;
+    let bare = r._tmp.path().join("origin.git");
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    let mut fx = Fixture::new(&["demo"]);
+    let owner = fx.s.owner_for("demo").to_owned();
+    let header = crate::forge::git_read_header(&fx.s, "demo").unwrap();
+    let remote = GitHttp::serve(&bare, &format!("{owner}/demo.git"), header.clone()).await;
+    fx.s.resolved_repos.get_mut("demo").unwrap().clone_url = remote.url.clone();
+    fx.s = without_receipts(fx.s, &["demo"]);
+    fx.s.gates.entry("demo".into()).or_default().verdicts = vec![r.name.into()];
+
+    let b = commit_on(&r.seed, "b", &r.m1, "b.txt", "b");
+    let main = commit_on(&r.seed, "main", &r.m1, "main.txt", "main");
+    fx.api.set(|repo| {
+        repo.main = main.clone();
+        repo.commit(&main, &r.m1);
+        repo.commit(&r.head, &r.m1);
+        repo.commit(&b, &r.m1);
+        repo.file(&r.m1, "crates/gh/a.txt", "a");
+        repo.file(&main, "crates/gh/a.txt", "a");
+        repo.file(&main, "crates/gh/main.txt", "main");
+        repo.file(&b, "crates/gh/a.txt", "a");
+        repo.file(&b, "crates/gh/b.txt", "b");
+        repo.pull(7, &r.head).branch = Some("codex/7-first".into());
+        let p8 = repo.pull(8, &b);
+        p8.branch = Some("codex/8-second".into());
+        p8.base = Some(main.clone());
+    });
+
+    let builds = controller_builds();
+
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        let targets: Vec<Target> = ["7", "8"].iter().map(|t| t.parse().unwrap()).collect();
+        let report =
+            Box::pin(Queue::default().poll(&forge, &fx.s, &r.b, &builds, "demo", &targets))
+                .await
+                .unwrap();
+        assert_eq!(report.stopped, None);
+        assert_eq!(report.positions.len(), 2);
+
+        let inbox = builder_inbox("parked").unwrap();
+        let jobs: Vec<BuildJob> =
+            r.b.read_page(&[inbox], 1, 100)
+                .await
+                .unwrap()
+                .0
+                .into_iter()
+                .filter(|i| i.note.kind == Kind::Build)
+                .map(|i| serde_json::from_str(&i.note.body).unwrap())
+                .collect();
+        assert_eq!(jobs.len(), 2);
+        let ahead_job_id = jobs[1].id.clone();
+
+        git(&r.seed, &["checkout", "--quiet", "-B", "main", &main]);
+        git(
+            &r.seed,
+            &["merge", "--quiet", "--no-ff", "-m", "land 7", &r.head],
+        );
+        git(&r.seed, &["push", "--quiet", "--force", "origin", "main"]);
+        let landed = git(&r.seed, &["rev-parse", "HEAD"]);
+        let expected_tree = merge_tree(&r.seed, &landed, &b);
+        assert_eq!(report.positions[1].tree, expected_tree);
+
+        for (job, pos) in jobs.iter().zip(&report.positions) {
+            let mut run = runs::run_get(&r.b, &job.id).await.unwrap().unwrap();
+            run.base_sha.clone_from(&job.base);
+            run.status = BuildStatus::Pass;
+            run.tree = Some(pos.tree.clone());
+            runs::verdict_put(&r.b, job, &run, None).await.unwrap();
+            runs::run_put(&r.b, &run).await.unwrap();
+        }
+
+        // #7 has landed on main; #8 is now behind main on overlapping crate `crates/gh`.
+        fx.api.set(|repo| {
+            repo.main = landed.clone();
+            repo.parents
+                .insert(landed.clone(), vec![main.clone(), r.head.clone()]);
+            repo.file(&landed, "crates/gh/a.txt", "a");
+            repo.file(&landed, "crates/gh/main.txt", "main");
+            repo.file(&landed, "crates/gh/head.txt", "head");
+            repo.pulls.get_mut(&7).unwrap().merged = Some(landed.clone());
+        });
+
+        // 1. Landing gate (`gate::evaluate`): reuses the ahead pass over the Forgejo remote.
+        let before = remote.seen().len();
+        let pr = crate::gate::fetch_pr(&fx.gh, &fx.s, "demo", 8)
+            .await
+            .unwrap();
+        let outcome = Box::pin(crate::gate::evaluate(
+            &fx.gh,
+            &fx.s,
+            Some(&r.b),
+            "demo",
+            8,
+            &b,
+            pr,
+            &Default::default(),
+            false,
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome.kind(),
+            crate::gate::Kind::WouldMerge,
+            "landing gate should reuse ahead pass: {}",
+            outcome.line
+        );
+        assert!(
+            remote.seen().len() > before,
+            "landing gate read the landing tree from the forge remote"
+        );
+
+        // 2. Projected local URL on a Forgejo repo: reads locally with no HTTP header.
+        let before = remote.seen().len();
+        let local = crate::builds::LandingTrees::for_repo_or_local(
+            &fx.s,
+            "demo",
+            forge.git_read_token(),
+            Some(bare.to_str().unwrap()),
+        );
+        assert_eq!(local.of(&b, &landed).await, Some(expected_tree.clone()));
+        assert_eq!(
+            remote.seen().len(),
+            before,
+            "projected local URL does not fetch the HTTP remote"
+        );
+
+        // 3. Precheck (`PC-2`): overlapping crate behind main reuses the ahead pass.
+        let rules = crate::precheck::Rules {
+            revision: 1,
+            rules: vec![Rule {
+                id: "PC-2".into(),
+                status: RuleStatus::Active,
+                kind: RuleKind::Mechanical,
+                catches: "stale main".into(),
+                check: "verdict on current main".into(),
+                applies: vec![],
+                ask: String::new(),
+                example: String::new(),
+                sources: vec![],
+                repos: None,
+                enforced_by: None,
+            }],
+        };
+        let before = remote.seen().len();
+        let assessment = Box::pin(crate::precheck::evaluate_rules(
+            &fx.gh, &fx.s, &r.b, "demo", 8, &b, &rules,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(assessment.verdict, "pass", "{:?}", assessment.findings);
+        assert!(assessment.findings.is_empty(), "{:?}", assessment.findings);
+        assert!(
+            remote.seen().len() > before,
+            "precheck PC-2 read the landing tree from the forge remote"
+        );
+
+        // 4. Land check (`check` and `current_facts`): reuses the ahead pass over the remote.
+        let before = remote.seen().len();
+        let rep = Box::pin(crate::land::check::check(
+            &forge,
+            &fx.s,
+            &r.b,
+            "demo",
+            8,
+            Some(&b),
+        ))
+        .await
+        .unwrap();
+        let gate_line = rep.lines.iter().find(|l| l.name == "gate").unwrap();
+        assert_eq!(
+            gate_line.status,
+            CheckStatus::Holds,
+            "land check gate line should hold: {}",
+            rep.text()
+        );
+        assert!(
+            remote.seen().len() > before,
+            "land check read the landing tree from the forge remote"
+        );
+
+        let before = remote.seen().len();
+        let cap_pull = hgl_ai_proto::capacity::Pull {
+            number: 8,
+            head: b.clone(),
+            branch: Some("codex/8-second".into()),
+            draft: false,
+            release: None,
+            ready: true,
+            clean: true,
+            exempt: false,
+            reason: String::new(),
+        };
+        let (_shared, facts) = Box::pin(crate::land::check::current_facts(
+            &forge, &fx.s, &r.b, "demo", &landed, &cap_pull,
+        ))
+        .await
+        .unwrap();
+        match &facts.verdicts {
+            Ok(Verdicts::States(states)) => {
+                assert_eq!(states.len(), 1);
+                assert!(
+                    matches!(&states[0].1, VerdictState::Pass(raw) if raw.contains(&ahead_job_id)),
+                    "{states:?}"
+                );
+            }
+            other => panic!("expected passing verdict state, got {other:?}"),
+        }
+        assert!(
+            remote.seen().len() > before,
+            "land check current_facts read the landing tree from the forge remote"
+        );
+    })
+    .await;
+
+    let seen = remote.seen();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|a| a.as_deref() == Some(header.as_str())),
+        "{seen:?}"
+    );
+    r.stop().await;
+}

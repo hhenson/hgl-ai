@@ -1983,12 +1983,11 @@ async fn fill<F: Forge>(
                 }
             }
             let mut out = Vec::new();
-            let trees = crate::builds::LandingTrees::new(
-                position
-                    .and_then(|p| p.projected_url())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| s.clone_url_for(repo)),
+            let trees = crate::builds::LandingTrees::for_repo_or_local(
+                s,
+                repo,
                 forge.git_read_token(),
+                position.and_then(|p| p.projected_url()),
             );
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
@@ -2206,12 +2205,11 @@ async fn fill<F: Forge>(
                 return Err(resp("generated carry", "no chain"));
             };
             let base = f.verdict_base.as_deref().unwrap_or(main);
-            let trees = crate::builds::LandingTrees::new(
-                position
-                    .and_then(|p| p.projected_url())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| s.clone_url_for(repo)),
+            let trees = crate::builds::LandingTrees::for_repo_or_local(
+                s,
+                repo,
                 forge.git_read_token(),
+                position.and_then(|p| p.projected_url()),
             );
             let landing = trees.of(&head, base).await;
             let seen =
