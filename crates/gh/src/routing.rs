@@ -2839,6 +2839,41 @@ pub(crate) enum CarriedOutcome {
     KeepWaiting,
 }
 
+async fn check_live_carry_target<F: crate::forge::Forge>(
+    forge: &F,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    planned_head: &str,
+    planned_main: &str,
+) -> Result<Option<CarriedOutcome>> {
+    let current = forge
+        .fetch_pr(repo, pr)
+        .await
+        .map_err(crate::redacted_gh_error("rechecking carried Ready"))?;
+    if current.state != "open" || current.merged {
+        return Ok(Some(CarriedOutcome::Done));
+    }
+    if current.draft
+        || current.base != "main"
+        || current.head != head
+        || planned_head.is_empty()
+        || head != planned_head
+    {
+        return Ok(Some(CarriedOutcome::KeepWaiting));
+    }
+    let live_main = forge
+        .main_head(repo)
+        .await
+        .map_err(crate::redacted_gh_error(
+            "reading main for merge-only Ready",
+        ))?;
+    if planned_main.is_empty() || live_main != planned_main {
+        return Ok(Some(CarriedOutcome::KeepWaiting));
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn confirm_and_record_merge_carried<F: crate::forge::Forge>(
     forge: &F,
@@ -2853,41 +2888,30 @@ pub(crate) async fn confirm_and_record_merge_carried<F: crate::forge::Forge>(
     record: bool,
 ) -> Result<CarriedOutcome> {
     let head = item.note.head.as_deref().unwrap_or("");
-    let current = forge
-        .fetch_pr(repo, pr)
-        .await
-        .map_err(crate::redacted_gh_error("rechecking carried Ready"))?;
-    if current.state != "open" || current.merged {
-        return Ok(CarriedOutcome::Done);
-    }
-    if !current.draft
-        && current.base == "main"
-        && current.head == head
-        && !planned_head.is_empty()
-        && head == planned_head
+    if let Some(early) =
+        check_live_carry_target(forge, repo, pr, head, planned_head, planned_main).await?
     {
-        let live_main = forge
-            .main_head(repo)
-            .await
-            .map_err(crate::redacted_gh_error(
-                "reading main for merge-only Ready",
-            ))?;
-        if !planned_main.is_empty()
-            && live_main == planned_main
-            && matches!(
-                same_patch_carry_for_routing(forge, s, bus, repo, pr, head, &live_main).await?,
-                crate::gate::MergeCarry::SamePatchPassed
-            )
-        {
-            let line = if record {
-                record_merge_review_carried(bus, lease, s, item, repo, pr, head).await?
-            } else {
-                String::new()
-            };
-            return Ok(CarriedOutcome::Carried(line));
-        }
+        return Ok(early);
     }
-    Ok(CarriedOutcome::KeepWaiting)
+    if !matches!(
+        same_patch_carry_for_routing(forge, s, bus, repo, pr, head, planned_main).await?,
+        crate::gate::MergeCarry::SamePatchPassed
+    ) {
+        return Ok(CarriedOutcome::KeepWaiting);
+    }
+    // `prepare_carry_facts` reads the PR again and checks only the head SHA;
+    // verify live PR state and main after the proof before recording.
+    if let Some(early) =
+        check_live_carry_target(forge, repo, pr, head, planned_head, planned_main).await?
+    {
+        return Ok(early);
+    }
+    let line = if record {
+        record_merge_review_carried(bus, lease, s, item, repo, pr, head).await?
+    } else {
+        String::new()
+    };
+    Ok(CarriedOutcome::Carried(line))
 }
 
 async fn record_merge_review_carried(

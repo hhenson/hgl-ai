@@ -1804,7 +1804,7 @@ async fn trial_e_routing_followups_from_round_2_review() {
             "draft PR must not record carry either in execute or same-round recheck"
         );
 
-        // Retargeted PR with stale snapshot must also stay parked without recording carry.
+        // Retargeted PR at first confirmation read (`+2`) must stay parked without recording carry.
         fx.api.set(|r| {
             r.pulls.get_mut(&7).unwrap().draft = false;
         });
@@ -1821,6 +1821,27 @@ async fn trial_e_routing_followups_from_round_2_review() {
         assert!(
             bus.routing_last(seq).await.unwrap().is_none(),
             "retargeted PR must not record carry on recheck"
+        );
+
+        // Same-head draft/retarget on the proof's later read (`prepare_carry_facts`, `+3`)
+        // and post-proof recheck (`+4`) must not record carry even though the initial read (`+2`)
+        // still looked current.
+        let pull_calls2 = fx
+            .api
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == Method::Get && c.path.ends_with("/pulls/7"))
+            .count();
+        for offset in [3, 4] {
+            fx.api.edit_reply("pulls/7", pull_calls2 + offset, |v| {
+                v["draft"] = json!(true);
+                v["base"]["ref"] = json!("release");
+            });
+        }
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert!(
+            bus.routing_last(seq).await.unwrap().is_none(),
+            "draft/retarget during proof must not record carry"
         );
 
         // Once PR is non-draft on main, recheck records carry once cleanly.

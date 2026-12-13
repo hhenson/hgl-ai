@@ -1619,7 +1619,9 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
     if skip_local_verdicts_with_forge(forge, repo, main, head, &rules.verdicts_skip_paths).await? {
         return Ok(carry_ask());
     }
-    let trees = crate::builds::LandingTrees::new(url, forge.git_read_token());
+    let projected = (repo == RECEIPT_CARRY_REPO).then_some(s.receipt_carry_url.as_str());
+    let trees =
+        crate::builds::LandingTrees::for_repo_or_local(s, repo, forge.git_read_token(), projected);
     let mut states = Vec::with_capacity(rules.verdicts.len());
     for name in &rules.verdicts {
         let st = Box::pin(crate::builds::verdict_state_with(
