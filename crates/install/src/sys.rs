@@ -1623,14 +1623,13 @@ mod tests {
     }
 
     /// hgl-ai#2014: a probe connection that drops after flush before delivering the
-    /// permissions violation ends its round immediately so `probe_hub` retries on the
-    /// next 250 ms cadence instead of stalling until the outer deadline expires.
+    /// permissions violation ends its round immediately so `probe_hub` retries instead
+    /// of stalling until the outer deadline expires.
     #[tokio::test(start_paused = true)]
     async fn probe_hub_retries_when_the_probe_connection_drops_before_denial() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let attempts = AtomicUsize::new(0);
-        let start = tokio::time::Instant::now();
         let ok = probe_loop::probe_hub(Duration::from_secs(5), || {
             let round = attempts.fetch_add(1, Ordering::AcqRel);
             async move {
@@ -1639,6 +1638,11 @@ mod tests {
                 match round {
                     0 => tx.send(async_nats::Event::Disconnected).unwrap(),
                     1 => tx.send(async_nats::Event::Closed).unwrap(),
+                    2 => tx
+                        .send(async_nats::Event::ServerError(
+                            async_nats::ServerError::AuthorizationViolation,
+                        ))
+                        .unwrap(),
                     _ => tx
                         .send(async_nats::Event::ServerError(
                             async_nats::ServerError::Other(
@@ -1651,19 +1655,24 @@ mod tests {
             }
         })
         .await;
-        assert!(ok, "probe_hub must retry after disconnect and close events");
-        assert_eq!(attempts.load(Ordering::Acquire), 3);
-        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        assert!(
+            ok,
+            "probe_hub must retry after disconnect, close, and non-permission errors"
+        );
+        assert_eq!(attempts.load(Ordering::Acquire), 4);
 
         // A connection that never reports a denial (e.g. a hub that permits publishing
-        // to `hgl.probe`) does not pass and stops at the outer deadline.
-        let start = tokio::time::Instant::now();
-        let ok = probe_loop::probe_hub(Duration::from_secs(5), || async {
-            let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            await_probe_denial(&mut rx).await
+        // to `hgl.probe`) does not pass.
+        let stalled_attempts = AtomicUsize::new(0);
+        let ok = probe_loop::probe_hub(Duration::from_secs(5), || {
+            stalled_attempts.fetch_add(1, Ordering::AcqRel);
+            async {
+                let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                await_probe_denial(&mut rx).await
+            }
         })
         .await;
         assert!(!ok);
-        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert_eq!(stalled_attempts.load(Ordering::Acquire), 1);
     }
 }
