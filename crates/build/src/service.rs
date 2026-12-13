@@ -1930,12 +1930,16 @@ async fn lane_loop(
             let snapshot =
                 crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
             let d = Arc::new(d);
+            let renewed = Arc::new(Notify::new());
             let keep = {
+                let renewed = renewed.clone();
                 let d = d.clone();
                 tokio::spawn(async move {
                     loop {
                         tokio::time::sleep(KEEPALIVE).await;
-                        let _ = d.in_progress().await;
+                        if d.in_progress().await.is_ok() {
+                            renewed.notify_one();
+                        }
                     }
                 })
             };
@@ -1965,6 +1969,7 @@ async fn lane_loop(
                             replay,
                             &run,
                             &at,
+                            &renewed,
                             &mut submission,
                         ))
                         .await
@@ -2578,6 +2583,7 @@ async fn run_job(
     replay: bool,
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
+    renewed: &Notify,
     submission: &mut Submission,
 ) -> JobOutcome {
     let mut meta = Meta {
@@ -2650,6 +2656,10 @@ async fn run_job(
                     // Keep the queued recipe identity through checkout. Only the
                     // active recipe read below can authorize a builder verdict.
                     s0.recipe_rev = previous.recipe_rev;
+                }
+                if store::cancelling(previous) {
+                    // The request survived a shutdown or a lost claim response.
+                    return JobOutcome::Publish(Box::new(driver::cancelled(s0)));
                 }
                 if previous.status.is_final() {
                     return JobOutcome::Recover;
@@ -2740,11 +2750,31 @@ async fn run_job(
         lane.note_queue(ms);
     }
     let reoffered_from = meta.reoffered_from.clone();
-    match Box::pin(execute_job(
-        bus, lane, settings, job, cancel, budget, meta, s0, seq, run, submission,
-    ))
-    .await
-    {
+    // A client stop interrupts execution only. Shutdown still owns the
+    // publication budget and only shutdown can send an unfinished job back.
+    let execution = Cancel::default();
+    let steps = execution.clone();
+    let _shutdown = cancel.hook(move || steps.cancel());
+    let work = Box::pin(execute_job(
+        bus,
+        lane,
+        settings,
+        job,
+        &execution,
+        cancel,
+        budget,
+        meta,
+        s0.clone(),
+        seq,
+        run,
+        submission,
+    ));
+    let (result, requested) =
+        Box::pin(store::cancellable(bus, &job.id, &execution, renewed, work)).await;
+    if requested {
+        return JobOutcome::Publish(Box::new(driver::cancelled(result.unwrap_or(s0))));
+    }
+    match result {
         Some(summary) => JobOutcome::Publish(Box::new(summary)),
         None => {
             // Claimed, and handed back for its redelivery (a shutdown or a cancellation,
@@ -2774,6 +2804,7 @@ async fn execute_job(
     settings: &Settings,
     job: &BuildJob,
     cancel: &Cancel,
+    shutdown: &Cancel,
     budget: &StopBudget,
     meta: Meta,
     mut s0: Summary,
@@ -3047,7 +3078,7 @@ async fn execute_job(
                 lane.clone(),
                 bus.clone(),
                 budget.clone(),
-                cancel.clone(),
+                shutdown.clone(),
             )
         });
         let drive = blocking(move || {
@@ -3102,6 +3133,9 @@ async fn execute_job(
                     slot: lease,
                     keep,
                 });
+        }
+        if cancel.is_cancelled() && !shutdown.is_cancelled() {
+            return Some(driven.summary);
         }
         if closed && driven.unreachable {
             return Some(stopped_after_closure(driven.summary));
@@ -3816,6 +3850,7 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
             // A restart interrupted the gate check or rollback. Restore
             // queue visibility under the idle guard for this delivery only.
             if s.status == BuildStatus::Running
+                && !store::cancelling(&s)
                 && s.host == lane.label
                 && std::fs::read(dir.join(REQUEUED_MARKER)).is_ok_and(|v| v == d.seq.to_be_bytes())
                 && has_request(&dir, &s)

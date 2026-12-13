@@ -243,9 +243,7 @@ impl GateBuilds {
             issue: w.pr,
             steps: None,
             recipe_rev: None,
-            // A gate build keeps going (hgl-ai#992): a failure still fails the verdict,
-            // and the independent steps after it still report why they passed or broke.
-            keep_going: true,
+            keep_going: false,
             cold: false,
             worktree: false,
             source: None,
@@ -731,7 +729,12 @@ pub(crate) async fn observe(
                 && s.host == label
         });
     let status = run.as_ref().map(|r| r.status);
-    if refused.is_some() || matches!(status, Some(BuildStatus::NotRun | BuildStatus::Stopped)) {
+    if refused.is_some()
+        || matches!(
+            status,
+            Some(BuildStatus::NotRun | BuildStatus::Stopped | BuildStatus::Cancelled)
+        )
+    {
         let reason = run
             .as_ref()
             .and_then(|r| r.not_run_reason())
@@ -1190,22 +1193,29 @@ async fn resolve(
         }
         let reason = run
             .as_ref()
-            .filter(|s| s.status == BuildStatus::NotRun || s.status == BuildStatus::Stopped)
+            .filter(|s| {
+                matches!(
+                    s.status,
+                    BuildStatus::NotRun | BuildStatus::Stopped | BuildStatus::Cancelled
+                )
+            })
             .and_then(|s| s.not_run_reason())
             .or_else(|| {
                 ours.filter(|v| v.word == VerdictWord::NotRun)
                     .and_then(|v| v.reason.clone())
             });
-        let refused = run
-            .as_ref()
-            .is_some_and(|s| matches!(s.status, BuildStatus::NotRun | BuildStatus::Stopped))
-            || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
+        let refused = run.as_ref().is_some_and(|s| {
+            matches!(
+                s.status,
+                BuildStatus::NotRun | BuildStatus::Stopped | BuildStatus::Cancelled
+            )
+        }) || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
         if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
             // The final step data, when written: a stale builder's `Running` record or an
             // absent one shows neither which steps ran nor which lacked what (r22).
             let done = run.as_ref().filter(|s| s.status.is_final());
-            // Every step's, not only the first reason's: a gate build keeps going, so an
+            // Every step's, not only the first reason's: in a legacy result an
             // earlier missing tool can come first (hgl-ai#1690 r22).
             let sdk_missing: std::collections::BTreeSet<String> = done
                 .into_iter()
@@ -1218,8 +1228,8 @@ async fn resolve(
                 _ if sdk_retried && done.is_none() => {
                     return Ok(VerdictState::NotRun(reason));
                 }
-                // A recorded missing SDK wins over cache recovery: a gate build keeps
-                // going, so a cache miss can come first (r6).
+                // A recorded missing SDK wins over cache recovery: a cache miss
+                // can come first in a legacy result (r6).
                 _ if !sdk_retried && !sdk_missing.is_empty() => {
                     avoid = Some(label);
                     sdk_retried = true;
@@ -1656,10 +1666,8 @@ mod tests {
         assert_eq!(reuse(&[fail], &t), None);
     }
 
-    /// hgl-ai#992: the gate asks for every step and lets the builder keep going, so one
-    /// failure does not hide the verdicts of the steps after it.
     #[test]
-    fn gate_jobs_keep_going() {
+    fn gate_jobs_fail_fast() {
         let builds = GateBuilds::new(Seat::new("controller").unwrap(), "test");
         let (head, main) = ("1".repeat(40), "2".repeat(40));
         let w = Want {
@@ -1671,7 +1679,7 @@ mod tests {
             recipe: 3,
         };
         let job = builds.job(&w, "20261204-180000-abcdef").unwrap();
-        assert!(job.keep_going);
+        assert!(!job.keep_going);
         assert!(job.steps.is_none());
         assert_eq!(job.verdict.as_deref(), Some("linux"));
         assert_eq!(job.base.as_deref(), Some(main.as_str()));

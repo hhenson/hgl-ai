@@ -1286,13 +1286,11 @@ fn a_slot_checkout_replaced_by_a_link_is_checked_out_again() {
     assert!(src.join("lib/a.txt").is_file());
 }
 
-/// A gate build of `head` merged onto `main` for pull request 7. As the gate dispatches
-/// it since hgl-ai#992, it keeps going after a failed step.
+/// A gate build of `head` merged onto `main` for pull request 7.
 fn gate_job(r: &Rig, id: &str, head: &str, name: &str) -> BuildJob {
     let mut j = r.job(id, head);
     j.base = Some(r.heads[0].clone());
     j.issue = 7;
-    j.keep_going = true;
     j.verdict = Some(name.into());
     j
 }
@@ -1582,11 +1580,9 @@ async fn a_gate_build_writes_its_own_platforms_verdict() {
     r.stop().await;
 }
 
-/// hgl-ai#992: a gate build keeps going after a failed step. Its declared dependent is
-/// skipped with the reason, a later independent step still passes, the summary counts all
-/// three outcomes, and the gate still reads a failed verdict.
+/// Even a pre-#2064 gate envelope stops after the first failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_gate_build_keeps_going_and_counts_each_step_outcome() {
+async fn a_gate_failure_skips_dependent_and_independent_steps() {
     use hgl_ai_proto::build::{StepStatus, VerdictValue, VerdictWord};
 
     let Some(r) = Rig::start().await else { return };
@@ -1610,33 +1606,30 @@ memcap_gb = 1
 time = "2m"
 "#;
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
-    let job = gate_job(
+    let mut job = gate_job(
         &r,
         &hgl_ai_proto::build::new_build_id(),
         &r.heads[1],
         mine(),
     );
+    job.keep_going = true;
     send_pr(&r, &job).await;
     let s = r.receipt(&job.id).await;
     assert_eq!(s.status, BuildStatus::Fail, "{s:?}");
     let step = |name: &str| s.steps.iter().find(|x| x.name == name).unwrap();
     assert_eq!(step("break").status, StepStatus::Fail);
     assert_eq!(step("break").exit, Some(1));
-    assert_eq!(step("dependent").status, StepStatus::Skipped);
-    assert_eq!(
-        step("dependent").reason.as_deref(),
-        Some("needs step break, which did not pass")
-    );
-    assert_eq!(step("independent").status, StepStatus::Pass);
+    for name in ["dependent", "independent"] {
+        assert_eq!(step(name).status, StepStatus::Skipped);
+        assert_eq!(step(name).reason.as_deref(), Some("earlier failure"));
+        assert_eq!(step(name).exit, None);
+    }
     let text = hgl_ai_build::summary::render(&s);
     assert!(
-        text.contains("steps: 1 passed, 1 failed, 1 skipped"),
+        text.contains("steps: 0 passed, 1 failed, 2 skipped"),
         "{text}"
     );
-    assert!(
-        text.contains("needs step break, which did not pass"),
-        "{text}"
-    );
+    assert!(text.contains("earlier failure"), "{text}");
     let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let v = VerdictValue::parse(&v.unwrap()).unwrap();
     assert_eq!(v.word, VerdictWord::Fail);
@@ -2650,6 +2643,88 @@ async fn reply_and_notify_share_one_verdict_event() {
     assert_eq!(event.pr, None);
     assert_eq!(event.progress.as_deref(), Some(job.id.as_str()));
     assert!(!event.id.contains("w5") && !event.id.contains("r-"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_follows_a_racing_claim_and_survives_progress_before_subscription() {
+    use hgl_ai_build::exec::Cancel;
+    let Some(r) = Rig::start().await else { return };
+    let job = r.job("20261213-080003-aaaaaa", &r.heads[1]);
+    let mut run = hgl_ai_build::request::queued(&job, &r.lane.record());
+    store::run_put(&r.bus, &run).await.unwrap();
+    let pause = r
+        .bus
+        .pause_write_fixture(&hgl_ai_proto::build::run_key(&job.id), 0);
+    let claim = async {
+        pause.wait().await;
+        run.status = BuildStatus::Running;
+        store::run_put(&r.bus, &run).await.unwrap();
+        pause.wait().await;
+    };
+    let (request, ()) = tokio::join!(store::cancel(&r.bus, &job.id, |_| true), claim);
+    assert!(store::cancelling(&request.unwrap()));
+    assert!(!store::run_put_claimed(&r.bus, &run, &job, 1).await.unwrap());
+    let stop = Cancel::default();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let signal = wake.clone();
+    let _hook = stop.hook(move || signal.notify_one());
+    let ((), requested) =
+        store::cancellable(&r.bus, &job.id, &stop, &Default::default(), wake.notified()).await;
+    assert!(requested);
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_live_gate_reaps_the_step_and_releases_the_only_slot() {
+    use hgl_ai_proto::build::{StepStatus, VerdictValue, VerdictWord};
+    let Some(r) = Rig::start_with(Opts {
+        concurrency: Some(1),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let recipe = r#"repo = "demo"
+[[step]]
+name = "block"
+run = "mkfifo wait && cat wait | cat"
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "quick"
+run = "true"
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let job = gate_job(&r, "20261213-080001-aaaaaa", &r.heads[1], mine());
+    let next = step_job(&r, "20261213-080002-aaaaaa", "quick");
+    let mut run = r.watch_run(&job.id).await;
+    send_pr(&r, &job).await;
+    run.step_running().await;
+    r.send(&next).await;
+    assert!(store::cancel(&r.bus, &job.id, |_| false).await.is_err());
+    assert!(store::cancel_queued(&r.bus, &job.id).await.is_err());
+    let pending = store::cancel(&r.bus, &job.id, |s| s.requester.as_deref() == Some("w1"))
+        .await
+        .unwrap();
+    assert!(store::cancelling(&pending));
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Cancelled, "{done:?}");
+    assert_eq!(done.steps[0].status, StepStatus::Stopped);
+    assert_eq!(done.steps[1].status, StepStatus::Stopped);
+    assert_eq!(
+        store::run_get(&r.bus, &job.id).await.unwrap().unwrap(),
+        done
+    );
+    let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert_eq!(
+        VerdictValue::parse(&raw.unwrap()).unwrap().word,
+        VerdictWord::NotRun
+    );
+    assert_eq!(r.receipt(&next.id).await.status, BuildStatus::Pass);
+    r.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

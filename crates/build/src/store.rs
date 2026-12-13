@@ -321,15 +321,74 @@ pub(crate) async fn run_update_revision(
         .await?)
 }
 
-/// Competes with the builder's queued-to-running transition at the same revision.
-/// Cancel a queued build, retrying transient CAS conflicts while it remains `Queued`.
+/// Internal queue management must never interrupt a job that won the claim.
 pub async fn cancel_queued(bus: &Bus, id: &str) -> Result<Summary, StoreError> {
+    cancel(bus, id, |s| s.status != BuildStatus::Running).await
+}
+
+const CANCELLING: &str = "cancellation requested";
+
+pub fn cancelling(s: &Summary) -> bool {
+    s.status == BuildStatus::Running && s.reason.as_deref() == Some(CANCELLING)
+}
+
+/// Wait for the execution to unwind after signalling it. Dropping a
+/// spawn_blocking handle would leave the process tree and its slot live.
+pub async fn cancellable<T>(
+    bus: &Bus,
+    id: &str,
+    stop: &crate::exec::Cancel,
+    renewed: &tokio::sync::Notify,
+    execution: impl Future<Output = T>,
+) -> (T, bool) {
+    tokio::pin!(execution);
+    // Rearm a broken subscription on the next successful delivery renewal
+    // or foreground progress write. The first event includes the latest value.
+    let requested = async {
+        while let Err(e) = bus.wait_run(id, cancelling).await {
+            tracing::warn!(id, "watching cancellation: {e}");
+            renewed.notified().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = Box::pin(requested) => {
+            stop.cancel();
+            (execution.await, true)
+        }
+        result = &mut execution => (result, false),
+    }
+}
+
+/// Cancel queued work immediately. For a claimed run, the execution owner
+/// stops the process tree and publishes the final summary and receipt.
+/// Recheck authority on every revision, including a concurrent claim.
+pub async fn cancel(
+    bus: &Bus,
+    id: &str,
+    allowed: impl Fn(&Summary) -> bool,
+) -> Result<Summary, StoreError> {
     const CONFLICTS: usize = 16;
     for attempt in 0..CONFLICTS {
         let Some((s, revision)) = run_revision(bus, id).await? else {
             return Err(StoreError::Other(format!("no build {id}")));
         };
-        match cancel_queued_revision(bus, s, revision).await {
+        if !allowed(&s) {
+            return Err(StoreError::Other(format!(
+                "not allowed to cancel build {id}"
+            )));
+        }
+        if cancelling(&s) || s.status == BuildStatus::Cancelled {
+            return Ok(s);
+        }
+        let result = if s.status == BuildStatus::Running {
+            let mut pending = s;
+            pending.reason = Some(CANCELLING.into());
+            run_update(bus, &pending, revision).await.map(|()| pending)
+        } else {
+            cancel_queued_revision(bus, s, revision).await
+        };
+        match result {
             Err(StoreError::Bus(hgl_ai_bus::BusError::Conflict { .. }))
                 if attempt + 1 < CONFLICTS => {}
             other => return other,
@@ -382,6 +441,23 @@ pub async fn run_revision(bus: &Bus, id: &str) -> Result<Option<(Summary, u64)>,
         ));
     }
     Ok(Some((s, e.revision)))
+}
+
+/// A progress or requeue write must never erase the stop request before
+/// the execution owner sees it. The CAS also covers a request in flight.
+async fn progress_revision(bus: &Bus, id: &str) -> Result<Option<u64>, StoreError> {
+    match run_revision(bus, id).await? {
+        Some((s, _)) if cancelling(&s) || s.status.is_final() => Ok(None),
+        Some((_, revision)) => Ok(Some(revision)),
+        None => Ok(Some(0)),
+    }
+}
+
+pub async fn foreground_progress(bus: &Bus, s: &Summary) -> Result<(), StoreError> {
+    if let Some(revision) = progress_revision(bus, &s.id).await? {
+        run_update(bus, s, revision).await?;
+    }
+    Ok(())
 }
 
 /// Put `run.<id>` (the bounded copy); a final one also trims to [`RUN_RETENTION`].
@@ -526,7 +602,13 @@ pub async fn run_put_claimed(
     let mut attempts_left = 16;
     loop {
         attempts_left -= 1;
-        let revision = bus.build_revision(&key).await?;
+        let revision = if s.status.is_final() {
+            bus.build_revision(&key).await?
+        } else if let Some(revision) = progress_revision(bus, &s.id).await? {
+            revision
+        } else {
+            return Ok(false);
+        };
         if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
             return Ok(false);
         }

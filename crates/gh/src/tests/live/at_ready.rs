@@ -86,7 +86,7 @@ impl Ports for TestPorts<'_> {
         Ok((main, states))
     }
 
-    async fn cancel(&self, bus: &Bus, id: &str) -> crate::Result<()> {
+    async fn before_cancel(&self) -> crate::Result<()> {
         // One test task: the load and the subtraction are not raced.
         if self.cancel_fails.load(Ordering::SeqCst) > 0 {
             self.cancel_fails.fetch_sub(1, Ordering::SeqCst);
@@ -94,10 +94,7 @@ impl Ports for TestPorts<'_> {
                 "the hub did not answer".into(),
             )));
         }
-        hgl_ai_build::store::cancel_queued(bus, id)
-            .await
-            .map(drop)
-            .map_err(|e| crate::Error::Invalid(e.to_string()))
+        Ok(())
     }
 }
 
@@ -388,10 +385,8 @@ async fn a_build_sent_before_a_restart_is_still_stopped_by_a_newer_ready() {
     t.r.stop().await;
 }
 
-/// A cancellation the hub did not answer is kept and tried again; a build already started
-/// is told apart and not kept.
 #[tokio::test]
-async fn a_failed_cancellation_is_retried_and_a_started_build_is_let_go() {
+async fn a_failed_cancellation_is_retried_and_a_started_build_is_signalled() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     t.ready(&h1, "[codex] Ready").await;
@@ -408,7 +403,7 @@ async fn a_failed_cancellation_is_retried_and_a_started_build_is_let_go() {
     let jobs = t.jobs().await;
     assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
     assert!(queued(&jobs[1].1));
-    // A third head, whose predecessor a builder has started: not cancellable, so settled.
+    // A third head, whose predecessor a builder has started: signal its owner.
     let h3 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "three\n");
     let mut run = jobs[1].1.clone().unwrap();
     run.status = BuildStatus::Running;
@@ -417,12 +412,13 @@ async fn a_failed_cancellation_is_retried_and_a_started_build_is_let_go() {
     t.look(&t.forge(&h3, &m1)).await;
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 3);
-    assert_eq!(jobs[1].1.as_ref().unwrap().status, BuildStatus::Running);
+    assert!(hgl_ai_build::store::cancelling(jobs[1].1.as_ref().unwrap()));
+    assert!(queued(&jobs[2].1));
     t.r.stop().await;
 }
 
 #[tokio::test]
-async fn a_landing_goes_ahead_of_a_build_asked_at_ready_and_never_loses_one_it_asked() {
+async fn a_landing_goes_ahead_of_ready_but_a_push_also_cancels_its_job() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     t.ready(&h1, "[codex] Ready").await;
@@ -440,13 +436,13 @@ async fn a_landing_goes_ahead_of_a_build_asked_at_ready_and_never_loses_one_it_a
     assert_eq!(jobs[0].0.id, at_ready_id);
     assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
     assert!(!jobs[1].0.at_ready && queued(&jobs[1].1));
-    // A newer Ready stops builds it asked and none the landing asked.
+    // A push supersedes the landing too.
     let h2 = commit_on(&t.r.seed, "feature", &m1, "g.txt", "two\n");
     t.ready(&h2, "[codex] Ready two").await;
     t.look(&t.forge(&h2, &m1)).await;
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 3);
-    assert!(queued(&jobs[1].1), "the landing's build stays queued");
+    assert_eq!(jobs[1].1.as_ref().unwrap().status, BuildStatus::NotRun);
     assert!(jobs[2].0.at_ready && queued(&jobs[2].1));
     // A build that has started is waited for, not asked again.
     let mut run = jobs[2].1.clone().unwrap();
@@ -470,6 +466,43 @@ async fn a_landing_goes_ahead_of_a_build_asked_at_ready_and_never_loses_one_it_a
         other => panic!("{other:?}"),
     }
     assert_eq!(t.jobs().await.len(), 4);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_push_finds_a_running_landing_without_its_dispatch_and_spares_iterations() {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{new_build_id, reply_seat};
+
+    let Some(mut t) = Rig::start().await else {
+        return;
+    };
+    t.s.gates.get_mut("demo").unwrap().at_ready = false;
+    t.landing(&t.r.head, &t.r.m1).await;
+    let (mut iteration, run) = t.jobs().await.remove(0);
+    let mut running = run.unwrap();
+    running.status = BuildStatus::Running;
+    store::run_put(&t.r.b, &running).await.unwrap();
+    let key = t.r.b.state_keys("gate.build.").await.unwrap().remove(0);
+    t.r.b.state_del(&key).await.unwrap();
+
+    iteration.verdict = None;
+    iteration.id = new_build_id();
+    iteration.reply_to = reply_seat(&iteration.id).unwrap();
+    let b = parked_builder(&t.r).await;
+    request::send_recorded(&t.r.b, Seat::new("w1").unwrap(), &b, &iteration)
+        .await
+        .unwrap();
+    // A base change leaves both alone. A push finds only the old gate.
+    t.look(&t.forge(&t.r.head, &"4".repeat(40))).await;
+    assert_eq!(
+        store::run_get(&t.r.b, &running.id).await.unwrap().unwrap(),
+        running
+    );
+    t.look(&t.forge(&"2".repeat(40), &t.r.m1)).await;
+    let jobs = t.jobs().await;
+    assert!(store::cancelling(jobs[0].1.as_ref().unwrap()));
+    assert!(queued(&jobs[1].1));
     t.r.stop().await;
 }
 
@@ -639,8 +672,8 @@ impl Ports for ErrAfterSend<'_> {
         Err(crate::Error::Invalid("the hub went away".into()))
     }
 
-    async fn cancel(&self, bus: &Bus, id: &str) -> crate::Result<()> {
-        self.0.cancel(bus, id).await
+    async fn before_cancel(&self) -> crate::Result<()> {
+        self.0.before_cancel().await
     }
 }
 
@@ -812,12 +845,12 @@ impl Ports for OnPull<'_> {
         }
     }
 
-    async fn cancel(&self, bus: &Bus, id: &str) -> crate::Result<()> {
+    async fn before_cancel(&self) -> crate::Result<()> {
         let hook = self.on_cancel.lock().unwrap().take();
         if let Some(hook) = hook {
             hook().await;
         }
-        self.inner.cancel(bus, id).await
+        self.inner.before_cancel().await
     }
 }
 
@@ -909,12 +942,9 @@ async fn a_head_move_or_a_closure_cancels_the_build_its_claim_still_names() {
     t.r.stop().await;
 }
 
-/// hgl-ai#1810 review: a landing takes a pair over while a look has the build read as
-/// queued at Ready. The look reads the dispatch again before it cancels, so a job the
-/// landing owns is not cancelled; and a landing that took an unsent pair over leaves a
-/// marker that no later look cancels against.
+/// A takeover fences this look. The next checks even a landing's job.
 #[tokio::test]
-async fn a_look_never_cancels_a_build_a_landing_took_over() {
+async fn a_look_rechecks_a_takeover_at_the_next_look() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());
     t.ready(&h1, "[codex] Ready").await;
@@ -941,14 +971,16 @@ async fn a_look_never_cancels_a_build_a_landing_took_over() {
         .unwrap();
     assert!(queued(&t.jobs().await[0].1), "the landing's job is kept");
     drop(ports);
-    // And every later look.
     t.look(&fx).await;
-    assert!(queued(&t.jobs().await[0].1));
+    assert_eq!(
+        t.jobs().await[0].1.as_ref().unwrap().status,
+        BuildStatus::NotRun
+    );
     t.r.stop().await;
 }
 
 /// A landing that finds the pair's intent unsent takes it over as its own: the intent
-/// leaves Ready, and a pull request that has moved on does not cancel the landing's job.
+/// leaves Ready, but a push still cancels it.
 #[tokio::test]
 async fn a_landing_that_takes_an_unsent_pair_over_marks_it_before_it_sends() {
     let Some(t) = Rig::start().await else { return };
@@ -967,7 +999,10 @@ async fn a_landing_that_takes_an_unsent_pair_over_marks_it_before_it_sends() {
     assert!(d.get("at_ready").is_none(), "{d}");
     assert_eq!(d["sent"], true);
     t.look(&t.forge(&"2".repeat(40), &m1)).await;
-    assert!(queued(&t.jobs().await[0].1));
+    assert_eq!(
+        t.jobs().await[0].1.as_ref().unwrap().status,
+        BuildStatus::NotRun
+    );
     t.r.stop().await;
 }
 
@@ -1036,7 +1071,10 @@ async fn a_takeover_after_the_look_read_the_dispatch_leaves_the_adopted_job() {
     assert!(d.get("at_ready").is_none(), "{d}");
     drop(ports);
     t.look(&fx).await;
-    assert!(queued(&t.jobs().await[0].1));
+    assert_eq!(
+        t.jobs().await[0].1.as_ref().unwrap().status,
+        BuildStatus::NotRun
+    );
     t.r.stop().await;
 }
 
@@ -1072,6 +1110,9 @@ async fn a_takeover_after_the_look_fenced_the_dispatch_asks_its_own_job() {
     );
     drop(ports);
     t.look(&fx).await;
-    assert!(queued(&t.jobs().await[1].1));
+    assert_eq!(
+        t.jobs().await[1].1.as_ref().unwrap().status,
+        BuildStatus::NotRun
+    );
     t.r.stop().await;
 }

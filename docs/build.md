@@ -298,8 +298,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 
   An agent reads the summary, not the log. The summary is bounded (at most 4 KiB of text;
   `summary.json` keeps 200 errors and failures). Steps run in recipe order; the first that
-  does not pass skips the rest unless `--keep-going` (gate builds always keep going,
-  BUILD-15). Logs go to
+  does not pass skips the rest unless an iteration uses `--keep-going` (BUILD-15). Logs go to
   `$HGL_AI_TASK_DIR/build-logs/<id>/<step>.log` (stdout and stderr together), with
   `status.json` and `summary.json`; `hgl-ai build log ID STEP --bytes A-B` prints a range.
   On the build host it also finds retained logs in other task directories under the
@@ -596,8 +595,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     hold the queue (hgl-ai#1250): the builder takes jobs, retries the pass each heartbeat
     beside them, keeping every job directory in use, and lends no slot until the cache
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
-    says what is left. `hgl-ai build cancel ID` cancels a queued
-    build atomically. A builder reports the cancellation when it receives that job.
+    says what is left. The requester, configured controller or a configured operator
+    can run `hgl-ai build cancel ID`. A queued build becomes `not-run` atomically.
+    For a running build the command records `cancellation requested` on its run.
+    The owner watches the run, signals the active step process groups and waits for
+    cleanup. It then publishes `cancelled` (gate verdict `not-run`) and releases
+    the slot. Use `build wait ID` for the final result.
     On the host that ran a foreground or native builder job, use
     `hgl-ai build stop --stale ID` to close a confirmed orphan without waiting for
     a sweep. Pass `--log-dir DIR` for a legacy foreground run with retained custom
@@ -659,10 +662,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     revision. It merges the head onto `base`, runs the current recipe with its path
     filters, and records the commit it merged onto (`base_sha` in the summary). A job
     with a final verdict for the exact pair and recipe skips checkout and all steps.
-    A gate build keeps going after a step fails: every independent step still runs and
-    reports, a step whose `needs step:` prerequisite failed (or was skipped for that
-    reason) is skipped with its reason, and the summary counts passed, failed and skipped
-    steps. The failed step still makes the verdict `fail`.
+    The first failed step ends the gate with `fail`. The driver interrupts
+    active siblings and reports unstarted selected steps as `skipped: earlier failure`.
+    This applies even to older gate requests carrying `keep_going`.
   - A full verdict (hgl-ai#1073): a gate job with `full` runs every step of the recipe
     for its platform, none left out by path. It writes its verdict in the full key
     (`<pair>` over `<head> <main> r<rev> full`) with `scope=full` after `tree`. Only a
@@ -720,21 +722,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `build gate` does, for the head the pull request still has (PC-1), marking each job
     `at_ready`. `HGL_STATE/coord.atready` claims the head by compare-and-set before the
     ask, so a redelivered Ready, two coordinators or a restart start one build (PC-10,
-    PC-11). A Ready older than 6 h is left to the controller. Each look cancels a queued
-    `at_ready` build of a head its pull request has left (closed, or at another head), even
-    when `coord.atready` still names that head: the builds are found by their dispatch
-    intents, which name the repository and are written before the send, so one is cancelled
-    whoever sent it and whenever its sender stopped. Reads per look: one listing of
-    `gate.build.*`, one run read per `at_ready` dispatch, one forge read per pull request
-    with such a build still queued (none without one), and, per build to
-    cancel, one dispatch read and one compare-and-swap write of it (as sent). A landing marks
-    the pair its own (`at_ready` false) before it sends; the look's swap and a landing's
-    marker write are fenced against each other by the dispatch's revision, so whichever comes
-    first wins: a landing's job is never cancelled, and one that finds the at-Ready build
-    sent and queued cancels it and asks as its own.
-    A failed cancellation is tried again by the next look. It stops none a
-    landing asked for, and none that a builder has started (a running build is not yet
-    stopped: hgl-ai#1806). A builder starts the jobs it holds that are not `at_ready`
+    PC-11). A Ready older than 6 h is left to the controller. Each look checks
+    the forge once per PR with queued or running gate work, using both dispatch
+    intents and outstanding builder deliveries. A new PR head cancels the old
+    head's gate jobs, including landing jobs, even without a new Ready or with
+    Ready dispatch disabled. A change to main alone leaves them in place.
+    A closure still cancels queued Ready jobs. The dispatch revision fences a
+    simultaneous takeover, and the next look retries a failed cancellation.
+    A builder starts the jobs it holds that are not `at_ready`
     first, so a landing's build is never behind one asked at Ready; a landing that finds
     the pair's build queued as `at_ready` cancels it and asks as its own, and waits for
     one already started. A `fail` of a build goes to the Ready's author as one note

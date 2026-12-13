@@ -69,6 +69,30 @@ impl Bus {
         Ok(live_entry(store, key).await?.map(entry))
     }
 
+    /// Observe the current run and subsequent changes without a read/subscribe gap.
+    pub async fn wait_run(&self, id: &str, matches: impl Fn(&Summary) -> bool) -> Result<Summary> {
+        let key = run_key(id);
+        check_kv_key(&key)?;
+        let mut watch = self
+            .build_store()
+            .await?
+            .watch_with_history(&key)
+            .await
+            .map_err(|e| nats("watching build run", e))?;
+        while let Some(change) = watch.next().await {
+            let entry = change.map_err(|e| nats("watching build run", e))?;
+            if entry.operation != kv::Operation::Put {
+                break;
+            }
+            let run: Summary = serde_json::from_slice(&entry.value)
+                .map_err(|_| BusError::Undecodable { key: key.clone() })?;
+            if run.id == id && matches(&run) {
+                return Ok(run);
+            }
+        }
+        Err(nats("watching build run", "watch ended"))
+    }
+
     /// The value of `key` at `revision`, if that revision is still kept and is a write.
     pub async fn build_get_revision(&self, key: &str, revision: u64) -> Result<Option<BuildEntry>> {
         check_kv_key(key)?;

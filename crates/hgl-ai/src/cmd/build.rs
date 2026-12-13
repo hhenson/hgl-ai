@@ -48,7 +48,7 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         log_dir: Option<PathBuf>,
     },
-    /// Cancel a queued build on the hub.
+    /// Cancel a queued or running build on the hub.
     Cancel { id: String },
     /// Close an orphaned running or paused record on its owning host.
     Stop {
@@ -349,8 +349,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Status { id, log_dir } => status(ctx, &id, log_dir).await,
         Cmd::Cancel { id } => {
             check_build_id(&id)?;
-            let (_, bus) = connect(ctx).await?;
-            print_summary(ctx, &store::cancel_queued(&bus, &id).await?);
+            let (cfg, bus) = connect(ctx).await?;
+            let caller = sender(&cfg)?;
+            let run = store::cancel(&bus, &id, |s| {
+                may_cancel(&cfg, &caller, s.requester.as_deref())
+            })
+            .await?;
+            print_summary(ctx, &run);
             Ok(EXIT_OK)
         }
         Cmd::Stop { id, log_dir, .. } => {
@@ -559,6 +564,18 @@ fn requester(cfg: Option<&Config>) -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| host_label(cfg))
+}
+
+fn may_cancel(cfg: &Config, caller: &Seat, requester: Option<&str>) -> bool {
+    // Coordinator requests annotate the seat with the source of the ask.
+    let seat = requester.map(|r| {
+        r.strip_suffix(", at Ready")
+            .or_else(|| r.strip_suffix(", ahead"))
+            .unwrap_or(r)
+    });
+    seat == Some(caller.as_str())
+        || cfg.github.controller == caller.as_str()
+        || cfg.controller.operators.contains(caller)
 }
 
 fn sender(cfg: &Config) -> anyhow::Result<Seat> {
@@ -1176,7 +1193,9 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         cancel_on_signal(cancel.clone(), term_wait).context("setting up build signal handlers")?;
     let bus = bus.map(Arc::new);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
+    let renewed = Arc::new(tokio::sync::Notify::new());
     let fwd = {
+        let renewed = renewed.clone();
         let (bus, dir, foreground) = (bus.clone(), run_dir.clone(), foreground.clone());
         tokio::spawn(async move {
             let mut warned = false;
@@ -1189,19 +1208,22 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
                         Err(e) => tracing::warn!("recording the start of build {}: {e}", s.id),
                     }
                 }
-                if let Some(b) = &bus
-                    && let Err(e) = store::run_put(b, &s).await
-                    && !warned
-                {
-                    eprintln!("hgl-ai: keeping the run on the hub: {e}");
-                    warned = true;
+                if let Some(b) = &bus {
+                    match store::foreground_progress(b, &s).await {
+                        Ok(()) => renewed.notify_one(),
+                        Err(e) if !warned => {
+                            eprintln!("hgl-ai: keeping the run on the hub: {e}");
+                            warned = true;
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
         })
     };
     let c2 = cancel.clone();
     let progress_state = signal_state.clone();
-    let driven = tokio::task::spawn_blocking(move || {
+    let drive = tokio::task::spawn_blocking(move || {
         driver::drive(&exec, &ws, &recipe, &meta, &opts, &c2, &mut |s| {
             let interrupted = progress_state
                 .lock()
@@ -1212,12 +1234,16 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             }
             let _ = tx.send(s.clone());
         })
-    })
-    .await
-    .context("the build stopped")?;
+    });
+    let (driven, requested) = match &bus {
+        Some(b) => Box::pin(store::cancellable(b, &id, &cancel, &renewed, drive)).await,
+        None => (drive.await, false),
+    };
     let _ = fwd.await;
-    let mut s = driven.summary;
-    if in_turn {
+    let mut s = driven.context("the build stopped")?.summary;
+    if requested {
+        s = driver::cancelled(s);
+    } else if in_turn {
         let state = signal_state.lock().unwrap_or_else(|e| e.into_inner());
         mark_turn_interruption(&mut s, &state);
     }
@@ -1838,7 +1864,10 @@ async fn wait_remote(
         if let Some(s) = store::run_get(bus, id).await?
             && (matches!(
                 s.status,
-                BuildStatus::Pass | BuildStatus::Fail | BuildStatus::NotRun
+                BuildStatus::Pass
+                    | BuildStatus::Fail
+                    | BuildStatus::NotRun
+                    | BuildStatus::Cancelled
             ) || hgl_ai_build::orphan::is_orphan_stop(&s))
         {
             return Ok(Some(s));
@@ -1945,7 +1974,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
                     issue: a.pr,
                     steps: None,
                     recipe_rev: None,
-                    keep_going: true,
+                    keep_going: false,
                     cold,
                     worktree: false,
                     source: None,
@@ -3025,6 +3054,25 @@ mod tests {
     use super::*;
 
     use hgl_ai_proto::build::BuilderRecord;
+
+    #[test]
+    fn only_the_requester_controller_and_configured_operators_can_cancel() {
+        let mut cfg = Config::new("lab");
+        cfg.github.controller = "chief".into();
+        cfg.controller.operators = vec![Seat::new("ops").unwrap()];
+        let allowed = |s| may_cancel(&cfg, &Seat::new(s).unwrap(), Some("w1"));
+        assert!(may_cancel(
+            &cfg,
+            &Seat::new("coord").unwrap(),
+            Some("coord, ahead")
+        ));
+        for seat in ["w1", "chief", "ops"] {
+            assert!(allowed(seat));
+        }
+        for seat in ["w10", "controller", "operator", "lab"] {
+            assert!(!allowed(seat));
+        }
+    }
 
     #[test]
     fn a_turn_cannot_name_the_seat_its_review_import_records() {
