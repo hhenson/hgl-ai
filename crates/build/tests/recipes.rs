@@ -1746,6 +1746,61 @@ fn hgl_core_conformance_execution_selection() {
     );
 }
 
+#[test]
+fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
+    use hgl_ai_proto::build::Platform;
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
+    let group = |name| {
+        step_of(&recipe, name)
+            .cargo_group
+            .as_deref()
+            .unwrap_or("default")
+    };
+    for platform in [Platform::Linux, Platform::Macos] {
+        for step in recipe.plan(platform, None).unwrap() {
+            let run = step.run_for(platform).unwrap();
+            if run.contains("-p hgl-ai-ci")
+                && !run.contains("-- image context")
+                && step.name != "test"
+            {
+                assert_eq!(group(&step.name), "checks", "{}", step.name);
+            }
+            if run.contains("CARGO_TARGET_DIR=") || run.contains("CARGO_BUILD_BUILD_DIR=") {
+                assert_eq!(step.name, "build_cli");
+            }
+            if run.contains("-p hgl-ai-gh ") {
+                assert_eq!(group(&step.name), "default");
+            }
+        }
+        for (name, target, expected) in [
+            ("build_cli", "--test build_cli", "checkout-target"),
+            ("hgl-ai-cli-integration", "--test build_cli", "default"),
+            ("install-lock-integration", "--test install_lock", "default"),
+            (
+                "closed-stdout-integration",
+                "--test closed_stdout",
+                "default",
+            ),
+            (
+                "gh-gate-integration",
+                "gate::owner_questions::tests",
+                "default",
+            ),
+        ] {
+            let run = step_of(&recipe, name).run_for(platform).unwrap();
+            assert_eq!(group(name), expected);
+            assert!(
+                run.contains("--features integration-tests") && run.contains(target),
+                "{name}"
+            );
+            assert_eq!(
+                run.contains("CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target"),
+                name == "build_cli"
+            );
+        }
+    }
+}
+
 /// hgl-ai#1698 (r25): a shared Rust input selects the workspace `test` step, which asks
 /// for its changed paths, so a change to it alone never skips the suite; the runner then
 /// widens to the full suite. Lint and format follow the toolchain too.
