@@ -469,6 +469,185 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
     }
 }
 
+/// PR #1957 finding 6 (r23): a pre-check job parked for Trial E must resume through
+/// `checks::Job` (checking the current snapshot, appending missing-judgement / finding
+/// details, and writing `observation` + `book.pending_route`) once Trial E falls back to a
+/// focused `MergeReview`.
+#[tokio::test]
+async fn deferred_checked_merge_only_ready_resumes_precheck_when_trial_e_fails() {
+    use crate::testutil::forgejo::git::Repos;
+
+    let Some(mut f) = Flow::new(&[]).await else {
+        return;
+    };
+    let repos = std::sync::Arc::new(Repos::new());
+    let original: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+    super::git(&repos.work, &["switch", "main"]);
+    std::fs::write(repos.work.join("code"), &original).unwrap();
+    super::git(&repos.work, &["add", "code"]);
+    super::git(&repos.work, &["commit", "-qm", "code"]);
+    let base = super::git(&repos.work, &["rev-parse", "HEAD"]);
+
+    super::git(&repos.work, &["checkout", "-qb", "pr-e", &base]);
+    std::fs::write(repos.work.join("code"), original.replace("line 10", "pr")).unwrap();
+    super::git(&repos.work, &["commit", "-qam", "pr"]);
+    let reviewed = super::git(&repos.work, &["rev-parse", "HEAD"]);
+
+    super::git(&repos.work, &["switch", "main"]);
+    std::fs::write(repos.work.join("code"), original.replace("line 30", "main")).unwrap();
+    super::git(&repos.work, &["commit", "-qam", "main"]);
+    let main = super::git(&repos.work, &["rev-parse", "HEAD"]);
+
+    super::git(&repos.work, &["switch", "pr-e"]);
+    super::git(&repos.work, &["merge", "--no-edit", "main"]);
+    let head = super::git(&repos.work, &["rev-parse", "HEAD"]);
+    let tree = super::git(&repos.work, &["rev-parse", &format!("{head}^{{tree}}")]);
+    super::git(
+        &repos.work,
+        &[
+            "push",
+            "-q",
+            "-f",
+            repos.forge.to_str().unwrap(),
+            "main:refs/heads/main",
+            &format!("{head}:refs/pull/7/head"),
+        ],
+    );
+    let http = super::git_http::GitHttp::start(repos.forge.clone()).await;
+
+    {
+        let gate = f.settings.gates.entry("alpha".into()).or_default();
+        gate.train = false;
+        gate.at_ready = true;
+        gate.verdicts = vec!["linux".into()];
+        gate.carry_same_patch = true;
+    }
+    let (_, rev) =
+        hgl_ai_build::store::recipe_put(&f.bus, &super::GATE_RECIPE.replace("demo", "alpha"), None)
+            .await
+            .unwrap();
+    let vkey = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev);
+
+    // Prior clean receipt on `reviewed`.
+    let mut review = Note::new(
+        f.settings.controller.clone(),
+        Seat::new("r1").unwrap(),
+        Kind::Review,
+        "Review",
+    );
+    review.repo = Some("alpha".into());
+    review.issue = 7;
+    review.head = Some(reviewed.clone());
+    f.bus.send(&review).await.unwrap();
+    let mut receipt = Note::new(
+        Seat::new("r1").unwrap(),
+        f.settings.controller.clone(),
+        Kind::Receipt,
+        json!({
+            "repo": "alpha", "pr": 7, "head": reviewed, "main": main,
+            "reviewer": "r1", "family": "claude", "model": "test", "verdict": "clean",
+            "evidence": "reviewed", "limitations": "test"
+        })
+        .to_string(),
+    );
+    receipt.repo = Some("alpha".into());
+    receipt.issue = 7;
+    receipt.head = Some(reviewed.clone());
+    f.bus.send(&receipt).await.unwrap();
+
+    f.infos[0].row.head.clone_from(&head);
+    let body = format!("[codex] (w1) Ready: alpha#7 at {head} (merge only)\nunit tests");
+    f.comment("fleet", &body);
+    let mut ready_note = Note::new(
+        Seat::new("w1").unwrap(),
+        f.settings.coord_seat.clone(),
+        Kind::Ready,
+        body,
+    );
+    ready_note.repo = Some("alpha".into());
+    ready_note.issue = 7;
+    ready_note.head = Some(head.clone());
+    let seq = f.bus.send(&ready_note).await.unwrap().seq;
+
+    let mut fx = f.fixture();
+    fx.s.gates.clone_from(&f.settings.gates);
+    fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url = http.url.clone();
+    fx.api.set(|r| {
+        r.local = Some(repos.clone());
+        r.main = main.clone();
+        let pr = r.pull(7, &head);
+        pr.branch = Some("codex/980-format-patterns".into());
+        pr.base = Some(main.clone());
+        pr.files =
+            vec![json!({"filename": "code", "status": "changed", "additions": 1, "deletions": 1})];
+    });
+
+    struct MissingJudgement;
+    impl Judgement for MissingJudgement {
+        fn enforces(&self) -> bool {
+            true
+        }
+        async fn check(
+            &self,
+            _: &impl Gh,
+            _: &Bus,
+            _: &Settings,
+            _: CheckRequest,
+        ) -> crate::Result<JudgementResult> {
+            Ok(JudgementResult::Finished(JudgementEvaluation {
+                missing_round: true,
+                ..Default::default()
+            }))
+        }
+    }
+
+    // Pass 1: Trial E proof holds and landing builds pending -> parks without asking review.
+    f.run(&fx, &MissingJudgement).await.unwrap();
+    assert!(f.outputs(seq).await.is_empty());
+
+    // Landing build fails -> next routing pass resumes pre-check job, writes observation, and
+    // includes pre-check judgement details on the focused MergeReview request.
+    f.bus
+        .state_put(
+            &vkey,
+            &format!("{head} {main} fail b-1 linux-1 r{rev} tree={tree}"),
+        )
+        .await
+        .unwrap();
+    f.run(&fx, &MissingJudgement).await.unwrap();
+
+    let outputs = f.outputs(seq).await;
+    let reviews: Vec<_> = outputs
+        .iter()
+        .filter(|note| note.kind == Kind::Review && note.head.as_deref() == Some(head.as_str()))
+        .collect();
+    assert_eq!(reviews.len(), 1, "{outputs:?}");
+    assert!(
+        reviews[0].body.contains(&format!(
+            "Review only the merge of {main} and its resolution since {reviewed}"
+        )),
+        "{}",
+        reviews[0].body
+    );
+    assert!(
+        reviews[0].body.contains("Judgement round missing."),
+        "resumed pre-check details missing from focused review: {}",
+        reviews[0].body
+    );
+    let key = f
+        .bus
+        .state_keys("precheck.ready.")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|key| key.ends_with(&format!(".{seq}")))
+        .expect("precheck observation written on resumed fallback");
+    let observation: Value =
+        serde_json::from_str(&f.bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(observation["expected"]["kind"], json!("review"));
+    assert!(!observation["delivered"].is_null());
+}
+
 #[tokio::test]
 async fn parked_ready_without_a_supported_route_is_escalated() {
     let Some(mut f) = Flow::new(&[]).await else {

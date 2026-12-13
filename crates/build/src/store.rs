@@ -320,11 +320,20 @@ pub(crate) async fn run_update_revision(
 }
 
 /// Competes with the builder's queued-to-running transition at the same revision.
+/// Cancel a queued build, retrying transient CAS conflicts while it remains `Queued`.
 pub async fn cancel_queued(bus: &Bus, id: &str) -> Result<Summary, StoreError> {
-    let Some((s, revision)) = run_revision(bus, id).await? else {
-        return Err(StoreError::Other(format!("no build {id}")));
-    };
-    cancel_queued_revision(bus, s, revision).await
+    const CONFLICTS: usize = 16;
+    for attempt in 0..CONFLICTS {
+        let Some((s, revision)) = run_revision(bus, id).await? else {
+            return Err(StoreError::Other(format!("no build {id}")));
+        };
+        match cancel_queued_revision(bus, s, revision).await {
+            Err(StoreError::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+                if attempt + 1 < CONFLICTS => {}
+            other => return other,
+        }
+    }
+    unreachable!("loop returns on the final attempt")
 }
 
 /// Cancel only the queued revision seen by the caller. A start followed by
