@@ -527,23 +527,35 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     (default 24 GiB). Before launch the builder reserves the larger of
     the job count times `memory_per_job_mib` and the highest of the last ten
     passing peaks for this repository and step on the lane plus
-    `step_peak_margin_percent` (default 10%). Without either estimate it
+    `step_peak_margin_percent` (default 10%). The history term stops at the
+    enforced step cap. Without either estimate it
     reserves the step's kill limit, `memcap_gb`. The pool charges the larger
     of the reservation and live cgroup RSS until completion. Only expected
-    growth above RSS reduces `MemAvailable`. Smaller requests may pass a
+    growth above RSS reduces `MemAvailable`. Admission reads local and peer
+    RSS before and after `MemAvailable` and credits the smaller observation.
+    Smaller requests may pass a
     blocked step until it has waited `step_backfill_seconds` (default 120).
     A minimum charge above the pool maximum yields `not-run`.
     Launched steps report `start_offset_ms` from build start. Pooled steps
     also report `admission_wait_ms` from first capacity request to dispatch.
     A host OOM below the step limit stops the build as `not-run` with
-    reason `host out of memory`. Doctor warns on these runs in the past
+    reason `host out of memory`. A recorded OOM kill needs local OOM evidence
+    in the scope or step slice to count as a cap failure. A handled nested
+    cap failure leaves a successful step intact. Doctor warns on host OOM in the past
     24 hours. The daily table includes the count and median admission wait
-    from retained builder runs.
+    from retained builder runs. A missing admission report leaves the PR
+    table available. Queries select the last publication by header with five
+    minutes for final publication after the window. Older single-account
+    readers use submission IDs with a day of carry-in. Both filter on the
+    actual completion timestamp.
     During handover the incoming builder takes jobs up to `concurrency` less
     the outgoing builder's running builds (hgl-ai#1530). The pools publish
     reserved bytes in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`).
     Matching `.usage.pool.<pid>.<n>` files let peers credit resident memory
     and count assigned jobs. Missing or inconsistent details give no credit.
+    Registering a launched slice updates only these details. Each pool also
+    publishes its oldest wait and backfill deadline in `.wait.pool.<pid>.<n>`
+    on the same host monotonic clock, so handover preserves the age bound.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
     parse error, or a held file with no byte count, admits no step until it clears. A
@@ -557,7 +569,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     run one step per build. macOS keeps full cap charges and its per-build
     CPU share. Local CLI, container and SSH builds also run sequentially.
     At dispatch Linux shares idle cores measured from host CPU counters
-    over at least two seconds among ready groups, reserving assigned jobs.
+    over at least two seconds among ready groups. Only grants still starting
+    or launched after the measurement window began reduce the idle count.
     Each group gets at least two jobs when memory allows. A job estimate
     limits `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
     `RUST_TEST_THREADS` to what fits in free memory and the step limit.

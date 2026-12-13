@@ -10,8 +10,10 @@ use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
 use hgl_ai_proto::build::{StepStatus, StepSummary};
 
 pub(super) struct StepContext<'a> {
+    pub started: std::time::Instant,
     pub exec: &'a dyn Executor,
     pub ws: &'a Workspace,
+    pub build_stop: &'a Cancel,
     pub recipe: &'a Recipe,
     pub opts: &'a Options,
     pub build_env: Vec<(String, String)>,
@@ -167,7 +169,11 @@ impl StepContext<'_> {
         let ws = self.ws;
         let log_dir = &self.opts.log_dir;
         let log = self.log(step);
+        let cancel = &cancel.for_worker(self.build_stop);
         let r = exec.run_step(ws, &spec, &log, cancel);
+        st.start_offset_ms = r
+            .launched
+            .map(|t| t.saturating_duration_since(self.started).as_millis() as u64);
         if r.unreachable {
             st.status = StepStatus::Stopped;
             st.reason = Some("the remote dropped".into());

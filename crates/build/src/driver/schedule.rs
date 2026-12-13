@@ -456,8 +456,6 @@ pub(super) fn run(
             }
 
             let step = state.slots[index].step;
-            st.start_offset_ms = Some(started.elapsed().as_millis() as u64);
-            state.slots[index].summary = Some(st.clone());
             if width == 1 {
                 drop(guard);
                 let done = ctx.execute(step, spec, st, child);
@@ -476,13 +474,15 @@ pub(super) fn run(
                     let stop = done
                         .as_ref()
                         .map_or(true, |d| d.unreachable || d.stop_reason(ctx.opts).is_some());
-                    {
+                    let hooks = {
                         let mut guard = closing.lock().unwrap();
                         *guard |= stop;
+                        let hooks = stop.then(|| child.begin_cancel());
                         let _ = tx.send(Some((index, done, permit)));
-                    }
-                    if stop {
-                        child.cancel();
+                        hooks
+                    };
+                    if let Some(run) = hooks {
+                        run();
                     }
                 });
                 running += 1;

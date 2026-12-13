@@ -1193,7 +1193,7 @@ pub async fn admission_stats(
     include: impl Fn(chrono::DateTime<chrono::Utc>) -> bool,
 ) -> Result<AdmissionStats, BusError> {
     use futures::{StreamExt, TryStreamExt};
-    let keys = bus.build_keys("run.").await?;
+    let keys = bus.build_run_keys_in(&include).await?;
     let mut reads = futures::stream::iter(keys.into_iter().map(|key| async move {
         let entry = bus.build_get(&key).await?;
         Ok::<_, BusError>((key, entry))

@@ -295,6 +295,69 @@ impl Bus {
         keys(self, store, |key| key.starts_with(prefix)).await
     }
 
+    /// Restrict full summary reads to the reporting window. Use the last
+    /// publication time so a build spanning midnight is found on its end day.
+    /// The summary's ended_at remains authoritative.
+    pub async fn build_run_keys_in(
+        &self,
+        include: impl Fn(chrono::DateTime<chrono::Utc>) -> bool,
+    ) -> Result<Vec<String>> {
+        let store = self.build_store().await?;
+        if self.uses_local_nkey_api() {
+            // Older single-account grants only allow subject names before
+            // the direct read. Include one day of carry-in by submission ID.
+            return kv_read::keys_by_subject(store, "run.*", |key| {
+                let Some(id) = key
+                    .strip_prefix("run.")
+                    .filter(|id| check_build_id(id).is_ok())
+                else {
+                    return false;
+                };
+                let Ok(submitted) =
+                    chrono::NaiveDateTime::parse_from_str(&id[..15], "%Y%m%d-%H%M%S")
+                else {
+                    return false;
+                };
+                [0, 12, 24]
+                    .into_iter()
+                    .any(|h| include(submitted.and_utc() + chrono::Duration::hours(h)))
+            })
+            .await;
+        }
+        let mut keys = Vec::new();
+        kv_read::read(
+            self,
+            store,
+            "run.*",
+            DeliverPolicy::LastPerSubject,
+            true,
+            |m| {
+                if !kv_read::is_put(m.headers.as_ref()) {
+                    return Ok(());
+                }
+                let info = m
+                    .info()
+                    .map_err(|e| nats("reading build run metadata", e))?;
+                let Some(at) = chrono::DateTime::from_timestamp(info.published.unix_timestamp(), 0)
+                else {
+                    return Ok(());
+                };
+                // Allow the final record to arrive just after the day boundary.
+                if (include(at) || include(at - chrono::Duration::minutes(5)))
+                    && let Some(key) = m.subject.strip_prefix(&store.prefix)
+                    && key
+                        .strip_prefix("run.")
+                        .is_some_and(|id| check_build_id(id).is_ok())
+                {
+                    keys.push(key.to_string());
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(keys)
+    }
+
     /// Write `HGL_HOSTS/builder.<label>`; it expires like a host record.
     pub async fn builder_put(&self, rec: &BuilderRecord) -> Result<()> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;

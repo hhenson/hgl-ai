@@ -50,6 +50,7 @@ struct Recorder {
 pub struct Launch {
     recorded: Option<(Held, Method)>,
     slice: Option<container::StepSlice>,
+    pub(super) registration: Option<crate::driver::SliceRegistration>,
 }
 
 /// What a takeover found in the records of former holders.
@@ -100,6 +101,7 @@ impl Launcher {
             return Ok(Launch {
                 recorded: None,
                 slice: None,
+                registration: None,
             });
         };
         let nonce = new_nonce()?;
@@ -128,6 +130,7 @@ impl Launcher {
         Ok(Launch {
             recorded: Some((held, r.method)),
             slice: None,
+            registration: None,
         })
     }
 
@@ -388,20 +391,38 @@ impl Launch {
         cancel: &Cancel,
         mut r: StepRun,
     ) -> StepRun {
-        let started = Instant::now();
         let before = children_cpu();
-        let child = match self.spawn(cmd, spec, stdout, stderr) {
-            Ok(c) => c,
+        let ((child, started), _hook) = match cancel.launch(|| {
+            self.spawn(cmd, spec, stdout, stderr).map(|child| {
+                let stopper = child.stopper();
+                ((child, Instant::now()), move || stopper.stop())
+            })
+        }) {
+            Ok(Some(started)) => started,
+            Ok(None) => {
+                self.ended();
+                r.stopped = true;
+                return r;
+            }
             Err(e) => {
                 self.ended();
                 r.error = Some(format!("starting the step: {e}"));
                 return r;
             }
         };
-        let stopper = child.stopper();
-        let _hook = cancel.hook(move || stopper.stop());
+        r.launched = Some(started);
+        if let Some(registration) = &self.registration {
+            let slice = self
+                .slice
+                .as_ref()
+                .and_then(|_| self.nonce().map(container::record_slice));
+            registration.started(slice);
+        }
         match child.wait() {
             Ok(o) => {
+                if !o.started {
+                    r.launched = None;
+                }
                 r.exit = Some(o.status);
                 let (memory, peak) = o.step_memory(self.slice.as_ref(), spec.mem_bytes);
                 r.peak = peak;

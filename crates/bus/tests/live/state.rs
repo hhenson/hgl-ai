@@ -505,6 +505,17 @@ async fn kv_snapshots(layout: Layout) {
     builder.build_del("run.a").await.unwrap();
     assert!(seat.build_history("run.a").await.unwrap().is_empty());
     assert_eq!(seat.build_keys("run.").await.unwrap(), ["run.b"]);
+    let run = "run.20261201-230000-aaaaaa";
+    builder.build_put(run, b"day boundary").await.unwrap();
+    if matches!(layout, Layout::OldUsers | Layout::Users) {
+        assert_eq!(
+            seat.build_run_keys_in(|at| at.format("%Y%m%d").to_string() == "20261202")
+                .await
+                .unwrap(),
+            [run]
+        );
+    }
+    assert!(seat.build_run_keys_in(|_| false).await.unwrap().is_empty());
 
     let console = hub.as_role(HubRole::Console).await;
     console.console_put("session.z", &2).await.unwrap();
@@ -579,13 +590,28 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
     bus.host_put(&host).await.unwrap();
     bus.tree_put(&tree).await.unwrap();
     let rev = bus.build_put("run.example", b"summary").await.unwrap();
+    let id = "run.20261201-230000-aaaaaa";
+    bus.build_put(id, b"window").await.unwrap();
+    for reader in [&bus, &coord] {
+        assert_eq!(reader.build_run_keys_in(|_| true).await.unwrap(), [id]);
+        assert!(
+            reader
+                .build_run_keys_in(|_| false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     let message = note("w1", "controller", "ready to read");
     let receipt = bus.send(&message).await.unwrap();
 
     for reader in [&bus, &coord] {
         assert_eq!(reader.hosts().await.unwrap(), std::slice::from_ref(&host));
         assert_eq!(reader.trees().await.unwrap(), std::slice::from_ref(&tree));
-        assert_eq!(reader.build_keys("run.").await.unwrap(), ["run.example"]);
+        assert_eq!(
+            reader.build_keys("run.").await.unwrap(),
+            [id, "run.example"]
+        );
         let entries = reader.build_history("run.example").await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(

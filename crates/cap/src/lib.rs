@@ -858,7 +858,7 @@ pub struct CapOutcome {
     /// Processes killed for memory: by the kernel (scope) or the watchdog (rlimit). In a
     /// scope it is 0 when the limit is known only from a SIGKILL at the peak.
     pub oom_kills: u64,
-    /// The scope hit its own memory constraint (memory.events oom).
+    /// The scope hit its own memory constraint (memory.events.local oom).
     pub local_oom: bool,
     /// Peak memory of the tree, when measured: the cgroup's `memory.peak`, or the
     /// watchdog's highest sample.
@@ -891,8 +891,12 @@ impl CapOutcome {
                 .max(peak)
                 .is_some_and(|p| p.saturating_add(peak_slack(limit)) >= limit);
             if self.oom_kills > 0 || slice.oom_kills > 0 || slice.group_kills > 0 {
-                return if self.local_oom || slice.oom || near {
+                return if self.local_oom || slice.local_oom {
                     StepMemory::Limit
+                } else if self.oom_kills == 0 && (self.command_status == 0 || slice.oom) {
+                    // The slice also counts nested scopes. A handled child
+                    // failure is not evidence against this command.
+                    StepMemory::Within
                 } else {
                     StepMemory::HostOom
                 };
@@ -1156,10 +1160,10 @@ impl CapChild {
         };
         if let Some(file) = &self.report {
             let text = read_limited(file.path(), SMALL_READ).unwrap_or_default();
-            let r = parse_report(&text);
+            let r = scope_report(&text);
             outcome.started = r.started;
             outcome.peak_bytes = r.peak;
-            outcome.local_oom = r.oom;
+            outcome.local_oom = r.local_oom;
             if scope_memory_limit(&r, &outcome, self.spec.mem_bytes) {
                 outcome.memory_limit = true;
                 outcome.oom_kills = r.oom_kills.max(r.group_kills);
@@ -1212,6 +1216,7 @@ pub enum StepMemory {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Report {
     oom: bool,
+    local_oom: bool,
     started: bool,
     /// Processes the kernel killed for memory: `oom_kill`, the larger of `memory.events`
     /// and `memory.events.local`.
@@ -1227,12 +1232,16 @@ struct Report {
 fn parse_report(text: &str) -> Report {
     let mut r = Report::default();
     for line in text.lines() {
+        let local = line.starts_with("local ");
         let line = line.strip_prefix("local ").unwrap_or(line);
         let (k, v) = line.split_once(' ').unwrap_or((line, ""));
         let n = || v.trim().parse::<u64>().unwrap_or(0);
         match k {
             "started" => r.started = true,
-            "oom" => r.oom |= n() > 0,
+            "oom" => {
+                r.oom |= n() > 0;
+                r.local_oom |= local && n() > 0;
+            }
             "oom_kill" => r.oom_kills = r.oom_kills.max(n()),
             "oom_group_kill" => r.group_kills = r.group_kills.max(n()),
             "peak" => r.peak = v.trim().parse().ok(),
@@ -1240,6 +1249,20 @@ fn parse_report(text: &str) -> Report {
         }
     }
     r
+}
+
+// A scope may contain another capped command. When local counters
+// exist, only the scope's own victims belong to this command.
+fn scope_report(text: &str) -> Report {
+    let mut report = parse_report(text);
+    for line in text.lines() {
+        if let Some(count) = line.strip_prefix("local oom_kill ") {
+            report.oom_kills = count.trim().parse().unwrap_or(report.oom_kills);
+        } else if let Some(count) = line.strip_prefix("local oom_group_kill ") {
+            report.group_kills = count.trim().parse().unwrap_or(report.group_kills);
+        }
+    }
+    report
 }
 
 /// How far below the limit a peak may be and still count as reaching it: the kernel
@@ -1641,6 +1664,7 @@ mod tests {
             parse_report(text),
             Report {
                 oom: true,
+                local_oom: false,
                 started: true,
                 oom_kills: 1,
                 group_kills: 0,
@@ -1651,6 +1675,7 @@ mod tests {
             parse_report("started\nrc 0\npeak \n"),
             Report {
                 oom: false,
+                local_oom: false,
                 started: true,
                 oom_kills: 0,
                 group_kills: 0,
@@ -1663,6 +1688,7 @@ mod tests {
             parse_report(text),
             Report {
                 oom: false,
+                local_oom: false,
                 started: true,
                 oom_kills: 2,
                 group_kills: 1,
@@ -1680,20 +1706,35 @@ mod tests {
         assert_eq!(run.classify_memory(&victim, low, cap), StepMemory::HostOom);
         assert_eq!(
             run.classify_memory(&victim, Some(cap), cap),
-            StepMemory::Limit
+            StepMemory::HostOom
         );
         assert_eq!(
-            run.classify_memory(&parse_report("oom 1\noom_kill 1"), low, cap),
+            run.classify_memory(&parse_report("oom 1\noom_kill 1\nlocal oom 1"), low, cap),
             StepMemory::Limit
         );
         assert_eq!(
             run.classify_memory(&Report::default(), low, cap),
             StepMemory::Within
         );
+        let events = "oom 1\noom_kill 1\nlocal oom 0\nlocal oom_kill 0";
+        let nested = parse_report(events);
+        assert!(!scope_memory_limit(&scope_report(events), &outcome(0), cap));
+        assert_eq!(
+            outcome(0).classify_memory(&nested, Some(cap), cap),
+            StepMemory::Within
+        );
+        assert_eq!(
+            run.classify_memory(&nested, Some(cap), cap),
+            StepMemory::Within
+        );
         run.oom_kills = 1;
         run.memory_limit = true;
         assert_eq!(
             run.classify_memory(&Report::default(), low, cap),
+            StepMemory::HostOom
+        );
+        assert_eq!(
+            run.classify_memory(&Report::default(), Some(cap), cap),
             StepMemory::HostOom
         );
         run.local_oom = true;

@@ -4,12 +4,22 @@ use hgl_ai_proto::build::{StepStatus, StepSummary, check_build_id};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
+const HISTORY: usize = 10;
+
 #[derive(Default)]
 pub(super) struct Peaks(BTreeMap<String, BTreeMap<String, VecDeque<u64>>>);
 
+fn measured(step: &StepSummary) -> Option<u64> {
+    step.peak_bytes
+        .filter(|n| *n > 0 && step.status == StepStatus::Pass)
+}
+
 impl Peaks {
     pub fn load(logs: &Path) -> Self {
-        let mut saved = Vec::new();
+        // read_dir is unordered. Keep at most ten small records per step,
+        // dropping the full summary before opening the next one.
+        type Recent = BTreeMap<(Option<String>, String), u64>;
+        let mut saved: BTreeMap<(String, String), Recent> = BTreeMap::new();
         for entry in std::fs::read_dir(logs).into_iter().flatten().flatten() {
             let Ok(id) = entry.file_name().into_string() else {
                 continue;
@@ -18,23 +28,30 @@ impl Peaks {
                 && let Some((s, _)) = crate::store::saved_builder_generation(&entry.path(), &id)
                 && s.reused.is_none()
             {
-                saved.push((s.ended_at, id, s.repo, s.steps));
+                for step in s.steps {
+                    if let Some(peak) = measured(&step) {
+                        let recent = saved.entry((s.repo.clone(), step.name)).or_default();
+                        recent.insert((s.ended_at.clone(), id.clone()), peak);
+                        if recent.len() > HISTORY {
+                            recent.pop_first();
+                        }
+                    }
+                }
             }
         }
-        saved.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         let mut peaks = Self::default();
-        for (_, _, repo, steps) in saved {
-            for step in steps {
-                peaks.record(&repo, &step);
-            }
+        for ((repo, name), recent) in saved {
+            peaks
+                .0
+                .entry(repo)
+                .or_default()
+                .insert(name, recent.into_values().collect());
         }
         peaks
     }
 
     pub fn record(&mut self, repo: &str, step: &StepSummary) {
-        if step.status == StepStatus::Pass
-            && let Some(peak) = step.peak_bytes.filter(|n| *n > 0)
-        {
+        if let Some(peak) = measured(step) {
             let recent = self
                 .0
                 .entry(repo.into())
@@ -42,7 +59,7 @@ impl Peaks {
                 .entry(step.name.clone())
                 .or_default();
             recent.push_back(peak);
-            if recent.len() > 10 {
+            if recent.len() > HISTORY {
                 recent.pop_front();
             }
         }
@@ -80,6 +97,17 @@ mod tests {
         assert_eq!(
             Peaks::load(dir.path()).expected("demo", "test", 10),
             Some(55)
+        );
+        run.reused = None;
+        for i in (1..=10).rev() {
+            run.id = format!("20261201-1100{i:02}-aaaaaa");
+            run.ended_at = Some(format!("20261201T1100{i:02}Z"));
+            run.steps[0].peak_bytes = Some(i);
+            crate::store::write_builder_final(&dir.path().join(&run.id), &run, i).unwrap();
+        }
+        assert_eq!(
+            Peaks::load(dir.path()).expected("demo", "test", 10),
+            Some(11)
         );
     }
 
