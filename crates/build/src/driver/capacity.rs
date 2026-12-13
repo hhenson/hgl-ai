@@ -130,7 +130,7 @@ pub(super) fn unpooled(step: &Step, local: bool, env: &mut Vec<(String, String)>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recipe::Recipe;
+    use crate::driver::compiler_recipe;
 
     #[test]
     fn cpu_uses_tick_deltas_over_an_interval() {
@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn remote_cargo_defaults_survive_and_sdk_scripts_receive_a_budget() {
-        let recipe = Recipe::parse(include_str!("../../../../recipes/hgl-compiler.toml")).unwrap();
+        let recipe = compiler_recipe();
         for name in ["test", "clippy", "sdk-plain", "sdk-sanitize"] {
             let step = recipe.steps.iter().find(|s| s.name == name).unwrap();
             let mut env = Vec::new();

@@ -946,9 +946,7 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
 #[test]
 fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
     let host = super::admission::Host::new(88 << 30, 128, true);
-    let mut build = Build::from_recipe(
-        Recipe::parse(include_str!("../../../../recipes/hgl-compiler.toml")).unwrap(),
-    );
+    let mut build = Build::from_recipe(super::compiler_recipe());
     build.opts.admission = Some(host.build());
     build.opts.gate = true;
     let initial = [
