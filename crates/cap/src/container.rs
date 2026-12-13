@@ -189,6 +189,17 @@ impl StepSlice {
         }
         clear_step_limit(&self.name);
     }
+
+    /// Read the enclosing slice before reap. The inner scope's reporter
+    /// can itself be killed, or finish before the kernel counts the kill.
+    pub(crate) fn memory(&self) -> (String, Option<u64>) {
+        let events = crate::read_limited(self.dir.join("memory.events"), crate::SMALL_READ)
+            .unwrap_or_default();
+        let peak = crate::read_limited(self.dir.join("memory.peak"), crate::SMALL_READ)
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        (events, peak)
+    }
 }
 
 /// Remove the transient limit of a finished or recovered step.

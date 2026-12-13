@@ -4563,12 +4563,9 @@ where
         .with_snapshots(cfg.snapshot_dir().map_err(|e| err(&e))?)
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         if let Some(gib) = cfg.builder.step_memory_gib {
-            let pool = driver::admission::Host::native(
-                gib,
-                cfg.builder.step_reserve_gib.unwrap_or(24),
-                lane.runs.dir(),
-            )
-            .map_err(|e| err(&e))?;
+            let pool =
+                driver::admission::Host::native(gib, &cfg.builder, lane.runs.dir(), &lane.logs)
+                    .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));

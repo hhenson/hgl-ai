@@ -663,3 +663,33 @@ fn only_the_controllers_table_for_that_day_counts_as_carried() {
         day
     ));
 }
+
+#[test]
+fn daily_count_includes_host_oom_even_without_a_merged_pull() {
+    let mut oom = summary("not-run", 1, Some(2));
+    oom.builder_job = true;
+    oom.reason = Some(hgl_ai_proto::build::HOST_OOM.into());
+    oom.steps[0].admission_wait_ms = Some(25);
+    let mut previous = oom.clone();
+    previous.ended_at = Some("20261130T200000Z".into());
+    let mut cap = summary("fail", 3, Some(4));
+    cap.builder_job = true;
+    cap.steps[0].admission_wait_ms = Some(75);
+    let date = at(1).date_naive();
+    let mut reused = oom.clone();
+    reused.reused = Some(hgl_ai_proto::build::Reused {
+        from: BUILD.into(),
+        host: "h".into(),
+        how: hgl_ai_proto::build::ReuseKind::Attached,
+    });
+    let mut samples = hgl_ai_build::store::AdmissionSamples::default();
+    for run in [oom, previous, cap, reused] {
+        samples.record(&run, |t| t.date_naive() == date);
+    }
+    let stats = samples.finish();
+    assert_eq!(stats.host_oom, 1);
+    assert_eq!(stats.median_admission_wait_ms, Some(50));
+    let mut report = day::report(date, "UTC", &[], Vec::new());
+    report.admission = Some(stats);
+    assert!(report.render().contains("host out of memory"));
+}

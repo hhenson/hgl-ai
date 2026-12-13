@@ -403,16 +403,18 @@ impl Launch {
         match child.wait() {
             Ok(o) => {
                 r.exit = Some(o.status);
-                r.peak = o.peak_bytes;
+                let (memory, peak) = o.step_memory(self.slice.as_ref(), spec.mem_bytes);
+                r.peak = peak;
                 r.stopped = o.stopped;
-                r.limit = if o.memory_limit {
-                    Some("memory")
-                } else if o.time_limit {
-                    Some("time")
-                } else {
-                    None
-                };
-                if !o.started {
+                match memory {
+                    hgl_ai_cap::StepMemory::HostOom => {
+                        r.error = Some(hgl_ai_proto::build::HOST_OOM.into())
+                    }
+                    hgl_ai_cap::StepMemory::Limit => r.limit = Some("memory"),
+                    _ if o.time_limit => r.limit = Some("time"),
+                    _ => {}
+                }
+                if !o.started && r.error.is_none() {
                     r.error = Some(o.report(&spec).join("; "));
                 }
             }

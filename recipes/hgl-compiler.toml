@@ -42,6 +42,7 @@ run = "cargo fmt --check"
 cargo_group = "lint"
 parallel_safe = true
 memory_per_job_mib = 128
+job_budget_mib = 256
 memcap_gb = 2
 time = "10m"
 parser = "lines"
@@ -53,6 +54,7 @@ run = "cargo clippy --workspace --all-targets --locked --message-format=json -- 
 cargo_group = "lint"
 parallel_safe = true
 memory_per_job_mib = 512
+job_budget_mib = 6144
 memcap_gb = 8
 time = "40m"
 parser = "cargo"
@@ -70,6 +72,7 @@ run.default = "cargo test --workspace --locked --message-format=json"
 run.macos = "cargo test --workspace --locked --config \"profile.dev.package.'*'.opt-level=3\" --message-format=json"
 parallel_safe = true
 memory_per_job_mib = 512
+job_budget_mib = 6144
 memcap_gb = 8
 time = "60m"
 parser = "cargo"
@@ -96,7 +99,7 @@ env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PAT
 cargo_group = "cpp-plain"
 parallel_safe = true
 memory_per_job_mib = 1024
-job_budget_mib = 24576
+job_budget_mib = 10240
 memcap_gb = 36
 time = "30m"
 parser = "gcc"
@@ -110,6 +113,7 @@ env = { LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "cpp-plain"
 parallel_safe = true
 memory_per_job_mib = 128
+job_budget_mib = 1024
 memcap_gb = 2
 time = "20m"
 parser = "ctest"
@@ -133,7 +137,7 @@ env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PAT
 cargo_group = "cpp-sanitize"
 parallel_safe = true
 memory_per_job_mib = 1536
-job_budget_mib = 30720
+job_budget_mib = 12288
 memcap_gb = 40
 time = "30m"
 parser = "gcc"
@@ -148,6 +152,7 @@ env = { LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "cpp-sanitize"
 parallel_safe = true
 memory_per_job_mib = 256
+job_budget_mib = 1024
 memcap_gb = 2
 time = "20m"
 parser = "ctest"
@@ -164,7 +169,7 @@ env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PAT
 cargo_group = "sdk"
 parallel_safe = true
 memory_per_job_mib = 1024
-job_budget_mib = 28672
+job_budget_mib = 20480
 memcap_gb = 36
 time = "90m"
 parser = "cargo"
@@ -179,7 +184,7 @@ env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PAT
 cargo_group = "sdk-sanitize"
 parallel_safe = true
 memory_per_job_mib = 1536
-job_budget_mib = 36864
+job_budget_mib = 30720
 memcap_gb = 44
 time = "120m"
 parser = "cargo"
@@ -195,6 +200,7 @@ platforms = ["linux"]
 cargo_group = "core"
 parallel_safe = true
 memory_per_job_mib = 512
+job_budget_mib = 3072
 memcap_gb = 4
 time = "20m"
 parser = "cargo"

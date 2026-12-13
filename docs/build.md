@@ -524,16 +524,26 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     and `tmp` (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
     On a native builder, `[builder] step_memory_gib` enables the step pool and
     bounds its size. Linux admission reads `MemAvailable` less `step_reserve_gib`
-    (default 24 GiB). The pool counts each step's anonymous resident bytes
-    across its cgroup subtree, with a one-job floor while it starts. Only the
-    unconsumed part of that floor reduces live available memory. A step's
-    `memcap_gb` remains its kill limit. Smaller jobs may pass a blocked request.
-    A single job above the pool maximum yields `not-run`. Pooled steps report
-    `admission_wait_ms` from their first capacity request through dispatch.
+    (default 24 GiB). Before launch the builder reserves the larger of
+    the job count times `memory_per_job_mib` and the highest of the last ten
+    passing peaks for this repository and step on the lane plus
+    `step_peak_margin_percent` (default 10%). Without either estimate it
+    reserves the step's kill limit, `memcap_gb`. The pool charges the larger
+    of the reservation and live cgroup RSS until completion. Only expected
+    growth above RSS reduces `MemAvailable`. Smaller requests may pass a
+    blocked step until it has waited `step_backfill_seconds` (default 120).
+    A minimum charge above the pool maximum yields `not-run`.
+    Launched steps report `start_offset_ms` from build start. Pooled steps
+    also report `admission_wait_ms` from first capacity request to dispatch.
+    A host OOM below the step limit stops the build as `not-run` with
+    reason `host out of memory`. Doctor warns on these runs in the past
+    24 hours. The daily table includes the count and median admission wait
+    from retained builder runs.
     During handover the incoming builder takes jobs up to `concurrency` less
     the outgoing builder's running builds (hgl-ai#1530). The pools publish
-    one-job charges in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`).
-    Each conservatively deducts its peers' charges alongside live host usage.
+    reserved bytes in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`).
+    Matching `.usage.pool.<pid>.<n>` files let peers credit resident memory
+    and count assigned jobs. Missing or inconsistent details give no credit.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
     parse error, or a held file with no byte count, admits no step until it clears. A
@@ -544,15 +554,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     tore and left.
     Concurrent steps require recorded Linux cgroup slices. Each slice covers
     nested scopes and stays charged until its subtree is empty. Session lanes
-    run one step per build. macOS uses the configured pool and one-job charges.
-    Local CLI, container and SSH builds also run sequentially.
-    At dispatch Linux sizes `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
-    `RUST_TEST_THREADS` from free cores (available CPUs less other runnable
-    tasks, minimum one) and free bytes divided by `memory_per_job_mib` (in MiB,
-    default 1024). A recipe may bound inner jobs' working memory with
-    `job_budget_mib` to leave room for linkers or concurrent test processes.
+    run one step per build. macOS keeps full cap charges and its per-build
+    CPU share. Local CLI, container and SSH builds also run sequentially.
+    At dispatch Linux shares idle cores measured from host CPU counters
+    over at least two seconds among ready groups, reserving assigned jobs.
+    Each group gets at least two jobs when memory allows. A job estimate
+    limits `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
+    `RUST_TEST_THREADS` to what fits in free memory and the step limit.
+    Set `job_budget_mib` below the limit to leave room for linkers and tests.
     Smaller explicit environment settings still apply. Unpooled local runs
-    also size jobs for steps declaring an estimate. The hgl-ai workspace runner
+    honor explicit job budgets. Remote Cargo and libtest keep their defaults,
+    with a concrete CMake budget for SDK scripts. The hgl-ai workspace runner
     divides the smaller of available CPUs, Cargo jobs and libtest threads
     among up to four simultaneous harnesses, at most eight threads each.
     Doctests run separately. The web step uses the thread limit for Vitest.

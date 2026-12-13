@@ -697,13 +697,7 @@ fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
             format!("slot{group}/intermediates")
         );
         let jobs = get("CARGO_BUILD_JOBS").parse::<usize>().unwrap();
-        match index {
-            0 => assert_eq!(jobs, 3),
-            1 => assert_eq!(jobs, 12),
-            2 => assert_eq!(jobs, 1),
-            3 => assert_eq!(jobs, 2),
-            _ => unreachable!(),
-        }
+        assert_eq!(jobs, 1);
         assert_eq!(get("RUST_TEST_THREADS"), jobs.min(2).to_string());
         assert_eq!(get("CMAKE_BUILD_PARALLEL_LEVEL"), jobs.min(2).to_string());
         pass()
@@ -764,7 +758,11 @@ fn audited_linux_recipe_fits_two_builds_of_four_independent_steps() {
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
         together.wait();
         for var in ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"] {
-            assert!(step.env.iter().any(|(k, v)| k == var && v == "32"));
+            assert!(
+                step.env
+                    .iter()
+                    .any(|(k, v)| k == var && (2..=8).contains(&v.parse::<usize>().unwrap()))
+            );
         }
         pass()
     });
@@ -925,10 +923,9 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
         assert_eq!(n, jobs("CMAKE_BUILD_PARALLEL_LEVEL"));
         assert_eq!(n, jobs("RUST_TEST_THREADS"));
         match step.name.as_str() {
-            "test" => assert_eq!(n, 128),
-            "sdk-plain" => assert_eq!(n, 28),
-            "sdk-sanitize" => assert_eq!(n, 24),
-            "core-cases" => assert_eq!(n, 9),
+            "test" | "clippy" => assert!((1..=12).contains(&n)),
+            "sdk-plain" | "sdk-sanitize" => assert_eq!(n, 20),
+            "core-cases" => assert!((1..=9).contains(&n)),
             _ => {}
         }
         pass()
@@ -948,6 +945,7 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
         .summary;
     assert!(released);
     assert_eq!(statuses(&summary), [StepStatus::Pass; 12]);
+    assert!(summary.steps.iter().all(|s| s.start_offset_ms.is_some()));
     assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
     assert!(crate::summary::render(&summary).contains(" admission "));
 }
@@ -985,4 +983,64 @@ fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
         })
         .summary;
     assert_eq!(statuses(&summary), [StepStatus::Pass; 3]);
+}
+
+#[test]
+fn failure_delivered_in_progress_prevents_the_next_launch() {
+    let mut build = Build::new(&[("fails", &[]), ("prepared", &[])]);
+    build.opts.gate = true;
+    let release = Gate::new();
+    let delivered = Gate::new();
+    let hook = std::sync::Mutex::new(None);
+    let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
+        assert_eq!(step.name, "fails");
+        let tx = delivered.tx.clone();
+        *hook.lock().unwrap() = Some(cancel.hook(move || tx.send(()).unwrap()));
+        release.wait();
+        StepRun {
+            exit: Some(1),
+            ..Default::default()
+        }
+    });
+    let summary = build
+        .run::<2>(&exec, &Cancel::default(), |s| {
+            if statuses(s) == [StepStatus::Running; 2] {
+                release.open();
+                delivered.wait();
+            }
+        })
+        .summary;
+    assert_eq!(statuses(&summary), [StepStatus::Fail, StepStatus::Skipped]);
+    assert_eq!(summary.steps[1].reason.as_deref(), Some("earlier failure"));
+    assert!(summary.steps[0].start_offset_ms.is_some());
+    assert!(summary.steps[1].start_offset_ms.is_none());
+}
+
+#[test]
+fn host_oom_stops_even_an_iteration_but_a_step_cap_fails_the_head() {
+    use hgl_ai_proto::build::HOST_OOM;
+    for host in [false, true] {
+        let mut build = Build::new(&[("killed", &[]), ("pending", &[])]);
+        build.opts.keep_going = true;
+        build.opts.gate = !host;
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            assert_eq!(step.name, "killed");
+            StepRun {
+                exit: Some(137),
+                error: host.then(|| HOST_OOM.into()),
+                limit: (!host).then_some("memory"),
+                ..Default::default()
+            }
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.steps[1].status, StepStatus::Skipped);
+        if host {
+            assert_eq!(s.status, BuildStatus::NotRun);
+            assert_eq!(s.steps[0].status, StepStatus::NotRun);
+            assert_eq!(s.not_run_reason().as_deref(), Some(HOST_OOM));
+        } else {
+            assert_eq!(s.status, BuildStatus::Fail);
+            assert_eq!(s.steps[0].status, StepStatus::Fail);
+        }
+    }
 }

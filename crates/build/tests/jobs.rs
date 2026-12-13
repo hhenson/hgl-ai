@@ -140,7 +140,7 @@ async fn native_lane_rejects_an_impossible_job_estimate() {
     else {
         return;
     };
-    let recipe = "repo='demo'\n[[step]]\nname='large'\nrun='exit 42'\nmemcap_gb=8\nmemory_per_job_mib=2048\n";
+    let recipe = "repo='demo'\n[[step]]\nname='large'\nrun='exit 42'\nmemcap_gb=2\nmemory_per_job_mib=2048\n";
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
     r.send(&job).await;
@@ -155,6 +155,7 @@ async fn native_lane_rejects_an_impossible_job_estimate() {
             .contains("2147483648 bytes")
     );
     assert!(summary.steps[0].log.is_none());
+    assert!(summary.steps[0].start_offset_ms.is_none());
     r.stop().await;
 }
 
@@ -5445,6 +5446,13 @@ async fn a_pooled_handover_admits_against_the_outgoing_reservations() {
     for id in [&long.id, &quick.id, &third.id] {
         let s = r.receipt(id).await;
         assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+        let launched = s
+            .steps
+            .iter()
+            .find(|step| step.status == hgl_ai_proto::build::StepStatus::Pass)
+            .unwrap();
+        assert!(launched.start_offset_ms.is_some());
+        assert!(launched.admission_wait_ms.is_some());
     }
     let m = marks(&r);
     let at = |line: String| {

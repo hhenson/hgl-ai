@@ -32,6 +32,12 @@ pub struct Builder {
     /// Leave this much MemAvailable for the host (Linux, default 24 GiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_reserve_gib: Option<u32>,
+    /// Headroom above the largest of the last ten passing step peaks (default 10%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_peak_margin_percent: Option<u32>,
+    /// After this wait, newer requests stop passing a blocked step (default 120 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_backfill_seconds: Option<u32>,
     /// Accepted for older deployments. Recipes now declare safety per step.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub parallel_revisions: BTreeMap<String, u64>,
@@ -99,6 +105,8 @@ impl Default for Builder {
             concurrency: 1,
             step_memory_gib: None,
             step_reserve_gib: None,
+            step_peak_margin_percent: None,
+            step_backfill_seconds: None,
             parallel_revisions: BTreeMap::new(),
             worktree: false,
             snapshot_dir: None,
@@ -468,8 +476,14 @@ pub fn validate(b: &Builder, host: &str) -> Result<(), String> {
             "builder.step_memory_gib requires a positive budget on a native local lane".into(),
         );
     }
-    if b.step_reserve_gib.is_some() && b.step_memory_gib.is_none() {
-        return Err("builder.step_reserve_gib requires builder.step_memory_gib".into());
+    if (b.step_reserve_gib.is_some()
+        || b.step_peak_margin_percent.is_some()
+        || b.step_backfill_seconds.is_some())
+        && b.step_memory_gib.is_none()
+    {
+        return Err(
+            "step reserve, peak margin and backfill require builder.step_memory_gib".into(),
+        );
     }
     if !b.parallel_revisions.is_empty() && b.step_memory_gib.is_none() {
         return Err("builder.parallel_revisions requires builder.step_memory_gib".into());

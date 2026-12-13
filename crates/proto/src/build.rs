@@ -214,6 +214,9 @@ pub struct StepSummary {
     pub exit: Option<i32>,
     #[serde(default)]
     pub wall_ms: u64,
+    /// From the start of this build to launch, absent for unstarted steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_offset_ms: Option<u64>,
     /// Time spent awaiting step admission after prerequisites were satisfied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait_ms: Option<u64>,
@@ -258,6 +261,8 @@ pub struct StepSummary {
     pub artifacts: Vec<String>,
 }
 
+pub const HOST_OOM: &str = "host out of memory";
+
 impl StepSummary {
     pub fn new(name: impl Into<String>, status: StepStatus) -> Self {
         StepSummary {
@@ -267,6 +272,7 @@ impl StepSummary {
             exit: None,
             wall_ms: 0,
             admission_wait_ms: None,
+            start_offset_ms: None,
             cpu_ms: None,
             peak_bytes: None,
             cap_bytes: None,

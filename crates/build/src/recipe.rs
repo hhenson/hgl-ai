@@ -547,6 +547,11 @@ impl Recipe {
             if s.memcap_gb == Some(0) {
                 return Err(at("memcap_gb must be at least 1"));
             }
+            if s.job_budget_mib
+                .is_some_and(|mib| (u64::from(mib) << 20) > s.memcap_bytes())
+            {
+                return Err(at("job_budget_mib exceeds memcap_gb"));
+            }
             if s.memory_per_job_mib == Some(0) {
                 return Err(at("memory_per_job_mib must be at least 1"));
             }
@@ -928,6 +933,7 @@ time = "40m"
         assert!(!toml::to_string(&legacy).unwrap().contains("parallel_safe"));
         assert!(parse("memory_per_job_mib=0").is_err());
         assert!(parse("job_budget_mib=1").is_err());
+        assert!(parse("memory_per_job_mib=1\njob_budget_mib=1025\nmemcap_gb=1").is_err());
         assert!(parse("memory_per_job_mib=2\njob_budget_mib=1").is_err());
         let opted = parse("parallel_safe=true\nmemory_per_job_mib=2\njob_budget_mib=2").unwrap();
         assert_eq!(
