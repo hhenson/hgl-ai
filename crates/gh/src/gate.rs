@@ -188,6 +188,13 @@ pub struct SeenReceipt {
     pub waiver_superseded: bool,
 }
 
+impl SeenReceipt {
+    /// The reviewer's declaration, independent of whether it still qualifies.
+    pub(crate) fn declares_waiver(&self) -> bool {
+        self.sender == self.receipt.reviewer.as_str() && waiver::reason(&self.receipt).is_some()
+    }
+}
+
 /// Everything the gate may read. `None` is not fetched yet.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
@@ -1851,7 +1858,7 @@ fn receipt_check<'a>(
             return false;
         }
         saw_gpt = true;
-        !r.waiver_superseded && waiver.permits(&r.sender) && waiver::reason(&r.receipt).is_some()
+        !r.waiver_superseded && waiver.permits(&r.sender) && r.declares_waiver()
     });
     if let Some(r) = latest_eligible.filter(|r| r.receipt.verdict == Verdict::Clean) {
         return Ok(r);

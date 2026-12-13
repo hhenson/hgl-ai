@@ -3036,11 +3036,9 @@ pub async fn request_review<G: crate::exec::Gh>(
         // A waiver can admit the original car but never carries to a merge.
         // Include past authors even after their implementation trees disappear.
         let original_waiver = rules.gpt_review_waiver
-            && receipts.iter().any(|r| {
-                r.receipt.head == car.own
-                    && r.sender == r.receipt.reviewer.as_str()
-                    && crate::gate::waiver::reason(&r.receipt).is_some()
-            });
+            && receipts
+                .iter()
+                .any(|r| r.receipt.head == car.own && r.declares_waiver());
         if original_waiver {
             authors.extend(crate::authors::authors(bus, repo, car.pr, &pr.branch, None).await?);
         }
