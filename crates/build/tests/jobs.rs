@@ -2694,9 +2694,57 @@ async fn cancellation_follows_a_racing_claim_and_survives_progress_before_subscr
     let wake = Arc::new(tokio::sync::Notify::new());
     let signal = wake.clone();
     let _hook = stop.hook(move || signal.notify_one());
-    let ((), requested) =
-        store::cancellable(&r.bus, &job.id, &stop, &Default::default(), wake.notified()).await;
+    let (renew, _early) = tokio::sync::mpsc::channel(1);
+    let ((), requested) = store::cancellable(&r.bus, &job.id, &stop, &renew, wake.notified()).await;
     assert_eq!(requested.as_deref(), Some("cancelled by w1"));
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_while_down_survives_restart_and_a_committed_result_refuses_a_late_stop() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let stopped = r.job("20261213-080004-aaaaaa", &r.heads[1]);
+    let ended = r.job("20261213-080005-aaaaaa", &r.heads[1]);
+    let mut deliveries = Vec::new();
+    for job in [&stopped, &ended] {
+        let mut run = hgl_ai_build::request::queued(job, &r.lane.record());
+        run.status = BuildStatus::Running;
+        store::run_put(&r.bus, &run).await.unwrap();
+        r.send(job).await;
+        deliveries.push(take_as_former(&r, &job.id).await);
+        let dir = r.lane.logs.join(&job.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("request.json"), serde_json::to_vec(job).unwrap()).unwrap();
+        if job == &ended {
+            run.status = BuildStatus::Pass;
+            run.ended_at = Some("20261213T080006Z".into());
+            store::write_final(&dir, &run).unwrap();
+        }
+    }
+    for delivery in deliveries {
+        delivery.nak(Duration::ZERO).await.unwrap();
+    }
+    let cancel = |id| store::cancel(&r.bus, id, Some("cancelled by w1"), |_| true);
+    assert!(store::cancelling(&cancel(&stopped.id).await.unwrap()));
+    // The saved result seals the run, then writes its completion and final run.
+    let pause = r
+        .bus
+        .pause_write_fixture(&hgl_ai_proto::build::run_key(&ended.id), 1);
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    pause.wait().await;
+    let late = cancel(&ended.id).await.unwrap_err();
+    pause.wait().await;
+    assert!(late.to_string().contains("already ended"), "{late}");
+    assert_eq!(r.receipt(&ended.id).await.status, BuildStatus::Pass);
+    let result = r.receipt(&stopped.id).await;
+    assert_eq!(result.status, BuildStatus::Stopped);
+    assert_eq!(result.reason.as_deref(), Some("cancelled by w1"));
+    assert!(result.steps.is_empty());
     r.stop().await;
 }
 
@@ -2743,7 +2791,7 @@ time = "2m"
     .unwrap();
     assert!(store::cancelling(&pending));
     let done = r.receipt(&job.id).await;
-    assert_eq!(done.status, BuildStatus::Cancelled, "{done:?}");
+    assert_eq!(done.status, BuildStatus::Stopped, "{done:?}");
     assert_eq!(done.reason.as_deref(), Some("cancelled by w1"));
     assert_eq!(done.steps[0].status, StepStatus::Stopped);
     assert_eq!(done.steps[1].status, StepStatus::Stopped);
@@ -2752,10 +2800,9 @@ time = "2m"
         done
     );
     let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
-    assert_eq!(
-        VerdictValue::parse(&raw.unwrap()).unwrap().word,
-        VerdictWord::NotRun
-    );
+    let verdict = VerdictValue::parse(&raw.unwrap()).unwrap();
+    assert_eq!(verdict.word, VerdictWord::NotRun);
+    assert_eq!(verdict.reason, done.reason);
     assert_eq!(r.receipt(&next.id).await.status, BuildStatus::Pass);
     r.stop().await;
 }

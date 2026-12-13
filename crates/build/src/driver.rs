@@ -147,7 +147,7 @@ pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
     {
         BuildStatus::Fail
     } else {
-        BuildStatus::Cancelled
+        BuildStatus::Stopped
     };
     s.reason = Some(reason.into());
     s.not_run_cause = None;

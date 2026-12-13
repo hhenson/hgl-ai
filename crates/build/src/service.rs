@@ -1952,16 +1952,21 @@ async fn lane_loop(
             let snapshot =
                 crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
             let d = Arc::new(d);
-            let renewed = Arc::new(Notify::new());
+            let (renew, mut early) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
             let keep = {
-                let renewed = renewed.clone();
                 let d = d.clone();
                 tokio::spawn(async move {
                     loop {
-                        tokio::time::sleep(KEEPALIVE).await;
-                        if d.in_progress().await.is_ok() {
-                            renewed.notify_one();
+                        tokio::select! {
+                            _ = tokio::time::sleep(KEEPALIVE) => {}
+                            // A lost run subscription needs a fresh reader
+                            // sooner than the normal one-minute renewal.
+                            Some(resume) = early.recv() => {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                let _ = resume.send(());
+                            }
                         }
+                        let _ = d.in_progress().await;
                     }
                 })
             };
@@ -1991,7 +1996,7 @@ async fn lane_loop(
                             replay,
                             &run,
                             &at,
-                            &renewed,
+                            &renew,
                             &mut submission,
                         ))
                         .await
@@ -2257,6 +2262,8 @@ async fn reconcile_runs(
         };
         let s = &record.summary;
         if !orphan::active(s.status)
+            // Redelivery publishes the requested stop, including its receipt.
+            || store::cancelling(s)
             || record.completion.is_some()
             || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
         {
@@ -2605,7 +2612,7 @@ async fn run_job(
     replay: bool,
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
-    renewed: &Notify,
+    renew: &mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
     submission: &mut Submission,
 ) -> JobOutcome {
     let mut meta = Meta {
@@ -2792,7 +2799,7 @@ async fn run_job(
         submission,
     ));
     let (result, requested) =
-        Box::pin(store::cancellable(bus, &job.id, &execution, renewed, work)).await;
+        Box::pin(store::cancellable(bus, &job.id, &execution, renew, work)).await;
     if let Some(reason) = requested {
         return JobOutcome::Publish(Box::new(driver::cancelled(result.unwrap_or(s0), &reason)));
     }
@@ -4276,13 +4283,42 @@ async fn finish(
     let mut concluded = admission.is_none();
     let mut to: Vec<_> = std::iter::once(&job.reply_to).chain(&job.notify).collect();
     let mut refused = Vec::new();
-    let mut pause = Duration::from_secs(1);
+    let mut pause = Duration::ZERO;
+    let mut sealed = run_kept;
+    let mut resolved = None;
     loop {
+        let deadline = std::time::Instant::now() + pause;
+        while std::time::Instant::now() < deadline {
+            if cancel.is_cancelled() {
+                return Settlement::Retry;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        pause = (pause * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
         // The verdict before the final run: a requester that sees the run ended finds its
         // verdict written (or refused).
         if !lane.await_wake(bus, cancel).await {
             return Settlement::Retry;
         }
+        if !sealed {
+            match Box::pin(store::begin_publication(bus, job, seq, s)).await {
+                Ok(replacement) => {
+                    resolved = replacement;
+                    if let Some(result) = &resolved
+                        && let Err(e) = store::write_builder_final(&dir, result, seq)
+                    {
+                        tracing::warn!("updating the saved result of {}: {e}", s.id);
+                    }
+                    sealed = true;
+                }
+                Err(e) if transient(&e) => {
+                    tracing::warn!("checking the stop request of {}: {e}; retrying", s.id);
+                    continue;
+                }
+                Err(e) => return Settlement::Lost(format!("checking stop request: {e}")),
+            }
+        }
+        let s = resolved.as_ref().unwrap_or(s);
         if let Some(key) = admission.as_deref().filter(|_| !concluded) {
             let mut hub = crate::admit::BusHub {
                 bus,
@@ -4360,14 +4396,6 @@ async fn finish(
             }
             to = left;
         }
-        let deadline = std::time::Instant::now() + pause;
-        while std::time::Instant::now() < deadline {
-            if cancel.is_cancelled() {
-                return Settlement::Retry;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        pause = (pause * 2).min(Duration::from_secs(30));
     }
 }
 
