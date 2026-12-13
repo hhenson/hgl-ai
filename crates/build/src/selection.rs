@@ -860,6 +860,34 @@ paths = ["docs/**"]
     }
 
     #[test]
+    fn compiler_prs_lint_all_features_and_windows_runs_them_in_full_suites() {
+        let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+        for platform in [Platform::Linux, Platform::Macos, Platform::Windows] {
+            let steps = recipe.plan(platform, None).unwrap();
+            let command = |name: &str, trigger: &Trigger| {
+                steps
+                    .iter()
+                    .find(|s| s.name == name && s.trigger_skip(trigger).is_none())
+                    .and_then(|s| s.run_for(platform))
+            };
+            let lint = command("clippy", &pr()).unwrap();
+            assert!(lint.contains("--all-targets --all-features"));
+            assert!(lint.contains("-- -D warnings"));
+            assert!(!command("test", &pr()).unwrap().contains("--all-features"));
+            if platform == Platform::Windows {
+                for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
+                    assert!(command("test", &trigger).is_none());
+                    assert!(
+                        command("test-full", &trigger)
+                            .unwrap()
+                            .contains("--all-features")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compiler_nightlies_replace_the_gate_sample_and_native_prs_run_sanitizers() {
         let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
         for (platform, prefix) in [(Platform::Linux, ""), (Platform::Macos, "macos-")] {

@@ -52,7 +52,7 @@ patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
 
 [[step]]
 name = "clippy"
-run = "cargo clippy --workspace --all-targets --locked --message-format=json -- -D warnings"
+run = "cargo clippy --workspace --all-targets --all-features --locked --message-format=json -- -D warnings"
 cargo_group = "lint"
 memcap_gb = 8
 time = "40m"
@@ -79,7 +79,7 @@ parser = "cargo"
 [[step]]
 name = "test-full"
 on = ["nightly", "release"]
-run.windows = "cargo test --workspace --locked --message-format=json"
+run.windows = "cargo test --workspace --all-features --locked --message-format=json"
 run.default = '''
 set -e
 set --
