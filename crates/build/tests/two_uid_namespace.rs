@@ -338,6 +338,29 @@ struct Fakes {
     temp: tempfile::TempDir,
 }
 
+/// Remove `path` through directory handles with no-follow semantics (`remove_at`), so
+/// read-only layers like `storage/overlay/layer` (`chmod 555`) are made writable via
+/// `fchmod` on open handles and removed without following any swapped symlink (hgl-ai#1991).
+fn remove_confined(path: &Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let Ok(dir) = std::fs::File::open(parent) else {
+        return;
+    };
+    let Ok(name) = std::ffi::CString::new(name.as_bytes()) else {
+        return;
+    };
+    let _ = hgl_ai_seatbelt::remove_at(&dir, &name);
+}
+
+impl Drop for Fakes {
+    fn drop(&mut self) {
+        remove_confined(self.temp.path());
+    }
+}
+
 impl Fakes {
     fn new() -> Self {
         let this = Self {
@@ -434,6 +457,54 @@ fn a_failed_removal_fails_a_successful_run() {
     let error = ran.unwrap_err();
     assert!(error.contains("Device or resource busy"), "{error}");
     assert!(dir.exists());
+}
+
+#[test]
+fn dropping_fakes_after_a_failed_removal_cleans_the_read_only_layer() {
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), "yes").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _restore_outside = RestoreMode(outside.clone());
+
+    let root = {
+        let fakes = Fakes::new();
+        fakes.flag("fail-unshare");
+        let (ran, dir) = fakes.run();
+        assert!(ran.is_err());
+        let layer = dir.join("storage/overlay/layer");
+        assert!(layer.join("file").is_file());
+        assert_eq!(
+            std::fs::symlink_metadata(&layer)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        std::os::unix::fs::symlink(&outside, dir.join("storage/link")).unwrap();
+        fakes.state().to_path_buf()
+    };
+    assert!(
+        !root.exists(),
+        "Fakes::drop must remove read-only layers before TempDir drops: {}",
+        root.display()
+    );
+    assert_eq!(
+        std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o555
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("kept")).unwrap(),
+        "yes"
+    );
 }
 
 #[test]

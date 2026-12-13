@@ -1042,14 +1042,20 @@ mod tests {
             ex.platform()
         )));
         fs::create_dir_all(orphan.join("src")).unwrap();
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
         // The executor gives a slot's own directories their rights back (hgl-ai#1707),
         // so the directory holding the slots is what refuses here.
         let slots = orphan.parent().unwrap();
         let mode = |m| fs::set_permissions(slots, fs::Permissions::from_mode(m)).unwrap();
         mode(0o500);
+        let restore = RestoreMode(slots.to_path_buf());
         if fs::write(slots.join("probe"), "").is_ok() {
             // Permissions do not hold (root): nothing to test.
-            mode(0o755);
             return;
         }
 
@@ -1070,7 +1076,7 @@ mod tests {
             .unwrap();
         assert!(cache.change_slots().is_empty(), "advertised while not lent");
 
-        mode(0o755);
+        drop(restore);
         cache.clean(&ex).unwrap();
         assert!(!orphan.exists());
         assert_eq!(
