@@ -337,18 +337,22 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   returns the summary as a `receipt`. The agent's own host need not have that platform.
   - Builders advertise in `HGL_HOSTS/builder.<label>` (platform, reachable, active,
     draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
-    one, the one holding the change's build slot first, then the least busy
-    (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
-    one holds the job until it is back. If no active builder can serve the job, a
-    draining builder queues it until resume. The gate follows that same request
-    through the drain and handover. A job no ready builder holds the slot of builds
-    cold, and its summary says so.
+    one (it can start the job now), the one holding the change's build slot first, then the
+    least busy (`--builder LABEL` to choose); with none ready, the job queues: the holder
+    first, and an unreachable one holds the job until it is back. If no active builder can
+    serve the job, a draining builder queues it until resume. The gate follows that same
+    request through the drain and handover. A job no ready builder holds the slot of builds
+    cold, and its summary says so. A gate counts the jobs a builder has been sent and not
+    finished against its slots, as the heartbeat's busy counts only running ones
+    (hgl-ai#1928). The sender and the gate say why a builder was chosen: explicit choice,
+    free capacity or queue fallback, its load, and the slot holder.
     Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them). The sender, `build compare` and the gate place a job only
     on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
     step selection, its trigger's `on` exclusions and the steps a running step needs. A
     gate build's path-filtered steps may be skipped by the change, which the sender cannot
-    compare: their keys only prefer a builder, never refuse one. A builder that reports no
+    compare: their keys only prefer a builder, never refuse one, and a ready builder comes
+    before that preference. A builder that reports no
     keys (an older one) is taken only when none advertises them. With none, the request is
     refused at submit time naming the missing key. A build that
     still does not run for a missing SDK (on any step) is asked again once, on another
@@ -427,7 +431,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   final job can replay publication without credit or a queue position because its ACK
   may arrive late. The builder keeps the saved result through publication of
   both the reply and any turn notification so redelivery can finish either.
-  After hub and log cleanup, the builder checks each receipt for that delivery.
+  If the summary save fails, publication continues from memory. With no saved
+  result on restart, the builder checks each recipient by delivery for both
+  final and trimmed runs.
+  A matching builder receipt can supply the missing copy. On an NKey hub it
+  must be builder-protected or signed by this builder. Shared-token hubs retain
+  ordinary receipt compatibility. This relay writes no run, verdict or event.
+  A refused reply does not prevent sending the notification. Transport
+  failures remain retryable regardless of earlier handovers or queue returns.
+  Without a usable copy or on permanent refusal, the builder logs the loss,
+  records the latest one in `HGL_BUILD/completion.loss.<label>` when available
+  and terminates the delivery so younger jobs can start. The builder releases
+  saved logs for pruning after the hub confirms acknowledgement or termination.
   The bound: the builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
   64; held, running, handed back and held elsewhere alike), set on the durable as
   `max_ack_pending`, so the lane holds at most H and remembers at most that many handed

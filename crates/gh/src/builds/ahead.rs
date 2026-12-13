@@ -331,7 +331,7 @@ impl Queue {
             let mut scoped = builds.ahead(&pos.parts);
             scoped.at_ready = true;
             scoped.asked = builds.asked.clone();
-            let trees = LandingTrees::new(String::new(), None);
+            let trees = LandingTrees::local(String::new());
             trees
                 .seen
                 .lock()

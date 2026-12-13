@@ -1821,7 +1821,7 @@ pub(crate) async fn current_facts(
         main: Ok(main.to_owned()),
         git: Err("Git facts verified by coordinator".into()),
         evidence: &BTreeMap::new(),
-        trees: LandingTrees::new(s.clone_url_for(repo), forge.git_read_token()),
+        trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
     };
     let current = gather.pull(pull.number).await;
     let mut facts = Box::pin(gather.facts(
@@ -1881,7 +1881,7 @@ pub(crate) async fn round_facts(
         main,
         git,
         evidence,
-        trees: LandingTrees::new(s.clone_url_for(repo), forge.git_read_token()),
+        trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
     };
     let mut facts = Vec::new();
     for p in pulls
@@ -1991,7 +1991,7 @@ pub async fn check<F: Forge>(
         repo,
         main,
         git: git.as_ref().map(|d| d.path()).map_err(Clone::clone),
-        trees: LandingTrees::new(url, forge.git_read_token()),
+        trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
         evidence: &evidence,
         rules,
     };
