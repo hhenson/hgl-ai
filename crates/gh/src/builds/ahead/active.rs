@@ -1,8 +1,8 @@
 //! A dispatch describes the latest attempt for an exact pair. A previous
 //! attempt or another projected base can still be building the same tree.
 use super::*;
-use crate::builds::outstanding;
-use hgl_ai_proto::build::Platform;
+use crate::builds::{alive, keeps_queue, live_builders, outstanding, read};
+use hgl_ai_proto::build::{BuilderRecord, Platform, Summary};
 
 #[derive(Default)]
 pub(super) struct Active {
@@ -12,9 +12,64 @@ pub(super) struct Active {
 
 struct Job {
     pair: String,
+    pr: u64,
+    name: String,
     platform: Platform,
     tree: Option<String>,
     id: String,
+}
+
+struct Pending {
+    run: Summary,
+    revision: u64,
+    name: String,
+    at_ready: bool,
+}
+
+impl Pending {
+    fn want(&self, recipe: u64) -> Want<'_> {
+        Want {
+            repo: &self.run.repo,
+            pr: self.run.issue.expect("validated gate job"),
+            name: &self.name,
+            head: self.run.head.as_deref().expect("validated gate job"),
+            main: self.run.base.as_deref().expect("validated gate job"),
+            recipe: self.run.recipe_rev.unwrap_or(recipe),
+        }
+    }
+
+    /// Apply the gate's lost-build tests to this attempt, even when the
+    /// dispatch now names a later one. A sleeping lane retains its jobs.
+    async fn viable(&self, bus: &Bus, builders: &[BuilderRecord], want: &Want<'_>) -> Result<bool> {
+        let label = &self.run.host;
+        if builders
+            .iter()
+            .any(|b| &b.label == label && !b.power.awake())
+        {
+            return Ok(true);
+        }
+        if !alive(builders, label)
+            || self.run.status == BuildStatus::Queued && !keeps_queue(builders, label)
+        {
+            return Ok(false);
+        }
+        let (_, verdict) = read(bus, &want.key(), want).await?;
+        Ok(!verdict.is_some_and(|v| {
+            v.id.as_ref() == Some(&self.run.id)
+                && v.is_for(want.head, want.main)
+                && v.expired(&hgl_ai_proto::utc_now_stamp())
+        }))
+    }
+
+    /// A returning builder must not start a lost delivery after failover.
+    /// A concurrent start or handoff invalidates this look before dispatch.
+    async fn cancel(self, bus: &Bus, lock: &LandLock) -> Result<()> {
+        lock.confirm("cancel obsolete queued delivery").await?;
+        store::cancel_queued_revision(bus, self.run, self.revision)
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
 }
 
 impl Active {
@@ -25,22 +80,19 @@ impl Active {
         repo: &str,
         recipe: u64,
         open: &BTreeSet<u64>,
-        known: &BTreeMap<String, String>,
+        record: &Record,
     ) -> Result<Self> {
-        let mut pending = Vec::new();
-        let mut missing: BTreeSet<_> = known.keys().collect();
-        // Placement filters (fresh heartbeat, free slots, SDKs) do not
-        // decide which lanes can already be executing a job.
-        let builders = bus.builders().await?;
+        let mut pending = BTreeMap::new();
+        let builders = live_builders(bus).await?;
         for builder in &builders {
             for (_, job) in outstanding(bus, builder).await? {
-                let Some(name) = job.verdict.as_deref() else {
-                    continue;
-                };
-                if job.repo != repo || verdict_platform(name) != Some(builder.platform) {
+                let Some(name) = job.verdict else { continue };
+                if job.repo != repo || verdict_platform(&name) != Some(builder.platform) {
                     continue;
                 }
-                let Some(run) = store::run_get(bus, &job.id).await.map_err(store_err)? else {
+                let Some((run, revision)) =
+                    store::run_revision(bus, &job.id).await.map_err(store_err)?
+                else {
                     continue;
                 };
                 if run.status.is_final()
@@ -53,60 +105,75 @@ impl Active {
                 {
                     continue;
                 }
-                let want = Want {
-                    repo,
-                    pr: job.issue,
-                    name,
-                    head: &job.head,
-                    main: job.base.as_deref().expect("validated gate job"),
-                    recipe: run.recipe_rev.unwrap_or(recipe),
-                };
-                let pair = want.pair(builder.platform);
-                missing.remove(&pair);
-                pending.push((pair, job.issue, job.at_ready, run));
+                pending.insert(
+                    job.id,
+                    Pending {
+                        run,
+                        revision,
+                        name,
+                        at_ready: job.at_ready,
+                    },
+                );
             }
         }
-        // The heartbeat can expire mid-build. For a missing lane use the
-        // durable dispatch. Fence a lost queued delivery before replacing it;
-        // if the builder has started, continue following its actual run.
-        for pair in missing {
-            let Some(entry) = bus.state_get(pair).await? else {
-                continue;
+
+        // A vanished lane still owes retirement. Superseded IDs survive
+        // queue replacement even when the dispatch has since changed.
+        for pair in record.trees.keys().chain(record.running.keys()) {
+            let (id, at_ready, name) = if let Some(id) = record.running.get(pair) {
+                (id.clone(), true, None)
+            } else {
+                let Some(entry) = bus.state_get(pair).await? else {
+                    continue;
+                };
+                let d: Dispatch = serde_json::from_str(&entry.value)
+                    .map_err(|_| invalid("unreadable gate build request"))?;
+                if d.repo.as_deref() != Some(repo)
+                    || builders.iter().any(|b| b.label == d.asked.builder)
+                {
+                    continue;
+                }
+                (
+                    d.asked.id,
+                    // An unsent Ready intent may be adopted at landing priority.
+                    d.asked_ahead || d.ahead_priority || (d.sent && d.at_ready),
+                    d.name,
+                )
             };
-            let d: Dispatch = serde_json::from_str(&entry.value)
-                .map_err(|_| invalid("unreadable gate build request"))?;
-            let Some(pr) = d.pr else { continue };
-            if d.repo.as_deref() != Some(repo)
-                || builders.iter().any(|b| b.label == d.asked.builder)
-            {
+            if pending.contains_key(&id) {
                 continue;
             }
-            let Some(run) = store::run_get(bus, &d.asked.id).await.map_err(store_err)? else {
+            check_build_id(&id)?;
+            let Some((run, revision)) = store::run_revision(bus, &id).await.map_err(store_err)?
+            else {
                 continue;
             };
             if run.status.is_final()
                 || run.repo != repo
-                || run.issue != Some(pr)
-                || run.head.as_ref() != Some(&d.asked.head)
-                || run.base.as_ref() != Some(&d.asked.main)
+                || run.head.is_none()
+                || run.base.is_none()
+                || run.issue.is_none()
             {
                 continue;
             }
-            if run.status == BuildStatus::Queued
-                && d.asked_ahead
-                && !builders.iter().any(|b| b.label == run.host)
-                && cancel_obsolete(bus, repo, pair, Some(&run.id), lock)
-                    .await?
-                    .is_none()
-            {
-                continue;
+            let name = name.unwrap_or_else(|| run.platform.to_string());
+            let job = Pending {
+                run,
+                revision,
+                name,
+                at_ready,
+            };
+            if job.want(recipe).pair(job.run.platform) == *pair {
+                pending.insert(id, job);
             }
-            pending.push((pair.clone(), pr, d.asked_ahead, run));
         }
+
         let mut active = Self::default();
         let mut ended = BTreeMap::new();
-        for (pair, pr, at_ready, run) in pending {
-            if at_ready && !open.contains(&pr) {
+        for (id, job) in pending {
+            let want = job.want(recipe);
+            let pr = want.pr;
+            if job.at_ready && !open.contains(&pr) {
                 // Loss of eligibility (hold, draft, findings) is not closure.
                 if let std::collections::btree_map::Entry::Vacant(e) = ended.entry(pr) {
                     let closed = match forge.land_pull(repo, pr).await {
@@ -123,32 +190,57 @@ impl Active {
                     e.insert(closed);
                 }
                 if ended[&pr] {
-                    if let Some(id) = cancel_obsolete(bus, repo, &pair, Some(&run.id), lock).await?
-                    {
+                    if job.run.status == BuildStatus::Queued {
+                        job.cancel(bus, lock).await?;
+                    } else {
+                        // A landing can take over a running Ready job, and
+                        // the dispatch may already name a newer attempt.
                         active.stopping.insert(id);
-                    } else if run.status == BuildStatus::Queued {
-                        continue;
                     }
+                    continue;
                 }
             }
-            if run.recipe_rev.is_none_or(|rev| rev == recipe) {
+            let pair = want.pair(job.run.platform);
+            if !Box::pin(job.viable(bus, &builders, &want)).await? {
+                if job.run.status == BuildStatus::Queued && job.at_ready {
+                    job.cancel(bus, lock).await?;
+                }
+                continue;
+            }
+            if want.recipe == recipe {
                 active.jobs.push(Job {
-                    tree: run.tree.or_else(|| known.get(&pair).cloned()),
+                    tree: job.run.tree.or_else(|| record.trees.get(&pair).cloned()),
                     pair,
-                    platform: run.platform,
-                    id: run.id,
+                    pr,
+                    name: job.name,
+                    platform: job.run.platform,
+                    id,
                 });
             }
         }
         Ok(active)
     }
 
-    /// Retain the real pair for cancellation and retry. Never manufacture a
-    /// verdict or transfer ownership of a build from one pair to another.
-    pub fn matching(&self, pair: &str, platform: Platform, tree: &str) -> Option<(&str, &str)> {
+    /// Exact dispatches can be shared across PRs. Tree verdicts live
+    /// under a single PR and verdict name, so only that gate can reuse one.
+    pub fn matching(
+        &self,
+        want: &Want<'_>,
+        platform: Platform,
+        tree: &str,
+    ) -> Option<(&str, &str)> {
+        let pair = want.pair(platform);
         self.jobs
             .iter()
-            .find(|j| j.platform == platform && (j.pair == pair || j.tree.as_deref() == Some(tree)))
+            .find(|j| j.pair == pair)
+            .or_else(|| {
+                self.jobs.iter().find(|j| {
+                    j.pr == want.pr
+                        && j.name == want.name
+                        && j.platform == platform
+                        && j.tree.as_deref() == Some(tree)
+                })
+            })
             .map(|j| (j.pair.as_str(), j.id.as_str()))
     }
 }

@@ -2920,6 +2920,9 @@ async fn execute_job(
                     keep,
                 });
         }
+        if closed && driven.unreachable {
+            return Some(stopped_after_closure(driven.summary));
+        }
         if driven.unreachable {
             if retried {
                 return Some(driver::not_run(
@@ -2966,6 +2969,20 @@ async fn execute_job(
         }
         return Some(driven.summary);
     }
+}
+
+/// A dropped remote returns a partial summary. A closed PR never needs
+/// the retry checkout, even if the drop raced the stop signal.
+fn stopped_after_closure(mut s: Summary) -> Summary {
+    for step in &mut s.steps {
+        if step.status == StepStatus::Running {
+            step.status = StepStatus::Stopped;
+        }
+    }
+    s.status = BuildStatus::Stopped;
+    s.reason = Some("ahead pull request landed or closed".into());
+    s.ended_at.get_or_insert_with(utc_now_stamp);
+    s
 }
 
 /// Subscribe before reading so a closure during checkout is also observed.
@@ -4802,6 +4819,14 @@ mod tests {
         let mut s = hgl_ai_proto::build::StepSummary::new(name, status);
         s.exit = exit;
         s
+    }
+
+    #[test]
+    fn closure_settles_a_remote_drop_even_without_a_completed_step() {
+        let s = stopped_after_closure(summary(vec![step("check", StepStatus::Running, None)]));
+        assert_eq!(s.status, BuildStatus::Stopped);
+        assert_eq!(s.steps[0].status, StepStatus::Stopped);
+        assert!(s.ended_at.is_some());
     }
 
     #[test]

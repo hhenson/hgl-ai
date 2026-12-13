@@ -170,12 +170,14 @@ impl Coordinator {
                     _ => QueueChange::Unchanged,
                 }
             };
+            let mut record = record.unwrap_or_default();
+            let follow_running = record.coordinator && !record.running.is_empty();
             if change != QueueChange::Interrupted
                 && list.is_empty()
                 && old.targets.is_empty()
                 && old.failed.is_empty()
                 && old.stopping.is_empty()
-                && record.as_ref().is_none_or(|r| r.running.is_empty())
+                && !follow_running
             {
                 return Ok(());
             }
@@ -188,12 +190,11 @@ impl Coordinator {
                 recipe: recipe(bus, repo).await?,
                 names: s.gate_rules(repo).verdicts,
             };
-            let mut known = record.unwrap_or_default().trees;
             // A queue saved before #1988 has no per-pair trees.
             for pos in old.positions.iter().chain(&old.live_positions) {
                 for name in &old.names {
                     if let Some(platform) = verdict_platform(name) {
-                        known.insert(
+                        record.trees.insert(
                             pos.want(repo, name, old.recipe).pair(platform),
                             pos.tree.clone(),
                         );
@@ -206,8 +207,8 @@ impl Coordinator {
                 &lock,
                 repo,
                 request.recipe,
-                &list.iter().map(|c| c.pr).collect(),
-                &known,
+                &self.candidates.open,
+                &record,
             ))
             .await?;
             let mut round = Round {
@@ -218,6 +219,7 @@ impl Coordinator {
                 stream: self.candidates.stream().to_owned(),
                 candidates: &mut self.candidates,
                 active,
+                follow_running,
             };
             let next = Box::pin(request.reconcile(&mut round, main, &mut old, change)).await?;
             if next != old {
@@ -239,6 +241,7 @@ struct Round<'a, F> {
     stream: String,
     candidates: &'a mut Candidates,
     active: active::Active,
+    follow_running: bool,
 }
 
 impl<F: Forge> Round<'_, F> {
@@ -459,7 +462,12 @@ impl Replacement<'_> {
             // A manual queue can deliberately cancel one of our jobs.
             // Its absence must not fence the CLI's next --wait poll.
             let resume = retry && change != QueueChange::Manual;
-            if drift || ((old.active || next.active) && ((changed && !landing) || resume)) {
+            // Even an empty queue must forget completed superseded IDs.
+            let cleanup = round.follow_running && next.targets.is_empty();
+            if drift
+                || cleanup
+                || ((old.active || next.active) && ((changed && !landing) || resume))
+            {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
                 revalidate(forge, repo, &next.main, &mut report).await?;
                 if report.pin_changed {
@@ -518,11 +526,8 @@ impl Replacement<'_> {
                     found.push((raw, v));
                 }
             }
-            let building = verdict_platform(name).is_some_and(|platform| {
-                active
-                    .matching(&want.pair(platform), platform, &pos.tree)
-                    .is_some()
-            });
+            let building = verdict_platform(name)
+                .is_some_and(|platform| active.matching(&want, platform, &pos.tree).is_some());
             *retry |= missing && !building && reuse(&found, &pos.tree).is_none();
             for (raw, v) in found {
                 if v.word == VerdictWord::Fail

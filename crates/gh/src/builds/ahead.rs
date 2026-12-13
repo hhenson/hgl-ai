@@ -309,11 +309,12 @@ impl Queue {
         for pos in report.positions.iter().filter(|p| !p.skip) {
             for name in names {
                 if let Some(platform) = verdict_platform(name) {
-                    let mut pair = pos.want(repo, name, recipe).pair(platform);
+                    let want = pos.want(repo, name, recipe);
+                    let mut pair = want.pair(platform);
                     if let Some((original, id)) =
-                        active.and_then(|a| a.matching(&pair, platform, &pos.tree))
+                        active.and_then(|a| a.matching(&want, platform, &pos.tree))
                     {
-                        building.insert((platform, pos.tree.clone()), id.to_string());
+                        building.insert((pos.pr, platform, pos.tree.clone()), id.to_string());
                         pair = original.to_owned();
                     }
                     projected.insert(pair.clone(), pos.tree.clone());
@@ -341,6 +342,7 @@ impl Queue {
             if previous.targets == targets
                 && previous.pairs == pairs
                 && previous.trees == projected
+                && previous.running == running
                 && previous.coordinator == builds.at_ready
             {
                 revision
@@ -371,7 +373,8 @@ impl Queue {
                 .unwrap()
                 .insert((pos.head.clone(), pos.base.clone()), Some(pos.tree.clone()));
             for name in names {
-                let key = verdict_platform(name).map(|platform| (platform, pos.tree.clone()));
+                let key =
+                    verdict_platform(name).map(|platform| (pos.pr, platform, pos.tree.clone()));
                 if let Some(id) = key.as_ref().and_then(|k| building.get(k)) {
                     pos.states
                         .push((name.clone(), super::VerdictState::Building(id.clone())));

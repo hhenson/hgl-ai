@@ -188,19 +188,206 @@ async fn full_first_builder_keeps_queued_and_running_trees_on_the_second_tick() 
         .0;
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].note.issue, 7);
-    // Even a missing heartbeat must not displace the running follower.
+    // A vanished lane is lost under BUILD-15. Only the follower needs
+    // replacement, because the leader has already moved.
     bus.builder_del(&first.label).await.unwrap();
     t.reconcile(&mut Coordinator::default(), false)
         .await
         .unwrap();
+    let jobs = bus
+        .read_page(&[builder_inbox("spare").unwrap()], 1, 10)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].note.issue, 8);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn an_unreachable_queue_and_expired_run_fail_over_to_a_spare() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Running;
+    runs::run_put(bus, &run).await.unwrap();
+    runs::verdict_put(bus, &jobs[1], &run, Some("20000101T000000Z".into()))
+        .await
+        .unwrap();
+    let mut first = super::super::train::parked_builder(&t.r).await;
+    let mut spare = first.clone();
+    first.reachable = false;
+    bus.builder_put(&first).await.unwrap();
+    spare.busy = 0;
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    bus.builder_put(&spare).await.unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    let replacements = bus.read_page(&[spare.inbox], 1, 10).await.unwrap().0;
     assert_eq!(
-        bus.read_page(&[builder_inbox("spare").unwrap()], 1, 10)
+        replacements
+            .iter()
+            .map(|n| n.note.issue)
+            .collect::<Vec<_>>(),
+        [7, 8]
+    );
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::NotRun);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn stale_and_retired_builders_release_ready_and_ahead_jobs() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    let builds = crate::builds::GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
+    crate::builds::verdict_state(
+        Some(bus),
+        Some(&builds),
+        "demo",
+        7,
+        t.r.name,
+        &t.r.head,
+        &t.main,
+    )
+    .await
+    .unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    let mut first = super::super::train::parked_builder(&t.r).await;
+    let mut spare = first.clone();
+    first.updated_at = "20000101T000000Z".into();
+    bus.builder_put(&first).await.unwrap();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    bus.builder_put(&spare).await.unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(
+        bus.read_page(std::slice::from_ref(&spare.inbox), 1, 10)
             .await
             .unwrap()
             .0
             .len(),
-        1
+        2
     );
+    for job in &jobs {
+        assert_eq!(t.run(job).await.status, BuildStatus::NotRun);
+    }
+    spare.state = "retired".into();
+    bus.builder_put(&spare).await.unwrap();
+    super::super::train::parked_builder(&t.r).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 4);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn identical_trees_on_distinct_pairs_need_each_prs_verdict() {
+    let mut t = Rig::start(false).await;
+    t.b.clone_from(&t.r.head);
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let positions = &t.snapshot().await["positions"];
+    assert_eq!(positions[0]["tree"], positions[1]["tree"]);
+    assert_ne!(positions[0]["base"], positions[1]["base"]);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 3);
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::Queued);
+    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::Queued);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn closure_stops_ready_promoted_and_superseded_deliveries_by_id() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    let builds = crate::builds::GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
+    crate::builds::verdict_state(Some(bus), Some(&builds), "demo", 8, t.r.name, &t.b, &t.main)
+        .await
+        .unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    let mut earlier = jobs[1].clone();
+    earlier.id = "20261213-080000-bbbbbb".into();
+    earlier.reply_to = hgl_ai_proto::build::reply_seat(&earlier.id).unwrap();
+    let first = super::super::train::parked_builder(&t.r).await;
+    hgl_ai_build::request::send_recorded(bus, t.s.coord_seat.clone(), &first, &earlier)
+        .await
+        .unwrap();
+    let mut expected = Vec::new();
+    for job in jobs.iter().chain([&earlier]) {
+        let mut run = t.run(job).await;
+        run.status = BuildStatus::Running;
+        runs::run_put(bus, &run).await.unwrap();
+        expected.push(job.id.clone());
+    }
+    assert!(matches!(
+        t.gate(&t.main, 7).await,
+        VerdictState::Building(_)
+    ));
+    let fx = t.queue_forge(false);
+    fx.api.set(|r| {
+        r.issue(7).closed = true;
+        r.issue(8).closed = true;
+    });
+    t.look(&mut coord, &fx).await.unwrap();
+    expected.sort();
+    assert_eq!(t.snapshot().await["stopping"], json!(expected));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn empty_queue_tracks_superseded_ids_through_heartbeat_loss_and_completion() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Running;
+    runs::run_put(bus, &run).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Findings).await;
+    t.review(8, &t.b, Verdict::Findings).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], json!([]));
+    bus.builder_del("parked").await.unwrap();
+    let fx = t.queue_forge(false);
+    fx.api.set(|r| r.issue(8).closed = true);
+    t.look(&mut Coordinator::default(), &fx).await.unwrap();
+    assert_eq!(t.snapshot().await["stopping"], json!([run.id]));
+    run.status = BuildStatus::Stopped;
+    runs::run_put(bus, &run).await.unwrap();
+    t.look(&mut coord, &fx).await.unwrap();
+    let record: Value = serde_json::from_str(
+        &bus.state_get("gate.ahead.demo")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    assert_eq!(record["running"], json!({}));
+    assert_eq!(t.snapshot().await["stopping"], json!([]));
     t.r.stop().await;
 }
 
