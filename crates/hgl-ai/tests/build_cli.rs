@@ -3704,6 +3704,148 @@ fn local_task_build_stages_sources_without_writing_work_root_builder() {
     }
 }
 
+/// hgl-ai#1963 round 1: an offline local build after upgrading from the doubled
+/// `<sources>/sources/archives` path reuses and verifies the legacy archive and
+/// promotes it into `<sources>/archives` without touching the network.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn local_build_reuses_legacy_doubled_source_cache_offline() {
+    use sha2::Digest as _;
+    use std::os::unix::fs::symlink;
+
+    let dir = Scratch::new("legacy-source-cache");
+    let work_root = dir.0.join("work");
+    let task = work_root.join("w1/demo-1");
+    let src = task.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("README.md"), "fixture\n").unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "fixture"]);
+
+    let payload_root = dir.0.join("payload");
+    let payload_dir = payload_root.join("fixture-1.0");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(payload_dir.join("marker.txt"), "legacy-ok\n").unwrap();
+
+    // `bin/curl` has no `archive.tar.gz`, so any download attempt fails offline (exit 22).
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/build_cli/curl-fixture");
+    symlink(&stub, bin.join("curl")).unwrap();
+
+    let tmp_archive = dir.0.join("fixture.tar.gz");
+    let tar_ok = Command::new("tar")
+        .args(["-czf"])
+        .arg(&tmp_archive)
+        .arg("-C")
+        .arg(&payload_root)
+        .arg("fixture-1.0")
+        .status()
+        .unwrap();
+    assert!(tar_ok.success(), "creating fixture archive");
+    let archive_bytes = std::fs::read(&tmp_archive).unwrap();
+    let sha256 = hex::encode(sha2::Sha256::digest(&archive_bytes));
+
+    let cfg_path = dir.0.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "host = \"fixture\"\n\
+             [hub]\n\
+             url = \"nats://127.0.0.1:4222\"\n\
+             token_file = {}\n\
+             [paths]\n\
+             work_root = {}\n\
+             data_dir = {}\n",
+            toml::Value::String(dir.0.join("missing.token").display().to_string()),
+            toml::Value::String(work_root.display().to_string()),
+            toml::Value::String(dir.0.join("data").display().to_string()),
+        ),
+    )
+    .unwrap();
+
+    let recipe = task.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        format!(
+            "repo = \"demo\"\n\
+             [[source]]\n\
+             name = \"fixture\"\n\
+             url = \"https://example.invalid/fixture-1.0.tar.gz\"\n\
+             sha256 = \"{sha256}\"\n\
+             [[step]]\n\
+             name = \"check\"\n\
+             needs = [\"source:fixture\"]\n\
+             run = 'grep -qx legacy-ok \"$HGL_AI_SOURCE_FIXTURE/fixture-1.0/marker.txt\"'\n"
+        ),
+    )
+    .unwrap();
+
+    let mut path_entries = vec![bin];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let test_path = std::env::join_paths(path_entries).unwrap();
+
+    // Case 1 (all platforms): task-local legacy doubled cache works offline and promotes.
+    let task_legacy = task.join("builder/sources/sources/archives");
+    std::fs::create_dir_all(&task_legacy).unwrap();
+    std::fs::write(task_legacy.join(&sha256), &archive_bytes).unwrap();
+    let run_offline = |with_task: bool| {
+        let mut cmd = hgl_ai();
+        #[cfg(target_os = "macos")]
+        if !hgl_ai_seatbelt::probe::is_confined().unwrap() {
+            cmd = in_scratch(Command::new(hgl_ai_seatbelt::EXEC));
+            cmd.args(["-p", "(version 1)(allow default)"])
+                .arg(env!("CARGO_BIN_EXE_hgl-ai"));
+        }
+        cmd.args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .current_dir(&src)
+            .env("PATH", &test_path)
+            .env("HGL_AI_CONFIG", &cfg_path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("CARGO_HOME")
+            .env_remove("HGL_AI_HUB_CREDENTIAL")
+            .env_remove("HGL_AI_TURN")
+            .env_remove("HGL_AI_LOG");
+        if with_task {
+            cmd.env("HGL_AI_TASK_DIR", &task);
+        } else {
+            cmd.env_remove("HGL_AI_TASK_DIR");
+        }
+        cmd.output().unwrap()
+    };
+
+    let task_run = run_offline(true);
+    assert!(task_run.status.success(), "{}", text(&task_run));
+    let summary: serde_json::Value = serde_json::from_slice(&task_run.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{}", text(&task_run));
+    assert_eq!(
+        std::fs::read(task.join("builder/sources/archives").join(&sha256)).unwrap(),
+        archive_bytes
+    );
+
+    // Case 2 (Linux unconfined non-task build): `<work_root>/builder/sources/sources/archives`
+    // is reused offline and promoted to `<work_root>/builder/sources/archives`.
+    #[cfg(target_os = "linux")]
+    {
+        let host_legacy = work_root.join("builder/sources/sources/archives");
+        std::fs::create_dir_all(&host_legacy).unwrap();
+        std::fs::write(host_legacy.join(&sha256), &archive_bytes).unwrap();
+        let host_run = run_offline(false);
+        assert!(host_run.status.success(), "{}", text(&host_run));
+        let summary: serde_json::Value = serde_json::from_slice(&host_run.stdout).unwrap();
+        assert_eq!(summary["status"], "pass", "{}", text(&host_run));
+        assert_eq!(
+            std::fs::read(work_root.join("builder/sources/archives").join(&sha256)).unwrap(),
+            archive_bytes
+        );
+    }
+}
+
 #[test]
 fn build_watch_wrapper_omits_a_blank_watermark() {
     use std::os::unix::fs::{PermissionsExt, symlink};
