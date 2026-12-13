@@ -283,7 +283,8 @@ fn sha(bytes: &[u8]) -> Result<String> {
     Ok(sha.into())
 }
 
-#[cfg(all(test, feature = "integration-tests"))]
+#[cfg(feature = "integration-tests")]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::train::history::push_probe::{global, requests_during};
