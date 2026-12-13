@@ -26,6 +26,53 @@ fn sub(sha: &str) -> String {
     format!("{{\"type\":\"submodule\",\"sha\":\"{sha}\"}}")
 }
 
+#[tokio::test]
+async fn stop_before_final_pin_purge_ack_keeps_the_completed_landing() {
+    use crate::lock::{self, LeaseRelease, PurgeAck};
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+
+    let Some(h) = hub() else { return };
+    let b = Arc::new(bus(&h).await);
+    let s = settings();
+    let source = "hgl-compiler";
+    for expected in [LeaseRelease::Released, LeaseRelease::Unconfirmed] {
+        crate::progress::put_for_test(&b, source, 7, &owing(HEAD, false))
+            .await
+            .unwrap();
+        let gh = pins_current_gh(60, MERGE);
+        let opts = land::LandOpts::default();
+        let (landing, release) = lock::drain_on_exit(b.clone(), Duration::from_secs(30), async {
+            let (purged, mut stop) = oneshot::channel();
+            let (ack, reply) = oneshot::channel();
+            lock::delay_purge_ack(PurgeAck {
+                holder: lock::holder(&s, &format!("pins sync: discharge {source}")),
+                purged,
+                ack: reply,
+            });
+            let work = Box::pin(land::land(&gh, &s, &b, source, 7, HEAD, &opts));
+            let Ok(result) = crate::gate::interruptible(work, &mut stop).await else {
+                panic!("the purge wait lost the pin result");
+            };
+            let landing = result.unwrap();
+            assert_eq!(
+                landing.outcome.kind(),
+                G::Resumed,
+                "{}",
+                landing.outcome.line
+            );
+            assert!(landing.after.iter().any(|l| l.starts_with("pins current")));
+            assert!(rec(&b, source, 7).await.is_none());
+            stop.await.unwrap();
+            ack.send(expected).unwrap();
+            landing
+        })
+        .await;
+        assert_eq!(landing.outcome.head(), HEAD);
+        assert_eq!(release, expected);
+    }
+}
+
 /// f1: a source's fence moved during the evidence read (two paths follow it): the fenced
 /// mark is the sync's error at once; the record is neither marked nor deleted, and the
 /// source is visited once.
@@ -324,9 +371,10 @@ async fn f6_pin_evidence_is_of_one_wrapper_commit() {
         exact: MERGE.into(),
         other: "b".repeat(40),
     };
-    crate::pins::discharge(&gh, &s, &b, "hgl-compiler", Duration::ZERO)
+    let (_, lock) = crate::pins::discharge(&gh, &s, &b, "hgl-compiler", Duration::ZERO)
         .await
         .unwrap();
+    lock.unwrap().release().await;
     assert_eq!(rec(&b, "hgl-compiler", 8).await, Some(r));
     let reads = gh.reads.lock().unwrap().clone();
     assert!(
@@ -354,9 +402,10 @@ async fn f6_a_pin_that_is_not_a_commit_id_is_no_evidence() {
         )
         .on("hgl-project/contents/hgl-compiler", &sub("main"))
         .on("/compare/", "{\"status\":\"ahead\"}");
-    crate::pins::discharge(&gh, &settings(), &b, "hgl-compiler", Duration::ZERO)
+    let (_, lock) = crate::pins::discharge(&gh, &settings(), &b, "hgl-compiler", Duration::ZERO)
         .await
         .unwrap();
+    lock.unwrap().release().await;
     assert_eq!(rec(&b, "hgl-compiler", 8).await, Some(r));
     assert!(!gh.calls().iter().any(|c| c.contains("/compare/")));
 }

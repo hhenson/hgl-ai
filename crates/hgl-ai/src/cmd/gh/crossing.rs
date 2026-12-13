@@ -536,11 +536,29 @@ pub(super) async fn receive(
     };
     eprintln!("landing helper checking the landing lock for {repo} #{pr}");
     let (result, release) = lock::drain_on_exit(bus.clone(), TERM_GRACE / 2, async {
-        tokio::select! {
-            biased;
-            why = &mut stop => Err(why.into()),
-            result = Box::pin(execute(&ctx, cfg, s, &gh, &bus, request.operation,
-                Some((main.as_bytes().try_into()?, reconcile_until)))) => result,
+        let work = Box::pin(execute(
+            &ctx,
+            cfg,
+            s,
+            &gh,
+            &bus,
+            request.operation,
+            Some((main.as_bytes().try_into()?, reconcile_until)),
+        ));
+        match hgl_ai_gh::gate::interruptible(work, &mut stop).await {
+            Ok(result) => result,
+            Err((why, None)) => Err(why.into()),
+            Err((why, Some(merged))) => {
+                let mut outcome = merged.interrupted(&why.0).map_err(lift)?;
+                outcome.line = land::status_line(&outcome.line);
+                report(
+                    &ctx,
+                    Landing {
+                        outcome,
+                        after: Vec::new(),
+                    },
+                )
+            }
         }
     })
     .await;

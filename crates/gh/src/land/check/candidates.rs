@@ -8,6 +8,8 @@ use super::*;
 
 #[derive(Default)]
 pub struct Candidates {
+    /// All open PRs at the last read, including those without a clean review.
+    pub(crate) open: BTreeSet<u64>,
     stream: String,
     through: u64,
     notes: Vec<StreamNote>,
@@ -80,11 +82,13 @@ impl Candidates {
         let key = repo_key(repo);
         let mut evidence = evidence(self.notes.iter().cloned(), &s.owner, &s.controller, &seats);
         evidence.retain(|(r, _), e| r == &key && e.reviews.iter().any(|r| r.clean));
+        self.open.clear();
         if evidence.is_empty() {
             self.git.remove(repo);
             return Ok(Vec::new());
         }
         let mut open = forge.open_pr_heads(repo).await?;
+        self.open.extend(open.iter().map(|p| p.number));
         open.retain(|p| evidence.contains_key(&(key.clone(), p.number)));
         if open.is_empty() {
             self.git.remove(repo);
@@ -127,7 +131,9 @@ impl Candidates {
                     "{repo} #{pr}: head changed during land check"
                 )));
             }
-            let facts = Box::pin(gather.facts(pr, Some(p.head.clone()), Ok(pull), false)).await?;
+            let facts =
+                Box::pin(gather.facts(pr, Some(p.head.clone()), Ok(pull), FactsScope::Ahead))
+                    .await?;
             if let Some(seq) = ahead_sequence(&facts, &shared) {
                 let author = self
                     .notes

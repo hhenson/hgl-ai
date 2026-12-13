@@ -878,9 +878,18 @@ async fn usage_late_logins_never_supersede_the_current_one(layout: Layout) {
     let a = login("host-1", "a", "20261127T100000Z");
     let b = login("host-1", "b", "20261127T110000Z");
     assert!(report(&b).await.1.is_empty());
-    assert!(report(&a).await.1.is_empty(), "a late report marks nothing");
+    assert_eq!(
+        report(&a).await.1,
+        [a.key()],
+        "a late report marks its own record replaced (hgl-ai#1923)"
+    );
     let all = marks(bus.usage().await.unwrap());
     assert_eq!(all[&b.key()], None, "the current login stays current");
+    assert_eq!(
+        all[&a.key()].as_deref(),
+        Some(b.account.as_str()),
+        "the late login is marked replaced by the current one"
+    );
 
     // Stale: another host holds a newer observation of `a`; host-1's late report of it
     // still marks nothing it observed later.
@@ -937,10 +946,12 @@ async fn usage_late_logins_never_supersede_the_current_one(layout: Layout) {
         for marked in set.join_all().await {
             assert!(!marked.contains(&later.key()), "round {round}: {marked:?}");
         }
+        let all = marks(bus.usage().await.unwrap());
+        assert_eq!(all[&later.key()], None, "round {round}");
         assert_eq!(
-            marks(bus.usage().await.unwrap())[&later.key()],
-            None,
-            "round {round}"
+            all[&earlier.key()].as_deref(),
+            Some(later.account.as_str()),
+            "round {round}: earlier login is marked replaced whatever the interleaving"
         );
     }
 
@@ -970,6 +981,229 @@ async fn usage_late_logins_never_supersede_the_current_one(layout: Layout) {
     }
 }
 
+/// hgl-ai#1923: when a host already holds a newer profile-less login of the runtime, a
+/// late report marks its own record `replaced_by` the newest of them if the KV still holds
+/// that exact observation; out-of-order, same-second, concurrent and history-repair cases.
+async fn usage_late_report_marks_its_own_record_replaced(layout: Layout) {
+    use hgl_ai_bus::UsagePut;
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let bus = hub.ready().await;
+    let login = |host: &str, id: &str, at: &str| {
+        let mut r = usage(host, at);
+        r.account = hgl_ai_proto::account_fingerprint(id);
+        r
+    };
+    let marks = |all: Vec<hgl_ai_proto::UsageRecord>| {
+        all.into_iter()
+            .map(|r| (r.key(), r.replaced_by))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let report = async |r: &hgl_ai_proto::UsageRecord| {
+        let put = bus.usage_put(r).await.unwrap();
+        (put, bus.usage_supersede(r).await.unwrap())
+    };
+
+    // Out-of-order with multiple newer logins: picks the newest (12:00 over 11:00) and
+    // leaves an already-marked older login (09:00) pointing at the newest, not downgraded.
+    let z = login("host-multi", "z", "20261127T090000Z");
+    let b = login("host-multi", "b", "20261127T110000Z");
+    let c = login("host-multi", "c", "20261127T120000Z");
+    let a = login("host-multi", "a", "20261127T100000Z");
+    report(&z).await;
+    report(&b).await;
+    report(&c).await;
+    assert_eq!(report(&a).await.1, [a.key()]);
+    assert!(
+        bus.usage_supersede(&a).await.unwrap().is_empty(),
+        "idempotent once marked"
+    );
+    let all = marks(bus.usage().await.unwrap());
+    assert_eq!(all[&a.key()].as_deref(), Some(c.account.as_str()));
+    assert_eq!(all[&z.key()].as_deref(), Some(c.account.as_str()));
+    assert_eq!(all[&b.key()].as_deref(), Some(c.account.as_str()));
+    assert_eq!(all[&c.key()], None);
+
+    // Out-of-order against two newer logins of the same second: the replaced one got a
+    // higher KV revision when marked, yet the late report picks the current unmarked login.
+    let s1 = login("host-tie-newer", "s1", "20261127T110000Z");
+    let s2 = login("host-tie-newer", "s2", "20261127T110000Z");
+    let early = login("host-tie-newer", "early", "20261127T100000Z");
+    report(&s1).await;
+    assert_eq!(report(&s2).await.1, [s1.key()]);
+    assert_eq!(report(&early).await.1, [early.key()]);
+    let all = marks(bus.usage().await.unwrap());
+    assert_eq!(
+        all[&early.key()].as_deref(),
+        Some(s2.account.as_str()),
+        "picks the current same-second login over the marked one"
+    );
+    assert_eq!(all[&s1.key()].as_deref(), Some(s2.account.as_str()));
+    assert_eq!(all[&s2.key()], None);
+
+    // Isolation: a newer profiled login, another host's login, or another runtime's login
+    // never marks this host's profile-less record replaced.
+    let mut profiled = login("host-iso", "prof", "20261127T120000Z");
+    profiled.profile = Some("work".into());
+    let other_host = login("host-other", "oh", "20261127T120000Z");
+    let mut other_rt = login("host-iso", "ort", "20261127T120000Z");
+    other_rt.runtime = Runtime::Codex;
+    let solo = login("host-iso", "solo", "20261127T100000Z");
+    for r in [&profiled, &other_host, &other_rt] {
+        report(r).await;
+    }
+    assert!(report(&solo).await.1.is_empty());
+    assert_eq!(marks(bus.usage().await.unwrap())[&solo.key()], None);
+
+    // Stale own record on the same host (a newer observation of the same login already
+    // won the KV): a late report for the old observation marks nothing.
+    let newer_self = login("host-self-stale", "u", "20261127T120000Z");
+    let mid_other = login("host-self-stale", "v", "20261127T110000Z");
+    let old_self = login("host-self-stale", "u", "20261127T100000Z");
+    report(&mid_other).await;
+    report(&newer_self).await;
+    let (put, marked) = report(&old_self).await;
+    assert!(matches!(put, UsagePut::Stale { .. }));
+    assert!(marked.is_empty());
+    let all = marks(bus.usage().await.unwrap());
+    assert_eq!(all[&newer_self.key()], None);
+    assert_eq!(
+        all[&mid_other.key()].as_deref(),
+        Some(newer_self.account.as_str())
+    );
+
+    // Same-second out-of-order supersede: `d` is put before `e`, then `d` supersedes
+    // before `e` does. `d` marks itself replaced by `e`, and `e` then sees `d` already
+    // marked (even with `d`'s higher KV revision) and leaves `e` unmarked.
+    let d = login("host-same-sec", "d", "20261127T140000Z");
+    let e = login("host-same-sec", "e", "20261127T140000Z");
+    bus.usage_put(&d).await.unwrap();
+    bus.usage_put(&e).await.unwrap();
+    assert_eq!(bus.usage_supersede(&d).await.unwrap(), [d.key()]);
+    assert!(bus.usage_supersede(&e).await.unwrap().is_empty());
+    let all = marks(bus.usage().await.unwrap());
+    assert_eq!(all[&d.key()].as_deref(), Some(e.account.as_str()));
+    assert_eq!(all[&e.key()], None);
+
+    // History repair before marking own record: a stranded late record in KV reaches the
+    // history unmarked, byte for byte, with its event before the mark updates the KV.
+    let hist_new = login("host-hist", "hn", "20261127T110000Z");
+    report(&hist_new).await;
+    let hist_old = login("host-hist", "ho", "20261127T100000Z");
+    let won = serde_json::to_vec(&hist_old).unwrap();
+    hub.raw()
+        .await
+        .get_key_value(hgl_ai_proto::KV_USAGE)
+        .await
+        .unwrap()
+        .put(hist_old.key(), won.clone().into())
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.usage_supersede(&hist_old).await.unwrap(),
+        [hist_old.key()]
+    );
+    let rows = bus
+        .history(
+            hgl_ai_proto::STREAM_USAGE,
+            &hist_old.subject(),
+            chrono::DateTime::UNIX_EPOCH,
+            100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(&rows[0].payload[..], won.as_slice());
+    let event = hgl_ai_proto::Event::for_usage(&hist_old);
+    assert_eq!(bus.event_find(&event.id).await.unwrap(), Some(event));
+    assert_eq!(
+        marks(bus.usage().await.unwrap())[&hist_old.key()].as_deref(),
+        Some(hist_new.account.as_str())
+    );
+
+    // Deterministic race: a late report's own-mark KV update is held while a newer
+    // observation of that same login lands; CAS retries, sees the newer observation, and
+    // leaves it unmarked.
+    let race_b = login("host-cas", "rb", "20261127T110000Z");
+    let race_a = login("host-cas", "ra", "20261127T100000Z");
+    report(&race_b).await;
+    bus.usage_put(&race_a).await.unwrap();
+    let proxy = SlowAck::start(&hub.url).await;
+    let slow = hub.connect_at(&proxy.url, HubRole::Seat).await;
+    let own_subject = match layout {
+        Layout::Accounts => format!(
+            "{HUB_API_PREFIX}.$KV.{}.{}",
+            hgl_ai_proto::KV_USAGE,
+            race_a.key()
+        ),
+        _ => format!("$KV.{}.{}", hgl_ai_proto::KV_USAGE, race_a.key()),
+    };
+    let (seen, release) = proxy.hold_next_outbound(own_subject);
+    let task = {
+        let race_a = race_a.clone();
+        tokio::spawn(async move { slow.usage_supersede(&race_a).await })
+    };
+    seen.await.unwrap();
+    let race_a_newer = login("host-cas", "ra", "20261127T120000Z");
+    assert!(matches!(
+        bus.usage_put(&race_a_newer).await.unwrap(),
+        UsagePut::Written { .. }
+    ));
+    release.send(()).unwrap();
+    assert!(
+        task.await.unwrap().unwrap().is_empty(),
+        "CAS sees the newer observation and marks nothing"
+    );
+    assert_eq!(marks(bus.usage().await.unwrap())[&race_a.key()], None);
+
+    // Concurrent 3-way out-of-order: only the latest observation remains unmarked.
+    for round in 0..8u32 {
+        let host = format!("race3-{round}");
+        let t1 = login(&host, &format!("r1-{round}"), "20261127T140000Z");
+        let t2 = login(&host, &format!("r2-{round}"), "20261127T150000Z");
+        let t3 = login(&host, &format!("r3-{round}"), "20261127T160000Z");
+        let mut set = tokio::task::JoinSet::new();
+        for r in [t3.clone(), t1.clone(), t2.clone()] {
+            let b = hub.bus().await;
+            set.spawn(async move {
+                b.usage_put(&r).await.unwrap();
+                b.usage_supersede(&r).await.unwrap()
+            });
+        }
+        for marked in set.join_all().await {
+            assert!(!marked.contains(&t3.key()), "round {round}: {marked:?}");
+        }
+        let all = marks(bus.usage().await.unwrap());
+        assert_eq!(all[&t3.key()], None, "round {round}");
+        assert!(all[&t1.key()].is_some(), "round {round}: t1 unmarked");
+        assert!(all[&t2.key()].is_some(), "round {round}: t2 unmarked");
+    }
+
+    // Concurrent 3-way same-second: exactly one of the three stays unmarked.
+    for round in 0..8u32 {
+        let host = format!("tie3-{round}");
+        let triple = [
+            login(&host, &format!("x-{round}"), "20261127T180000Z"),
+            login(&host, &format!("y-{round}"), "20261127T180000Z"),
+            login(&host, &format!("z-{round}"), "20261127T180000Z"),
+        ];
+        let mut set = tokio::task::JoinSet::new();
+        for r in triple.clone() {
+            let b = hub.bus().await;
+            set.spawn(async move {
+                b.usage_put(&r).await.unwrap();
+                b.usage_supersede(&r).await.unwrap()
+            });
+        }
+        set.join_all().await;
+        let all = marks(bus.usage().await.unwrap());
+        let states = triple.each_ref().map(|r| all[&r.key()].clone());
+        let unmarked = states.iter().filter(|m| m.is_none()).count();
+        assert_eq!(unmarked, 1, "round {round}: {states:?}");
+    }
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     usage_keeps_the_newest_observation,
     usage_labels_come_off_and_history_catches_up,
@@ -978,6 +1212,7 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     usage_supersedes_a_hosts_other_logins_and_forgets,
     usage_history_keeps_a_record_a_newer_observation_replaces,
     usage_late_logins_never_supersede_the_current_one,
+    usage_late_report_marks_its_own_record_replaced,
     usage_a_stale_read_never_republishes_a_replaced_observation,
     usage_only_a_winning_record_reaches_the_history,
     usage_a_mark_never_changes_the_recovered_observation,
