@@ -2359,6 +2359,27 @@ mod tests {
         assert!(newer.iter().all(|d| exists(d)) && exists("clones/demo"));
     }
 
+    /// hgl-ai#1963: `sources_dir` already selects `sources` or `sources.<n>`, so
+    /// `archive_dir(&self.sources_dir())` must not append a second `sources` segment.
+    #[test]
+    fn sources_archive_dir_does_not_double_sources_segment() {
+        let fixture = tempfile::tempdir().unwrap();
+        let plain_root = fixture.path().join("plain");
+        let plain = Local::new(plain_root.clone(), BTreeMap::new(), Git::default());
+        let plain_archives = super::super::source::archive_dir(&plain.sources_dir()).unwrap();
+        assert_eq!(plain_archives, plain_root.join("sources/archives"));
+        assert!(!plain_root.join("sources/sources").exists());
+
+        let lane_root = fixture.path().join("lane");
+        write_generation(&lane_root, 2).unwrap();
+        let lane = Local::new(lane_root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Scope)
+            .unwrap();
+        let lane_archives = super::super::source::archive_dir(&lane.sources_dir()).unwrap();
+        assert_eq!(lane_archives, lane_root.join("sources.2/archives"));
+        assert!(!lane_root.join("sources.2/sources").exists());
+    }
+
     /// hgl-ai#1530 (macOS run 20261210-152025-29c7dc): a cleanup retried beside builds
     /// pruned a clone while a checkout added a worktree to it, removing the empty
     /// `worktrees` directory under the add. The cleanup prunes a clone only under its lock,

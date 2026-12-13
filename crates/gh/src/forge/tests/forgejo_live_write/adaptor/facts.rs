@@ -798,8 +798,30 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
     );
     assert_eq!(synchronized(&admin).await, complete);
 
-    // Advance the base past two commits and then push both in quick
-    // succession from different users. Their PR timeline ranges are empty.
+    // Advance the base past two commits and then push both from different
+    // users. Their PR timeline ranges are empty. Forgejo updates the PR for
+    // each push on a goroutine of its own and drops a push row it fails to
+    // write (for one, when a concurrent push holds the PR's head ref), so the
+    // second push waits until the first is recorded and delivered (hgl-ai#1920).
+    let omitted_rows = async |n: usize| {
+        wait_for("the omitted pushes on the PR timeline", async || {
+            let timeline = forge.get(&timeline_path).await;
+            let omitted =
+                timeline
+                    .as_array()?
+                    .iter()
+                    .filter(|row| {
+                        row["type"] == "pull_push"
+                            && serde_json::from_str::<Value>(row["body"].as_str().unwrap()).unwrap()
+                                ["commit_ids"]
+                                == json!([])
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+            (omitted.len() >= n).then_some(omitted)
+        })
+        .await
+    };
     git(&checkout, owner, &["fetch", "origin", "even"]);
     git(
         &checkout,
@@ -820,6 +842,13 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
         owner,
         &["push", "origin", &format!("{base_b}:refs/heads/even")],
     );
+    wait_for(
+        "the first unresolved native synchronization delivery",
+        async || (stats.rejected() >= 1).then_some(()),
+    )
+    .await;
+    assert_eq!(stats.rejected(), 1);
+    assert_eq!(omitted_rows(1).await.len(), 1);
     git(
         &checkout,
         ("reviewer", &reviewer),
@@ -831,23 +860,7 @@ async fn live_signed_issue_comment_review_push_and_pull_request_deliveries() {
     )
     .await;
     assert_eq!(stats.rejected(), 2);
-    // A rejected delivery can arrive before Forgejo records its timeline row.
-    let omitted = wait_for("both omitted pushes on the PR timeline", async || {
-        let timeline = forge.get(&timeline_path).await;
-        let omitted = timeline
-            .as_array()?
-            .iter()
-            .filter(|row| {
-                row["type"] == "pull_push"
-                    && serde_json::from_str::<Value>(row["body"].as_str().unwrap()).unwrap()
-                        ["commit_ids"]
-                        == json!([])
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        (omitted.len() >= 2).then_some(omitted)
-    })
-    .await;
+    let omitted = omitted_rows(2).await;
     assert_eq!(omitted.len(), 2);
     let snapshot = forge.get(&even_path).await;
     assert_eq!(snapshot["head"]["sha"], base_c);

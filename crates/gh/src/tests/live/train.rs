@@ -7871,3 +7871,713 @@ async fn pending_failure_alert_is_idempotent_across_restart_and_covers_non_reset
     );
     lock.release().await;
 }
+
+/// PR #1957 finding 4 (r23): an author-merged car removed for `BuildFailed` or
+/// `BuildNotRun` while its Trial E merge-only review was deferred must fulfill the
+/// merge-only review obligation via `Operation::Review` before leaving.
+#[tokio::test]
+async fn failed_author_merged_car_requests_merge_only_review_before_leaving() {
+    use hgl_ai_proto::{
+        Family, HostRecord, Kind, Note, ReviewReceipt, Role, Runtime, SeatRecord, Verdict,
+        utc_now_stamp,
+    };
+    for failure in [
+        crate::gate::GateFailure::BuildFailed,
+        crate::gate::GateFailure::BuildNotRun,
+    ] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        register_pr_author(&b, "alpha").await;
+        crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+            .await
+            .unwrap();
+        crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+            .await
+            .unwrap();
+
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path();
+        let original: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+        git(path, &["init", "--quiet", "--template=", "-b", "main"]);
+        std::fs::write(path.join("code"), &original).unwrap();
+        git(path, &["add", "code"]);
+        git(path, &["commit", "-qm", "base"]);
+        let base = git(path, &["rev-parse", "HEAD"]);
+
+        git(path, &["switch", "-c", "car", &base]);
+        std::fs::write(path.join("code"), original.replace("line 10", "pr")).unwrap();
+        git(path, &["commit", "-qam", "pr"]);
+        let own = git(path, &["rev-parse", "HEAD"]);
+
+        git(path, &["switch", "main"]);
+        std::fs::write(path.join("code"), original.replace("line 30", "main")).unwrap();
+        git(path, &["commit", "-qam", "main"]);
+        let main = git(path, &["rev-parse", "HEAD"]);
+
+        git(path, &["switch", "car"]);
+        git(path, &["merge", "--no-ff", "--no-edit", "main"]);
+        let head = git(path, &["rev-parse", "HEAD"]);
+
+        let s = settings();
+        let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
+        receipt.repo = "alpha".into();
+        receipt.head.clone_from(&own);
+        receipt.main.clone_from(&base);
+        receipt.family = Family::Claude;
+        receipt.verdict = Verdict::Clean;
+        let reviewer = receipt.reviewer.clone();
+        b.host_put(&HostRecord {
+            host: "test".into(),
+            policy: Default::default(),
+            power: Default::default(),
+            min_free_gb: None,
+            free_measured: false,
+            seats: vec![SeatRecord {
+                profile: None,
+                seat: reviewer.clone(),
+                role: Role::Reviewer,
+                runtime: Runtime::Agy,
+                family: Family::Claude,
+                model: receipt.model.clone(),
+                effort: None,
+                turn: None,
+                held: None,
+                activity: None,
+            }],
+            memcap_gb: 64,
+            work_root_free_gb: 200,
+            bridge: None,
+            accounts_capable: false,
+            updated_at: utc_now_stamp(),
+            seat_builds: None,
+        })
+        .await
+        .unwrap();
+        let mut rnote = Note::new(
+            reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        rnote.repo = Some("alpha".into());
+        rnote.issue = 7;
+        rnote.head = Some(own.clone());
+        let seq = b.send(&rnote).await.unwrap().seq;
+
+        let fx = super::forgejo::gate(&s, "alpha");
+        let s = fx.s.clone();
+        fx.api.set(|r| {
+            r.main = main.clone();
+            let pr = r.pull(7, &head);
+            pr.branch = Some("car".into());
+            pr.base = Some(main.clone());
+        });
+
+        struct FailedInspect(crate::gate::GateFailure);
+        impl train::Inspect for FailedInspect {
+            async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+                Ok(train::CarGate::Failed(self.0))
+            }
+            async fn receipt_carries(&self, _: &train::Car, _: &str) -> crate::Result<bool> {
+                Ok(false)
+            }
+        }
+        let inspector = FailedInspect(failure);
+        let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let mut snap = train::read(&b, "alpha").await.unwrap();
+        snap.train.cars.push(train::Car {
+            pr: 7,
+            own: own.clone(),
+            head: head.clone(),
+            merge: Some(train::MergeKind::Author),
+            ready_at: "20261129T000000Z".into(),
+            ahead: Some(main.clone()),
+            asked: None,
+            asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+        train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+
+        let dry = fx
+            .run(train::step_existing(
+                &fx.gh,
+                &s,
+                &b,
+                "alpha",
+                &lock,
+                &mut snap,
+                &inspector,
+                &[],
+                path.to_str().unwrap(),
+                true,
+            ))
+            .await
+            .unwrap()
+            .lines;
+        assert_eq!(dry, ["#7: would request merge-only review"]);
+        assert_eq!(snap.train.cars.len(), 1);
+
+        let pass1 = fx
+            .run(train::step_existing(
+                &fx.gh,
+                &s,
+                &b,
+                "alpha",
+                &lock,
+                &mut snap,
+                &inspector,
+                &[],
+                path.to_str().unwrap(),
+                false,
+            ))
+            .await
+            .unwrap()
+            .lines;
+        assert_eq!(pass1, ["#7: requested merge-only review"]);
+        assert_eq!(snap.train.cars.len(), 1);
+        assert_eq!(
+            snap.train.cars[0].review_asked.as_deref(),
+            Some(head.as_str())
+        );
+        let reviews = b
+            .read_page(std::slice::from_ref(&reviewer), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            reviews.len(),
+            1,
+            "expected durable merge-only review: {reviews:?}"
+        );
+        assert_eq!(reviews[0].note.kind, Kind::Review);
+        assert_eq!(reviews[0].note.head.as_deref(), Some(head.as_str()));
+
+        let pass2 = fx
+            .run(train::step_existing(
+                &fx.gh,
+                &s,
+                &b,
+                "alpha",
+                &lock,
+                &mut snap,
+                &inspector,
+                &[],
+                path.to_str().unwrap(),
+                false,
+            ))
+            .await
+            .unwrap()
+            .lines;
+        assert_eq!(pass2, ["#7: left after gate failure"]);
+        assert!(snap.train.cars.is_empty());
+        lock.release().await;
+    }
+}
+
+#[tokio::test]
+async fn failed_author_merged_car_across_compatible_advance_requests_review_before_leaving() {
+    use hgl_ai_proto::{
+        Family, HostRecord, Kind, Note, ReviewReceipt, Role, Runtime, SeatRecord, Verdict,
+        utc_now_stamp,
+    };
+    for failure in [
+        crate::gate::GateFailure::BuildFailed,
+        crate::gate::GateFailure::BuildNotRun,
+    ] {
+        let Some(hub) = hub() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        git(path, &["init", "--quiet", "--template=", "-b", "main"]);
+        std::fs::write(path.join("code"), "base\n").unwrap();
+        git(path, &["add", "code"]);
+        git(path, &["commit", "-qm", "base"]);
+        let base = git(path, &["rev-parse", "HEAD"]);
+
+        git(path, &["switch", "-c", "car", &base]);
+        std::fs::write(path.join("code"), "base\npr\n").unwrap();
+        git(path, &["commit", "-qam", "pr"]);
+        let own = git(path, &["rev-parse", "HEAD"]);
+
+        git(path, &["switch", "main"]);
+        std::fs::write(path.join("main1"), "m1\n").unwrap();
+        git(path, &["add", "main1"]);
+        git(path, &["commit", "-qm", "m1"]);
+        let main1 = git(path, &["rev-parse", "HEAD"]);
+
+        git(path, &["switch", "car"]);
+        git(path, &["merge", "--no-ff", "--no-edit", "main"]);
+        let head = git(path, &["rev-parse", "HEAD"]);
+
+        // Compatible advance of main outside `car`'s history (`predict_position` -> `Clean`).
+        git(path, &["switch", "main"]);
+        std::fs::write(path.join("main2"), "m2\n").unwrap();
+        git(path, &["add", "main2"]);
+        git(path, &["commit", "-qm", "m2"]);
+        let main2 = git(path, &["rev-parse", "HEAD"]);
+
+        let b = bus(&hub).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        // Train is the only automatic reviewer (`review_pools` is empty).
+        s.review_pools.clear();
+        s.gates.entry("alpha".into()).or_default().train = true;
+        register_pr_author(&b, "alpha").await;
+        crate::authors::record(&b, "alpha", 7, [1], [Family::Gpt])
+            .await
+            .unwrap();
+        let reviewer = Seat::new("r1").unwrap();
+        let mut receipt: ReviewReceipt =
+            serde_json::from_str(&fixture("receipt.json").replace(HEAD, &own)).unwrap();
+        receipt.repo = "alpha".into();
+        receipt.head.clone_from(&own);
+        receipt.main.clone_from(&base);
+        receipt.family = Family::Claude;
+        receipt.reviewer = reviewer.clone();
+        receipt.model = "claude-test".into();
+        receipt.verdict = Verdict::Clean;
+        b.host_put(&HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
+            host: "test".into(),
+            seats: vec![SeatRecord {
+                profile: None,
+                seat: reviewer.clone(),
+                role: Role::Reviewer,
+                runtime: Runtime::Agy,
+                family: Family::Claude,
+                model: "claude-test".into(),
+                effort: None,
+                turn: None,
+                held: None,
+                activity: None,
+            }],
+            memcap_gb: 64,
+            work_root_free_gb: 200,
+            min_free_gb: None,
+            free_measured: false,
+            bridge: None,
+            accounts_capable: false,
+            updated_at: utc_now_stamp(),
+            seat_builds: None,
+        })
+        .await
+        .unwrap();
+        let mut rnote = Note::new(
+            reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        rnote.repo = Some("alpha".into());
+        rnote.issue = 7;
+        rnote.head = Some(own.clone());
+        let seq = b.send(&rnote).await.unwrap().seq;
+
+        let fx = super::forgejo::gate(&s, "alpha");
+        let s = fx.s.clone();
+        fx.api.set(|r| {
+            r.main = main2.clone();
+            let pr = r.pull(7, &head);
+            pr.branch = Some("car".into());
+            pr.base = Some(main2.clone());
+        });
+
+        struct FailedInspect(crate::gate::GateFailure);
+        impl train::Inspect for FailedInspect {
+            async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+                Ok(train::CarGate::Failed(self.0))
+            }
+            async fn receipt_carries(&self, _: &train::Car, _: &str) -> crate::Result<bool> {
+                Ok(false)
+            }
+        }
+        let inspector = FailedInspect(failure);
+        let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let mut snap = train::read(&b, "alpha").await.unwrap();
+        snap.train.cars.push(train::Car {
+            pr: 7,
+            own: own.clone(),
+            head: head.clone(),
+            merge: Some(train::MergeKind::Author),
+            ready_at: "20261129T000000Z".into(),
+            ahead: Some(main1.clone()),
+            asked: None,
+            asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+        train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+
+        let dry = fx
+            .run(train::step_existing(
+                &fx.gh,
+                &s,
+                &b,
+                "alpha",
+                &lock,
+                &mut snap,
+                &inspector,
+                &[],
+                path.to_str().unwrap(),
+                true,
+            ))
+            .await
+            .unwrap()
+            .lines;
+        assert_eq!(dry, ["#7: would request merge-only review"]);
+        assert_eq!(snap.train.cars.len(), 1);
+
+        let pass1 = fx
+            .run(train::step_existing(
+                &fx.gh,
+                &s,
+                &b,
+                "alpha",
+                &lock,
+                &mut snap,
+                &inspector,
+                &[],
+                path.to_str().unwrap(),
+                false,
+            ))
+            .await
+            .unwrap()
+            .lines;
+        assert_eq!(pass1, ["#7: requested merge-only review"]);
+        assert_eq!(snap.train.cars.len(), 1);
+        assert_eq!(
+            snap.train.cars[0].review_asked.as_deref(),
+            Some(head.as_str())
+        );
+        let reviews = b
+            .read_page(std::slice::from_ref(&reviewer), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            reviews.len(),
+            1,
+            "expected durable merge-only review across compatible advance: {reviews:?}"
+        );
+        assert_eq!(reviews[0].note.kind, Kind::Review);
+        assert_eq!(reviews[0].note.head.as_deref(), Some(head.as_str()));
+
+        let pass2 = fx
+            .run(train::step_existing(
+                &fx.gh,
+                &s,
+                &b,
+                "alpha",
+                &lock,
+                &mut snap,
+                &inspector,
+                &[],
+                path.to_str().unwrap(),
+                false,
+            ))
+            .await
+            .unwrap()
+            .lines;
+        assert_eq!(pass2, ["#7: left after gate failure"]);
+        assert!(snap.train.cars.is_empty());
+        assert_eq!(
+            b.read_page(std::slice::from_ref(&reviewer), seq, 20)
+                .await
+                .unwrap()
+                .0
+                .len(),
+            1,
+            "deferred review must be requested once before leaving"
+        );
+        lock.release().await;
+    }
+}
+
+/// PR #1957 round 3 P2: when the original reviewer goes offline (absent from live host
+/// records), `request_review` preserves the obligation with a durable controller handoff
+/// (`Operation::Review`, PC-10 across a restart) and then lets the failed car leave.
+#[tokio::test]
+async fn offline_reviewer_author_merged_car_across_compatible_advance_hands_off_and_leaves() {
+    use hgl_ai_proto::{Kind, Note, ReviewReceipt, Verdict};
+    for failure in [
+        crate::gate::GateFailure::BuildFailed,
+        crate::gate::GateFailure::BuildNotRun,
+    ] {
+        let Some(hub) = hub() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        git(path, &["init", "--quiet", "--template=", "-b", "main"]);
+        std::fs::write(path.join("code"), "base\n").unwrap();
+        git(path, &["add", "code"]);
+        git(path, &["commit", "-qm", "base"]);
+        let base = git(path, &["rev-parse", "HEAD"]);
+
+        git(path, &["switch", "-c", "car", &base]);
+        std::fs::write(path.join("code"), "base\npr\n").unwrap();
+        git(path, &["commit", "-qam", "pr"]);
+        let own = git(path, &["rev-parse", "HEAD"]);
+
+        git(path, &["switch", "main"]);
+        std::fs::write(path.join("main1"), "m1\n").unwrap();
+        git(path, &["add", "main1"]);
+        git(path, &["commit", "-qm", "m1"]);
+        let main1 = git(path, &["rev-parse", "HEAD"]);
+
+        git(path, &["switch", "car"]);
+        git(path, &["merge", "--no-ff", "--no-edit", "main"]);
+        let head = git(path, &["rev-parse", "HEAD"]);
+
+        // Compatible advance of main outside `car`'s history (`predict_position` -> `Clean`).
+        git(path, &["switch", "main"]);
+        std::fs::write(path.join("main2"), "m2\n").unwrap();
+        git(path, &["add", "main2"]);
+        git(path, &["commit", "-qm", "m2"]);
+        let main2 = git(path, &["rev-parse", "HEAD"]);
+
+        let b = bus(&hub).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.review_pools.clear();
+        s.gates.entry("alpha".into()).or_default().train = true;
+        register_pr_author(&b, "alpha").await;
+        crate::authors::record(&b, "alpha", 7, [1], [hgl_ai_proto::Family::Gpt])
+            .await
+            .unwrap();
+        // Original reviewer has a valid independent clean receipt at `own`, then goes offline
+        // (no live HostRecord for `r1`).
+        let reviewer = Seat::new("r1").unwrap();
+        let mut receipt: ReviewReceipt =
+            serde_json::from_str(&fixture("receipt.json").replace(HEAD, &own)).unwrap();
+        receipt.repo = "alpha".into();
+        receipt.head.clone_from(&own);
+        receipt.main.clone_from(&base);
+        receipt.family = hgl_ai_proto::Family::Claude;
+        receipt.reviewer = reviewer.clone();
+        receipt.model = "claude-test".into();
+        receipt.verdict = Verdict::Clean;
+        let mut rnote = Note::new(
+            reviewer,
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        rnote.repo = Some("alpha".into());
+        rnote.issue = 7;
+        rnote.head = Some(own.clone());
+        let seq = b.send(&rnote).await.unwrap().seq;
+
+        let fx = super::forgejo::gate(&s, "alpha");
+        let s = fx.s.clone();
+        fx.api.set(|r| {
+            r.main = main2.clone();
+            let pr = r.pull(7, &head);
+            pr.branch = Some("car".into());
+            pr.base = Some(main2.clone());
+        });
+
+        struct FailedInspect(crate::gate::GateFailure);
+        impl train::Inspect for FailedInspect {
+            async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+                Ok(train::CarGate::Failed(self.0))
+            }
+            async fn receipt_carries(&self, _: &train::Car, _: &str) -> crate::Result<bool> {
+                Ok(false)
+            }
+        }
+        let inspector = FailedInspect(failure);
+        let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let mut snap = train::read(&b, "alpha").await.unwrap();
+        snap.train.cars.push(train::Car {
+            pr: 7,
+            own: own.clone(),
+            head: head.clone(),
+            merge: Some(train::MergeKind::Author),
+            ready_at: "20261129T000000Z".into(),
+            ahead: Some(main1.clone()),
+            asked: None,
+            asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        });
+        train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+
+        let dry = fx
+            .run(Box::pin(train::step_existing(
+                &fx.gh,
+                &s,
+                &b,
+                "alpha",
+                &lock,
+                &mut snap,
+                &inspector,
+                &[],
+                path.to_str().unwrap(),
+                true,
+            )))
+            .await
+            .unwrap()
+            .lines;
+        assert_eq!(dry, ["#7: would request merge-only review"]);
+        assert_eq!(snap.train.cars.len(), 1);
+
+        // Interrupt after persisting Operation::Review pending intent, before delivery (PC-10).
+        let pull_calls = fx
+            .api
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == crate::forge::http::Method::Get && c.path.ends_with("/pulls/7"))
+            .count();
+        fx.api.on(
+            crate::forge::http::Method::Get,
+            "pulls/7",
+            pull_calls + 3,
+            crate::testutil::forgejo::Hook::Fail(crate::forge::http::Reply::new(
+                502,
+                "interrupted before handoff delivery",
+            )),
+        );
+        let first_err = fx
+            .run(Box::pin(train::step_existing(
+                &fx.gh,
+                &s,
+                &b,
+                "alpha",
+                &lock,
+                &mut snap,
+                &inspector,
+                &[],
+                path.to_str().unwrap(),
+                false,
+            )))
+            .await;
+        assert!(
+            first_err.is_err(),
+            "expected simulated crash before handoff delivery: {first_err:?}, calls={:?}",
+            fx.api.calls()
+        );
+        let saved = train::read(&b, "alpha").await.unwrap();
+        let pending = saved
+            .train
+            .pending
+            .as_ref()
+            .expect("durable Operation::Review");
+        assert_eq!(pending.op, train::Operation::Review);
+        assert_eq!(pending.notes.len(), 1);
+        assert_eq!(pending.notes[0].recipient, s.controller);
+        assert!(
+            pending.notes[0]
+                .body
+                .contains("Review handoff: alpha#7 at ")
+        );
+        assert!(saved.train.cars[0].review_asked.is_none());
+
+        // Simulate restart by reloading train state and stepping again: settles durable handoff.
+        let mut restarted = train::read(&b, "alpha").await.unwrap();
+        let resumed = fx
+            .run(Box::pin(train::step_existing(
+                &fx.gh,
+                &s,
+                &b,
+                "alpha",
+                &lock,
+                &mut restarted,
+                &inspector,
+                &[],
+                path.to_str().unwrap(),
+                false,
+            )))
+            .await
+            .unwrap()
+            .lines;
+        assert_eq!(resumed, ["#7: settled or waiting for pending Review"]);
+        assert_eq!(restarted.train.cars.len(), 1);
+        assert!(restarted.train.pending.is_none());
+        assert_eq!(
+            restarted.train.cars[0].review_asked.as_deref(),
+            Some(head.as_str())
+        );
+        let handoffs: Vec<_> = b
+            .read_page(std::slice::from_ref(&s.controller), seq, 20)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|n| {
+                n.note.kind == Kind::Note
+                    && n.note.head.as_deref() == Some(head.as_str())
+                    && n.note.body.contains("Review handoff: alpha#7 at ")
+            })
+            .collect();
+        assert_eq!(
+            handoffs.len(),
+            1,
+            "controller handoff sent once: {handoffs:?}"
+        );
+        assert!(
+            handoffs[0]
+                .note
+                .body
+                .contains(&format!("route a full review at {head}")),
+            "replacement reviewer handoff must request a full round-1 review: {}",
+            handoffs[0].note.body
+        );
+        assert!(
+            !handoffs[0].note.body.contains("route a merge-only review"),
+            "replacement reviewer handoff must not request a merge-only review: {}",
+            handoffs[0].note.body
+        );
+
+        // Next pass sees recorded review obligation and lets the failed car leave cleanly.
+        let left = fx
+            .run(Box::pin(train::step_existing(
+                &fx.gh,
+                &s,
+                &b,
+                "alpha",
+                &lock,
+                &mut restarted,
+                &inspector,
+                &[],
+                path.to_str().unwrap(),
+                false,
+            )))
+            .await
+            .unwrap()
+            .lines;
+        assert_eq!(left, ["#7: left after gate failure"]);
+        assert!(restarted.train.cars.is_empty());
+        assert_eq!(
+            b.read_page(std::slice::from_ref(&s.controller), seq, 20)
+                .await
+                .unwrap()
+                .0
+                .into_iter()
+                .filter(|n| n.note.body.contains("Review handoff: alpha#7 at "))
+                .count(),
+            1
+        );
+        lock.release().await;
+    }
+}

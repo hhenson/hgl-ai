@@ -1323,3 +1323,86 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
     base.verdicts = Err("unreadable".into());
     assert!(counts(&base));
 }
+
+#[test]
+fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
+    let r = merge_cases();
+    for c in &r.cases {
+        let f = merge_only(&r, c);
+        let shared = shared(&f.repo);
+        let carried = alone(&f);
+        assert_eq!(line(&carried, 2).status, Status::Holds);
+        assert!(line(&carried, 2).record.contains("carried from"));
+
+        let (counts, reason) = crate::cap::counted(&f, &shared);
+        assert!(counts, "carried receipt alone must count: {reason}");
+        assert!(reason.contains("no eligible clean review"), "{reason}");
+
+        let parent_review = f.evidence.reviews.iter().find(|n| n.clean).unwrap().clone();
+
+        // An ineligible clean delta receipt at H (base not on main) still counts for capacity,
+        // while land check still carries the eligible parent receipt.
+        let mut ineligible_delta = f.clone();
+        ineligible_delta.evidence.reviews.push(Review {
+            seq: u64::MAX,
+            reviewer: parent_review.reviewer.clone(),
+            family: parent_review.family,
+            head: OTHER.into(),
+            clean: true,
+            review_base: Some(c.head.clone()),
+        });
+        let (counts, reason) = crate::cap::counted(&ineligible_delta, &shared);
+        assert!(counts, "ineligible delta at H must count: {reason}");
+        assert!(reason.contains("no eligible clean review"), "{reason}");
+        let carried_too = alone(&ineligible_delta);
+        assert_eq!(line(&carried_too, 2).status, Status::Holds);
+        assert!(line(&carried_too, 2).record.contains("carried from"));
+
+        // An ineligible clean receipt from an author family at H also counts.
+        let mut ineligible_family = f.clone();
+        ineligible_family.evidence.reviews.push(Review {
+            seq: u64::MAX,
+            reviewer: "author-seat".into(),
+            family: *f.authors.as_ref().unwrap().first().unwrap(),
+            head: OTHER.into(),
+            clean: true,
+            review_base: None,
+        });
+        assert!(crate::cap::counted(&ineligible_family, &shared).0);
+
+        // Same-patch carry alone also counts for capacity while land check holds.
+        let mut patch_only = f.clone();
+        let m = patch_only.carry.as_mut().unwrap().take().unwrap();
+        let tree = "a".repeat(40);
+        patch_only.same_patch = Ok(Some(carry::SamePatch {
+            head: m.head.clone(),
+            main: m.main.clone(),
+            ancestors: vec![m.parent],
+            tree: tree.clone(),
+            shared: "rule".into(),
+        }));
+        patch_only.verdicts = Ok(Verdicts::States(vec![(
+            "test".into(),
+            VerdictState::Pass(format!(
+                "{} {} pass build host r1 tree={tree}",
+                m.head, m.main
+            )),
+        )]));
+        assert_eq!(line(&alone(&patch_only), 2).status, Status::Holds);
+        assert!(crate::cap::counted(&patch_only, &shared).0);
+
+        // An eligible clean receipt at H frees the slot.
+        let mut eligible = f.clone();
+        eligible.evidence.reviews.push(Review {
+            seq: u64::MAX,
+            reviewer: parent_review.reviewer,
+            family: parent_review.family,
+            head: OTHER.into(),
+            clean: true,
+            review_base: None,
+        });
+        let (counts, reason) = crate::cap::counted(&eligible, &shared);
+        assert!(!counts, "eligible receipt at H must free: {reason}");
+        assert!(reason.contains(&format!("clean at {OTHER}")), "{reason}");
+    }
+}

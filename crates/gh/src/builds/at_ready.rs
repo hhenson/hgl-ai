@@ -258,6 +258,41 @@ fn wants(s: &Settings, repo: &str) -> bool {
     s.gate_at_ready(repo) && !s.gate_rules(repo).verdicts.is_empty()
 }
 
+/// Whether `at_ready` can still schedule the exact landing-tree build for `(repo#pr, head)`:
+/// true only for a resumable claim on `(repo#pr, head)` or an unread eligible Ready when no claim
+/// already settled or asked for `head`.
+pub(crate) async fn can_schedule(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<bool> {
+    if !wants(s, repo) {
+        return Ok(false);
+    }
+    let now = Utc::now();
+    let (ledger, _) = load(bus).await?;
+    if let Some(entry) = ledger.prs.get(&key(repo, pr)).filter(|e| e.head == head) {
+        return Ok(!entry.asked && parse_stamp(&entry.at).is_some_and(|t| now - t <= KEEP));
+    }
+    let inbox = [s.coord_seat.clone(), s.controller.clone()];
+    let mut from = ledger.cursor.max(1);
+    loop {
+        let (notes, last) = bus.read_page(&inbox, from, PAGE).await?;
+        if notes.iter().any(|item| {
+            item.note.kind == Kind::Ready
+                && Ready::of(&item.note, now)
+                    .is_some_and(|r| r.repo == repo && r.pr == pr && r.head == head)
+        }) {
+            return Ok(true);
+        }
+        let Some(last) = last else { break };
+        from = last + 1;
+    }
+    Ok(false)
+}
+
 /// What one look is made with.
 struct Look<'a, P> {
     ports: &'a P,
@@ -590,6 +625,7 @@ async fn check(
                                 author: &Seat::new(&entry.author)?,
                                 head: &entry.head,
                                 main: &entry.main,
+                                base_parts: None,
                             },
                             &raw,
                         )
@@ -632,6 +668,7 @@ pub(super) struct Failure<'a> {
     pub author: &'a Seat,
     pub head: &'a str,
     pub main: &'a str,
+    pub base_parts: Option<(&'a str, &'a [super::ahead::Part])>,
 }
 
 /// The note to the author of a failed build: the verdict and what failed, sent under an id
@@ -657,10 +694,20 @@ pub(super) async fn tell(
     if bus.retained_note(Some(&author), 1, &id).await?.is_some() {
         return Ok(());
     }
+    let on = match entry.base_parts {
+        Some((main, parts)) if !parts.is_empty() => {
+            let list = parts
+                .iter()
+                .map(|p| format!("#{} {}", p.pr, short(&p.head)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("main {} + {list}", short(main))
+        }
+        _ => short(entry.main).to_owned(),
+    };
     let mut body = format!(
-        "[coord] Gate build failed: {repo}#{pr} at {} ({verdict}, on {}).\n{raw}\n",
+        "[coord] Gate build failed: {repo}#{pr} at {} ({verdict}, on {on}).\n{raw}\n",
         short(entry.head),
-        short(entry.main)
     );
     if let Some(run) = failed_run(bus, raw).await? {
         body.push_str(&summary_text(&run));

@@ -1991,7 +1991,9 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     };
     let gh = scripted_gate(&[]);
     let receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
+    let sent = std::sync::atomic::AtomicU64::new(0);
     let send = async |sha: &str, family: Family, verdict: Verdict| {
+        let seq = sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut receipt = receipt.clone();
         receipt.repo = repo.into();
         receipt.head = sha.into();
@@ -2007,7 +2009,9 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         note.repo = Some(repo.into());
         note.issue = 7;
         note.head = Some(sha.into());
-        b.send(&note).await.unwrap();
+        b.send_with_id(&note, &format!("landing-receipt-{seq}"))
+            .await
+            .unwrap();
     };
     let run = async |gh: &FakeGh| {
         let pr = crate::gate::fetch_pr(gh, &s, repo, 7).await.unwrap();
@@ -2167,6 +2171,22 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         o.line
     );
 
+    // hgl-ai#1924: clean -> findings -> independent clean at the carried ancestor.
+    send(&middle, Family::Claude, Verdict::Findings).await;
+    let o = run(&gh).await;
+    assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
+    send(&middle, Family::Gpt, Verdict::Clean).await;
+    let o = run(&gh).await;
+    assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
+    send(&middle, Family::Gemini, Verdict::Clean).await;
+    let o = run(&gh).await;
+    assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
+    assert!(
+        o.line.contains(&format!("receipt carried from {middle}")),
+        "{}",
+        o.line
+    );
+
     let past_receipt = scripted_gate(&[thread(&reviewed, "P1", false)]);
     let o = run(&past_receipt).await;
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
@@ -2185,6 +2205,147 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(o.line.contains("receipt r1/claude"), "{}", o.line);
+
+    // hgl-ai#1924: clean -> findings -> independent clean at the exact head.
+    send(&head, Family::Claude, Verdict::Findings).await;
+    let o = run(&gh).await;
+    assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
+    assert!(
+        o.line.contains("receipts at the head have findings"),
+        "{}",
+        o.line
+    );
+    send(&head, Family::Gpt, Verdict::Clean).await;
+    assert_eq!(run(&gh).await.kind(), GateKind::Blocked);
+    send(&head, Family::Gemini, Verdict::Clean).await;
+    let o = run(&gh).await;
+    assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
+    assert!(o.line.contains("receipt r1/gemini"), "{}", o.line);
+}
+
+#[tokio::test]
+async fn generated_carry_follows_receipt_chronology() {
+    use crate::gate::{Kind as GateKind, Opts, evaluate};
+    use hgl_ai_proto::{Family, Note, ReviewReceipt, Verdict};
+    use serde_json::json;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let (mut fx, repos) = super::forgejo::mergeable();
+    let main = repos.base.clone();
+    let reviewed = repos.head(7);
+    git(&repos.work, &["checkout", "-qb", "pr-7", &reviewed]);
+    std::fs::write(repos.work.join("g.txt"), "generated\n").unwrap();
+    git(&repos.work, &["add", "g.txt"]);
+    git(&repos.work, &["commit", "-qm", "generated"]);
+    let head = git(&repos.work, &["rev-parse", "HEAD"]);
+    let tree = git(&repos.work, &["rev-parse", &format!("{head}^{{tree}}")]);
+    git(
+        &repos.work,
+        &[
+            "push",
+            "-q",
+            repos.forge.to_str().unwrap(),
+            &format!("{head}:refs/pull/7/head"),
+        ],
+    );
+    {
+        let gate = fx.s.gates.entry("alpha".into()).or_default();
+        gate.verdicts = vec!["linux".into()];
+        gate.checks.clear();
+    }
+    fx.api.set(|r| {
+        let pr = r.pulls.get_mut(&7).unwrap();
+        pr.head.clone_from(&head);
+        pr.diff = crate::testutil::forgejo::git::git(&repos.forge, &["diff", &main, &head]);
+        pr.diff.push('\n');
+        pr.files = vec![
+            json!({"filename": "b.txt", "status": "added", "additions": 1, "deletions": 0}),
+            json!({"filename": "g.txt", "status": "added", "additions": 1, "deletions": 0}),
+        ];
+    });
+    let recipe = format!(
+        "{}[[generated]]\nstep = \"check\"\npaths = [\"g.txt\"]\n",
+        GATE_RECIPE.replace("demo", "alpha")
+    );
+    let (_, rev) = hgl_ai_build::store::recipe_put(&b, &recipe, None)
+        .await
+        .unwrap();
+    let mut summary: hgl_ai_proto::build::Summary = serde_json::from_value(json!({
+        "v": 1, "id": "b-gen-chron", "repo": "alpha", "head": head, "base": main, "tree": tree,
+        "host": "linux-a", "platform": "linux", "executor": "local", "status": "pass",
+        "steps": [{"name": "check", "status": "pass", "selection": "full"}],
+        "started_at": "2026-12-12T00:00:00Z", "ended_at": "2026-12-12T00:00:01Z", "log_dir": ""
+    }))
+    .unwrap();
+    summary.recipe_rev = Some(rev);
+    hgl_ai_build::store::run_put(&b, &summary).await.unwrap();
+    let vkey = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev);
+    b.state_put(
+        &vkey,
+        &format!("{head} {main} pass b-gen-chron linux-a r{rev} tree={tree}"),
+    )
+    .await
+    .unwrap();
+    register_pr_author(&b, "alpha").await;
+    crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
+    receipt.repo = "alpha".into();
+    receipt.head.clone_from(&reviewed);
+    receipt.main.clone_from(&main);
+
+    let send = async |family, verdict| {
+        let mut r = receipt.clone();
+        r.family = family;
+        r.verdict = verdict;
+        let mut note = Note::new(
+            r.reviewer.clone(),
+            fx.s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&r).unwrap(),
+        );
+        note.repo = Some("alpha".into());
+        note.issue = 7;
+        note.head = Some(reviewed.clone());
+        b.send(&note).await.unwrap();
+    };
+    let eval = async || {
+        fx.run(async {
+            let pr = crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
+                .await
+                .unwrap();
+            Box::pin(evaluate(
+                &fx.gh,
+                &fx.s,
+                Some(&b),
+                "alpha",
+                7,
+                &head,
+                pr,
+                &Opts::default(),
+                false,
+                None,
+                None,
+            ))
+            .await
+            .unwrap()
+        })
+        .await
+    };
+
+    send(Family::Claude, Verdict::Clean).await;
+    assert_eq!(eval().await.kind(), GateKind::WouldMerge);
+    send(Family::Claude, Verdict::Findings).await;
+    assert_eq!(eval().await.kind(), GateKind::Blocked);
+    send(Family::Gpt, Verdict::Clean).await;
+    assert_eq!(eval().await.kind(), GateKind::Blocked);
+    send(Family::Gemini, Verdict::Clean).await;
+    assert_eq!(eval().await.kind(), GateKind::WouldMerge);
 }
 
 /// Ready order (WORK-6) from the hub: the latest `ready` note to the controller per
@@ -4763,4 +4924,324 @@ async fn activate_recipes_fails_closed_on_invalid_toml_wrong_repo_and_cas_confli
     );
     let current = b.build_get("recipe.alpha").await.unwrap().unwrap();
     assert_eq!(current.value, b"concurrent-writer");
+}
+
+/// hgl-ai#1925: ordinary and generated carry pass their selected carry proof's ancestors
+/// to Forgejo's final `check_findings` preflight so a bot P0/P1 thread opened after gate
+/// evaluation refuses the landing and leaves `main` untouched.
+#[tokio::test]
+async fn forgejo_landing_rechecks_ordinary_and_generated_carry_ancestors_before_merge() {
+    use crate::forge::http::{Method, Reply};
+    use crate::testutil::forgejo::{Hook, git::Repos};
+    use hgl_ai_proto::{Family, ReviewReceipt, Verdict};
+    use serde_json::json;
+
+    let install_thread_hook = |fx: &crate::testutil::forgejo::Fixture,
+                               repo: &str,
+                               ancestor: String,
+                               head: String,
+                               bot: String| {
+        let api = std::sync::Arc::downgrade(&fx.api);
+        let full = fx.s.full(repo);
+        fx.api.on(
+            Method::Get,
+            "pulls/7/reviews",
+            1,
+            Hook::After(Box::new(move |reply: Reply| {
+                let api = api.upgrade().unwrap();
+                api.repo(&full).reviews.push((
+                    7,
+                    json!({
+                        "id": 9001,
+                        "comments_count": 1,
+                        "state": "COMMENT",
+                        "user": {"login": bot},
+                        "commit_id": ancestor
+                    }),
+                    json!({
+                        "id": 9002,
+                        "path": "b.txt",
+                        "position": 1,
+                        "original_position": 0,
+                        "body": "![P1 Badge](badge) Finding opened after evaluation",
+                        "user": {"login": bot},
+                        "created_at": "2026-12-12T00:00:00Z",
+                        "original_commit_id": ancestor,
+                        "commit_id": head
+                    }),
+                ));
+                Ok(reply)
+            })),
+        );
+    };
+
+    // 1. Ordinary carry (`hgl-ai`): `reviewed` -> docs-only merge of `main` -> `head`.
+    {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let repos = std::sync::Arc::new(Repos::new());
+        let reviewed = repos.head(7);
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(repos.work.join("docs.md"), "docs\n").unwrap();
+        git(&repos.work, &["add", "docs.md"]);
+        git(&repos.work, &["commit", "-qm", "docs"]);
+        let main = git(&repos.work, &["rev-parse", "HEAD"]);
+        git(&repos.work, &["checkout", "-qb", "pr-7", &reviewed]);
+        git(&repos.work, &["merge", "--no-edit", "main"]);
+        let head = git(&repos.work, &["rev-parse", "HEAD"]);
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                repos.forge.to_str().unwrap(),
+                "main:refs/heads/main",
+                &format!("{head}:refs/pull/7/head"),
+            ],
+        );
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                repos.mirror.to_str().unwrap(),
+                "main:refs/heads/main",
+            ],
+        );
+
+        let mut fx = crate::testutil::forgejo::Fixture::new(&["hgl-ai"]);
+        fx.s.pins.clear();
+        fx.s.clone_url = repos.forge.display().to_string();
+        fx.s.receipt_carry_url.clone_from(&fx.s.clone_url);
+        fx.s.resolved_repos.get_mut("hgl-ai").unwrap().clone_url = fx.s.clone_url.clone();
+        fx.s.landing_mirrors
+            .insert("hgl-ai".into(), repos.mirror.display().to_string());
+        let cred = fx.s.repo_credentials.get_mut("hgl-ai").unwrap();
+        cred.role = Some("lander".into());
+        cred.landing_token_file.clone_from(&cred.token_file);
+        {
+            let gate = fx.s.gates.get_mut("hgl-ai").unwrap();
+            gate.verdicts.clear();
+            gate.checks.clear();
+        }
+        fx.api.set(|r| {
+            r.local = Some(repos.clone());
+            r.main = main.clone();
+            r.issue(980);
+            let pr = r.pull(7, &head);
+            pr.branch = Some("codex/980-format-patterns".into());
+            pr.base = Some(main.clone());
+            pr.diff = crate::testutil::forgejo::git::git(&repos.forge, &["diff", &main, &head]);
+            pr.diff.push('\n');
+            pr.files = vec![
+                json!({"filename": "b.txt", "status": "added", "additions": 1, "deletions": 0}),
+            ];
+            r.set_labels(7, &["tier-2"]);
+        });
+
+        register_pr_author(&b, "hgl-ai").await;
+        crate::authors::record(&b, "hgl-ai", 980, [980], [Family::Gpt])
+            .await
+            .unwrap();
+        crate::authors::record(&b, "hgl-ai", 7, [980], [Family::Gpt])
+            .await
+            .unwrap();
+        let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
+        receipt.repo = "hgl-ai".into();
+        receipt.head.clone_from(&reviewed);
+        receipt.main.clone_from(&main);
+        receipt.family = Family::Claude;
+        receipt.verdict = Verdict::Clean;
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            fx.s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        note.repo = Some("hgl-ai".into());
+        note.issue = 7;
+        note.head = Some(reviewed.clone());
+        b.send(&note).await.unwrap();
+
+        install_thread_hook(
+            &fx,
+            "hgl-ai",
+            reviewed,
+            head.clone(),
+            fx.s.review_bot.clone(),
+        );
+        let lock = crate::lock::LandLock::acquire(&b, "hgl-ai", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let out = fx
+            .run(async {
+                let pr = crate::gate::fetch_pr(&fx.gh, &fx.s, "hgl-ai", 7)
+                    .await
+                    .unwrap();
+                Box::pin(crate::gate::evaluate(
+                    &fx.gh,
+                    &fx.s,
+                    Some(&b),
+                    "hgl-ai",
+                    7,
+                    &head,
+                    pr,
+                    &crate::gate::Opts::default(),
+                    true,
+                    Some(&lock),
+                    None,
+                ))
+                .await
+                .unwrap()
+            })
+            .await;
+        lock.release().await;
+        assert_eq!(out.kind(), crate::gate::Kind::Blocked, "{}", out.line);
+        assert!(
+            out.line.contains("unresolved review finding(s) at landing"),
+            "{}",
+            out.line
+        );
+        assert_eq!(repos.main(), main);
+        assert_eq!(repos.mirror_main(), main);
+    }
+
+    // 2. Generated carry (`alpha`): `reviewed` -> commit changing declared `g.txt` -> `head`.
+    {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let (mut fx, repos) = super::forgejo::mergeable();
+        let main = repos.base.clone();
+        let reviewed = repos.head(7);
+        git(&repos.work, &["checkout", "-qb", "pr-7", &reviewed]);
+        std::fs::write(repos.work.join("g.txt"), "generated\n").unwrap();
+        git(&repos.work, &["add", "g.txt"]);
+        git(&repos.work, &["commit", "-qm", "generated"]);
+        let head = git(&repos.work, &["rev-parse", "HEAD"]);
+        let tree = git(&repos.work, &["rev-parse", &format!("{head}^{{tree}}")]);
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                repos.forge.to_str().unwrap(),
+                &format!("{head}:refs/pull/7/head"),
+            ],
+        );
+        {
+            let gate = fx.s.gates.entry("alpha".into()).or_default();
+            gate.verdicts = vec!["linux".into()];
+            gate.checks.clear();
+        }
+        fx.api.set(|r| {
+            let pr = r.pulls.get_mut(&7).unwrap();
+            pr.head.clone_from(&head);
+            pr.diff = crate::testutil::forgejo::git::git(&repos.forge, &["diff", &main, &head]);
+            pr.diff.push('\n');
+            pr.files = vec![
+                json!({"filename": "b.txt", "status": "added", "additions": 1, "deletions": 0}),
+                json!({"filename": "g.txt", "status": "added", "additions": 1, "deletions": 0}),
+            ];
+        });
+
+        let recipe = format!(
+            "{}[[generated]]\nstep = \"check\"\npaths = [\"g.txt\"]\n",
+            GATE_RECIPE.replace("demo", "alpha")
+        );
+        let (_, rev) = hgl_ai_build::store::recipe_put(&b, &recipe, None)
+            .await
+            .unwrap();
+        let mut summary: hgl_ai_proto::build::Summary = serde_json::from_value(json!({
+            "v": 1,
+            "id": "b-gen-1",
+            "repo": "alpha",
+            "head": head,
+            "base": main,
+            "tree": tree,
+            "host": "linux-a",
+            "platform": "linux",
+            "executor": "local",
+            "status": "pass",
+            "steps": [{"name": "check", "status": "pass", "selection": "full"}],
+            "started_at": "2026-12-12T00:00:00Z",
+            "ended_at": "2026-12-12T00:00:01Z",
+            "log_dir": ""
+        }))
+        .unwrap();
+        summary.recipe_rev = Some(rev);
+        hgl_ai_build::store::run_put(&b, &summary).await.unwrap();
+        let vkey = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev);
+        b.state_put(
+            &vkey,
+            &format!("{head} {main} pass b-gen-1 linux-a r{rev} tree={tree}"),
+        )
+        .await
+        .unwrap();
+
+        register_pr_author(&b, "alpha").await;
+        crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+            .await
+            .unwrap();
+        crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+            .await
+            .unwrap();
+        let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
+        receipt.repo = "alpha".into();
+        receipt.head.clone_from(&reviewed);
+        receipt.main.clone_from(&main);
+        receipt.family = Family::Claude;
+        receipt.verdict = Verdict::Clean;
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            fx.s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        note.repo = Some("alpha".into());
+        note.issue = 7;
+        note.head = Some(reviewed.clone());
+        b.send(&note).await.unwrap();
+
+        install_thread_hook(
+            &fx,
+            "alpha",
+            reviewed,
+            head.clone(),
+            fx.s.review_bot.clone(),
+        );
+        let lock = crate::lock::LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let out = fx
+            .run(async {
+                let pr = crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
+                    .await
+                    .unwrap();
+                Box::pin(crate::gate::evaluate(
+                    &fx.gh,
+                    &fx.s,
+                    Some(&b),
+                    "alpha",
+                    7,
+                    &head,
+                    pr,
+                    &crate::gate::Opts::default(),
+                    true,
+                    Some(&lock),
+                    None,
+                ))
+                .await
+                .unwrap()
+            })
+            .await;
+        lock.release().await;
+        assert_eq!(out.kind(), crate::gate::Kind::Blocked, "{}", out.line);
+        assert!(
+            out.line.contains("unresolved review finding(s) at landing"),
+            "{}",
+            out.line
+        );
+        assert_eq!(repos.main(), main);
+        assert_eq!(repos.mirror_main(), main);
+    }
 }

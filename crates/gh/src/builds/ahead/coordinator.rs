@@ -28,10 +28,19 @@ struct Snapshot {
     /// After a landing we can have two exact keys for one tree: the
     /// retained dispatch's base and the base the gate now sees.
     live_bases: BTreeMap<u64, String>,
+    #[serde(default)]
+    live_positions: Vec<Position>,
+    /// Parts for every projected base whose tree is still active, so
+    /// delayed failures from earlier projections can still name main and
+    /// the preceding PR heads.
+    #[serde(default)]
+    bases: BTreeMap<String, BaseParts>,
     names: Vec<String>,
     skip_paths: Vec<String>,
     queue_revision: u64,
     failed: BTreeMap<u64, Failure>,
+    /// Only the builder can stop its steps and publish the terminal result.
+    stopping: BTreeSet<String>,
     /// A single initial candidate needs no ahead build. A single survivor
     /// of a replacement can need one on a different base.
     active: bool,
@@ -47,12 +56,42 @@ struct Failure {
     seen: BTreeSet<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct BaseParts {
+    trees: BTreeSet<String>,
+    main: String,
+    ahead: Vec<Part>,
+}
+
+fn record_bases(bases: &mut BTreeMap<String, BaseParts>, positions: &[Position]) {
+    for pos in positions {
+        let Some(main) = &pos.base_main else {
+            continue;
+        };
+        if pos.ahead.is_empty() {
+            continue;
+        }
+        let entry = bases.entry(pos.base.clone()).or_insert_with(|| BaseParts {
+            trees: BTreeSet::new(),
+            main: main.clone(),
+            ahead: pos.ahead.clone(),
+        });
+        entry.trees.insert(pos.tree.clone());
+        entry.main.clone_from(main);
+        entry.ahead.clone_from(&pos.ahead);
+    }
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct Notice {
     name: String,
     raw: String,
     base: String,
     tree: String,
+    base_main: Option<String>,
+    ahead: Vec<Part>,
 }
 
 impl Failure {
@@ -115,26 +154,30 @@ impl Coordinator {
             let main = forge.main_head(repo).await?;
             let list = self.candidates.read(forge, s, bus, repo, &main).await?;
             let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
+            let record = entry
+                .map(|e| serde_json::from_str::<Record>(&e.value))
+                .transpose()
+                .map_err(|_| invalid("unreadable build queue"))?;
             // H1 can commit before we checkpoint. Even a return to the old
             // list (including an empty one) must retire the intervening jobs.
             let change = if queue_revision == old.queue_revision {
                 QueueChange::Unchanged
             } else {
-                let record = entry
-                    .map(|e| serde_json::from_str::<Record>(&e.value))
-                    .transpose()
-                    .map_err(|_| invalid("unreadable build queue"))?;
-                match record {
+                match &record {
                     Some(r) if !r.coordinator => QueueChange::Manual,
                     Some(r) if !r.targets.is_empty() => QueueChange::Interrupted,
                     _ if old.active => QueueChange::Interrupted,
                     _ => QueueChange::Unchanged,
                 }
             };
+            let mut record = record.unwrap_or_default();
+            let follow_running = record.coordinator && !record.running.is_empty();
             if change != QueueChange::Interrupted
                 && list.is_empty()
                 && old.targets.is_empty()
                 && old.failed.is_empty()
+                && old.stopping.is_empty()
+                && !follow_running
             {
                 return Ok(());
             }
@@ -147,6 +190,27 @@ impl Coordinator {
                 recipe: recipe(bus, repo).await?,
                 names: s.gate_rules(repo).verdicts,
             };
+            // A queue saved before #1988 has no per-pair trees.
+            for pos in old.positions.iter().chain(&old.live_positions) {
+                for name in &old.names {
+                    if let Some(platform) = verdict_platform(name) {
+                        record.trees.insert(
+                            pos.want(repo, name, old.recipe).pair(platform),
+                            pos.tree.clone(),
+                        );
+                    }
+                }
+            }
+            let active = Box::pin(active::Active::read(
+                bus,
+                forge,
+                &lock,
+                repo,
+                request.recipe,
+                &self.candidates.open,
+                &record,
+            ))
+            .await?;
             let mut round = Round {
                 revision,
                 forge,
@@ -154,6 +218,8 @@ impl Coordinator {
                 list: &list,
                 stream: self.candidates.stream().to_owned(),
                 candidates: &mut self.candidates,
+                active,
+                follow_running,
             };
             let next = Box::pin(request.reconcile(&mut round, main, &mut old, change)).await?;
             if next != old {
@@ -174,6 +240,8 @@ struct Round<'a, F> {
     list: &'a [Candidate],
     stream: String,
     candidates: &'a mut Candidates,
+    active: active::Active,
+    follow_running: bool,
 }
 
 impl<F: Forge> Round<'_, F> {
@@ -230,8 +298,12 @@ impl Replacement<'_> {
                 .collect(),
             queue_revision: old.queue_revision,
             failed: old.failed.clone(),
+            stopping: round.active.stopping.clone(),
+            bases: old.bases.clone(),
             ..Snapshot::default()
         };
+        record_bases(&mut next.bases, &old.positions);
+        record_bases(&mut next.bases, &old.live_positions);
         for &pr in old.failed.keys() {
             if !round.list.iter().any(|c| c.pr == pr) {
                 let p = forge.land_pull(repo, pr).await?;
@@ -285,11 +357,23 @@ impl Replacement<'_> {
             } else {
                 old.live_bases.clone()
             };
+            next.live_positions = if landing {
+                report.positions.clone()
+            } else if changed {
+                Vec::new()
+            } else {
+                old.live_positions.clone()
+            };
+            for p in &mut next.live_positions {
+                p.states.clear();
+            }
             if landing {
                 // Keep following the original dispatches, including for lost
                 // builders and exact-pair failures after the first PR lands.
                 report.positions = old.positions.iter().skip(1).cloned().collect();
             }
+            record_bases(&mut next.bases, &report.positions);
+            record_bases(&mut next.bases, &next.live_positions);
             let mut retry = false;
             let mut evict = None;
             for target in &next.targets {
@@ -300,10 +384,14 @@ impl Replacement<'_> {
                     .find(|c| c.pr == pr)
                     .expect("target from list");
                 let pos = report.positions.iter().find(|p| p.pr == pr && !p.skip);
+                let live = next.live_positions.iter().find(|p| p.pr == pr);
                 let notices = if let Some(pos) = pos {
                     Box::pin(self.inspect(
                         pos,
                         next.live_bases.get(&pr).map(String::as_str),
+                        live,
+                        &next.bases,
+                        &round.active,
                         &mut retry,
                     ))
                     .await?
@@ -349,6 +437,11 @@ impl Replacement<'_> {
                             author: &author,
                             head: &c.head,
                             main: &n.base,
+                            base_parts: n
+                                .base_main
+                                .as_deref()
+                                .filter(|_| !n.ahead.is_empty())
+                                .map(|main| (main, n.ahead.as_slice())),
                         };
                         at_ready::tell(self.bus, round.s, repo, pr, &n.name, &failure, &n.raw)
                             .await?;
@@ -369,14 +462,20 @@ impl Replacement<'_> {
             // A manual queue can deliberately cancel one of our jobs.
             // Its absence must not fence the CLI's next --wait poll.
             let resume = retry && change != QueueChange::Manual;
-            if drift || ((old.active || next.active) && ((changed && !landing) || resume)) {
+            // Even an empty queue must forget completed superseded IDs.
+            let cleanup = round.follow_running && next.targets.is_empty();
+            if drift
+                || cleanup
+                || ((old.active || next.active) && ((changed && !landing) || resume))
+            {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
                 revalidate(forge, repo, &next.main, &mut report).await?;
                 if report.pin_changed {
                     return Err(Error::Locked(report.stopped.unwrap_or_default()));
                 }
                 let mut queue = Queue::default();
-                Box::pin(queue.replace(self, &next.targets, &mut report)).await?;
+                Box::pin(queue.replace(self, &next.targets, &mut report, Some(&round.active)))
+                    .await?;
                 next.queue_revision = queue.revision.expect("replaced queue");
                 for id in report.still_running {
                     tracing::info!(repo, id, "superseded ahead build still running");
@@ -386,6 +485,16 @@ impl Replacement<'_> {
             for p in &mut next.positions {
                 p.states.clear();
             }
+            let active_trees: BTreeSet<&str> = next
+                .positions
+                .iter()
+                .chain(&next.live_positions)
+                .map(|p| p.tree.as_str())
+                .collect();
+            for b in next.bases.values_mut() {
+                b.trees.retain(|t| active_trees.contains(t.as_str()));
+            }
+            next.bases.retain(|_, b| !b.trees.is_empty());
             return Ok(next);
         }
     }
@@ -396,6 +505,9 @@ impl Replacement<'_> {
         &self,
         pos: &Position,
         live_base: Option<&str>,
+        live: Option<&Position>,
+        bases: &BTreeMap<String, BaseParts>,
+        active: &active::Active,
         retry: &mut bool,
     ) -> Result<BTreeMap<String, Notice>> {
         let mut notices = BTreeMap::new();
@@ -414,12 +526,25 @@ impl Replacement<'_> {
                     found.push((raw, v));
                 }
             }
-            *retry |= missing && reuse(&found, &pos.tree).is_none();
+            let building = verdict_platform(name)
+                .is_some_and(|platform| active.matching(&want, platform, &pos.tree).is_some());
+            *retry |= missing && !building && reuse(&found, &pos.tree).is_none();
             for (raw, v) in found {
                 if v.word == VerdictWord::Fail
                     && v.head == pos.head
                     && v.tree.as_ref() == Some(&pos.tree)
                 {
+                    let (base_main, ahead) = if v.main == pos.base {
+                        (pos.base_main.clone(), pos.ahead.clone())
+                    } else if let Some(lp) = live.filter(|lp| v.main == lp.base) {
+                        (lp.base_main.clone(), lp.ahead.clone())
+                    } else if let Some(bp) =
+                        bases.get(&v.main).filter(|bp| bp.trees.contains(&pos.tree))
+                    {
+                        (Some(bp.main.clone()), bp.ahead.clone())
+                    } else {
+                        (None, Vec::new())
+                    };
                     let id = v.id.unwrap_or_else(|| raw.clone());
                     notices.insert(
                         id,
@@ -428,6 +553,8 @@ impl Replacement<'_> {
                             raw,
                             base: v.main,
                             tree: pos.tree.clone(),
+                            base_main,
+                            ahead,
                         },
                     );
                 }
