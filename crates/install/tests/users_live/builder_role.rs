@@ -506,7 +506,14 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
         active.status = BuildStatus::Running;
         active.ended_at = None;
         let owner = hub.bus("lab1-builder").await;
-        store::run_put(&owner, &active).await.unwrap();
+        let mut active_job = job.clone();
+        active_job.id.clone_from(&active.id);
+        active_job.reply_to = reply_seat(&active.id).unwrap();
+        assert!(
+            store::run_put_claimed(&owner, &active, &active_job, 1)
+                .await
+                .unwrap()
+        );
         let console = hub.bus("console").await;
         let requested = store::cancel(&console, &active.id, Some("cancelled by ops"), |_| true)
             .await

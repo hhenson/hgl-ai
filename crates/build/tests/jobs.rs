@@ -2741,7 +2741,7 @@ async fn cancellation_follows_a_racing_claim_and_survives_progress_before_subscr
     let claim = async {
         pause.wait().await;
         run.status = BuildStatus::Running;
-        store::run_put(&r.bus, &run).await.unwrap();
+        assert!(store::run_put_claimed(&r.bus, &run, &job, 1).await.unwrap());
         pause.wait().await;
     };
     let (request, ()) = tokio::join!(
@@ -2762,19 +2762,32 @@ async fn cancellation_follows_a_racing_claim_and_survives_progress_before_subscr
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_while_down_survives_restart_and_a_committed_result_refuses_a_late_stop() {
+    use hgl_ai_proto::build::{StepStatus, StepSummary, VerdictValue, VerdictWord};
     let Some(mut r) = Rig::start().await else {
         return;
     };
     r.halt().await;
     let stopped = r.job("20261213-080004-aaaaaa", &r.heads[1]);
     let ended = r.job("20261213-080005-aaaaaa", &r.heads[1]);
+    let failed = gate_job(&r, "20261213-080006-aaaaaa", &r.heads[1], mine());
+    let rev = recipe_rev(&r).await;
     let mut deliveries = Vec::new();
-    for job in [&stopped, &ended] {
+    for job in [&stopped, &ended, &failed] {
         let mut run = hgl_ai_build::request::queued(job, &r.lane.record());
         run.status = BuildStatus::Running;
-        store::run_put(&r.bus, &run).await.unwrap();
-        r.send(job).await;
-        deliveries.push(take_as_former(&r, &job.id).await);
+        if job == &failed {
+            send_pr(&r, job).await;
+        } else {
+            r.send(job).await;
+        }
+        let delivery = take_as_former(&r, &job.id).await;
+        let seq = delivery.seq;
+        deliveries.push(delivery);
+        assert!(
+            store::run_put_claimed(&r.bus, &run, job, seq)
+                .await
+                .unwrap()
+        );
         let dir = r.lane.logs.join(&job.id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("request.json"), serde_json::to_vec(job).unwrap()).unwrap();
@@ -2782,6 +2795,19 @@ async fn a_stop_while_down_survives_restart_and_a_committed_result_refuses_a_lat
             run.status = BuildStatus::Pass;
             run.ended_at = Some("20261213T080006Z".into());
             store::write_final(&dir, &run).unwrap();
+        } else {
+            run.steps = vec![
+                StepSummary::new("check", StepStatus::Fail),
+                StepSummary::new("busy", StepStatus::Running),
+            ];
+            run.recipe_rev = Some(rev);
+            run.base_sha = job.base.clone();
+            run.checkout_sha = Some(job.head.clone());
+            run.tree = Some("a".repeat(40));
+            let mut progress = serde_json::to_value(&run).unwrap();
+            // The first job has a leftover file from another delivery.
+            progress["delivery"] = (if job == &failed { seq } else { seq + 1 }).into();
+            std::fs::write(dir.join("status.json"), progress.to_string()).unwrap();
         }
     }
     for delivery in deliveries {
@@ -2789,6 +2815,7 @@ async fn a_stop_while_down_survives_restart_and_a_committed_result_refuses_a_lat
     }
     let cancel = |id| store::cancel(&r.bus, id, Some("cancelled by w1"), |_| true);
     assert!(store::cancelling(&cancel(&stopped.id).await.unwrap()));
+    assert!(store::cancelling(&cancel(&failed.id).await.unwrap()));
     // The saved result seals the run, then writes its completion and final run.
     let pause = r
         .bus
@@ -2805,6 +2832,15 @@ async fn a_stop_while_down_survives_restart_and_a_committed_result_refuses_a_lat
     assert_eq!(result.status, BuildStatus::Stopped);
     assert_eq!(result.reason.as_deref(), Some("cancelled by w1"));
     assert!(result.steps.is_empty());
+    let result = r.receipt(&failed.id).await;
+    assert_eq!(result.status, BuildStatus::Fail, "{result:?}");
+    assert_eq!(result.steps[1].status, StepStatus::Stopped);
+    assert_eq!(result.checkout_sha.as_ref(), Some(&failed.head));
+    let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert_eq!(
+        VerdictValue::parse(&raw.unwrap()).unwrap().word,
+        VerdictWord::Fail
+    );
     r.stop().await;
 }
 

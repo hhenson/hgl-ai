@@ -139,6 +139,23 @@ pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
 /// Only after the executor has reaped its workers. An earlier failure
 /// still judges the head, as at the handover deadline.
 pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
+    // A stop can win after admission copied an answer from the leader.
+    // No step of that execution belongs to the cancelled follower.
+    if s.reused.take().is_some() {
+        s.checkout_sha = None;
+        s.tree = None;
+        s.source_head = None;
+        s.base_sha = None;
+        s.slot = None;
+        s.log_dir.clear();
+        s.steps.clear();
+        s.total_steps = None;
+        s.errors.clear();
+        s.errors_total = 0;
+        s.tests = Tests::default();
+        s.warnings_total = 0;
+        s.warnings.clear();
+    }
     for step in &mut s.steps {
         if step.status == hgl_ai_proto::build::StepStatus::Running {
             step.status = hgl_ai_proto::build::StepStatus::Stopped;
