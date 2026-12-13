@@ -112,7 +112,14 @@ fn checkout_ssh(state: &Path, args: &[String]) -> i32 {
         )
         .expect("a script block")
         .replace("''", "'");
+        if script.contains("fenced-startup-test") {
+            // The stdin bootstrap succeeded, but ownership changed before the payload.
+            eprintln!("hgl-ai-fenced: owner 100.2 != 100.1");
+            return 77;
+        }
         if script.contains("quiet-startup-test") {
+            let marker = capture(r"^\[Console\]::Error.WriteLine\('([^']+)'\)", &script).unwrap();
+            eprintln!("{marker}");
             std::thread::sleep(Duration::from_secs(31));
             return 0;
         }

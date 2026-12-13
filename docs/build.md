@@ -533,18 +533,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     of the reservation and live cgroup RSS until completion. Only expected
     growth above RSS reduces `MemAvailable`. Admission reads local and peer
     RSS before and after `MemAvailable` and credits the smaller observation.
-    Smaller requests may pass a
-    blocked step until it has waited `step_backfill_seconds` (default 120).
+    Smaller requests may pass a blocked step until it has waited
+    `step_backfill_seconds` (default 120). The builder checks both local and
+    peer wait times after sampling capacity, just before reserving.
     A minimum charge above the pool maximum yields `not-run`.
     Launched steps report `start_offset_ms` from build start. For Windows
-    payloads sent on stdin, both offset and duration start at the bootstrap
-    acknowledgement. A missing acknowledgement leaves no offset. Pooled steps
-    also report `admission_wait_ms` from first capacity request to dispatch.
+    payloads sent on stdin, timing starts at the guarded payload marker.
+    A bootstrap acknowledgement alone leaves no offset. SSH step duration
+    ends at transport exit, before log draining. Pooled steps also report
+    `admission_wait_ms` from first capacity request to dispatch.
     A host OOM below the step limit stops the build as `not-run` with
     reason `host out of memory`. A recorded OOM kill needs local OOM evidence
     in the scope or step slice to count as a cap failure. A handled nested
-    cap failure leaves a successful step intact. If a failed step lost its
-    scope victim report, nested pressure alone cannot rule out a host OOM.
+    cap failure leaves a successful step intact. A failed step with
+    unattributed slice victims counts as host OOM even if the outer scope
+    reports zero kills. Nested caps run in sibling scopes.
     Doctor warns on host OOM in the past 24 hours. The daily table includes
     the count and median admission wait from retained builder runs.
     A missing admission report leaves the PR table available.

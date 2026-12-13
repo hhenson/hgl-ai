@@ -223,15 +223,13 @@ impl Host {
         &self,
         state: &State,
         since: Option<Duration>,
-        now: Duration,
-    ) -> std::io::Result<Capacity> {
+    ) -> std::io::Result<(Capacity, Option<Duration>)> {
         let mut pool = self.total;
         let mut running: Vec<_> = state.running.values().cloned().collect();
-        if let Some(ledger) = &self.ledger
-            && ledger.peers(&mut running, since, now)?
-        {
-            pool = 0;
-        }
+        let peer_deadline = match &self.ledger {
+            Some(ledger) => ledger.peers(&mut running, since)?,
+            None => None,
+        };
         // Bracket MemAvailable with the same local and peer RSS reads.
         // Credit only residency observed on both sides of the sample.
         let before: Vec<_> = running.iter().map(|r| r.rss(self.rss)).collect();
@@ -246,7 +244,7 @@ impl Host {
             );
         }
         free.bytes = free.bytes.min(pool);
-        Ok(free)
+        Ok((free, peer_deadline))
     }
 
     /// Whether a waiting build must look again on its own: another process's release
@@ -431,7 +429,7 @@ impl Client {
         let gate = ledger.map(Ledger::gate).transpose();
         let permit = match &gate {
             Ok(_) => self
-                .reserve(state, key, minimum, clock(), size)
+                .reserve(state, key, minimum, clock, size)
                 .unwrap_or_else(|e| {
                     tracing::warn!("step admission unavailable: {e}");
                     None
@@ -480,7 +478,7 @@ impl Client {
         state: &mut State,
         key: (u64, usize),
         minimum: u64,
-        now: Duration,
+        clock: impl Fn() -> Duration,
         size: impl FnOnce(Capacity) -> (usize, u64),
     ) -> std::io::Result<Option<Permit>> {
         let ledger = self.host.ledger.as_ref();
@@ -490,16 +488,20 @@ impl Client {
             l.publish_state(state)?;
         }
         let since = state.queue.iter().find(|w| w.key == key).map(|w| w.since);
-        let free = self.host.free(state, since, now)?;
-        if minimum > free.bytes
+        let (free, peer_deadline) = self.host.free(state, since)?;
+        if minimum > free.bytes {
+            return Ok(None);
+        }
+        let (jobs, bytes) = size(free);
+        // The gate keeps queue records stable, but repair and sampling can
+        // outlast the backfill window. Decide both queues at reservation time.
+        let now = clock();
+        if bytes > free.bytes
+            || peer_deadline.is_some_and(|deadline| now >= deadline)
             || state.queue.iter().take_while(|w| w.key != key).any(|w| {
                 w.minimum <= free.bytes || now.saturating_sub(w.since) >= self.host.backfill
             })
         {
-            return Ok(None);
-        }
-        let (jobs, bytes) = size(free);
-        if bytes > free.bytes {
             return Ok(None);
         }
         let id = state.next_id;
@@ -758,14 +760,13 @@ impl Ledger {
         self.own.rewrite(&record(reserved))
     }
 
-    /// Append peer charges and check for an older protected waiter.
+    /// Append peer charges and return the earliest deadline among older waiters.
     fn peers(
         &self,
         running: &mut Vec<Running>,
         since: Option<Duration>,
-        now: Duration,
-    ) -> std::io::Result<bool> {
-        let mut blocked = false;
+    ) -> std::io::Result<Option<Duration>> {
+        let mut earliest: Option<Duration> = None;
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -807,10 +808,8 @@ impl Ledger {
                     let (start, deadline): (Duration, Duration) = serde_json::from_slice(&data)?;
                     // A consistent tie-break prevents two equally old heads
                     // from waiting on one another during handover.
-                    if now >= deadline
-                        && since.is_none_or(|ours| (start, &path) < (ours, &self.path))
-                    {
-                        blocked = true;
+                    if since.is_none_or(|ours| (start, &path) < (ours, &self.path)) {
+                        earliest = Some(earliest.map_or(deadline, |d| d.min(deadline)));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -833,7 +832,7 @@ impl Ledger {
                 });
             }
         }
-        Ok(blocked)
+        Ok(earliest)
     }
 }
 
@@ -1098,6 +1097,45 @@ mod tests {
     }
 
     #[test]
+    fn sampling_can_exhaust_the_backfill_window_for_local_and_peer_waiters() {
+        for peer in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let seconds = Arc::new(Mutex::new(0));
+            let sampled = seconds.clone();
+            let pool = Host::with_ledger(
+                100,
+                move || {
+                    *sampled.lock().unwrap() = 121;
+                    Ok(Capacity {
+                        bytes: 100,
+                        cores: 8,
+                        since: None,
+                    })
+                },
+                false,
+                Some(Ledger::open(dir.path()).unwrap()),
+            );
+            let first = if peer {
+                shared_pool(dir.path())
+            } else {
+                pool.clone()
+            };
+            let old = first.build().client(|| {});
+            let new = pool.build().client(|| {});
+            let _busy = old.take(60, false).unwrap();
+            assert!(old.take(70, true).is_none());
+            *seconds.lock().unwrap() = 119;
+            let clock = || Duration::from_secs(*seconds.lock().unwrap());
+            let mut state = pool.state.lock().unwrap();
+            assert!(
+                new.request(&mut state, 0, 10, clock, true, |_| (1, 10))
+                    .is_none()
+            );
+            assert_eq!(state.queue.back().unwrap().since, Duration::from_secs(119));
+        }
+    }
+
+    #[test]
     fn only_unmeasured_launches_reduce_sampled_idle_cores() {
         let dir = tempfile::tempdir().unwrap();
         let measured = Arc::new(Mutex::new(Capacity {
@@ -1248,8 +1286,9 @@ mod tests {
         drop((small, big));
         assert_eq!(
             outgoing
-                .free(&outgoing.state.lock().unwrap(), None, Duration::ZERO)
+                .free(&outgoing.state.lock().unwrap(), None)
                 .unwrap()
+                .0
                 .bytes,
             100
         );

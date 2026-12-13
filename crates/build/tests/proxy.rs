@@ -601,6 +601,23 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
         &std::fs::read_to_string(w.state.join("no-ack-pid")).unwrap()
     ));
 
+    let fenced = ex.run_step(
+        &ws,
+        &step("fenced", "# fenced-startup-test", Duration::from_secs(90)),
+        &w.root.join("fenced.log"),
+        &Cancel::default(),
+    );
+    assert_eq!(fenced.exit, Some(77));
+    assert!(
+        fenced
+            .error
+            .as_deref()
+            .is_some_and(|why| why.contains("remote ownership lost")),
+        "{fenced:?}"
+    );
+    assert_eq!(fenced.launched, None);
+    assert_eq!(fenced.wall, Duration::ZERO);
+
     let log = w.root.join("quiet.log");
     let result = ex.run_step(
         &ws,
