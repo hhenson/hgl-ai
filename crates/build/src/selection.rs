@@ -860,6 +860,67 @@ paths = ["docs/**"]
     }
 
     #[test]
+    fn compiler_nightlies_replace_the_gate_sample_and_native_prs_run_sanitizers() {
+        let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+        for (platform, prefix) in [(Platform::Linux, ""), (Platform::Macos, "macos-")] {
+            let steps = recipe.plan(platform, None).unwrap();
+            let selected = |trigger: &Trigger, path| {
+                let exec = FakeExec {
+                    diff_changed: false,
+                    tree: Some(vec![path]),
+                    fail: false,
+                };
+                plan(
+                    &exec,
+                    &ws(),
+                    steps.clone(),
+                    trigger,
+                    recipe.named_patterns().as_deref(),
+                )
+                .into_iter()
+                .filter(|(_, p)| !p.is_skipped())
+                .map(|(s, _)| (s.name.as_str(), s.run_for(platform).unwrap()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let plain = format!("{prefix}sdk-plain");
+            let full = format!("{prefix}sdk-full");
+            let sanitizers = ["sdk-sanitize", "runtime-sanitize", "runtime-sanitize-test"]
+                .map(|name| format!("{prefix}{name}"));
+            let parser = "crates/hgl_parser/src/lib.rs";
+            for (path, native) in [
+                (parser, false),
+                ("runtime/hgraph/src/a.cpp", true),
+                ("crates/hgl_hgraph_driver/src/hgraph.rs", true),
+                ("HGRAPH_TAG", true),
+                ("crates/hgl_hgraph/src/emit.rs", true),
+                ("crates/hgl_cli/tests/hgraph/gate.txt", true),
+            ] {
+                let gate = selected(&pr(), path);
+                assert!(gate["test"].contains("cargo test --workspace"));
+                assert!(!gate["test"].contains("--features nightly"));
+                assert!(!gate[plain.as_str()].contains("--full"));
+                assert!(!gate.contains_key("test-full") && !gate.contains_key(full.as_str()));
+                for name in &sanitizers {
+                    assert_eq!(gate.contains_key(name.as_str()), native, "{name} {path}");
+                }
+            }
+            for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
+                let all = selected(&trigger, parser);
+                assert!(all["test-full"].contains("--features nightly"));
+                let sdk = all[full.as_str()];
+                assert!(sdk.contains("set -- --full"));
+                assert!(sdk.contains(r#""$script" "$jobs" "$cases" "$@""#));
+                assert!(!all.contains_key("test") && !all.contains_key(plain.as_str()));
+                assert!(
+                    sanitizers
+                        .iter()
+                        .all(|name| all.contains_key(name.as_str()))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn manual_and_scheduled_suites_ignore_paths_without_widening_a_pr() {
         let recipe = r#"
 repo = "demo"

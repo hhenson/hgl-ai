@@ -1368,19 +1368,23 @@ record has a fence at both.
 Install the `nightly-build` entry from `examples/hgl-fleet.toml` on the scheduler
 alongside `fleet-health`. Upgrade builders and the coordinator, refresh hub
 permissions and provision the tick durable before enabling the schedule.
-The example runs daily at 02:00 UTC. PR and main triggers stay unchanged.
+The example runs daily at 02:00 UTC. On the coordinator, set
+`fleet.nightly_repos` as in that example to include the compiler. Only
+watched repositories participate. The farm itself stays enabled by default.
 
-For each due slot, the coordinator reads live forge `main` for hgl-ai and
-compares the active recipe byte for byte with `recipes/hgl-ai.toml` at that
-commit. It reserves both cold jobs in `HGL_BUILD/nightly.<due-unix-seconds>`
-before dispatch. A duplicate or manual tick resumes the same pair. The
+For each due slot the coordinator pins each repository's live forge `main`
+and checks its active recipe byte for byte against `recipes/<repo>.toml`
+on the farm's main branch. It reserves both cold Linux and macOS jobs in
+`HGL_BUILD/nightly.<repo>.<due-unix-seconds>` before dispatch. The farm
+keeps its original `nightly.<due-unix-seconds>` key. A duplicate or manual
+tick resumes each pair independently. The
 coordinator alone writes the record, including the platform, commit, recipe
 revision, build ID, delivery sequence, start and outcome. A recipe mismatch
 or unavailable lane records `not-run`. Nightly and release jobs require a protected
 builder receipt or authenticated recovery for the delivery. They take no notify seat.
 
 Each fleet-health tick checks the schedule from registration, including
-periods with no tick. For each platform and period the controller gets one
+periods with no tick. For each repository, platform and period the controller gets one
 alert after 24 hours without a start or result. A failure or `not-run` gets
 its own alert, even if the run was already reported missing.
 Send missing runs and builder faults to the operator. For test failures
@@ -1388,6 +1392,17 @@ record the last good and first bad commits, platform, test, build IDs and
 log excerpt on the issue. For a confirmed serious regression apply the
 [landing hold](protocol.md#4-notes) to affected PRs. Reproduce and verify
 the fix with a targeted run, then confirm the full suite before closing.
+
+### Compiler test tiers
+
+Activate the recipe and enable the compiler schedule before landing the
+compiler test split. Verify both platforms dispatch and run `test-full`
+and `sdk-full` (`macos-sdk-full` on macOS). These steps replace `test`
+and the plain SDK sample on nightly and release builds. Older checkouts
+already run the full suite without the new flags. The runtime sanitizer
+build, its ctest and the SDK sanitizer also run on PRs touching native
+inputs. Check both a runtime change and a parser-only change against the
+PR base when verifying the rollout.
 
 ### Earlier builder timer proposal (hgl-ai#766, superseded)
 

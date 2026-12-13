@@ -14,7 +14,11 @@ const RECIPE: &str =
     "repo = 'hgl-ai'\n[[step]]\nname = 'integration'\non = ['nightly']\nrun = 'true'\n";
 
 async fn setup(b: &Bus) -> (Fixture, u64, [BuilderRecord; 2]) {
-    let fx = Fixture::new(&[REPO]);
+    setup_repos(b, &[REPO]).await
+}
+
+async fn setup_repos(b: &Bus, repos: &[&str]) -> (Fixture, u64, [BuilderRecord; 2]) {
+    let mut fx = Fixture::new(repos);
     fx.api.set(|r| {
         r.main = "1".repeat(40);
         r.file(&"1".repeat(40), "recipes/hgl-ai.toml", RECIPE);
@@ -36,6 +40,7 @@ async fn setup(b: &Bus) -> (Fixture, u64, [BuilderRecord; 2]) {
         include_str!("../../../../../examples/hgl-fleet.toml")
     ))
     .unwrap();
+    fx.s.nightly_repos = config.fleet.nightly_repos;
     let desired = config
         .scheduler
         .desired_schedules()
@@ -82,8 +87,9 @@ async fn nightly_restart_replays_only_the_unsent_request_and_pins_once() {
     let (fx, rev, lanes) = setup(&b).await;
     let batch = fx
         .run(async {
-            let forge = forge::for_repo(&fx.gh, &fx.s, REPO).unwrap();
-            Batch::pin(&b, &fx.s, DUE, &forge).await.unwrap()
+            Batch::pin(&b, &fx.s, REPO, DUE, Guard::new(Some(&b), None))
+                .await
+                .unwrap()
         })
         .await;
     assert_eq!(batch.recipe_rev, Some(rev));
@@ -112,12 +118,17 @@ async fn nightly_restart_replays_only_the_unsent_request_and_pins_once() {
         .await
         .unwrap();
     assert!(
-        Batch::load(&b, DUE).await.unwrap().unwrap().0.requests[1]
+        Batch::load(&b, REPO, DUE)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .requests[1]
             .delivery
             .is_some()
     );
     fx.run(round(&restarted, &fx.s, DUE + 60)).await.unwrap();
-    let (saved, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    let (saved, _) = Batch::load(&b, REPO, DUE).await.unwrap().unwrap();
     assert_eq!(saved.requests[0].delivery, Some(sent.seq));
     for (i, lane) in lanes.iter().enumerate() {
         let r = &saved.requests[i];
@@ -151,7 +162,7 @@ async fn nightly_failure_and_missing_result_each_alert_once() {
     let b = bus(&h).await;
     let (fx, rev, lanes) = setup(&b).await;
     fx.run(round(&b, &fx.s, DUE)).await.unwrap();
-    let (batch, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    let (batch, _) = Batch::load(&b, REPO, DUE).await.unwrap().unwrap();
     for (r, lane) in batch.requests.iter().zip(&lanes) {
         let mut run = request::queued(&r.job, lane);
         run.status = BuildStatus::Running;
@@ -176,7 +187,7 @@ async fn nightly_failure_and_missing_result_each_alert_once() {
     let notes = check(&b, &fx.s, DUE + 3).await;
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("linux: failed"));
-    let (saved, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    let (saved, _) = Batch::load(&b, REPO, DUE).await.unwrap().unwrap();
     assert_eq!(saved.requests[0].status, BuildStatus::Fail);
     assert_eq!(saved.requests[1].started_at, Some(secs_to_stamp(DUE + 1)));
     let notes = check(&b, &fx.s, DUE + DAY).await;
@@ -210,7 +221,7 @@ async fn a_pass_needs_its_own_delivery_and_a_queued_job_has_no_start() {
     let b = bus(&h).await;
     let (fx, rev, lanes) = setup(&b).await;
     fx.run(round(&b, &fx.s, DUE)).await.unwrap();
-    let (batch, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    let (batch, _) = Batch::load(&b, REPO, DUE).await.unwrap().unwrap();
     for (r, lane) in batch.requests.iter().zip(&lanes) {
         let mut run = request::queued(&r.job, lane);
         store::run_put(&b, &run).await.unwrap();
@@ -234,7 +245,7 @@ async fn a_pass_needs_its_own_delivery_and_a_queued_job_has_no_start() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("Priority: fleet-health fault"));
     assert!(notes[0].contains("macos: missing start"));
-    let (saved, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    let (saved, _) = Batch::load(&b, REPO, DUE).await.unwrap().unwrap();
     assert_eq!(saved.requests[0].status, BuildStatus::Pass);
     assert_eq!(saved.requests[1].status, BuildStatus::Queued);
     let r = &saved.requests[1];
@@ -262,7 +273,7 @@ async fn nightly_ignores_ordinary_replies_and_reads_past_invalid_protected_repli
     let b = bus(&h).await;
     let (fx, rev, lanes) = setup(&b).await;
     fx.run(round(&b, &fx.s, DUE)).await.unwrap();
-    let (batch, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    let (batch, _) = Batch::load(&b, REPO, DUE).await.unwrap().unwrap();
     for (r, lane) in batch.requests.iter().zip(&lanes) {
         let mut run = request::queued(&r.job, lane);
         run.status = BuildStatus::Fail;
@@ -302,7 +313,7 @@ async fn nightly_ignores_ordinary_replies_and_reads_past_invalid_protected_repli
     let notes = check(&b, &fx.s, DUE + 1).await;
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("macos: failed"));
-    let (saved, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    let (saved, _) = Batch::load(&b, REPO, DUE).await.unwrap().unwrap();
     assert_eq!(saved.requests[0].status, BuildStatus::Queued);
 }
 
@@ -313,15 +324,16 @@ async fn nightly_skips_unwatched_repositories_and_rejects_cross_subject_duplicat
     let (mut fx, _, lanes) = setup(&b).await;
     let batch = fx
         .run(async {
-            let forge = forge::for_repo(&fx.gh, &fx.s, REPO).unwrap();
-            Batch::pin(&b, &fx.s, DUE, &forge).await.unwrap()
+            Batch::pin(&b, &fx.s, REPO, DUE, Guard::new(Some(&b), None))
+                .await
+                .unwrap()
         })
         .await;
     batch.save(&b, 0).await.unwrap();
     fx.s.repos.clear();
     assert!(check(&b, &fx.s, DUE + 1).await.is_empty());
     assert!(check(&b, &fx.s, DUE + DAY).await.is_empty());
-    assert_eq!(Batch::load(&b, DUE).await.unwrap().unwrap().0, batch);
+    assert_eq!(Batch::load(&b, REPO, DUE).await.unwrap().unwrap().0, batch);
     fx.s.repos.push(REPO.into());
     let job = &batch.requests[0].job;
     let other = request::note(fx.s.coord_seat.clone(), &lanes[1], job).unwrap();
@@ -330,7 +342,7 @@ async fn nightly_skips_unwatched_repositories_and_rejects_cross_subject_duplicat
         .unwrap();
     let err = fx.run(round(&b, &fx.s, DUE)).await.unwrap_err();
     assert!(err.to_string().contains("reconciliation"), "{err}");
-    assert_eq!(Batch::load(&b, DUE).await.unwrap().unwrap().0, batch);
+    assert_eq!(Batch::load(&b, REPO, DUE).await.unwrap().unwrap().0, batch);
 }
 
 #[tokio::test]
@@ -340,7 +352,7 @@ async fn a_missing_nightly_lane_does_not_block_the_other_platform() {
     let (fx, _, lanes) = setup(&b).await;
     b.builder_del(&lanes[0].label).await.unwrap();
     fx.run(round(&b, &fx.s, DUE)).await.unwrap();
-    let (batch, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    let (batch, _) = Batch::load(&b, REPO, DUE).await.unwrap().unwrap();
     assert_eq!(batch.requests[0].status, BuildStatus::NotRun);
     assert!(batch.requests[1].delivery.is_some());
     let notes = check(&b, &fx.s, DUE).await;
@@ -376,4 +388,50 @@ async fn nightly_recipe_drift_is_not_run_and_missed_ticks_need_no_batch() {
     assert_eq!(notes.len(), 6, "{notes:?}");
     assert!(notes[2..].iter().all(|n| n.contains("missing start")));
     assert_eq!(check(&b, &fx.s, DUE + 3 * DAY + 1).await, notes);
+}
+
+#[tokio::test]
+async fn nightly_pins_each_watched_main_against_the_central_recipe_and_alerts_per_repo() {
+    let h = hub().unwrap();
+    let b = bus(&h).await;
+    let repo = "hgl-compiler";
+    let (fx, rev, lanes) = setup_repos(&b, &[REPO, repo]).await;
+    let recipe = include_str!("../../../../../recipes/hgl-compiler.toml");
+    let (_, other_rev) = store::recipe_put(&b, recipe, None).await.unwrap();
+    fx.api.set(|r| {
+        r.file(&"1".repeat(40), &format!("recipes/{repo}.toml"), recipe);
+    });
+    fx.api.repo(&fx.s.full(repo)).main = "2".repeat(40);
+    fx.run(round(&b, &fx.s, DUE)).await.unwrap();
+    fx.api.repo(&fx.s.full(repo)).main = "3".repeat(40);
+    fx.run(round(&b, &fx.s, DUE)).await.unwrap();
+    for (name, head, revision) in [(REPO, "1", rev), (repo, "2", other_rev)] {
+        let (batch, _) = Batch::load(&b, name, DUE).await.unwrap().unwrap();
+        for (r, lane) in batch.requests.iter().zip(&lanes) {
+            assert_eq!(r.job.repo, name);
+            assert_eq!(r.job.head, head.repeat(40));
+            assert_eq!(r.job.recipe_rev, Some(revision));
+            assert_eq!(r.job.worktree_trigger, Some(Trigger::Nightly));
+            let notes = b
+                .read_page(std::slice::from_ref(&lane.inbox), 1, 10)
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(notes.len(), 2);
+            let delivery = notes.iter().find(|n| Some(n.seq) == r.delivery).unwrap();
+            r.job.check(&delivery.note).unwrap();
+        }
+    }
+    let notes = check(&b, &fx.s, DUE + DAY).await;
+    assert_eq!(notes.len(), 4, "{notes:?}");
+    for name in [REPO, repo] {
+        for platform in PLATFORMS {
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains(name) && n.contains(&format!("{platform}: missing start")))
+            );
+        }
+    }
+    assert_eq!(check(&b, &fx.s, DUE + DAY + 1).await, notes);
 }
