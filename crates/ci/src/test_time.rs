@@ -11,9 +11,9 @@ use crate::{
         rust_files,
     },
     rust_source::{
-        Span, cfg_predicate, cfg_spans, cfg_spans_in, mask, matching_delimiter, module_decls,
-        module_dir, path_attr, predicate_args, production_files, retain_spans, rust_construct_end,
-        skip_space, split_predicates, strip_comments,
+        Span, cfg_predicate, cfg_spans_in, mask, matching_delimiter, module_decls, module_dir,
+        path_attr, predicate_args, production_files, retain_spans, rust_construct_end, skip_space,
+        split_predicates, strip_comments,
     },
 };
 
@@ -163,12 +163,11 @@ pub(crate) fn file_cfg(code: &str, text: &str, keep: impl Fn(&str) -> bool) -> b
     false
 }
 
-fn integration_spans(raw: &str) -> Vec<Span> {
-    let (text, code) = strip_comments(raw);
-    if integration_only_file(&code, &text) {
-        return vec![(0, raw.len())];
+fn integration_spans(code: &str, text: &str) -> Vec<Span> {
+    if integration_only_file(code, text) {
+        return vec![(0, code.len())];
     }
-    cfg_spans_in(&code, &text, feature_only)
+    cfg_spans_in(code, text, feature_only)
 }
 
 fn without_watchdogs(code: &str) -> String {
@@ -257,14 +256,15 @@ fn unit_test_files(
     let mut pending = Vec::new();
     for path in files {
         let raw = read(root, path)?;
+        let (text, code) = strip_comments(&raw);
         let selected = if production.contains_key(path) {
-            retain_spans(&raw, cfg_spans(&raw, compiled_under_test))
+            retain_spans(&raw, cfg_spans_in(&code, &text, compiled_under_test))
         } else {
             raw.clone()
         };
         // Spans from the original: selecting test code can blank an integration
         // attribute stacked above it.
-        let test = mask(&selected, &integration_spans(&raw));
+        let test = mask(&selected, &integration_spans(&code, &text));
         if (production.contains_key(path) && !test.trim().is_empty()) || test_binary(path) {
             pending.push(path.clone());
         }
