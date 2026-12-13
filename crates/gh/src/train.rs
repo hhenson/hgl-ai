@@ -4454,8 +4454,8 @@ async fn needs_merge_review_before_leave<I: Inspect>(
         return Ok(false);
     }
     Ok(matches!(
-        history::predict_position(url, &car.head, ahead, token).await?,
-        history::Prediction::Contained
+        Box::pin(history::predict_position(url, &car.head, ahead, token)).await?,
+        history::Prediction::Contained | history::Prediction::Clean(_)
     ) && !inspector.receipt_carries(car, ahead).await?)
 }
 

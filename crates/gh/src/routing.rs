@@ -812,17 +812,49 @@ impl Facts<'_> {
                             ))
                             .await?
                             {
-                                crate::gate::MergeCarry::SamePatchPending => {
-                                    return Ok(Action::MergeReviewWait {
-                                        repo: repo.clone(),
-                                        pr,
-                                    });
-                                }
-                                crate::gate::MergeCarry::SamePatchPassed => {
-                                    return Ok(Action::MergeReviewCarried {
-                                        pr,
-                                        head: head.to_owned(),
-                                        main,
+                                carry @ (crate::gate::MergeCarry::SamePatchPending
+                                | crate::gate::MergeCarry::SamePatchPassed) => {
+                                    if pool.has_tiers() {
+                                        match crate::tier::for_routing_at(
+                                            gh,
+                                            self.settings,
+                                            pull.pr,
+                                            pull.issue,
+                                            &main,
+                                        )
+                                        .await
+                                        {
+                                            Ok(Some(tier)) if tier.risk_high => {
+                                                return Ok(self.handoff(past.handoff(
+                                                    pr,
+                                                    head,
+                                                    ReadyReason::RiskHigh,
+                                                )));
+                                            }
+                                            Ok(Some(_)) => {}
+                                            Err(Error::RateLimited(_)) => {
+                                                return Err(Error::RateLimited(
+                                                    "reading the review pool tier".into(),
+                                                ));
+                                            }
+                                            _ => return Ok(self.forward()),
+                                        }
+                                    }
+                                    return Ok(match carry {
+                                        crate::gate::MergeCarry::SamePatchPending => {
+                                            Action::MergeReviewWait {
+                                                repo: repo.clone(),
+                                                pr,
+                                            }
+                                        }
+                                        crate::gate::MergeCarry::SamePatchPassed => {
+                                            Action::MergeReviewCarried {
+                                                pr,
+                                                head: head.to_owned(),
+                                                main,
+                                            }
+                                        }
+                                        _ => unreachable!(),
                                     });
                                 }
                                 crate::gate::MergeCarry::Ask {
@@ -2047,24 +2079,46 @@ impl<'r, G: Gh> Route<'r, G> {
                         }
                         continue;
                     }
-                    Action::MergeReviewCarried { pr, .. } => {
-                        if !c.merge_carried.contains(&seq) {
-                            let repo = item.note.repo.as_deref().unwrap_or("");
-                            let head = item.note.head.as_deref().unwrap_or("");
-                            let line = record_merge_review_carried(
-                                self.bus,
-                                self.lease,
-                                self.settings,
-                                &item,
-                                repo,
-                                *pr,
-                                head,
-                            )
-                            .await?;
-                            c.merge_carried.insert(seq);
-                            c.carry_digest = Some(seq);
-                            c.add_line(Some(line));
-                            c.save(self.bus, self.lease, revision).await?;
+                    Action::MergeReviewCarried {
+                        pr,
+                        head: planned_head,
+                        main: planned_main,
+                    } => {
+                        let repo = item.note.repo.as_deref().unwrap_or("");
+                        let record = !c.merge_carried.contains(&seq);
+                        let forge = forge::for_repo(self.gh, self.settings, repo)?;
+                        match confirm_and_record_merge_carried(
+                            &forge,
+                            self.settings,
+                            self.bus,
+                            self.lease,
+                            &item,
+                            repo,
+                            *pr,
+                            planned_head,
+                            planned_main,
+                            record,
+                        )
+                        .await?
+                        {
+                            CarriedOutcome::Done => {
+                                c.merge_wait.remove(&seq);
+                                c.merge_carried.remove(&seq);
+                                c.save(self.bus, self.lease, revision).await?;
+                            }
+                            CarriedOutcome::Carried(line) => {
+                                if record {
+                                    c.merge_carried.insert(seq);
+                                    c.carry_digest = Some(seq);
+                                    c.add_line(Some(line));
+                                    c.save(self.bus, self.lease, revision).await?;
+                                }
+                            }
+                            CarriedOutcome::KeepWaiting => {
+                                if c.merge_carried.remove(&seq) {
+                                    c.save(self.bus, self.lease, revision).await?;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -2779,6 +2833,63 @@ async fn same_patch_carry_for_routing(
     }
 }
 
+pub(crate) enum CarriedOutcome {
+    Done,
+    Carried(String),
+    KeepWaiting,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn confirm_and_record_merge_carried<F: crate::forge::Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    lease: &LandLock,
+    item: &StreamNote,
+    repo: &str,
+    pr: u64,
+    planned_head: &str,
+    planned_main: &str,
+    record: bool,
+) -> Result<CarriedOutcome> {
+    let head = item.note.head.as_deref().unwrap_or("");
+    let current = forge
+        .fetch_pr(repo, pr)
+        .await
+        .map_err(crate::redacted_gh_error("rechecking carried Ready"))?;
+    if current.state != "open" || current.merged {
+        return Ok(CarriedOutcome::Done);
+    }
+    if !current.draft
+        && current.base == "main"
+        && current.head == head
+        && !planned_head.is_empty()
+        && head == planned_head
+    {
+        let live_main = forge
+            .main_head(repo)
+            .await
+            .map_err(crate::redacted_gh_error(
+                "reading main for merge-only Ready",
+            ))?;
+        if !planned_main.is_empty()
+            && live_main == planned_main
+            && matches!(
+                same_patch_carry_for_routing(forge, s, bus, repo, pr, head, &live_main).await?,
+                crate::gate::MergeCarry::SamePatchPassed
+            )
+        {
+            let line = if record {
+                record_merge_review_carried(bus, lease, s, item, repo, pr, head).await?
+            } else {
+                String::new()
+            };
+            return Ok(CarriedOutcome::Carried(line));
+        }
+    }
+    Ok(CarriedOutcome::KeepWaiting)
+}
+
 async fn record_merge_review_carried(
     bus: &Bus,
     lease: &LandLock,
@@ -3017,34 +3128,29 @@ async fn execute<G: Gh>(
             head: planned_head,
             main: planned_main,
         } => {
-            let current = crate::gate::fetch_pr(gh, s, repo, *pr)
-                .await
-                .map_err(crate::redacted_gh_error("rechecking carried Ready"))?;
-            if current.state != "open" || current.merged {
-                return Ok(ExecOutcome::done(None, None));
-            }
-            if !current.draft
-                && current.base == "main"
-                && current.head == head
-                && !planned_head.is_empty()
-                && head == *planned_head
+            let forge = forge::for_repo(gh, s, repo)?;
+            match confirm_and_record_merge_carried(
+                &forge,
+                s,
+                bus,
+                lease,
+                item,
+                repo,
+                *pr,
+                planned_head,
+                planned_main,
+                true,
+            )
+            .await?
             {
-                let live_main = merge_review_main(gh, s, repo).await?;
-                if !planned_main.is_empty() && live_main == *planned_main {
-                    let forge = forge::for_repo(gh, s, repo)?;
-                    if matches!(
-                        same_patch_carry_for_routing(&forge, s, bus, repo, *pr, head, &live_main,)
-                            .await?,
-                        crate::gate::MergeCarry::SamePatchPassed
-                    ) {
-                        let line =
-                            record_merge_review_carried(bus, lease, s, item, repo, *pr, head)
-                                .await?;
-                        return Ok(ExecOutcome::MergeCarried(repo.to_owned(), *pr, line));
-                    }
+                CarriedOutcome::Done => return Ok(ExecOutcome::done(None, None)),
+                CarriedOutcome::Carried(line) => {
+                    return Ok(ExecOutcome::MergeCarried(repo.to_owned(), *pr, line));
+                }
+                CarriedOutcome::KeepWaiting => {
+                    return Ok(ExecOutcome::MergeWait(repo.to_owned(), *pr));
                 }
             }
-            return Ok(ExecOutcome::MergeWait(repo.to_owned(), *pr));
         }
         Action::Sendback {
             pr,

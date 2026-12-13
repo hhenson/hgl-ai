@@ -518,6 +518,7 @@ async fn deferred_checked_merge_only_ready_resumes_precheck_when_trial_e_fails()
     {
         let gate = f.settings.gates.entry("alpha".into()).or_default();
         gate.train = false;
+        gate.at_ready = true;
         gate.verdicts = vec!["linux".into()];
         gate.carry_same_patch = true;
     }
@@ -564,7 +565,7 @@ async fn deferred_checked_merge_only_ready_resumes_precheck_when_trial_e_fails()
         body,
     );
     ready_note.repo = Some("alpha".into());
-    ready_note.issue = 980;
+    ready_note.issue = 7;
     ready_note.head = Some(head.clone());
     let seq = f.bus.send(&ready_note).await.unwrap().seq;
 

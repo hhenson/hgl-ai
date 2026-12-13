@@ -830,15 +830,42 @@ impl<G: Gh> Job<'_, G> {
             merge_wait.insert(seq, (planned_repo.clone(), pr));
             return Ok(true);
         }
-        if let Action::MergeReviewCarried { pr: planned, .. } = &action {
+        if let Action::MergeReviewCarried {
+            pr: planned,
+            head: planned_head,
+            main: planned_main,
+        } = &action
+        {
             if *planned != pr {
                 return self
                     .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
                     .await;
             }
-            *digest = Some(record_merge_review_carried(bus, lease, s, item, repo, pr, head).await?);
-            merge_wait.insert(seq, (repo.to_owned(), pr));
-            merge_carried.insert(seq);
+            let forge = crate::forge::for_repo(self.gh, s, repo)?;
+            match super::confirm_and_record_merge_carried(
+                &forge,
+                s,
+                bus,
+                lease,
+                item,
+                repo,
+                pr,
+                planned_head,
+                planned_main,
+                true,
+            )
+            .await?
+            {
+                super::CarriedOutcome::Done => return Ok(true),
+                super::CarriedOutcome::Carried(line) => {
+                    *digest = Some(line);
+                    merge_wait.insert(seq, (repo.to_owned(), pr));
+                    merge_carried.insert(seq);
+                }
+                super::CarriedOutcome::KeepWaiting => {
+                    merge_wait.insert(seq, (repo.to_owned(), pr));
+                }
+            }
             return Ok(true);
         }
         if let Action::MergeReview { pr: planned, .. } = &action {

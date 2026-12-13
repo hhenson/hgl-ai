@@ -731,10 +731,16 @@ async fn trial_e_defers_and_skips_merge_only_review_until_proof_or_build_fails()
         );
 
         // Simulate a failure between planning and delivery (PC-10), then restart.
+        let comment_calls = fx
+            .api
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == Method::Get && c.path.ends_with("/issues/7/comments"))
+            .count();
         fx.api.on(
             Method::Get,
             "issues/7/comments",
-            1,
+            comment_calls + 1,
             Hook::Fail(Reply::new(502, "interrupted")),
         );
         assert!(route(&fx, &bus, &infos(&s, &head)).await.is_err());
@@ -1467,6 +1473,361 @@ async fn trial_e_routing_followups_from_round_1_review() {
             reviews[0].note.body.contains("#discussion_r9102"),
             "blocking bot thread URL must be surfaced: {}",
             reviews[0].note.body
+        );
+    })
+    .await;
+}
+
+/// Round-2 P2/P3 Trial E follow-ups (`hgl-ai#1957`):
+/// - exhausted `coord.atready` cursor + deleted claim falls back to review (finding 1),
+/// - tiered pool checks linked-issue `risk-high` before Trial E defers or carries (finding 3),
+/// - parked / fresh carried paths recheck live PR state before recording carry (finding 4).
+#[tokio::test]
+async fn trial_e_routing_followups_from_round_2_review() {
+    use crate::testutil::forgejo::git::Repos;
+
+    let original: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+    let build_env = async |hub: &Hub, tiered: bool| {
+        let repos = std::sync::Arc::new(Repos::new());
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(repos.work.join("code"), &original).unwrap();
+        git(&repos.work, &["add", "code"]);
+        git(&repos.work, &["commit", "-qm", "code"]);
+        let base = git(&repos.work, &["rev-parse", "HEAD"]);
+
+        git(&repos.work, &["checkout", "-qb", "pr-e", &base]);
+        std::fs::write(repos.work.join("code"), original.replace("line 10", "pr")).unwrap();
+        git(&repos.work, &["commit", "-qam", "pr"]);
+        let reviewed = git(&repos.work, &["rev-parse", "HEAD"]);
+
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(repos.work.join("code"), original.replace("line 30", "main")).unwrap();
+        git(&repos.work, &["commit", "-qam", "main"]);
+        let main = git(&repos.work, &["rev-parse", "HEAD"]);
+
+        git(&repos.work, &["switch", "pr-e"]);
+        git(&repos.work, &["merge", "--no-edit", "main"]);
+        let head = git(&repos.work, &["rev-parse", "HEAD"]);
+        let tree = git(&repos.work, &["rev-parse", &format!("{head}^{{tree}}")]);
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                "-f",
+                repos.forge.to_str().unwrap(),
+                "main:refs/heads/main",
+                &format!("{head}:refs/pull/7/head"),
+            ],
+        );
+        let http = super::git_http::GitHttp::start(repos.forge.clone()).await;
+
+        let bus = self::bus(hub).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        let r1 = Seat::new("r1").unwrap();
+        let r2 = Seat::new("r2").unwrap();
+        s.review_pools.insert(
+            "alpha".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![r1.clone()],
+                tier3: tiered.then(|| vec![r2.clone()]),
+                ..Default::default()
+            },
+        );
+        {
+            let gate = s.gates.entry("alpha".into()).or_default();
+            gate.train = false;
+            gate.at_ready = true;
+            gate.verdicts = vec!["linux".into()];
+            gate.carry_same_patch = true;
+            if tiered {
+                gate.tier3_paths = Some(vec!["sensitive/".into()]);
+            }
+        }
+        register_pr_author(&bus, "alpha").await;
+        crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+            .await
+            .unwrap();
+        bus.host_put(&HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
+            host: "test".into(),
+            seats: vec![
+                SeatRecord {
+                    profile: None,
+                    seat: r1.clone(),
+                    role: Role::Reviewer,
+                    runtime: Runtime::Agy,
+                    family: Family::Claude,
+                    model: "claude-test".into(),
+                    effort: None,
+                    turn: None,
+                    held: None,
+                    activity: None,
+                },
+                SeatRecord {
+                    profile: None,
+                    seat: r2.clone(),
+                    role: Role::Reviewer,
+                    runtime: Runtime::Agy,
+                    family: Family::Gemini,
+                    model: "gemini-test".into(),
+                    effort: None,
+                    turn: None,
+                    held: None,
+                    activity: None,
+                },
+            ],
+            memcap_gb: 64,
+            work_root_free_gb: 200,
+            min_free_gb: None,
+            free_measured: false,
+            updated_at: utc_now_stamp(),
+            bridge: None,
+            accounts_capable: false,
+            seat_builds: None,
+        })
+        .await
+        .unwrap();
+        let review = Note::new(s.controller.clone(), r1.clone(), Kind::Review, "Review");
+        bus.send(&on_pr(review, &reviewed)).await.unwrap();
+        let receipt = Note::new(
+            r1.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            fixture("receipt.json").replace(HEAD, &reviewed),
+        );
+        bus.send(&on_pr(receipt, &reviewed)).await.unwrap();
+        let (_, rev) =
+            hgl_ai_build::store::recipe_put(&bus, &GATE_RECIPE.replace("demo", "alpha"), None)
+                .await
+                .unwrap();
+
+        let mut fx = super::forgejo::gate(&s, "alpha");
+        fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url = http.url.clone();
+        let s = fx.s.clone();
+        fx.api.set(|r| {
+            r.local = Some(repos.clone());
+            r.main = main.clone();
+            let pr = r.pull(7, &head);
+            pr.branch = Some("codex/980-format-patterns".into());
+            pr.base = Some(main.clone());
+            pr.files = vec![
+                json!({"filename": "code", "status": "changed", "additions": 1, "deletions": 1}),
+            ];
+            r.issue(7).comments.clear();
+            r.issue(7).comments.push(json!({
+                "id": 7,
+                "body": ready(&s, "w1", &head).body,
+                "user": {"login": s.note_authors[0]},
+                "created_at": "2026-11-30T18:00:00Z"
+            }));
+            r.set_labels(980, &[]);
+        });
+        let seq = bus.send(&ready(&s, "w1", &head)).await.unwrap().seq;
+        (bus, fx, s, repos, http, r1, main, head, tree, rev, seq)
+    };
+
+    // 1. Exhausted `coord.atready` cursor + deleted claim cannot park after main advances.
+    Box::pin(async {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, repos, _http, r1, main, head, tree, rev, seq) =
+            build_env(&hub, false).await;
+
+        // Unread eligible Ready -> can_schedule is true.
+        assert!(
+            crate::builds::at_ready::can_schedule(&bus, &s, "alpha", 7, &head)
+                .await
+                .unwrap()
+        );
+        // Resumable claim (!asked) -> can_schedule is true even if cursor already passed Ready.
+        bus.state_put(
+            crate::builds::at_ready::KEY,
+            &json!({
+                "cursor": seq + 1,
+                "prs": {
+                    "alpha#7": {
+                        "head": head,
+                        "author": "w1",
+                        "at": utc_now_stamp(),
+                        "asked": false
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            crate::builds::at_ready::can_schedule(&bus, &s, "alpha", 7, &head)
+                .await
+                .unwrap()
+        );
+
+        // Settled original tree and deleted claim with cursor past Ready, then main advances.
+        bus.state_put(
+            &hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev),
+            &format!("{head} {main} pass b-1 linux-1 r{rev} tree={tree}"),
+        )
+        .await
+        .unwrap();
+        bus.state_put(
+            crate::builds::at_ready::KEY,
+            &json!({"cursor": seq + 1, "prs": {}}).to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !crate::builds::at_ready::can_schedule(&bus, &s, "alpha", 7, &head)
+                .await
+                .unwrap(),
+            "exhausted Ready and cleared claim must not report schedulable"
+        );
+
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(repos.work.join("other"), "harmless\n").unwrap();
+        git(&repos.work, &["add", "other"]);
+        git(&repos.work, &["commit", "-qm", "harmless"]);
+        let harmless_main = git(&repos.work, &["rev-parse", "HEAD"]);
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                "-f",
+                repos.forge.to_str().unwrap(),
+                "main:refs/heads/main",
+            ],
+        );
+        fx.api.set(|r| {
+            r.main = harmless_main.clone();
+        });
+
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        let reviews = bus
+            .read_page(std::slice::from_ref(&r1), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            reviews.len(),
+            1,
+            "exhausted at_ready Ready with missing verdict on new main must fall back to review"
+        );
+    })
+    .await;
+
+    // 3. Tiered pool checks linked-issue `risk-high` before Trial E defers or records carry.
+    Box::pin(async {
+        for pass_verdict in [false, true] {
+            let Some(hub) = hub() else { return };
+            let (bus, fx, s, repos, _http, _r1, _main, head, _tree, rev, seq) =
+                build_env(&hub, true).await;
+
+            // Harmless advance makes `merge_chain` return None on this tiered pool.
+            git(&repos.work, &["switch", "main"]);
+            std::fs::write(repos.work.join("other"), "harmless\n").unwrap();
+            git(&repos.work, &["add", "other"]);
+            git(&repos.work, &["commit", "-qm", "harmless"]);
+            let harmless_main = git(&repos.work, &["rev-parse", "HEAD"]);
+            git(
+                &repos.work,
+                &[
+                    "push",
+                    "-q",
+                    "-f",
+                    repos.forge.to_str().unwrap(),
+                    "main:refs/heads/main",
+                ],
+            );
+            if pass_verdict {
+                let new_tree = {
+                    let dir = tempfile::tempdir().unwrap();
+                    let d = dir.path();
+                    git(d, &["clone", "-q", repos.forge.to_str().unwrap(), "."]);
+                    git(d, &["merge-tree", "--write-tree", &harmless_main, &head])
+                };
+                bus.state_put(
+                    &hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &harmless_main, rev),
+                    &format!("{head} {harmless_main} pass b-1 linux-1 r{rev} tree={new_tree}"),
+                )
+                .await
+                .unwrap();
+            }
+            fx.api.set(|r| {
+                r.main = harmless_main.clone();
+                // PR #7 itself has no risk-high label; linked task #980 carries `risk-high`.
+                r.set_labels(980, &["risk-high"]);
+            });
+
+            route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+            assert_eq!(
+                bus.routing_last(seq).await.unwrap().unwrap().rule,
+                "ready-risk-high",
+                "linked-issue risk-high must hand off to controller instead of Trial E (pass={pass_verdict})"
+            );
+            let forwarded = bus
+                .read_page(std::slice::from_ref(&s.controller), seq, 20)
+                .await
+                .unwrap()
+                .0;
+            assert!(
+                forwarded.iter().any(|item| item.note.kind == Kind::Ready),
+                "controller must receive forwarded Ready on linked-issue risk-high"
+            );
+        }
+    })
+    .await;
+
+    // 4. Fresh and parked carried checks reuse live PR/main validation and never record
+    // carry when PR becomes draft or retargets after the open-PR snapshot.
+    Box::pin(async {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, _repos, _http, _r1, main, head, tree, rev, seq) =
+            build_env(&hub, false).await;
+        bus.state_put(
+            &hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev),
+            &format!("{head} {main} pass b-1 linux-1 r{rev} tree={tree}"),
+        )
+        .await
+        .unwrap();
+
+        // Snapshot shows open non-draft PR on main, while live PR turned draft -> fresh execute
+        // parks it and same-round recheck must NOT record carry.
+        fx.api.set(|r| {
+            r.pulls.get_mut(&7).unwrap().draft = true;
+        });
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert!(
+            bus.routing_last(seq).await.unwrap().is_none(),
+            "draft PR must not record carry either in execute or same-round recheck"
+        );
+
+        // Retargeted PR with stale snapshot must also stay parked without recording carry.
+        fx.api.set(|r| {
+            r.pulls.get_mut(&7).unwrap().draft = false;
+        });
+        let pull_calls = fx
+            .api
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == Method::Get && c.path.ends_with("/pulls/7"))
+            .count();
+        fx.api.edit_reply("pulls/7", pull_calls + 2, |v| {
+            v["base"]["ref"] = json!("release");
+        });
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert!(
+            bus.routing_last(seq).await.unwrap().is_none(),
+            "retargeted PR must not record carry on recheck"
+        );
+
+        // Once PR is non-draft on main, recheck records carry once cleanly.
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert_eq!(
+            bus.routing_last(seq).await.unwrap().unwrap().rule,
+            "ready-merge-only-carried"
         );
     })
     .await;
