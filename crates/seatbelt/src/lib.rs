@@ -527,6 +527,18 @@ pub fn source_launch(run_dir: &Path, network: bool) -> io::Result<Launch> {
     )
 }
 
+/// An SDK installer compiles under the source profile. Only first creation
+/// of its dependency prefix needs HTTPS and DNS.
+pub fn sdk_launch(stage: &Path, create: bool) -> io::Result<Launch> {
+    let mut launch = source_launch(stage, create)?;
+    launch.sdk_tools(
+        &service_home()?,
+        &darwin_dir("DARWIN_USER_TEMP_DIR")?,
+        create,
+    )?;
+    Ok(launch)
+}
+
 fn source_network(network: bool) -> Network {
     if network {
         Network::Fetch
@@ -823,16 +835,7 @@ impl Launch {
             launch.params.push((key.into(), path.into_os_string()));
         }
         if mode == Mode::SingleUser {
-            launch
-                .params
-                .push(("USER_DARWIN_TMP".into(), real_tmp.clone().into_os_string()));
-            let real = real_tmp;
-            let utf8 = real
-                .to_str()
-                .ok_or_else(|| io::Error::other("non-UTF8 Darwin temp path"))?;
-            launch
-                .params
-                .push(("USER_DARWIN_TMP_RE".into(), escape_ere(utf8).into()));
+            launch.clang_temp(&real_tmp)?;
         }
         if role == Role::Fetch {
             // The checkout's .git entries, at any depth: never read by a fetch.
@@ -872,6 +875,29 @@ impl Launch {
         launch.set_env("TMPDIR", &tmp);
         launch.set_env("CLAUDE_CODE_TMPDIR", &tmp);
         Ok(launch)
+    }
+
+    fn clang_temp(&mut self, real_tmp: &Path) -> io::Result<()> {
+        let utf8 = real_tmp
+            .to_str()
+            .ok_or_else(|| io::Error::other("non-UTF8 Darwin temp path"))?;
+        self.params.push(("USER_DARWIN_TMP".into(), utf8.into()));
+        self.params
+            .push(("USER_DARWIN_TMP_RE".into(), escape_ere(utf8).into()));
+        self.profile.push_str(part!("clang-temp"));
+        Ok(())
+    }
+
+    fn sdk_tools(&mut self, home: &Path, real_tmp: &Path, create: bool) -> io::Result<()> {
+        // PR steps can write the account's Darwin temp tree. Even later
+        // grants must leave the installer only xcrun's directory metadata.
+        self.params.push(("SDK_DARWIN_TMP".into(), real_tmp.into()));
+        self.final_rules.push_str(part!("sdk-compiler"));
+        let mamba = home.join(".local/bin/micromamba");
+        if create && mamba.is_file() {
+            self.grant_program(&mamba)?;
+        }
+        Ok(())
     }
 
     /// Keep this launch's scratch when it is dropped: its run directory is removed as a
@@ -1995,7 +2021,150 @@ mod tests {
             assert_eq!(text.contains(part!("net-fetch")), network);
             assert_eq!(text.contains(part!("net-none")), !network);
             assert!(!text.contains(part!("net-local")));
+            assert!(!text.contains(part!("clang-temp")));
+            assert!(!text.contains(part!("sdk-compiler")));
         }
+    }
+
+    #[test]
+    fn sdk_compilation_excludes_step_scratch_and_resolves_local_micromamba() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let stage = root.join("stage");
+        let job = root.join("job");
+        let home = root.join("service");
+        let bin = root.join("tools");
+        let darwin = root.join("temp.dir");
+        let cache = root.join("cache");
+        for dir in [&stage, &job, &bin, &darwin, &cache, &home.join(".local")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&bin, home.join(".local/bin")).unwrap();
+        let mamba = bin.join("micromamba");
+        fs::write(&mamba, "#!/bin/sh\nexit 0\n").unwrap();
+        let step = Launch::prepare(
+            Role::BuilderStep,
+            Network::None,
+            Mode::MultiUser,
+            &job,
+            &cache,
+            &job,
+            None,
+            &darwin,
+            &cache,
+        )
+        .unwrap();
+        assert!(step.profile.contains(part!("common")));
+        assert!(
+            step.params
+                .iter()
+                .any(|(k, v)| k == "DARWIN_TMP" && Path::new(v) == darwin)
+        );
+        for (_, path) in &step.params {
+            assert!(!stage.starts_with(path));
+        }
+        for create in [false, true] {
+            let mut launch = Launch::prepare(
+                Role::Fetch,
+                source_network(create),
+                Mode::MultiUser,
+                &stage,
+                &stage,
+                &stage,
+                None,
+                &darwin,
+                &cache,
+            )
+            .unwrap();
+            launch.sdk_tools(&home, &darwin, create).unwrap();
+            assert!(!launch.profile.contains(part!("clang-temp")));
+            assert!(launch.final_rules.ends_with(part!("sdk-compiler")));
+            assert!(
+                launch
+                    .params
+                    .iter()
+                    .any(|(k, v)| k == "SDK_DARWIN_TMP" && Path::new(v) == darwin)
+            );
+            for (k, v) in &launch.params {
+                if matches!(k.as_str(), "WORK" | "CACHE" | "TMP" | "DARWIN_TMP") {
+                    assert!(Path::new(v).starts_with(&stage));
+                }
+            }
+            assert!(launch.profile.contains(part!("fetch-base")));
+            assert!(!launch.profile.contains(part!("common")));
+            assert_eq!(launch.final_rules.contains(part!("net-fetch")), create);
+            assert_eq!(launch.final_rules.contains(part!("net-none")), !create);
+            #[cfg(feature = "integration-tests")]
+            if needs_profile(false).unwrap() && console_owner().unwrap().is_none() {
+                check_sdk_access(&step, &launch, &stage, &darwin, &home, create);
+            }
+            let mut grants = launch.params.iter().filter(|(k, _)| k.starts_with("ROOT"));
+            if !create {
+                assert!(grants.next().is_none());
+                continue;
+            }
+            let (key, path) = grants.next().unwrap();
+            assert_eq!(Path::new(path), mamba);
+            assert!(grants.next().is_none());
+            assert!(
+                launch
+                    .profile
+                    .contains(&format!(r#"(allow file-read* (subpath (param "{key}")))"#))
+            );
+            assert!(launch.params.iter().any(|(k, v)| k.starts_with("ALIAS")
+                && Path::new(v) == home.join(".local/bin/micromamba")));
+        }
+    }
+
+    /// A dedicated Mac can apply both profiles. A seat or builder step
+    /// already inside Seatbelt cannot apply a second profile.
+    #[cfg(feature = "integration-tests")]
+    fn check_sdk_access(
+        step: &Launch,
+        sdk: &Launch,
+        stage: &Path,
+        darwin: &Path,
+        home: &Path,
+        create: bool,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = home.join(".local/bin");
+        fs::set_permissions(bin.join("micromamba"), fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |launch: &Launch, script: &str| {
+            let result = launch
+                .command("/bin/sh")
+                .unwrap()
+                .args(["-eu", "-c", script, "check"])
+                .arg(stage)
+                .arg(darwin)
+                .arg(&bin)
+                .arg(if create { "cold" } else { "warm" })
+                .current_dir(stage.parent().unwrap())
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        run(
+            step,
+            r#"
+            echo step > "$2/check-aaaaaa.o"
+            if (echo step > "$1/check.o"); then exit 1; fi
+        "#,
+        );
+        run(
+            sdk,
+            r#"
+            echo sdk > "$1/check.o"
+            if /bin/cat "$2/check-aaaaaa.o"; then exit 1; fi
+            if (echo sdk > "$2/check-aaaaaa.o"); then exit 1; fi
+            if /bin/mkdir "$2/thinlto-aaaaaa"; then exit 1; fi
+            if [ "$4" = cold ]; then PATH="$3" micromamba; fi
+        "#,
+        );
     }
 
     /// hgl-ai#863 review: a tree of any depth is removed, with its links not followed

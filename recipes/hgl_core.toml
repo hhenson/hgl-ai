@@ -12,17 +12,23 @@
 # cached under the older name is never reused.
 # The compiler step caches the built hgl binary, HGRAPH_TAG, and
 # unsupported_cases.toml by pinned SHA under $XDG_CACHE_HOME/hgl-ai/hgl_core
-# (with flock) and verifies the matching hgraph SDK under $HGL_SDK_HGRAPH_SDKS.
+# (with flock) and verifies the matching SDK under $HGL_SDK_HGRAPH_SDKS.
 # Doc-only changes to spec/ run only rule-heads; changes to READMEs or
 # explanations/ skip all steps.
 repo = "hgl_core"
-env = { CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+env = { HGL_HGRAPH_REPO = "hgraph", HGL_HGRAPH_TAG_FILE = "compiler:HGRAPH_TAG", HGL_HGRAPH_SCRIPTS_TREE = "9e74478be20b6544d39e3e9b0aa1101da02a8160", CARGO_TERM_COLOR = "never", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 
 # Linux steps may overlap once their dependencies pass.
 # Caps round up twice the measured peak, with a 2 GiB floor for small checks.
 # Each step has its own cargo_group, so that none waits on the
 # default group; only `compiler` uses Cargo, in a target of its own. The
 # steps after it read its env file and need it.
+
+# Only fetched when provisioning a missing SDK.
+[[source]]
+name = "date"
+url = "https://codeload.github.com/HowardHinnant/date/tar.gz/refs/tags/v3.0.4"
+sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 
 [[git]]
 name = "compiler"
@@ -124,7 +130,7 @@ if [ ! -f "$t/.complete" ]; then
   rm -rf "$src" "$HGL_AI_BUILD_DIR/hgl-compiler-target"
   touch "$t/.complete"
 fi
-tag=$(cat -- "$t/HGRAPH_TAG")
+tag=${HGL_AI_HGRAPH_TAG:-$(cat -- "$t/HGRAPH_TAG")}
 sdk="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$tag"
 [ -f "$sdk/hgl-sdk.txt" ] || { echo "no hgraph SDK $tag under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }
 {

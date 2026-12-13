@@ -54,8 +54,20 @@ pub struct Meta {
     pub queued_ms: Option<u64>,
 }
 
+/// Only the service's active recipe lookup can authorize a cache writer.
+#[derive(Debug, Clone, Default)]
+pub enum SdkAuthority {
+    #[default]
+    ReadOnly,
+    /// The job itself uses the current active revision.
+    Current,
+    /// A review or historical job has a separate active recipe.
+    Active(Box<Recipe>),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub sdk_authority: SdkAuthority,
     /// Resource policy supplied by a native builder lane.
     pub admission: Option<BuildAdmission>,
     /// Only these steps.
@@ -80,8 +92,25 @@ pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<S
     recipe
         .git_dependencies
         .iter()
-        .map(|d| (d.repo.clone(), resolve(&d.repo)))
+        .map(|d| d.repo.as_str())
+        .chain(recipe.hgraph_repo())
+        .map(|repo| (repo.to_owned(), resolve(repo)))
         .collect()
+}
+
+pub(crate) fn needs_hgraph(step: &crate::Step) -> bool {
+    step.needs.iter().any(|n| n == "sdk:hgraph-sdks")
+}
+
+pub(crate) const SDK_BUILD: std::time::Duration = std::time::Duration::from_secs(3600);
+pub(crate) const SDK_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
+
+pub(crate) fn plan_budget(plan: &[&crate::Step]) -> std::time::Duration {
+    let mut limit = plan.iter().map(|s| s.time_limit()).sum();
+    if plan.iter().any(|s| needs_hgraph(s)) {
+        limit += SDK_WAIT + SDK_BUILD;
+    }
+    limit
 }
 
 /// A summary with no steps yet.
@@ -134,6 +163,15 @@ pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
     s.reason = Some(reason.into());
     s.ended_at = Some(utc_now_stamp());
     s
+}
+
+pub(crate) fn sdk_not_run(s: Summary, why: String) -> Summary {
+    // Admission reports count the exact host OOM reason, including during preparation.
+    if why == hgl_ai_proto::build::HOST_OOM {
+        not_run(s, why)
+    } else {
+        not_run(s, format!("sdk:hgraph-sdks: {why}"))
+    }
 }
 
 /// Only after the executor has reaped its workers. An earlier failure
@@ -607,6 +645,10 @@ fn drive_at_width<const WIDTH: usize>(
         })
         .cloned()
         .collect();
+    let needs_sdk = meta.builder_job
+        && planned
+            .iter()
+            .any(|(step, p)| !p.is_skipped() && needs_hgraph(step));
     let mut mirrors = BTreeMap::new();
     for dep in &recipe.git_dependencies {
         if cancel.is_cancelled()
@@ -643,9 +685,30 @@ fn drive_at_width<const WIDTH: usize>(
             }
         }
     }
+    let mut selected_sdk = None;
+    if needs_sdk && !cancel.is_cancelled() {
+        match exec.provision_hgraph_sdk(
+            ws,
+            recipe,
+            opts,
+            mirrors.get("HGL_AI_GIT_COMPILER").map(String::as_str),
+            cancel,
+        ) {
+            Ok(selected) => selected_sdk = selected,
+            Err(_) if cancel.is_cancelled() => {}
+            Err(why) => {
+                return Driven {
+                    summary: sdk_not_run(s, why),
+                    unreachable: false,
+                };
+            }
+        }
+    }
+    // A stop must reach the scheduler, which records the unfinished steps for requeue.
     if runs_a_step && !cancel.is_cancelled() {
         match exec.fetch_dependencies(ws, opts.cargo.as_ref(), &sources, log_dir, cancel) {
             Ok(staged) => build_env.extend(staged),
+            Err(_) if cancel.is_cancelled() => {}
             Err(why) => {
                 return Driven {
                     summary: not_run(s, format!("dependency fetch: {why}")),
@@ -663,6 +726,7 @@ fn drive_at_width<const WIDTH: usize>(
                     &log_dir.join(format!("fetch-git-{}", dep.name)),
                     cancel,
                 )
+                && !cancel.is_cancelled()
             {
                 return Driven {
                     summary: not_run(s, format!("Git dependency {}: {why}", dep.name)),
@@ -711,6 +775,7 @@ fn drive_at_width<const WIDTH: usize>(
     };
     let context = StepContext {
         started,
+        selected_sdk,
         exec,
         ws,
         build_stop: cancel,
@@ -728,6 +793,11 @@ fn drive_at_width<const WIDTH: usize>(
 
 #[cfg(test)]
 mod scripted;
+
+#[cfg(test)]
+fn compiler_recipe() -> Recipe {
+    Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap()
+}
 
 #[cfg(test)]
 mod tests {

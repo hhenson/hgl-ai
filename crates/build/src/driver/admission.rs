@@ -99,6 +99,7 @@ pub(crate) struct Host {
     records: Option<crate::exec::record::Records>,
     pub(crate) fence: std::sync::OnceLock<String>,
     session_jobs: Option<usize>,
+    sdk_jobs: usize,
     margin: u32,
     backfill: Duration,
     rss: fn(&str) -> Option<u64>,
@@ -141,7 +142,8 @@ impl Host {
         }
         let cores = std::thread::available_parallelism()?.get();
         let cpu = Mutex::new(CpuWindow::default());
-        let session = (!cfg!(target_os = "linux")).then(|| cores_per_build(cores, cfg.concurrency));
+        let share = cores_per_build(cores, cfg.concurrency);
+        let session = (!cfg!(target_os = "linux")).then_some(share);
         let sample = move || {
             #[cfg(target_os = "macos")]
             if profiles {
@@ -181,6 +183,7 @@ impl Host {
             host.records = Some(records);
         }
         host.session_jobs = session;
+        host.sdk_jobs = share.min(4);
         host.margin = cfg.step_peak_margin_percent.unwrap_or(10);
         host.backfill = Duration::from_secs(cfg.step_backfill_seconds.unwrap_or(120).into());
         if session.is_none() {
@@ -234,6 +237,7 @@ impl Host {
             records: None,
             fence: Default::default(),
             session_jobs: None,
+            sdk_jobs: 4,
             margin: 10,
             backfill: Duration::from_secs(120),
             rss: hgl_ai_cap::container::step_rss,
@@ -406,6 +410,46 @@ impl std::fmt::Debug for BuildAdmission {
 }
 
 impl BuildAdmission {
+    /// A preparation command runs alone, before the scheduler starts the plan.
+    pub(crate) fn provision(
+        &self,
+        bytes: u64,
+        wait: &crate::exec::ResourceWait,
+    ) -> Result<(Permit, usize, bool), String> {
+        if bytes > self.host.total {
+            return Err("SDK provisioning exceeds the builder memory pool".into());
+        }
+        let wake = wait.wake();
+        let client = self.client(move || {
+            let _ = wake.try_send(());
+        });
+        loop {
+            wait.check()?;
+            // The installer has its own client and holds its entire cap until exit.
+            let permit = client.request(
+                &mut self.host.state.lock().unwrap(),
+                0,
+                bytes,
+                monotonic,
+                true,
+                |free| {
+                    (
+                        self.host
+                            .session_jobs
+                            .unwrap_or(free.cores)
+                            .clamp(1, self.host.sdk_jobs),
+                        bytes,
+                    )
+                },
+            );
+            if let Some(permit) = permit {
+                let jobs = permit.jobs;
+                return Ok((permit, jobs, self.host.allows_slices));
+            }
+            wait.again()?;
+        }
+    }
+
     pub(super) fn client(&self, wake: impl Fn() + Send + Sync + 'static) -> Client {
         let mut state = self.host.state.lock().unwrap();
         let id = state.next_id;
@@ -742,7 +786,7 @@ impl Drop for Client {
     }
 }
 
-pub(super) struct Permit {
+pub(crate) struct Permit {
     host: Arc<Host>,
     id: u64,
     pub jobs: usize,
@@ -1049,6 +1093,27 @@ mod tests {
         .unwrap()
         .steps
         .remove(0)
+    }
+
+    #[test]
+    fn sdk_preparation_holds_a_step_permit_and_observes_cancellation() {
+        let mut host = Host::new(100, 6, true);
+        Arc::get_mut(&mut host).unwrap().sdk_jobs = cores_per_build(6, 2);
+        let policy = host.build();
+        let cancel = crate::exec::Cancel::default();
+        let wait = crate::exec::ResourceWait::new(&cancel);
+        let (permit, jobs, slices) = policy.provision(70, &wait).unwrap();
+        assert_eq!(jobs, 3);
+        assert!(slices);
+        let client = policy.client(|| {});
+        assert!(client.take(40, false).is_none());
+        cancel.cancel();
+        assert_eq!(
+            policy.provision(40, &wait).err().as_deref(),
+            Some("stopped")
+        );
+        drop(permit);
+        assert!(client.take(40, false).is_some());
     }
 
     #[test]

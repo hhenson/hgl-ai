@@ -808,6 +808,8 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             toolchains: Default::default(),
             missing_toolchains: Default::default(),
             sdks: None,
+            hgraph_sdk_tags: None,
+            provisions: Default::default(),
             updated_at: "20261204T090000Z".into(),
             restarts: None,
             outgoing: None,

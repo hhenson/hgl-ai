@@ -400,6 +400,8 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         toolchains: Default::default(),
         missing_toolchains: Default::default(),
         sdks: None,
+        hgraph_sdk_tags: None,
+        provisions: Default::default(),
         updated_at: hgl_ai_proto::utc_now_stamp(),
         restarts: None,
         outgoing: None,

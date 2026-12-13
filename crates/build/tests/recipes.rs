@@ -36,6 +36,36 @@ fn hgraph() -> Recipe {
     Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
 
+#[test]
+fn sdk_consumers_pin_the_installer_and_offline_date_source() {
+    let release = hgraph();
+    let date = release.sources.iter().find(|s| s.name == "date").unwrap();
+    for text in [
+        include_str!("../../../recipes/hgl-compiler.toml"),
+        include_str!("../../../recipes/hgl_core.toml"),
+        include_str!("../../../recipes/hgl_std.toml"),
+    ] {
+        let recipe = Recipe::parse(text).unwrap();
+        assert_eq!(recipe.env["HGL_HGRAPH_REPO"], release.repo);
+        hgl_ai_proto::check_head(&recipe.env["HGL_HGRAPH_SCRIPTS_TREE"]).unwrap();
+        assert_eq!(
+            recipe.env["HGL_HGRAPH_TAG_FILE"],
+            if recipe.repo == "hgl-compiler" {
+                "HGRAPH_TAG"
+            } else {
+                "compiler:HGRAPH_TAG"
+            }
+        );
+        assert!(recipe.sources.contains(date));
+        assert!(
+            recipe
+                .git_dependencies
+                .iter()
+                .any(|dep| dep.name == "compiler" && dep.repo == "hgl-compiler")
+        );
+    }
+}
+
 /// hgl-ai#976: the plugin's gate is the four Gradle tasks on JDK 25. The recipe
 /// sets `JAVA_HOME` from the builder account's stable user-local install, so the
 /// builder needs no service environment or `[builder.sdk]` entry.
@@ -1233,7 +1263,7 @@ fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
     let p =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-compiler.toml");
     let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
-    let choose = r#"export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }"#;
+    let choose = r#"export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }"#;
     let mut seen = 0;
     for platform in [Platform::Linux, Platform::Macos] {
         for s in r.plan(platform, None).unwrap() {

@@ -417,6 +417,12 @@ impl Step {
 }
 
 impl Recipe {
+    /// Fleet repository whose release tags supply the SDK, resolved via the same
+    /// transport as the other Git inputs. Only the stored recipe selects it.
+    pub(crate) fn hgraph_repo(&self) -> Option<&str> {
+        self.env.get("HGL_HGRAPH_REPO").map(String::as_str)
+    }
+
     pub fn parse(text: &str) -> Result<Recipe, RecipeError> {
         let r: Recipe = toml::from_str(text).map_err(|e| RecipeError::Parse(e.to_string()))?;
         r.validate()?;
@@ -436,6 +442,12 @@ impl Recipe {
         }
         if self.steps.is_empty() {
             return bad("no steps".into());
+        }
+        if self
+            .hgraph_repo()
+            .is_some_and(|repo| hgl_ai_proto::build::check_repo(repo).is_err())
+        {
+            return bad("HGL_HGRAPH_REPO must name a fleet repository".into());
         }
         let mut vars = BTreeSet::new();
         for src in &self.sources {

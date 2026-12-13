@@ -12,6 +12,8 @@ use hgl_ai_cap::{CapSpec, Method};
 use hgl_ai_proto::build::Platform;
 use hgl_ai_tree::Git;
 
+mod hgraph_sdk;
+
 use super::launch::Launcher;
 use super::{
     ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, CargoPaths, Checkout, Executor, HostError, HostOps,
@@ -487,6 +489,25 @@ impl Local {
         ))
     }
 
+    /// As `hgl_ai_tree::Git` runs it: its program and environment, none of the
+    /// caller's repository variables, no prompt, the C locale.
+    fn git_command(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(&self.git.program);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .envs(self.git.env.iter().map(|(k, v)| (k, v)))
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C");
+        cmd
+    }
+
     fn capture_git(&self, cmd: &Command) -> std::io::Result<std::process::Output> {
         let roots = self.git_roots();
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
@@ -659,7 +680,25 @@ impl Local {
             Some(CargoPaths::Task { home }) => grant(home, true)?,
             None => {}
         }
-        for sdk in self.sdk.keys().filter_map(|k| self.sdk(k)) {
+        if let Some(cache) = hgraph_sdk::Cache::configured(self)
+            && let Some(inventory) = cache.inventory()
+        {
+            if cache.deps_ready() {
+                grant(&cache.deps, false)?;
+            }
+            for tag in inventory.keys() {
+                grant(&cache.sdk(tag), false)?;
+            }
+        }
+        for sdk in self
+            .sdk
+            .keys()
+            .filter(|key| {
+                key.as_str() != "hgraph-sdks"
+                    && (!self.sdk.contains_key("hgraph-sdks") || key.as_str() != "hgraph-deps")
+            })
+            .filter_map(|k| self.sdk(k))
+        {
             if Path::new(&sdk).try_exists()? {
                 grant(Path::new(&sdk), false)?;
             }
@@ -776,6 +815,17 @@ impl Local {
         super::fetch::prepare_shared(&paths, &mut runs, log_dir, &mut runner)?;
         let step_home = step_cargo_home(&roots.cache, cargo);
         super::fetch::link_step_cargo_home(&step_home, &layout.cargo)?;
+        self.profiled_sources(&layout, sources, log_dir, cancel)
+    }
+
+    fn profiled_sources(
+        &self,
+        layout: &hgl_ai_seatbelt::FetchLayout,
+        sources: &[crate::recipe::Source],
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut runs = super::fetch::LayoutRuns(layout);
         // Recipe sources (hgl-ai#636): each child under a fetch profile that grants
         // only its run directory, the download with network and the extraction without.
         let tools = super::source::Tools {
@@ -1028,6 +1078,13 @@ fn inherited_step(
 
 fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
     let mut cmd = Command::new("/bin/sh");
+    if ws.job.is_some() {
+        // An old service drop-in can pin a different release. Match the
+        // env -i launchers and accept only the job's explicit values.
+        cmd.env_remove("HGL_HGRAPH_SDK")
+            .env_remove("HGL_HGRAPH_DEPS")
+            .env_remove("HGL_AI_HGRAPH_TAG");
+    }
     cmd.arg("-c")
         .arg(&step.script)
         .current_dir(Path::new(&ws.src).join(&step.cwd))
@@ -1310,6 +1367,18 @@ impl Executor for Local {
     }
 
     fn sdk(&self, name: &str) -> Option<String> {
+        // A step must name the exact prefixes used for stamps and read grants,
+        // without traversing a configured alias outside its profile.
+        if matches!(name, "hgraph-sdks" | "hgraph-deps")
+            && let Some(cache) = hgraph_sdk::Cache::configured(self)
+        {
+            let path = if name == "hgraph-sdks" {
+                cache.root
+            } else {
+                cache.deps
+            };
+            return Some(path.display().to_string());
+        }
         self.sdk.get(name).map(|p| {
             hgl_ai_config::expand(p)
                 .map(|p| p.display().to_string())
@@ -1319,6 +1388,21 @@ impl Executor for Local {
 
     fn sdk_names(&self) -> Vec<String> {
         self.sdk.keys().cloned().collect()
+    }
+
+    fn hgraph_inventory(&self) -> Option<BTreeMap<String, String>> {
+        hgraph_sdk::Cache::configured(self)?.inventory()
+    }
+
+    fn provision_hgraph_sdk(
+        &self,
+        ws: &Workspace,
+        recipe: &crate::Recipe,
+        opts: &crate::driver::Options,
+        compiler: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Option<(String, String)>, String> {
+        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel)
     }
 
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
@@ -1333,21 +1417,7 @@ impl Executor for Local {
     }
 
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError> {
-        // As `hgl_ai_tree::Git` runs it: its program and environment, none of the
-        // caller's repository variables, no prompt, the C locale.
-        let mut cmd = Command::new(&self.git.program);
-        cmd.args(args)
-            .current_dir(cwd)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .envs(self.git.env.iter().map(|(k, v)| (k, v)))
-            .env_remove("GIT_AUTHOR_NAME")
-            .env_remove("GIT_AUTHOR_EMAIL")
-            .env_remove("GIT_COMMITTER_NAME")
-            .env_remove("GIT_COMMITTER_EMAIL")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("LC_ALL", "C");
+        let cmd = self.git_command(Path::new(cwd), args);
         let fail =
             |e: std::io::Error| HostError::Failed(format!("{}: {e}", self.git.program.display()));
         let o = self.capture_git(&cmd).map_err(fail)?;
@@ -1790,6 +1860,11 @@ cargo fetch --offline --locked --target "$host""#;
         // Every writable root of this generation is a directory of the lane's own before
         // anything is made in it (hgl-ai#778 r3 7180 F4).
         self.own_roots()?;
+        if let Some(cache) = hgraph_sdk::Cache::configured(self)
+            && let Err(e) = cache.startup()
+        {
+            tracing::warn!("preparing SDK inventory: {e}");
+        }
         // A new toolchain root gets its default before the lane takes a job.
         if let Some(default) = self.provision(cancel)? {
             tracing::info!(toolchain = %default, root = ?self.toolchain_dir(), "the lane's rustup home");
@@ -1860,6 +1935,7 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
         let mut p = Probe {
+            hgraph_sdk_tags: self.hgraph_inventory().map(|m| m.into_keys().collect()),
             free_gb: free_gb(&self.root),
             ..Probe::default()
         };
@@ -2664,6 +2740,46 @@ touch "$TMPDIR/proof""#
             })
             .unwrap();
         assert_eq!(grants, [(PathBuf::from(ws.build), true), (mirrors, false)]);
+    }
+
+    #[test]
+    fn builder_steps_drop_service_sdk_defaults_and_keep_explicit_paths() {
+        let ws = Workspace {
+            src: ".".into(),
+            build: "build".into(),
+            tmp: "scratch".into(),
+            job: Some("job".into()),
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let mut step = StepSpec {
+            name: "sdk".into(),
+            cwd: ".".into(),
+            script: "true".into(),
+            env: Vec::new(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+            macos_debug: false,
+            limit_slice: false,
+            track_profile: false,
+            slice: Default::default(),
+            scratch: None,
+            cargo: None,
+        };
+        for key in ["HGL_HGRAPH_SDK", "HGL_HGRAPH_DEPS", "HGL_AI_HGRAPH_TAG"] {
+            let cmd = direct_step(&ws, &step);
+            assert!(
+                cmd.get_envs()
+                    .any(|(name, value)| name == key && value.is_none())
+            );
+            step.env.push((key.to_owned(), "selected".into()));
+            let explicit = direct_step(&ws, &step);
+            assert!(explicit.get_envs().any(
+                |(name, value)| name == key && value == Some(std::ffi::OsStr::new("selected"))
+            ));
+        }
     }
 
     #[test]
