@@ -223,6 +223,19 @@ fn copy(cmd: &Command) -> Command {
     c
 }
 
+/// Read one byte past the limit to distinguish an exact fit from a truncated answer.
+fn small_output(reader: impl io::Read, limit: u64) -> io::Result<String> {
+    use io::Read as _;
+    let mut text = String::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(io::Error::other("Git output exceeded the byte limit"));
+    }
+    Ok(text)
+}
+
 impl Launch {
     pub fn limit_slice(&mut self, spec: &CapSpec) -> io::Result<()> {
         let Some(Container::Slice { name }) =
@@ -438,6 +451,33 @@ impl Launch {
             cancel,
             StepRun::default(),
         )
+    }
+
+    /// For small queries of job-controlled Git data. The child's cap does
+    /// not cover the builder's buffer. Bound stdout and discard diagnostics.
+    pub(super) fn capture_small_git(
+        self,
+        cmd: &Command,
+        limit: u64,
+        cancel: &Cancel,
+    ) -> io::Result<String> {
+        let (reader, writer) = io::pipe()?;
+        let output = std::thread::spawn(move || small_output(reader, limit));
+        let run = self.capped(
+            cmd,
+            CapSpec::new(CAPTURE_MEM).with_address_limit(false),
+            writer.into(),
+            Stdio::null(),
+            cancel,
+            StepRun::default(),
+        );
+        let text = output
+            .join()
+            .map_err(|_| io::Error::other("Git reader failed"))??;
+        if run.stopped || run.exit != Some(0) || run.limit.is_some() || run.error.is_some() {
+            return Err(io::Error::other("Git query failed"));
+        }
+        Ok(text)
     }
 
     /// Run `cmd` to its end with its stdout and stderr captured (Git).
@@ -718,6 +758,14 @@ fn children_cpu() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_limited_git_read_rejects_truncation_and_stops_at_the_extra_byte() {
+        assert_eq!(small_output(&b"1.2.3"[..], 5).unwrap(), "1.2.3");
+        let mut data = &b"1.2.3.extra"[..];
+        assert!(small_output(&mut data, 5).is_err());
+        assert_eq!(data, b"extra");
+    }
 
     /// The modules of the local executor and of the lane that drives it, each read for
     /// a child started, or a process signalled, other than through this launcher and its

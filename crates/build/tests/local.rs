@@ -1409,6 +1409,11 @@ printf 'tag=%s\ncommit=%s\narrow=off\ndependencies=%s\n' "$1" "$HGL_HGRAPH_COMMI
     fs::write(compiler.join(script), "exit 24").unwrap();
     fs::write(compiler.join("HGRAPH_TAG"), "1.2.5\n").unwrap();
     let review_pin = commit(&compiler);
+    fs::write(compiler.join("HGRAPH_TAG"), [b'1'; 67]).unwrap();
+    let oversized = commit(&compiler);
+    fs::remove_file(compiler.join("HGRAPH_TAG")).unwrap();
+    std::os::unix::fs::symlink("1.2.3", compiler.join("HGRAPH_TAG")).unwrap();
+    let linked = commit(&compiler);
     fs::write(hgraph.join("version"), "1.2.3\n").unwrap();
     let first = commit(&hgraph);
     git(&hgraph, &["tag", "-a", "1.2.3", "-m", "release"]);
@@ -1568,6 +1573,20 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
     review
         .env
         .insert("HGL_HGRAPH_TAG_FILE".into(), "compiler:HGRAPH_TAG".into());
+    // A symlink's text even names a warm SDK. Neither invalid entry may
+    // reach tag parsing or cache selection.
+    for (rev, id, reason) in [
+        (
+            oversized,
+            "oversized",
+            "reject:HGRAPH_TAG blob is too large",
+        ),
+        (linked, "linked", "reject:regular HGRAPH_TAG blob"),
+    ] {
+        let mut bad = review.clone();
+        bad.git_dependencies[0].rev = rev;
+        build(&bad, Active(Box::new(recipe.clone())), id, "sdk", reason);
+    }
     build(
         &review,
         Active(Box::new(recipe.clone())),

@@ -18,6 +18,7 @@ const MEM: u64 = 32 << 30;
 const SCRIPT: &str = "scripts/provision-hgraph-sdk.sh";
 const LOG: &str = "provision-hgraph-sdk.log";
 const COMPILER: &str = "hgl-compiler";
+const TAG_FILE_BYTES: u64 = 64 + 2; // Numeric release plus optional CRLF.
 
 fn release(tag: &str) -> bool {
     tag.len() <= 64
@@ -82,11 +83,42 @@ struct Provision<'a> {
     cache: Cache,
 }
 
+fn compiler_tag(local: &Local, mirror: &Path, cancel: &Cancel) -> io::Result<String> {
+    let query = |args: &[&str], limit| {
+        let cmd = local.git_command(mirror, args);
+        local
+            .launcher
+            .start("git", &[mirror])?
+            .capture_small_git(&cmd, limit, cancel)
+    };
+    // One NUL-terminated entry with mode, type, object ID, size and exact path.
+    // A symlink also reports type blob, but would give us the link text.
+    let entry = query(&["ls-tree", "-l", "-z", "HEAD", "--", "HGRAPH_TAG"], 128)?;
+    let invalid = || io::Error::other("expected a regular HGRAPH_TAG blob");
+    let metadata = entry.strip_suffix("\tHGRAPH_TAG\0").ok_or_else(invalid)?;
+    let fields: Vec<_> = metadata.split_ascii_whitespace().collect();
+    let ["100644" | "100755", "blob", oid, size] = fields.as_slice() else {
+        return Err(invalid());
+    };
+    hgl_ai_proto::check_head(oid).map_err(|_| invalid())?;
+    let size = size.parse::<u64>().map_err(|_| invalid())?;
+    if size > TAG_FILE_BYTES {
+        return Err(io::Error::other("HGRAPH_TAG blob is too large"));
+    }
+    // Read the inspected object even if HEAD moves between commands.
+    let text = query(&["cat-file", "blob", oid], size)?;
+    if text.len() as u64 != size {
+        return Err(io::Error::other("HGRAPH_TAG blob size mismatch"));
+    }
+    Ok(text)
+}
+
 fn read_tag(
     local: &Local,
     ws: &Workspace,
     recipe: &Recipe,
     compiler: Option<&str>,
+    cancel: &Cancel,
 ) -> Result<String, String> {
     // Before tag selectors, Core and Std read their staged compiler's tag.
     // The compiler recipe read its own checkout. This fallback is for reads
@@ -101,13 +133,14 @@ fn read_tag(
             "HGRAPH_TAG"
         });
     let text = match source {
-        "HGRAPH_TAG" => read_file(&Path::new(&ws.src).join("HGRAPH_TAG"), 66)
+        "HGRAPH_TAG" => read_file(&Path::new(&ws.src).join("HGRAPH_TAG"), TAG_FILE_BYTES)
             .map_err(|e| format!("reading HGRAPH_TAG: {e}"))?,
-        "compiler:HGRAPH_TAG" => git(
+        "compiler:HGRAPH_TAG" => compiler_tag(
             local,
-            compiler.ok_or("missing compiler mirror")?,
-            &["show", "HEAD:HGRAPH_TAG"],
-        )?,
+            Path::new(compiler.ok_or("missing compiler mirror")?),
+            cancel,
+        )
+        .map_err(|e| format!("reading compiler HGRAPH_TAG: {e}"))?,
         _ => return Err("invalid HGL_HGRAPH_TAG_FILE".into()),
     };
     let tag = text
@@ -142,7 +175,7 @@ pub(super) fn ensure(
     };
     // The active recipe names the file, but the compiler mirror must always
     // belong to the job: it is the compiler whose runtime will load this SDK.
-    let tag = read_tag(local, ws, active.unwrap_or(recipe), compiler)?;
+    let tag = read_tag(local, ws, active.unwrap_or(recipe), compiler, cancel)?;
     if let Some(commit) = cache.inventory().and_then(|mut m| m.remove(&tag)) {
         return Ok(Some((tag, commit)));
     }
