@@ -559,12 +559,13 @@ layout. Account cutover is separate (#147). A shared token or single account
 disables orders and the agent reports the reason in its record.
 
 Use a dedicated OS account with its own configuration, data directory and
-credential. Bootstrap supplies local public NKey lists `[host_keys] controller`
-and `coord`. Both can sign install and rollback on `hgl.host.LABEL.order`.
-Only the coordinator can sign and publish on `hgl.host.LABEL.restart`. The signed
-payload binds the destination, verb, operation ID and arguments. Restart
-times are Unix seconds. IDs are 1–96 ASCII letters, digits, hyphens or
-underscores. Keep the local journal across upgrades to reject repeats.
+credential. Bootstrap supplies separate public NKey lists in `[host_keys]`
+for the controller and coordinator. Both can sign install and rollback on
+`hgl.host.LABEL.order`. Only the coordinator can sign and publish on
+`hgl.host.LABEL.restart`. The signature covers the destination, verb, operation
+ID and arguments. Restart times are Unix seconds. IDs are 1–96 ASCII letters,
+digits, hyphens or underscores. Keep the local journal across upgrades to
+reject repeats.
 
 `hgl-ai host probe` connects without taking an order. `hgl-ai host run`
 requires the fixed helper (#2043). Its `status` JSON gives `installed`,
