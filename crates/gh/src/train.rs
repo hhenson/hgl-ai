@@ -3040,7 +3040,19 @@ pub async fn request_review<G: crate::exec::Gh>(
                 .iter()
                 .any(|r| r.receipt.head == car.own && r.declares_waiver());
         if original_waiver {
-            authors.extend(crate::authors::authors(bus, repo, car.pr, &pr.branch, None).await?);
+            let main = crate::gate::main_head(gh, settings, repo).await?;
+            let excluded = crate::gate::carry_authors(
+                gh,
+                settings,
+                bus,
+                repo,
+                car.pr,
+                &pr.branch,
+                Some(pr.clone()),
+                &main,
+            )
+            .await?;
+            authors.extend(excluded.families);
         }
         let routable = receipts.iter().rev().find(|r| {
             r.receipt.head == car.own
