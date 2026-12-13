@@ -654,7 +654,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "seatbelt-launch"
-run = "cargo test -p hgl-ai-seatbelt --locked --features integration-tests fake_launcher_refusal_never_executes_payload"
+run = "cargo test -p hgl-ai-seatbelt --locked --features integration-tests -- fake_launcher_refusal_never_executes_payload sdk_compilation_excludes_step_scratch"
 platforms = ["linux", "macos"]
 paths = ["crates/seatbelt/**", "crates/seats/src/seatbelt.rs", "crates/build/src/exec/local.rs"]
 memcap_gb = 4

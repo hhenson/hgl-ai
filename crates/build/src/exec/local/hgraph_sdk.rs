@@ -404,6 +404,22 @@ impl Provision<'_> {
         } else {
             env.push(("CXX", "clang++".into()));
             env.push(("MACOSX_DEPLOYMENT_TARGET", "26.0".into()));
+            // A combined compile/link makes Apple clang put intermediate
+            // objects in the account's shared Darwin temp tree. Identify
+            // compilers with a compile-only invocation in CMake's build tree.
+            let toolchain = stage.join("compiler-id.cmake");
+            fs::write(
+                &toolchain,
+                "set(CMAKE_C_COMPILER_ID_FLAGS_ALWAYS -c)\nset(CMAKE_CXX_COMPILER_ID_FLAGS_ALWAYS -c)\n",
+            ).map_err(|e| format!("writing SDK compiler settings: {e}"))?;
+            env.push(("CMAKE_TOOLCHAIN_FILE", toolchain.into_os_string()));
+            // Nested projects such as CheckIPOSupported need the same
+            // per-output LTO directory as the installer's top-level links.
+            env.push((
+                "CMAKE_CXX_LINKER_LAUNCHER",
+                src.join("installer/scripts/keep-lto-objects.sh")
+                    .into_os_string(),
+            ));
         }
         let mut cmd = hgl_ai_seatbelt::fetch_env::command(Path::new("/bin/bash"), stage, &env);
         cmd.arg(src.join("installer").join(SCRIPT))

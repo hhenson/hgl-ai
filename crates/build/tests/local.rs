@@ -1388,9 +1388,14 @@ test "$CMAKE_CXX_COMPILER_LAUNCHER" = /usr/bin/env
 if [ "$(uname -s)" = Darwin ]; then
   test "$OPENSSL_CONF" = /dev/null
   test -s "$SSL_CERT_FILE"
+  grep -Fx 'set(CMAKE_CXX_COMPILER_ID_FLAGS_ALWAYS -c)' "$CMAKE_TOOLCHAIN_FILE"
+  test "$CMAKE_CXX_LINKER_LAUNCHER" = "$(dirname "$0")/keep-lto-objects.sh"
   xcrun --find clang++
   printf '%s\n' 'int main() { return 0; }' > check.cpp
-  "$CXX" -g -flto=thin check.cpp -o check
+  "$CXX" -g -flto=thin -c check.cpp -o check.o
+  mkdir check.lto
+  "$CXX" -g -flto=thin check.o "-Wl,-object_path_lto,$PWD/check.lto" -o check
+  test -n "$(ls check.lto)"
   ./check
 fi
 if [ ! -d "$HGL_HGRAPH_DEPS" ]; then
