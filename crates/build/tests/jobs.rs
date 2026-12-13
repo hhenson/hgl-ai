@@ -738,16 +738,28 @@ needs = ['tool:dirname', 'tool:hgl-missing-fixture']
     else {
         return;
     };
-    async fn advertised(rig: &Rig, tool: &str) -> BuilderRecord {
-        rig.watch_builder("lab1")
-            .await
-            .builder("builder did not advertise tool", |b| {
-                b.toolchains.contains_key(tool).then(|| b.clone())
-            })
-            .await
+    // A sleep-capable lane publishes its presence under power.<incarnation>.
+    // Read through the normal builder projection after each presence event.
+    async fn advertised(rig: &Rig, presence: &mut KeyWatch, tool: &str) -> BuilderRecord {
+        use futures::StreamExt as _;
+        while let Some(event) = presence.0.next().await {
+            event.unwrap();
+            if let Some(record) = rig
+                .bus
+                .builders()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|b| b.label == "lab1" && b.toolchains.contains_key(tool))
+            {
+                return record;
+            }
+        }
+        panic!("presence stream ended before the builder advertised {tool}");
     }
 
-    let initial = advertised(&rig, "sh").await;
+    let mut presence = rig.watch(hgl_ai_proto::KV_STATE, "power.*").await;
+    let initial = advertised(&rig, &mut presence, "sh").await;
     assert!(initial.toolchains["git"].starts_with("git version"));
     for tool in [
         "hgl-windows-only-fixture",
@@ -759,7 +771,7 @@ needs = ['tool:dirname', 'tool:hgl-missing-fixture']
     }
 
     store::recipe_put(&rig.bus, UPDATED, None).await.unwrap();
-    let refreshed = advertised(&rig, "dirname").await;
+    let refreshed = advertised(&rig, &mut presence, "dirname").await;
     assert!(!refreshed.toolchains.contains_key("sh"), "{refreshed:?}");
     assert!(refreshed.missing_toolchains.contains("hgl-missing-fixture"));
     rig.stop().await;
