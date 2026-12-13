@@ -230,7 +230,10 @@ the exact head on current forge `main`:
 2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites:
    (1) open non-draft PR targeting `main` at the exact head,
    (2) clean independent review receipt (or valid ROLE-11 carry),
-   (3) architect sign-off (with no later objection) where `owner_bar`/`signoff_paths` applies,
+   (3) architect sign-off (at the exact head, or a typed architect receipt carried across
+   an eligible merge of `main` with identical file changes and objects, and no later or
+   new-head objection; `docs/protocol.md` §4, `applicable_signers`) where
+   `owner_bar`/`signoff_paths` applies,
    (4) no open findings or unresolved review threads,
    (5) applicable BUILD-15 gate verdicts plus required `tier-N` label and stack order,
    (6) clean mergeability with current forge `main`,
@@ -249,16 +252,22 @@ the exact head on current forge `main`:
    substitute manual evidence for a real blocker.
    Manual verification may substitute **only** for an unavailable read (exit 10, or an
    exit 3 whose only `missing` lines are failed/unreadable reads, e.g. on a host lacking a
-   `[forge]` profile, hgl-ai#1894), and only when every other prerequisite holds: verify
-   each unreadable check directly on the forge and in hub state — PR state, draft, `main`
-   target, head, author, labels, review threads and mergeability on the forge; head-bound
-   architect sign-off and any later objection from the architect's receipt or note records
-   (`docs/protocol.md` §4); open owner questions across the PR, closing/registered task
-   issues (where `owner_bar` applies) and `hgl-ai thread list --open`; hub `mode`
-   (`hgl-ai state get mode`) and dispatch holds (`hgl-ai hold list`); stack order against
-   open PRs; and `hgl-ai land pending` — and record each blocker or manual verification
-   with `hgl-ai decision add`. Never send a Land ask from receipts and build evidence alone
-   while any other prerequisite is unverified or failing.
+   `[forge]` profile, hgl-ai#1894), and only when every other prerequisite holds (when
+   exit 10 produces no report, verify **all nine** prerequisites manually): check PR state,
+   draft, `main` target, head, author, labels, review threads and mergeability on the
+   forge; clean receipt/carry and architect sign-off (direct at the exact head, or a typed
+   receipt carried across an eligible merge of `main` with the Git proof and objection
+   checks of `docs/protocol.md` §4 and `applicable_signers` in
+   `crates/gh/src/land/check.rs`); open owner questions across the PR, closing/registered
+   task issues (where `owner_bar` applies) and `hgl-ai thread list --open`; hub `mode`
+   (`hgl-ai state get mode`) and dispatch holds (`hgl-ai hold list`); applicable BUILD-15
+   verdicts, tier label and stack order; `hgl-ai land pending`; and prerequisite 9 (batch
+   policy: read the repository's open PRs on the forge and, when `batch_landing = true`,
+   confirm no other open PR also passes prerequisites 1–7, else batch per `docs/roles.md`,
+   Batch landing; when `batch_landing = false`, land singly in clean-receipt order).
+   Record each blocker or manual verification with `hgl-ai decision add`. Never send a
+   Land ask from receipts and build evidence alone while any other prerequisite is
+   unverified or failing.
 
 After the merge, reconcile it (docs/roles.md ROLE-2):
 1. Check on the forge that it merged at the asked head and that `land pending` no longer

@@ -74,7 +74,8 @@ hgl-ai server install --listen <tailnet-address>
   to the path to the coordinator's mode-0600 token file (Forgejo ignores
   `[github] token_file`; see [Forge setup](install-profiles.md#forge-hub-host)
   and [credentials](install.md#credentials)). For a legacy GitHub profile, omit
-  `--keep-token` and supply `[github] token_file` when prompted.
+  `--keep-token` and enter the token value when prompted (or press Enter to keep
+  the current one); the installer writes it to `[github] token_file`.
 - It prints the client command to use next.
 - Preview with `--dry-run`.
 
