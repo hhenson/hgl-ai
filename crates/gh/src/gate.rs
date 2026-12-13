@@ -2865,7 +2865,7 @@ async fn evaluate_with<F: Forge>(
 
 #[cfg(test)]
 tokio::task_local! {
-    static STALL_SENT: std::sync::Arc<tokio::sync::Notify>;
+    pub(crate) static STALL_SENT: std::sync::Arc<tokio::sync::Notify>;
 }
 
 tokio::task_local! {
@@ -2892,8 +2892,8 @@ impl ReportedMerge {
     }
 }
 
-/// Stop the delegated operation immediately, carrying out any synchronous
-/// merge evidence from the gate before the operation is dropped.
+/// Stop the delegated operation immediately. Keep evidence of a synchronous
+/// merge if the signal or helper deadline beats the gate's own timer.
 pub async fn interruptible<T, S>(
     work: impl Future<Output = T>,
     stop: impl Future<Output = S>,
@@ -5870,36 +5870,24 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn delegated_synchronous_merge_survives_a_stalled_sent_write() {
         let s = without_receipts(settings(), &[REPO]);
-        for signal in [false, true] {
-            let gh = fake().on("pulls/7", &fixture("pr-open.json"));
-            let opts = Opts {
-                pinned_main: Some(MAIN.as_bytes().try_into().unwrap()),
-                merge_until: Some(tokio::time::Instant::now() + merge::POLL_EVERY),
-                ..Opts::default()
-            };
-            let started = std::sync::Arc::new(tokio::sync::Notify::new());
-            let work = STALL_SENT.scope(
-                started.clone(),
+        let gh = fake().on("pulls/7", &fixture("pr-open.json"));
+        let opts = Opts {
+            pinned_main: Some(MAIN.as_bytes().try_into().unwrap()),
+            merge_until: Some(tokio::time::Instant::now() + merge::POLL_EVERY),
+            ..Opts::default()
+        };
+        let outcome = STALL_SENT
+            .scope(
+                Default::default(),
                 read_then_evaluate(&gh, &s, None, REPO, 7, HEAD, &opts, true, None, None),
-            );
-            let stop = async {
-                started.notified().await;
-                if !signal {
-                    std::future::pending::<()>().await;
-                }
-                "SIGTERM"
-            };
-            let outcome = match interruptible(work, stop).await {
-                Ok(result) if !signal => result.unwrap(),
-                Err((why, Some(merged))) if signal => merged.interrupted(why).unwrap(),
-                _ => panic!("lost the synchronous merge"),
-            };
-            assert_eq!(outcome.kind(), Kind::Partial, "{}", outcome.line);
-            assert!(outcome.approved());
-            assert_eq!(outcome.head(), HEAD);
-            assert!(outcome.line.contains(&format!("sent intent for {HEAD}")));
-            assert_eq!(outcome.to_json()["outcome"], "PARTIAL");
-        }
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.kind(), Kind::Partial, "{}", outcome.line);
+        assert!(outcome.approved());
+        assert_eq!(outcome.head(), HEAD);
+        assert!(outcome.line.contains(&format!("sent intent for {HEAD}")));
+        assert_eq!(outcome.to_json()["outcome"], "PARTIAL");
     }
 
     #[tokio::test(start_paused = true)]

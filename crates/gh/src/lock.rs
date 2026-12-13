@@ -634,6 +634,11 @@ impl LandLock {
         )))
     }
 
+    /// Whether the helper will wait for this worker on exit.
+    pub(crate) fn tracked(&self) -> bool {
+        self.tracked
+    }
+
     /// Start the final release without putting an already completed helper result
     /// at risk of cancellation. Direct callers still wait for the worker here.
     pub(crate) async fn release_on_exit(self) {

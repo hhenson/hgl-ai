@@ -50,25 +50,25 @@ async fn stop_before_final_pin_purge_ack_keeps_the_completed_landing() {
                 purged,
                 ack: reply,
             });
-            let work = land::land(&gh, &s, &b, source, 7, HEAD, &opts);
+            let work = Box::pin(land::land(&gh, &s, &b, source, 7, HEAD, &opts));
             let Ok(result) = crate::gate::interruptible(work, &mut stop).await else {
                 panic!("the purge wait lost the pin result");
             };
             let landing = result.unwrap();
-            stop.await.unwrap();
+            assert_eq!(
+                landing.outcome.kind(),
+                G::Resumed,
+                "{}",
+                landing.outcome.line
+            );
+            assert!(landing.after.iter().any(|l| l.starts_with("pins current")));
             assert!(rec(&b, source, 7).await.is_none());
+            stop.await.unwrap();
             ack.send(expected).unwrap();
             landing
         })
         .await;
-        assert_eq!(
-            landing.outcome.kind(),
-            G::Resumed,
-            "{}",
-            landing.outcome.line
-        );
         assert_eq!(landing.outcome.head(), HEAD);
-        assert!(landing.after.iter().any(|l| l.starts_with("pins current")));
         assert_eq!(release, expected);
     }
 }
