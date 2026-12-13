@@ -56,6 +56,24 @@ pub async fn wait_cleanup_retries<B: BusApi>(bridge: &Bridge<B>, min: u64) {
     }
 }
 
+pub fn cleanup_due_delay<B: BusApi>(bridge: &Bridge<B>) -> Option<Duration> {
+    *bridge.cleanup_due_delay.borrow()
+}
+
+pub fn deferred_retries<B: BusApi>(bridge: &Bridge<B>) -> u64 {
+    *bridge.deferred_retried.borrow()
+}
+
+pub async fn wait_deferred_retries<B: BusApi>(bridge: &Bridge<B>, min: u64) {
+    let mut rx = bridge.deferred_retried.subscribe();
+    loop {
+        if *rx.borrow_and_update() >= min {
+            return;
+        }
+        rx.changed().await.expect("deferred retried");
+    }
+}
+
 pub fn host_id<B: BusApi>(bridge: &Bridge<B>) -> &str {
     &bridge.host_id
 }

@@ -239,7 +239,13 @@ impl DeregisterQueue {
             error: None,
             tries: 0,
         };
-        if self.owed.iter().any(|o| o.same_generation(&entry)) {
+        if self.owed.iter().any(|o| {
+            o.same_generation(&entry)
+                || (entry.record.is_none()
+                    && o.key == entry.key
+                    && o.end == entry.end
+                    && o.record.is_some())
+        }) {
             return Ok(false);
         }
         self.owed.push(entry);
@@ -252,23 +258,34 @@ impl DeregisterQueue {
         Ok(true)
     }
 
-    /// Persist a post-removal deregistration, replacing any earlier `record: None` fallback for
-    /// the same key and ending note in a single journal write. If that write fails and a fallback
-    /// was already recorded, keep the fallback in memory and on disk and return it.
+    /// Persist a post-removal deregistration, retiring any earlier `record: None` fallback for
+    /// the same key and ending note in a single journal write (even if the exact generation was
+    /// already staged). If that write fails and a fallback was already recorded, keep the
+    /// fallback in memory and on disk and return it.
     pub fn record_after_remove(&mut self, entry: DeregisterOwed) -> DeregisterOwed {
-        if let Some(existing) = self.owed.iter().find(|o| o.same_generation(&entry)) {
-            return existing.clone();
-        }
-        let fallback = if entry.record.is_some() {
+        let existing_idx = self.owed.iter().position(|o| o.same_generation(&entry));
+        let fallback_idx = if entry.record.is_some() {
             self.owed
                 .iter()
                 .position(|o| o.key == entry.key && o.record.is_none() && o.end == entry.end)
         } else {
             None
         };
+        if let Some(idx) = existing_idx {
+            let existing = self.owed[idx].clone();
+            if fallback_idx.is_some() {
+                let mut next = self.owed.clone();
+                next.retain(|o| !(o.key == entry.key && o.record.is_none() && o.end == entry.end));
+                match self.path.as_deref().map(|path| save_json(path, &next)) {
+                    None | Some(Ok(())) => self.owed = next,
+                    Some(Err(e)) => tracing::warn!("retiring fallback deregistration owed: {e}"),
+                }
+            }
+            return existing;
+        }
         let mut next = self.owed.clone();
-        if let Some(idx) = fallback {
-            next.remove(idx);
+        if entry.record.is_some() {
+            next.retain(|o| !(o.key == entry.key && o.record.is_none() && o.end == entry.end));
         }
         next.push(entry.clone());
         match self.path.as_deref().map(|path| save_json(path, &next)) {
@@ -278,7 +295,7 @@ impl DeregisterQueue {
             }
             Some(Err(e)) => {
                 tracing::warn!("saving the deregistrations owed: {e}");
-                if let Some(idx) = fallback {
+                if let Some(idx) = fallback_idx {
                     self.owed[idx].clone()
                 } else {
                     self.owed = next;
@@ -331,7 +348,13 @@ impl DeregisterQueue {
     /// Settle one generation after `tree_del_of` succeeds (or confirms it is gone/superseded).
     pub fn settle(&mut self, entry: &DeregisterOwed) {
         let before = self.owed.len();
-        self.owed.retain(|o| !o.same_generation(entry));
+        self.owed.retain(|o| {
+            !(o.same_generation(entry)
+                || (entry.record.is_some()
+                    && o.key == entry.key
+                    && o.record.is_none()
+                    && o.end == entry.end))
+        });
         if self.owed.len() != before {
             save_logged(self.path.as_deref(), &self.owed, "the deregistrations owed");
         }
@@ -555,5 +578,66 @@ mod tests {
         let mut c = Cleanup::load(p);
         let err = c.try_owe_scoped(&t, false, 3, "blocked", None).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+    }
+
+    #[test]
+    fn record_after_remove_retires_fallback_even_when_exact_already_exists() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("cleanup/w1.deregister.json");
+        let t = TaskKey {
+            repo: "demo".into(),
+            issue: 12,
+        };
+        let rec = TreeRecord {
+            host: "build-1".into(),
+            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
+            task: t.clone(),
+            review: false,
+            path: String::new(),
+            branch: None,
+            created_at: "t1".into(),
+            size_bytes: 0,
+            families: Vec::new(),
+            class: None,
+            class_seq: None,
+            seq: Some(6),
+            handoff_seq: Some(6),
+            assign_seq: Some(6),
+            assign_done_seq: None,
+            sequence_start: None,
+        };
+        let exact = DeregisterOwed {
+            repo: t.repo.clone(),
+            issue: t.issue,
+            review: false,
+            end: 8,
+            key: "build-1.w1.demo-12".into(),
+            record: Some(rec),
+            deferred: false,
+            error: None,
+            tries: 0,
+        };
+        let fallback = DeregisterOwed {
+            repo: t.repo.clone(),
+            issue: t.issue,
+            review: false,
+            end: 8,
+            key: "build-1.w1.demo-12".into(),
+            record: None,
+            deferred: false,
+            error: None,
+            tries: 0,
+        };
+        // Seed both exact and fallback entries in the journal (as after a crash/restart).
+        save_json(&p, &[exact.clone(), fallback]).unwrap();
+
+        let mut q = DeregisterQueue::load(p.clone());
+        let stored = q.record_after_remove(exact);
+        assert_eq!(stored.record.as_ref().unwrap().seq, Some(6));
+        assert_eq!(q.list().len(), 1);
+        assert_eq!(q.list()[0].record.as_ref().unwrap().seq, Some(6));
+        let reloaded = DeregisterQueue::load(p);
+        assert_eq!(reloaded.list().len(), 1);
+        assert_eq!(reloaded.list()[0].record.as_ref().unwrap().seq, Some(6));
     }
 }

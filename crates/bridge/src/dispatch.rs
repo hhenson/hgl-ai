@@ -882,6 +882,11 @@ impl<B: BusApi> Bridge<B> {
                 tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %target, "the running turn is of a restart after this end; left alone");
                 continue;
             }
+            if self.tree_reused_by_queued_note(seat, st, &task, review, end) {
+                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %target, "a queued note reuses the tree after this end; left alone");
+                retire_cleanup_owed(seat, st, &task, review, Instant::now());
+                continue;
+            }
             if let Some(dir) = self
                 .roles
                 .task_dir(seat.name(), &task, review)
@@ -990,6 +995,7 @@ impl<B: BusApi> Bridge<B> {
                     if lock(&seat.cleanup).is_empty() {
                         st.cleanup_due = None;
                     }
+                    rearm_suspended_deregisters(seat, st, &task, review, Instant::now());
                     if !review {
                         self.retire_assignment(seat, st, &task, end).await;
                     }
@@ -999,6 +1005,7 @@ impl<B: BusApi> Bridge<B> {
                     if lock(&seat.cleanup).is_empty() {
                         st.cleanup_due = None;
                     }
+                    rearm_suspended_deregisters(seat, st, &task, review, Instant::now());
                     if !review {
                         self.retire_assignment(seat, st, &task, end).await;
                     }
@@ -1018,7 +1025,7 @@ impl<B: BusApi> Bridge<B> {
                 %task,
                 "{why}; holding end delivery for retry"
             );
-            if !retry
+            if st.cleanup_failure_told.insert(d.seq())
                 && (!removed.is_empty()
                     || stopped
                     || !errors.is_empty()
@@ -1041,6 +1048,7 @@ impl<B: BusApi> Bridge<B> {
                 .push((d, Instant::now() + self.deregister_retry_delay()));
             return;
         }
+        st.cleanup_failure_told.remove(&d.seq());
         let recorded = if protected && !retry {
             Ok(())
         } else {
@@ -1284,6 +1292,57 @@ impl<B: BusApi> Bridge<B> {
         self.settle_or_defer_deregister(seat, st, &entry).await
     }
 
+    pub(crate) fn deregister_dir_matches(
+        &self,
+        seat: &hgl_ai_proto::Seat,
+        d: &cleanup::DeregisterOwed,
+    ) -> bool {
+        let task = d.task();
+        self.roles
+            .task_dir(seat, &task, d.review)
+            .filter(|p| p.exists())
+            .is_some_and(|dir| match (&d.record, self.roles.read_removal(&dir)) {
+                (Some(rec), Some(f)) => {
+                    (f.seat.as_str(), &f.task(), f.review) == (seat.as_str(), &task, d.review)
+                        && (&f.created_at, f.seq) == (&rec.created_at, rec.seq)
+                }
+                (None, Some(f)) => {
+                    (f.seat.as_str(), &f.task(), f.review) != (seat.as_str(), &task, d.review)
+                        || f.effective_seq().is_none_or(|s| s <= d.end)
+                }
+                (None, None) => true,
+                (Some(_), None) => false,
+            })
+    }
+
+    fn tree_reused_by_queued_note(
+        &self,
+        seat: &SeatRt,
+        st: &SeatState<B::Delivery>,
+        task: &TaskKey,
+        review: bool,
+        end: u64,
+    ) -> bool {
+        st.pending
+            .iter()
+            .chain(st.deferred.iter().map(|(d, _)| d))
+            .chain(st.tick_batch.values())
+            .any(|d| {
+                d.note().task().as_ref() == Some(task)
+                    && d.seq() > end
+                    && match self.plan(seat, d.note()) {
+                        turn::Plan {
+                            target: Target::Tree { review: r, .. },
+                            create,
+                        } if r == review => {
+                            create.is_none()
+                                || self.roles.existing(seat.name(), task, review).is_some()
+                        }
+                        _ => false,
+                    }
+            })
+    }
+
     /// Try again the deferred deregistrations and failed local removals the seat owes.
     pub(super) async fn retry_cleanup(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
         let now = Instant::now();
@@ -1294,20 +1353,7 @@ impl<B: BusApi> Bridge<B> {
                 continue;
             }
             let task = d.task();
-            let still_on_disk = self
-                .roles
-                .task_dir(seat.name(), &task, d.review)
-                .filter(|p| p.exists())
-                .is_some_and(|dir| match (&d.record, self.roles.read_removal(&dir)) {
-                    (Some(rec), Some(f)) => {
-                        (f.seat.as_str(), &f.task(), f.review)
-                            == (seat.name().as_str(), &task, d.review)
-                            && (&f.created_at, f.seq) == (&rec.created_at, rec.seq)
-                    }
-                    (None, _) => true,
-                    _ => false,
-                });
-            if still_on_disk {
+            if self.deregister_dir_matches(seat.name(), &d) {
                 let removal_owed = lock(&seat.cleanup)
                     .list()
                     .iter()
@@ -1364,26 +1410,7 @@ impl<B: BusApi> Bridge<B> {
             // A newer note of the task, delivered but not run yet (held for the hub, a
             // busy target, a quota hold, a tick): its turn uses the retained tree, or its
             // create finishes the partial one. This older removal retires (hgl-ai#872).
-            let reused = st
-                .pending
-                .iter()
-                .chain(st.deferred.iter().map(|(d, _)| d))
-                .chain(st.tick_batch.values())
-                .any(|d| {
-                    d.note().task().as_ref() == Some(&task)
-                        && d.seq() > o.end
-                        && match self.plan(seat, d.note()) {
-                            turn::Plan {
-                                target: Target::Tree { review, .. },
-                                create,
-                            } if review == o.review => {
-                                create.is_none()
-                                    || self.roles.existing(seat.name(), &task, o.review).is_some()
-                            }
-                            _ => false,
-                        }
-                });
-            if reused {
+            if self.tree_reused_by_queued_note(seat, st, &task, o.review, o.end) {
                 retire_cleanup_owed(seat, st, &task, o.review, now);
                 continue;
             }
@@ -1609,6 +1636,21 @@ impl<B: BusApi> Bridge<B> {
     }
 }
 
+/// Re-arm any suspended deregistration entries for `(task, review)` once local removal settles.
+fn rearm_suspended_deregisters<D>(
+    seat: &SeatRt,
+    st: &mut SeatState<D>,
+    task: &TaskKey,
+    review: bool,
+    now: Instant,
+) {
+    for d in lock(&seat.deregister).list() {
+        if d.task() == *task && d.review == review {
+            st.deregister_due.entry(d.generation_key()).or_insert(now);
+        }
+    }
+}
+
 /// Settle a retired local removal and re-arm any suspended deregistration entry for that tree
 /// so the retry loop can settle or finish deregistering it once local removal no longer owns it.
 fn retire_cleanup_owed<D>(
@@ -1619,9 +1661,8 @@ fn retire_cleanup_owed<D>(
     now: Instant,
 ) {
     lock(&seat.cleanup).settle(task, review);
-    for d in lock(&seat.deregister).list() {
-        if d.task() == *task && d.review == review {
-            st.deregister_due.entry(d.generation_key()).or_insert(now);
-        }
+    if lock(&seat.cleanup).is_empty() {
+        st.cleanup_due = None;
     }
+    rearm_suspended_deregisters(seat, st, task, review, now);
 }

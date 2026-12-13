@@ -242,6 +242,10 @@ pub struct Bridge<B: BusApi> {
     registry_notify: watch::Sender<u64>,
     #[cfg(any(test, feature = "test-util"))]
     cleanup_retried: watch::Sender<u64>,
+    #[cfg(any(test, feature = "test-util"))]
+    cleanup_due_delay: watch::Sender<Option<Duration>>,
+    #[cfg(any(test, feature = "test-util"))]
+    deferred_retried: watch::Sender<u64>,
     /// Write the host record now: a seat's turn started or ended.
     beat_now: Arc<tokio::sync::Notify>,
 }
@@ -484,6 +488,9 @@ struct SeatState<D> {
     deregister_contended: HashSet<DeregisterKey>,
     /// Next retry deadline for local cleanup removals (`seat.cleanup`).
     cleanup_due: Option<Instant>,
+    /// Deferred end deliveries (by note sequence) whose initial journal-outage failure receipt
+    /// was already reported.
+    cleanup_failure_told: HashSet<u64>,
 }
 
 const MAX_COMPLETED_COMPLETIONS: usize = 1024;
@@ -512,6 +519,7 @@ impl<D> SeatState<D> {
             deregister_due: HashMap::new(),
             deregister_contended: HashSet::new(),
             cleanup_due: None,
+            cleanup_failure_told: HashSet::new(),
         }
     }
 
@@ -615,6 +623,10 @@ impl<B: BusApi> Bridge<B> {
             registry_notify: watch::channel(0).0,
             #[cfg(any(test, feature = "test-util"))]
             cleanup_retried: watch::channel(0).0,
+            #[cfg(any(test, feature = "test-util"))]
+            cleanup_due_delay: watch::channel(None).0,
+            #[cfg(any(test, feature = "test-util"))]
+            deferred_retried: watch::channel(0).0,
             beat_now: Arc::default(),
         })
     }
@@ -1003,8 +1015,9 @@ impl<B: BusApi> Bridge<B> {
         // Removals and deregistrations owed from before (a restart) are tried at once, after the
         // inbox has handed over its notes (hgl-ai#872): a reassignment still in the stream proves
         // the tree is the task's again, and it must not be removed first. While local removal
-        // still owns a tree present on disk, suspend that tree's deregistration deadline so a
-        // failing removal retry never leaves an expired startup deregistration spinning.
+        // still owns a matching generation on disk, suspend that entry's deregistration deadline
+        // so a failing removal retry never leaves an expired startup deregistration spinning; keep
+        // older generations scheduled.
         let owed_removals = lock(&seat.cleanup).list();
         if !owed_removals.is_empty() {
             st.cleanup_due = Some(Instant::now());
@@ -1014,11 +1027,7 @@ impl<B: BusApi> Bridge<B> {
             let removal_owed = owed_removals
                 .iter()
                 .any(|o| o.task() == task && o.review == d.review);
-            let dir_exists = self
-                .roles
-                .task_dir(seat.name(), &task, d.review)
-                .is_some_and(|p| p.exists());
-            if !(removal_owed && dir_exists) {
+            if !(removal_owed && self.deregister_dir_matches(seat.name(), &d)) {
                 st.deregister_due.insert(d.generation_key(), Instant::now());
             }
         }
@@ -1126,6 +1135,18 @@ impl<B: BusApi> Bridge<B> {
                 }
             });
             let has_contended = !st.deregister_wait.is_empty();
+            #[cfg(any(test, feature = "test-util"))]
+            {
+                let delay = owed_due.map(|at| at.saturating_duration_since(Instant::now()));
+                self.cleanup_due_delay.send_if_modified(|cur| {
+                    if *cur == delay {
+                        false
+                    } else {
+                        *cur = delay;
+                        true
+                    }
+                });
+            }
             tokio::select! {
                 _ = control.changed(), if control_open => {}
                 _ = down(&mut lost), if !forced => {}
@@ -1172,7 +1193,19 @@ impl<B: BusApi> Bridge<B> {
                         .partition(|(_, at)| *at <= now);
                     st.deferred = later;
                     for (d, _) in ready {
+                        if d.note().kind.ends_task() && (!caught_up || !rx.is_empty()) {
+                            let _ = sync_tx.send(());
+                            st.deferred
+                                .push((d, Instant::now() + self.opts.fetch_wait));
+                            continue;
+                        }
+                        #[cfg(any(test, feature = "test-util"))]
+                        let is_end = d.note().kind.ends_task();
                         self.on_delivery(seat, d, &mut st, &control).await;
+                        #[cfg(any(test, feature = "test-util"))]
+                        if is_end {
+                            self.deferred_retried.send_modify(|n| *n = n.wrapping_add(1));
+                        }
                     }
                 }
                 _ = tokio::time::sleep_until(release_due.unwrap_or_else(Instant::now)), if release_due.is_some() => {

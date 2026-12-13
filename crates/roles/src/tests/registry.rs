@@ -1049,11 +1049,16 @@ async fn owed_removal_and_staged_deregistration_suspend_after_restart() {
     assert!(dir.exists());
     assert_eq!(h.bus.tree_del_attempts(), 0);
 
-    // Further serve_inbox turns must not continuously re-enter cleanup before cleanup_retry.
+    // Further serve_inbox turns must not leave an expired cleanup deadline or re-enter cleanup.
     let probe = h
         .bus
         .push("w1", note(Kind::Closed, "w1", 992, "Probe unrelated note"));
     h.bus.wait_until(|| h.bus.events(probe) == [Ev::Ack]).await;
+    assert_eq!(
+        hgl_ai_bridge::testing::cleanup_due_delay(&bridge),
+        Some(h.opts.cleanup_retry),
+        "next cleanup pass must be scheduled at cleanup_retry, not left expired"
+    );
     assert_eq!(
         hgl_ai_bridge::testing::cleanup_retries(&bridge),
         1,
@@ -1071,4 +1076,269 @@ async fn owed_removal_and_staged_deregistration_suspend_after_restart() {
     j.await.unwrap().unwrap();
     assert_eq!(std::fs::read_to_string(owed_path).unwrap().trim(), "[]");
     assert_eq!(std::fs::read_to_string(dereg_path).unwrap().trim(), "[]");
+}
+
+/// hgl-ai#1887 (r22 round 4 P2): an older removed generation A is not suppressed at startup by
+/// an owed removal for a newer local generation B at the same key, and still settles if B is
+/// closed and removed before the first cleanup pass runs.
+#[tokio::test(start_paused = true)]
+async fn older_deregistration_not_suppressed_by_newer_owed_generation_after_restart() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_secs(60);
+    h.opts.cleanup_retry = Duration::from_secs(60);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a1 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 52, "[claude] Assign: demo#52 GenA"),
+    );
+    h.bus.wait_until(|| h.bus.events(a1) == [Ev::Ack]).await;
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+
+    let key = "build-1.w1.demo-52";
+    let dir = h.work().join("w1/demo-52");
+    let rec_a = h.bus.trees()[key].clone();
+    let trees = trees_of(&h.cfg, h.git.clone());
+    trees
+        .remove(
+            &seat("w1"),
+            &TaskKey {
+                repo: "demo".into(),
+                issue: 52,
+            },
+            false,
+        )
+        .unwrap();
+    assert!(!dir.exists());
+
+    // Recreate gen B locally without replacing A in HGL_TREES, then seed both journals:
+    // A in w1.deregister.json (older generation) and B in w1.json (newer owed local removal).
+    trees
+        .create(
+            &seat("w1"),
+            &TaskKey {
+                repo: "demo".into(),
+                issue: 52,
+            },
+            &hgl_ai_tree::Create::Implement {
+                title: "GenB".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    let mut file_b = hgl_ai_tree::read_task(&dir).unwrap();
+    file_b.created_at = "20990101T000000Z".into();
+    file_b.seq = Some(a1 + 10);
+    hgl_ai_tree::write_task(&dir, &file_b).unwrap();
+
+    let owed_path = h.root.join("data/bridge/cleanup/w1.json");
+    let dereg_path = h.root.join("data/bridge/cleanup/w1.deregister.json");
+    std::fs::create_dir_all(owed_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &owed_path,
+        serde_json::to_vec_pretty(&serde_json::json!([{
+            "repo": "demo",
+            "issue": 52,
+            "review": false,
+            "end": a1 + 15,
+            "error": "salvage failed",
+            "tries": 1
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &dereg_path,
+        serde_json::to_vec_pretty(&serde_json::json!([{
+            "repo": "demo",
+            "issue": 52,
+            "review": false,
+            "end": a1 + 1,
+            "key": key,
+            "record": rec_a,
+            "deferred": true,
+            "tries": 1
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Enqueue a later close for B before restart so end_task removes B and settles w1.json
+    // before retry_cleanup's first pass runs. A's generation-checked delete must still run.
+    let c2 = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 52, "[claude] Closed: demo#52 B"),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| {
+            h.bus.events(c2) == [Ev::Ack] && !dir.exists() && !h.bus.trees().contains_key(key)
+        })
+        .await;
+
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(owed_path).unwrap().trim(), "[]");
+    assert_eq!(std::fs::read_to_string(dereg_path).unwrap().trim(), "[]");
+}
+
+/// hgl-ai#1887 (r22 round 4 P2): a deferred end delivery must check for queued reassignments
+/// before deleting a retained tree when storage recovers.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_end_does_not_remove_tree_reused_by_queued_reassignment() {
+    use tokio::io::AsyncReadExt;
+
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(200);
+    h.opts.cleanup_retry = Duration::from_secs(30);
+    h.opts.shutdown_grace = Duration::from_millis(50);
+    h.opts.kill_grace = Duration::from_millis(50);
+    let started_fifo = h.calls.join("started.fifo");
+    let hold_fifo = h.calls.join("hold.fifo");
+    for p in [&started_fifo, &hold_fifo] {
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        // SAFETY: NUL-terminated path inside our test's temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+    h.script(
+        "codex",
+        &format!(
+            "if [ \"$n\" -eq 2 ]; then printf 'x' > '{started}'; read -r _ < '{hold}'; fi\ncat '{f}'",
+            started = started_fifo.display(),
+            hold = hold_fifo.display(),
+            f = fixture("codex-ok.jsonl")
+        ),
+    );
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let (tx, rx) = watch::channel(RunState::Serving);
+    let j = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.run(&[seat("w1")], rx).await })
+    };
+    let a1 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 53, "[claude] Assign: demo#53 Retained"),
+    );
+    h.bus.wait_until(|| h.bus.events(a1) == [Ev::Ack]).await;
+    let dir53 = h.work().join("w1/demo-53");
+    let key53 = "build-1.w1.demo-53";
+    assert!(dir53.exists() && h.bus.trees().contains_key(key53));
+
+    // Occupy the seat with an unrelated task so a queued reassignment on demo#53 stays pending.
+    let mut started_rx = tokio::net::unix::pipe::OpenOptions::new()
+        .open_receiver(&started_fifo)
+        .unwrap();
+    let _busy = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 98, "[claude] Assign: demo#98 Busy"),
+    );
+    let mut byte = [0u8; 1];
+    started_rx.read_exact(&mut byte).await.unwrap();
+
+    // Fail both cleanup journals so c2 defers in st.deferred, then unblock storage and queue
+    // a newer reassignment a3 on demo#53 while demo#98 is still running.
+    let dereg_tmp = h.root.join("data/bridge/cleanup/w1.deregister.json.tmp");
+    let owed_tmp = h.root.join("data/bridge/cleanup/w1.json.tmp");
+    std::fs::create_dir_all(&dereg_tmp).unwrap();
+    std::fs::create_dir_all(&owed_tmp).unwrap();
+    let c2 = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 53, "[claude] Closed: demo#53"),
+    );
+    h.bus
+        .wait_until(|| {
+            !h.bus
+                .sent_containing("saving deregistration intent")
+                .is_empty()
+        })
+        .await;
+
+    std::fs::remove_dir(&dereg_tmp).unwrap();
+    std::fs::remove_dir(&owed_tmp).unwrap();
+    let a3 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 53, "[claude] Assign: demo#53 Reused"),
+    );
+    let probe = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 994, "Ensure a3 reached pending"),
+    );
+    h.bus.wait_until(|| h.bus.events(probe) == [Ev::Ack]).await;
+
+    // Wait for c2's deferred retry to run and ack while demo#98 is still holding the seat.
+    h.bus.wait_until(|| h.bus.events(c2) == [Ev::Ack]).await;
+    assert!(
+        dir53.exists(),
+        "deferred end must not delete a retained tree needed by queued reassignment a3"
+    );
+    assert!(h.bus.trees().contains_key(key53));
+
+    // Unblock demo#98 and confirm a3 runs its turn in the retained tree.
+    tokio::task::spawn_blocking(move || std::fs::write(&hold_fifo, b"go\n").unwrap())
+        .await
+        .unwrap();
+    h.bus.wait_until(|| h.bus.events(a3) == [Ev::Ack]).await;
+    assert_eq!(hgl_ai_tree::read_task(&dir53).unwrap().assign_seq, Some(a3));
+
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+}
+
+/// hgl-ai#1887 (r22 round 4 P3): a branch-scoped landing with a surviving review tree does not
+/// cache its end locally, yet must not send duplicate cleanup failure receipts across retries.
+#[tokio::test(start_paused = true)]
+async fn branch_scoped_landing_deduplicates_journal_outage_receipt() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(100);
+    h.opts.cleanup_retry = Duration::from_secs(60);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let (tx, rx) = watch::channel(RunState::Serving);
+    let j = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.run(&[seat("w1")], rx).await })
+    };
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 54, "[claude] Assign: demo#54 Branch"),
+    );
+    let mut rv = note(Kind::Review, "w1", 54, "[claude] Review: demo#54");
+    rv.head = Some(
+        h.git
+            .run(&h.seed, ["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string(),
+    );
+    let r = h.bus.push("w1", rv);
+    h.bus
+        .wait_until(|| h.bus.events(a) == [Ev::Ack] && h.bus.events(r) == [Ev::Ack])
+        .await;
+
+    let dereg_tmp = h.root.join("data/bridge/cleanup/w1.deregister.json.tmp");
+    let owed_tmp = h.root.join("data/bridge/cleanup/w1.json.tmp");
+    std::fs::create_dir_all(&dereg_tmp).unwrap();
+    std::fs::create_dir_all(&owed_tmp).unwrap();
+
+    // Branch-scoped landing for the implementor tree while the review tree survives (protected).
+    let l = h.bus.push("w1", landed_for(&h, "w1", 54, false));
+    hgl_ai_bridge::testing::wait_deferred_retries(&bridge, 2).await;
+    assert_eq!(
+        h.bus.sent_containing("saving deregistration intent").len(),
+        1,
+        "initial journal-outage receipt must be deduplicated across deferred retries"
+    );
+
+    std::fs::remove_dir(&dereg_tmp).unwrap();
+    std::fs::remove_dir(&owed_tmp).unwrap();
+    let dir54 = h.work().join("w1/demo-54");
+    h.bus
+        .wait_until(|| h.bus.events(l) == [Ev::Ack] && !dir54.exists())
+        .await;
+    assert!(!h.bus.sent_containing("removed demo-54").is_empty());
+
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
 }
