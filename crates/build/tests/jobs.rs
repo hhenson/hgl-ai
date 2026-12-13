@@ -4371,7 +4371,15 @@ async fn the_borrowers_link_follows_the_lane_owner() {
     // whatever order.
     let master = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
     let (old_out, old_in) = (master(&outgoing_socket), master(&incoming_socket));
-    let changes = Signal::new(&state.join("master-events"));
+    // Each supervisor retires its old socket before attempting another
+    // dial. Retries by one must never stand in for a dial by the other.
+    let changes = [&outgoing_socket, &incoming_socket].map(|socket| {
+        let name = socket.file_name().unwrap().to_str().unwrap();
+        (
+            Signal::new(&state.join(format!("down.{name}"))),
+            Signal::new(&state.join(format!("up.{name}"))),
+        )
+    });
     let mut reachability = r
         .watch_current(
             hgl_ai_proto::KV_HOSTS,
@@ -4379,8 +4387,8 @@ async fn the_borrowers_link_follows_the_lane_owner() {
         )
         .await;
     std::fs::write(state.join("down"), "").unwrap();
-    for _ in 0..2 {
-        assert_eq!(changes.next().await, "down");
+    for (down, _) in &changes {
+        assert_eq!(down.next().await, "down");
     }
     assert!(!outgoing_socket.exists() && !incoming_socket.exists());
     // Keep the outage in place until the incoming builder advertises it.
@@ -4389,8 +4397,8 @@ async fn the_borrowers_link_follows_the_lane_owner() {
         .builder("outage not advertised", |b| (!b.reachable).then_some(()))
         .await;
     std::fs::remove_file(state.join("down")).unwrap();
-    for _ in 0..2 {
-        assert_eq!(changes.next().await, "up");
+    for (_, up) in &changes {
+        assert_eq!(up.next().await, "up");
     }
     let (out, inc) = (master(&outgoing_socket), master(&incoming_socket));
     assert!(!out.is_empty() && out != old_out && !inc.is_empty() && inc != old_in);

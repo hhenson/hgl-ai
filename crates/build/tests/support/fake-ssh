@@ -31,6 +31,11 @@ alias=$1
 state=$alias
 shift
 if [ -e "$state/down" ]; then
+  # A new dial follows stop_master, even when it killed the old script
+  # before that script could report its own exit.
+  if [ -n "$master" ] && [ -p "$state/down.${socket##*/}" ]; then
+    echo down > "$state/down.${socket##*/}"
+  fi
   echo "ssh: connect to host $alias port 22: Connection refused" >&2
   exit 255
 fi
@@ -60,12 +65,11 @@ if [ -n "$master" ]; then
   fi
   echo $$ > "$state/master"
   echo $$ > "$socket"
-  if [ -p "$state/master-events" ]; then echo up > "$state/master-events"; fi
+  if [ -p "$state/up.${socket##*/}" ]; then echo up > "$state/up.${socket##*/}"; fi
   trap 'rm -f "$socket"; forget $$; exit 0' TERM
   while [ ! -e "$state/down" ]; do sleep 0.05; done
   rm -f "$socket"
   forget $$
-  if [ -p "$state/master-events" ]; then echo down > "$state/master-events"; fi
   echo "Connection to $alias closed by remote host." >&2
   exit 255
 fi
