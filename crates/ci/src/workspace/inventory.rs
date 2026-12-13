@@ -289,6 +289,11 @@ fn exclusion(c: &Case) -> Option<&'static str> {
             | "a_profiled_lane_that_builds_no_rust_serves"
             | "fetch_profile_contains_hostile_npm_config_and_git_prepare",
         ) => Some("native builder account outside Seatbelt"),
+        (
+            "hgl-ai-cap",
+            "fallback_watchdog_kills_a_tree_over_the_cap"
+            | "without_the_address_limit_only_the_watchdog_limits",
+        ) if c.platform == "macos" => Some("over-cap probes run on Linux"),
         ("hgl-ai-cap", "fallback_limits_one_process") if c.platform == "macos" => {
             Some("macOS does not enforce RLIMIT_AS")
         }
@@ -412,6 +417,15 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
         parse(&log, &template, list)
     };
     let expected = execute(true)?;
+    for pair in args.windows(2) {
+        if matches!(pair[0], "--test" | "--bin") {
+            let target = format!("{}:{}", &pair[0][2..], pair[1]);
+            ensure!(
+                expected.keys().any(|c| c.target == target),
+                "empty target {target}"
+            );
+        }
+    }
     let mut value = false;
     for &arg in &args {
         if value {
@@ -492,7 +506,7 @@ fn web(list_only: bool) -> Result<Vec<Row>> {
             "listed",
         )?;
     }
-    ensure!(!expected.is_empty(), "empty web selection");
+    ensure!(expected.len() > 1, "empty web selection");
     let mut actual = Cases::new();
     if !list_only {
         let result = run(&["run", "--reporter=json"])?;

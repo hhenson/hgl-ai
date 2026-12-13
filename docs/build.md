@@ -138,6 +138,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
   defaults to `HGL_AI_CHANGED_PATHS` there).
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
+- To audit both tiers on one platform, run
+  `cargo run --locked -p hgl-ai-ci -- test-inventory inventory.json` at the
+  checkout root with the full recipe toolset. The command discovers and runs
+  each Cargo and Vitest selection, including the checkout-local Cargo layout
+  and the live viewer through `users_live`. Each JSON row identifies the
+  expected case, destination, outcome and any exclusion reason.
+  For migration checks, run the same binary with `test-inventory --list-only before.json`
+  at the old checkout, then pass `--before before.json` on the new checkout.
+  Use the same platform and a shared output location. Discovery alone gives
+  no execution evidence. A moved workspace case must retain its harness,
+  profile, layout and features with only `integration-tests` added.
 - BUILD-15 compares the exact base commit to the prepared pull request merge.
   For a local or CI pull request build, check out that merge with its base available
   and pass `hgl-ai build run --pr-base SHA`. An absent or unusable comparison, including
