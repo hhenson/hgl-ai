@@ -13,9 +13,13 @@
 //!   attaches to one build. A claim whose ask is not finished after [`RESUME`] is asked
 //!   again by whichever coordinator looks next, whatever the Ready cursor says. A Ready at
 //!   a head the pull request no longer has asks for nothing (PC-1).
-//! - **A push retires obsolete gates.** Each look checks queued and running gate
-//!   jobs against the forge, including landing jobs and older attempts no longer
-//!   named by the dispatch. A failed read or cancellation is retried next look.
+//! - **A build the pull request has left is cancelled by a look, not by a record.** Each
+//!   look reads the dispatch intents marked `at_ready` whose run is queued or running and reads
+//!   the pull request of each: a build of a head it has left (closed, or at another head) is
+//!   cancelled, though a claim may still name that head. The intent is written before the
+//!   build is sent, so a build is found whoever sent it and whenever its sender stopped. A
+//!   cancellation that failed is tried again by the next look. It never stops a build a
+//!   landing asked for. A landing marks the pair its own before it sends.
 //! - **A failed build goes to the author** as one note with its summary, whatever the
 //!   review says: the verdict is read by its key, so a build another command asked for
 //!   counts as well.
@@ -30,7 +34,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use hgl_ai_build::store;
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::build::{BuildStatus, Summary, VerdictValue};
+use hgl_ai_proto::build::{BuildStatus, VerdictValue};
 use hgl_ai_proto::{Kind, Note, Seat, parse_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 
@@ -233,8 +237,7 @@ pub async fn look(
 ) -> Result<()> {
     let deferred = Box::pin(ports.ahead(bus, sender)).await;
     if s.repos.iter().all(|r| !wants(s, r)) {
-        // Disabling Ready dispatch does not disable retirement of landing gates.
-        return Box::pin(cancel_obsolete(ports, bus, s)).await;
+        return Ok(());
     }
     // A lost compare-and-set is another coordinator's write: it has the look, and the
     // next one starts from what it wrote.
@@ -336,7 +339,7 @@ async fn serve(
     // Claims whose ask was not finished, whatever the cursor says: the coordinator that
     // made one may have stopped, and the Ready that made it is already behind the cursor.
     resume(&at, s, &mut ledger, &mut revision).await?;
-    Box::pin(cancel_obsolete(ports, bus, s)).await?;
+    Box::pin(cancel_obsolete(&at)).await?;
     check(bus, s, clock, deferred, &mut ledger, &mut revision).await
 }
 
@@ -483,105 +486,118 @@ async fn resume<P: Ports>(
     Ok(())
 }
 
-/// The dispatch also covers unsent requests and a builder no longer
-/// advertising. Inbox deliveries cover superseded attempts and comparisons
-/// without a dispatch. Never infer a gate from a PR number on an iteration.
-async fn cancel_obsolete(ports: &impl Ports, bus: &Bus, s: &Settings) -> Result<()> {
-    let mut jobs = BTreeMap::new();
-    for builder in bus.builders().await? {
-        for (_, job) in super::outstanding(bus, &builder).await? {
-            if job.verdict.is_some()
-                && s.repos.contains(&job.repo)
-                && let Ok(Some(run)) = store::run_get(bus, &job.id).await
-                && run.host == builder.label
-                && run.repo == job.repo
-                && run.issue == Some(job.issue)
-                && run.head.as_ref() == Some(&job.head)
-                && run.base == job.base
-                && !run.status.is_final()
-            {
-                jobs.insert(job.id, (run, None));
-            }
-        }
-    }
-    for dispatch_key in bus.state_keys("gate.build.").await? {
-        let Some(e) = bus.state_get(&dispatch_key).await? else {
+fn ready_run(d: &Dispatch, run: &hgl_ai_proto::build::Summary) -> bool {
+    d.at_ready
+        && !d.asked_ahead
+        && !d.ahead_priority
+        && run.builder_job
+        && !run.worktree
+        && d.repo.as_ref() == Some(&run.repo)
+        && run.issue == d.pr
+        && run.head.as_ref() == Some(&d.asked.head)
+        && run.base.as_ref() == Some(&d.asked.main)
+        && !run
+            .requester
+            .as_deref()
+            .is_some_and(|r| r.ends_with(", ahead"))
+}
+
+/// Cancel queued and running Ready builds for a superseded head. A closure alone
+/// cancels only queued Ready builds. Found by what the hub
+/// and the forge show now, not by a record of an event, so a build is stopped whoever sent
+/// it and whenever its sender stopped (its dispatch intent is written before the send).
+///
+/// Reads per look: one listing of `gate.build.`, one run read per at-Ready dispatch, one
+/// forge read per pull request with such a build, and one dispatch read and CAS per
+/// cancellation. A cancellation that failed is left for the next look.
+///
+/// A landing's job is never cancelled. A landing takes a pair over by writing the dispatch
+/// marker (`at_ready` false) before it sends, and one that finds the pair's intent unsent
+/// may adopt a queued run its sender left. So before a cancel this look reads the run, then
+/// the dispatch, and writes the dispatch back as sent (a compare-and-swap on the revision it
+/// read), and only then cancels. Whichever write comes first wins: a takeover first makes
+/// the swap fail and the look leaves the build; the swap first makes the landing's marker
+/// write fail, and a landing that reads the intent again finds an at-Ready build already
+/// sent and queued, which it cancels and asks for again as its own, never adopts.
+async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
+    // `<repo>#<pr>` to the (dispatch key, head, build id) asked at Ready.
+    type Outstanding = (String, String, String, BuildStatus);
+    let mut owed: BTreeMap<String, Vec<Outstanding>> = BTreeMap::new();
+    for dispatch_key in at.bus.state_keys("gate.build.").await? {
+        let Some(e) = at.bus.state_get(&dispatch_key).await? else {
             continue;
         };
         let Ok(d) = serde_json::from_str::<Dispatch>(&e.value) else {
             continue;
         };
-        let (Some(repo), Some(pr)) = (d.repo, d.pr) else {
+        let (true, Some(repo), Some(pr)) = (d.at_ready, d.repo.as_deref(), d.pr) else {
             continue;
         };
-        if s.repos.contains(&repo)
-            && let Ok(Some(run)) = store::run_get(bus, &d.asked.id).await
-            && !run.status.is_final()
-            && run.repo == repo
-            && run.issue == Some(pr)
-            && run.head.as_ref() == Some(&d.asked.head)
-            && run.base.as_ref() == Some(&d.asked.main)
+        if let Ok(Some(run)) = store::run_get(at.bus, &d.asked.id).await
+            && matches!(run.status, BuildStatus::Queued | BuildStatus::Running)
+            && !store::cancelling(&run)
+            && ready_run(&d, &run)
         {
-            jobs.insert(d.asked.id, (run, d.at_ready.then_some(dispatch_key)));
+            let build = (dispatch_key, d.asked.head, d.asked.id, run.status);
+            let list = owed.entry(key(repo, pr)).or_default();
+            if !list.iter().any(|(_, _, id, _)| *id == build.2) {
+                list.push(build);
+            }
         }
     }
-
-    let mut pulls = BTreeMap::new();
-    for (id, (run, ready)) in jobs {
-        let repo = &run.repo;
-        let Some(pr) = run.issue else { continue };
-        if !run.builder_job || run.worktree || store::cancelling(&run) {
-            continue;
-        }
-        // Read the forge once per PR, including on errors. A missing or
-        // malformed head is not evidence that the head moved.
-        let pull = match pulls.entry((repo.clone(), pr)) {
-            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::btree_map::Entry::Vacant(e) => e.insert(ports.pull(repo, pr).await),
+    for (name, builds) in owed {
+        let (repo, pr) = split(&name)?;
+        let pull = match at.ports.pull(repo, pr).await {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::info!(repo, pr, "gate builds at Ready not looked at: {e}");
+                continue;
+            }
         };
-        let Ok(pull) = pull else { continue };
-        let moved =
-            hgl_ai_proto::check_head(&pull.head).is_ok() && run.head.as_ref() != Some(&pull.head);
-        if !moved && (pull.open || ready.is_none() || run.status != BuildStatus::Queued) {
-            continue;
-        }
-        // Keep the Ready/landing takeover fence for a queued intent. If
-        // ownership changes, the next look checks the new owner's head.
-        if let Some(dispatch_key) = ready.filter(|_| run.status == BuildStatus::Queued) {
-            let Some(e) = bus.state_get(&dispatch_key).await? else {
+        for (dispatch_key, head, id, status) in builds {
+            let moved =
+                pull.open && hgl_ai_proto::check_head(&pull.head).is_ok() && pull.head != head;
+            if !moved && (pull.open || status != BuildStatus::Queued) {
+                continue;
+            }
+            // Still the build asked at Ready, and fenced against a landing's takeover.
+            let Some(e) = at.bus.state_get(&dispatch_key).await? else {
                 continue;
             };
             let Ok(mut d) = serde_json::from_str::<Dispatch>(&e.value) else {
                 continue;
             };
-            if !d.at_ready || d.asked.id != id {
+            if !d.at_ready
+                || d.asked.id != id
+                || d.asked.head != head
+                || d.repo.as_deref() != Some(repo)
+                || d.pr != Some(pr)
+            {
                 continue;
             }
-            ports.after_read(&id).await;
+            at.ports.after_read(&id).await;
             d.sent = true;
-            if let Err(err) = save_dispatch(bus, &dispatch_key, &d, e.revision, None).await {
-                tracing::info!(repo, pr, id, "obsolete gate build not fenced: {err}");
-                continue;
+            match save_dispatch(at.bus, &dispatch_key, &d, e.revision, None).await {
+                Ok(_) => {}
+                // A landing, or the sender, wrote first: the next look reads it as it is.
+                Err(err) if conflict(&err) => continue,
+                Err(err) => {
+                    tracing::info!(repo, pr, id, "obsolete gate build not fenced: {err}");
+                    continue;
+                }
             }
-        }
-        let result = async {
-            ports.before_cancel().await?;
-            let reason = moved.then(|| format!("superseded by head {}", &pull.head[..12]));
-            store::cancel(bus, &id, reason.as_deref(), |current: &Summary| {
-                current.builder_job
-                    && !current.worktree
-                    && current.repo == run.repo
-                    && current.issue == run.issue
-                    && current.head == run.head
-                    && current.base == run.base
-                    && (moved || current.status == BuildStatus::Queued)
-            })
-            .await
-            .map_err(super::store_err)
-        }
-        .await;
-        if let Err(e) = result {
-            tracing::info!(repo, pr, id, "obsolete gate build not cancelled: {e}");
+            let result = async {
+                at.ports.before_cancel().await?;
+                let reason =
+                    moved.then(|| format!("superseded by a Ready at {}", &pull.head[..12]));
+                store::cancel(at.bus, &id, reason.as_deref(), |run| ready_run(&d, run))
+                    .await
+                    .map_err(super::store_err)
+            }
+            .await;
+            if let Err(e) = result {
+                tracing::info!(repo, pr, id, "obsolete gate build not cancelled: {e}");
+            }
         }
     }
     Ok(())

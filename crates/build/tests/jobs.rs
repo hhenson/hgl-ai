@@ -429,9 +429,32 @@ impl Rig {
         KeyWatch(kv.watch_with_history(key).await.unwrap())
     }
 
+    /// Subsequent writes to `key` of `bucket`, omitting earlier history revisions.
+    /// Subscribe before reading the current state so no intervening write is missed.
+    async fn watch_current(&self, bucket: &str, key: &str) -> KeyWatch {
+        let client = async_nats::ConnectOptions::with_token(self._nats.token().to_string())
+            .connect(self._nats.url())
+            .await
+            .unwrap();
+        let kv = async_nats::jetstream::new(client)
+            .get_key_value(bucket)
+            .await
+            .unwrap();
+        KeyWatch(kv.watch(key).await.unwrap())
+    }
+
     /// [`Rig::watch`] on the run record of `id`.
     async fn watch_run(&self, id: &str) -> KeyWatch {
         self.watch(
+            hgl_ai_proto::build::KV_BUILD,
+            &hgl_ai_proto::build::run_key(id),
+        )
+        .await
+    }
+
+    /// [`Rig::watch_current`] on the run record of `id`.
+    async fn watch_run_current(&self, id: &str) -> KeyWatch {
+        self.watch_current(
             hgl_ai_proto::build::KV_BUILD,
             &hgl_ai_proto::build::run_key(id),
         )
@@ -2672,9 +2695,57 @@ async fn cancellation_follows_a_racing_claim_and_survives_progress_before_subscr
     let wake = Arc::new(tokio::sync::Notify::new());
     let signal = wake.clone();
     let _hook = stop.hook(move || signal.notify_one());
-    let ((), requested) =
-        store::cancellable(&r.bus, &job.id, &stop, &Default::default(), wake.notified()).await;
+    let (renew, _early) = tokio::sync::mpsc::channel(1);
+    let ((), requested) = store::cancellable(&r.bus, &job.id, &stop, &renew, wake.notified()).await;
     assert_eq!(requested.as_deref(), Some("cancelled by w1"));
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_while_down_survives_restart_and_a_committed_result_refuses_a_late_stop() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let stopped = r.job("20261213-080004-aaaaaa", &r.heads[1]);
+    let ended = r.job("20261213-080005-aaaaaa", &r.heads[1]);
+    let mut deliveries = Vec::new();
+    for job in [&stopped, &ended] {
+        let mut run = hgl_ai_build::request::queued(job, &r.lane.record());
+        run.status = BuildStatus::Running;
+        store::run_put(&r.bus, &run).await.unwrap();
+        r.send(job).await;
+        deliveries.push(take_as_former(&r, &job.id).await);
+        let dir = r.lane.logs.join(&job.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("request.json"), serde_json::to_vec(job).unwrap()).unwrap();
+        if job == &ended {
+            run.status = BuildStatus::Pass;
+            run.ended_at = Some("20261213T080006Z".into());
+            store::write_final(&dir, &run).unwrap();
+        }
+    }
+    for delivery in deliveries {
+        delivery.nak(Duration::ZERO).await.unwrap();
+    }
+    let cancel = |id| store::cancel(&r.bus, id, Some("cancelled by w1"), |_| true);
+    assert!(store::cancelling(&cancel(&stopped.id).await.unwrap()));
+    // The saved result seals the run, then writes its completion and final run.
+    let pause = r
+        .bus
+        .pause_write_fixture(&hgl_ai_proto::build::run_key(&ended.id), 1);
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    pause.wait().await;
+    let late = cancel(&ended.id).await.unwrap_err();
+    pause.wait().await;
+    assert!(late.to_string().contains("already ended"), "{late}");
+    assert_eq!(r.receipt(&ended.id).await.status, BuildStatus::Pass);
+    let result = r.receipt(&stopped.id).await;
+    assert_eq!(result.status, BuildStatus::Stopped);
+    assert_eq!(result.reason.as_deref(), Some("cancelled by w1"));
+    assert!(result.steps.is_empty());
     r.stop().await;
 }
 
@@ -2721,7 +2792,7 @@ time = "2m"
     .unwrap();
     assert!(store::cancelling(&pending));
     let done = r.receipt(&job.id).await;
-    assert_eq!(done.status, BuildStatus::Cancelled, "{done:?}");
+    assert_eq!(done.status, BuildStatus::Stopped, "{done:?}");
     assert_eq!(done.reason.as_deref(), Some("cancelled by w1"));
     assert_eq!(done.steps[0].status, StepStatus::Stopped);
     assert_eq!(done.steps[1].status, StepStatus::Stopped);
@@ -2730,10 +2801,9 @@ time = "2m"
         done
     );
     let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
-    assert_eq!(
-        VerdictValue::parse(&raw.unwrap()).unwrap().word,
-        VerdictWord::NotRun
-    );
+    let verdict = VerdictValue::parse(&raw.unwrap()).unwrap();
+    assert_eq!(verdict.word, VerdictWord::NotRun);
+    assert_eq!(verdict.reason, done.reason);
     assert_eq!(r.receipt(&next.id).await.status, BuildStatus::Pass);
     r.stop().await;
 }
@@ -3784,6 +3854,13 @@ async fn until<F: std::future::Future<Output = bool>>(what: &str, mut cond: impl
     }
 }
 
+/// Run an event-driven wait under the rig's [`WATCHDOG`] hang guard.
+async fn watchdog<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(WATCHDOG, fut)
+        .await
+        .unwrap_or_else(|_| panic!("{what}"))
+}
+
 /// The writes to one hub key, each judged as delivered and in order: a value a later write
 /// replaces before the test looks is still seen (hgl-ai#1939).
 struct KeyWatch(async_nats::jetstream::kv::Watch);
@@ -3806,9 +3883,7 @@ impl KeyWatch {
             }
             panic!("{what}: the watch ended");
         };
-        tokio::time::timeout(WATCHDOG, seen)
-            .await
-            .unwrap_or_else(|_| panic!("{what}"))
+        watchdog(what, seen).await
     }
 
     /// The first run record whose step is running; a run that ends first fails at once.
@@ -3836,7 +3911,6 @@ impl KeyWatch {
         })
         .await
     }
-
     /// The first run summary accepted by `judge`.
     async fn run<T>(
         &mut self,
@@ -5014,7 +5088,12 @@ async fn late_admission(two_slots: bool) {
     // With two slots, let this leader finish without waiting for a poll.
     std::fs::write(go, "").unwrap();
     assert_eq!(r.receipt(&leader.id).await.status, BuildStatus::Pass);
-    assert_eq!(r.receipt(&repeat.id).await.reused.unwrap().from, leader.id);
+    let repeated = r.receipt(&repeat.id).await;
+    assert_eq!(
+        repeated.reused.as_ref().map(|x| x.from.as_str()),
+        Some(leader.id.as_str()),
+        "{repeated:?}"
+    );
     assert_eq!(marks(&r).len(), 2);
     if two_slots {
         std::fs::write(hold, "").unwrap();
@@ -6358,6 +6437,7 @@ async fn a_run_whose_delivery_aged_out_hides_no_older_job() {
     let outgoing = hgl_ai_build::live::Live::new(&logs);
     let run_x = outgoing.register(&x.id, dx.seq).unwrap();
     let (lane, tx, svc) = lane_holding(&r, 1);
+    let mut passes = lane.admission_passes();
     let b = step_job(&r, "20261210-200002-cccccc", "quick");
     let c = step_job(&r, "20261210-200003-dddddd", "quick");
     r.send(&b).await;
@@ -6381,8 +6461,38 @@ async fn a_run_whose_delivery_aged_out_hides_no_older_job() {
         r.inbox_counts().await.0 == 3
     })
     .await;
-    // Admission passes with X aged out and its run still held.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Two admission passes after X leaves the hub's count: the first may have read
+    // `ack_pending` before the purge and written "2 earlier jobs"; the second reads
+    // both `ack_pending` and `first_kept` after X aged out, with X's run still held.
+    let after_age_out = *passes.borrow_and_update();
+    watchdog(
+        "admission did not run after X aged out",
+        passes.wait_for(|&n| n >= after_age_out + 2),
+    )
+    .await
+    .unwrap();
+    let mut run_b = r.watch_run_current(&b.id).await;
+    let current = store::run_get(&r.bus, &b.id).await.unwrap().unwrap();
+    assert_eq!(
+        current.status,
+        BuildStatus::Queued,
+        "B left the queue before A returned: {current:?}"
+    );
+    if current.queue_position != Some(1) || current.reason.as_deref() != Some(why) {
+        run_b
+            .run(
+                "B did not settle back to waiting for 1 earlier job after X aged out",
+                |s| {
+                    assert_eq!(
+                        s.status,
+                        BuildStatus::Queued,
+                        "B left the queue before A returned: {s:?}"
+                    );
+                    (s.queue_position == Some(1) && s.reason.as_deref() == Some(why)).then_some(())
+                },
+            )
+            .await;
+    }
     assert_eq!(queued(&r, &b.id).await, Some((1, why.to_string())));
     assert!(marks(&r).is_empty(), "B started before A: {:?}", marks(&r));
 

@@ -85,8 +85,6 @@ pub enum BuildStatus {
     NotRun,
     /// Stopped before the end (a signal, a builder shutting down).
     Stopped,
-    /// The owner stopped a running build on request.
-    Cancelled,
 }
 
 impl BuildStatus {
@@ -99,7 +97,6 @@ impl BuildStatus {
             BuildStatus::Fail => "fail",
             BuildStatus::NotRun => "not-run",
             BuildStatus::Stopped => "stopped",
-            BuildStatus::Cancelled => "cancelled",
         }
     }
     pub fn is_final(self) -> bool {
@@ -1705,9 +1702,7 @@ impl VerdictWord {
             BuildStatus::Queued | BuildStatus::Running | BuildStatus::Paused => {
                 VerdictWord::Running
             }
-            BuildStatus::NotRun | BuildStatus::Stopped | BuildStatus::Cancelled => {
-                VerdictWord::NotRun
-            }
+            BuildStatus::NotRun | BuildStatus::Stopped => VerdictWord::NotRun,
         }
     }
 }

@@ -421,6 +421,7 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
             ("hub-controller", "controller"),
             ("hub-coord", "coord"),
             ("lab1-builder", "builder"),
+            ("console", "console"),
         ] {
             let b = hub.bus(who).await;
             let k = format!("run.compat-{tag}");
@@ -497,6 +498,23 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
         assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
         let recorded = store::run_get(&seat_bus, id).await.unwrap().unwrap();
         assert_eq!(recorded.status, BuildStatus::Pass, "{recorded:?}");
+
+        // Exercise the operator's CAS and the builder's subscription with
+        // the deployed role boundaries, including an already pending stop.
+        let mut active = recorded.clone();
+        active.id = "20261207-120002-bbbbbb".into();
+        active.status = BuildStatus::Running;
+        active.ended_at = None;
+        let owner = hub.bus("lab1-builder").await;
+        store::run_put(&owner, &active).await.unwrap();
+        let console = hub.bus("console").await;
+        let requested = store::cancel(&console, &active.id, Some("cancelled by ops"), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(
+            owner.wait_run(&active.id, store::cancelling).await.unwrap(),
+            requested
+        );
 
         // The younger build cannot start until all three replays settle.
         for (job, seq, valid) in replays {

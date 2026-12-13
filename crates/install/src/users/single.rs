@@ -317,6 +317,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             ]);
         }
         Role::Console => {
+            allow.push(format!("$KV.{KV_BUILD}.run.>"));
             // `tick` notes to the controller, the owner's notes and thread events.
             allow.push(format!("{SUBJECT_PREFIX}.*"));
             allow.extend([

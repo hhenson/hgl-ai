@@ -1120,9 +1120,9 @@ impl Bus {
     }
 }
 
-/// Whether opening a KV bucket failed because the hub request timed out or had no
-/// responders (exit 10 `Unreachable`), rather than because the bucket is absent.
-fn is_unreachable_kv_open(err: &jetstream::context::KeyValueError) -> bool {
+/// Whether a JetStream request error failed because the hub timed out or had no
+/// responders (exit 10 `Unreachable`), rather than a permanent server or key error.
+pub(crate) fn is_unreachable_request(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
         if let Some(req) = e.downcast_ref::<jetstream::context::RequestError>() {
@@ -1135,6 +1135,12 @@ fn is_unreachable_kv_open(err: &jetstream::context::KeyValueError) -> bool {
         cur = e.source();
     }
     false
+}
+
+/// Whether opening a KV bucket failed because the hub request timed out or had no
+/// responders (exit 10 `Unreachable`), rather than because the bucket is absent.
+fn is_unreachable_kv_open(err: &jetstream::context::KeyValueError) -> bool {
+    is_unreachable_request(err)
 }
 
 /// A seat's durable inbox consumer (`inbox-<seat>`).
