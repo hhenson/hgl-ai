@@ -175,6 +175,10 @@ pub struct Lane {
     /// First job given a slot, before its worker can race another worker.
     #[cfg(feature = "integration-tests")]
     pub first_dispatch: std::sync::OnceLock<String>,
+    /// Hold cleanup while a test shuts down the actual job and advances its clock.
+    #[cfg(feature = "integration-tests")]
+    pub cleanup_fixture:
+        std::sync::OnceLock<mpsc::Sender<(Cancel, tokio::sync::oneshot::Sender<()>)>>,
     /// The cleanup of leftover job directories and cache slots ran once; no job is taken
     /// before. One that failed is retried each heartbeat beside the jobs (hgl-ai#1250).
     swept: AtomicBool,
@@ -262,6 +266,8 @@ impl Lane {
             busy: AtomicU32::new(0),
             #[cfg(feature = "integration-tests")]
             first_dispatch: Default::default(),
+            #[cfg(feature = "integration-tests")]
+            cleanup_fixture: Default::default(),
             swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             leftovers: Mutex::new(None),
@@ -3148,11 +3154,29 @@ async fn execute_job(
                 shutdown.clone(),
             )
         });
+        let backup_job = job.clone();
         let drive = blocking(move || {
             driver::drive(ex.as_ref(), &w, &recipe, &m, &opts, &c, &mut |s| {
                 // Persist the completed steps before waiting on wake or hub I/O.
                 if let Err(e) = store::write_builder_progress(&opts.log_dir, s, seq) {
                     tracing::warn!("saving progress for {}: {e}", s.id);
+                    // Wake, sibling shutdown and workspace cleanup can all
+                    // outlast the shared publication budget. Preserve a gate
+                    // failure when the driver first reports it, before them.
+                    if let Some((rt, _, bus, budget, _)) = &check {
+                        let mut failed = s.clone();
+                        if settle_failed_gate(opts.gate, &mut failed) {
+                            let saved = rt.block_on(budget.run(retry_stage(|| {
+                                store::stage_candidate(bus, &backup_job, seq, &failed)
+                            })));
+                            if !matches!(saved, Some(Ok(()))) {
+                                tracing::warn!(
+                                    "could not stage failed steps for {}: {saved:?}",
+                                    s.id
+                                );
+                            }
+                        }
+                    }
                 }
                 if let Some((rt, lane, bus, budget, shutdown)) = &check
                     && !rt.block_on(budget.holds(lane.await_wake(bus, &c)))
@@ -3182,6 +3206,12 @@ async fn execute_job(
             driven.summary.reason = Some("ahead pull request landed or closed".into());
         }
         // Cleanup is part of done.
+        #[cfg(feature = "integration-tests")]
+        if let Some(pause) = lane.cleanup_fixture.get() {
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            let _ = pause.send((shutdown.clone(), resume)).await;
+            let _ = wait.await;
+        }
         if let Some(j) = &ws.job {
             lane.live
                 .lock()
@@ -3260,6 +3290,17 @@ async fn execute_job(
             return None;
         }
         return Some(driven.summary);
+    }
+}
+
+// The normal publication backoff exits at cancellation. Retry one transient
+// staging error immediately, still inside the original job's StopBudget.
+async fn retry_stage<F: Future<Output = Result<(), store::StoreError>>>(
+    mut write: impl FnMut() -> F,
+) -> Result<(), store::StoreError> {
+    match write().await {
+        Err(e) if transient(&e) => write().await,
+        result => result,
     }
 }
 
@@ -4371,7 +4412,7 @@ async fn finish(
         // before that wait, even when this incarnation can no longer publish.
         // Redelivery rechecks ownership and applies any stop to the backup.
         if !saved && !sealed && lane.sleep_grace.is_some() {
-            match store::stage_candidate(bus, job, seq, s).await {
+            match retry_stage(|| store::stage_candidate(bus, job, seq, s)).await {
                 Ok(()) => saved = true,
                 Err(e) if transient(&e) => {
                     tracing::warn!("staging {} before wake: {e}; retrying", s.id);
@@ -5624,6 +5665,26 @@ mod tests {
         assert_eq!(queued_ms("20261207T101600Z", now), Some(0));
         assert_eq!(queued_ms("yesterday", now), None);
         assert_eq!(queued_ms("", now), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_staging_error_during_shutdown_retries_in_the_same_budget() {
+        let shutdown = Cancel::default();
+        let budget = StopBudget::new(&shutdown);
+        let mut attempts = 0;
+        let staged = budget
+            .run(retry_stage(|| {
+                attempts += 1;
+                std::future::ready(if attempts == 1 {
+                    shutdown.cancel();
+                    Err(store::StoreError::Bus(unanswered()))
+                } else {
+                    Ok(())
+                })
+            }))
+            .await;
+        assert!(matches!(staged, Some(Ok(()))));
+        assert_eq!(attempts, 2);
     }
 
     /// hgl-ai#1699: a hub write already waiting when the job is cancelled gets
