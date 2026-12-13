@@ -8,7 +8,13 @@ use hgl_ai_install::{BusHub, System, doctor};
 use super::server::real_system;
 use super::{Ctx, EXIT_FAIL, EXIT_OK};
 
-pub async fn run(ctx: &Ctx, podman: bool, fix: bool, watch: bool) -> anyhow::Result<i32> {
+pub async fn run(
+    ctx: &Ctx,
+    podman: bool,
+    fix: bool,
+    watch: bool,
+    local: bool,
+) -> anyhow::Result<i32> {
     let sys = real_system(ctx)?;
     if watch {
         let cfg = ctx.load_config()?;
@@ -42,8 +48,10 @@ pub async fn run(ctx: &Ctx, podman: bool, fix: bool, watch: bool) -> anyhow::Res
         Box::pin(doctor::run_with(&sys, &BusHub, Some(&PortFiles::new()))).await
     };
     if !podman {
-        checks.extend(builder_tool_preflight(ctx).await);
-        checks.extend(release_preflight(ctx).await);
+        checks.extend(builder_tool_preflight(ctx, local).await);
+        if !local {
+            checks.extend(release_preflight(ctx).await);
+        }
     }
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&checks)?);
@@ -64,7 +72,7 @@ fn exit_code(checks: &[doctor::Check]) -> i32 {
 }
 
 /// Every live builder's reported tools against every step of every active recipe.
-async fn builder_tool_preflight(ctx: &Ctx) -> Vec<doctor::Check> {
+async fn builder_tool_preflight(ctx: &Ctx, local: bool) -> Vec<doctor::Check> {
     let Ok(cfg) = ctx.load_config() else {
         return Vec::new();
     };
@@ -88,6 +96,7 @@ async fn builder_tool_preflight(ctx: &Ctx) -> Vec<doctor::Check> {
     match hgl_ai_build::preflight::active_tool_gaps(&bus).await {
         Ok(gaps) => gaps
             .into_iter()
+            .filter(|gap| !local || gap.builder == cfg.host)
             .map(|gap| {
                 let fix = gap
                     .missing

@@ -38,6 +38,8 @@ fn host(name: &str, seat: &str) -> HostRecord {
     HostRecord {
         host: name.into(),
         bridge: Some(BridgeInstance {
+            running_version: String::new(),
+            started_at: String::new(),
             id: format!("{name}.1"),
             pid: 1,
             upgrading: false,

@@ -91,7 +91,7 @@ pub fn render_conf_ws(
 }
 
 /// The cleartext backend is reachable only through loopback.
-pub(crate) fn websocket_listen(port: u16) -> std::net::SocketAddr {
+pub(crate) fn loopback(port: u16) -> std::net::SocketAddr {
     (std::net::Ipv4Addr::LOCALHOST, port).into()
 }
 
@@ -101,7 +101,7 @@ fn render_websocket(w: &Websocket) -> String {
         "# The console's page, through the local TLS proxy.\n\
          websocket {{\n  host: \"{}\"\n  port: {}\n  no_tls: true\n  \
          allowed_origins: [{}]\n}}\n\n",
-        websocket_listen(w.port).ip(),
+        loopback(w.port).ip(),
         w.port,
         origins.join(", ")
     )

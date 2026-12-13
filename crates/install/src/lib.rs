@@ -14,6 +14,7 @@ pub mod conf;
 pub mod doctor;
 pub mod env;
 pub mod forge;
+pub mod host;
 pub mod hub;
 pub mod nats;
 pub mod server;

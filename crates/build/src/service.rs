@@ -569,6 +569,9 @@ impl Lane {
         let ready = self.conn.is_none()
             || (self.swept.load(Ordering::SeqCst) && (!promoting || self.busy() > 0));
         BuilderRecord {
+            running_version: env!("CARGO_PKG_VERSION").into(),
+            started_at: hgl_ai_bus::upgrade::started_at().into(),
+            pid: Some(std::process::id()),
             projected_bases: true,
             power: Default::default(),
             label: self.label.clone(),

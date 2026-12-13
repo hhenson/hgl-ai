@@ -122,6 +122,9 @@ impl Power {
 pub struct Config {
     /// A label for this host; never a network name or address.
     pub host: String,
+    /// Host agent trust roots, installed locally at bootstrap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_keys: Option<hgl_ai_proto::host::HostKeys>,
     /// Opt in to the attended macOS client and its restricted note intake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_user: Option<SingleUser>,
@@ -1269,6 +1272,7 @@ impl Config {
     pub fn new(host: impl Into<String>) -> Self {
         Config {
             host: host.into(),
+            host_keys: None,
             single_user: None,
             hub: Hub::default(),
             egress: Default::default(),
