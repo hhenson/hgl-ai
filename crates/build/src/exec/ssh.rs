@@ -55,8 +55,6 @@ const SSH_FAILED: i32 = 255;
 const GIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SHORT: Duration = Duration::from_secs(30);
 const PS_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
-// Emitted by the payload itself, after the wrapper's owner and cancellation checks.
-const PS_STEP_START: &str = "hgl-ai-powershell-step-started";
 const KILL_GRACE: Duration = Duration::from_secs(10);
 /// Recursive cache measurements and removals can traverse large Cargo trees.
 const FILE_TREE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -167,7 +165,7 @@ impl Dialect {
     pub fn step_body(self, dir: &str, env: &[(String, String)], run: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
-                "[Console]::Error.WriteLine('{PS_STEP_START}')\n[Console]::Error.Flush()\n$ErrorActionPreference = 'Continue'\n{}",
+                "$ErrorActionPreference = 'Continue'\n{}",
                 self.step_body_after_header(dir, env, run)
             ),
             Dialect::Posix => {
@@ -542,18 +540,12 @@ fn run_with_timeout(
     })
 }
 
-/// Consume transport and optional step markers in order without mixing them into Git output,
+/// Consume an initial acknowledgement line without mixing it into Git output,
 /// step logs or stderr diagnostics. SSH may emit diagnostics before it; bound the
 /// scan even when a diagnostic has no newline.
-fn pump_output(
-    r: impl Read,
-    ack: Option<&OnceLock<Instant>>,
-    payload: Option<&OnceLock<Instant>>,
-    mut emit: impl FnMut(&[u8]),
-) {
+fn pump_output(r: impl Read, ack: Option<&OnceLock<Instant>>, mut emit: impl FnMut(&[u8])) {
     let mut r = BufReader::new(r);
-    for (marker, signal) in [(remote_owner::PS_STDIN_ACK, ack), (PS_STEP_START, payload)] {
-        let Some(signal) = signal else { continue };
+    if let Some(ack) = ack {
         let mut line = Vec::new();
         let mut at_line_start = true;
         loop {
@@ -563,9 +555,9 @@ fn pump_output(
             }
             if at_line_start
                 && matches!(line.strip_suffix(b"\n"), Some(text)
-                    if text.strip_suffix(b"\r").unwrap_or(text) == marker.as_bytes())
+                    if text.strip_suffix(b"\r").unwrap_or(text) == remote_owner::PS_STDIN_ACK.as_bytes())
             {
-                let _ = signal.set(Instant::now());
+                let _ = ack.set(Instant::now());
                 break;
             }
             at_line_start = line.ends_with(b"\n");
@@ -591,7 +583,7 @@ fn reader(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut b = Vec::new();
-        pump_output(r, ack.as_deref(), None, |chunk| {
+        pump_output(r, ack.as_deref(), |chunk| {
             let left = limit.saturating_add(1).saturating_sub(b.len() as u64);
             b.extend_from_slice(&chunk[..left.min(chunk.len() as u64) as usize]);
         });
@@ -2781,7 +2773,6 @@ impl Executor for Ssh {
         let recorded_nonce = recorded.as_ref().map(|(_, nonce)| nonce);
         let ack = (self.dialect == Dialect::PowerShell && stdin_bytes.is_some())
             .then(|| Arc::new(OnceLock::new()));
-        let payload = ack.as_ref().map(|_| Arc::new(OnceLock::new()));
         let mut c = if ack.is_some() {
             conn.powershell_stdin_command()
         } else {
@@ -2849,9 +2840,8 @@ impl Executor for Ssh {
         if let Some(err) = child.stderr.take() {
             let (file, tail, done) = (file.clone(), stderr_tail.clone(), done_tx.clone());
             let ack = ack.clone();
-            let payload = payload.clone();
             std::thread::spawn(move || {
-                copy_with_tail(err, &file, &tail, ack.as_deref(), payload.as_deref());
+                copy_with_tail(err, &file, &tail, ack.as_deref());
                 let _ = done.send(());
             });
         }
@@ -2939,7 +2929,6 @@ impl Executor for Ssh {
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        let ended = Instant::now();
         if ack.is_none() && killing.is_some() && !remote_killed {
             if let Some(nonce) = recorded_nonce {
                 if matches!(
@@ -2980,21 +2969,20 @@ impl Executor for Ssh {
         }
         let tail = String::from_utf8_lossy(&stderr_tail.lock().unwrap_or_else(|e| e.into_inner()))
             .into_owned();
-        // Transport setup still counts against the deadline. A short payload's
-        // marker can be read after exit, so bound its interval at execution end.
-        r.launched = match payload.as_deref() {
+        // The deadline includes setup, but step timing begins at the payload's
+        // acknowledgement when the transport provides one. Discard a late
+        // acknowledgement that arrived while draining a timed-out session.
+        r.launched = match ack.as_deref() {
             None => Some(transport_started),
             Some(_) if startup_timed_out => None,
-            Some(start) => start.get().map(|at| (*at).min(ended)),
+            Some(ack) => ack.get().copied(),
         };
-        r.wall = r
-            .launched
-            .map_or(Duration::ZERO, |at| ended.duration_since(at));
+        r.wall = r.launched.map_or(Duration::ZERO, |at| at.elapsed());
         r.exit = Some(status.unwrap_or(128 + 9));
         let start = recorded
             .as_ref()
             .map(|(owner, nonce)| (*owner, nonce.as_str()));
-        let startup_missing = startup_timed_out || waiting_for_bootstrap(ack.as_deref());
+        let startup_missing = r.launched.is_none();
         if startup_missing {
             r.stopped = stop.load(Ordering::SeqCst);
             if startup_timed_out {
@@ -3551,10 +3539,9 @@ fn copy_with_tail(
     file: &Mutex<std::fs::File>,
     tail: &Mutex<Vec<u8>>,
     ack: Option<&OnceLock<Instant>>,
-    payload: Option<&OnceLock<Instant>>,
 ) {
     const KEEP: usize = 2048;
-    pump_output(r, ack, payload, |chunk| {
+    pump_output(r, ack, |chunk| {
         if let Ok(mut f) = file.lock() {
             let _ = f.write_all(chunk);
         }
@@ -3923,7 +3910,7 @@ mod tests {
         let input = format!("{long_diagnostic}warning\r\n{marker}\r\n{marker}\nerror");
         let ack = OnceLock::new();
         let mut received = Vec::new();
-        pump_output(input.as_bytes(), Some(&ack), None, |chunk| {
+        pump_output(input.as_bytes(), Some(&ack), |chunk| {
             received.extend_from_slice(chunk)
         });
         assert!(!waiting_for_bootstrap(Some(&ack)));
