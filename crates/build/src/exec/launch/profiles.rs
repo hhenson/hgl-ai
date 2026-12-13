@@ -19,8 +19,8 @@ impl Probe {
     }
 
     fn spawn(port: u16, cap: u64, action: &str) -> io::Result<Self> {
-        let dir = tempfile::tempdir()?;
         let home = hgl_ai_seatbelt::service_home()?;
+        let dir = tempfile::tempdir_in(&home)?;
         let root = dir.path();
         let work = root.join("work");
         std::fs::create_dir(&work)?;

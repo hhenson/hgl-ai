@@ -245,6 +245,11 @@ impl Host {
         })
     }
 
+    /// A session must reserve its enforced limit, even with per-step profiles.
+    fn reserves_limit(&self) -> bool {
+        self.profiles || self.session_jobs.is_some()
+    }
+
     /// The gate covers both ledger generations and the live memory sample.
     fn free(
         &self,
@@ -447,15 +452,14 @@ impl Client {
             .peaks
             .expected(repo, &step.name, self.host.margin)
             .map(|bytes| bytes.min(step.memcap_bytes()));
-        // A serial session with an explicit estimate may use a smaller
-        // pool exclusively. Lower its enforced limit to that same grant.
-        let exclusive = !self.host.profiles
-            && self.host.session_jobs.is_some()
+        // An estimated session step may use a smaller pool exclusively.
+        // Lower its enforced limit to that same grant at dispatch.
+        let exclusive = self.host.reserves_limit()
             && step.memcap_bytes() > self.host.total
             && step.memory_per_job_mib.is_some();
         let minimum = if exclusive {
             self.host.total.max(step.job_bytes())
-        } else if self.host.profiles || self.host.session_jobs.is_some() {
+        } else if self.host.reserves_limit() {
             step.memcap_bytes()
         } else if step.memory_per_job_mib.is_some() {
             expected.unwrap_or(0).max(step.job_bytes())
@@ -496,10 +500,7 @@ impl Client {
                 }
                 None => free.jobs(step, starting),
             };
-            let bytes = if !self.host.profiles
-                && self.host.session_jobs.is_none()
-                && step.memory_per_job_mib.is_some()
-            {
+            let bytes = if !self.host.reserves_limit() && step.memory_per_job_mib.is_some() {
                 minimum.max(step.job_bytes().saturating_mul(jobs as u64))
             } else {
                 minimum
@@ -751,7 +752,7 @@ pub(super) struct Permit {
 
 impl Permit {
     pub(super) fn session_limit(&self, cap: u64) -> u64 {
-        if self.host.session_jobs.is_some() && !self.host.profiles {
+        if self.host.reserves_limit() {
             cap.min(self.host.total)
         } else {
             cap
@@ -1185,17 +1186,31 @@ mod tests {
     }
 
     #[test]
-    fn an_estimated_serial_step_can_use_a_smaller_pool_exclusively() {
-        let mut host = Host::new(24 << 30, 32, false);
-        Arc::get_mut(&mut host).unwrap().session_jobs = Some(12);
-        let a = host.build().client(|| {});
-        let b = host.build().client(|| {});
+    fn an_estimated_session_step_can_use_a_smaller_pool_exclusively() {
         let mut step = step("memory_per_job_mib=2816\njob_budget_mib=21504");
         step.memcap_gb = Some(28);
-        let held = a.admit(0, "demo", &step, 1).unwrap().unwrap();
-        assert_eq!(held.jobs, 7);
-        assert_eq!(held.session_limit(step.memcap_bytes()), 24 << 30);
-        assert!(b.take(1, false).is_none());
+        for profiles in [false, true] {
+            let mut host = Host::new(24 << 30, 32, false);
+            let pool = Arc::get_mut(&mut host).unwrap();
+            pool.session_jobs = Some(12);
+            pool.profiles = profiles;
+            let a = host.build().client(|| {});
+            let b = host.build().client(|| {});
+            let busy = b.take(1, false).unwrap();
+            assert!(a.admit(0, "demo", &step, 1).unwrap().is_none());
+            drop(busy);
+            let held = a.admit(0, "demo", &step, 1).unwrap().unwrap();
+            assert_eq!(held.jobs, 7);
+            let cap = held.session_limit(step.memcap_bytes());
+            assert_eq!(cap, 24 << 30);
+            #[cfg(target_os = "macos")]
+            if profiles {
+                held.registration()
+                    .profile("0123456789abcdef0123456789abcdef", cap)
+                    .unwrap();
+            }
+            assert!(b.take(1, false).is_none());
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -1091,7 +1091,7 @@ impl CapChild {
                 // running indefinitely on a lower bound.
                 next = now;
                 incomplete += 1;
-                if incomplete >= 8 {
+                if incomplete >= procs::macos::MAX_INCOMPLETE {
                     return Err(io::Error::other("incomplete step process or RSS census"));
                 }
             }

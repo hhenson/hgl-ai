@@ -23,6 +23,8 @@ pub struct StepTree {
     marker: CString,
 }
 
+pub(crate) const MAX_INCOMPLETE: usize = 8;
+
 #[derive(Default)]
 pub(crate) struct Sample {
     pub members: Vec<Process>,
@@ -126,9 +128,8 @@ impl StepTree {
     /// Verify the exact leader and worker of each of two concurrent
     /// builder-step profiles, including RSS and permission to signal.
     pub fn verify(&self, leader: u32, worker: u32) -> io::Result<()> {
-        let sample = self.sweep(0, None)?;
-        if !sample.complete
-            || sample.members.len() != 2
+        let sample = verification_sample(|| self.sweep(0, None))?;
+        if sample.members.len() != 2
             || leader == worker
             || ![leader, worker]
                 .iter()
@@ -161,6 +162,18 @@ impl StepTree {
             std::thread::sleep(crate::POLL);
         }
     }
+}
+
+/// An outgoing build can fork or exit between the probe's two censuses.
+/// Retry only incomplete observations. A complete mismatch is conclusive.
+fn verification_sample(mut sweep: impl FnMut() -> io::Result<Sample>) -> io::Result<Sample> {
+    for _ in 0..MAX_INCOMPLETE {
+        let sample = sweep()?;
+        if sample.complete {
+            return Ok(sample);
+        }
+    }
+    Err(io::Error::other("incomplete builder profile census"))
 }
 
 impl Sample {
@@ -215,6 +228,31 @@ fn user_pids() -> io::Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_retries_incomplete_censuses_only_up_to_the_limit() {
+        let mut attempts = 0;
+        let sample = verification_sample(|| {
+            attempts += 1;
+            Ok(Sample {
+                complete: attempts == 2,
+                ..Sample::default()
+            })
+        })
+        .unwrap();
+        assert!(sample.complete);
+        assert_eq!(attempts, 2);
+
+        let mut attempts = 0;
+        assert!(
+            verification_sample(|| {
+                attempts += 1;
+                Ok(Sample::default())
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, MAX_INCOMPLETE);
+    }
 
     #[test]
     fn missing_task_data_is_not_a_zero_byte_process() {
