@@ -1002,12 +1002,25 @@ impl<B: BusApi> Bridge<B> {
         let mut sync_pending = false;
         // Removals and deregistrations owed from before (a restart) are tried at once, after the
         // inbox has handed over its notes (hgl-ai#872): a reassignment still in the stream proves
-        // the tree is the task's again, and it must not be removed first.
-        if !lock(&seat.cleanup).is_empty() {
+        // the tree is the task's again, and it must not be removed first. While local removal
+        // still owns a tree present on disk, suspend that tree's deregistration deadline so a
+        // failing removal retry never leaves an expired startup deregistration spinning.
+        let owed_removals = lock(&seat.cleanup).list();
+        if !owed_removals.is_empty() {
             st.cleanup_due = Some(Instant::now());
         }
         for d in lock(&seat.deregister).list() {
-            st.deregister_due.insert(d.generation_key(), Instant::now());
+            let task = d.task();
+            let removal_owed = owed_removals
+                .iter()
+                .any(|o| o.task() == task && o.review == d.review);
+            let dir_exists = self
+                .roles
+                .task_dir(seat.name(), &task, d.review)
+                .is_some_and(|p| p.exists());
+            if !(removal_owed && dir_exists) {
+                st.deregister_due.insert(d.generation_key(), Instant::now());
+            }
         }
         let mut cleanup_wait_drain: Option<Instant> = None;
         let every = self.opts.in_progress_every;

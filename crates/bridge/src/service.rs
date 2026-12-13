@@ -368,13 +368,14 @@ impl<B: BusApi> Bridge<B> {
     pub(crate) fn try_registry_lock_or_watch(&self, key: &str) -> RegistryTry {
         let mut reg = lock(&self.registry);
         let entry = registry_entry_locked(&mut reg, key);
+        let rx = entry.released.subscribe();
         match entry.mutex.clone().try_lock_owned() {
             Ok(guard) => {
+                drop(rx);
                 drop(reg);
                 RegistryTry::Acquired(self.build_guard(&entry, guard))
             }
             Err(_) => {
-                let rx = entry.released.subscribe();
                 drop(reg);
                 RegistryTry::Busy(rx)
             }

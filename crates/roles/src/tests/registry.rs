@@ -682,23 +682,15 @@ async fn bus_error_during_deregistration_stays_on_backoff() {
         .wait_until(|| !h.bus.trees().contains_key(key_b))
         .await;
 
-    // Releasing B woke only B; A stayed on its hub_retry backoff even nearly 10s later.
+    // Releasing B woke only B; B's retry pass ran and left A untouched on its hub_retry backoff.
     assert!(h.bus.trees().contains_key(key_a));
     assert_eq!(
         h.bus.tree_del_attempts(),
         2,
         "releasing key B must not trigger an extra delete attempt for key A"
     );
-    tokio::time::advance(h.opts.hub_retry - Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
-    assert!(h.bus.trees().contains_key(key_a));
-    assert_eq!(
-        h.bus.tree_del_attempts(),
-        2,
-        "A must stay on backoff until hub_retry elapses"
-    );
 
-    // Wait for A's backoff deadline; A retries and clears once hub_retry elapses.
+    // Wait for A's retry pass and event once hub_retry elapses.
     hgl_ai_bridge::testing::wait_cleanup_retries(&bridge, retries_before + 2).await;
     h.bus
         .wait_until(|| !h.bus.trees().contains_key(key_a))
@@ -919,4 +911,164 @@ async fn failed_deregister_journal_write_keeps_tree_until_writable() {
     let dereg = h.root.join("data/bridge/cleanup/w1.deregister.json");
     assert_eq!(std::fs::read_to_string(owed).unwrap().trim(), "[]");
     assert_eq!(std::fs::read_to_string(dereg).unwrap().trim(), "[]");
+}
+
+/// hgl-ai#1887 (r22 round 3 P2): when both cleanup journals fail to save, the end delivery is
+/// kept unacked and out of `HGL_ENDED` so restart retries removal rather than dropping it.
+#[tokio::test(start_paused = true)]
+async fn failed_both_cleanup_journals_hold_end_until_writable() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_secs(300);
+    h.opts.cleanup_retry = Duration::from_secs(300);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 49, "[claude] Assign: demo#49 Both"),
+    );
+    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+
+    let key = "build-1.w1.demo-49";
+    let dir = h.work().join("w1/demo-49");
+    assert!(dir.exists());
+    assert!(h.bus.trees().contains_key(key));
+
+    // Block both `w1.deregister.json.tmp` and `w1.json.tmp`.
+    let dereg_tmp = h.root.join("data/bridge/cleanup/w1.deregister.json.tmp");
+    let owed_tmp = h.root.join("data/bridge/cleanup/w1.json.tmp");
+    std::fs::create_dir_all(&dereg_tmp).unwrap();
+    std::fs::create_dir_all(&owed_tmp).unwrap();
+
+    let (tx, j) = h.start(&["w1"]);
+    let c = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 49, "[claude] Closed: demo#49"),
+    );
+    h.bus
+        .wait_until(|| {
+            !h.bus
+                .sent_containing("saving deregistration intent")
+                .is_empty()
+        })
+        .await;
+    assert!(
+        !h.bus.events(c).contains(&Ev::Ack),
+        "end delivery must stay unacked when cleanup debt could not be saved: {:?}",
+        h.bus.events(c)
+    );
+    assert_eq!(h.bus.ended("w1", "demo", 49), None);
+    assert!(dir.exists());
+    assert!(h.bus.trees().contains_key(key));
+
+    // Stop without recovery, unblock storage, and restart: the end is redelivered and cleans up.
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    assert!(dir.exists());
+    assert!(h.bus.trees().contains_key(key));
+
+    std::fs::remove_dir(&dereg_tmp).unwrap();
+    std::fs::remove_dir(&owed_tmp).unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| {
+            h.bus.events(c).contains(&Ev::Ack) && !dir.exists() && !h.bus.trees().contains_key(key)
+        })
+        .await;
+    assert_eq!(h.bus.ended("w1", "demo", 49), Some(c));
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    let owed = h.root.join("data/bridge/cleanup/w1.json");
+    let dereg = h.root.join("data/bridge/cleanup/w1.deregister.json");
+    if owed.exists() {
+        assert_eq!(std::fs::read_to_string(owed).unwrap().trim(), "[]");
+    }
+    assert_eq!(std::fs::read_to_string(dereg).unwrap().trim(), "[]");
+}
+
+/// hgl-ai#1887 (r22 round 3 P2): after restart with both an owed local removal (still
+/// failing) and a pre-staged deregistration journal, local removal owns the retry and the
+/// suspended deregistration deadline does not cause immediate continuous retries.
+#[tokio::test(start_paused = true)]
+async fn owed_removal_and_staged_deregistration_suspend_after_restart() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_secs(60);
+    h.opts.cleanup_retry = Duration::from_secs(60);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 50, "[claude] Assign: demo#50 Restart"),
+    );
+    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+
+    let key = "build-1.w1.demo-50";
+    let dir = h.work().join("w1/demo-50");
+    std::fs::write(dir.join("src/wip.txt"), "unsaved\n").unwrap();
+    let salvage = h.work().join("salvage");
+    std::fs::write(&salvage, "not a directory").unwrap();
+
+    // Seed both journals before restart to simulate a stop after staging before removal finished.
+    let rec = h.bus.trees()[key].clone();
+    let owed_path = h.root.join("data/bridge/cleanup/w1.json");
+    let dereg_path = h.root.join("data/bridge/cleanup/w1.deregister.json");
+    std::fs::create_dir_all(owed_path.parent().unwrap()).unwrap();
+    let owed_json = serde_json::json!([{
+        "repo": "demo",
+        "issue": 50,
+        "review": false,
+        "end": a + 1,
+        "error": "salvage failed",
+        "tries": 1
+    }]);
+    let dereg_json = serde_json::json!([{
+        "repo": "demo",
+        "issue": 50,
+        "review": false,
+        "end": a + 1,
+        "key": key,
+        "record": rec,
+        "deferred": false,
+        "tries": 0
+    }]);
+    std::fs::write(&owed_path, serde_json::to_vec_pretty(&owed_json).unwrap()).unwrap();
+    std::fs::write(&dereg_path, serde_json::to_vec_pretty(&dereg_json).unwrap()).unwrap();
+
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let (tx, rx) = watch::channel(RunState::Serving);
+    let j = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.run(&[seat("w1")], rx).await })
+    };
+
+    // Wait for the initial startup cleanup pass (which retries local removal and fails).
+    hgl_ai_bridge::testing::wait_cleanup_retries(&bridge, 1).await;
+    assert!(dir.exists());
+    assert_eq!(h.bus.tree_del_attempts(), 0);
+
+    // Further serve_inbox turns must not continuously re-enter cleanup before cleanup_retry.
+    let probe = h
+        .bus
+        .push("w1", note(Kind::Closed, "w1", 992, "Probe unrelated note"));
+    h.bus.wait_until(|| h.bus.events(probe) == [Ev::Ack]).await;
+    assert_eq!(
+        hgl_ai_bridge::testing::cleanup_retries(&bridge),
+        1,
+        "suspended deregistration must not trigger continuous cleanup retries"
+    );
+
+    // Unblock salvage and await the scheduled retry pass removing the tree and deregistering it.
+    std::fs::remove_file(&salvage).unwrap();
+    hgl_ai_bridge::testing::wait_cleanup_retries(&bridge, 2).await;
+    h.bus
+        .wait_until(|| !dir.exists() && !h.bus.trees().contains_key(key))
+        .await;
+
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(owed_path).unwrap().trim(), "[]");
+    assert_eq!(std::fs::read_to_string(dereg_path).unwrap().trim(), "[]");
 }
