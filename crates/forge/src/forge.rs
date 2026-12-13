@@ -766,6 +766,16 @@ pub struct LandPull {
     pub labels: Vec<String>,
 }
 
+/// A controller hold follows the PR across pushes until explicitly cleared.
+pub fn check_landing_hold(labels: &[String]) -> Result<()> {
+    if labels.iter().any(|l| l.trim().eq_ignore_ascii_case("hold")) {
+        return Err(crate::invalid(
+            "landing refused: pull request has the hold label",
+        ));
+    }
+    Ok(())
+}
+
 /// The fleet-wide reads of the coordinator, the backlog and intake (FORGE-2, 2b). A provider
 /// owns its batching, paging and allowance; each answer is complete or an error.
 pub trait FleetReads: Sync {

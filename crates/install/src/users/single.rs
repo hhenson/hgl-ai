@@ -227,6 +227,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 allow.push(format!("$KV.{KV_BUILD}.{COMPLETION_KEYS}"));
             }
             if role == Role::Coord {
+                allow.push(format!("$KV.{KV_BUILD}.nightly.>"));
                 allow.push(format!("{}.>", hgl_ai_proto::ROUTING_PREFIX));
                 allow.push(format!("$KV.{KV_METRICS}.>"));
                 allow.push(format!("$KV.{KV_PRECHECK}.counter.>"));
@@ -393,6 +394,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             "coordinator",
             "watcher",
             hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
+            hgl_ai_proto::timer::SCHEDULE_NIGHTLY,
         ])),
         Role::Lander => allow.extend(events_feeds(&[
             "pin-updater",

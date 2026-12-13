@@ -1,0 +1,267 @@
+//! Real JetStream and the in-memory Forgejo transport. All periods are scripted.
+use super::*;
+use crate::coord::fleet_health::{BusHub, check_now};
+use crate::live_tests::{bus, hub};
+use crate::testutil::forgejo::Fixture;
+use hgl_ai_bus::scheduler::{BusSchedulerBackend, SchedulerEngine};
+use hgl_ai_bus::timers::TimerStore;
+use hgl_ai_config::Fleet;
+use hgl_ai_proto::timer::secs_to_stamp;
+
+const DUE: i64 = 20_833 * DAY + 2 * 3600;
+const RECIPE: &str =
+    "repo = 'hgl-ai'\n[[step]]\nname = 'integration'\non = ['nightly']\nrun = 'true'\n";
+
+async fn setup(b: &Bus) -> (Fixture, u64, [BuilderRecord; 2]) {
+    let fx = Fixture::new(&[REPO]);
+    fx.api.set(|r| {
+        r.main = "1".repeat(40);
+        r.file(&"1".repeat(40), "recipes/hgl-ai.toml", RECIPE);
+    });
+    let (_, rev) = store::recipe_put(b, RECIPE, None).await.unwrap();
+    let lanes = PLATFORMS.map(|platform| {
+        serde_json::from_value(serde_json::json!({
+            "label": platform.as_str(), "inbox": format!("builder-{platform}"),
+            "platform": platform, "executor": "local", "reachable": true, "state": "active",
+            "slots": 1, "busy": 0, "updated_at": "20990101T000000Z"
+        }))
+        .unwrap()
+    });
+    for lane in &lanes {
+        b.builder_put(lane).await.unwrap();
+    }
+    let config: hgl_ai_config::Config = toml::from_str(concat!(
+        "host = 'fixture'\n",
+        include_str!("../../../../../examples/hgl-fleet.toml")
+    ))
+    .unwrap();
+    let desired = config
+        .scheduler
+        .desired_schedules()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name.as_str() == SCHEDULE_NIGHTLY)
+        .unwrap();
+    let store = TimerStore::try_acquire(b, "nightly-test:1").await.unwrap();
+    let mut backend = BusSchedulerBackend::new(b, store);
+    let mut engine = SchedulerEngine::new("nightly-test:1", vec![desired]);
+    engine.step(&mut backend, DUE - 1).await.unwrap();
+    assert_eq!(
+        engine
+            .step(&mut backend, DUE)
+            .await
+            .unwrap()
+            .ticks_published,
+        1
+    );
+    (fx, rev, lanes)
+}
+
+async fn check(b: &Bus, s: &Settings, at: i64) -> Vec<String> {
+    let hub = BusHub {
+        bus: b,
+        settings: s,
+        fleet: &Fleet::default(),
+        turn_timeout: Duration::ZERO,
+    };
+    check_now(&hub, at).await.unwrap();
+    b.read_page(std::slice::from_ref(&s.controller), 1, 50)
+        .await
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|n| n.note.body)
+        .collect()
+}
+
+#[tokio::test]
+async fn nightly_restart_replays_only_the_unsent_request_and_pins_once() {
+    let h = hub().unwrap();
+    let b = bus(&h).await;
+    let (fx, rev, lanes) = setup(&b).await;
+    let batch = fx
+        .run(async {
+            let forge = forge::for_repo(&fx.gh, &fx.s, REPO).unwrap();
+            Batch::pin(&b, &fx.s, DUE, &forge).await.unwrap()
+        })
+        .await;
+    assert_eq!(batch.recipe_rev, Some(rev));
+    assert_eq!(batch.head, "1".repeat(40));
+    batch.save(&b, 0).await.unwrap();
+    assert!(batch.save(&b, 0).await.is_err());
+    // Stop between the first publish and its checkpoint. Main, the recipe
+    // and the advertised lanes all change before redelivery.
+    let first = &batch.requests[0].job;
+    let note = request::note(fx.s.coord_seat.clone(), &lanes[0], first).unwrap();
+    let sent = b
+        .send_with_id(&note, &format!("nightly-{}", first.id))
+        .await
+        .unwrap();
+    fx.api.set(|r| r.main = "2".repeat(40));
+    store::recipe_put(&b, &format!("{RECIPE}# changed"), None)
+        .await
+        .unwrap();
+    b.builder_del(&lanes[1].label).await.unwrap();
+    let restarted = bus(&h).await;
+    let mut ticks = TickSubscriber::durable(&restarted, SCHEDULE_NIGHTLY, [SCHEDULE_NIGHTLY])
+        .await
+        .unwrap()
+        .with_clock(hgl_ai_bus::ScriptedClock::new(DUE));
+    fx.run(consume(&restarted, &fx.s, &mut ticks))
+        .await
+        .unwrap();
+    assert!(
+        Batch::load(&b, DUE).await.unwrap().unwrap().0.requests[1]
+            .delivery
+            .is_some()
+    );
+    fx.run(round(&restarted, &fx.s, DUE + 60)).await.unwrap();
+    let (saved, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    assert_eq!(saved.requests[0].delivery, Some(sent.seq));
+    for (i, lane) in lanes.iter().enumerate() {
+        let r = &saved.requests[i];
+        assert_eq!(r.job, batch.requests[i].job);
+        assert_eq!(r.job.recipe_rev, Some(rev));
+        assert_eq!(r.job.head, batch.head);
+        assert_eq!(r.job.worktree_trigger, Some(Trigger::Nightly));
+        assert!(r.job.verdict_key(rev).is_none());
+        let notes = b
+            .read_page(std::slice::from_ref(&lane.inbox), 1, 10)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(r.delivery, Some(notes[0].seq));
+        r.job.check(&notes[0].note).unwrap();
+    }
+    assert_eq!(
+        fx.api
+            .calls()
+            .iter()
+            .filter(|c| c.path.ends_with("branches/main"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn nightly_failure_and_missing_result_each_alert_once() {
+    let h = hub().unwrap();
+    let b = bus(&h).await;
+    let (fx, rev, lanes) = setup(&b).await;
+    fx.run(round(&b, &fx.s, DUE)).await.unwrap();
+    let (batch, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    for (r, lane) in batch.requests.iter().zip(&lanes) {
+        let mut run = request::queued(&r.job, lane);
+        run.status = BuildStatus::Running;
+        run.started_at = secs_to_stamp(DUE + 1);
+        run.recipe_rev = Some(rev);
+        store::run_put(&b, &run).await.unwrap();
+        if lane.platform == Platform::Linux {
+            run.status = BuildStatus::Fail;
+            run.ended_at = Some(secs_to_stamp(DUE + 2));
+            store::publish_receipt(
+                &b,
+                &lane.inbox,
+                &r.job.reply_to,
+                &run,
+                0,
+                Some(ReceiptGeneration::Delivery(r.delivery.unwrap())),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let notes = check(&b, &fx.s, DUE + 3).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("linux: failed"));
+    let (saved, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    assert_eq!(saved.requests[0].status, BuildStatus::Fail);
+    assert_eq!(saved.requests[1].started_at, Some(secs_to_stamp(DUE + 1)));
+    let notes = check(&b, &fx.s, DUE + DAY).await;
+    assert_eq!(notes.len(), 2);
+    assert!(notes[1].contains("macos: missing result"));
+    assert_eq!(check(&b, &fx.s, DUE + DAY + 1).await, notes);
+}
+
+#[tokio::test]
+async fn a_pass_needs_its_own_delivery_and_a_queued_job_has_no_start() {
+    let h = hub().unwrap();
+    let b = bus(&h).await;
+    let (fx, rev, lanes) = setup(&b).await;
+    fx.run(round(&b, &fx.s, DUE)).await.unwrap();
+    let (batch, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    for (r, lane) in batch.requests.iter().zip(&lanes) {
+        let mut run = request::queued(&r.job, lane);
+        store::run_put(&b, &run).await.unwrap();
+        run.recipe_rev = Some(rev);
+        run.status = BuildStatus::Pass;
+        run.started_at = secs_to_stamp(DUE + 1);
+        run.ended_at = Some(secs_to_stamp(DUE + 2));
+        // Only the first job owns this generation.
+        store::publish_receipt(
+            &b,
+            &lane.inbox,
+            &r.job.reply_to,
+            &run,
+            0,
+            Some(ReceiptGeneration::Delivery(
+                batch.requests[0].delivery.unwrap(),
+            )),
+        )
+        .await
+        .unwrap();
+    }
+    let notes = check(&b, &fx.s, DUE + DAY).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("Priority: fleet-health fault"));
+    assert!(notes[0].contains("macos: missing start"));
+    let (saved, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    assert_eq!(saved.requests[0].status, BuildStatus::Pass);
+    assert_eq!(saved.requests[1].status, BuildStatus::Queued);
+}
+
+#[tokio::test]
+async fn a_missing_nightly_lane_does_not_block_the_other_platform() {
+    let h = hub().unwrap();
+    let b = bus(&h).await;
+    let (fx, _, lanes) = setup(&b).await;
+    b.builder_del(&lanes[0].label).await.unwrap();
+    fx.run(round(&b, &fx.s, DUE)).await.unwrap();
+    let (batch, _) = Batch::load(&b, DUE).await.unwrap().unwrap();
+    assert_eq!(batch.requests[0].status, BuildStatus::NotRun);
+    assert!(batch.requests[1].delivery.is_some());
+    let notes = check(&b, &fx.s, DUE).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("linux: not-run"));
+    assert!(notes[0].contains("no eligible builder"));
+    assert_eq!(check(&b, &fx.s, DUE + 1).await, notes);
+}
+
+#[tokio::test]
+async fn nightly_recipe_drift_is_not_run_and_missed_ticks_need_no_batch() {
+    let h = hub().unwrap();
+    let b = bus(&h).await;
+    let (fx, _, lanes) = setup(&b).await;
+    store::recipe_put(&b, &format!("{RECIPE}# drift"), None)
+        .await
+        .unwrap();
+    fx.run(round(&b, &fx.s, DUE)).await.unwrap();
+    for lane in lanes {
+        assert!(
+            b.read_page(&[lane.inbox], 1, 10)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+    let notes = check(&b, &fx.s, DUE).await;
+    assert_eq!(notes.len(), 2);
+    assert!(notes.iter().all(|n| n.contains("not-run")));
+    // No scheduled ticks for two days and no intervening health check.
+    let notes = check(&b, &fx.s, DUE + 3 * DAY).await;
+    assert_eq!(notes.len(), 6, "{notes:?}");
+    assert!(notes[2..].iter().all(|n| n.contains("missing start")));
+    assert_eq!(check(&b, &fx.s, DUE + 3 * DAY + 1).await, notes);
+}

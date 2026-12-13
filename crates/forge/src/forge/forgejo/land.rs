@@ -258,6 +258,11 @@ impl ForgejoForge<'_> {
         {
             return Err(invalid(CHANGED));
         }
+        // This runs again after staging, immediately before moving main.
+        if !pr["labels"].is_array() {
+            return Err(invalid("unreadable landing labels"));
+        }
+        crate::forge::check_landing_hold(&super::labels_of("landing", &pr)?)?;
         let body = opt_text(&pr, "body")?;
         let title = match pr.get("title") {
             Some(Value::String(s)) => s.clone(),

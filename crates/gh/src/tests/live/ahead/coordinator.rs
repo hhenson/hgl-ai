@@ -787,6 +787,44 @@ async fn delayed_failure_from_an_earlier_projection_names_its_main_and_ahead() {
 }
 
 #[tokio::test]
+async fn a_hold_blocks_even_an_uncited_ask_and_the_operators_final_check() {
+    let t = Rig::start(false).await;
+    let mut fx = t.queue_forge(false);
+    fx.s.gates.get_mut("demo").unwrap().verdicts.clear();
+    let ask = format!("Land: demo#7 head {}", t.r.head);
+    let bus = &t.r.b;
+    assert!(
+        verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    fx.api.set(|r| r.set_labels(7, &["HoLd"]));
+    assert!(
+        verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("hold label")
+    );
+    assert!(
+        verify(&fx, bus, 7, &t.r.head, &Default::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("hold label")
+    );
+    fx.api.set(|r| r.set_labels(7, &[]));
+    assert!(
+        verify_ask(&fx, bus, 7, &t.r.head, ask)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base() {
     let mut t = Rig::start(false).await;
     let report = t.ask("7 8").await;

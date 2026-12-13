@@ -2127,7 +2127,7 @@ fn explicit_review_step_runs_despite_unrelated_pr_paths() {
     assert!(!text(&bad).contains("fixture-sensitive-data"));
     std::fs::write(
         &file,
-        "repo='demo'\n[[step]]\nname='new-step'\npaths=['tests/**']\nrun='true'\n",
+        "repo='demo'\n[[step]]\nname='new-step'\non=['nightly']\npaths=['tests/**']\nrun='true'\n",
     )
     .unwrap();
     // A review import records its seat: the host name is no substitute (hgl-ai#866).

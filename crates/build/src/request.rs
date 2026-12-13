@@ -33,6 +33,19 @@ pub async fn owns_delivery(
         .is_none_or(|m| m.owns_delivery(job, label, seq)))
 }
 
+/// Reject stale heartbeats on hubs retaining builder records beyond their normal TTL.
+pub async fn live_builders(bus: &Bus) -> hgl_ai_bus::Result<Vec<BuilderRecord>> {
+    let cutoff = hgl_ai_proto::utc_stamp(
+        chrono::Utc::now() - chrono::Duration::seconds(hgl_ai_bus::HOSTS_TTL.as_secs() as i64),
+    );
+    Ok(bus
+        .builders()
+        .await?
+        .into_iter()
+        .filter(|b| !b.power.awake() || b.updated_at >= cutoff)
+        .collect())
+}
+
 /// The builder of `platform` to send to: `label` if given, else a ready one, the one that
 /// holds the build slot of `change` first (hgl-ai#1065), then the least busy, else a
 /// reachable one, else any active one. A draining lane queues work as a last resort.
@@ -381,8 +394,13 @@ pub async fn send_recorded(
 
 /// The build envelope, also kept by the train until it has been published.
 pub fn note(sender: Seat, b: &BuilderRecord, job: &BuildJob) -> Result<Note, StoreError> {
+    note_to(sender, b.inbox.clone(), job)
+}
+
+/// Reconstruct a reserved dispatch without consulting the mutable builder roster.
+pub fn note_to(sender: Seat, inbox: Seat, job: &BuildJob) -> Result<Note, StoreError> {
     let body = serde_json::to_string(job).map_err(|e| StoreError::Other(e.to_string()))?;
-    let mut n = Note::new(sender, b.inbox.clone(), Kind::Build, body);
+    let mut n = Note::new(sender, inbox, Kind::Build, body);
     n.repo = Some(job.repo.clone());
     n.head = Some(job.head.clone());
     n.base = job.base.clone();
@@ -486,6 +504,57 @@ needs = ["sdk:linux-sdk"]
             notify: None,
             requester: "w48".into(),
         }
+    }
+
+    #[test]
+    fn explicit_jobs_ignore_paths_and_never_give_a_gate_verdict() {
+        use hgl_ai_proto::build::{EXPLICIT_BUILD_VERSION, Trigger};
+        let recipe = Recipe::parse(
+            r#"
+repo = "hgl_core"
+[[step]]
+name = "integration"
+on = ["nightly", "release"]
+paths = ["src/**"]
+needs = ["sdk:suite"]
+run = "true"
+[[step]]
+name = "unit"
+needs = ["sdk:unit"]
+run = "true"
+"#,
+        )
+        .unwrap();
+        let b = builder("test", 0, None);
+        let mut j = job();
+        let sender = Seat::new("w48").unwrap();
+        let check = |j: &BuildJob| j.check(&note(sender.clone(), &b, j).unwrap());
+        let hard = |j: &BuildJob| sdk_needs(&recipe, b.platform, j).hard;
+        assert_eq!(hard(&j), keys(&["unit"]));
+        j.recipe_rev = Some(19);
+        j.v = EXPLICIT_BUILD_VERSION;
+        for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
+            j.worktree_trigger = Some(trigger);
+            check(&j).unwrap();
+            assert_eq!(hard(&j), keys(&["suite", "unit"]));
+            assert_eq!(j.verdict_key(19), None);
+            let mut bad = j.clone();
+            bad.steps = Some(vec!["unit".into()]);
+            assert!(check(&bad).is_err());
+            bad = j.clone();
+            bad.recipe_rev = None;
+            assert!(check(&bad).is_err());
+        }
+        j.issue = 42;
+        j.worktree_trigger = Some(Trigger::Manual);
+        assert!(check(&j).is_err());
+        j.steps = Some(vec!["integration".into()]);
+        check(&j).unwrap();
+        assert_eq!(hard(&j), keys(&["suite"]));
+        j.verdict = Some("mac".into());
+        j.base = Some("2".repeat(40));
+        assert!(check(&j).is_err());
+        assert!(j.verdict_key(19).is_none());
     }
 
     fn not_run(host: &str, reason: &str) -> Summary {

@@ -288,7 +288,10 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         let want = if role == Role::ForgeBackup
                             || *consumer == release_back
                             || *consumer == fleet_health
-                        {
+                            || *consumer
+                                == hgl_ai_proto::responder_consumer(
+                                    hgl_ai_proto::timer::SCHEDULE_NIGHTLY,
+                                ) {
                             hgl_ai_proto::EventKind::Tick.subject()
                         } else if stream == hgl_ai_proto::STREAM_EVENTS {
                             "hgl.events.seed".to_string()

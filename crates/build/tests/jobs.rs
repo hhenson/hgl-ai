@@ -1365,7 +1365,7 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     let seed = r.root.join("seed");
     git(&seed, &["checkout", "-qb", "proposed", &r.heads[0]]);
     std::fs::create_dir(seed.join("recipes")).unwrap();
-    let proposed = "repo='demo'\n[[step]]\nname='new-step'\nrun='true'\n";
+    let proposed = "repo='demo'\n[[step]]\nname='new-step'\non=['nightly']\npaths=['unrelated/**']\nrun='true'\n";
     std::fs::write(seed.join("recipes/demo.toml"), proposed).unwrap();
     git(&seed, &["add", "recipes"]);
     git(&seed, &["commit", "-qm", "propose new step"]);
@@ -1428,6 +1428,8 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     assert!(reason.contains("required"), "{reason}");
 
     let mut pinned = r.job(&hgl_ai_proto::build::new_build_id(), &head);
+    pinned.v = hgl_ai_proto::build::EXPLICIT_BUILD_VERSION;
+    pinned.worktree_trigger = Some(hgl_ai_proto::build::Trigger::Manual);
     pinned.issue = 7;
     pinned.base = job.base;
     pinned.steps = job.steps;
@@ -1473,6 +1475,30 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     let verdict = hgl_ai_proto::build::VerdictValue::parse(&stored).unwrap();
     assert_eq!(verdict.word, hgl_ai_proto::build::VerdictWord::Fail);
     assert_eq!(verdict.tree.as_deref(), Some(tree));
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nightly_and_release_builds_execute_their_full_suites_without_a_gate() {
+    use hgl_ai_proto::build::{EXPLICIT_BUILD_VERSION, Trigger, new_build_id};
+    let Some(r) = Rig::start().await else { return };
+    let recipe = "repo='demo'\n[[step]]\nname='suite'\non=['nightly','release']\npaths=['unrelated/**']\nrun='true'\n";
+    let (_, rev) = store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
+        let mut job = r.job(&new_build_id(), &r.heads[1]);
+        job.v = EXPLICIT_BUILD_VERSION;
+        job.recipe_rev = Some(rev);
+        job.worktree_trigger = Some(trigger);
+        job.keep_going = true;
+        job.cold = true;
+        send_pr(&r, &job).await;
+        let run = r.receipt(&job.id).await;
+        assert_eq!(run.recipe_rev, Some(rev));
+        assert_eq!(run.status, BuildStatus::Pass, "{run:?}");
+        assert_eq!(run.steps[0].exit, Some(0));
+        assert!(run.reused.is_none());
+    }
+    assert!(r.bus.state_keys("verdict.demo.").await.unwrap().is_empty());
     r.stop().await;
 }
 

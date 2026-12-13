@@ -1127,7 +1127,9 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         admission: None,
         only: revision_steps(a.steps.clone(), a.recipe_rev, &recipe, Platform::current())?,
         keep_going: a.keep_going,
-        trigger: if a.recipe_rev.is_some() {
+        trigger: if a.steps.is_some() {
+            Trigger::Manual
+        } else if a.recipe_rev.is_some() {
             Trigger::Full
         } else {
             local_trigger(a.pr_base, status.as_deref() == Some(""))
@@ -1297,9 +1299,15 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     // same snapshot could otherwise acknowledge a different step plan.
     let id = new_build_id();
     // Staged once a builder is chosen; `head` and `source` are the snapshot's.
-    let worktree_trigger = a.recipe_rev.map(|_| Trigger::Full);
+    let worktree_trigger = if a.steps.is_some() {
+        Some(Trigger::Manual)
+    } else {
+        a.recipe_rev.map(|_| Trigger::Full)
+    };
     let mut job = BuildJob {
-        v: if worktree_trigger.is_some() {
+        v: if a.steps.is_some() {
+            hgl_ai_proto::build::EXPLICIT_BUILD_VERSION
+        } else if worktree_trigger.is_some() {
             TRIGGER_BUILD_VERSION
         } else {
             WORKTREE_BUILD_VERSION
@@ -1438,10 +1446,12 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let mut job = BuildJob {
-        worktree_trigger: None,
+        worktree_trigger: a.steps.is_some().then_some(Trigger::Manual),
         at_ready: false,
         train_base: Vec::new(),
-        v: if a.cold {
+        v: if a.steps.is_some() {
+            hgl_ai_proto::build::EXPLICIT_BUILD_VERSION
+        } else if a.cold {
             COLD_BUILD_VERSION
         } else {
             BUILD_VERSION

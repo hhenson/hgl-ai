@@ -25,6 +25,14 @@ const REQUEUE_WINDOW: TimeDelta = TimeDelta::hours(1);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Finding {
+    Nightly {
+        due: i64,
+        platform: hgl_ai_proto::build::Platform,
+        head: Option<String>,
+        build_id: Option<String>,
+        problem: &'static str,
+        refusal: Option<String>,
+    },
     MissingBridge {
         host: String,
         unserved_seats: Vec<Seat>,
@@ -110,6 +118,7 @@ impl Finding {
     pub fn incident_key(&self) -> String {
         let clean = |s: &str| single_line(s, 100);
         match self {
+            Self::Nightly { due, platform, .. } => format!("nightly:{due}:{platform}"),
             Self::MissingBridge { host, .. } => format!("missing-bridge:{}", clean(host)),
             Self::StaleBridge { host, .. } => format!("stale-bridge:{}", clean(host)),
             Self::StuckBridge { host, instance, .. } => {
@@ -430,6 +439,30 @@ impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let clean = |s| single_line(s, 100);
         match self {
+            Self::Nightly {
+                due,
+                platform,
+                head,
+                build_id,
+                problem,
+                refusal,
+            } => {
+                write!(
+                    f,
+                    "nightly {} {platform}: {problem}",
+                    hgl_ai_proto::timer::secs_to_stamp(*due)
+                )?;
+                if let Some(head) = head {
+                    write!(f, ", commit {}", clean(head))?;
+                }
+                if let Some(id) = build_id {
+                    write!(f, ", build {}", clean(id))?;
+                }
+                if let Some(reason) = refusal {
+                    write!(f, ", {}", clean(reason))?;
+                }
+                Ok(())
+            }
             Self::MissingBridge {
                 host,
                 unserved_seats,

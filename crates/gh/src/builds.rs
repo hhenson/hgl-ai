@@ -742,7 +742,7 @@ pub(crate) async fn observe(
             _ => of("not run", asked),
         });
     }
-    let builders = live_builders(bus).await?;
+    let builders = request::live_builders(bus).await?;
     if status.is_none_or(|s| !s.is_final())
         && builders
             .iter()
@@ -1006,22 +1006,8 @@ async fn pending_legacy(
     Ok(None)
 }
 
-/// The builders heard from lately. JetStream expires each record two minutes after its
-/// last heartbeat; stale timestamps are rejected on hubs retaining records for longer.
-async fn live_builders(bus: &Bus) -> Result<Vec<BuilderRecord>> {
-    let cutoff = hgl_ai_proto::utc_stamp(
-        chrono::Utc::now() - chrono::Duration::seconds(hgl_ai_bus::HOSTS_TTL.as_secs() as i64),
-    );
-    Ok(bus
-        .builders()
-        .await?
-        .into_iter()
-        .filter(|b| !b.power.awake() || b.updated_at >= cutoff)
-        .collect())
-}
-
 pub(crate) async fn free_builders(bus: &Bus, names: &[String]) -> Result<Vec<BuilderRecord>> {
-    let live = live_builders(bus).await?;
+    let live = request::live_builders(bus).await?;
     let mut free = Vec::new();
     for platform in names
         .iter()
@@ -1151,7 +1137,7 @@ async fn resolve(
             dispatch = Some(d);
         }
     }
-    let builders = live_builders(bus).await?;
+    let builders = request::live_builders(bus).await?;
     if value.is_none() && dispatch.is_none() && entry.is_none() {
         dispatch = pending_legacy(bus, w, &builders).await?;
     }

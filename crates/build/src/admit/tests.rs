@@ -406,6 +406,17 @@ async fn a_handover_attachment_cannot_inherit_a_replacements_failure() {
 }
 
 #[test]
+fn unchanged_nightlies_and_releases_cannot_attach_to_a_previous_pass() {
+    use hgl_ai_proto::build::Trigger;
+    let mut j = job("a");
+    j.issue = 0;
+    for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
+        j.worktree_trigger = Some(trigger);
+        assert!(Identity::of(&j, 5, &["test"], &facts()).is_none());
+    }
+}
+
+#[test]
 fn an_explicit_trigger_is_part_of_the_snapshot_identity() {
     use hgl_ai_proto::build::Trigger;
     let mut j = job("a");
