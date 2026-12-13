@@ -257,7 +257,7 @@ fn parse(text: &str, template: &Case, list: bool) -> Result<Cases> {
             let name = if case.target.starts_with("doc:") {
                 name.strip_suffix(" - compile fail").unwrap_or(name)
             } else {
-                name
+                name.strip_suffix(" - should panic").unwrap_or(name)
             };
             (name, status)
         } else {
@@ -685,6 +685,13 @@ mod tests {
                 status == "ok"
             );
         }
+        let panic = parse(
+            &format!("{header}test works - should panic ... ok\n{summary}"),
+            &case(),
+            false,
+        )
+        .unwrap();
+        assert!(panic.contains_key(&case()));
         let report = format!(
             "{header}test works ... ok\n---- works stdout ----\nskipped: missing prerequisite\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
         );
