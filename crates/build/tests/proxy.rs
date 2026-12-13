@@ -71,36 +71,26 @@ struct World {
     remote: PathBuf,
 }
 
-/// Restore owner rwx on directories under `root` without following symlinks so
-/// `World::_tmp` drops cleanly even if a test fails while a fixture is read-only
-/// (hgl-ai#1309).
-fn make_writable(root: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if !meta.file_type().is_dir() {
-            continue;
-        }
-        let mode = meta.permissions().mode() & 0o7777;
-        if mode & 0o700 != 0o700 {
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700));
-        }
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    stack.push(entry.path());
-                }
-            }
-        }
-    }
+/// Remove `path` through directory handles with no-follow semantics (`remove_at`), so
+/// `World` drops cleanly even if a test fails while a fixture directory is read-only and
+/// never follows a swapped symlink (hgl-ai#1309).
+fn remove_confined(path: &Path) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let Ok(dir) = std::fs::File::open(parent) else {
+        return;
+    };
+    let Ok(name) = std::ffi::CString::new(name.as_bytes()) else {
+        return;
+    };
+    let _ = hgl_ai_seatbelt::remove_at(&dir, &name);
 }
 
 impl Drop for World {
     fn drop(&mut self) {
-        make_writable(&self.root);
+        remove_confined(&self.root);
     }
 }
 
@@ -1824,16 +1814,31 @@ async fn leftovers_that_cannot_be_removed_hold_no_job() {
         .unwrap();
 }
 
-/// hgl-ai#1309: a read-only remote jobs fixture left on an early test exit is still made
-/// writable before `World::_tmp` drops so it never pins a task tree.
+/// hgl-ai#1309: a read-only remote jobs fixture left on an early test exit is still
+/// removed via confined directory handles before `World::_tmp` drops, without touching
+/// any symlinked directory outside `World::root`.
 #[test]
 fn dropping_world_removes_a_read_only_remote_jobs_fixture() {
     use std::os::unix::fs::PermissionsExt as _;
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = outside_dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), "yes").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let _restore_outside = RestoreMode(outside.clone());
+
     let root = {
         let w = World::new();
         let leftover = w.remote.join("jobs/20261126-000000-000000");
         std::fs::create_dir_all(leftover.join("src")).unwrap();
         let jobs = w.remote.join("jobs");
+        std::os::unix::fs::symlink(&outside, jobs.join("external")).unwrap();
         std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o500)).unwrap();
         assert_eq!(
             std::fs::symlink_metadata(&jobs)
@@ -1847,8 +1852,16 @@ fn dropping_world_removes_a_read_only_remote_jobs_fixture() {
     };
     assert!(
         !root.exists(),
-        "World::drop must restore directory permissions before TempDir drops: {}",
+        "World::drop must remove read-only fixtures before TempDir drops: {}",
         root.display()
+    );
+    assert_eq!(
+        std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("kept")).unwrap(),
+        "yes"
     );
 }
 

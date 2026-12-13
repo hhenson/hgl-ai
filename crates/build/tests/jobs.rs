@@ -1371,10 +1371,20 @@ async fn an_explicit_cold_gate_verdict_sits_beside_the_warm_one() {
             .await
             .unwrap(),
     );
+    // The heartbeat task runs sequentially and builds `lane.record()` before awaiting
+    // `builder_put`, so at most one in-flight put can have sampled before `after_cold_rev`
+    // was read. The second put after `after_cold_rev` is guaranteed to have sampled
+    // strictly after the cold receipt arrived.
+    let mut puts = 0usize;
     let advertised = fresh
-        .until("builder lab1 did not advertise after the cold build", |v| {
-            serde_json::from_slice::<BuilderRecord>(v).ok()
-        })
+        .until(
+            "builder lab1 did not publish a post-cold advertisement",
+            |v| {
+                let rec: BuilderRecord = serde_json::from_slice(v).unwrap();
+                puts += 1;
+                (puts >= 2).then_some(rec)
+            },
+        )
         .await;
     assert_eq!(advertised.label, "lab1");
     assert!(
