@@ -187,6 +187,9 @@ pub struct Lane {
     high_water: Mutex<(usize, usize)>,
     /// Identical jobs share one execution (BUILD-26, hgl-ai#1662).
     admission: crate::admit::Policy,
+    /// Completed admission passes in [`lane_loop`]: advances after each pass records
+    /// queue state or dispatches a held job.
+    admission_passes: watch::Sender<u64>,
 }
 
 impl Lane {
@@ -244,6 +247,7 @@ impl Lane {
             return_delay: Mutex::new(RETURN_DELAY),
             high_water: Mutex::new((0, 0)),
             admission: crate::admit::Policy::default(),
+            admission_passes: watch::channel(0).0,
             logs,
             snapshot_root: None,
         }
@@ -453,6 +457,15 @@ impl Lane {
     /// The most jobs it has held, and handed back, at once since it started.
     pub fn queue_high_water(&self) -> (usize, usize) {
         *self.high_water.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Observe completed admission passes in [`lane_loop`].
+    pub fn admission_passes(&self) -> watch::Receiver<u64> {
+        self.admission_passes.subscribe()
+    }
+
+    fn note_admission_pass(&self) {
+        self.admission_passes.send_modify(|n| *n += 1);
     }
 
     /// Hold at most `n` jobs accepted and not started (at least one).
@@ -1537,13 +1550,13 @@ async fn lane_loop(
         }
         let held_max = lane.held_max.load(Ordering::SeqCst);
         // An incoming builder can pull the old queue before its first tool
-        // probe. Reconsider those deliveries once the lane is identifiable.
-        if awaiting_probe && tools_known(&lane.record(), &settings) {
-            awaiting_probe = false;
-            for h in held
-                .values_mut()
-                .filter(|h| !h.replay && h.submission.key.is_none())
-            {
+        // probe, or hit a transient hub read error during submission. Reconsider
+        // those deliveries once the lane is identifiable.
+        if tools_known(&lane.record(), &settings) {
+            let first_probe = std::mem::take(&mut awaiting_probe);
+            for h in held.values_mut().filter(|h| {
+                !h.replay && (h.submission.pending || (first_probe && h.submission.key.is_none()))
+            }) {
                 h.submission = submit(&bus, &lane, &settings, &h.job, &starting).await;
             }
         }
@@ -1570,7 +1583,7 @@ async fn lane_loop(
                 replay
                     .as_ref()
                     .or(order.first())
-                    .filter(|_| waiting.is_none())
+                    .filter(|&&seq| waiting.is_none() && !held[&seq].submission.pending)
             })
             .filter(|_| !paused);
         // A submission can see a drain before the next heartbeat, even while
@@ -1589,6 +1602,7 @@ async fn lane_loop(
             if let Some(why) = &waiting {
                 record_queued(&bus, &lane, &mut held, &places, why).await;
             }
+            lane.note_admission_pass();
             if !held.is_empty() && kept_at.elapsed() >= KEEPALIVE {
                 let by = tokio::time::Instant::now() + HUB_SIGNALS;
                 for h in held.values() {
@@ -1673,6 +1687,7 @@ async fn lane_loop(
             }
             continue;
         };
+        lane.note_admission_pass();
         let required_delivery = match crate::request::movement(&bus, &job.id).await {
             Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
                 // The handoff may have followed an unconfirmed settlement.
@@ -2619,6 +2634,10 @@ async fn execute_job(
                 store::missing_recipe(&job.repo, job.recipe_rev),
             ));
         }
+        Err(e) if transient(&e) => {
+            tracing::warn!("reading the recipe of {}: {e}; retrying", job.id);
+            return None;
+        }
         Err(e) => return Some(driver::not_run(s0, format!("reading the recipe: {e}"))),
     };
     if expected_recipe.is_some_and(|revision| revision != stored.revision) {
@@ -3332,6 +3351,9 @@ struct Submission {
     share: Option<Share>,
     starting: Option<watch::Sender<String>>,
     handover: Option<crate::admit::HandoverCheck>,
+    /// A transient hub error prevented observing the recipe or admission record at
+    /// intake; retry submission on the next loop pass before recording queue state.
+    pending: bool,
 }
 
 impl Submission {
@@ -3398,8 +3420,17 @@ async fn submit(
     if !lane.admission.dedupe || job.verdict.is_some() || job.full {
         return Submission::default();
     }
-    let Ok(Some(stored)) = store::recipe_get(bus, &job.repo, job.recipe_rev).await else {
-        return Submission::default();
+    let stored = match store::recipe_get(bus, &job.repo, job.recipe_rev).await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return Submission::default(),
+        Err(e) if transient(&e) => {
+            tracing::warn!(builder = %lane.label, "reading recipe for {}: {e}; retrying submission", job.id);
+            return Submission {
+                pending: true,
+                ..Submission::default()
+            };
+        }
+        Err(_) => return Submission::default(),
     };
     let Some((identity, me)) = identity(lane, settings, job, &stored) else {
         return Submission::default();
@@ -3411,6 +3442,7 @@ async fn submit(
     };
     let draining = lane.outgoing().is_some();
     let mut handover = None;
+    let mut pending = false;
     let share = if let Some(rx) = starting
         .get(&key)
         .filter(|rx| *rx.borrow() != job.id && rx.has_changed().is_ok())
@@ -3428,6 +3460,11 @@ async fn submit(
                 }
                 None
             }
+            Err(e) if transient(&e) => {
+                tracing::warn!(builder = %lane.label, "reading admission for {}: {e}; retrying submission", job.id);
+                pending = true;
+                None
+            }
             Err(_) => None,
         }
     };
@@ -3437,6 +3474,7 @@ async fn submit(
         handover,
         share,
         starting: None,
+        pending,
     }
 }
 
@@ -3787,6 +3825,9 @@ async fn record_queued(
             )
         };
         let h = held.get_mut(&seq).expect("a held job");
+        if h.submission.pending {
+            continue;
+        }
         let place = (n, reason);
         if h.shown.as_ref() == Some(&place) {
             continue;
