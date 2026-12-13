@@ -1,12 +1,11 @@
 # Faster checks before merge
 
-Proposal for owner review on hgl-ai#1942.
-Keep deterministic checks on every proposed merge on Linux and macOS. Run the
-real systems together once a night on each platform and again on the exact
-release commit before publication. A change to a path must never bring a live
-test back into the merge gate. This replaces the path rule in hgl-ai#305.
+Proposal for owner review on hgl-ai#1942. Run only deterministic tests at
+merge. Run tests that depend on real time, processes or external services
+periodically and on the exact release commit before publication. This
+replaces the path rule in hgl-ai#305.
 
-**Start with the split.** Integration and fixture steps took **29m20s** in
+**Prioritize the split.** Integration and fixture steps took **29m20s** in
 the cited Linux run. The five smaller repository checks took **59s** combined.
 A broken interaction can then land and go undetected until the next nightly run.
 
@@ -17,13 +16,22 @@ Record answers on hgl-ai#1942.
 1. **How long can a live regression go unnoticed?** Recommend nightly on both
    platforms, with a missing result escalated after 24 hours. Twice daily halves
    the usual discovery window and roughly doubles scheduled work.
-2. **What stops after a failure?** Recommend holding releases on incomplete or
-   failing evidence and pausing affected landings for a confirmed serious
-   regression. Keep unrelated work moving. A blanket freeze also blocks
-   unrelated fixes.
+2. **Which landings pause?** Recommend letting the controller hold affected
+   PRs for a confirmed serious regression while fixes and unrelated work
+   proceed. Releases always need complete passing results on their own commit.
 3. **Can an incomplete role image reach main?** Recommend moving the clean
    image build with its process tests, keeping a file inclusion check at merge.
    Keeping the compile at merge buys earlier detection at the cost below.
+4. **Run macOS on every PR?** Recommend retaining both platforms. The macOS
+   `test` step alone cost 3m23s–13m52s per cold build below. Limiting macOS
+   to selected paths risks missing shared-code regressions until nightly and
+   needs an explicit exception under `design/4-non-functional.md` §§6–7.
+5. **Check each PR in a stack?** Recommend paying that cost for each distinct
+   proposed merge tree. Reuse results only under the existing tree and recipe
+   rules. A passing tip or matching patch ID can hide a broken earlier tree.
+6. **Which local fixtures stay?** Recommend keeping deterministic in-process
+   HTTP servers on loopback. Require scripted equivalents before moving
+   offline Git subprocess tests so the gate still checks the decision logic.
 
 ## Where the time goes
 
@@ -31,8 +39,8 @@ I checked the operator's sample with `hgl-ai --json build status 20261212-180950
 and recipe revision 333915. This cold Linux run took 2,664.8s (44m24s in the
 summary). Of 65 steps, 56 passed and nine were skipped. Their durations sum
 to 2,219.0s. Measure setup, capacity waits and cleanup separately to explain
-the remaining 445.8s. Reported CPU
-totals 17.23 hours across processes. The 3,039 passes and one skip are parsed
+the remaining 445.8s. Reported CPU totals 17.23 hours across processes.
+The 3,039 passes and one skip are parsed
 results. Many steps use the `lines` parser, which counts no tests.
 
 ### Ranked by measured work that could leave the gate
@@ -45,18 +53,25 @@ been benchmarked yet.
 | --- | --- | --- | --- |
 | 1 | 29m20s, 740 CPU-min | Split 46 passing steps after `test`, excluding `web` and packaging. Inventory mixed targets, extract deterministic cases and build fake services. | Real JetStream delivery and permissions, Git and forge transactions, CLI and installer behaviour, signals, process cleanup, network and OS races |
 | 2 | 2m06s, 24 CPU-min | Split `role-image-context`. Check required files against the copy rules at merge. Build from the filtered copy periodically, including Linux base source checks (`role-image-sources` skipped here). | Missing embedded inputs that only a build exposes, image tooling and base source failures |
-| 3 | 59s, 31 CPU-min | Compile the checker once. Keep deployment, structure, test-time and timer scans. Move their subprocess self-tests and `test-workspace` fixtures. Keep the newer `test-sleeps` scan too. | Broken checker CLI, Git fixtures and warm runner behaviour |
+| 3 | 59s, 31 CPU-min | Share the checker build. Keep all scans, including the newer `test-sleeps`. Add in-process rejection tests before moving subprocess self-tests and `test-workspace` fixtures. | Broken checker CLI, Git fixtures and warm runner behaviour |
+| Unmeasured | Part of `test` | Replace local Git calls with scripted results at merge. Keep real repositories in periodic tests. | Worktree lifecycle, Git merge and patch identity, atomic release ref updates |
 
-Cross-check using four more passing cold pairs from December 12. Sum the same
-rank 1 steps, also excluding the later `release-profile-override-integration`.
-It only compares compile flags and stays at merge. Each pair shares a tree.
+Four more passing cold pairs from December 12 share a tree within each pair.
+Find `test` by name on each platform and sum from `tree-integration` onward
+for rank 1. Exclude web, packaging and the later compile flag check
+`release-profile-override-integration`. The last two columns show costs
+outside rank 1.
 
-| Linux / macOS build IDs (prefix `20261212-`) | Linux | macOS |
-| --- | ---: | ---: |
-| `184243-10453a` / `184243-fd02c7` | 26m50s | 38m50s |
-| `201340-3f377e` / `201340-5ed86b` | 25m10s | 30m49s |
-| `204822-6e1cdc` / `202138-a459cb` | 26m45s | 29m08s |
-| `220916-579a23` / `224452-8b3dc4` | 26m09s | 32m38s |
+| Linux / macOS IDs (prefix `20261212-`) | Linux rank 1 | macOS rank 1 | Linux `test` | macOS `test` |
+| --- | ---: | ---: | ---: | ---: |
+| `184243-10453a` / `184243-fd02c7` | 26m50s | 39m24s | 2m01s | 13m52s |
+| `201340-3f377e` / `201340-5ed86b` | 25m10s | 31m28s | 2m07s | 4m36s |
+| `204822-6e1cdc` / `202138-a459cb` | 26m45s | 29m26s | 2m08s | 3m23s |
+| `220916-579a23` / `224452-8b3dc4` | 26m09s | 32m56s | 2m33s | 6m49s |
+
+Subtracting ranks 1 and 2 from summed macOS step times leaves 5m08s–16m29s
+per member before further changes. Under contention hgl-ai#1939 reports
+19m44s for `test` alone. Measure the new gate under concurrent builds.
 
 I replayed each first-parent diff since November 28 (UTC+4), including both
 sides of renames, against the Linux PR recipe at `5d4807435`. The median was
@@ -66,6 +81,13 @@ At `02a6a1b2` the median is 41 of 66 across 690 commits. Recipe edits select 65.
 These are simulated selections. Keep broad checks for recipe changes.
 
 ## Order of work
+
+Run sections 1–3 in parallel. **Switch triggers only after** accounting for
+every moved case, adding deterministic replacements and guard tests, resolving
+the hgl-ai#1920 cases below and proving scheduled runs, alerts and release checks.
+No real-time or real-process test may remain in the gate. Continue removing
+existing waits in periodic tests and reviewing baseline flags after the switch
+(hgl-ai#1072, hgl-ai#1941). Section 4 can proceed independently.
 
 ### 1. Account for every test before changing triggers
 
@@ -77,15 +99,21 @@ Fail on an empty filter, missing tool, unexpected skip or missing result.
 
 Keep formatting, all-target/all-feature Clippy, repository scans, deterministic
 web tests and distribution comparison, default workspace tests and doctests
-at merge. Separate a tool doing its job (Git reading the base, Cargo building
-a harness) from a test launching a program. Audit helpers, shell fragments,
-loopback sockets and optional live tests even when no server is installed.
-Move Linux out-of-memory probes and process fixtures hidden inside the unit
-step too. Put real fixtures behind `integration-tests` and require their
-tools there. Run the gate suite with process launches and network access
-denied to test code. Prove that a hidden helper that tries either fails.
-Keep both platform verdicts on the exact proposed tree and recipe for each
-stack member. A tip pass or identical patch can hide a broken intermediate tree.
+at merge. Audit helpers and production calls too. The baseline misses indirect
+launches. Keep Cargo launching harnesses and Git reading the scan base.
+No per-test sandbox exists. Review each fixture and enforce the split with
+feature selection, test inventories and the existing source checks.
+
+* Keep in-process HTTP fakes in forge and notify when they need no external
+  service, wall clock or polling. Check bridge and release helpers too.
+* Script Git outcomes for tree recovery, review carry and release fencing.
+  Move actual Git, Linux out-of-memory probes, child processes and live hubs
+  behind `integration-tests`. Add explicit periodic targets where missing.
+* In `crates/ci`, feed each scan valid and violating inputs with a fake base.
+  Require rejection of a deployment literal, structural violation, unit process
+  launch, test sleep and production timer loop. Feed the workspace runner a
+  failed harness and a missing test. Prove the merge suite catches a disabled
+  check before moving the corresponding end-to-end test.
 
 ### 2. Keep the important failures reproducible at merge
 
@@ -113,23 +141,40 @@ with each conversion and enforce zero actual violations, including in web tests.
   `vi.waitFor` and the live viewer's timer loop with store notifications.
   Use the outer step cap to diagnose hangs. Never treat silence as success.
 
-### 3. Prove the schedule, then switch
+### 3. Build and prove two missing controls
 
-Use builder schedules and receipts (`docs/build.md`, BUILD-21–24) with
-controller notification. Record the pinned main commit,
-recipe, platform and build ID per run. A scheduled job without PR fields maps
-to `main` in `crates/build/src/selection.rs`. Include `main`, `nightly`,
-`workflow-dispatch` and `release` on periodic steps. A nightly-only filter
-would skip the scheduled job. Disable per-push live runs. If another job needs
-the same `main` trigger on every push, give scheduled jobs a distinct trigger
-before switching. Require complete results on the release commit itself.
+**Scheduled builds.** BUILD-21–24 in `docs/build.md` are an unimplemented
+proposal superseded by scheduler ticks (hgl-ai#1018). Builders currently
+handle sweep and probe ticks only. Register a nightly schedule in
+`[[scheduler.schedules]]`. Add a durable subscriber in the coordinator.
+For each due period, pin live forge `main` once for both platforms (hub
+`main` can be stale, hgl-ai#1592). Verify the imported recipe against that
+commit. Record the period, commit, recipe revision and one request per
+platform on the hub before dispatch. Resume the same requests on restart
+or duplicate ticks. Record build IDs, start times and final results.
 
-Exercise a scheduled run and a missed or failed run before cutover. Check a
-full PR, a matching path, a recipe edit and an unavailable diff all exclude
-live tests. Confirm that both scheduled runs ignore paths and cannot supply
-a merge verdict. Update the recipe, mirror workflow, design test rule,
-agent instructions and build guide together.
-Verify the imported revision. Keep on-demand reproduction outside the gate.
+Extend remote jobs and `crates/build/src/selection.rs` to carry explicit
+nightly, release and manual triggers. A plain remote job without PR fields maps
+to `main` today. Select live steps only for nightly, release and explicit
+manual runs. Ignore paths there and keep results separate from PR verdicts.
+
+**Release enforcement.** Add a shared check in `crates/release`. In
+`release_back/promote.rs`, request full Linux and macOS builds of the
+prepared commit from `refs/release/<attempt>`. Require both fleet passes
+alongside the hosted candidate checks before updating public `main`.
+Apply the same fleet check before tag publication through `bump`. Recheck
+on resume. Match trusted builder results to commit, recipe revision,
+platform and complete required step list. Missing, skipped, failed or stale
+evidence blocks publication. Ensure the mirror workflow runs required
+hosted checks on candidate pushes. Those checks alone omit fleet coverage.
+
+**Before switching**, test duplicate and missed ticks, restart, a missing
+receipt, a changed release commit and a failed platform. Show that only two
+complete matching platform passes permit release. Compare actual case lists
+on both platforms before removing live PR steps. Verify full PRs, matching
+paths, recipe edits, unavailable diffs and ordinary main pushes all exclude
+live tests. Update the recipe, mirror workflow, design rule, agent instructions
+and build guide together. Verify activation on the fleet.
 
 ### 4. Parallelize within the available capacity
 
@@ -144,7 +189,7 @@ Verify the imported revision. Keep on-demand reproduction outside the gate.
   binaries by measured case duration, start long groups first and keep exclusive
   resources serial. Isolate ports, stores and accounts. Keep dedicated servers
   for restart, expiry and permissions tests.
-* Then optimize nightly compilation. The old recipe has 11 output groups
+* Optimize nightly compilation. The old recipe has 11 output groups
   including web and packaging. Reuse builds within compatible feature sets.
   Check name and outcome parity before combining filters. Keep both `build_cli`
   target layouts, feature-only `install_lock` and `closed_stdout`, and the
@@ -157,12 +202,23 @@ The runner checks a cold test list only for a reused artifact. Keep that check.
 Build `20261212-215722-28284f` already reports a warm slot. The summaries
 cannot price recompilation separately or support a ten-minute promise.
 
-## If a nightly fails
+## If a nightly fails or never starts
 
-The controller checks the final receipt for each expected platform, even if the
-timer queued successfully. Open or update one issue per failure with the last
-green and first red commits, test, environment, build IDs and relevant log
-excerpt. Assign the component owner, or the builder owner for missing runs.
+Extend the coordinator's independent `fleet-health` tick check. Compare
+expected periods from the schedule with durable platform records, even
+when there is no record at all. Send the controller one priority note per
+incident on failure or `not-run`, or when a start or final result is missing
+24 hours after it was due. Route missing runs and builder faults through
+the controller to the operator.
+
+For test failures, triage opens or updates an issue with last good and first
+bad commits, test, platform, builds and log excerpt. The controller assigns
+an implementor via `pick-worker`, prioritizing P1 faults. Under decision 2,
+the controller records affected PRs on the issue, applies forge `hold`
+labels and withdraws pending Land asks. Check active holds before each new
+ask and at the operator's final merge check. Clear them only on verified
+recovery recorded on the issue.
+
 Reproduce the failing group at that revision and narrow the intervening merges.
 Revert or fix a regression promptly. Add a deterministic failing-then-passing
 case where possible and keep the live reproducer. For a missing image input,
