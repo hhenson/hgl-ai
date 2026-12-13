@@ -576,11 +576,15 @@ or underscores. Keep the local journal across upgrades to reject repeats.
 requires the fixed helper (#2043). Its `status` JSON gives `installed`,
 `previous` and the `bridge` and `builder` observations (null when absent).
 Each observation gives `running_version`, `pid`, UTC `started_at` in protocol
-format, `ready` and optional `work` IDs. A drain waits. An unready start on
-the installed version triggers rollback after two minutes. The restart
+format, `ready` and optional `work` IDs. A daemon still running the old
+version can drain without a time limit. A missing or unready daemon after
+activation triggers rollback after two minutes. A restart fails if its
+replacement is still absent or unready after two minutes. The restart
 receipt starts with SIGTERM or SIGKILL followed by the new PID.
-`doctor --local` limits builder tool checks to this host and skips release
-preflight. Plain `doctor` retains fleet checks.
+
+`doctor --local` limits power and builder tool checks to this host and
+skips fleet recipe drift and release preflight. The host agent's credential
+does not read fleet host or build records. Plain `doctor` retains fleet checks.
 
 The operator provisions the Forgejo publisher with
 `hgl-ai server user add forge-adaptor --role forge-adaptor`. Give its private

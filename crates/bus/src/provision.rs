@@ -361,6 +361,8 @@ impl Bus {
         stream
             .create_consumer(pull::Config {
                 durable_name: Some(consumer(label)),
+                // Verification and activation can outlast JetStream's default.
+                ack_wait: INBOX_ACK_WAIT,
                 filter_subjects: [false, true].map(|restart| subject(label, restart)).into(),
                 ack_policy: AckPolicy::Explicit,
                 max_ack_pending: 1,

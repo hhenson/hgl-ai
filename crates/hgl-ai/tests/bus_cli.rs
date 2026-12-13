@@ -144,6 +144,14 @@ impl Hub {
         Some(Self::finish(dir, &token, opts))
     }
 
+    fn start_users(tag: &str, credential: &str, auth: &Auth<'_>) -> Option<Hub> {
+        Self::start_conf(tag, credential, |dir| {
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            render_conf("127.0.0.1", 0, &store, auth)
+        })
+    }
+
     fn start_conf(
         tag: &str,
         credential: &str,
@@ -304,6 +312,46 @@ fn ok(o: &Output) -> String {
 }
 
 #[cfg(feature = "integration-tests")]
+#[test]
+fn local_doctor_with_host_credential_skips_fleet_buckets() {
+    let mut registry = Registry::default();
+    let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+    let host = registry
+        .issue("test-host-host", HubRole::Host, false)
+        .unwrap();
+    let hub = Hub::start_users("host-doctor", &admin, &Auth::Accounts(&registry)).unwrap();
+    ok(&hub.run(&["init"]));
+    std::fs::write(hub.dir.0.join("hub.token"), host).unwrap();
+    let output = hub
+        .cmd(&["--json", "doctor", "--local"])
+        .env("HOME", &hub.dir.0)
+        .output()
+        .unwrap();
+    let checks: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", err(&output)));
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "hub" && c["level"] == "ok"),
+        "{checks:?}"
+    );
+    assert!(
+        !checks.iter().any(|c| c["name"] == "builder recipe tools"),
+        "{checks:?}"
+    );
+    let log = std::fs::read_to_string(hub.inner.log_path().unwrap()).unwrap();
+    for line in log
+        .lines()
+        .filter(|s| s.to_ascii_lowercase().contains("permission"))
+    {
+        assert!(
+            !line.contains("HGL_HOSTS") && !line.contains("HGL_BUILD"),
+            "{line}"
+        );
+    }
+}
+
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
     use hgl_ai_proto::{Seat, TaskKey, TreeRecord};
@@ -319,11 +367,7 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
         } else {
             Auth::Users(&registry)
         };
-        let Some(hub) = Hub::start_conf("tree-remove", &seat_credential, |dir| {
-            let store = dir.join("store");
-            std::fs::create_dir_all(&store).unwrap();
-            render_conf("127.0.0.1", 0, &store, &auth)
-        }) else {
+        let Some(hub) = Hub::start_users("tree-remove", &seat_credential, &auth) else {
             return;
         };
         let write = |name: &str, credential: &str| {

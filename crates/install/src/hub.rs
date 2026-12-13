@@ -769,6 +769,13 @@ async fn hosts_as(
     cfg: &Config,
     cred: Option<hgl_ai_bus::Credential>,
 ) -> Result<Vec<HostRecord>, String> {
+    // The process credential override can differ from the installed file.
+    if cred
+        .as_ref()
+        .is_some_and(hgl_ai_bus::Credential::is_host_management)
+    {
+        return Err("host management credentials cannot list fleet hosts".into());
+    }
     let bus = Bus::connect_configured(cfg, cred)
         .await
         .map_err(|e| e.to_string())?;

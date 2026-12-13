@@ -82,6 +82,9 @@ struct Change {
 #[derive(Serialize, Deserialize)]
 struct Restart {
     id: String,
+    // Persist before calling the helper so even a crash during restart is bounded.
+    #[serde(default)]
+    started_at: i64,
     service: Service,
     pid: u32,
 }
@@ -226,6 +229,7 @@ impl Journal {
                 .clone_from(&daemon.work);
             self.restart = Some(Restart {
                 id: id.into(),
+                started_at: now,
                 service: *service,
                 pid: *pid,
             });
@@ -314,6 +318,8 @@ impl Journal {
                 && daemon.is_some_and(|d| d.pid == restart.pid)
             {
                 self.set(&restart.id, "restart interrupted");
+            } else if now.saturating_sub(restart.started_at) >= READY_SECONDS {
+                self.set(&restart.id, "replacement readiness failed");
             } else {
                 self.restart = Some(restart);
             }
@@ -342,8 +348,15 @@ impl Journal {
                     since.get_or_insert(started);
                     waiting.push(format!("{name} starting"));
                 }
-                Some(_) => waiting.push(format!("{name} draining")),
-                None => waiting.push(format!("{name} absent")),
+                Some(_) => {
+                    *since = None;
+                    waiting.push(format!("{name} draining"));
+                }
+                None => {
+                    // A process can exit between observations without ever reporting.
+                    since.get_or_insert(now);
+                    waiting.push(format!("{name} absent"));
+                }
             }
         }
         if waiting.is_empty() && !change.reverting {

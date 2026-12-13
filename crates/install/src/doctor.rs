@@ -168,7 +168,19 @@ async fn provider_probe(env: &hgl_ai_config::provider::ProviderEnv, model: &str)
 /// Run every check. Checks that need the configuration are skipped when it
 /// does not load.
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
-    run_inner(sys, hub, None, false).await
+    run_inner(sys, hub, None, Mode::Fleet).await
+}
+
+/// Check this host's readiness without fetching fleet recipe sources.
+pub async fn run_local(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
+    run_inner(sys, hub, None, Mode::Local).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Local,
+    Fleet,
+    Fix,
 }
 
 /// [`run`], with the recipe drift check reading each source through `files`.
@@ -177,7 +189,7 @@ pub async fn run_with(
     hub: &impl Hub,
     files: Option<&dyn ForgeFiles>,
 ) -> Vec<Check> {
-    run_inner(sys, hub, files, false).await
+    run_inner(sys, hub, files, Mode::Fleet).await
 }
 
 /// Run every check and restore provision-owned forge differences, recording each change.
@@ -186,15 +198,16 @@ pub async fn run_fix_with(
     hub: &impl Hub,
     files: Option<&dyn ForgeFiles>,
 ) -> Vec<Check> {
-    run_inner(sys, hub, files, true).await
+    run_inner(sys, hub, files, Mode::Fix).await
 }
 
 async fn run_inner(
     sys: &dyn System,
     hub: &impl Hub,
     files: Option<&dyn ForgeFiles>,
-    fix: bool,
+    mode: Mode,
 ) -> Vec<Check> {
+    let local = mode == Mode::Local;
     let env = sys.env();
     let mut out = Vec::new();
     if env.os == crate::Os::MacOs && crate::client::single_user::present(sys) {
@@ -283,7 +296,11 @@ async fn run_inner(
             None
         }
     };
-    match cfg.as_ref().map(|c| c.resolve_forge_install()) {
+    match cfg
+        .as_ref()
+        .filter(|_| !local)
+        .map(|c| c.resolve_forge_install())
+    {
         Some(Ok(Some(f))) => match crate::forge::api::Client::for_install(&f) {
             Ok(client) => {
                 let hub_store = cfg
@@ -303,7 +320,9 @@ async fn run_inner(
                     }
                     None => forge::checks_for(sys, &f, &client, hub_store.as_deref()).await,
                 };
-                let checks = if fix && let Some(c) = cfg.as_ref() {
+                let checks = if mode == Mode::Fix
+                    && let Some(c) = cfg.as_ref()
+                {
                     forge::fix(
                         sys,
                         hub,
@@ -378,7 +397,7 @@ async fn run_inner(
         .as_ref()
         .is_some_and(|c| c.seats.is_empty() && c.server.is_none() && client_user.is_none());
     let mut live_hosts = Err("the hub is unreachable".into());
-    let mut hub_reached = false;
+    let mut check_builder_role = false;
     if let Some(c) = cfg.as_ref().filter(|_| client_user.is_none()) {
         let shown = if builder_only {
             c.builder.credential.as_ref().unwrap_or(&c.hub.token_file)
@@ -464,7 +483,8 @@ async fn run_inner(
         health_cfg.hub.token_file = env.expand(shown).display().to_string();
         let health = hub.health(&health_cfg).await;
         let reached = health.is_ok();
-        hub_reached = reached;
+        let management = matches!(&cred, Ok(Some(c)) if c.is_host_management());
+        check_builder_role = reached && !management;
         out.push(match health {
             Err(e) => Check::fail(
                 "hub",
@@ -534,7 +554,7 @@ async fn run_inner(
         // On the hub's host: the accounts `nats.conf` gives the users (hgl-ai#141), when this
         // host can read it.
         let hub_host = reached && (c.server.is_some() || su.is_some());
-        if hub_host {
+        if hub_host && !local {
             let name = "controller inbox watchdog";
             let fix = "check the coordinator service on the hub";
             out.push(match hub.controller_inbox(&health_cfg).await {
@@ -657,11 +677,12 @@ async fn run_inner(
                 },
             )),
         }
-        if reached {
+        if reached && !management {
             live_hosts = hub.hosts(&health_cfg).await;
             if let Ok(hosts) = &live_hosts {
                 for host in hosts
                     .iter()
+                    .filter(|h| !local || h.host == c.host)
                     .filter(|h| h.policy.main_node && h.policy.can_sleep)
                 {
                     out.push(Check::fail(
@@ -720,6 +741,8 @@ async fn run_inner(
                     _ => {}
                 },
             }
+        }
+        if hub_host && !local {
             // Hosts whose client cannot use role accounts yet: the cutover waits for them.
             out.push(match &live_hosts {
                 Ok(hosts) => {
@@ -762,7 +785,7 @@ async fn run_inner(
         // On the hub's host (this user's own server, or a server user found from the hub
         // unit, as for a `--client-user`): consumers on the telemetry streams that outlive
         // a page. No fleet part makes one; the `viewer` user can (docs/design.md §9).
-        if reached && (c.server.is_some() || su.is_some()) {
+        if hub_host && !local {
             out.push(match hub.durables(&health_cfg).await {
                 Ok(d) if d.is_empty() => {
                     Check::ok("telemetry consumers", "none that outlives its page")
@@ -1385,7 +1408,7 @@ async fn run_inner(
             }
         }
         // Another account's builder is checked by that account's doctor.
-        if hub_reached
+        if check_builder_role
             && builder_state.is_some_and(|st| st != State::NotInstalled)
             && c.builder
                 .user
@@ -1531,7 +1554,8 @@ async fn run_inner(
     }
     // Each forge serving a repository posts the fleet's comments as its token's account,
     // which must be a note author for its Ready to be read (hgl-ai#1905).
-    if let Some(c) = cfg.as_ref()
+    if !local
+        && let Some(c) = cfg.as_ref()
         && let Ok(http) = hgl_ai_forge::http::Http::without_idle_pool()
     {
         out.extend(note_authors::checks(sys, c, std::sync::Arc::new(http)).await);
@@ -1565,7 +1589,8 @@ async fn run_inner(
     if let (Some(cfg), Some(files)) = (&cfg, files) {
         out.extend(recipe_checks(hub, cfg, files).await);
     }
-    if let (Some(gh), Some(cfg), Some(token)) = (&gh, &cfg, gh_token)
+    if !local
+        && let (Some(gh), Some(cfg), Some(token)) = (&gh, &cfg, gh_token)
         && cfg
             .github
             .repos
@@ -4884,6 +4909,10 @@ base = "https://api.kimi.example.test/coding/v1"
         let recipe = check(&checks, "recipe hgl-ai").unwrap();
         assert_eq!(recipe.level, Level::Ok, "{}", recipe.line());
         assert!(recipe.detail.contains("revision 3 matches hgl-ai main"));
+        hub.calls.borrow_mut().clear();
+        let local = run_local(&f, &hub).await;
+        assert!(check(&local, "recipe hgl-ai").is_none());
+        assert!(!hub.calls.borrow().contains(&"active_recipes"));
         // Without a port the check is not made.
         let checks = run(&f, &hub).await;
         assert!(check(&checks, "recipe hgl-ai").is_none());
@@ -5098,6 +5127,46 @@ base = "https://api.kimi.example.test/coding/v1"
             accounts_capable,
             seat_builds: None,
         }
+    }
+
+    #[tokio::test]
+    async fn local_power_check_only_reports_this_host() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut remote = host("remote", true);
+        remote.policy.main_node = true;
+        remote.policy.can_sleep = true;
+        let mut hub = FakeHub {
+            hosts: vec![remote],
+            ..FakeHub::up()
+        };
+        let power = |checks: &[Check]| {
+            checks
+                .iter()
+                .any(|c| c.name == "main node power" && c.level == Level::Fail)
+        };
+        assert!(power(&run(&f, &hub).await));
+        assert!(!power(&run_local(&f, &hub).await));
+        hub.hosts[0].host = crate::load_config(&f, &f.env).unwrap().unwrap().host;
+        assert!(power(&run_local(&f, &hub).await));
+    }
+
+    #[tokio::test]
+    async fn local_host_agent_checks_the_boundary_without_reading_fleet_buckets() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let cfg = Config::new("alpha");
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let cred = hgl_ai_bus::Credential::render_nkey(
+            "alpha-host",
+            "host",
+            &nkeys::KeyPair::new_user().seed().unwrap(),
+        );
+        f.write(&f.env.expand(&cfg.hub.token_file), cred.as_bytes(), 0o600)
+            .unwrap();
+        let hub = FakeHub::up();
+        run_local(&f, &hub).await;
+        assert_eq!(*hub.calls.borrow(), ["health", "boundary"]);
     }
 
     #[test]
