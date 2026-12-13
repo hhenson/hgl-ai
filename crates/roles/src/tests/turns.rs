@@ -1401,9 +1401,10 @@ async fn a_turn_that_posts_ready_on_pr_without_note_fails_naming_send() {
         }
     }
 
+    const GIT_COMMIT: &str = "git -c user.name=test -c user.email=test@example.invalid commit -q";
     let push_and = |fixture_name: &str| {
         format!(
-            "echo done > work.txt && git add work.txt && git commit -q -m work && \
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && cat '{}'",
             fixture(fixture_name)
         )
@@ -1453,7 +1454,18 @@ read -r _reply <&3 || true'"#
             "must send zero synthetic Ready notes: {:?}",
             h.bus.sent()
         );
-        let pushed_head = asked.lock().unwrap()[0].head.clone();
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
         let whys = failed_why(&h.bus);
         assert_eq!(whys.len(), 1, "{whys:?}");
         let why = &whys[0];
@@ -1490,7 +1502,7 @@ read -r _reply <&3 || true'"#
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let script = format!(
-            "echo done > work.txt && git add work.txt && git commit -q -m work && \
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && {} && cat '{}'",
             send_via_endpoint(to, kind, "[codex] Ready: demo#1943"),
             fixture("codex-ok.jsonl")
@@ -1574,7 +1586,7 @@ read -r _reply <&3 || true'"#
             let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
             h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
             let script = format!(
-                "echo done > work.txt && git add work.txt && git commit -q -m work && \
+                "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
                  git push -q origin HEAD && {} && cat '{}'",
                 send_via_endpoint("claude", "ready", &body),
                 fixture("codex-ok.jsonl")
@@ -1615,10 +1627,10 @@ read -r _reply <&3 || true'"#
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let script = format!(
-            "echo a > work.txt && git add work.txt && git commit -q -m a && \
+            "echo a > work.txt && git add work.txt && {GIT_COMMIT} -m a && \
              git push -q origin HEAD && {} && \
              echo build > \"$HGL_AI_TASK_DIR/turn-pending\" && \
-             echo b > work.txt && git add work.txt && git commit -q -m b && \
+             echo b > work.txt && git add work.txt && {GIT_COMMIT} -m b && \
              git push -q origin HEAD && cat '{}'",
             send_via_endpoint("claude", "ready", "[codex] Ready: demo#1943"),
             fixture("codex-ok.jsonl")
@@ -1663,7 +1675,7 @@ read -r _reply <&3 || true'"#
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let script = format!(
-            "echo done > work.txt && git add work.txt && git commit -q -m work && \
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && {} && cat '{}'",
             send_via_endpoint(to, "ready", body),
             fixture("codex-ok.jsonl")
@@ -1681,7 +1693,18 @@ read -r _reply <&3 || true'"#
             1,
             "zero synthetic sends for {to}/{body}"
         );
-        let pushed_head = asked.lock().unwrap()[0].head.clone();
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
         let whys = failed_why(&h.bus);
         assert_eq!(whys.len(), 1, "{to}/{body}: {whys:?}");
         assert!(
@@ -1702,7 +1725,7 @@ read -r _reply <&3 || true'"#
         h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         h.bus.fail_sends(Kind::Ready, 1);
         let script = format!(
-            "echo done > work.txt && git add work.txt && git commit -q -m work && \
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && {} && cat '{}'",
             try_send_via_endpoint("claude", "ready", "[codex] Ready: demo#1943"),
             fixture("codex-ok.jsonl")
@@ -1715,7 +1738,18 @@ read -r _reply <&3 || true'"#
             h.bus.sent().iter().all(|n| n.kind != Kind::Ready),
             "unconfirmed send must produce zero synthetic Ready notes"
         );
-        let pushed_head = asked.lock().unwrap()[0].head.clone();
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
         let whys = failed_why(&h.bus);
         assert_eq!(whys.len(), 1, "{whys:?}");
         assert!(
@@ -1757,7 +1791,18 @@ read -r _reply <&3 || true'"#
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 1947, "Work"));
         assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
         assert!(h.bus.failed_events().is_empty());
-        let pushed_head = asked.lock().unwrap()[0].head.clone();
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
         asked.lock().unwrap().clear();
 
         // Dispatch a follow-up Question (outside `owes`) with NO hold; raise hold mid-turn
@@ -1807,7 +1852,7 @@ read -r _reply <&3 || true'"#
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let break_remote = format!(
-            "echo done > work.txt && git add work.txt && git commit -q -m work && \
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && git remote set-url origin /nonexistent-remote-1945 && \
              cat '{}'",
             fixture("codex-ok.jsonl")
@@ -1845,7 +1890,18 @@ read -r _reply <&3 || true'"#
             .bus
             .push("w1", note(Kind::Question, "w1", 1949, "Still ok?"));
         assert_eq!(h.bus.wait_settled(q).await, [Ev::Ack]);
-        let pushed_head = asked.lock().unwrap()[0].head.clone();
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
         let whys = failed_why(&h.bus);
         assert_eq!(whys.len(), 2, "{err_msg}: {whys:?}");
         assert!(
@@ -1869,7 +1925,7 @@ read -r _reply <&3 || true'"#
         let ambig = "multiple open PRs on this branch at this head (demo#1943, demo#1944)";
         h.title = Arc::new(ReadyOnPr::err(ambig, asked.clone()));
         let script = format!(
-            "echo done > work.txt && git add work.txt && git commit -q -m work && \
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && {} && cat '{}'",
             send_via_endpoint("claude", "ready", "[codex] Ready: demo#1943"),
             fixture("codex-ok.jsonl")
@@ -1878,7 +1934,18 @@ read -r _reply <&3 || true'"#
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 1952, "Work"));
         assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
-        let pushed_head = asked.lock().unwrap()[0].head.clone();
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
         let whys = failed_why(&h.bus);
         assert_eq!(whys.len(), 1, "{whys:?}");
         assert!(
