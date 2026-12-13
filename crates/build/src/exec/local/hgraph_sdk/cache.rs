@@ -1,0 +1,670 @@
+//! The daemon owns markers. Installers only write into a private stage,
+//! except for the configured dependency prefix during its first installation.
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use super::{Cancel, Local, Wait, read_file, release};
+use crate::lock::FileLock;
+
+const MARKER: &str = ".hgl-ai-complete";
+const PREFIX: &str = "hgraph-sdk-";
+
+fn mark(dir: &Path, value: &str) -> io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(value.as_bytes())?;
+    file.persist(dir.join(MARKER))?;
+    Ok(())
+}
+
+fn marked(dir: &Path, value: &str) -> bool {
+    read_file(&dir.join(MARKER), 4096).is_ok_and(|s| s == value)
+}
+
+fn real_dir(dir: &Path) -> bool {
+    dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+        && dir.canonicalize().is_ok_and(|resolved| resolved == dir)
+}
+
+// Resolve OS aliases in the existing ancestors, preserving missing components
+// for first use. Never follow the final component of a configured prefix.
+fn existing_ancestor(path: &Path) -> io::Result<&Path> {
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => return Ok(ancestor),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("missing SDK parent"))
+}
+
+fn prefix(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    let parent = existing_ancestor(path.parent()?).ok()?;
+    Some(
+        parent
+            .canonicalize()
+            .ok()?
+            .join(path.strip_prefix(parent).ok()?),
+    )
+}
+
+fn writable_dir_or_missing(path: &Path) -> io::Result<()> {
+    use rustix::fs::{Access, access};
+    let dir = existing_ancestor(path)?;
+    if !real_dir(dir) {
+        return Err(io::Error::other("invalid SDK directory"));
+    }
+    access(dir, Access::WRITE_OK | Access::EXEC_OK)?;
+    Ok(())
+}
+
+fn stamp(dir: &Path, tag: &str, deps: &Path) -> Option<String> {
+    if !real_dir(dir) {
+        return None;
+    }
+    let text = read_file(&dir.join("hgl-sdk.txt"), 4096).ok()?;
+    let mut fields = BTreeMap::new();
+    for line in text.lines() {
+        let (k, v) = line.split_once('=')?;
+        if fields.insert(k, v).is_some() {
+            return None;
+        }
+    }
+    let commit = *fields.get("commit")?;
+    (fields.get("tag") == Some(&tag)
+        && fields.get("arrow") == Some(&"off")
+        && fields.get("dependencies") == Some(&deps.to_str()?)
+        && !fields.contains_key("build-type")
+        && !fields.contains_key("install-rpath")
+        && hgl_ai_proto::check_head(commit).is_ok())
+    .then(|| commit.to_owned())
+}
+
+fn entries(root: &Path, prefix: &'static str) -> io::Result<impl Iterator<Item = String>> {
+    Ok(root.read_dir()?.flatten().filter_map(move |e| {
+        let name = e.file_name();
+        let tag = name.to_str()?.strip_prefix(prefix)?;
+        release(tag).then(|| tag.to_string())
+    }))
+}
+
+pub struct Cache {
+    pub root: PathBuf,
+    pub deps: PathBuf,
+}
+
+enum Dependencies {
+    Ready,
+    Missing,
+    Recover,
+    Preserve,
+}
+
+impl Cache {
+    pub fn configured(local: &Local) -> Option<Self> {
+        let resolve = |name: &str| prefix(&hgl_ai_config::expand(local.sdk.get(name)?).ok()?);
+        Some(Self {
+            root: resolve("hgraph-sdks")?,
+            deps: resolve("hgraph-deps")?,
+        })
+    }
+
+    pub fn sdk(&self, tag: &str) -> PathBuf {
+        self.root.join(format!("{PREFIX}{tag}"))
+    }
+
+    fn lock(&self, tag: &str) -> PathBuf {
+        self.root.join(format!(".{PREFIX}{tag}.lock"))
+    }
+
+    fn stage_root(&self) -> io::Result<PathBuf> {
+        let name = self
+            .root
+            .file_name()
+            .ok_or_else(|| io::Error::other("no SDK root name"))?;
+        Ok(self
+            .root
+            .with_file_name(format!(".{}.hgl-ai-staging", name.to_string_lossy())))
+    }
+
+    pub fn deps_ready(&self) -> bool {
+        real_dir(&self.deps) && marked(&self.deps, &self.deps.to_string_lossy())
+    }
+
+    // The probe reads a snapshot. The writer repeats this decision under
+    // the dependency lock before touching an unmarked prefix.
+    fn dependencies(
+        &self,
+        record: impl FnOnce() -> io::Result<String>,
+    ) -> io::Result<Dependencies> {
+        if self.deps_ready() {
+            return Ok(Dependencies::Ready);
+        }
+        match self.deps.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Dependencies::Missing),
+            Err(e) => return Err(e),
+            Ok(_) if real_dir(&self.deps) => (),
+            _ => return Err(io::Error::other("invalid dependency prefix")),
+        }
+        if record()? == self.deps.to_string_lossy() {
+            Ok(Dependencies::Recover)
+        } else if self.deps.parent() == Some(&self.root) {
+            Ok(Dependencies::Preserve)
+        } else {
+            Err(io::Error::other("unmarked external dependency prefix"))
+        }
+    }
+
+    fn complete(&self, tag: &str) -> Option<String> {
+        let dir = self.sdk(tag);
+        let commit = stamp(&dir, tag, &self.deps)?;
+        marked(&dir, &commit).then_some(commit)
+    }
+
+    pub fn inventory(&self) -> Option<BTreeMap<String, String>> {
+        self.validate_layout().ok()?;
+        let deps = self
+            .dependencies(|| match read_file(&self.lock("deps"), 4096) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+                result => result,
+            })
+            .ok()?;
+        if !self.root.try_exists().ok()? || !matches!(deps, Dependencies::Ready) {
+            return Some(BTreeMap::new());
+        }
+        Some(
+            entries(&self.root, PREFIX)
+                .ok()?
+                .filter_map(|tag| self.complete(&tag).map(|commit| (tag, commit)))
+                .collect(),
+        )
+    }
+
+    /// Only the startup migration may adopt existing stamps. Never adopt a
+    /// later install that died between writing its stamp and publication.
+    pub fn startup(&self) -> io::Result<()> {
+        self.prepare()?;
+        let Some(_guard) = FileLock::try_lock(&self.lock("migration"))? else {
+            return Ok(());
+        };
+        let migrated = self.root.join(".hgl-ai-migrated");
+        if !migrated.try_exists()? {
+            let Some(deps) = FileLock::try_lock(&self.lock("deps"))? else {
+                return Ok(());
+            };
+            if deps.read(4096)?.is_empty() && self.existing_deps() {
+                mark(&self.deps, &self.deps.to_string_lossy())?;
+                for tag in entries(&self.root, PREFIX)? {
+                    let dir = self.sdk(&tag);
+                    if let Some(commit) = stamp(&dir, &tag, &self.deps) {
+                        mark(&dir, &commit)?;
+                    }
+                }
+            }
+            fs::File::create_new(migrated)?;
+        }
+        let staging = self.stage_root()?;
+        for tag in entries(&staging, ".provision-")? {
+            if let Some(_lock) = FileLock::try_lock(&self.lock(&tag))? {
+                clean(&staging.join(format!(".provision-{tag}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn existing_deps(&self) -> bool {
+        real_dir(&self.deps)
+            && ["bin/cmake", "bin/ninja"]
+                .iter()
+                .all(|p| self.deps.join(p).is_file())
+    }
+
+    fn set_aside(&self, path: &Path) -> Result<(), String> {
+        let staging = self.stage_root().map_err(|e| e.to_string())?;
+        let backup = tempfile::Builder::new()
+            .prefix("incomplete-")
+            .tempdir_in(staging)
+            .map_err(|e| e.to_string())?;
+        fs::rename(
+            path,
+            backup
+                .path()
+                .join(path.file_name().ok_or("missing prefix name")?),
+        )
+        .map_err(|e| format!("setting incomplete prefix aside: {e}"))?;
+        let _ = backup.keep();
+        Ok(())
+    }
+
+    // Shared by the read-only probe and the writer. A missing prefix is
+    // provisionable only when its closest existing ancestor is usable.
+    fn validate_layout(&self) -> io::Result<()> {
+        let staging = self.stage_root()?;
+        if self.root.starts_with(&self.deps)
+            || staging.starts_with(&self.deps)
+            || self.deps.starts_with(&staging)
+            || self
+                .deps
+                .strip_prefix(&self.root)
+                .ok()
+                .and_then(|p| p.iter().next())
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(PREFIX))
+        {
+            return Err(io::Error::other("invalid or overlapping SDK directories"));
+        }
+        writable_dir_or_missing(&self.root)?;
+        writable_dir_or_missing(&staging)?;
+        writable_dir_or_missing(&self.deps)?;
+        Ok(())
+    }
+
+    fn prepare(&self) -> io::Result<()> {
+        self.validate_layout()?;
+        fs::create_dir_all(&self.root)?;
+        fs::create_dir_all(self.stage_root()?)?;
+        self.validate_layout()?;
+        Ok(())
+    }
+
+    /// The dependency lock serializes only first creation. Once marked the
+    /// prefix is read-only to every installer.
+    pub fn install(
+        &self,
+        tag: &str,
+        cancel: &Cancel,
+        build: impl FnOnce(&Path, bool, &Wait) -> Result<String, String>,
+    ) -> Result<(), String> {
+        self.prepare().map_err(|e| e.to_string())?;
+        let wait = Wait::new(cancel);
+        let _lock = wait.lock(&self.lock(tag))?;
+        let stage = self
+            .stage_root()
+            .map_err(|e| e.to_string())?
+            .join(format!(".provision-{tag}"));
+        clean(&stage).map_err(|e| e.to_string())?;
+        if self.deps_ready() && self.complete(tag).is_some() {
+            return Ok(());
+        }
+        let writer = if self.deps_ready() {
+            None
+        } else {
+            let lock = wait.lock(&self.lock("deps"))?;
+            let deps = self
+                .dependencies(|| lock.read(4096))
+                .map_err(|e| e.to_string())?;
+            (!matches!(deps, Dependencies::Ready)).then_some((lock, deps))
+        };
+        let dest = self.sdk(tag);
+        if dest.symlink_metadata().is_ok() {
+            if !real_dir(&dest) || self.deps.starts_with(&dest) {
+                return Err(format!("invalid SDK destination for {tag}"));
+            }
+            self.set_aside(&dest)?;
+        }
+        if let Some((lock, deps)) = &writer {
+            let parent = self.deps.parent().ok_or("missing dependency parent")?;
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            if !real_dir(parent) {
+                return Err("invalid dependency parent".into());
+            }
+            // Only discard a prefix we recorded as absent before launching a
+            // previous writer. Never remove an unknown configured directory.
+            let path = self.deps.to_string_lossy();
+            if matches!(deps, Dependencies::Recover) {
+                clean(&self.deps).map_err(|e| e.to_string())?;
+            } else if matches!(deps, Dependencies::Preserve) {
+                // A partial pre-migration prefix in our SDK directory. Keep
+                // the old contents, and let the installer create a fresh one.
+                self.set_aside(&self.deps)?;
+            }
+            match self.deps.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err("unmarked or invalid dependency prefix".into()),
+            }
+            lock.rewrite(path.as_bytes()).map_err(|e| e.to_string())?;
+        }
+        let create = writer.is_some();
+        fs::create_dir(&stage).map_err(|e| e.to_string())?;
+        let result = (|| {
+            let commit = build(&stage, create, &wait)?;
+            if cancel.is_cancelled() {
+                return Err("stopped".into());
+            }
+            let sdk = stage.join("sdk");
+            if stamp(&sdk, tag, &self.deps).as_ref() != Some(&commit) {
+                return Err(format!(
+                    "{tag}: hgl-sdk.txt disagrees with tag, commit, arrow or dependencies"
+                ));
+            }
+            if create {
+                if !self.existing_deps() {
+                    return Err("missing dependency tools".into());
+                }
+                mark(&self.deps, &self.deps.to_string_lossy()).map_err(|e| e.to_string())?;
+            }
+            mark(&sdk, &commit).map_err(|e| e.to_string())?;
+            fs::rename(sdk, &dest).map_err(|e| format!("publishing SDK {tag}: {e}"))?;
+            if !self.deps_ready() || self.complete(tag).as_ref() != Some(&commit) {
+                return Err("published SDK is unmarked or outside its root".into());
+            }
+            Ok(())
+        })();
+        let cleanup = clean(&stage);
+        if let Some((lock, _)) = writer {
+            if !self.deps_ready() {
+                clean(&self.deps).map_err(|e| e.to_string())?;
+            }
+            lock.rewrite(&[]).map_err(|e| e.to_string())?;
+        }
+        result.and_then(|_| cleanup.map_err(|e| e.to_string()))
+    }
+}
+
+fn clean(path: &Path) -> io::Result<()> {
+    super::super::remove_dir(path).map_err(|e| io::Error::other(format!("{e:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::Executor;
+    use std::os::unix::fs::symlink;
+
+    const TAG: &str = "1.2.3";
+    const SHA: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+    fn fixture() -> (tempfile::TempDir, Cache) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("sdk");
+        (
+            tmp,
+            Cache {
+                deps: root.join("deps"),
+                root,
+            },
+        )
+    }
+    fn tools(cache: &Cache) {
+        fs::create_dir_all(cache.deps.join("bin")).unwrap();
+        for name in ["bin/cmake", "bin/ninja"] {
+            fs::write(cache.deps.join(name), "").unwrap();
+        }
+    }
+    fn write(cache: &Cache, dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("hgl-sdk.txt"),
+            format!(
+                "tag={TAG}\ncommit={SHA}\narrow=off\ndependencies={}\n",
+                cache.deps.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn probes_allow_aliased_parents_but_never_linked_prefixes() {
+        let (tmp, c) = fixture();
+        let alias = tmp.path().join("alias");
+        let parent = c.root.parent().unwrap();
+        symlink(parent, &alias).unwrap();
+        let local = Local::new(
+            tmp.path().into(),
+            [
+                (
+                    "hgraph-sdks".into(),
+                    alias.join("sdk").display().to_string(),
+                ),
+                (
+                    "hgraph-deps".into(),
+                    alias.join("sdk/deps").display().to_string(),
+                ),
+            ]
+            .into(),
+            Default::default(),
+        );
+        let resolved = Cache::configured(&local).unwrap();
+        assert_eq!(resolved.root, c.root);
+        assert_eq!(resolved.deps, c.deps);
+        assert_eq!(local.sdk("hgraph-sdks").as_deref(), c.root.to_str());
+        assert_eq!(local.sdk("hgraph-deps").as_deref(), c.deps.to_str());
+        assert_eq!(local.hgraph_inventory(), Some(BTreeMap::new()));
+        assert!(!c.root.exists(), "a probe created the missing root");
+        let outside = parent.join("outside");
+        fs::create_dir(&outside).unwrap();
+        for path in [&c.root, &c.stage_root().unwrap(), &c.deps] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(&outside, path).unwrap();
+            assert!(local.hgraph_inventory().is_none());
+            assert!(c.prepare().is_err());
+            fs::remove_file(path).unwrap();
+        }
+        tools(&c);
+        write(&c, &c.sdk(TAG));
+        resolved.startup().unwrap();
+        assert_eq!(local.hgraph_inventory().unwrap()[TAG], SHA);
+    }
+
+    #[test]
+    fn cannot_offer_a_broken_or_overlapping_cache() {
+        let (_tmp, mut c) = fixture();
+        fs::write(&c.root, "file").unwrap();
+        assert!(c.inventory().is_none());
+        fs::remove_file(&c.root).unwrap();
+        fs::create_dir(&c.root).unwrap();
+        let original = fs::metadata(&c.root).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&c.root, readonly).unwrap();
+        let inventory = c.inventory();
+        fs::set_permissions(&c.root, original).unwrap();
+        assert!(inventory.is_none());
+        for path in [
+            c.root.clone(),
+            c.root.parent().unwrap().into(),
+            c.stage_root().unwrap().join("deps"),
+            c.sdk(TAG).join("deps"),
+        ] {
+            c.deps = path;
+            assert!(c.inventory().is_none());
+            assert!(c.prepare().is_err());
+        }
+    }
+
+    #[test]
+    fn step_grants_exclude_unmarked_siblings_and_the_cache_root() {
+        let (tmp, c) = fixture();
+        tools(&c);
+        write(&c, &c.sdk(TAG));
+        c.startup().unwrap();
+        fs::create_dir(c.sdk("2.3.4")).unwrap();
+        let local = Local::new(
+            tmp.path().into(),
+            [
+                ("hgraph-sdks".into(), c.root.display().to_string()),
+                ("hgraph-deps".into(), c.deps.display().to_string()),
+            ]
+            .into(),
+            Default::default(),
+        );
+        let ws = crate::exec::Workspace {
+            src: String::new(),
+            build: String::new(),
+            tmp: String::new(),
+            job: Some(tmp.path().join("job").display().to_string()),
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let grants = || {
+            let mut paths = vec![];
+            local
+                .grant_step_paths(&ws, None, |path, write| {
+                    assert!(!write);
+                    paths.push(path.to_owned());
+                    Ok(())
+                })
+                .unwrap();
+            paths
+        };
+        assert_eq!(grants(), [c.deps.clone(), c.sdk(TAG)]);
+        fs::remove_file(c.sdk(TAG).join(MARKER)).unwrap();
+        assert_eq!(grants(), std::slice::from_ref(&c.deps));
+        fs::remove_file(c.deps.join(MARKER)).unwrap();
+        assert!(grants().is_empty());
+    }
+
+    #[test]
+    fn adopts_whole_stamps_once_and_rechecks_at_use() {
+        let (_tmp, c) = fixture();
+        tools(&c);
+        let dir = c.sdk(TAG);
+        write(&c, &dir);
+        let file = dir.join("hgl-sdk.txt");
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(c.inventory().unwrap().is_empty());
+        c.startup().unwrap();
+        assert_eq!(c.inventory().unwrap()[TAG], SHA);
+        for invalid in [
+            text.replace(TAG, "1.2.4"),
+            text.replace(SHA, "x"),
+            text.replace(SHA, &"f".repeat(40)),
+            text.replace("off", "on"),
+            text.replace("dependencies=", "dependencies=wrong"),
+            format!("{text}tag={TAG}\n"),
+            format!("{text}build-type=debug\n"),
+        ] {
+            fs::write(&file, invalid).unwrap();
+            assert!(c.inventory().unwrap().is_empty());
+        }
+        write(&c, &dir);
+        fs::remove_file(dir.join(MARKER)).unwrap();
+        c.startup().unwrap();
+        assert!(c.inventory().unwrap().is_empty());
+        let moved = c.stage_root().unwrap().join("elsewhere");
+        fs::rename(&dir, &moved).unwrap();
+        mark(&moved, SHA).unwrap();
+        symlink(moved, &dir).unwrap();
+        assert!(c.inventory().unwrap().is_empty());
+        assert!(
+            c.install(TAG, &Cancel::default(), |_, _, _| panic!(
+                "linked destination"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn interrupted_prefix_and_sdk_are_rebuilt_outside_the_granted_tree() {
+        let (_tmp, c) = fixture();
+        c.startup().unwrap();
+        let stage = c.stage_root().unwrap().join(format!(".provision-{TAG}"));
+        fs::create_dir(&stage).unwrap();
+        let guard = FileLock::lock(&c.lock(TAG)).unwrap();
+        c.startup().unwrap();
+        assert!(stage.exists());
+        drop(guard);
+        c.startup().unwrap();
+        assert!(!stage.exists());
+        write(&c, &c.sdk(TAG)); // stamp without the builder marker
+        FileLock::lock(&c.lock("deps"))
+            .unwrap()
+            .rewrite(c.deps.to_string_lossy().as_bytes())
+            .unwrap();
+        tools(&c);
+        c.install(TAG, &Cancel::default(), |path, create, _| {
+            assert!(create && !c.deps.exists() && !c.sdk(TAG).exists());
+            assert!(!path.starts_with(&c.root));
+            assert!(FileLock::try_lock(&c.lock(TAG)).unwrap().is_none());
+            tools(&c);
+            write(&c, &path.join("sdk"));
+            assert!(c.inventory().unwrap().is_empty());
+            Ok(SHA.into())
+        })
+        .unwrap();
+        assert_eq!(c.inventory().unwrap()[TAG], SHA);
+        assert!(!stage.exists());
+        c.install(TAG, &Cancel::default(), |_, _, _| panic!("warm"))
+            .unwrap();
+    }
+
+    #[test]
+    fn never_publishes_failed_or_mismatched_builds() {
+        for error in [true, false] {
+            let (_tmp, c) = fixture();
+            let result = c.install(TAG, &Cancel::default(), |stage, _, _| {
+                tools(&c);
+                write(&c, &stage.join("sdk"));
+                if error {
+                    Err("failed".into())
+                } else {
+                    Ok("b".repeat(40))
+                }
+            });
+            assert!(result.is_err());
+            assert!(!c.sdk(TAG).exists() && !c.deps.exists());
+        }
+        for bad in ["../x", "1.2", "1.2.3\n", "1.2.x", "1.2.3.4", "1..3"] {
+            assert!(!release(bad));
+        }
+    }
+
+    #[test]
+    fn an_unmarked_external_prefix_requires_a_matching_recovery_record() {
+        let (tmp, mut c) = fixture();
+        c.deps = c.root.with_file_name("external");
+        fs::create_dir(&c.deps).unwrap();
+        c.startup().unwrap();
+        assert!(c.inventory().is_none());
+        let failure = c.install(TAG, &Cancel::default(), |_, _, _| panic!("unknown prefix"));
+        assert!(failure.unwrap_err().contains("unmarked external"));
+        let lock = FileLock::lock(&c.lock("deps")).unwrap();
+        lock.rewrite(tmp.path().to_string_lossy().as_bytes())
+            .unwrap();
+        assert!(c.inventory().is_none());
+        lock.rewrite(c.deps.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(c.inventory(), Some(BTreeMap::new()));
+        drop(lock);
+        c.install(TAG, &Cancel::default(), |stage, create, _| {
+            assert!(create && !c.deps.exists());
+            tools(&c);
+            write(&c, &stage.join("sdk"));
+            Ok(SHA.into())
+        })
+        .unwrap();
+        assert_eq!(c.inventory().unwrap()[TAG], SHA);
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn concurrent_jobs_install_once() {
+        let (_tmp, c) = fixture();
+        let start = std::sync::Barrier::new(2);
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    c.install(TAG, &Cancel::default(), |stage, _, _| {
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        tools(&c);
+                        write(&c, &stage.join("sdk"));
+                        Ok(SHA.into())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(count.into_inner(), 1);
+    }
+}

@@ -439,7 +439,8 @@ if [ ! -f crates/build/tests/selection_env.rs ] && [ -f recipes/hgl-ai.toml ] &&
 fi
 GIT_CONFIG_SYSTEM="$system_config" cargo test -p hgl-ai-build --locked --features integration-tests --test worktree a_builder_of_another_owner_reads_a_snapshot_read_only -- --exact &&
 cargo test -p hgl-ai-build --locked --features integration-tests --test jobs --test proxy --test worktree $selection_env &&
-cargo test -p hgl-ai-build --locked --features integration-tests --test local builder_only_profile_builds_core_with_a_fresh_compiler_cache -- --exact
+cargo test -p hgl-ai-build --locked --features integration-tests --lib -- --exact exec::local::hgraph_sdk::cache::tests::concurrent_jobs_install_once &&
+cargo test -p hgl-ai-build --locked --features integration-tests --test local -- --exact builder_only_profile_builds_core_with_a_fresh_compiler_cache builder_provisions_only_the_selected_hgraph_tag
 """
 platforms = ["linux", "macos"]
 paths = ["crates/build/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
@@ -751,7 +752,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "seatbelt-launch"
-run = "cargo test -p hgl-ai-seatbelt --locked --features integration-tests fake_launcher_refusal_never_executes_payload"
+run = "cargo test -p hgl-ai-seatbelt --locked --features integration-tests -- fake_launcher_refusal_never_executes_payload sdk_compilation_excludes_step_scratch"
 platforms = ["linux", "macos"]
 paths = ["crates/seatbelt/**", "crates/seats/src/seatbelt.rs", "crates/build/src/exec/local.rs"]
 memcap_gb = 4

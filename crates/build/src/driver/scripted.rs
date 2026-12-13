@@ -19,6 +19,17 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn sdk_names(&self) -> Vec<String> {
         Vec::new()
     }
+    fn provision_hgraph_sdk(
+        &self,
+        _: &Workspace,
+        _: &Recipe,
+        _: &Options,
+        _: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Option<(String, String)>, String> {
+        cancel.cancel();
+        Err("stopped".into())
+    }
     fn sdk(&self, _: &str) -> Option<String> {
         None
     }
@@ -182,12 +193,54 @@ impl Build {
             exec,
             &ws,
             &self.recipe,
-            &Meta::default(),
+            &Meta {
+                builder_job: matches!(self.opts.sdk_authority, super::SdkAuthority::Current),
+                ..Default::default()
+            },
             &self.opts,
             cancel,
             &mut progress,
         )
     }
+}
+
+#[test]
+fn deps_only_steps_recheck_the_selected_sdk() {
+    let b = Build::new(&[("consumer", &["sdk:hgraph-deps"])]);
+    let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
+    let ctx = super::StepContext {
+        selected_sdk: Some(("1.2.3".into(), "a".repeat(40))),
+        exec: &ex,
+        ws: &Workspace {
+            src: String::new(),
+            build: String::new(),
+            tmp: String::new(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        },
+        recipe: &b.recipe,
+        opts: &b.opts,
+        build_env: Vec::new(),
+        mirrors: Default::default(),
+        changed: Default::default(),
+        cargo_root: String::new(),
+        scratch_root: String::new(),
+    };
+    assert!(
+        matches!(ctx.prepare(0,&b.recipe.steps[0]),Err(HostError::Failed(why)) if why.contains("no longer marked"))
+    );
+}
+
+#[test]
+fn cancellation_during_provisioning_stops_the_build() {
+    let mut b = Build::new(&[("sdk", &["sdk:hgraph-sdks"])]);
+    b.opts.sdk_authority = super::SdkAuthority::Current;
+    let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
+    let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.status, BuildStatus::Stopped);
+    assert_eq!(statuses(&s), [StepStatus::Stopped]);
 }
 
 #[test]

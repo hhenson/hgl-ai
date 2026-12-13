@@ -192,6 +192,45 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   *not run*, not a failure. A `tool:podman` on `PATH` whose `podman info` fails, or takes
   over 60 s, where the Linux step runs, as in a seat's turn sandbox, leaves its step *not run* with that
   error and stops no other step (hgl-ai#1842).
+- For `sdk:hgraph-sdks`, configure both `hgraph-sdks` and `hgraph-deps`.
+  The native builder account needs write access to the SDK directory, its
+  parent and the dependency prefix. A missing prefix needs micromamba on PATH.
+  At first start the builder marks whole existing installations once.
+  `builder list` shows marked tags as of the latest builder heartbeat.
+  Remove `HGL_HGRAPH_SDK` and `HGL_HGRAPH_DEPS` from service drop-ins.
+  Builder steps discard inherited values before applying the recipe environment.
+  - Only the active recipe authorizes provisioning. `HGL_HGRAPH_TAG_FILE`
+    selects `HGRAPH_TAG` in the checkout or `compiler:HGRAPH_TAG` in the
+    compiler pin. The value must be three decimal numbers separated by dots.
+    With `--recipe-rev`, the requested revision supplies the steps and the
+    compiler whose tag is read. The active pin supplies the installer scripts.
+    Older recipes can reuse marked SDKs without installer metadata. Core and
+    Std read the staged compiler's tag and the compiler reads its checkout.
+    Builders omit unusable SDK layouts from their advertised capabilities.
+  - On a miss under the tag lock, the builder checks that the recipe's
+    `git:compiler` commit belongs to main and that its `scripts/` tree matches
+    `HGL_HGRAPH_SCRIPTS_TREE`. It exports those scripts and the peeled tag
+    from the configured `HGL_HGRAPH_REPO` read-only, without Git metadata.
+    It stages the recipe's `date` archive and runs the pinned
+    `scripts/provision-hgraph-sdk.sh TAG DIR` with the source, commit and
+    dependency path. A separate lock protects first creation of that prefix.
+  - The stage is a sibling of the SDK root. Release 0.9.35 uses relative
+    CMake install destinations and loader-relative library paths. The installer
+    also embeds the permanent dependency library path, so the SDK can move.
+    After exit zero the builder verifies the tag, commit, configuration and
+    dependency path, marks the installation and renames it into place. It
+    sets incomplete SDKs aside and sweeps abandoned stages on startup.
+  - The installer uses a private home and build-step limits. Multi-user macOS
+    uses the fetch profile. Only dependency creation gets outbound HTTPS,
+    DNS, access to the service account's local micromamba executable and
+    writes to the dependency prefix. Compiler identification and ThinLTO
+    probes keep their objects in the private stage. The installer can stat
+    the shared Darwin temporary directory but cannot use its contents.
+    Steps use the canonical SDK paths and get read grants only for verified,
+    marked directories. Linux uses the
+    build account with no filesystem sandbox. The builder rechecks the
+    selected tag and commit before use. The marked inventory enters the pass
+    reuse key. See `build log ID provision-hgraph-sdk.log`.
 - `[[git]]` names a fleet repository (`repo`) and a full commit SHA (`rev`). The
   builder fetches each selected pin through its checkout transport into a job-local
   bare repository. Steps that need it receive `HGL_AI_GIT_NAME` with the mirror path
@@ -430,7 +469,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     requests awaiting intake. `builder list --json` reports `platform_queued`
     on each row. Fleet health JSON keeps its findings-only format.
   - Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
-    `builder list` shows them). The sender, `build compare` and the gate place a job only
+    `builder list` shows them and the installed SDK tags at the last probe).
+    The sender, `build compare` and the gate place a job only
     on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
     step selection, its trigger's `on` exclusions and the steps a running step needs. A
     gate build's path-filtered steps may be skipped by the change, which the sender cannot

@@ -223,6 +223,19 @@ fn copy(cmd: &Command) -> Command {
     c
 }
 
+/// Read one byte past the limit to distinguish an exact fit from a truncated answer.
+fn small_output(reader: impl io::Read, limit: u64) -> io::Result<String> {
+    use io::Read as _;
+    let mut text = String::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        return Err(io::Error::other("Git output exceeded the byte limit"));
+    }
+    Ok(text)
+}
+
 impl Launch {
     pub fn limit_slice(&mut self, spec: &CapSpec) -> io::Result<()> {
         let Some(Container::Slice { name }) =
@@ -422,6 +435,49 @@ impl Launch {
         r.cpu = Some(children_cpu().saturating_sub(before));
         r.wall = started.elapsed();
         r
+    }
+
+    /// A network fetch under a cache lock. Discard transport diagnostics
+    /// (they can contain the remote URL) and keep no pipes to descendants.
+    pub(super) fn fetch_git(self, cmd: &Command, remaining: Duration, cancel: &Cancel) -> StepRun {
+        let spec = CapSpec::new(CAPTURE_MEM)
+            .with_address_limit(false)
+            .with_time(remaining.min(Duration::from_secs(30 * 60)));
+        self.capped(
+            cmd,
+            spec,
+            Stdio::null(),
+            Stdio::null(),
+            cancel,
+            StepRun::default(),
+        )
+    }
+
+    /// For small queries of job-controlled Git data. The child's cap does
+    /// not cover the builder's buffer. Bound stdout and discard diagnostics.
+    pub(super) fn capture_small_git(
+        self,
+        cmd: &Command,
+        limit: u64,
+        cancel: &Cancel,
+    ) -> io::Result<String> {
+        let (reader, writer) = io::pipe()?;
+        let output = std::thread::spawn(move || small_output(reader, limit));
+        let run = self.capped(
+            cmd,
+            CapSpec::new(CAPTURE_MEM).with_address_limit(false),
+            writer.into(),
+            Stdio::null(),
+            cancel,
+            StepRun::default(),
+        );
+        let text = output
+            .join()
+            .map_err(|_| io::Error::other("Git reader failed"))??;
+        if run.stopped || run.exit != Some(0) || run.limit.is_some() || run.error.is_some() {
+            return Err(io::Error::other("Git query failed"));
+        }
+        Ok(text)
     }
 
     /// Run `cmd` to its end with its stdout and stderr captured (Git).
@@ -703,13 +759,29 @@ fn children_cpu() -> Duration {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_limited_git_read_rejects_truncation_and_stops_at_the_extra_byte() {
+        assert_eq!(small_output(&b"1.2.3"[..], 5).unwrap(), "1.2.3");
+        let mut data = &b"1.2.3.extra"[..];
+        assert!(small_output(&mut data, 5).is_err());
+        assert_eq!(data, b"extra");
+    }
+
     /// The modules of the local executor and of the lane that drives it, each read for
     /// a child started, or a process signalled, other than through this launcher and its
     /// records' containers (BUILD-19). Code under
     /// `#[cfg(test)]` is not read.
-    const MODULES: [(&str, &str); 11] = [
+    const MODULES: [(&str, &str); 13] = [
         ("exec/mod.rs", include_str!("mod.rs")),
         ("exec/local.rs", include_str!("local.rs")),
+        (
+            "exec/local/hgraph_sdk.rs",
+            include_str!("local/hgraph_sdk.rs"),
+        ),
+        (
+            "exec/local/hgraph_sdk/cache.rs",
+            include_str!("local/hgraph_sdk/cache.rs"),
+        ),
         ("exec/toolchain.rs", include_str!("toolchain.rs")),
         ("exec/fetch.rs", include_str!("fetch.rs")),
         ("exec/source.rs", include_str!("source.rs")),

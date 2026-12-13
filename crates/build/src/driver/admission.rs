@@ -186,6 +186,31 @@ impl std::fmt::Debug for BuildAdmission {
 }
 
 impl BuildAdmission {
+    /// A preparation command runs alone, before the scheduler starts the plan.
+    pub(crate) fn provision(
+        &self,
+        bytes: u64,
+        wait: &crate::exec::ResourceWait,
+    ) -> Result<(Permit, usize, bool), String> {
+        if bytes > self.host.total {
+            return Err("SDK provisioning exceeds the builder memory pool".into());
+        }
+        let wake = wait.wake();
+        let client = self.client(move || {
+            let _ = wake.try_send(());
+        });
+        loop {
+            wait.check()?;
+            if let Some(permit) = client.take(bytes, true) {
+                return Ok((
+                    permit,
+                    self.host.cores_per_build.min(4),
+                    self.host.allows_slices,
+                ));
+            }
+            wait.again()?;
+        }
+    }
     pub(super) fn fits_build(&self, used: u64, bytes: u64) -> bool {
         used == 0 || bytes <= self.host.share.saturating_sub(used)
     }
@@ -291,7 +316,7 @@ impl Drop for Client {
     }
 }
 
-pub(super) struct Permit {
+pub(crate) struct Permit {
     host: Arc<Host>,
     bytes: u64,
 }
@@ -490,6 +515,26 @@ impl Drop for Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_preparation_holds_a_step_permit_and_observes_cancellation() {
+        let host = Host::new(100, 6, 2, BTreeMap::new(), true);
+        let policy = host.build("demo", 1);
+        let cancel = crate::exec::Cancel::default();
+        let wait = crate::exec::ResourceWait::new(&cancel);
+        let (permit, jobs, slices) = policy.provision(70, &wait).unwrap();
+        assert_eq!(jobs, 3);
+        assert!(slices);
+        let client = policy.client(|| {});
+        assert!(client.take(40, false).is_none());
+        cancel.cancel();
+        assert_eq!(
+            policy.provision(40, &wait).err().as_deref(),
+            Some("stopped")
+        );
+        drop(permit);
+        assert!(client.take(40, false).is_some());
+    }
 
     #[test]
     fn full_caps_accumulate_for_the_oldest_idle_build() {
