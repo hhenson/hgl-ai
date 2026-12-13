@@ -50,6 +50,8 @@ struct Recorder {
 pub struct Launch {
     recorded: Option<(Held, Method)>,
     slice: Option<container::StepSlice>,
+    #[cfg(target_os = "macos")]
+    tree: Option<hgl_ai_cap::procs::macos::StepTree>,
 }
 
 /// What a takeover found in the records of former holders.
@@ -100,6 +102,8 @@ impl Launcher {
             return Ok(Launch {
                 recorded: None,
                 slice: None,
+                #[cfg(target_os = "macos")]
+                tree: None,
             });
         };
         let nonce = new_nonce()?;
@@ -128,6 +132,8 @@ impl Launcher {
         Ok(Launch {
             recorded: Some((held, r.method)),
             slice: None,
+            #[cfg(target_os = "macos")]
+            tree: None,
         })
     }
 
@@ -224,6 +230,15 @@ fn copy(cmd: &Command) -> Command {
 }
 
 impl Launch {
+    #[cfg(target_os = "macos")]
+    pub fn track_profile(&mut self) -> io::Result<&str> {
+        let Some((held, Method::Rlimit)) = &self.recorded else {
+            return Err(io::Error::other("step profile requires a recorded session"));
+        };
+        let tree = hgl_ai_cap::procs::macos::StepTree::new(&held.record().nonce)?;
+        Ok(self.tree.insert(tree).marker())
+    }
+
     pub fn limit_slice(&mut self, spec: &CapSpec) -> io::Result<()> {
         let Some(Container::Slice { name }) =
             self.recorded.as_ref().map(|(h, _)| &h.record().container)
@@ -397,6 +412,14 @@ impl Launch {
                 r.error = Some(format!("starting the step: {e}"));
                 return r;
             }
+        };
+        #[cfg(target_os = "macos")]
+        let child = {
+            let mut child = child;
+            if let Some(tree) = self.tree.take() {
+                child.track_step(tree);
+            }
+            child
         };
         let stopper = child.stopper();
         let _hook = cancel.hook(move || stopper.stop());

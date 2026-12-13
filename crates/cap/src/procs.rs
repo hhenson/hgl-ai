@@ -9,6 +9,9 @@
 //! pid version and unique id on macOS (signals go through an audit token). What it reads and the signals it sends
 //! reach that process only, never a later one that got the same pid.
 
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;

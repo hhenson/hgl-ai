@@ -515,7 +515,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
     assert!(plain.needs().contains(&Need::Source("doctest".into())));
 
     // The SDK tests (--test hgraph, before hgl-compiler#1262 --test cpp;
-    // -- --ignored --test-threads=4) and core's cases, plain and sanitized;
+    // -- --ignored with a share of the job budget) and core's cases, plain and sanitized;
     // the sanitized run has its own native cache.
     let sdk_plain = mac.iter().find(|s| s.name == "macos-sdk-plain").unwrap();
     let sdk_san = mac.iter().find(|s| s.name == "macos-sdk-sanitize").unwrap();
@@ -524,7 +524,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         assert!(
             run.contains(
                 "--test $([ -f crates/hgl_cli/tests/hgraph.rs ] && echo hgraph || echo cpp) \
-                 --message-format=json -- --ignored --test-threads=4"
+                 --message-format=json -- --ignored --test-threads=\"$cases\""
             ),
             "{run}"
         );
@@ -582,7 +582,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
     );
     assert_eq!(
         cases_san.env.get("HGL_NATIVE_CACHE"),
-        Some(&"$HGL_AI_BUILD_DIR/native-sanitize".to_string())
+        Some(&"$HGL_AI_BUILD_DIR/native-core-sanitize".to_string())
     );
     assert_eq!(cases_san.address_limit, Some(false));
     assert_eq!(cases_san.parser, ParserKind::Lines);
@@ -2396,11 +2396,8 @@ fn release_toolchain() -> String {
         .expect("release.yml names RUST_TOOLCHAIN")
 }
 
-/// hgl-ai#1555: hgl-compiler and hgl_core steps can overlap on the Linux lane
-/// that runs them concurrently (#1522's treatment). Every step, on every
-/// platform, has exactly its intended Cargo group: hgl-compiler's `test` and
-/// macOS steps stay in the default group, and each Core step has a group of
-/// its own. A step
+/// hgl-ai#1555: hgl-compiler and hgl_core steps can overlap on native lanes.
+/// The compiler workspace test keeps the default group. A step
 /// that names another's build-directory path needs the first step naming
 /// it, a step that runs another's `debug/hgl` needs exactly that producer in
 /// its group, and the plain and sanitized SDK runs keep separate native
@@ -2422,14 +2419,14 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("build-tool-test", Some("core")),
         ("core-cases", Some("core")),
         ("core-doc-examples", Some("core")),
-        ("macos-runtime-plain", None),
-        ("macos-runtime-plain-test", None),
-        ("macos-runtime-sanitize", None),
-        ("macos-runtime-sanitize-test", None),
-        ("macos-sdk-plain", None),
-        ("macos-core-cases", None),
-        ("macos-sdk-sanitize", None),
-        ("macos-core-cases-sanitize", None),
+        ("macos-runtime-plain", Some("cpp-plain")),
+        ("macos-runtime-plain-test", Some("cpp-plain")),
+        ("macos-runtime-sanitize", Some("cpp-sanitize")),
+        ("macos-runtime-sanitize-test", Some("cpp-sanitize")),
+        ("macos-sdk-plain", Some("sdk")),
+        ("macos-core-cases", Some("core")),
+        ("macos-sdk-sanitize", Some("sdk-sanitize")),
+        ("macos-core-cases-sanitize", Some("core")),
     ];
     let core_groups = [
         "rule-heads",
@@ -2554,4 +2551,35 @@ fn hgl_compiler_and_core_steps_can_overlap() {
             .cloned()
     };
     assert_ne!(cache("sdk-plain"), cache("sdk-sanitize"));
+    let mac = r.plan(Platform::Macos, None).unwrap();
+    for s in mac {
+        assert!(s.parallel_safe, "{}", s.name);
+        assert!(s.memory_per_job_mib.is_some(), "{}", s.name);
+        for key in [
+            "CARGO_BUILD_JOBS",
+            "CMAKE_BUILD_PARALLEL_LEVEL",
+            "RUST_TEST_THREADS",
+        ] {
+            assert!(!s.env.contains_key(key), "{} pins {key}", s.name);
+        }
+        if s.name.starts_with("macos-sdk-") {
+            let script = s.run_for(Platform::Macos).unwrap();
+            assert!(script.contains("CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))"));
+        }
+    }
+    let caches = [
+        "test",
+        "macos-sdk-plain",
+        "macos-sdk-sanitize",
+        "macos-core-cases",
+        "macos-core-cases-sanitize",
+    ]
+    .map(cache);
+    assert_eq!(
+        caches
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        5
+    );
 }

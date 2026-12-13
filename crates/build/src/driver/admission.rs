@@ -31,6 +31,7 @@ impl State {
 
 struct Running {
     bytes: u64,
+    starting: Option<(std::time::Instant, usize)>,
     slice: Arc<OnceLock<String>>,
 }
 
@@ -38,6 +39,7 @@ pub(crate) struct Host {
     pub total: u64,
     sample: Box<dyn Fn() -> std::io::Result<Capacity> + Send + Sync>,
     pub allows_slices: bool,
+    pub profiles: bool,
     state: Mutex<State>,
     /// What this pool holds beside the lane's other builder processes on the host.
     ledger: Option<Ledger>,
@@ -47,6 +49,7 @@ pub(crate) struct Host {
 
 impl Host {
     pub fn native(
+        profiles: bool,
         gib: u32,
         reserve_gib: u32,
         ledger: &std::path::Path,
@@ -63,6 +66,8 @@ impl Host {
             })?;
         let reserve = if cfg!(target_os = "linux") {
             u64::from(reserve_gib) << 30
+        } else if cfg!(target_os = "macos") {
+            ram / 8
         } else {
             0
         };
@@ -73,12 +78,21 @@ impl Host {
             ));
         }
         let cores = std::thread::available_parallelism()?.get();
-        let sample = move || Capacity::native(cores, reserve);
+        let sample = move || {
+            #[cfg(target_os = "macos")]
+            let cores = if profiles {
+                super::mac_cpu::free(cores)?
+            } else {
+                cores
+            };
+            Capacity::native(cores, reserve)
+        };
         sample()?;
         Ok(Self::with_ledger(
             total,
             sample,
             hgl_ai_cap::container::step_slices_supported(),
+            profiles,
             Some(Ledger::open(ledger)?),
         ))
     }
@@ -94,6 +108,7 @@ impl Host {
                 })
             },
             allows_slices,
+            false,
             None,
         )
     }
@@ -102,12 +117,14 @@ impl Host {
         total: u64,
         sample: impl Fn() -> std::io::Result<Capacity> + Send + Sync + 'static,
         allows_slices: bool,
+        profiles: bool,
         ledger: Option<Ledger>,
     ) -> Arc<Self> {
         Arc::new(Self {
             total,
             sample: Box::new(sample),
             allows_slices,
+            profiles,
             state: Mutex::default(),
             ledger,
             #[cfg(test)]
@@ -123,6 +140,13 @@ impl Host {
         let mut free = (self.sample)()?;
         free.deduct(&mut pool, others, 0);
         for running in state.running.values() {
+            // A simultaneous start has not yet appeared in the host CPU
+            // counters. Once it has, the idle sample accounts for it.
+            if let Some((at, n)) = running.starting
+                && at.elapsed() < std::time::Duration::from_secs(1)
+            {
+                free.cores = free.cores.saturating_sub(n).max(1);
+            }
             let rss = running
                 .slice
                 .get()
@@ -171,7 +195,11 @@ impl Host {
     }
 
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
-        let width = if self.allows_slices { 8 } else { 1 };
+        let width = if self.allows_slices || self.profiles {
+            8
+        } else {
+            1
+        };
         BuildAdmission {
             host: self.clone(),
             width,
@@ -244,14 +272,19 @@ impl Client {
         Ok(Some(free))
     }
 
+    #[cfg(test)]
     pub fn take(&self, bytes: u64, queue: bool) -> Option<Permit> {
+        self.take_step(bytes, queue, 1)
+    }
+
+    pub fn take_step(&self, bytes: u64, queue: bool, shares: usize) -> Option<Permit> {
         let mut state = self.host.state.lock().unwrap();
         if queue && !state.queue.iter().any(|&(id, _)| id == self.id) {
             state.queue.push_back((self.id, bytes));
             #[cfg(test)]
             self.host.queued.notify_all();
         }
-        let Some(free) = self.reserve(&state, bytes).unwrap_or_else(|e| {
+        let Some(mut free) = self.reserve(&state, bytes).unwrap_or_else(|e| {
             tracing::warn!("step admission unavailable: {e}");
             None
         }) else {
@@ -261,10 +294,16 @@ impl Client {
         let id = state.next_id;
         state.next_id += 1;
         let slice = Arc::new(OnceLock::new());
+        let starting = self.host.profiles.then(|| {
+            free.cores = (free.cores / shares).max(2).min(free.cores);
+            free.bytes = free.bytes.min(bytes);
+            (std::time::Instant::now(), free.cores)
+        });
         state.running.insert(
             id,
             Running {
                 bytes,
+                starting,
                 slice: slice.clone(),
             },
         );
@@ -476,7 +515,7 @@ mod tests {
     fn waiting_steps_sample_again_at_dispatch() {
         let available = Arc::new(Mutex::new(Capacity { bytes: 5, cores: 2 }));
         let reading = available.clone();
-        let host = Host::with_ledger(100, move || Ok(*reading.lock().unwrap()), true, None);
+        let host = Host::with_ledger(100, move || Ok(*reading.lock().unwrap()), true, false, None);
         let blocked = host.build().client(|| {});
         let other = host.build().client(|| {});
         assert!(blocked.take(6, true).is_none());
@@ -533,6 +572,7 @@ mod tests {
                     })
                 },
                 false,
+                false,
                 Some(Ledger::open(dir).unwrap()),
             )
         };
@@ -585,6 +625,7 @@ mod tests {
                     cores: 8,
                 })
             },
+            false,
             false,
             Some(Ledger::open(dir).unwrap()),
         )

@@ -4469,7 +4469,19 @@ where
         .with_snapshots(cfg.snapshot_dir().map_err(|e| err(&e))?)
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         if let Some(gib) = cfg.builder.step_memory_gib {
+            #[cfg(target_os = "macos")]
+            let profiles = require_seatbelt
+                && match hgl_ai_cap::procs::macos::probe() {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!("serial build steps: cannot verify process isolation: {e}");
+                        false
+                    }
+                };
+            #[cfg(not(target_os = "macos"))]
+            let profiles = false;
             let pool = driver::admission::Host::native(
+                profiles,
                 gib,
                 cfg.builder.step_reserve_gib.unwrap_or(24),
                 lane.runs.dir(),

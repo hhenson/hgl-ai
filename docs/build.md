@@ -223,7 +223,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   on a difference.
 - Set `parallel_safe = true` only after checking shared outputs and declaring
   step dependencies. A selected step without this opt-in runs alone in recipe
-  order. The native Linux pool can run up to eight opted-in steps per build,
+  order. Native Linux and profiled macOS pools run up to eight opted-in steps per build,
   one per Cargo group, as their prerequisites pass. `[builder.parallel_revisions]`
   is accepted for compatibility and no longer controls overlap. Deploy updated
   recipe readers before importing the new fields.
@@ -542,9 +542,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     record first, under the gate, before it reads the others', so two torn pools recover. An
     idle pool does the same each heartbeat, so a peer is not stopped on a record its owner
     tore and left.
-    Concurrent steps require recorded Linux cgroup slices. Each slice covers
-    nested scopes and stays charged until its subtree is empty. Session lanes
-    run one step per build. macOS uses the configured pool and one-job charges.
+    On Linux each recorded slice covers nested scopes and stays charged
+    until its subtree is empty. A pooled macOS daemon with `--require-seatbelt`
+    first checks that two live profiles expose distinct process trees and
+    readable RSS. Without this capability the lane stays serial. `doctor`
+    runs the same probe as the builder account.
+
+    Each macOS step gets a unique metadata-only rule on a nonexistent name.
+    The watchdog checks the inherited profile against that name and a control,
+    samples the leader and matching workers, and signals workers by audit token.
+    This includes workers that changed session or cleared their environment.
+    The ledger holds the full step cap until the leader exits and a complete
+    sweep finds no live worker, including after cancellation or a limit.
+    A failed sweep keeps the charge. Crash recovery still follows BUILD-19.
+    Cargo, CMake and test jobs share idle cores from Darwin host CPU tick
+    deltas across ready groups, bounded by the job estimate and step budget.
     Local CLI, container and SSH builds also run sequentially.
     At dispatch Linux sizes `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
     `RUST_TEST_THREADS` from free cores (available CPUs less other runnable

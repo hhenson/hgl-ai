@@ -265,7 +265,11 @@ fn role_check(
     if !args.into_iter().any(|l| l == "--require-seatbelt") {
         return Check::fail(
             name,
-            "running daemon lacks the required Seatbelt startup check",
+            if role == "builder-step" {
+                "serial steps, running daemon lacks the required Seatbelt startup check"
+            } else {
+                "running daemon lacks the required Seatbelt startup check"
+            },
             fix,
         );
     }
@@ -316,9 +320,20 @@ fn role_check(
         Ok(o) => (String::new(), failed_canary(&o.stderr)),
         Err(_) => (String::new(), None),
     };
-    let lines: Vec<_> = out.lines().map(str::trim).collect();
+    let mut lines: Vec<_> = out.lines().map(str::trim).collect();
+    let trees = match (role, lines.last().copied()) {
+        (
+            "builder-step",
+            Some(
+                "distinct step trees verified"
+                | "serial steps (no memory pool)"
+                | "serial steps (cannot distinguish process trees)",
+            ),
+        ) => lines.pop(),
+        _ => None,
+    };
     let node = |c: NodeCanary| c.line();
-    match (role, lines.as_slice()) {
+    let mut check = match (role, lines.as_slice()) {
         ("seat", [v]) if *v == expected => Check::ok(name, expected),
         ("fetch", [v]) if *v == expected && step_path.is_some() => Check::ok(name, expected),
         // An empty PATH finds no tool: none of the job's was checked.
@@ -374,7 +389,17 @@ fn role_check(
                 fix,
             ),
         },
+    };
+    if let Some(detail) = trees {
+        check.detail.push_str(&format!("; {detail}"));
+        if detail.starts_with("serial") && check.level == Level::Ok {
+            check.level = Level::Warn;
+            check.fix = Some(
+                "check builder.step_memory_gib and the builder account's process visibility".into(),
+            );
+        }
     }
+    check
 }
 
 /// The canary a failed probe names on stderr (`... Seatbelt probe failed: NAME`, then
@@ -782,6 +807,20 @@ mod tests {
         let verified = "Seatbelt builder-step verified";
         for (out, level) in [
             (format!("{verified}\nnode canary passed"), Level::Ok),
+            (
+                format!("{verified}\nnode canary passed\ndistinct step trees verified"),
+                Level::Ok,
+            ),
+            (
+                format!(
+                    "{verified}\nnode canary passed\nserial steps (cannot distinguish process trees)"
+                ),
+                Level::Warn,
+            ),
+            (
+                format!("{verified}\nnode canary passed\nunknown"),
+                Level::Fail,
+            ),
             (
                 format!("{verified}\nnode not found on the builder step PATH"),
                 Level::Warn,

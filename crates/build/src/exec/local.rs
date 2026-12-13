@@ -517,7 +517,7 @@ impl Local {
         &self,
         ws: &Workspace,
         step: &StepSpec,
-        cmd: impl FnOnce(Option<&str>) -> std::io::Result<Command>,
+        cmd: impl FnOnce(&mut super::launch::Launch) -> std::io::Result<Command>,
         spec: CapSpec,
         log: &Path,
         cancel: &Cancel,
@@ -531,7 +531,7 @@ impl Local {
                 let _ = step.slice.set(hgl_ai_cap::container::record_slice(nonce));
             }
         }
-        let cmd = cmd(launch.nonce())?;
+        let cmd = cmd(&mut launch)?;
         Ok(launch.run(&cmd, spec, log, cancel))
     }
 
@@ -580,9 +580,15 @@ impl Local {
         }
         // Recipe variables reach only env inside the sandbox, never the launcher
         // or dynamic loader. Drop the daemon's credentials before starting sh.
-        let command = |nonce: Option<&str>| {
+        let command = |launch: &mut super::launch::Launch| {
+            #[cfg(target_os = "macos")]
+            if step.track_profile {
+                // Same literal metadata-only rule as the log. The marker
+                // does not exist and grants no access to file contents.
+                run.stdio_file(Path::new(launch.track_profile()?))?;
+            }
             let mut cmd = run.command("/usr/bin/env")?;
-            step_environment(&mut cmd, step, &run.env, nonce)?;
+            step_environment(&mut cmd, step, &run.env, launch.nonce())?;
             cmd.current_dir(cwd);
             Ok(cmd)
         };
@@ -1408,6 +1414,7 @@ impl Executor for Local {
 cargo fetch --offline --locked --target "$host""#;
         let step = StepSpec {
             limit_slice: false,
+            track_profile: false,
             slice: Default::default(),
             scratch: None,
             name: "cargo-preflight".into(),
@@ -1475,7 +1482,7 @@ cargo fetch --offline --locked --target "$host""#;
             .with_address_limit(step.address_limit);
         // A lane that owns its rustup home names it to every step (BUILD-19).
         let rustup = self.toolchain_dir();
-        let direct = |_: Option<&str>| {
+        let direct = |_: &mut super::launch::Launch| {
             let mut cmd = direct_step(ws, step);
             if let Some(dir) = &rustup {
                 cmd.env("RUSTUP_HOME", dir);
@@ -1493,16 +1500,21 @@ cargo fetch --offline --locked --target "$host""#;
 
         self.mac_mode(ws)
             .and_then(|mode| {
+                if step.track_profile && mode != MacStepMode::MultiUser {
+                    return Err(std::io::Error::other(
+                        "concurrent steps require fresh profiles",
+                    ));
+                }
                 tracing::info!(mode = mode.label(), "macOS local build step");
                 match mode {
                     MacStepMode::MultiUser => self.profiled_step(ws, step, log, cancel, spec),
                     MacStepMode::Inherited => {
-                        let inherited = |nonce: Option<&str>| {
+                        let inherited = |launch: &mut super::launch::Launch| {
                             inherited_step(
                                 step,
                                 &Path::new(&ws.src).join(&step.cwd),
                                 Path::new(step.scratch.as_deref().unwrap_or(&ws.tmp)),
-                                nonce,
+                                launch.nonce(),
                                 rustup.as_deref(),
                             )
                         };
@@ -2574,6 +2586,7 @@ mod tests {
         std::fs::create_dir(&tmp).unwrap();
         let step = StepSpec {
             limit_slice: false,
+            track_profile: false,
             slice: Default::default(),
             scratch: None,
             name: "env".into(),
@@ -2647,6 +2660,7 @@ touch "$TMPDIR/proof""#
         };
         let step = StepSpec {
             limit_slice: false,
+            track_profile: false,
             slice: Default::default(),
             scratch: None,
             cargo: Some(CargoPaths::Task {

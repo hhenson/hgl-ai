@@ -379,6 +379,16 @@ fn dispatch(
             if let Some(node) = probed.node {
                 println!("{}", node.line());
             }
+            if role == Role::BuilderStep {
+                let status = if cfg.builder.step_memory_gib.is_none() {
+                    "serial steps (no memory pool)"
+                } else if hgl_ai_cap::procs::macos::probe().is_ok() {
+                    "distinct step trees verified"
+                } else {
+                    "serial steps (cannot distinguish process trees)"
+                };
+                println!("{status}");
+            }
             for line in probed.skipped {
                 println!("{line}");
             }

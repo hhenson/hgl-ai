@@ -847,6 +847,54 @@ fn unfundable_job_names_requested_and_available_bytes() {
 }
 
 #[test]
+fn profiled_steps_overlap_without_slices_and_keep_their_caps() {
+    use super::admission::Host;
+    let mut host = Host::new(8 << 30, 12, false);
+    assert_eq!(host.build().width, 1);
+    std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
+    let mut build = pooled_build(
+        &host,
+        &[
+            ("first", 4, None),
+            ("second", 4, Some("sdk")),
+            ("third", 4, Some("core")),
+        ],
+    );
+    for step in &mut build.recipe.steps {
+        step.memory_per_job_mib = Some(512);
+    }
+    let release = Gate::new();
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        assert!(spec.track_profile && !spec.limit_slice);
+        if spec.name == "first" {
+            for key in [
+                "CARGO_BUILD_JOBS",
+                "RUST_TEST_THREADS",
+                "CMAKE_BUILD_PARALLEL_LEVEL",
+            ] {
+                assert!(spec.env.contains(&(key.into(), "4".into())));
+            }
+        }
+        if spec.name != "third" {
+            release.wait();
+        }
+        pass()
+    });
+    let mut overlap = false;
+    let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+        if statuses(s) == [StepStatus::Running; 2] {
+            assert!(host.build().client(|| {}).take(1, false).is_none());
+            overlap = true;
+            release.open();
+            release.open();
+        }
+    });
+    assert!(overlap);
+    assert_eq!(statuses(&result.summary), [StepStatus::Pass; 3]);
+    assert!(host.build().client(|| {}).take(8 << 30, false).is_some());
+}
+
+#[test]
 fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
     use StepStatus::{Fail, Skipped, Stopped};
     let host = super::admission::Host::new(2 << 30, 32, true);

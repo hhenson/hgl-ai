@@ -16,6 +16,8 @@ use crate::selection;
 pub(crate) mod admission;
 pub use admission::BuildAdmission;
 mod capacity;
+#[cfg(target_os = "macos")]
+mod mac_cpu;
 mod schedule;
 mod step;
 use step::StepContext;

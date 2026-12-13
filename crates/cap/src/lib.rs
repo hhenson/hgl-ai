@@ -784,6 +784,8 @@ impl CapCommand {
             slice: own_slice,
             pgid,
             session: self.drain_session,
+            #[cfg(target_os = "macos")]
+            step_tree: None,
         })
     }
 }
@@ -839,6 +841,8 @@ pub struct CapChild {
     /// It leads a session that is a recorded command's container: what is left in it is
     /// signalled when it exits, before it is reaped.
     session: bool,
+    #[cfg(target_os = "macos")]
+    step_tree: Option<procs::macos::StepTree>,
 }
 
 /// How a capped run ended.
@@ -946,7 +950,72 @@ fn term_phase(send_term: impl FnOnce(), now: impl FnOnce() -> Instant) -> Phase 
     Phase::Term(now())
 }
 
+// If a profiled wait errors or unwinds, the command must still stop before
+// the worker drops its admission permit. Never signal a reaped leader.
+#[cfg(target_os = "macos")]
+impl Drop for CapChild {
+    fn drop(&mut self) {
+        if let Some(tree) = self.step_tree.take() {
+            if matches!(exited_unreaped(self.id()), Ok(false)) {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
+            tree.drain(0, Duration::ZERO);
+        }
+    }
+}
+
 impl CapChild {
+    /// The launcher applied this marker to the command's inherited profile.
+    #[cfg(target_os = "macos")]
+    pub fn track_step(&mut self, tree: procs::macos::StepTree) {
+        assert!(self.session && self.method == Method::Rlimit);
+        self.step_tree = Some(tree);
+    }
+
+    fn resident(&self) -> (u64, u64) {
+        let pid = self.id();
+        #[cfg(target_os = "macos")]
+        if let Some(tree) = &self.step_tree {
+            let sample = tree.sample(pid);
+            let leader = procs::get(pid).map_or(0, |p| p.rss);
+            return (
+                sample.members.len() as u64 + 1,
+                sample.rss.saturating_add(leader),
+            );
+        }
+        let (members, rss) = tree_rss(pid);
+        (members.len() as u64, rss)
+    }
+
+    fn signal(&self, cg: Option<&Path>, sig: i32, spare: Option<u32>) {
+        #[cfg(target_os = "macos")]
+        if let Some(tree) = &self.step_tree {
+            // The leader is still our unreaped child. All other signals use
+            // audit tokens, including when a worker switched sessions.
+            send(self.id(), sig);
+            tree.sample(self.id()).signal(sig);
+            return;
+        }
+        signal_tree(self.id(), cg, sig, spare, self.pgid);
+    }
+
+    fn drain_children(&mut self, killed: bool) {
+        #[cfg(target_os = "macos")]
+        if let Some(tree) = &self.step_tree {
+            let grace = if killed {
+                Duration::ZERO
+            } else {
+                self.spec.kill_after
+            };
+            tree.drain(self.id(), grace);
+            self.step_tree = None;
+            return;
+        }
+        let _ = killed;
+        drain_session(self.id(), self.spec.kill_after);
+    }
+
     pub fn id(&self) -> u32 {
         self.child.id()
     }
@@ -1029,7 +1098,6 @@ impl CapChild {
         let mut next_sample = Instant::now();
         // The scope's cgroup, or the turn slice's that holds it and the tree's own caps.
         let mut scope_cg: Option<PathBuf> = None;
-        let pgid = self.pgid;
         let status = loop {
             if self.session {
                 // A session's leader is reaped only here, once it has exited and its
@@ -1037,7 +1105,7 @@ impl CapChild {
                 // and every process in the session is this command's (docs/build.md
                 // BUILD-19, hgl-ai#778 r3 7180 F1).
                 if exited_unreaped(me)? {
-                    drain_session(me, self.spec.kill_after);
+                    self.drain_children(matches!(phase, Phase::Kill(_)));
                     break self.child.wait()?;
                 }
             } else if let Some(status) = self.child.try_wait()? {
@@ -1053,7 +1121,7 @@ impl CapChild {
             if let Some(flags) = signals {
                 for sig in take_signals(flags) {
                     forwarded = true;
-                    signal_tree(me, scope_cg.as_deref(), sig, None, pgid);
+                    self.signal(scope_cg.as_deref(), sig, None);
                 }
             }
             match phase {
@@ -1064,12 +1132,12 @@ impl CapChild {
                         time_limit = over_time;
                         stopped = !over_time;
                         phase = term_phase(
-                            || signal_tree(me, scope_cg.as_deref(), libc::SIGTERM, None, pgid),
+                            || self.signal(scope_cg.as_deref(), libc::SIGTERM, None),
                             Instant::now,
                         );
                     } else if self.method == Method::Rlimit && now >= next_sample {
                         next_sample = now + SAMPLE;
-                        let (members, rss) = tree_rss(me);
+                        let (members, rss) = self.resident();
                         if rss > 0 {
                             peak = Some(peak.unwrap_or(0).max(rss));
                         }
@@ -1077,7 +1145,7 @@ impl CapChild {
                             // Like the kernel at a cgroup limit: KILL, no grace. The Kill
                             // phase repeats it until the tree is gone.
                             memory_limit = true;
-                            watchdog_kills = members.len() as u64;
+                            watchdog_kills = members;
                             phase = Phase::Kill(now);
                         }
                     }
@@ -1094,7 +1162,7 @@ impl CapChild {
                 let spare = (self.method == Method::Scope
                     && now.duration_since(since) < SHELL_GRACE)
                     .then_some(me);
-                signal_tree(me, scope_cg.as_deref(), libc::SIGKILL, spare, pgid);
+                self.signal(scope_cg.as_deref(), libc::SIGKILL, spare);
             }
             std::thread::sleep(POLL);
         };

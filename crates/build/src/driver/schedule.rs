@@ -234,7 +234,15 @@ impl<'a> Schedule<'a> {
             let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            let bytes = step.job_bytes();
+            // Darwin has no MemAvailable or cgroup RSS. Keep the entire
+            // kill limit reserved through the last profile sweep.
+            let bytes = if policy.host.profiles
+                || (cfg!(target_os = "macos") && !policy.host.allows_slices)
+            {
+                step.memcap_bytes().max(step.job_bytes())
+            } else {
+                step.job_bytes()
+            };
             if bytes > policy.host.total {
                 let (_, mut st) = self.slots[i].prepared.take().unwrap();
                 st.log = None;
@@ -250,18 +258,36 @@ impl<'a> Schedule<'a> {
                 return Err(Idle::Retry);
             }
             self.slots[i].waiting.get_or_insert_with(Instant::now);
-            if let Some(permit) = client.take(bytes, false) {
+            let shares = if policy.host.profiles && step.parallel_safe {
+                let mut pending = groups.clone();
+                for (j, s) in self.slots.iter().enumerate().skip(i) {
+                    if s.summary.is_some() || s.plan.is_skipped() {
+                        continue;
+                    }
+                    if !s.step.parallel_safe || pending.len() == width {
+                        break;
+                    }
+                    let group = s.step.cargo_group.as_deref().unwrap_or("default");
+                    if self.ready(j, false) && !pending.contains(&group) {
+                        pending.push(group);
+                    }
+                }
+                pending.len().saturating_sub(groups.len()).max(1)
+            } else {
+                1
+            };
+            if let Some(permit) = client.take_step(bytes, false, shares) {
                 return Ok(self.dispatch(i, Some(permit)));
             }
-            blocked.get_or_insert((i, bytes));
+            blocked.get_or_insert((i, bytes, shares));
             // Width one preserves recipe order even when the host is full.
             if width == 1 || !step.parallel_safe {
                 break;
             }
         }
-        if let Some((index, bytes)) = blocked {
+        if let Some((index, bytes, shares)) = blocked {
             if running == 0
-                && let Some(permit) = admission.unwrap().1.take(bytes, true)
+                && let Some(permit) = admission.unwrap().1.take_step(bytes, true, shares)
             {
                 return Ok(self.dispatch(index, Some(permit)));
             }
