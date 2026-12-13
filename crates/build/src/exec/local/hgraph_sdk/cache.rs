@@ -599,6 +599,46 @@ mod tests {
     }
 
     #[test]
+    fn installer_host_oom_reaches_admission_stats_before_any_step_runs() {
+        use crate::driver::{self, Meta};
+        use crate::exec::StepRun;
+        use crate::store::AdmissionSamples;
+        use hgl_ai_proto::build::{BuildStatus, HOST_OOM};
+
+        let (tmp, cache) = fixture();
+        let local = Local::new(tmp.path().into(), BTreeMap::new(), Default::default());
+        let meta = Meta {
+            builder_job: true,
+            ..Default::default()
+        };
+        let run = driver::start(&meta, &local, tmp.path(), BuildStatus::Running);
+        let result = cache.install(TAG, &Cancel::default(), |_, create, _| {
+            assert!(create);
+            let cache = &cache;
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    tools(cache);
+                    tx.send(StepRun {
+                        exit: Some(137),
+                        error: Some(HOST_OOM.into()),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                });
+                super::super::installer_result(TAG, SHA.into(), rx.recv().unwrap())
+            })
+        });
+        let run = driver::sdk_not_run(run, result.unwrap_err());
+        assert_eq!(run.status, BuildStatus::NotRun);
+        assert_eq!(run.reason.as_deref(), Some(HOST_OOM));
+        assert!(!cache.sdk(TAG).exists() && !cache.deps.exists());
+        let mut samples = AdmissionSamples::default();
+        samples.record(&run, |_| true);
+        assert_eq!(samples.finish().host_oom, 1);
+    }
+
+    #[test]
     fn never_publishes_failed_or_mismatched_builds() {
         for error in [true, false] {
             let (_tmp, c) = fixture();

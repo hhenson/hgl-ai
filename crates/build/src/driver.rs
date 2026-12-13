@@ -163,6 +163,15 @@ pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
     s
 }
 
+pub(crate) fn sdk_not_run(s: Summary, why: String) -> Summary {
+    // Admission reports count the exact host OOM reason, including during preparation.
+    if why == hgl_ai_proto::build::HOST_OOM {
+        not_run(s, why)
+    } else {
+        not_run(s, format!("sdk:hgraph-sdks: {why}"))
+    }
+}
+
 /// Only after the executor has reaped its workers. An earlier failure
 /// still judges the head, as at the handover deadline.
 pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
@@ -687,7 +696,7 @@ fn drive_at_width<const WIDTH: usize>(
             Err(_) if cancel.is_cancelled() => {}
             Err(why) => {
                 return Driven {
-                    summary: not_run(s, format!("sdk:hgraph-sdks: {why}")),
+                    summary: sdk_not_run(s, why),
                     unreachable: false,
                 };
             }
