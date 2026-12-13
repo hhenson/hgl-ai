@@ -148,6 +148,12 @@ async fn full_first_builder_keeps_queued_and_running_trees_on_the_second_tick() 
     t.reconcile(&mut Coordinator::default(), false)
         .await
         .unwrap();
+    let joined = t.ask("7 8").await;
+    assert_eq!(joined.stopped, None);
+    for (pos, job) in joined.positions.iter().zip(&jobs) {
+        assert!(matches!(&pos.states[0].1, VerdictState::Building(id) if id == &job.id));
+        assert!(matches!(&pos.states[1].1, VerdictState::Building(id) if id != &job.id));
+    }
     let after = t.snapshot().await;
     for i in [0, 1] {
         assert_ne!(
@@ -370,6 +376,10 @@ async fn empty_queue_tracks_superseded_ids_through_heartbeat_loss_and_completion
     t.review(8, &t.b, Verdict::Findings).await;
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.snapshot().await["targets"], json!([]));
+    assert_eq!(
+        t.run(&jobs[0]).await.reason.as_deref(),
+        Some(runs::SUPERSEDED)
+    );
     bus.builder_del("parked").await.unwrap();
     let fx = t.queue_forge(false);
     fx.api.set(|r| r.issue(8).closed = true);
@@ -405,6 +415,7 @@ async fn landing_cancels_the_queued_leader_and_closure_stops_the_running_survivo
     t.main = t.land(&t.main, &t.r.head);
     t.reconcile(&mut coord, true).await.unwrap();
     assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::NotRun);
+    assert_eq!(t.run(&jobs[0]).await.reason.as_deref(), Some(runs::CLOSED));
     assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::Running);
     let fx = t.queue_forge(true);
     fx.api.set(|r| r.issue(8).closed = true);
@@ -707,26 +718,121 @@ async fn restart_finishes_an_unsent_follower_with_the_same_online_builder_and_id
 }
 
 #[tokio::test]
-async fn the_manual_waiter_keeps_its_queue_when_the_clean_list_is_unchanged() {
+async fn strict_ancestry_overrides_receipt_order_and_divergence_breaks_the_cycle() {
+    let mut t = Rig::start(false).await;
+    let parent = t.b.clone();
+    t.r.head = commit_on(&t.r.seed, "feature", &parent, "child", "child");
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!([jobs[0].issue, jobs[1].issue], [8, 7]);
+    // With no strict ancestry left, the earlier PR wins the shared-history
+    // tie even though its latest receipt is the later of the two.
+    t.b = commit_on(&t.r.seed, "b", &parent, "other", "other");
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let order = t.snapshot().await;
+    assert_eq!(order["targets"][0]["pr"], 7);
+    assert_eq!(order["targets"][1]["pr"], 8);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_manual_gate_reuses_a_pass_but_rechecks_a_changed_tree() {
+    let mut t = Rig::start(false).await;
+    let report = t.ask("9").await;
+    let job = &t.jobs().await[0];
+    let tree = json!(report.positions[0].tree);
+    git(&t.r.seed, &["checkout", "main"]);
+    git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
+    git(&t.r.seed, &["push", "origin", "main"]);
+    t.main = git(&t.r.seed, &["rev-parse", "HEAD"]);
+    let queued = t.ask("9").await;
+    assert!(
+        matches!(&queued.positions[0].states[0].1, VerdictState::Building(id) if id == &job.id)
+    );
+    t.finish(job, &tree, BuildStatus::Pass).await;
+    let joined = t.ask("9").await;
+    assert!(
+        matches!(&joined.positions[0].states[0].1, VerdictState::Pass(raw) if raw.contains(&job.id))
+    );
+    assert_eq!(t.jobs().await.len(), 1);
+    t.main = commit_on(&t.r.seed, "main", &t.main, "change", "changed");
+    let changed = t.ask("9").await;
+    assert_ne!(changed.positions[0].tree, tree);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    runs::cancel_queued(&t.r.b, &jobs[1].id).await.unwrap();
+    let retry = t.ask("9").await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    assert!(
+        matches!(&retry.positions[0].states[0].1, VerdictState::Building(id) if id.contains(&jobs[2].id))
+    );
+    assert!(t.r.b.state_get("gate.ahead.demo").await.unwrap().is_none());
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
     let t = Rig::start(false).await;
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.review(8, &t.b, Verdict::Clean).await;
     t.reconcile(&mut Coordinator::default(), false)
         .await
         .unwrap();
-    let mut manual = Queue::default();
-    let gh = t.forge(&t.main);
-    t.poll(&mut manual, &gh, "7 9").await.unwrap();
+    let bus = &t.r.b;
+    let before = bus.state_last("gate.ahead.demo").await.unwrap().1;
+    let jobs = t.jobs().await;
+    let reversed = t.ask("9 8 7").await;
+    assert!(reversed.messages[0].contains("#7 #8"));
+    assert!(reversed.stopped.unwrap().contains("order differs"));
+    let pushed = t.queue_forge(false);
+    pushed
+        .api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.c));
+    let follower = t.poll(&mut Queue::default(), &pushed, "8").await.unwrap();
+    assert!(follower.stopped.unwrap().contains("#7: head changed"));
+    let stale = t.ask(&format!("8@{}", t.c)).await;
+    assert!(stale.stopped.unwrap().contains("head changed"));
+    assert_eq!(t.jobs().await.len(), 2);
+
+    for list in ["7", "8", "7 8"] {
+        let report = t.ask(list).await;
+        assert_eq!(report.stopped, None);
+        for pos in report.positions {
+            let job = jobs.iter().find(|j| j.issue == pos.pr).unwrap();
+            assert_eq!(Some(pos.base), job.base);
+            assert!(matches!(&pos.states[0].1, VerdictState::Building(id) if id.contains(&job.id)));
+        }
+    }
+    let report = t.ask("7 9").await;
+    assert_eq!(report.stopped, None);
+    assert!(report.messages[1].contains("no clean receipt"));
+    assert_eq!(report.positions[1].base, t.main);
+    let fx = t.queue_forge(false);
+    fx.api.set(|r| r.set_labels(9, &["hold"]));
+    let held = t.poll(&mut Queue::default(), &fx, "9").await.unwrap();
+    assert!(held.messages[1].contains("held"));
+    t.review(9, &t.c, Verdict::Clean).await;
+    assert!(t.ask("9").await.messages[1].contains("waiting to join"));
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 3);
-    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::NotRun);
-    for _ in 0..2 {
-        t.reconcile(&mut Coordinator::default(), false)
-            .await
-            .unwrap();
-        t.poll(&mut manual, &gh, "7 9").await.unwrap();
+    assert!(jobs[2].train_base.is_empty() && !jobs[2].at_ready);
+    assert_eq!(jobs[2].base.as_ref(), Some(&t.main));
+    assert_eq!(before, bus.state_last("gate.ahead.demo").await.unwrap().1);
+    for job in &jobs {
+        assert_eq!(t.run(job).await.status, BuildStatus::Queued);
     }
-    assert_eq!(t.jobs().await.len(), 3);
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
     assert_eq!(t.run(&jobs[2]).await.status, BuildStatus::Queued);
     t.r.stop().await;
 }
@@ -1104,7 +1210,7 @@ async fn delayed_failure_from_an_earlier_projection_names_its_main_and_ahead() {
 
 #[tokio::test]
 async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base() {
-    let mut t = Rig::start(false).await;
+    let mut t = Rig::manual(false).await;
     let report = t.ask("7 8").await;
     let jobs = t.jobs().await;
     let pos = &report.positions[1];
@@ -1409,7 +1515,7 @@ async fn write_completion(
 async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() {
     use hgl_ai_proto::build::{RunRecord, reply_seat, run_key};
 
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     let report = t.ask("7").await;
     let bus = &t.r.b;
     let mut job = t.jobs().await.remove(0);
@@ -1460,7 +1566,7 @@ async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() 
 async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     use hgl_ai_proto::build::{BuildMove, RunRecord, move_key, run_key};
 
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     let report = t.ask("7").await;
     let bus = &t.r.b;
     let mut job = t.jobs().await.remove(0);
@@ -1686,7 +1792,7 @@ async fn land_accepts_a_finished_recipe_run_without_a_gate_verdict() {
 
 #[tokio::test]
 async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_missing_proof() {
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     let report = t.ask("7").await;
     let bus = &t.r.b;
     let mut job = t.jobs().await.remove(0);
@@ -1763,7 +1869,7 @@ async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_
 
 #[tokio::test]
 async fn foreground_citations_recommend_gate_only_for_required_builds() {
-    let mut t = Rig::start(false).await;
+    let mut t = Rig::manual(false).await;
     t.r.head = commit_on(&t.r.seed, "feature", &t.main, "g.txt", "g\n");
     let report = t.ask("7").await;
     let bus = &t.r.b;

@@ -85,6 +85,10 @@ impl Asked {
 #[derive(Clone, Serialize, Deserialize)]
 struct Dispatch {
     asked: Asked,
+    /// Main-only manual requests have no queue record to hold the tree
+    /// before checkout. This is a scheduling hint, never a verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree: Option<String>,
     sent: bool,
     #[serde(default)]
     exhausted: bool,
@@ -133,6 +137,8 @@ pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
     Ahead(&'a GateBuilds, &'a LandLock),
+    /// Main-only request outside the coordinator's queue. Never take over an ahead job.
+    Manual(&'a GateBuilds, &'a LandLock, &'a str),
     /// Read-only ahead poll. An unfinished dispatch needs the writer back.
     InspectAhead,
 }
@@ -744,7 +750,10 @@ pub(crate) async fn observe(
                 .is_some_and(|r| !request::summary_missing_sdks(r).is_empty());
         let sdk_retry = sdk_missing && !dispatch.as_ref().is_some_and(|d| d.asked.sdk_retried);
         return Ok(match reason.as_deref() {
-            Some(store::CARGO_CACHE_MISS | store::ABANDONED | store::CANCELLED) => {
+            Some(reason)
+                if matches!(reason, store::CARGO_CACHE_MISS | store::ABANDONED)
+                    || store::cancelled(reason) =>
+            {
                 Observed::missing()
             }
             _ if sdk_retry => Observed::missing(),
@@ -988,6 +997,7 @@ async fn pending_legacy(
                     continue;
                 }
                 return Ok(Some(Dispatch {
+                    tree: None,
                     asked: Asked {
                         head: w.head.into(),
                         main: w.main.into(),
@@ -1097,9 +1107,9 @@ async fn resolve(
 ) -> Result<VerdictState> {
     let (builds, lock) = match requests {
         Requests::Landing(builds) => (builds, None),
-        Requests::Train(Some((builds, lock))) | Requests::Ahead(builds, lock) => {
-            (Some(builds), Some(lock))
-        }
+        Requests::Train(Some((builds, lock)))
+        | Requests::Ahead(builds, lock)
+        | Requests::Manual(builds, lock, _) => (Some(builds), Some(lock)),
         Requests::Train(None) | Requests::InspectAhead => (None, None),
     };
     let train = matches!(requests, Requests::Train(_));
@@ -1147,7 +1157,6 @@ async fn resolve(
         return Ok(VerdictState::NotRun(format!("asked {MAX_ASKS} times")));
     }
     let value = value.as_ref();
-    let memory = builds.and_then(|b| b.asked(w));
     let a = dispatch.as_ref().map(|d| &d.asked);
     let observed = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
     let moved = observed.as_ref().is_some_and(|(_, _, moved)| *moved);
@@ -1166,6 +1175,14 @@ async fn resolve(
             }),
         None => None,
     };
+    let builds = builds.filter(|_| {
+        !matches!(requests, Requests::Manual(..))
+            || run.as_ref().is_some_and(|r| r.status.is_final())
+            || !dispatch
+                .as_ref()
+                .is_some_and(|d| d.asked_ahead || d.ahead_priority || d.at_ready)
+    });
+    let memory = builds.and_then(|b| b.asked(w));
     let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
     let now = utc_now_stamp();
     let mut avoid = None;
@@ -1232,7 +1249,7 @@ async fn resolve(
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
-                store::ABANDONED | store::CANCELLED => {}
+                reason if reason == store::ABANDONED || store::cancelled(reason) => {}
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
                 }
@@ -1375,6 +1392,7 @@ async fn resolve(
                     // Promote a legacy request before attaching. Its original PR
                     // remains the source of the builder-authored verdict.
                     let promoted = Dispatch {
+                        tree: d.tree.clone(),
                         asked: d.asked.clone(),
                         sent: true,
                         exhausted: false,
@@ -1522,6 +1540,10 @@ async fn resolve(
     };
     let mut d = Dispatch {
         asked: a.clone(),
+        tree: match requests {
+            Requests::Manual(_, _, tree) => Some(tree.into()),
+            _ => None,
+        },
         pr: Some(w.pr),
         name: Some(w.name.into()),
         sent: false,

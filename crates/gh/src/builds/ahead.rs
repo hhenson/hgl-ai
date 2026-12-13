@@ -17,6 +17,12 @@ pub struct Target {
     expected: Option<String>,
 }
 
+impl From<u64> for Target {
+    fn from(pr: u64) -> Self {
+        Self { pr, expected: None }
+    }
+}
+
 impl std::str::FromStr for Target {
     type Err = Error;
 
@@ -57,6 +63,15 @@ pub struct Position {
 }
 
 impl Position {
+    fn trees(&self) -> LandingTrees {
+        let trees = LandingTrees::local(String::new());
+        trees.seen.lock().unwrap().insert(
+            (self.head.clone(), self.base.clone()),
+            Some(self.tree.clone()),
+        );
+        trees
+    }
+
     fn want<'a>(&'a self, repo: &'a str, name: &'a str, recipe: u64) -> Want<'a> {
         Want {
             repo,
@@ -71,6 +86,7 @@ impl Position {
 
 #[derive(Default, Debug)]
 pub struct Report {
+    pub messages: Vec<String>,
     pub positions: Vec<Position>,
     pub stopped: Option<String>,
     pin_changed: bool,
@@ -102,6 +118,23 @@ async fn current_head(
     Ok(Head::Blocked(format!("{repo} #{pr}: {reason}")))
 }
 
+async fn fetch_projection(
+    forge: &impl Forge,
+    s: &Settings,
+    repo: &str,
+    main: &str,
+    heads: &[(u64, String)],
+) -> Result<Projection> {
+    let header;
+    let auth = if s.github_serves(repo) {
+        GitRead::Github(forge.git_read_token())
+    } else {
+        header = forge::git_read_header(s, repo)?;
+        GitRead::Header(&header)
+    };
+    Projection::fetch_as(&s.clone_url_for(repo), main, heads, auth).await
+}
+
 async fn project(
     forge: &impl Forge,
     s: &Settings,
@@ -130,14 +163,7 @@ async fn project(
     if heads.is_empty() {
         return Ok(report);
     }
-    let header;
-    let auth = if s.github_serves(repo) {
-        GitRead::Github(forge.git_read_token())
-    } else {
-        header = forge::git_read_header(s, repo)?;
-        GitRead::Header(&header)
-    };
-    let mut projection = Projection::fetch_as(&s.clone_url_for(repo), main, &heads, auth).await?;
+    let mut projection = fetch_projection(forge, s, repo, main, &heads).await?;
     let patterns = s.gate_rules(repo).verdicts_skip_paths;
     let mut ahead: Vec<Part> = Vec::new();
     let mut heads = heads.into_iter().peekable();
@@ -259,9 +285,7 @@ impl Queue {
         .await?;
         let result = async {
             let main = forge.main_head(repo).await?;
-            let mut report = project(forge, s, repo, &main, targets).await?;
             let recipe = recipe(bus, repo).await?;
-            revalidate(forge, repo, &main, &mut report).await?;
             let request = Replacement {
                 bus,
                 repo,
@@ -270,6 +294,11 @@ impl Queue {
                 names,
                 recipe,
             };
+            if s.gate_ahead(repo) {
+                return Box::pin(request.join(forge, s, &main, targets)).await;
+            }
+            let mut report = project(forge, s, repo, &main, targets).await?;
+            revalidate(forge, repo, &main, &mut report).await?;
             self.replace(&request, targets, &mut report, None).await?;
             Ok(report)
         }
@@ -332,7 +361,9 @@ impl Queue {
             .map(|(pair, id)| (pair, Some(id.as_str())));
         let mut running = BTreeMap::new();
         for (pair, expected) in removed.chain(pending) {
-            if let Some(id) = cancel_obsolete(bus, repo, pair, expected, lock).await? {
+            if let Some(id) =
+                cancel_obsolete(bus, repo, pair, expected, lock, builds.at_ready).await?
+            {
                 report.still_running.push(id.clone());
                 running.insert(pair.clone(), id);
             }
@@ -366,12 +397,7 @@ impl Queue {
             let mut scoped = builds.ahead(&pos.parts);
             scoped.at_ready = true;
             scoped.asked = builds.asked.clone();
-            let trees = LandingTrees::local(String::new());
-            trees
-                .seen
-                .lock()
-                .unwrap()
-                .insert((pos.head.clone(), pos.base.clone()), Some(pos.tree.clone()));
+            let trees = pos.trees();
             for name in names {
                 let key =
                     verdict_platform(name).map(|platform| (pos.pr, platform, pos.tree.clone()));
@@ -430,6 +456,7 @@ async fn cancel_obsolete(
     pair: &str,
     expected_id: Option<&str>,
     lock: &LandLock,
+    coordinator: bool,
 ) -> Result<Option<String>> {
     for _ in 0..16 {
         let Some(entry) = bus.state_get(pair).await? else {
@@ -471,7 +498,12 @@ async fn cancel_obsolete(
             return Ok(Some(id));
         }
         lock.confirm("cancel obsolete queued build").await?;
-        match store::cancel_queued_revision(bus, run, revision).await {
+        let reason = if coordinator {
+            store::SUPERSEDED
+        } else {
+            store::CANCELLED
+        };
+        match store::cancel_queued_revision_for(bus, run, revision, reason).await {
             Ok(_) => return Ok(None),
             Err(store::StoreError::Bus(BusError::Conflict { .. })) => continue,
             Err(e) => return Err(store_err(e)),

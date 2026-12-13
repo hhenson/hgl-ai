@@ -11,6 +11,8 @@ use super::*;
 use crate::builds::{VerdictState, at_ready, reuse, tree_verdicts};
 use crate::land::check::{Candidate, Candidates};
 
+mod manual;
+
 #[derive(Default)]
 pub struct Coordinator {
     candidates: Candidates,
@@ -114,13 +116,6 @@ async fn load(bus: &Bus, repo: &str) -> Result<(Snapshot, u64)> {
     Ok((saved, rev))
 }
 
-#[derive(PartialEq, Eq)]
-enum QueueChange {
-    Unchanged,
-    Interrupted,
-    Manual,
-}
-
 pub(in crate::builds) async fn managed(bus: &Bus, repo: &str, pr: u64, head: &str) -> Result<bool> {
     let (saved, _) = load(bus, repo).await?;
     Ok(saved
@@ -160,19 +155,11 @@ impl Coordinator {
                 .map_err(|_| invalid("unreadable build queue"))?;
             // H1 can commit before we checkpoint. Even a return to the old
             // list (including an empty one) must retire the intervening jobs.
-            let change = if queue_revision == old.queue_revision {
-                QueueChange::Unchanged
-            } else {
-                match &record {
-                    Some(r) if !r.coordinator => QueueChange::Manual,
-                    Some(r) if !r.targets.is_empty() => QueueChange::Interrupted,
-                    _ if old.active => QueueChange::Interrupted,
-                    _ => QueueChange::Unchanged,
-                }
-            };
             let mut record = record.unwrap_or_default();
+            let drift =
+                queue_revision != old.queue_revision && (old.active || !record.targets.is_empty());
             let follow_running = record.coordinator && !record.running.is_empty();
-            if change != QueueChange::Interrupted
+            if !drift
                 && list.is_empty()
                 && old.targets.is_empty()
                 && old.failed.is_empty()
@@ -204,10 +191,9 @@ impl Coordinator {
             let active = Box::pin(active::Active::read(
                 bus,
                 forge,
-                &lock,
+                Some((&lock, &self.candidates.open)),
                 repo,
                 request.recipe,
-                &self.candidates.open,
                 &record,
             ))
             .await?;
@@ -221,7 +207,7 @@ impl Coordinator {
                 active,
                 follow_running,
             };
-            let next = Box::pin(request.reconcile(&mut round, main, &mut old, change)).await?;
+            let next = Box::pin(request.reconcile(&mut round, main, &mut old, drift)).await?;
             if next != old {
                 request.save(&next, &mut round.revision).await?;
             }
@@ -280,9 +266,8 @@ impl Replacement<'_> {
         round: &mut Round<'_, impl Forge>,
         main: String,
         old: &mut Snapshot,
-        change: QueueChange,
+        drift: bool,
     ) -> Result<Snapshot> {
-        let drift = change == QueueChange::Interrupted;
         let repo = self.repo;
         let forge = round.forge;
         let mut next = Snapshot {
@@ -459,14 +444,9 @@ impl Replacement<'_> {
             }
             next.active =
                 next.targets.len() >= 2 || ((old.active || drift) && !next.targets.is_empty());
-            // A manual queue can deliberately cancel one of our jobs.
-            // Its absence must not fence the CLI's next --wait poll.
-            let resume = retry && change != QueueChange::Manual;
             // Even an empty queue must forget completed superseded IDs.
             let cleanup = round.follow_running && next.targets.is_empty();
-            if drift
-                || cleanup
-                || ((old.active || next.active) && ((changed && !landing) || resume))
+            if drift || cleanup || ((old.active || next.active) && ((changed && !landing) || retry))
             {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
                 revalidate(forge, repo, &next.main, &mut report).await?;

@@ -63,9 +63,9 @@ impl Pending {
 
     /// A returning builder must not start a lost delivery after failover.
     /// A concurrent start or handoff invalidates this look before dispatch.
-    async fn cancel(self, bus: &Bus, lock: &LandLock) -> Result<()> {
+    async fn cancel(self, bus: &Bus, lock: &LandLock, reason: &'static str) -> Result<()> {
         lock.confirm("cancel obsolete queued delivery").await?;
-        store::cancel_queued_revision(bus, self.run, self.revision)
+        store::cancel_queued_revision_for(bus, self.run, self.revision, reason)
             .await
             .map_err(store_err)?;
         Ok(())
@@ -76,10 +76,9 @@ impl Active {
     pub async fn read(
         bus: &Bus,
         forge: &impl Forge,
-        lock: &LandLock,
+        retire: Option<(&LandLock, &BTreeSet<u64>)>,
         repo: &str,
         recipe: u64,
-        open: &BTreeSet<u64>,
         record: &Record,
     ) -> Result<Self> {
         let mut pending = BTreeMap::new();
@@ -173,7 +172,10 @@ impl Active {
         for (id, job) in pending {
             let want = job.want(recipe);
             let pr = want.pr;
-            if job.at_ready && !open.contains(&pr) {
+            if let Some((lock, open)) = retire
+                && job.at_ready
+                && !open.contains(&pr)
+            {
                 // Loss of eligibility (hold, draft, findings) is not closure.
                 if let std::collections::btree_map::Entry::Vacant(e) = ended.entry(pr) {
                     let closed = match forge.land_pull(repo, pr).await {
@@ -191,7 +193,7 @@ impl Active {
                 }
                 if ended[&pr] {
                     if job.run.status == BuildStatus::Queued {
-                        job.cancel(bus, lock).await?;
+                        job.cancel(bus, lock, store::CLOSED).await?;
                     } else {
                         // A landing can take over a running Ready job, and
                         // the dispatch may already name a newer attempt.
@@ -202,14 +204,32 @@ impl Active {
             }
             let pair = want.pair(job.run.platform);
             if !Box::pin(job.viable(bus, &builders, &want)).await? {
-                if job.run.status == BuildStatus::Queued && job.at_ready {
-                    job.cancel(bus, lock).await?;
+                if let Some((lock, _)) = retire
+                    && job.run.status == BuildStatus::Queued
+                    && job.at_ready
+                {
+                    job.cancel(bus, lock, store::LOST).await?;
                 }
                 continue;
             }
             if want.recipe == recipe {
+                let mut tree = job
+                    .run
+                    .tree
+                    .clone()
+                    .or_else(|| record.trees.get(&pair).cloned());
+                if tree.is_none()
+                    && !job.at_ready
+                    && let Some(entry) = bus.state_get(&pair).await?
+                {
+                    let d: Dispatch = serde_json::from_str(&entry.value)
+                        .map_err(|_| invalid("unreadable gate build request"))?;
+                    if d.asked.id == id && want.matches(&d.asked) {
+                        tree = d.tree;
+                    }
+                }
                 active.jobs.push(Job {
-                    tree: job.run.tree.or_else(|| record.trees.get(&pair).cloned()),
+                    tree,
                     pair,
                     pr,
                     name: job.name,

@@ -106,15 +106,15 @@ enum Cmd {
     /// Compare the cold and warm verdicts of an exact change, asking for missing builds.
     /// Run nightly to detect a stale warm cache. Exit 0 match, 1 difference.
     Compare(CompareArgs),
-    /// The local build verdicts a pull request needs for its head on the present main,
-    /// asking builders for those not judged (BUILD-15), as `gh land` does. Exit 0 all
+    /// Show local verdicts in the coordinator's landing order. Ask on main for
+    /// pull requests outside the queue (BUILD-15). Exit 0 all
     /// pass, 1 one failed or did not run, 3 still building or missing.
     Gate {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
         #[arg(required_unless_present = "ahead", conflicts_with = "ahead")]
         pr: Option<u64>,
-        /// Ask for each PR on the clean merges before it, in landing order.
+        /// Follow these PRs in queue order. With ahead disabled, project this order.
         #[arg(long, value_name = "PR[@HEAD]", num_args = 1..)]
         ahead: Vec<ahead::Target>,
         /// Wait until every verdict is judged or did not run.
@@ -2089,12 +2089,13 @@ async fn gate(
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
     let mut queue = ahead::Queue::default();
+    let single = pr.map(ahead::Target::from);
     let subject = pr.map_or_else(|| format!("{repo} --ahead"), |n| format!("{repo} #{n}"));
     loop {
         let mut lines = String::new();
         let mut states = Vec::new();
         let mut stopped = None;
-        let rows = if let Some(pr) = pr {
+        let rows = if let Some(pr) = pr.filter(|_| !s.gate_ahead(repo)) {
             let (head, main, states) =
                 hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
                     .await
@@ -2105,22 +2106,28 @@ async fn gate(
             )]
         } else {
             let forge = hgl_ai_gh::forge::for_repo(&gh, &s, repo).map_err(super::gh::lift)?;
-            let report = Box::pin(queue.poll(&forge, &s, &bus, &builds, repo, ahead))
+            let targets = single.as_ref().map_or(ahead, std::slice::from_ref);
+            let report = Box::pin(queue.poll(&forge, &s, &bus, &builds, repo, targets))
                 .await
                 .map_err(super::gh::lift)?;
             stopped = report.stopped;
+            for message in report.messages {
+                lines.push_str(&message);
+                lines.push('\n');
+            }
             for id in report.still_running {
                 lines.push_str(&format!(
                     "{repo} superseded build {id} is running and will finish\n"
                 ));
             }
+            let base = if s.gate_ahead(repo) { "base" } else { "main" };
             report
                 .positions
                 .into_iter()
                 .map(|p| {
                     (
                         format!(
-                            "{repo} #{} head {} on main {} tree {}",
+                            "{repo} #{} head {} on {base} {} tree {}",
                             p.pr, p.head, p.base, p.tree
                         ),
                         p.states,

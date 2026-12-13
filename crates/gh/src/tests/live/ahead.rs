@@ -24,6 +24,12 @@ struct Rig {
 }
 
 impl Rig {
+    async fn manual(live: bool) -> Self {
+        let mut rig = Self::start(live).await;
+        rig.s.gates.get_mut("demo").unwrap().ahead = false;
+        rig
+    }
+
     async fn start(live: bool) -> Self {
         let r = GateRig::start_with_slots(if live { 3 } else { 0 })
             .await
@@ -133,7 +139,7 @@ impl Rig {
 
 #[tokio::test]
 async fn the_gate_finds_each_projected_pass_after_real_merges_but_not_after_a_push() {
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     let report = t.ask(&format!("7@{} 8 9", t.r.head)).await;
     assert_eq!(report.stopped, None);
     let jobs = t.jobs().await;
@@ -172,7 +178,7 @@ async fn the_gate_finds_each_projected_pass_after_real_merges_but_not_after_a_pu
 
 #[tokio::test]
 async fn order_sensitive_merge_builds_the_landing_but_stops_its_follower() {
-    let mut t = Rig::start(false).await;
+    let mut t = Rig::manual(false).await;
     let seed = &t.r.seed;
     let attrs = commit_on(seed, "attrs", &t.r.m1, ".gitattributes", "u merge=union\n");
     let shared = commit_on(seed, "shared", &attrs, "u", "x\n");
@@ -197,7 +203,7 @@ async fn order_sensitive_merge_builds_the_landing_but_stops_its_follower() {
 
 #[tokio::test]
 async fn a_push_closure_or_draft_during_projection_invalidates_the_suffix() {
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     for reason in ["head changed", "not open", "draft"] {
         let fx = t.forge(&t.main);
         let pushed = t.c.clone();
@@ -220,7 +226,7 @@ async fn a_push_closure_or_draft_during_projection_invalidates_the_suffix() {
 
 #[tokio::test]
 async fn missing_pr_keeps_the_prefix_and_only_a_definitive_stop_replaces_the_queue() {
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     t.ask("7 8 9").await;
     let jobs = t.jobs().await;
     let failed = t.forge(&t.main);
@@ -256,7 +262,7 @@ async fn missing_pr_keeps_the_prefix_and_only_a_definitive_stop_replaces_the_que
 
 #[tokio::test]
 async fn replacing_a_blocked_list_with_its_prefix_fences_the_old_waiter() {
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     let mut waiting = Queue::default();
     let draft = t.forge(&t.main);
     draft.api.set(|r| r.pulls.get_mut(&8).unwrap().draft = true);
@@ -275,7 +281,7 @@ async fn replacing_a_blocked_list_with_its_prefix_fences_the_old_waiter() {
 
 #[tokio::test]
 async fn moved_main_preserves_the_queue_even_when_the_first_merge_conflicted() {
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     t.ask("7").await;
     let job = t.jobs().await.pop().unwrap();
     let conflicting = commit_on(&t.r.seed, "other", &t.r.m1, "g.txt", "conflict");
@@ -294,7 +300,7 @@ async fn moved_main_preserves_the_queue_even_when_the_first_merge_conflicted() {
 
 #[tokio::test]
 async fn repeated_and_concurrent_queues_share_dispatch_and_replacement_stops_only_obsolete_jobs() {
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     let mut waiting = Queue::default();
     let fx = t.forge(&t.main);
     let (first, second) = tokio::join!(t.poll(&mut waiting, &fx, "7 8 9"), t.ask("7 8 9"));
@@ -332,7 +338,7 @@ async fn repeated_and_concurrent_queues_share_dispatch_and_replacement_stops_onl
 
 #[tokio::test]
 async fn takeover_recovers_the_priority_of_a_delivery_published_during_the_ask() {
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     t.ask("7").await;
     let job = t.jobs().await.pop().unwrap();
     assert!(job.at_ready);
@@ -366,7 +372,7 @@ async fn takeover_recovers_the_priority_of_a_delivery_published_during_the_ask()
 
 #[tokio::test]
 async fn landing_promotes_a_running_ahead_job_requeued_after_takeover() {
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     t.ask("7").await;
     let job = t.jobs().await.pop().unwrap();
     assert!(job.at_ready);
@@ -403,7 +409,7 @@ async fn landing_promotes_a_running_ahead_job_requeued_after_takeover() {
 
 #[tokio::test]
 async fn replacement_names_each_obsolete_running_build_and_leaves_it_to_finish() {
-    let t = Rig::start(false).await;
+    let t = Rig::manual(false).await;
     t.ask("7 8 9").await;
     let jobs = t.jobs().await;
     for job in &jobs {
@@ -431,7 +437,7 @@ async fn replacement_names_each_obsolete_running_build_and_leaves_it_to_finish()
 
 #[tokio::test]
 async fn stale_draft_closed_and_conflicting_positions_end_the_prefix() {
-    let mut t = Rig::start(false).await;
+    let mut t = Rig::manual(false).await;
     let draft = t.forge(&t.main);
     draft.api.set(|r| r.pulls.get_mut(&7).unwrap().draft = true);
     let closed = t.forge(&t.main);
@@ -457,7 +463,7 @@ async fn stale_draft_closed_and_conflicting_positions_end_the_prefix() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_builder_checks_the_synthetic_base_and_builds_the_projected_tree() {
-    let t = Rig::start(true).await;
+    let t = Rig::manual(true).await;
     let report = t.ask("7 8").await;
     let pos = &report.positions[1];
     let key =
