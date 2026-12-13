@@ -158,6 +158,8 @@ jobs:
   # Verifies this run's build, or the archives of the adopted build run.
   verify:
     needs: [version, plan, build]
+    outputs:
+      manifest: ${{ steps.provenance.outputs.manifest }}
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.published != 'true' &&
       (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.plan.outputs.build_run != ''))
@@ -166,6 +168,10 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: hgl-ai-*
@@ -174,17 +180,17 @@ jobs:
           # Set: the build run's artifacts; empty: this run's.
           run-id: ${{ needs.plan.outputs.build_run || github.run_id }}
           github-token: ${{ needs.plan.outputs.build_run != '' && github.token || '' }}
-      - name: Verify archives and render the Homebrew formula
+      - name: Verify archive checksums and build provenance
+        id: provenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ needs.plan.outputs.build_run }}
+        run: bash ci/verify-release.sh
+      - name: Render the Homebrew formula
         shell: bash
         run: |
           cd "$RUNNER_TEMP/dist"
-          read -ra targets <<< "$RELEASE_TARGETS"
-          for target in "${targets[@]}"; do
-            archive="hgl-ai-$VERSION-$target.tar.gz"
-            # Verify the named archive, regardless of the filename in the sidecar.
-            read -r digest _ < "$archive.sha256"
-            printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
-          done
           name="hgl-ai-$VERSION-x86_64-unknown-linux-musl"
           tar -xzf "$name.tar.gz"
           mkdir -p "$RUNNER_TEMP/Formula"
@@ -240,6 +246,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          VERIFIED_MANIFEST: ${{ needs.verify.outputs.manifest }}
         run: bash ci/publish-release.sh
 
   # Every tag run ends here, after publishing or after finding the release published;
