@@ -493,10 +493,22 @@ async fn run_inner(
                 format!("unreachable at {}: {e}", c.hub.url),
                 "check the link to the hub and the token",
             ),
+            Ok(m) if m.iter().any(|s| s == crate::hub::HOST_CREDENTIAL) => Check::fail(
+                "hub",
+                format!("host credential does not match {}", c.host),
+                format!("select the {}-host credential in HGL_AI_HUB_CREDENTIAL or hub.token_file", c.host),
+            ),
+            Ok(m) if m.iter().any(|s| s == crate::hub::HOST_ACCOUNTS) => Check::fail(
+                "hub",
+                format!("{} does not provide a separate host role account", c.hub.url),
+                "connect the host agent to a hub with one account per role",
+            ),
             Ok(m) if !m.is_empty() => Check::fail(
                 "hub",
                 format!("{} missing {}", c.hub.url, m.join(", ")),
-                if m.len() == 1 && m[0] == KV_HOSTS {
+                if m.contains(&crate::hub::host_feed_requirement(&c.host)) {
+                    "ask a hub admin to run `hgl-ai init` on the hub with its server configuration to provision the host consumer and both filters"
+                } else if m.len() == 1 && m[0] == KV_HOSTS {
                     "`hgl-ai server install` installs startup provisioning; restart the hub service to recreate HGL_HOSTS as admin (or run `hgl-ai init` as admin)"
                 } else {
                     "`hgl-ai init`"
