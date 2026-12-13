@@ -540,6 +540,7 @@ hgl-ai server user ...`).
 | `controller` | a seat's, the review imports `HGL_BUILD/review-recipe.*`, the capability table `HGL_CAPS` and ordered task plans; never the active `recipe.*`, release decisions or the runbook. Reads `HGL_TURNS`. |
 | `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*`. Reads `HGL_TURNS` (the operator's credential). |
+| `host` | One provisioned consumer `HGL_ORDERS/host-LABEL`, writes to `HGL_MANAGEMENT/host.LABEL` and `host.LABEL.result.ID`, its inbox and two canary reads |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`, and `HGL_SCREEN/rule.>` by key (no log or intake record, no stream info, no consumer; writes none). |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
@@ -550,6 +551,30 @@ hgl-ai server user ...`).
 | `controller-bridge` | reads and writes `HGL_STATE/inbox.release.>` only (durable, signed release decisions and pending termination notices for headless controller seats) |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`, `dispatch.idle` and the one-token `train.*` (each repository's train state; the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
+
+On an existing role-account hub, register each host with
+`hgl-ai server user add LABEL-host --role host`. Run `hgl-ai init` as admin
+on the hub to provision the filtered consumers. Adding a user preserves the
+layout. Account cutover is separate (#147). A shared token or single account
+disables orders and the agent reports the reason in its record.
+
+Use a dedicated OS account with its own configuration, data directory and
+credential. Bootstrap supplies local public NKey lists `[host_keys] controller`
+and `coord`. Both can sign install and rollback on `hgl.host.LABEL.order`.
+Only the coordinator can sign and publish on `hgl.host.LABEL.restart`. The signed
+payload binds the destination, verb, operation ID and arguments. Restart
+times are Unix seconds. IDs are 1–96 ASCII letters, digits, hyphens or
+underscores. Keep the local journal across upgrades to reject repeats.
+
+`hgl-ai host probe` connects without taking an order. `hgl-ai host run`
+requires the fixed helper (#2043). Its `status` JSON gives `installed`,
+`previous` and the `bridge` and `builder` observations (null when absent).
+Each observation gives `running_version`, `pid`, UTC `started_at` in protocol
+format, `ready` and optional `work` IDs. A drain waits. An unready start on
+the installed version triggers rollback after two minutes. The restart
+receipt starts with SIGTERM or SIGKILL followed by the new PID.
+`doctor --local` limits builder tool checks to this host and skips release
+preflight. Plain `doctor` retains fleet checks.
 
 The operator provisions the Forgejo publisher with
 `hgl-ai server user add forge-adaptor --role forge-adaptor`. Give its private

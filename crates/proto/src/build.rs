@@ -691,6 +691,13 @@ pub struct BuildJob {
 /// `proxy` the proxy's host label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuilderRecord {
+    /// Running process, absent on older heartbeats.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub running_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
     /// The builder can reconstruct and verify the ordered train_base of a job.
     #[serde(default)]
     pub projected_bases: bool,

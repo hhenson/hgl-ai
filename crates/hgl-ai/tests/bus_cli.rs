@@ -779,6 +779,8 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             free_measured: false,
             updated_at: "20261204T090000Z".into(),
             bridge: Some(hgl_ai_proto::BridgeInstance {
+                running_version: String::new(),
+                started_at: String::new(),
                 id: "machine.instance".into(),
                 pid: 1234,
                 upgrading: false,
@@ -788,6 +790,9 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             seat_builds: None,
         };
         let builder_record = hgl_ai_proto::build::BuilderRecord {
+            running_version: String::new(),
+            started_at: String::new(),
+            pid: None,
             projected_bases: false,
             power: Default::default(),
             label: "lab1".into(),

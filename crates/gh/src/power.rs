@@ -51,7 +51,7 @@ pub async fn reconcile(bus: &Bus, settings: &Settings, now: i64) -> Result<()> {
     for node in bus.main_nodes().await? {
         bus.main_check(&node.host, now).await?;
         if node.last_seen().is_some() {
-            projection.push(ServiceRecord::Bridge(node.record()));
+            projection.push(ServiceRecord::Bridge(Box::new(node.record())));
         }
         if let Some(alarm) = node.alerts.first()
             && let Err(e) = report_main(bus, settings, &node.host, alarm).await

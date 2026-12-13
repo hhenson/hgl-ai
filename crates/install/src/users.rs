@@ -35,6 +35,7 @@ mod access_build;
 mod access_canary;
 mod access_caps;
 mod access_events;
+mod access_host;
 mod access_notes;
 mod access_owner;
 mod access_scheduler;
@@ -142,7 +143,7 @@ fn conf_list(items: &[String]) -> String {
 /// inherits the seat column except for its dedicated configuration writes, and the
 /// controller the seat column except for review recipe imports; the controller bridge
 /// owns only `HGL_STATE/inbox.release.>`.
-pub const ACCOUNT_ROLES: [Role; 16] = [
+pub const ACCOUNT_ROLES: [Role; 17] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -159,6 +160,7 @@ pub const ACCOUNT_ROLES: [Role; 16] = [
     Role::ForgeBackup,
     Role::ForgeAdaptor,
     Role::ReviewRecipe,
+    Role::Host,
 ];
 
 /// What a role may do with a [`Target`].
@@ -213,7 +215,7 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
-    pub access: [Access; ACCOUNT_ROLES.len() - 7],
+    pub access: [Access; ACCOUNT_ROLES.len() - 8],
     lander: Access,
     controller: Access,
     controller_bridge: Access,
@@ -221,6 +223,7 @@ pub struct Row {
     forge_backup: Access,
     forge_adaptor: Access,
     review_recipe: Access,
+    host: Access,
 }
 
 impl Row {
@@ -242,6 +245,9 @@ impl Row {
         }
         if role == Role::ForgeBackup {
             return self.forge_backup;
+        }
+        if role == Role::Host {
+            return self.host;
         }
         if role == Role::ReviewRecipe {
             return self.review_recipe;
@@ -281,7 +287,7 @@ fn subj(s: String) -> Target {
     Target::Subjects(s)
 }
 
-fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 7]) -> Row {
+fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 8]) -> Row {
     Row {
         target,
         lander: access[0],
@@ -291,6 +297,7 @@ fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 7]) -> Row {
         forge_backup: Access::No,
         forge_adaptor: Access::No,
         review_recipe: Access::No,
+        host: Access::No,
         access,
     }
 }
@@ -302,6 +309,7 @@ pub fn access_table() -> Vec<Row> {
         access_notes::rows(),
         access_owner::rows(),
         access_events::rows(),
+        access_host::rows(),
         access_scheduler::rows(),
         access_turns::rows(),
         access_state::rows(),
@@ -968,6 +976,11 @@ mod tests {
                     assert!(subject.starts_with("hgl.") || subject.starts_with("$JS.ACK."));
                 }
             }
+            if role == Role::Host {
+                // Each host has its own subset, checked in access_host.
+                assert!(!conf.contains("HOST_PUBLISH"));
+                continue;
+            }
             // A user publishes on its account's imports and nothing else.
             let var = format!("{account}_PUBLISH = {{ allow = ");
             let line = conf.lines().find(|l| l.starts_with(&var)).unwrap();
@@ -1157,6 +1170,8 @@ mod tests {
             .position(|s| s == "hgl.events.escaped")
             .unwrap();
         controller.insert(at, "hgl.events.decision-controller".into());
+        controller.push("hgl.host.*.order".into());
+        controller.sort();
         assert_eq!(writes(Role::Controller), controller);
         assert!(!writes(Role::Controller).iter().any(
             |s| s.contains("inbox.release") || s.contains("recipe.>") && !s.contains("review-")
@@ -1188,6 +1203,7 @@ mod tests {
             // The sequence responder's claims and recorded blocks (hgl-ai#1466).
             "$KV.HGL_STATE.sequence.>".into(),
         ]);
+        coord.extend(["hgl.host.*.order".into(), "hgl.host.*.restart".into()]);
         coord.sort();
         assert_eq!(writes(Role::Coord), coord);
         let mut builder: Vec<String> = writes(Role::Seat)
@@ -1391,6 +1407,7 @@ mod tests {
                     | Role::ForgeAdaptor
                     | Role::ForgeBackup
                     | Role::ReviewRecipe
+                    | Role::Host
             ) {
                 for b in VIEWER_BUCKETS {
                     assert!(has(r, &format!("$JS.API.CONSUMER.LIST.KV_{b}")), "{r}: {b}");
@@ -2270,6 +2287,18 @@ mod tests {
         for role in ACCOUNT_ROLES {
             let services: Vec<String> =
                 role_services(role).into_iter().map(|s| s.subject).collect();
+            if role == Role::Host {
+                let allowed: Vec<_> = grants
+                    .iter()
+                    .filter(|s| !s.contains("STREAM.MSG.GET"))
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    effective_canary(&services, &[]),
+                    effective_canary(&allowed, &[])
+                );
+                continue;
+            }
             check(
                 format!("{role} on its account"),
                 &services,
