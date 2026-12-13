@@ -1512,11 +1512,21 @@ read -r _reply <&3 || true'"#
     //     overrides legacy `github.owner` for confirmed Ready notes (`actual-owner/demo#1943`
     //     passes; `<legacy-owner>/demo#1943` fails).
     {
-        let configure_mixed = |cfg: &mut hgl_ai_config::Config| -> String {
+        let configure_mixed = |cfg: &mut hgl_ai_config::Config, tok: &std::path::Path| -> String {
+            std::fs::create_dir_all(tok.parent().unwrap()).unwrap();
+            std::fs::write(tok, "tok-test\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
             let legacy_owner = cfg.github.owner.clone();
             if !cfg.github.repos.iter().any(|r| r == "demo") {
                 cfg.github.repos.push("demo".into());
             }
+            cfg.github
+                .profile_tokens
+                .insert("alt".into(), tok.display().to_string());
             let mut profiles = std::collections::BTreeMap::new();
             profiles.insert(
                 "alt".into(),
@@ -1543,13 +1553,19 @@ read -r _reply <&3 || true'"#
                 ..Default::default()
             });
             cfg.validate().expect("valid production mixed-forge config");
-            cfg.resolve_forge_repos()
+            let resolved = cfg
+                .resolve_forge_repos()
                 .expect("production forge repo resolution succeeds");
+            assert!(
+                cfg.profile_token_file(&resolved["demo"]).is_some(),
+                "active Forgejo profile must name a token file"
+            );
             legacy_owner
         };
         for expect_pass in [true, false] {
             let mut h = harness();
-            let legacy_owner = configure_mixed(&mut h.cfg);
+            let tok = h.work().join("forgejo-alt.tok");
+            let legacy_owner = configure_mixed(&mut h.cfg, &tok);
             let body = if expect_pass {
                 "[codex] Ready: actual-owner/demo#1943".to_string()
             } else {

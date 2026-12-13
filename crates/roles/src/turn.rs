@@ -2503,9 +2503,20 @@ mod tests {
     /// repositories outside `github.repos`, matching `Settings::owner_for`.
     #[test]
     fn resolved_repo_owner_prefers_repo_forge_profile_and_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tok = tmp.path().join("forgejo-main.tok");
+        std::fs::write(&tok, "tok-test\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let mut cfg = Config::new("h");
         let legacy_owner = cfg.github.owner.clone();
         cfg.github.repos = vec!["demo".into(), "alt".into()];
+        cfg.github
+            .profile_tokens
+            .insert("main".into(), tok.display().to_string());
         let mut profiles = std::collections::BTreeMap::new();
         profiles.insert(
             "main".into(),
@@ -2532,11 +2543,16 @@ mod tests {
             ..Default::default()
         });
         assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
-        assert!(
-            cfg.resolve_forge_repos().is_ok(),
-            "{:?}",
-            cfg.resolve_forge_repos()
-        );
+        let resolved = cfg
+            .resolve_forge_repos()
+            .expect("production forge repo resolution succeeds");
+        for r in resolved.values() {
+            assert!(
+                cfg.profile_token_file(r).is_some(),
+                "active Forgejo profile {} must name a token file",
+                r.profile_id
+            );
+        }
         assert_eq!(resolved_repo_owner(&cfg, "demo"), "actual-owner");
         assert_eq!(resolved_repo_owner(&cfg, "alt"), "profile-owner");
         assert_eq!(resolved_repo_owner(&cfg, "unlisted"), legacy_owner);
