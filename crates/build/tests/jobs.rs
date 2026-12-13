@@ -189,18 +189,13 @@ async fn a_fenced_pool_requeues_the_claim_instead_of_publishing_not_run() {
     r.stop().await;
 }
 
-/// A slow cleanup exhausted both the queued write and the NAK. The next
-/// owner can explain the retry before JetStream returns the delivery.
-#[tokio::test]
-async fn a_fence_survives_a_lost_shutdown_write_and_delayed_redelivery() {
-    let Some(mut r) = Rig::start().await else {
-        return;
-    };
-    r.halt().await;
-    let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
-    r.send(&job).await;
-    let delivery = take_as_former(&r, &job.id).await;
-    let mut running = hgl_ai_build::request::queued(&job, &r.lane.record());
+const FENCE_REASON: &str = "step admission fenced: census failed";
+
+/// What remains when cleanup exhausted both the queued write and the NAK.
+async fn leave_fenced(r: &Rig, job: &BuildJob) -> hgl_ai_bus::Delivery {
+    r.send(job).await;
+    let delivery = take_as_former(r, &job.id).await;
+    let mut running = hgl_ai_build::request::queued(job, &r.lane.record());
     running.status = BuildStatus::Running;
     running.recipe_rev = Some(42);
     running.reoffered_from = Some("other".into());
@@ -208,10 +203,22 @@ async fn a_fence_survives_a_lost_shutdown_write_and_delayed_redelivery() {
     let dir = r.lane.logs.join(&job.id);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
-    let reason = "step admission fenced: census failed";
     let mut marker = delivery.seq.to_be_bytes().to_vec();
-    marker.extend_from_slice(reason.as_bytes());
+    marker.extend_from_slice(FENCE_REASON.as_bytes());
     std::fs::write(dir.join("requeued"), marker).unwrap();
+    delivery
+}
+
+#[tokio::test]
+async fn a_fence_survives_a_lost_shutdown_write_and_delayed_redelivery() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
+    let delivery = leave_fenced(&r, &job).await;
+    let running = store::run_get(&r.bus, &job.id).await.unwrap().unwrap();
+    let reason = FENCE_REASON;
     let gate = service::gate_key("lab1");
     r.bus.state_put(&gate, "drain").await.unwrap();
     let mut run = r.watch_run_current(&job.id).await;
@@ -239,7 +246,62 @@ async fn a_fence_survives_a_lost_shutdown_write_and_delayed_redelivery() {
     .await;
     r.bus.state_del(&gate).await.unwrap();
     assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
-    assert!(!dir.join("requeued").exists());
+    assert!(!r.lane.logs.join(&job.id).join("requeued").exists());
+    r.stop().await;
+}
+
+/// A note can be older than its local marker. Check both sides of the
+/// startup write, including a hole above the stream retention floor.
+#[tokio::test]
+async fn a_fence_stops_when_the_note_expires_before_or_after_recovery() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let kept = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
+    let gone = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[1]);
+    let first = leave_fenced(&r, &kept).await;
+    let second = leave_fenced(&r, &gone).await;
+    let client = async_nats::ConnectOptions::with_token(r._nats.token().to_string())
+        .connect(r._nats.url())
+        .await
+        .unwrap();
+    let stream = async_nats::jetstream::new(client)
+        .get_stream(hgl_ai_proto::STREAM_NOTES)
+        .await
+        .unwrap();
+    stream.delete_message(second.seq).await.unwrap();
+    let mut expired = r.watch_run_current(&gone.id).await;
+    let mut recovered = r.watch_run_current(&kept.id).await;
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    expired
+        .run("startup queued a missing note", |s| {
+            assert_eq!(s.status, BuildStatus::Stopped);
+            assert_eq!(s.reason.as_deref(), Some("owner restarted"));
+            Some(())
+        })
+        .await;
+    recovered
+        .run("startup lost the retained retry", |s| {
+            assert_eq!(s.status, BuildStatus::Queued);
+            assert_eq!(s.reason.as_deref(), Some(FENCE_REASON));
+            Some(())
+        })
+        .await;
+    stream.delete_message(first.seq).await.unwrap();
+    trigger_builder_sweep(&r, chrono::Utc::now().timestamp()).await;
+    recovered
+        .run("sweep left an expired retry queued", |s| {
+            assert_eq!(s.status, BuildStatus::Stopped);
+            assert_eq!(
+                s.reason.as_deref(),
+                Some("owner confirmed the build is gone")
+            );
+            Some(())
+        })
+        .await;
     r.stop().await;
 }
 
@@ -3713,6 +3775,23 @@ async fn a_build_handed_back_in_the_remote_wait_runs_after_a_restart() {
     r.stop().await;
 }
 
+async fn trigger_builder_sweep(r: &Rig, now: i64) {
+    use hgl_ai_proto::timer::{PendingTick, SCHEDULE_BUILDER_SWEEP, TimerName, tick_event_id};
+    let schedule = TimerName::new(SCHEDULE_BUILDER_SWEEP).unwrap();
+    let tick = PendingTick {
+        id: tick_event_id(&schedule, i128::from(now), 1, 1),
+        seq: 1,
+        due: now,
+        fired_at: now,
+        not_after: now + 120,
+        manual: true,
+    };
+    r.bus
+        .publish_hub_event(&tick.to_event(&schedule, "scheduler"))
+        .await
+        .unwrap();
+}
+
 /// hgl-ai#1699: a sweep that comes before the delayed redelivery leaves an overdue
 /// requeued build alone, however long the delivery waits (a lost NAK, a busy slot: here
 /// an hour past the marker), unlike an overdue run with no marker; the redelivery then
@@ -3720,8 +3799,6 @@ async fn a_build_handed_back_in_the_remote_wait_runs_after_a_restart() {
 /// no longer holds the sweep off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sweep_before_the_redelivery_leaves_a_requeued_build() {
-    use hgl_ai_proto::timer::{PendingTick, SCHEDULE_BUILDER_SWEEP, TimerName, tick_event_id};
-
     let Some(r) = Rig::start().await else {
         return;
     };
@@ -3764,19 +3841,7 @@ async fn a_sweep_before_the_redelivery_leaves_a_requeued_build() {
     std::fs::create_dir_all(&gone_dir).unwrap();
     std::fs::write(gone_dir.join("requeued"), b"").unwrap();
     age_file(&gone_dir.join("requeued"), Duration::from_secs(15 * 86_400));
-    let schedule = TimerName::new(SCHEDULE_BUILDER_SWEEP).unwrap();
-    let tick = PendingTick {
-        id: tick_event_id(&schedule, i128::from(now), 1, 1),
-        seq: 1,
-        due: now,
-        fired_at: now,
-        not_after: now + 120,
-        manual: true,
-    };
-    r.bus
-        .publish_hub_event(&tick.to_event(&schedule, "scheduler"))
-        .await
-        .unwrap();
+    trigger_builder_sweep(&r, now).await;
     // Both stopped, and the marked one is read before either: ids sort by key.
     for id in [&unmarked.id, &gone.id] {
         until("orphan sweep", || async {

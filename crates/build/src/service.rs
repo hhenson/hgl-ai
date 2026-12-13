@@ -2306,11 +2306,17 @@ async fn reconcile_runs(
             Err(e) => return Err(e),
         };
         let s = &record.summary;
-        if !orphan::active(s.status)
+        // A fence can outlive the delivery even after the queued write
+        // succeeds. Only a matching local marker authorizes its cleanup.
+        let queued_fence = s.status == BuildStatus::Queued
+            && s.reason
+                .as_deref()
+                .is_some_and(|why| why.starts_with(store::FENCE_REQUEUE));
+        if (!queued_fence && !orphan::active(s.status))
             // Redelivery publishes the requested stop, including its receipt.
             || store::cancelling(s)
             || record.completion.is_some()
-            || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
+            || (!queued_fence && timeout.is_some_and(|age| !orphan::overdue(s, now, age)))
         {
             continue;
         }
@@ -2322,13 +2328,16 @@ async fn reconcile_runs(
         // A build stopped to run again, whose redelivery claims it: checked under the run's
         // guard, which its job releases only after it has marked it.
         let dir = lane.logs.join(id);
-        let fenced = if requeued(&dir, &idle) {
+        let fenced = if queued_fence || requeued(&dir, &idle) {
             // The NAK can expire with the queued write. Restore the fence
             // on startup even while the delivery is still outstanding.
             let Some(marker) = Requeue::read(&dir) else {
                 continue;
             };
-            if marker.reason.is_none() || !matches!(idle, orphan::Idle::Builder { .. }) {
+            if marker.reason.is_none()
+                || (queued_fence && marker.reason != s.reason)
+                || !matches!(idle, orphan::Idle::Builder { .. })
+            {
                 continue;
             }
             Some(marker)
@@ -2384,8 +2393,9 @@ async fn reconcile_runs(
                 "the owning remote is unavailable".into(),
             ));
         }
-        if let Some(marker) = fenced {
-            marker.restore(bus, lane, s, revision, None).await?;
+        if let Some(marker) = fenced
+            && marker.restore(bus, lane, s, revision, None).await? != RetryState::Expired
+        {
             continue;
         }
         let reason = if timeout.is_none() {
@@ -3627,6 +3637,12 @@ struct Requeue {
     reason: Option<String>,
 }
 
+#[derive(PartialEq, Eq)]
+enum RetryState {
+    Keep,
+    Expired,
+}
+
 impl Requeue {
     fn read(dir: &Path) -> Option<Self> {
         let bytes = std::fs::read(dir.join(REQUEUED_MARKER)).ok()?;
@@ -3651,20 +3667,34 @@ impl Requeue {
         run: &Summary,
         revision: u64,
         delivery: Option<(&BuildJob, u64)>,
-    ) -> Result<(), store::StoreError> {
+    ) -> Result<RetryState, store::StoreError> {
         if store::allows_progress(run)
             && run.host == lane.label
             && let Some(job) = matching_request(&lane.logs.join(&run.id), run)
             && delivery.is_none_or(|d| d == (&job, self.seq))
             && crate::request::owns_delivery(bus, &job, &lane.label, self.seq).await?
         {
+            // The handoff journal proves ownership, not retention. Without
+            // a live delivery, verify the exact note before restoring it.
+            // Another sweep checks again if it expires after this read.
+            if delivery.is_none() {
+                if !bus
+                    .builder_job_retained(&lane.inbox, self.seq, &job)
+                    .await?
+                {
+                    return Ok(RetryState::Expired);
+                }
+                if run.status == BuildStatus::Queued {
+                    return Ok(RetryState::Keep);
+                }
+            }
             let mut queued = crate::request::queued(&job, &lane.record());
             queued.recipe_rev = run.recipe_rev;
             queued.reoffered_from.clone_from(&run.reoffered_from);
             queued.reason = self.reason;
             store::run_update_revision(bus, &queued, revision).await?;
         }
-        Ok(())
+        Ok(RetryState::Keep)
     }
 }
 
