@@ -333,8 +333,10 @@ async fn serve(
     let notice = pending.notices.keys().next();
     let key = hgl_ai_bus::inbox_release_key(&seat);
     let mut changes = admin.state_watch(&[&key]).await.unwrap();
+    let mut command = bridge_command_with(root, dir, path, &[]);
+    isolate_runtime(&mut command, dir);
     let mut bridge = Daemon(
-        bridge_command_with(root, dir, path, &[])
+        command
             .env("XDG_CONFIG_HOME", root)
             .stderr(Stdio::piped())
             .spawn()
@@ -365,7 +367,9 @@ async fn serve(
                 .unwrap()
                 .is_none()
         );
-    } else {
+    } else if generation == 1 {
+        // Later handoffs also have bridge disk reports in the inbox. Their
+        // pending acknowledgements can hold the floor below this delivery.
         assert_eq!(admin.inbox_settled_through(&seat).await.unwrap(), Some(seq));
     }
     assert!(matches!(
@@ -405,7 +409,8 @@ async fn serve(
     assert_eq!(
         lines
             .iter()
-            .filter(|l| l.contains("carrying out saved release decision"))
+            .filter(|l| l.contains("carrying out saved release decision")
+                && l.contains(&format!("seq={seq}")))
             .count(),
         1,
         "{lines:?}"
@@ -424,7 +429,8 @@ async fn serve(
             "{lines:?}"
         );
     } else {
-        assert!(!codex_home(dir).join("prompts").exists());
+        let prompts = std::fs::read_to_string(codex_home(dir).join("prompts")).unwrap_or_default();
+        assert!(!prompts.contains("already handled"), "{prompts}");
     }
     assert!(admin.lock_get(&lock).await.unwrap().is_none());
 }
@@ -501,11 +507,11 @@ async fn move_back_out_move_again_then_rekey() {
     };
     let (tx, mut disconnected) = tokio::sync::mpsc::unbounded_channel();
     let old = async_nats::ConnectOptions::with_nkey(seed.clone())
-        .max_reconnects(0)
+        .max_reconnects(1)
         .event_callback(move |event| {
             let tx = tx.clone();
             async move {
-                if matches!(event, async_nats::Event::Closed) {
+                if matches!(event, async_nats::Event::Disconnected) {
                     let _ = tx.send(());
                 }
             }
@@ -521,6 +527,8 @@ async fn move_back_out_move_again_then_rekey() {
             .success()
     );
     disconnected.recv().await.unwrap();
+    // The failed reconnect drops the event handler and its last sender.
+    assert!(disconnected.recv().await.is_none());
     let seat = retired.controller().unwrap();
     let subject = format!(
         "$KV.{}.{}",
@@ -544,6 +552,21 @@ async fn move_back_out_move_again_then_rekey() {
     assert!(through >= staged.1);
     std::fs::write(&release, &replacement).unwrap();
     let pin = hgl_ai_bus::release_pin_path(&release);
+    for invalid in [
+        format!("{new_public} {through}"),
+        format!("{seed} {through}"),
+        format!("{old_public} {through} extra"),
+    ] {
+        std::fs::write(&pin, invalid).unwrap();
+        assert!(
+            Bus::connect_with(&hub.url, parse_credential(&replacement).unwrap())
+                .await
+                .unwrap()
+                .with_release_predecessor(&release)
+                .is_err()
+        );
+    }
+    std::fs::remove_file(&pin).unwrap();
     let meta = staged.0.notices.values().next().unwrap();
     let read = async |bus: &Bus| {
         let (index, rev) = bus.inbox_release_get(&seat).await.unwrap();

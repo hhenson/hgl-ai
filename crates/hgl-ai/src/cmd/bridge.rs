@@ -263,7 +263,7 @@ async fn connect_seat_bus(cfg: &Config, seats: &[Seat]) -> anyhow::Result<Bus> {
             .filter(|s| s.headless && (seats.is_empty() || seats.contains(&s.name)))
         {
             if let Some(used) = bus.release_pin_used(&row.name).await? {
-                tracing::info!(seat=%row.name,used,"previous release key at startup");
+                tracing::info!(target: "hgl_ai_bus::inbox", seat=%row.name, used, "previous release key at startup");
             }
         }
     }

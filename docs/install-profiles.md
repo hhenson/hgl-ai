@@ -615,7 +615,7 @@ isolation. The account check detects installation mistakes.
 | Credential | Permitted seat rows |
 | --- | --- |
 | Operator's `controller` without a seat line | None |
-| Controller's `controller.cred` with `seat = "S"` | None or just S, role controller, with `[github] controller` set to S |
+| Controller's `controller.cred` with a seat line | None or just that seat, role controller, with the same name in `[github] controller` |
 | Operator's `host-restart` | None |
 
 Every credential must allow the rows in both the default config and the

@@ -58,6 +58,11 @@ fn header(path: &Path, mut named: bool) -> io::Result<Option<Header>> {
         if line.starts_with(b"#") {
             continue;
         }
+        // A flat file can contain additional header fields. Stop before
+        // config tables, whose role fields describe local seats.
+        if !named && line.starts_with(b"[") {
+            break;
+        }
         let Some(i) = line.iter().position(|b| *b == b'=') else {
             if !named {
                 break;
@@ -73,7 +78,6 @@ fn header(path: &Path, mut named: bool) -> io::Result<Option<Header>> {
                     .map_err(|_| invalid("invalid credential header"))?;
                 header.field(key, value).map_err(invalid)?;
             }
-            _ if !named => break,
             _ => (),
         }
     }
@@ -343,6 +347,8 @@ mod tests {
                 .contains("found 0")
         );
         let controller = write("custom.name", Role::Controller.as_str());
+        let text = fs::read_to_string(&controller).unwrap();
+        fs::write(&controller, format!("version = 1\n{text}")).unwrap();
         write("other.cred", "host-restart");
         for role in [Controller, HostRestart] {
             assert_eq!(select(role, None).unwrap().role(), Some(role.role()));
