@@ -2588,6 +2588,44 @@ async fn reply_and_notify_share_one_verdict_event() {
     assert!(!event.id.contains("w5") && !event.id.contains("r-"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_ahead_build_stops_its_running_step_and_publishes_the_result() {
+    let Some(r) = Rig::start().await else { return };
+    let recipe = r#"repo = "demo"
+[[step]]
+name = "check"
+run = "mkfifo wait && cat wait"
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let mut job = gate_job(&r, "20261213-080000-aaaaaa", &r.heads[1], mine());
+    job.at_ready = true;
+    let mut run = r.watch_run(&job.id).await;
+    send_pr(&r, &job).await;
+    run.step_running().await;
+    let queue = serde_json::json!({"stopping": [job.id]});
+    r.bus
+        .state_put("coord.ahead.demo", &queue.to_string())
+        .await
+        .unwrap();
+    let stopped = r.receipt(&job.id).await;
+    assert_eq!(stopped.status, BuildStatus::Stopped, "{stopped:?}");
+    assert_eq!(
+        stopped.reason.as_deref(),
+        Some("ahead pull request landed or closed")
+    );
+    assert_eq!(
+        store::run_get(&r.bus, &job.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Stopped
+    );
+    r.stop().await;
+}
+
 /// Finding 5: a second builder for the same label (a second `builder run`) refuses to
 /// start, and its startup cleanup never touches the running build's checkout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
