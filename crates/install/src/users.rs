@@ -1177,6 +1177,7 @@ mod tests {
         // The watcher's stall, routing decisions, owner questions, usage, expiry NotRun and
         // build-recovery notices.
         coord.extend([
+            "$KV.HGL_BUILD.nightly.>".into(),
             "$KV.HGL_STATE.idle-intake.>".into(),
             "$KV.HGL_STATE.caps".into(),
             "hgl.events.decision-routing".into(),
@@ -1808,6 +1809,7 @@ mod tests {
             (Role::Coord, "coordinator"),
             (Role::Coord, "watcher"),
             (Role::Coord, hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH),
+            (Role::Coord, hgl_ai_proto::timer::SCHEDULE_NIGHTLY),
             (Role::Console, "console"),
             (Role::Controller, "controller"),
             (Role::Lander, "pin-updater"),
@@ -2022,6 +2024,7 @@ mod tests {
                     "coordinator",
                     "watcher",
                     hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
+                    hgl_ai_proto::timer::SCHEDULE_NIGHTLY,
                 ]
                 .as_slice(),
             ),

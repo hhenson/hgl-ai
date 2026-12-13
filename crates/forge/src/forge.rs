@@ -178,6 +178,7 @@ pub struct PullRequest {
     pub merge_commit: Option<String>,
     pub url: String,
     pub review_tier: Option<u8>,
+    pub held: bool,
     pub merged_at: Option<DateTime<Utc>>,
 }
 
@@ -532,6 +533,7 @@ impl LandingTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingPullSnapshot {
     pub number: u64,
+    pub held: bool,
     pub open: bool,
     pub draft: bool,
     pub base: String,
@@ -850,6 +852,13 @@ pub struct LandPull {
     pub author: Option<String>,
     /// Its label names, complete.
     pub labels: Vec<String>,
+}
+
+/// A controller hold follows the PR across pushes until explicitly cleared.
+pub const LANDING_HOLD: &str = "pull request has the hold label";
+
+pub fn is_landing_hold(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case("hold")
 }
 
 /// The fleet-wide reads of the coordinator, the backlog and intake (FORGE-2, 2b). A provider

@@ -22,9 +22,46 @@ const HEARTBEAT_LIMIT: TimeDelta = TimeDelta::minutes(5);
 const DRAIN_LIMIT: TimeDelta = TimeDelta::minutes(30);
 const REQUEUE_WINDOW: TimeDelta = TimeDelta::hours(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NightlyProblem {
+    Failed,
+    NotRun,
+    MissingStart,
+    MissingResult,
+}
+
+impl NightlyProblem {
+    fn class(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::NotRun => "not-run",
+            Self::MissingStart | Self::MissingResult => "missing",
+        }
+    }
+}
+
+impl fmt::Display for NightlyProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingStart => "missing start after 24 hours",
+            Self::MissingResult => "missing result after 24 hours",
+            _ => self.class(),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Finding {
+    Nightly {
+        due: i64,
+        platform: hgl_ai_proto::build::Platform,
+        head: Option<String>,
+        build_id: Option<String>,
+        problem: NightlyProblem,
+        refusal: Option<String>,
+    },
     MissingBridge {
         host: String,
         unserved_seats: Vec<Seat>,
@@ -110,6 +147,14 @@ impl Finding {
     pub fn incident_key(&self) -> String {
         let clean = |s: &str| single_line(s, 100);
         match self {
+            Self::Nightly {
+                due,
+                platform,
+                problem,
+                ..
+            } => {
+                format!("nightly:{due}:{platform}:{}", problem.class())
+            }
             Self::MissingBridge { host, .. } => format!("missing-bridge:{}", clean(host)),
             Self::StaleBridge { host, .. } => format!("stale-bridge:{}", clean(host)),
             Self::StuckBridge { host, instance, .. } => {
@@ -430,6 +475,30 @@ impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let clean = |s| single_line(s, 100);
         match self {
+            Self::Nightly {
+                due,
+                platform,
+                head,
+                build_id,
+                problem,
+                refusal,
+            } => {
+                write!(
+                    f,
+                    "nightly {} {platform}: {problem}",
+                    hgl_ai_proto::timer::secs_to_stamp(*due)
+                )?;
+                if let Some(head) = head {
+                    write!(f, ", commit {}", clean(head))?;
+                }
+                if let Some(id) = build_id {
+                    write!(f, ", build {}", clean(id))?;
+                }
+                if let Some(reason) = refusal {
+                    write!(f, ", {}", clean(reason))?;
+                }
+                Ok(())
+            }
             Self::MissingBridge {
                 host,
                 unserved_seats,

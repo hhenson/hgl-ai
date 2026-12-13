@@ -7,6 +7,14 @@
 [fleet]
 status_post_every = "3h"
 
+# Install on the scheduler host alongside the five-minute fleet-health tick.
+[[scheduler.schedules]]
+name = "nightly-build"
+cron = "0 2 * * *"
+tz = "UTC"
+grace = "12h"
+not_after = "12h"
+
 [fleet.open_prs]
 hgl-compiler = 6
 hgl-ai = 4

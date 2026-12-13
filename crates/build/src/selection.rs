@@ -288,7 +288,7 @@ fn changed_list(stdout: &str) -> Option<(u32, String)> {
     Some((u32::try_from(names.len()).ok()?, list))
 }
 
-/// The trigger a builder gives a remote job (hgl-ai#1385): a pull request (`verdict`,
+/// Without an explicit trigger a remote job is a pull request (`verdict`,
 /// `issue > 0` or `base`) or `main`. A gate build that is not a full verdict filters its
 /// steps by path, and so does an iteration build (no verdict) naming no steps, whose
 /// asking steps may then choose their tests from the changed paths (hgl-ai#1698); named
@@ -356,11 +356,14 @@ pub(crate) fn plan_by<'a>(
 ) -> Vec<(&'a Step, StepPlan)> {
     // A selected step can require any earlier step in the plan, including one
     // that would otherwise be omitted by its own path filter. Trigger exclusions
-    // (`on`) are never bypassed by downstream dependencies.
+    // (`on`) are never bypassed by downstream dependencies. A manual run
+    // already contains only the explicit selection.
     let mut needed = BTreeSet::new();
     let mut plan = Vec::with_capacity(steps.len());
     for step in steps.into_iter().rev() {
-        let mut planned = if let Some(reason) = step.trigger_skip(trigger) {
+        let mut planned = if *trigger != Trigger::Manual
+            && let Some(reason) = step.trigger_skip(trigger)
+        {
             StepPlan {
                 selection: None,
                 trigger_skip: Some(reason),
@@ -368,7 +371,9 @@ pub(crate) fn plan_by<'a>(
         } else {
             let selection = step.paths.as_ref().map(|paths| match trigger {
                 Trigger::PullRequest { full: false, .. } => compare(paths),
-                Trigger::Full | Trigger::PullRequest { full: true, .. } => Selection::Full,
+                Trigger::Manual | Trigger::Full | Trigger::PullRequest { full: true, .. } => {
+                    Selection::Full
+                }
                 Trigger::ReleaseTag => Selection::ReleaseTag,
                 Trigger::WorkflowDispatch => Selection::WorkflowDispatch,
                 Trigger::Nightly => Selection::Nightly,
@@ -852,6 +857,37 @@ paths = ["docs/**"]
 
     fn picks(plans: &[StepPlan]) -> Vec<Option<Selection>> {
         plans.iter().map(|p| p.selection).collect()
+    }
+
+    #[test]
+    fn manual_and_scheduled_suites_ignore_paths_without_widening_a_pr() {
+        let recipe = r#"
+repo = "demo"
+[[step]]
+name = "integration"
+on = ["nightly", "release"]
+paths = ["src/**"]
+run = "true"
+"#;
+        for (trigger, why) in [
+            (Trigger::Nightly, Selection::Nightly),
+            (Trigger::ReleaseTag, Selection::ReleaseTag),
+            (Trigger::Manual, Selection::Full),
+        ] {
+            let steps = planned(recipe, &[], &trigger);
+            assert_eq!(picks(&steps), [Some(why)]);
+            assert!(!steps[0].is_skipped());
+        }
+        for trigger in [
+            pr(),
+            Trigger::PullRequest {
+                base: None,
+                full: true,
+            },
+            Trigger::Full,
+        ] {
+            assert!(planned(recipe, &["src/a.rs"], &trigger)[0].is_skipped());
+        }
     }
 
     #[test]

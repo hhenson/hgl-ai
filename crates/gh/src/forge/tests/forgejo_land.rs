@@ -191,6 +191,35 @@ async fn forgejo_conformance_pc1_moved_base_refused() {
 // The provider's landing
 // ---------------------------------------------------------------------------------------
 
+#[cfg(feature = "integration-tests")]
+mod live_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_hold_after_staging_prevents_moving_main() {
+        let fx = Fx::new();
+        let api = fx.fake.clone();
+        fx.fake
+            .on_repo_read(2, move || api.set(|r| r.set_labels(7, &["hold"])));
+        let result = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap();
+        assert!(matches!(result, Merge::Refused { why, stop: None } if why.contains("hold label")));
+        assert!(fx.repos.staged(7).is_some());
+        assert_eq!(fx.repos.main(), fx.repos.base);
+        assert_eq!(fx.repos.mirror_main(), fx.repos.base);
+        assert_eq!(fx.fake.merged(7), None);
+        // A fresh attempt must also be refused before any staging.
+        let fx = Fx::new();
+        fx.fake.set(|r| r.set_labels(7, &["hold"]));
+        let result = merge(&fx.forge(), &fx.target(7), &fx.repos.base)
+            .await
+            .unwrap();
+        assert!(matches!(result, Merge::Refused { why, stop: None } if why.contains("hold label")));
+        assert!(fx.repos.staged(7).is_none());
+    }
+}
+
 /// FORGE-15's order: staged on the second host, the forge's `main`, the second host's
 /// `main`, the pull request marked merged; then the staged ref goes.
 #[cfg(feature = "integration-tests")]
