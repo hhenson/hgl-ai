@@ -95,6 +95,10 @@ jobs:
     needs: [version, plan]
     if: needs.plan.outputs.build == 'true'
     name: build ${{ matrix.target }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: true
       matrix:
@@ -129,12 +133,25 @@ jobs:
       - name: Build, check and package
         shell: bash
         run: bash ci/release-package.sh "$TARGET"
+      - name: Attest the release archive
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/hgl-ai-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
+      - name: Keep the build's bundle beside its archive
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          test -s "$BUNDLE"
+          cp "$BUNDLE" "dist/hgl-ai-$VERSION-$TARGET.tar.gz.sigstore.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hgl-ai-${{ matrix.target }}
           path: |
             dist/hgl-ai-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
             dist/hgl-ai-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz.sha256
+            dist/hgl-ai-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz.sigstore.json
           if-no-files-found: error
           overwrite: true
 
