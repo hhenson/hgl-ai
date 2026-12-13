@@ -1621,6 +1621,69 @@ async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     t.r.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn land_accepts_a_finished_recipe_run_without_a_gate_verdict() {
+    use hgl_ai_proto::build::{BUILD_VERSION, new_build_id, reply_seat};
+
+    let t = Rig::start(true).await;
+    let mut fx = t.queue_forge(false);
+    fx.s.gates.get_mut("demo").unwrap().verdicts.clear();
+    let bus = &t.r.b;
+    let builder = bus.builders().await.unwrap().remove(0);
+    let id = new_build_id();
+    let job = BuildJob {
+        v: BUILD_VERSION,
+        id: id.clone(),
+        repo: "demo".into(),
+        head: t.r.head.clone(),
+        base: Some(t.main.clone()),
+        issue: 7,
+        steps: None,
+        recipe_rev: Some(t.r.rev().await),
+        keep_going: false,
+        cold: false,
+        worktree: false,
+        worktree_trigger: None,
+        source: None,
+        verdict: None,
+        full: false,
+        at_ready: false,
+        train_base: Vec::new(),
+        reply_to: reply_seat(&id).unwrap(),
+        notify: None,
+        requester: "w1".into(),
+    };
+    let mut replies = bus.inbox(&job.reply_to).await.unwrap();
+    hgl_ai_build::request::send(bus, Seat::new("w1").unwrap(), &builder, &job)
+        .await
+        .unwrap();
+    let reply = replies
+        .fetch(1, Duration::MAX)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let run = runs::parse_receipt(&reply.note, &id).unwrap();
+    assert_eq!(run.status, BuildStatus::Pass, "{run:?}");
+    assert_eq!(
+        t.r.state(None, &t.r.head, &t.main).await,
+        VerdictState::Missing(None)
+    );
+
+    let ask = format!(
+        "Land: demo#7 head {} onto main {}\nBuilds: {} {id}\n",
+        t.r.head, t.main, t.r.name
+    );
+    let verified = verify_ask(&fx, bus, 7, &t.r.head, ask)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(Some(verified.tree), run.tree);
+    assert_eq!(verified.builds.len(), 1);
+    assert!(verified.builds[0].contains(&id));
+    t.r.stop().await;
+}
+
 #[tokio::test]
 async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_missing_proof() {
     let t = Rig::start(false).await;
