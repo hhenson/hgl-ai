@@ -603,8 +603,9 @@ impl<B: BusApi> Execution<'_, B> {
                 // After a restart a follow-up can precede redelivery. Before
                 // republishing this tree, recover any completion that only
                 // reached the registry (#1613).
-                let check_done =
-                    !made && !*review && file.assign_done_seq < file.handoff_seq.max(file.seq);
+                let check_done = !made
+                    && !*review
+                    && file.assign_done_seq < file.handoff_seq.max(file.assign_seq).max(file.seq);
                 if check_done {
                     let key = hgl_ai_proto::tree_key(self.trees.host(), &name, task, false);
                     let registered = match self.bus.tree_record(&key).await {
@@ -847,6 +848,19 @@ impl<B: BusApi> Execution<'_, B> {
             if let Some(n) = handoff {
                 f.handoff_seq = Some(n);
             }
+            let assign = implementor
+                .then(|| {
+                    job.notes
+                        .iter()
+                        .filter(|(_, _, n)| n.kind == Kind::Assign)
+                        .map(|(seq, _, _)| *seq)
+                        .max()
+                })
+                .flatten()
+                .filter(|n| f.assign_seq.is_none_or(|a| *n > a));
+            if let Some(n) = assign {
+                f.assign_seq = Some(n);
+            }
             let admitted = implementor && job.sequence_start.is_some();
             if implementor && let Some(mut start) = job.sequence_start.take() {
                 // A delayed report may still carry the previous stream's
@@ -864,7 +878,7 @@ impl<B: BusApi> Execution<'_, B> {
                 f.class = class;
                 f.class_seq = class_seq;
             }
-            if (added_author || reclassed || handoff.is_some() || admitted)
+            if (added_author || reclassed || handoff.is_some() || assign.is_some() || admitted)
                 && let Err(e) = hgl_ai_tree::write_task(&dir, f)
             {
                 return Outcome::PrepFailed(format!("recording the family and class: {e}"));
@@ -2076,6 +2090,7 @@ mod tests {
             class: None,
             class_seq: None,
             handoff_seq: None,
+            assign_seq: None,
             assign_done_seq: None,
             sequence_start: None,
             local_branch: None,
@@ -2153,6 +2168,7 @@ mod tests {
             class_seq,
             seq: handoff_seq,
             handoff_seq,
+            assign_seq: None,
             assign_done_seq: None,
             sequence_start: None,
         };

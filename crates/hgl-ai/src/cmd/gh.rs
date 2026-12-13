@@ -1087,6 +1087,9 @@ async fn run_coordinator(
         hgl_ai_gh::power::reconcile(&bus, &settings, chrono::Utc::now().timestamp())
             .await
             .map_err(lift)?;
+        Box::pin(hgl_ai_gh::power::reoffer::sweep(&bus, &sender))
+            .await
+            .map_err(lift)?;
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
         if let Err(e) = super::sequence::round(&cfg, &bus, &settings, &sender).await {
             tracing::warn!("sequence responder: {e}");

@@ -1753,6 +1753,7 @@ max_dump_age_secs = 7200
         class_seq: None,
         seq: Some(100),
         handoff_seq: Some(100),
+        assign_seq: None,
         assign_done_seq: None,
         sequence_start: None,
     })

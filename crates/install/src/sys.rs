@@ -1112,6 +1112,12 @@ pub(crate) mod fake {
     use super::*;
     use crate::env::Os;
 
+    /// Match the physical paths used by file identity checks and installer walks,
+    /// even when the system temporary directory has a symlinked ancestor.
+    pub fn canonical_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+    }
+
     pub fn dscl_user(name: &str) -> String {
         format!("/Users/{name}")
     }

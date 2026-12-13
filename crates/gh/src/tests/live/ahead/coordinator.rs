@@ -1621,6 +1621,69 @@ async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     t.r.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn land_accepts_a_finished_recipe_run_without_a_gate_verdict() {
+    use hgl_ai_proto::build::{BUILD_VERSION, new_build_id, reply_seat};
+
+    let t = Rig::start(true).await;
+    let mut fx = t.queue_forge(false);
+    fx.s.gates.get_mut("demo").unwrap().verdicts.clear();
+    let bus = &t.r.b;
+    let builder = bus.builders().await.unwrap().remove(0);
+    let id = new_build_id();
+    let job = BuildJob {
+        v: BUILD_VERSION,
+        id: id.clone(),
+        repo: "demo".into(),
+        head: t.r.head.clone(),
+        base: Some(t.main.clone()),
+        issue: 7,
+        steps: None,
+        recipe_rev: Some(t.r.rev().await),
+        keep_going: false,
+        cold: false,
+        worktree: false,
+        worktree_trigger: None,
+        source: None,
+        verdict: None,
+        full: false,
+        at_ready: false,
+        train_base: Vec::new(),
+        reply_to: reply_seat(&id).unwrap(),
+        notify: None,
+        requester: "w1".into(),
+    };
+    let mut replies = bus.inbox(&job.reply_to).await.unwrap();
+    hgl_ai_build::request::send(bus, Seat::new("w1").unwrap(), &builder, &job)
+        .await
+        .unwrap();
+    let reply = replies
+        .fetch(1, Duration::MAX)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let run = runs::parse_receipt(&reply.note, &id).unwrap();
+    assert_eq!(run.status, BuildStatus::Pass, "{run:?}");
+    assert_eq!(
+        t.r.state(None, &t.r.head, &t.main).await,
+        VerdictState::Missing(None)
+    );
+
+    let ask = format!(
+        "Land: demo#7 head {} onto main {}\nBuilds: {} {id}\n",
+        t.r.head, t.main, t.r.name
+    );
+    let verified = verify_ask(&fx, bus, 7, &t.r.head, ask)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(Some(verified.tree), run.tree);
+    assert_eq!(verified.builds.len(), 1);
+    assert!(verified.builds[0].contains(&id));
+    t.r.stop().await;
+}
+
 #[tokio::test]
 async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_missing_proof() {
     let t = Rig::start(false).await;
@@ -1633,6 +1696,7 @@ async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_
     summary.status = BuildStatus::Pass;
     summary.tree = Some(report.positions[0].tree.clone());
     summary.base_sha.clone_from(&job.base);
+    summary.executor = "local".into();
 
     // Repository with no configured local verdicts (like hgraph).
     let mut fx = t.queue_forge(false);
@@ -1650,7 +1714,33 @@ async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains(&job.id) && err.contains("no completion proof"),
+        err.contains(&job.id) && err.contains("no completion proof") && !err.contains("foreground"),
+        "{err}"
+    );
+
+    // A foreground run and a native builder both use the local executor.
+    let mut foreground = summary.clone();
+    foreground.builder_job = false;
+    foreground.issue = None;
+    foreground.base = None;
+    foreground.base_sha = None;
+    foreground.tree = Some(git(
+        &t.r.seed,
+        &["rev-parse", &format!("{}^{{tree}}", t.r.head)],
+    ));
+    assert_ne!(foreground.tree, summary.tree);
+    runs::run_put(bus, &foreground).await.unwrap();
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&job.id)
+            && err.contains("foreground run has no builder job")
+            && err.contains(&format!(
+                "hgl-ai build run demo --platform {} --head {} --base {} --issue 7",
+                foreground.platform, t.r.head, t.main
+            )),
         "{err}"
     );
 
@@ -1668,5 +1758,60 @@ async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_
     assert_eq!(verified.tree, report.positions[0].tree);
     assert_eq!(verified.builds.len(), 1);
     assert!(verified.builds[0].contains(&job.id));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn foreground_citations_recommend_gate_only_for_required_builds() {
+    let mut t = Rig::start(false).await;
+    t.r.head = commit_on(&t.r.seed, "feature", &t.main, "g.txt", "g\n");
+    let report = t.ask("7").await;
+    let bus = &t.r.b;
+    let job = t.jobs().await.remove(0);
+    let mut run = t.run(&job).await;
+    run.id = "20261212-100000-2333a1".into();
+    run.builder_job = false;
+    run.executor = "local".into();
+    run.issue = None;
+    run.base = None;
+    run.status = BuildStatus::Pass;
+    run.tree = Some(report.positions[0].tree.clone());
+    runs::run_put(bus, &run).await.unwrap();
+
+    // The PR head already includes this base, so a clean run has the merge tree.
+    let mut fx = t.queue_forge(false);
+    fx.api.set(|r| r.change_file(7, "g.txt", "", "g\n"));
+    let ask = format!("Land: demo#7 head {}\nBuilds: {}\n", t.r.head, run.id);
+    let gate = "hgl-ai build gate demo 7";
+    let build = format!(
+        "hgl-ai build run demo --platform {} --head {} --base {} --issue 7",
+        run.platform, t.r.head, t.main
+    );
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(gate) && !err.contains(&build), "{err}");
+
+    t.finish(&job, &json!(run.tree), BuildStatus::Pass).await;
+    run.dirty = true;
+    run.tree = None;
+    runs::run_put(bus, &run).await.unwrap();
+    let prose = format!(
+        "Land: demo#7 head {}\nBuilds: {}\nAlso ran {}\n",
+        t.r.head, job.id, run.id
+    );
+    let err = verify_ask(&fx, bus, 7, &t.r.head, prose)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&build) && !err.contains(gate), "{err}");
+
+    fx.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec![r"^g\.txt$".into()];
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&build) && !err.contains(gate), "{err}");
     t.r.stop().await;
 }

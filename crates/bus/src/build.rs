@@ -1,6 +1,8 @@
 //! `HGL_BUILD` (recipes and run summaries), builder records in `HGL_HOSTS`, and the
 //! replies of build jobs (docs/build.md, docs/protocol.md §3).
 
+use futures::stream::{self as futures_stream, StreamExt, TryStreamExt};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream::consumer::DeliverPolicy;
@@ -43,6 +45,14 @@ pub struct BuildEntry {
     pub revision: u64,
     /// Unix seconds of the write.
     pub created: i64,
+}
+
+/// Queue and running work for both the CLI and console. A recorded build
+/// supersedes every delivery of the same ID, including during a handoff.
+#[derive(Default)]
+pub struct BuildActivity {
+    pub runs: Vec<Summary>,
+    pub pending: BTreeMap<String, Vec<(BuildJob, String)>>,
 }
 
 const POLL: Duration = Duration::from_millis(500);
@@ -290,7 +300,60 @@ impl Bus {
     /// Undelivered build requests on this inbox's own subject. A durable's pending
     /// count also includes broadcasts and administrative notes.
     pub async fn builder_pending_jobs(&self, inbox: &Seat) -> Result<Vec<(BuildJob, String)>> {
-        self.builder_inbox_jobs(inbox, false).await
+        Ok(self
+            .builder_inbox_jobs(inbox, false)
+            .await?
+            .into_iter()
+            .map(|(_, job, stamp)| (job, stamp))
+            .collect())
+    }
+
+    /// All lanes count, including sleeping, comparison and retired builders.
+    /// Include pulled jobs waiting for their first record. A trimmed run keeps
+    /// a revision, and a move can outlive its run in the handoff journal.
+    pub async fn build_activity(&self, builders: &[BuilderRecord]) -> Result<BuildActivity> {
+        const FETCH_CONCURRENCY: usize = 16;
+        let mut pending = BTreeMap::new();
+        for b in builders {
+            for (seq, job, stamp) in self.builder_inbox_jobs(&b.inbox, true).await? {
+                if self.build_revision(&run_key(&job.id)).await? == 0
+                    && self
+                        .build_movement(&job.id)
+                        .await?
+                        .is_none_or(|m| m.owns_delivery(&job, &b.label, seq))
+                {
+                    pending.insert(job.id.clone(), (b.label.clone(), job, stamp));
+                }
+            }
+        }
+        // Read the runs last, so a claim or move during the inbox scan
+        // takes precedence. The visible list limit does not limit this scan.
+        let mut activity = BuildActivity::default();
+        let keys = self.build_keys("run.").await?;
+        let mut reads = futures_stream::iter(keys.into_iter().map(|key| async move {
+            let entry = self.build_get(&key).await?;
+            Ok::<_, BusError>((key, entry))
+        }))
+        .buffer_unordered(FETCH_CONCURRENCY);
+        while let Some((key, entry)) = reads.try_next().await? {
+            if let Some(entry) = entry
+                && let Ok(s) = serde_json::from_slice::<Summary>(&entry.value)
+                && run_key(&s.id) == key
+            {
+                pending.remove(&s.id);
+                if !s.status.is_final() {
+                    activity.runs.push(s);
+                }
+            }
+        }
+        for (label, job, stamp) in pending.into_values() {
+            activity
+                .pending
+                .entry(label)
+                .or_default()
+                .push((job, stamp));
+        }
+        Ok(activity)
     }
 
     /// Worktree inputs still eligible for delivery or redelivery. The ack floor
@@ -304,7 +367,7 @@ impl Bus {
             .builder_inbox_jobs(inbox, true)
             .await?
             .into_iter()
-            .filter_map(|(job, _)| job.worktree.then_some(job.id))
+            .filter_map(|(_, job, _)| job.worktree.then_some(job.id))
             .collect())
     }
 
@@ -312,7 +375,7 @@ impl Bus {
         &self,
         inbox: &Seat,
         include_delivered: bool,
-    ) -> Result<Vec<(BuildJob, String)>> {
+    ) -> Result<Vec<(u64, BuildJob, String)>> {
         let (stream, info) = self.inbox_consumer(inbox).await?;
         let mut seq = match info {
             Some(i) if include_delivered && i.num_ack_pending > 0 => {
@@ -356,7 +419,7 @@ impl Bus {
                 && let Ok(job) = serde_json::from_str::<BuildJob>(&note.body)
                 && job.check(&note).is_ok()
             {
-                jobs.push((job, note.created_at));
+                jobs.push((msg.sequence, job, note.created_at));
             }
         }
         Ok(jobs)
@@ -1142,6 +1205,7 @@ mod tests {
             builder_job: true,
             slot: None,
             worktree: job.worktree,
+            reoffered_from: None,
             queued_ms: None,
             queue_position: None,
             source_head: None,

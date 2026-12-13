@@ -45,6 +45,7 @@ pub struct Meta {
     pub slot: Option<hgl_ai_proto::build::SlotUse>,
     /// A worktree build (hgl-ai#1321): a snapshot of a role's worktree, no verdict.
     pub worktree: bool,
+    pub reoffered_from: Option<String>,
     /// The job's wait before it started, in milliseconds (hgl-ai#1321).
     pub queued_ms: Option<u64>,
 }
@@ -92,6 +93,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         builder_job: meta.builder_job,
         slot: meta.slot,
         worktree: meta.worktree,
+        reoffered_from: meta.reoffered_from.clone(),
         queued_ms: meta.queued_ms,
         queue_position: None,
         source_head: None,

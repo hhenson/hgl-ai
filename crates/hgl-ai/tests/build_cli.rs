@@ -1559,6 +1559,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             sessions: Default::default(),
             seq: None,
             handoff_seq: None,
+            assign_seq: None,
             assign_done_seq: None,
             sequence_start: None,
             families: Vec::new(),
@@ -1573,16 +1574,17 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     let refs = git(&src, &["for-each-ref"]);
     let index = std::fs::read(src.join(".git/index")).unwrap();
 
-    // Subscribe to w1's durable inbox before submitting so all three session receipts
+    // Subscribe to w1's durable inbox before submitting so all four session receipts
     // are awaited event-driven and correlated by build id (hgl-ai#1973).
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let token = std::fs::read_to_string(&cfg.hub.token_file).unwrap();
     let w1 = hgl_ai_proto::Seat::new("w1").unwrap();
-    let mut inbox = runtime.block_on(async {
+    let (bus, mut inbox) = runtime.block_on(async {
         let bus = hgl_ai_bus::Bus::connect_url(&cfg.hub.url, Some(token.trim().to_string()))
             .await
             .unwrap();
-        bus.inbox(&w1).await.unwrap()
+        let inbox = bus.inbox(&w1).await.unwrap();
+        (bus, inbox)
     });
 
     let o = hub
@@ -1744,10 +1746,39 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     let o = hub.run(&["--json", "build", "wait", second, "--timeout", "60s"]);
     assert!(o.status.success(), "{}", text(&o));
 
+    // A clean published task HEAD needs no snapshot, even on a host
+    // opted into the worktree trial. The local edits above still did.
+    git(&task, &["clone", "--quiet", &origin, "src"]);
+    let o = hub
+        .cmd(&["--json", "build", "run", "demo", "--steps", "pushed"])
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "turn-3")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let sent: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(sent["builder"], "lab1");
+    assert!(sent.get("worktree").is_none());
+    let automatic = sent["id"].as_str().unwrap();
+    let msg = runtime
+        .block_on(bus.retained_note(
+            Some(&hgl_ai_proto::Seat::new("builder-lab1").unwrap()),
+            1,
+            &format!("auto-build-{automatic}"),
+        ))
+        .unwrap()
+        .expect("automatic, movable delivery");
+    let job: hgl_ai_proto::build::BuildJob = serde_json::from_str(&msg.note.body).unwrap();
+    assert!(!job.worktree);
+    assert_eq!(job.head, pushed);
+    assert_eq!(job.notify.unwrap().as_str(), "w1");
+
     let expected = [
         (id, snapshot, true, "snapshot"),
         (fresh, snapshot, true, "pushed"),
         (second, pushed.as_str(), false, "pushed"),
+        (automatic, pushed.as_str(), false, "pushed"),
     ];
     let received = runtime.block_on(async {
         let mut by_id = std::collections::BTreeMap::new();

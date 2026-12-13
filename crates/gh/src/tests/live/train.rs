@@ -1391,10 +1391,19 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
     two.label = "second".into();
     two.inbox = builder_inbox(&two.label).unwrap();
     two.busy = 1;
-    r.b.builder_put(&one).await.unwrap();
-    r.b.builder_put(&two).await.unwrap();
 
-    let pass = async |b: &Bus| {
+    // These parked builders have no service renewing their records. Git work
+    // across passes can outlast HOSTS_TTL, so publish fresh heartbeats before
+    // each decision that needs the queued jobs to pin the prefix.
+    let heartbeat = async |builders: [&BuilderRecord; 2]| {
+        for builder in builders {
+            let mut record = builder.clone();
+            record.updated_at = hgl_ai_proto::utc_now_stamp();
+            r.b.builder_put(&record).await.unwrap();
+        }
+    };
+    let pass = async |b: &Bus, builders: [&BuilderRecord; 2]| {
+        heartbeat(builders).await;
         let pass = Box::pin(train::step_coordinator(
             &gh,
             &s,
@@ -1425,6 +1434,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
         jobs.sort_by_key(|j| j.issue);
         jobs
     };
+    heartbeat([&one, &two]).await;
     let dry = train::step(&gh, &s, &r.b, "demo", url, true, Some(&controller_builds()))
         .await
         .unwrap();
@@ -1436,7 +1446,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
     assert_eq!(planned.len(), 2, "{:?}", dry.lines);
     assert!(planned[0].starts_with("#8:") && planned[1].starts_with("#9:"));
     assert!(jobs().await.is_empty());
-    pass(&r.b).await;
+    pass(&r.b, [&one, &two]).await;
     // The pass publishes the console's view with the state (hgl-ai#735).
     let published = train::read(&r.b, "demo")
         .await
@@ -1455,11 +1465,10 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
     let first = jobs().await;
     assert_eq!(first.iter().map(|j| j.issue).collect::<Vec<_>>(), [7, 8, 9]);
     let restarted = bus(&r.h).await;
-    pass(&restarted).await;
+    pass(&restarted, [&one, &two]).await;
     assert_eq!(jobs().await, first);
     two.busy = 0;
-    r.b.builder_put(&two).await.unwrap();
-    pass(&restarted).await;
+    pass(&restarted, [&one, &two]).await;
     let jobs = jobs().await;
     assert_eq!(
         jobs.iter().map(|j| j.issue).collect::<Vec<_>>(),
@@ -1541,6 +1550,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
                 .await
                 .unwrap();
         }
+        heartbeat([&one, &two]).await;
         train::edit_order(&gh, &s, &r.b, "demo", train::OrderEdit::Set(vec![3]))
             .await
             .unwrap();
@@ -1560,9 +1570,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
     run.status = hgl_ai_proto::build::BuildStatus::Pass;
     hgl_ai_build::store::run_put(&r.b, &run).await.unwrap();
     two.busy = two.slots;
-    r.b.builder_put(&two).await.unwrap();
     one.busy = one.slots;
-    r.b.builder_put(&one).await.unwrap();
     let rev = r.rev().await;
     let path = std::path::Path::new(&ws.src);
     let merged = git(path, &["rev-parse", "HEAD"]);
@@ -1578,7 +1586,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
         )
         .await
         .unwrap();
-        pass(&restarted).await;
+        pass(&restarted, [&one, &two]).await;
         assert_eq!(
             train::read(&restarted, "demo").await.unwrap().train.cars,
             original
@@ -1586,7 +1594,12 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
         r.b.verdict_del(&key).await.unwrap();
     }
     // With no remaining verdict for #10, #3 can move up to the last active build (#9).
-    pass(&restarted).await;
+    // Force both records stale so even a fast run needs the final heartbeats.
+    for lane in [&mut one, &mut two] {
+        lane.updated_at = "20000101T000000Z".into();
+        r.b.builder_put(lane).await.unwrap();
+    }
+    pass(&restarted, [&one, &two]).await;
     let reordered = train::read(&restarted, "demo").await.unwrap().train.cars;
     assert_eq!(
         reordered.iter().map(|car| car.pr).collect::<Vec<_>>(),
@@ -7481,6 +7494,7 @@ async fn stacked_car_failing_reset_records_classified_error_alerts_and_recovers_
         class_seq: None,
         seq: Some(1),
         handoff_seq: None,
+        assign_seq: None,
         assign_done_seq: None,
         sequence_start: None,
     })

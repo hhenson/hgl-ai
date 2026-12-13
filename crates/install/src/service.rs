@@ -1888,9 +1888,9 @@ WantedBy=default.target
     #[test]
     fn a_reload_signals_only_the_configured_hub() {
         use crate::sys::Identity;
-        let d = tempfile::tempdir().unwrap();
+        let d = crate::sys::fake::canonical_tempdir();
         let f = Fake::new(d.path(), Os::MacOs);
-        let home = std::fs::canonicalize(&f.env.home).unwrap();
+        let home = &f.env.home;
         let store = home.join("nats");
         let conf = home.join("nats.conf");
         let other = home.join("other.conf");

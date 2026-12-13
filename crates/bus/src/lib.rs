@@ -103,7 +103,7 @@ use reader::READER_IDLE;
 
 mod build;
 pub use build::{
-    BUILD_HISTORY, current_legacy_receipt, validate_build_recovery_completion_ref,
+    BUILD_HISTORY, BuildActivity, current_legacy_receipt, validate_build_recovery_completion_ref,
     validate_build_recovery_expired, validate_legacy_ordinary_receipt,
     validate_protected_builder_receipt_delivery,
 };

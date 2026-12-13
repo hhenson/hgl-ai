@@ -473,6 +473,7 @@ mod tests {
             class_seq: Some(3),
             seq: Some(3),
             handoff_seq: Some(3),
+            assign_seq: Some(3),
             assign_done_seq: None,
             sequence_start: None,
         };

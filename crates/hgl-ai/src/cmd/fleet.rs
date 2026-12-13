@@ -263,6 +263,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 }),
             }
             let findings = fleet_health::evaluate(&cfg.fleet, cfg.turn_timeout(), &snapshot, now);
+            if !ctx.json {
+                let depth = hgl_ai_build::request::queue_depth(&bus, &snapshot.builders).await?;
+                if !depth.is_empty() {
+                    println!("{}", super::build::queue_line(&depth));
+                }
+            }
             report_health(&findings, ctx.json, hgl_ai_output::stdout().lock())
         }
         Cmd::Capability { cmd: CapCmd::List } => {

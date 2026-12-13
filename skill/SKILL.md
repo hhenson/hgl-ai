@@ -47,7 +47,7 @@ hgl-ai status post --body-file F        controller: the status report for the ow
 hgl-ai decision add LINE                controller: a judgement a later turn needs
 hgl-ai decision tail [N]                the decision log's newest lines
 hgl-ai build run [REPO] [--steps A,B]   build and test by the repo's recipe; prints a summary
-hgl-ai build run --platform macos|windows [--detach]   the same on a builder of that platform
+hgl-ai build run --platform auto|linux|macos|windows [--detach]   the same on a builder of that platform
 hgl-ai build status|wait ID             a detached build
 hgl-ai build log ID STEP --bytes A-B    the part of a step's log the summary points to
 hgl-ai build recipe import --review --repo R --pr N --head SHA   stage PR N's recipe at SHA
@@ -160,7 +160,10 @@ Use the JSON body below for `receipt`.
 - Build and test with `hgl-ai build run` (each step is capped; exit 0 pass, 1 fail, 3 not
   run). Read its summary, not the log; open the log by byte range only when the summary
   is not enough. Your turn's prompt says which case holds on your host (hgl-ai#1797).
-  With `[builder] worktree = true`, `hgl-ai build run` sends the worktree to the host's
+  A clean, pushed task checkout uses the least-loaded eligible builder by default.
+  Use `--platform auto` for that choice with an explicit head. End the turn when
+  the builder returns the ID. Its receipt starts the next turn.
+  For local edits with `[builder] worktree = true`, `hgl-ai build run` sends the worktree to the host's
   builder and returns: end the turn after it; the build's receipt starts your next turn
   with the summary. Do not wait in the turn and do not run `build wait`. Without it, run
   local builds in the foreground, never background them in the shell; wait for and report

@@ -234,6 +234,8 @@ time = "40m"
 parser = "hgl-test"
 needs = ["step:compiler", "sdk:hgraph-deps", "tool:g++-15"]
 
+# Both this step and core-run-output compile the per-file units of
+# tests/core_conformance. Bound Ninja in each tree (hgl-ai#2035).
 [[step]]
 name = "core-conformance-cpp"
 run = '''
@@ -300,7 +302,7 @@ PY
 '''
 platforms = ["linux"]
 paths = ["hgl/**", "native/**", "tests/core_conformance/**/*.hgl", "recipes/**"]
-env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "core-conformance-cpp"
 memcap_gb = 20
 time = "40m"
@@ -332,7 +334,7 @@ paths = [
   "scripts/test_check_run_output.py",
   "recipes/**",
 ]
-env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "core-run-output"
 memcap_gb = 20
 time = "30m"

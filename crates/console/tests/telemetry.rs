@@ -408,6 +408,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         builder_job: true,
         slot: None,
         worktree: false,
+        reoffered_from: None,
         queued_ms: None,
         queue_position: None,
         source_head: None,
@@ -514,6 +515,14 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
             "20261207-180004-dddddd",
             "4444444444444444444444444444444444444444",
         ),
+        (
+            "20261207-180005-eeeeee",
+            "5555555555555555555555555555555555555555",
+        ),
+        (
+            "20261207-180006-ffffff",
+            "6666666666666666666666666666666666666666",
+        ),
     ] {
         let job = BuildJob {
             worktree_trigger: None,
@@ -543,10 +552,34 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
             Kind::Build,
             serde_json::to_string(&job).unwrap(),
         );
-        note.repo = Some(job.repo);
-        note.head = Some(job.head);
+        note.repo = Some(job.repo.clone());
+        note.head = Some(job.head.clone());
         note.issue = job.issue;
-        admin.send(&note).await.unwrap();
+        let sent = admin.send(&note).await.unwrap();
+        // Neither a trimmed run nor a delivery retired by a handoff may
+        // reappear as pending while the old inbox has yet to pull it.
+        if id.ends_with("eeeeee") {
+            let key = run_key(id);
+            admin
+                .build_put(&key, &serde_json::to_vec(&queued).unwrap())
+                .await
+                .unwrap();
+            admin.build_del(&key).await.unwrap();
+        } else if id.ends_with("ffffff") {
+            let moved = hgl_ai_proto::build::BuildMove {
+                through: sent.seq,
+                job,
+                from: Some("mac192".into()),
+                to: Some("spare".into()),
+            };
+            admin
+                .state_put(
+                    &hgl_ai_proto::build::move_key(id),
+                    &serde_json::to_string(&moved).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
     }
     // A long build can outlive more than 200 other runs.
     for number in 0..201 {

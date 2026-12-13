@@ -65,6 +65,7 @@ enum Cmd {
 
 #[derive(serde::Serialize)]
 struct BuilderListing<'a> {
+    platform_queued: u32,
     #[serde(flatten)]
     builder: &'a hgl_ai_proto::build::BuilderRecord,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -514,6 +515,10 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
         }
         Cmd::List => {
             let builders = bus.builders().await?;
+            let depth = hgl_ai_build::request::queue_depth(&bus, &builders).await?;
+            if !ctx.json && !depth.is_empty() {
+                println!("{}", super::build::queue_line(&depth));
+            }
             let mut missing_by_builder: std::collections::BTreeMap<
                 String,
                 Vec<BuilderMissingTools>,
@@ -537,6 +542,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                         "{}",
                         serde_json::to_string(&BuilderListing {
                             builder: &b,
+                            platform_queued: depth[&b.platform],
                             missing_tools,
                         })?
                     );
