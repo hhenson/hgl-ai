@@ -1508,12 +1508,12 @@ read -r _reply <&3 || true'"#
         stop(tx, j).await;
     }
 
-    // 2b. Mixed-forge config: repo's resolved forge owner overrides global `github.owner`
-    //     for confirmed Ready notes (`actual-owner/demo#1943` passes; `global-owner/demo#1943`
-    //     fails).
+    // 2b. Mixed-forge config (passing production validation): repo's resolved forge owner
+    //     overrides legacy `github.owner` for confirmed Ready notes (`actual-owner/demo#1943`
+    //     passes; `<legacy-owner>/demo#1943` fails).
     {
-        let configure_mixed = |cfg: &mut hgl_ai_config::Config| {
-            cfg.github.owner = "global-owner".into();
+        let configure_mixed = |cfg: &mut hgl_ai_config::Config| -> String {
+            let legacy_owner = cfg.github.owner.clone();
             if !cfg.github.repos.iter().any(|r| r == "demo") {
                 cfg.github.repos.push("demo".into());
             }
@@ -1542,19 +1542,25 @@ read -r _reply <&3 || true'"#
                 repos,
                 ..Default::default()
             });
+            cfg.validate().expect("valid production mixed-forge config");
+            cfg.resolve_forge_repos()
+                .expect("production forge repo resolution succeeds");
+            legacy_owner
         };
-        for (body, expect_pass) in [
-            ("[codex] Ready: actual-owner/demo#1943", true),
-            ("[codex] Ready: global-owner/demo#1943", false),
-        ] {
+        for expect_pass in [true, false] {
             let mut h = harness();
-            configure_mixed(&mut h.cfg);
+            let legacy_owner = configure_mixed(&mut h.cfg);
+            let body = if expect_pass {
+                "[codex] Ready: actual-owner/demo#1943".to_string()
+            } else {
+                format!("[codex] Ready: {legacy_owner}/demo#1943")
+            };
             let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
             h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
             let script = format!(
                 "echo done > work.txt && git add work.txt && git commit -q -m work && \
                  git push -q origin HEAD && {} && cat '{}'",
-                send_via_endpoint("claude", "ready", body),
+                send_via_endpoint("claude", "ready", &body),
                 fixture("codex-ok.jsonl")
             );
             h.script("codex", &script);
@@ -1572,7 +1578,7 @@ read -r _reply <&3 || true'"#
                 assert_eq!(
                     whys.len(),
                     1,
-                    "global owner must not confirm Ready: {whys:?}"
+                    "legacy owner must not confirm Ready: {whys:?}"
                 );
                 assert!(
                     whys[0].contains("demo#1943")

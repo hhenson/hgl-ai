@@ -1729,19 +1729,13 @@ impl<B: BusApi> Execution<'_, B> {
     }
 }
 
-/// The resolved forge owner for `repo`, matching `Settings::owner_for`: per-repository
-/// `[forge.repos.<repo>]` override, else that repository's `[forge.profiles.<id>]` owner
-/// (or `forge.default_profile`), else legacy `github.owner` (hgl-ai#1945).
+/// The resolved forge owner for `repo`, matching `Settings::owner_for` in `GhTitle`: the
+/// shared `Config::resolve_forge_repo` owner for repositories in `github.repos`, falling
+/// back directly to `github.owner` otherwise (hgl-ai#1945).
 fn resolved_repo_owner(cfg: &Config, repo: &str) -> String {
-    if let Ok(resolved) = cfg.resolve_forge_repo(repo) {
-        return resolved.owner;
-    }
-    if let Some(forge) = &cfg.forge
-        && let Ok(resolved) = forge.resolve_repo(repo)
-    {
-        return resolved.owner;
-    }
-    cfg.github.owner.clone()
+    cfg.resolve_forge_repo(repo)
+        .map(|resolved| resolved.owner)
+        .unwrap_or_else(|_| cfg.github.owner.clone())
 }
 
 /// Bounded candidate PR hints for turn-end Ready verification, ordered from most specific
@@ -2504,12 +2498,13 @@ mod tests {
         );
     }
 
-    /// hgl-ai#1945: mixed-forge config resolves each repository's own forge owner rather
-    /// than falling back to global `github.owner`.
+    /// hgl-ai#1945: mixed-forge config resolves each configured repository's forge owner
+    /// through the shared production validator and falls back to `github.owner` for
+    /// repositories outside `github.repos`, matching `Settings::owner_for`.
     #[test]
     fn resolved_repo_owner_prefers_repo_forge_profile_and_override() {
         let mut cfg = Config::new("h");
-        cfg.github.owner = "global-owner".into();
+        let legacy_owner = cfg.github.owner.clone();
         cfg.github.repos = vec!["demo".into(), "alt".into()];
         let mut profiles = std::collections::BTreeMap::new();
         profiles.insert(
@@ -2519,7 +2514,7 @@ mod tests {
                 owner: "profile-owner".into(),
                 web_base: "https://forge.example.test/forge".into(),
                 api_base: "https://forge.example.test/forge/api/v1".into(),
-                clone_url: "https://forge.example.test/forge/{owner}/{repo}.git".into(),
+                clone_url: cfg.github.clone_url.clone(),
             },
         );
         let mut repos = std::collections::BTreeMap::new();
@@ -2536,7 +2531,14 @@ mod tests {
             repos,
             ..Default::default()
         });
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+        assert!(
+            cfg.resolve_forge_repos().is_ok(),
+            "{:?}",
+            cfg.resolve_forge_repos()
+        );
         assert_eq!(resolved_repo_owner(&cfg, "demo"), "actual-owner");
         assert_eq!(resolved_repo_owner(&cfg, "alt"), "profile-owner");
+        assert_eq!(resolved_repo_owner(&cfg, "unlisted"), legacy_owner);
     }
 }
