@@ -707,8 +707,10 @@ async fn only_the_coordinator_writes_author_ledgers() {
 /// them and are refused every write, in the one-account layout and with an account per role.
 #[tokio::test]
 async fn only_the_controller_the_lander_and_the_coordinator_write_finding_records() {
-    for hub in [Hub::start(), Hub::accounts()] {
-        let Some(hub) = hub else { return };
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
         let admin = hub.bus("hub-admin").await;
         admin.provision().await.unwrap();
         let prefix = hgl_ai_proto::KEY_FORGE_FINDINGS;
