@@ -99,6 +99,135 @@ impl Rig {
 }
 
 #[tokio::test]
+async fn full_first_builder_keeps_queued_and_running_trees_on_the_second_tick() {
+    use hgl_ai_proto::build::Platform;
+    let mut t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut first = super::super::train::parked_builder(&t.r).await;
+    first.busy = 0;
+    bus.builder_put(&first).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    let before = t.snapshot().await;
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Running;
+    run.tree = Some(before["positions"][1]["tree"].as_str().unwrap().into());
+    runs::run_put(bus, &run).await.unwrap();
+    let mut spare = first.clone();
+    first.busy = first.slots;
+    bus.builder_put(&first).await.unwrap();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    bus.builder_put(&spare).await.unwrap();
+    let mut other = spare.clone();
+    other.label = "other".into();
+    other.inbox = builder_inbox("other").unwrap();
+    other.platform = if first.platform == Platform::Linux {
+        Platform::Macos
+    } else {
+        Platform::Linux
+    };
+    bus.builder_put(&other).await.unwrap();
+    t.s.gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts
+        .push(other.platform.to_string());
+
+    // Both exact keys change without changing either tree. The queued
+    // leader has no checkout yet, so only the projection knows its tree.
+    git(&t.r.seed, &["checkout", "main"]);
+    git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
+    git(&t.r.seed, &["push", "origin", "main"]);
+    t.main = git(&t.r.seed, &["rev-parse", "HEAD"]);
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let after = t.snapshot().await;
+    for i in [0, 1] {
+        assert_ne!(
+            before["positions"][i]["base"],
+            after["positions"][i]["base"]
+        );
+        assert_eq!(
+            before["positions"][i]["tree"],
+            after["positions"][i]["tree"]
+        );
+    }
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert!(
+        bus.read_page(&[spare.inbox], 1, 10)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert_eq!(t.jobs().await.len(), 2);
+    assert_eq!(
+        bus.read_page(&[other.inbox], 1, 10).await.unwrap().0.len(),
+        2
+    );
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::Queued);
+    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::Running);
+    // A terminal cancellation frees just its own platform and tree.
+    runs::cancel_queued(bus, &jobs[0].id).await.unwrap();
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let retry = bus
+        .read_page(&[builder_inbox("spare").unwrap()], 1, 10)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].note.issue, 7);
+    // Even a missing heartbeat must not displace the running follower.
+    bus.builder_del(&first.label).await.unwrap();
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.read_page(&[builder_inbox("spare").unwrap()], 1, 10)
+            .await
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn landing_cancels_the_queued_leader_and_closure_stops_the_running_survivor() {
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    let mut run = t.run(&jobs[1]).await;
+    run.status = BuildStatus::Running;
+    runs::run_put(&t.r.b, &run).await.unwrap();
+    t.main = t.land(&t.main, &t.r.head);
+    t.reconcile(&mut coord, true).await.unwrap();
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::NotRun);
+    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::Running);
+    let fx = t.queue_forge(true);
+    fx.api.set(|r| r.issue(8).closed = true);
+    t.look(&mut coord, &fx).await.unwrap();
+    assert_eq!(t.snapshot().await["stopping"], json!([jobs[1].id]));
+    assert_eq!(t.jobs().await.len(), 2);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn same_patch_review_admits_the_leader_and_builds_its_follower_only_after_a_pass() {
     let mut t = Rig::start(false).await;
     let seed = &t.r.seed;

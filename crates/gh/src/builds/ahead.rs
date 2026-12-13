@@ -220,6 +220,9 @@ struct Record {
     #[serde(default)]
     targets: Vec<Target>,
     pairs: BTreeSet<String>,
+    /// Projected trees, including queued jobs with no checkout yet.
+    #[serde(default)]
+    trees: BTreeMap<String, String>,
     /// Superseded pair -> build ID. Keep these recoverable even if dispatch
     /// fails after the replacement or the client exits before printing.
     running: BTreeMap<String, String>,
@@ -267,7 +270,7 @@ impl Queue {
                 names,
                 recipe,
             };
-            self.replace(&request, targets, &mut report).await?;
+            self.replace(&request, targets, &mut report, None).await?;
             Ok(report)
         }
         .await;
@@ -280,6 +283,7 @@ impl Queue {
         request: &Replacement<'_>,
         targets: &[Target],
         report: &mut Report,
+        active: Option<&active::Active>,
     ) -> Result<()> {
         let Replacement {
             bus,
@@ -300,10 +304,20 @@ impl Queue {
             .map_err(|_| invalid("unreadable build queue"))?
             .unwrap_or_default();
         let mut pairs = BTreeSet::new();
+        let mut projected = BTreeMap::new();
+        let mut building = BTreeMap::new();
         for pos in report.positions.iter().filter(|p| !p.skip) {
             for name in names {
                 if let Some(platform) = verdict_platform(name) {
-                    pairs.insert(pos.want(repo, name, recipe).pair(platform));
+                    let mut pair = pos.want(repo, name, recipe).pair(platform);
+                    if let Some((original, id)) =
+                        active.and_then(|a| a.matching(&pair, platform, &pos.tree))
+                    {
+                        building.insert((platform, pos.tree.clone()), id.to_string());
+                        pair = original.to_owned();
+                    }
+                    projected.insert(pair.clone(), pos.tree.clone());
+                    pairs.insert(pair);
                 }
             }
         }
@@ -326,6 +340,7 @@ impl Queue {
         self.revision = Some(
             if previous.targets == targets
                 && previous.pairs == pairs
+                && previous.trees == projected
                 && previous.coordinator == builds.at_ready
             {
                 revision
@@ -336,6 +351,7 @@ impl Queue {
                         coordinator: builds.at_ready,
                         targets: targets.to_vec(),
                         pairs,
+                        trees: projected,
                         running,
                     })
                     .expect("queue encodes"),
@@ -355,6 +371,12 @@ impl Queue {
                 .unwrap()
                 .insert((pos.head.clone(), pos.base.clone()), Some(pos.tree.clone()));
             for name in names {
+                let key = verdict_platform(name).map(|platform| (platform, pos.tree.clone()));
+                if let Some(id) = key.as_ref().and_then(|k| building.get(k)) {
+                    pos.states
+                        .push((name.clone(), super::VerdictState::Building(id.clone())));
+                    continue;
+                }
                 let state = Box::pin(verdict_for(
                     bus,
                     Requests::Ahead(&scoped, lock),
@@ -362,6 +384,12 @@ impl Queue {
                     &pos.want(repo, name, recipe),
                 ))
                 .await?;
+                if active.is_some()
+                    && let Some(key) = key
+                    && let super::VerdictState::Building(id) = &state
+                {
+                    building.insert(key, id.clone());
+                }
                 pos.states.push((name.clone(), state));
             }
         }
@@ -386,6 +414,7 @@ async fn recipe(bus: &Bus, repo: &str) -> Result<u64> {
         .revision)
 }
 
+mod active;
 mod coordinator;
 pub use coordinator::Coordinator;
 pub(super) use coordinator::managed;

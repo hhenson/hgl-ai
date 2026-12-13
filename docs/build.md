@@ -684,8 +684,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     running ones left to finish (hgl-ai#1755).
   - **Clean queue** (hgl-ai#1848). Unless `[github.gate.<repo>] ahead = false`, the
     coordinator orders PRs passing Land items 1–4 and 6–7 by clean receipt. With two
-    or more it asks as `--ahead` does. Replacements include a lone survivor. When
-    only the first lands and the remaining trees match, existing jobs continue.
+    or more it asks as `--ahead` does. Replacements include a lone survivor.
+    A queued or running gate job on any builder covers its tree and platform
+    under the same recipe, even if a projected base changes. Once the forge
+    confirms a PR landed or closed, the coordinator cancels its queued ahead
+    jobs and asks builders to stop its running ones. Matching followers continue.
     A failure of the current projected tree goes to the Ready author and removes
     that PR until a later clean receipt. Recompute the suffix before judging its
     failures. This neither changes the landing gate nor sends a Land ask.

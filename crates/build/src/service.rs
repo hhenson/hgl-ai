@@ -2840,12 +2840,23 @@ async fn execute_job(
                 .map(|lease| CargoPaths::BuilderLease((&lease.path).into())),
             log_dir: log_dir.clone(),
         };
+        // Stopping an obsolete ahead job must not cancel publication or
+        // trigger the shutdown path that puts the job back in the queue.
+        let step_cancel = if job.at_ready {
+            Cancel::default()
+        } else {
+            cancel.clone()
+        };
+        let _shutdown = job.at_ready.then(|| {
+            let steps = step_cancel.clone();
+            cancel.hook(move || steps.cancel())
+        });
         let (ex, w, recipe, m, c) = (
             lane.exec.clone(),
             ws.clone(),
             stored.recipe.clone(),
             meta.clone(),
-            cancel.clone(),
+            step_cancel.clone(),
         );
         let check = lane.sleep_grace.map(|_| {
             (
@@ -2853,20 +2864,38 @@ async fn execute_job(
                 lane.clone(),
                 bus.clone(),
                 budget.clone(),
+                cancel.clone(),
             )
         });
-        let driven = blocking(move || {
+        let drive = blocking(move || {
             driver::drive(ex.as_ref(), &w, &recipe, &m, &opts, &c, &mut |s| {
-                if let Some((rt, lane, bus, budget)) = &check
+                if let Some((rt, lane, bus, budget, shutdown)) = &check
                     && !rt.block_on(budget.holds(lane.await_wake(bus, &c)))
+                    && !c.is_cancelled()
                 {
-                    c.cancel();
+                    shutdown.cancel();
                 }
                 let _ = tx.send(s.clone());
             })
-        })
-        .await;
+        });
+        tokio::pin!(drive);
+        let (mut driven, closed) = tokio::select! {
+            result = &mut drive => (result, false),
+            stop = Box::pin(ahead_stop(bus, job)), if job.at_ready => {
+                let closed = stop.unwrap_or_else(|e| {
+                    tracing::warn!(id = %job.id, "watching ahead queue: {e}");
+                    false
+                });
+                if closed {
+                    step_cancel.cancel();
+                }
+                (drive.await, closed)
+            }
+        };
         let _ = fwd.await;
+        if closed && driven.summary.status == BuildStatus::Stopped {
+            driven.summary.reason = Some("ahead pull request landed or closed".into());
+        }
         // Cleanup is part of done.
         if let Some(j) = &ws.job {
             lane.live
@@ -2936,6 +2965,28 @@ async fn execute_job(
             return None;
         }
         return Some(driven.summary);
+    }
+}
+
+/// Subscribe before reading so a closure during checkout is also observed.
+async fn ahead_stop(bus: &Bus, job: &BuildJob) -> hgl_ai_bus::Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Queue {
+        #[serde(default)]
+        stopping: BTreeSet<String>,
+    }
+    let key = format!("coord.ahead.{}", job.repo);
+    let mut changes = bus.state_watch(&[&key]).await?;
+    loop {
+        if let Some(entry) = bus.state_get(&key).await?
+            && let Ok(queue) = serde_json::from_str::<Queue>(&entry.value)
+            && queue.stopping.contains(&job.id)
+        {
+            return Ok(true);
+        }
+        if changes.next().await.transpose()?.is_none() {
+            return Ok(false);
+        }
     }
 }
 
