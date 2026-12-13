@@ -416,7 +416,7 @@ describe("Store", () => {
     const { s } = store();
     s.put("HGL_HOSTS", "lab1", JSON.stringify({ host: "lab1", seats: [{ seat: "w1", role: "implementor", runtime: "claude", family: "claude", model: "m" }], memcap_gb: 64, work_root_free_gb: 500, updated_at: "x" }));
     s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ label: "lab1", platform: "linux", arch: "x86_64", executor: "local", reachable: true, state: "idle", slots: 2, busy: 0, toolchains: { cargo: "1.98" }, updated_at: "20261128T090000Z" }));
-    s.put("HGL_BUILD", "run.20261128-050000-3fa9c1", JSON.stringify({ id: "20261128-050000-3fa9c1", repo: "alpha", head: "8a5c3d264c2e", host: "lab1", platform: "linux", status: "pass", started_at: "20261128T050000Z", wall_ms: 75000, errors_total: 0, tests: { passed: 120, failed: 0 } }));
+    s.put("HGL_BUILD", "run.20261128-050000-3fa9c1", JSON.stringify({ id: "20261128-050000-3fa9c1", repo: "alpha", head: "8a5c3d264c2e", host: "lab1", reoffered_from: "lab2", platform: "linux", status: "pass", started_at: "20261128T050000Z", wall_ms: 75000, errors_total: 0, tests: { passed: 120, failed: 0 } }));
     s.put("HGL_BUILD", "recipe.alpha", "not a run");
     s.put("HGL_USAGE", "claude.0123456789ab", JSON.stringify({ runtime: "claude", account: "0123456789ab", host: "lab1", observed_at: "20261128T090000Z", buckets: [{ scope: "all", window: "week", used_pct: 41.25 }, { scope: "all", window: "5h", used_pct: 60, resets_at: "20261128T110000Z" }, { scope: "fable", window: "5h", used_pct: 100, resets_at: "20261128T093000Z" }], limit_reached: "fable" }));
     s.put("HGL_USAGE", "label.0123456789ab", JSON.stringify({ label: "team", set_at: "x" }));
@@ -428,6 +428,7 @@ describe("Store", () => {
     expect(s.rows("hosts").map((r) => r.id)).toEqual(["lab1/w1"]);
     expect(s.rows("builders")[0]).toMatchObject({ id: "builder.lab1", toolchains: "cargo 1.98", reachable: "yes" });
     expect(s.rows("runs")).toHaveLength(1);
+    expect(s.rows("runs")[0].placement).toBe("Re-offered from lab2 for free capacity");
     expect(s.rows("usage")[0]).toMatchObject({ id: "claude.0123456789ab/all/week", login: "team", used_pct: 41.3, level: "unknown" });
     // 5h window resetting at 11:00, observed at 09:00: 3h in, 60% used, 100% right at the reset.
     expect(s.rows("usage")[1]).toMatchObject({ level: "watch", severity: "warn", projected: 100, limit: "fable" });
@@ -655,7 +656,12 @@ describe("builders and seat waiting telemetry", () => {
             running: [],
           },
         ],
-        queued: [],
+        queued: ["linux192", "linux192", "mac192"].map((host, i) => ({
+          id: `20261128-171900-abcde${i}`, host, platform: i === 2 ? "macos" : "linux",
+          repo: "alpha", status: "queued", started_at: "20261128T095900Z",
+          issue: null, pr: null, title: null, head: null, base: null, requester: null,
+          current_step: null, step_index: null, total_steps: null,
+        })),
       },
     });
     // Live progress supersedes the snapshot; a later step has already finished.

@@ -12,7 +12,7 @@ use hgl_ai_build::driver::{self, Meta, Options, Trigger};
 use hgl_ai_build::exec::local::Local;
 use hgl_ai_build::exec::{Cancel, CargoPaths, Checkout, Executor, Prep, Workspace, ssh};
 use hgl_ai_build::recipe::{Recipe, sdk_var};
-use hgl_ai_build::{preflight, store, summary};
+use hgl_ai_build::{preflight, request, store, summary};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Config;
 use hgl_ai_gh::builds::ahead;
@@ -126,6 +126,23 @@ enum Cmd {
     },
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+    Auto,
+    Platform(Platform),
+}
+
+impl std::str::FromStr for Target {
+    type Err = hgl_ai_proto::ProtoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            _ => s.parse().map(Self::Platform),
+        }
+    }
+}
+
 #[derive(clap::Args)]
 struct RunArgs {
     /// The repository (default: the task's, or the checkout's origin).
@@ -134,9 +151,9 @@ struct RunArgs {
     /// Only these steps, in recipe order.
     #[arg(long, value_delimiter = ',', value_name = "STEP,...")]
     steps: Option<Vec<String>>,
-    /// Build on a builder of this platform through the hub (linux, macos, windows).
+    /// Use the least-loaded eligible builder (auto), or restrict to linux, macos or windows.
     #[arg(long)]
-    platform: Option<Platform>,
+    platform: Option<Target>,
     /// With --platform: this builder (its label).
     #[arg(long, value_name = "LABEL", requires = "platform")]
     builder: Option<String>,
@@ -313,7 +330,14 @@ enum RecipeCmd {
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
-        Cmd::Run(a) => {
+        Cmd::Run(mut a) => {
+            if a.platform.is_none()
+                && in_turn()
+                && let Some(head) = pushed_task_head(&a)
+            {
+                a.platform = Some(Target::Auto);
+                a.head = Some(head);
+            }
             if a.platform.is_some() {
                 run_remote(ctx, *a).await
             } else if worktree_enabled(ctx)? {
@@ -1115,6 +1139,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         recipe_rev: rev,
         slot: None,
         worktree: false,
+        reoffered_from: None,
         queued_ms: None,
     };
     let cargo = if let Some(task) = task {
@@ -1391,8 +1416,62 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
+/// Only clean, published task commits travel. Leave local options, unknown
+/// origins and work in progress on the existing foreground/snapshot paths.
+fn pushed_task_head(a: &RunArgs) -> Option<String> {
+    if a.dir.is_some()
+        || a.recipe.is_some()
+        || a.recipe_rev.is_some()
+        || a.log_dir.is_some()
+        || a.build_dir.is_some()
+        || a.id.is_some()
+        || a.pr_base.is_some()
+        || a.timeout.is_some()
+        || a.notify.is_some()
+        || a.head.is_some()
+        || a.detach
+    {
+        return None;
+    }
+    let root = task_dir()?;
+    let task = hgl_ai_tree::read_task(&root).ok()?;
+    let src = root.join("src");
+    let origin = git_out(&src, &["remote", "get-url", "origin"])?;
+    if driver::repo_from_url(&origin)? != task.repo
+        || a.repo.as_ref().is_some_and(|r| r != &task.repo)
+        || a.issue != 0 && a.issue != task.issue
+        || !git_out(
+            &src,
+            &[
+                "status",
+                "--porcelain",
+                "--ignore-submodules=none",
+                "--untracked-files=normal",
+            ],
+        )?
+        .is_empty()
+    {
+        return None;
+    }
+    let head = git_out(&src, &["rev-parse", "HEAD"])?;
+    let refs = git_out(
+        &src,
+        &[
+            "for-each-ref",
+            "--points-at",
+            &head,
+            "--format=%(refname)",
+            "refs/remotes/origin/",
+        ],
+    )?;
+    (!refs.is_empty()).then_some(head)
+}
+
 async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
-    let platform = a.platform.expect("checked");
+    let platform = match a.platform.expect("checked") {
+        Target::Platform(p) => Some(p),
+        Target::Auto => None,
+    };
     let turn = in_turn();
     let (cfg, bus) = connect(ctx).await?;
     let src = source_dir(a.dir.clone())?;
@@ -1428,13 +1507,14 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     // request does not prefer that holder: whichever builder takes it starts afresh.
     let slot = hgl_ai_proto::build::ChangeSlot::of(&repo, issue, &head);
     let change = (!a.cold).then_some(&slot);
-    let builders = bus.builders().await?;
-    let steps = revision_steps(
-        a.steps.clone(),
-        a.recipe_rev,
-        &stored.recipe,
-        Some(platform),
-    )?;
+    let mut builders = request::live_builders(&bus).await?;
+    builders.retain(|b| {
+        platform.is_none_or(|p| p == b.platform) && a.builder.as_ref().is_none_or(|l| l == &b.label)
+    });
+    if a.builder.is_none() {
+        builders = request::committed(&bus, builders).await?;
+    }
+    let steps = a.steps.clone();
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let mut job = BuildJob {
@@ -1467,16 +1547,32 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         },
         requester: requester(Some(&cfg)),
     };
-    let needs = hgl_ai_build::request::sdk_needs(&stored.recipe, platform, &job);
-    let Some(b) = choose_serving(&builders, platform, a.builder.as_deref(), change, &needs)
-        .map_err(NotReady)?
-    else {
-        return Err(NotReady(match &a.builder {
-            Some(l) => format!("no {platform} builder {l} is registered"),
-            None => format!("no {platform} builder is registered on the hub"),
-        })
+    let b = if let Some(label) = a.builder.as_deref() {
+        let p = platform
+            .or_else(|| builders.first().map(|b| b.platform))
+            .ok_or_else(|| NotReady(format!("no builder {label} is registered")))?;
+        let needs = request::sdk_needs(&stored.recipe, p, &job);
+        choose_serving(&builders, p, Some(label), change, &needs)
+            .map_err(NotReady)?
+            .ok_or_else(|| NotReady(format!("no {p} builder {label} is registered")))?
+    } else if let Some(b) = request::least_loaded(&builders, &stored.recipe, &job, change) {
+        b.clone()
+    } else if let Some(p) = platform {
+        // Preserve the explicit-platform fallback for an older builder that
+        // does not advertise SDKs, and its missing-SDK retry.
+        let needs = request::sdk_needs(&stored.recipe, p, &job);
+        choose_serving(&builders, p, None, change, &needs)
+            .map_err(NotReady)?
+            .ok_or_else(|| NotReady(format!("no {p} builder is registered on the hub")))?
+    } else {
+        return Err(NotReady(format!(
+            "no reachable builder supports the requested steps and SDKs of {repo}"
+        ))
         .into());
     };
+    let platform = b.platform;
+    job.steps = revision_steps(job.steps, a.recipe_rev, &stored.recipe, Some(platform))?;
+    let needs = request::sdk_needs(&stored.recipe, platform, &job);
     if !b.reachable {
         eprintln!(
             "hgl-ai: builder {} is unreachable ({}); the job waits for it",
@@ -1491,7 +1587,11 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     );
     let note = hgl_ai_build::request::note(sender(&cfg)?, &b, &job)?;
     job.check(&note).map_err(anyhow::Error::msg)?;
-    let sent = bus.send(&note).await?;
+    let sent = if a.builder.is_none() {
+        bus.send_with_id(&note, &format!("auto-build-{id}")).await?
+    } else {
+        bus.send(&note).await?
+    };
     if a.detach || turn {
         await_record(&bus, &job, &b, sent).await?;
         super::audit::pending("build");
@@ -1555,7 +1655,9 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             job.id,
             next.label
         );
-        hgl_ai_build::request::send(&bus, sender(&cfg)?, &next, &job).await?;
+        let note = request::note(sender(&cfg)?, &next, &job)?;
+        bus.send_with_id(&note, &format!("auto-build-{}", job.id))
+            .await?;
         b = next;
     }
 }
@@ -1879,7 +1981,15 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
                         (!cold).then_some(&slot),
                     )
                 );
-                hgl_ai_build::request::send_recorded(&bus, sender.clone(), &b, &job).await?;
+                if a.builder.is_some() {
+                    request::send_recorded(&bus, sender.clone(), &b, &job).await?;
+                } else {
+                    let mut queued = request::queued(&job, &b);
+                    queued.recipe_rev = Some(stored.revision);
+                    store::run_put(&bus, &queued).await?;
+                    let note = request::note(sender.clone(), &b, &job)?;
+                    bus.send_with_id(&note, &format!("auto-build-{id}")).await?;
+                }
                 (id, b.label)
             }
         };
@@ -2304,13 +2414,28 @@ async fn wait(
     }
 }
 
+pub(super) fn queue_line(depth: &std::collections::BTreeMap<Platform, u32>) -> String {
+    let counts = depth
+        .iter()
+        .map(|(p, n)| format!("{p} {n}"))
+        .collect::<Vec<_>>();
+    format!("Queued builds by platform  {}", counts.join(", "))
+}
+
 async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> anyhow::Result<i32> {
     let (_, bus) = connect(ctx).await?;
+    if !ctx.json {
+        let depth = request::queue_depth(&bus, &bus.builders().await?).await?;
+        if !depth.is_empty() {
+            println!("{}", queue_line(&depth));
+        }
+    }
     for s in store::runs(&bus, repo.as_deref(), failed, limit).await? {
         if ctx.json {
             println!("{}", serde_json::to_string(&s)?);
             continue;
         }
+        let placement = s.placement();
         let head = s
             .head
             .as_deref()
@@ -2336,8 +2461,11 @@ async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> an
             .as_ref()
             .map(|u| format!(" reused {}", u.from))
             .unwrap_or_default();
+        let placement = placement
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
         println!(
-            "{} {} {head} {}/{} {}{place} {} errors {} failed {}{source}{tree}{reused}",
+            "{} {} {head} {}/{} {}{place} {} errors {} failed {}{source}{tree}{reused}{placement}",
             s.id,
             s.repo,
             s.host,

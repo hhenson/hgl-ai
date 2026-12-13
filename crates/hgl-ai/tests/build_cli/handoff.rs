@@ -569,3 +569,57 @@ async fn builder_commits_final_run_before_publishing_reply_or_notify() {
         2
     );
 }
+
+#[tokio::test]
+async fn auto_places_across_platforms_counts_pending_and_preserves_a_pin() {
+    use hgl_ai_proto::build::Platform;
+    let (hub, bus, fixture) = setup("auto-platform").await;
+    store::recipe_put(
+        &bus,
+        "repo='demo'\n[[step]]\nname='check'\nrun='true'\nplatforms=['linux','macos']\n",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut full = builder("first");
+    full.platform = Platform::Linux;
+    let mut free = builder("second");
+    free.platform = Platform::Macos;
+    for lane in [&full, &free] {
+        bus.builder_put(lane).await.unwrap();
+    }
+    // Scripted drain holds both inboxes for inspection without a worker.
+    bus.state_put("mode", "drain").await.unwrap();
+    deliver(&bus, &fixture, &full).await;
+    for (args, expected) in [(vec![], &free), (vec!["--builder", "first"], &full)] {
+        let mut cmd = vec![
+            "--json",
+            "build",
+            "run",
+            "demo",
+            "--platform",
+            "auto",
+            "--steps",
+            "check",
+            "--head",
+            &fixture.head,
+            "--detach",
+        ];
+        cmd.extend(args);
+        let out = hub.run(&cmd);
+        assert!(out.status.success(), "{}", text(&out));
+        let sent: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(sent["builder"], expected.label);
+        let job = request::load(&bus, expected.clone())
+            .await
+            .unwrap()
+            .queued
+            .into_iter()
+            .find(|q| q.job.id == sent["id"])
+            .unwrap();
+        assert_eq!(job.automatic, expected.label == free.label);
+    }
+    let out = hub.run(&["build", "list", "--limit", "1"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("linux 2, macos 1"), "{}", text(&out));
+}
