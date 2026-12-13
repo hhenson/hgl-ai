@@ -7,7 +7,7 @@ use crate::exec::{Cancel, Executor, HostError, StepSpec, Workspace, expand_vars}
 use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
 use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
-use hgl_ai_proto::build::{StepStatus, StepSummary};
+use hgl_ai_proto::build::{FailedAttempt, StepStatus, StepSummary};
 
 pub(super) struct StepContext<'a> {
     pub exec: &'a dyn Executor,
@@ -159,6 +159,54 @@ impl StepContext<'_> {
         &self,
         step: &Step,
         spec: StepSpec,
+        st: StepSummary,
+        cancel: &Cancel,
+    ) -> Completion {
+        // Both attempts own the same permit, checkout and environment. Only the
+        // final result reaches the scheduler's dependency and fail-fast decisions.
+        let mut first = self.attempt(step, &spec, st.clone(), cancel);
+        if first.summary.status != StepStatus::Fail
+            || first.summary.limit.is_some()
+            || cancel.is_cancelled()
+        {
+            return first;
+        }
+        // Keep STEP.log as the source of final diagnostic ranges for old clients.
+        // '@' is outside the recipe step alphabet. A start error can leave no log.
+        let earlier = self.opts.log_dir.join(format!("{}@first.log", step.name));
+        if let Err(e) = std::fs::rename(self.log(step), earlier)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            first.summary.reason = Some(format!("could not save the first log for retry: {e}"));
+            return first;
+        }
+        let failed = first.summary;
+        let mut retry = st;
+        retry.first_attempt = Some(Box::new(FailedAttempt {
+            exit: failed.exit,
+            reason: failed.reason,
+            wall_ms: failed.wall_ms,
+            log_bytes: failed.log_bytes,
+            errors: first.parsed.errors.len() as u64,
+            warnings: first.parsed.warnings.len() as u64,
+            artifacts: failed.artifacts,
+        }));
+        let mut done = self.attempt(step, &spec, retry, cancel);
+        let result = &mut done.summary;
+        result.flaky = result.status == StepStatus::Pass;
+        result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);
+        result.cpu_ms = result
+            .cpu_ms
+            .zip(failed.cpu_ms)
+            .map(|(a, b)| a.saturating_add(b));
+        result.peak_bytes = result.peak_bytes.max(failed.peak_bytes);
+        done
+    }
+
+    fn attempt(
+        &self,
+        step: &Step,
+        spec: &StepSpec,
         mut st: StepSummary,
         cancel: &Cancel,
     ) -> Completion {
@@ -166,7 +214,7 @@ impl StepContext<'_> {
         let ws = self.ws;
         let log_dir = &self.opts.log_dir;
         let log = self.log(step);
-        let r = exec.run_step(ws, &spec, &log, cancel);
+        let r = exec.run_step(ws, spec, &log, cancel);
         if r.unreachable {
             st.status = StepStatus::Stopped;
             st.reason = Some("the remote dropped".into());
@@ -207,7 +255,12 @@ impl StepContext<'_> {
         // Artifacts, then the parse (which may read XML reports among them).
         let mut reports: Vec<(String, Vec<u8>)> = Vec::new();
         if !step.artifacts.is_empty() {
-            let dest = log_dir.join("artifacts").join(&step.name);
+            let stem = if st.first_attempt.is_some() {
+                format!("{}@retry", step.name)
+            } else {
+                step.name.clone()
+            };
+            let dest = log_dir.join("artifacts").join(stem);
             for p in exec.collect(ws, &step.cwd, &step.artifacts, &spec.env, &dest, cancel) {
                 let rel = p
                     .strip_prefix(log_dir)

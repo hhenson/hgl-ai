@@ -311,6 +311,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   its change kept on that builder, `cold` when it started from scratch; the text says
   which (hgl-ai#1065, hgl-ai#1066).
   Shared summaries omit host-local log paths; local status files retain them.
+  A failed step gets one retry before dependency and fail-fast decisions, on
+  the same builder in the same checkout under the same caps. Time or memory
+  limits, stops and unavailable steps get no retry. A recovered step passes
+  as `flaky`. The verdict names flaky and other retried steps. The summary
+  keeps the failure in `first_attempt`, combines resource use and counts
+  diagnostics and tests from the final attempt. Read the earlier log with
+  `hgl-ai build log ID STEP@first` and the final one with `STEP`.
   A local run compares the checkout's `origin` repository with the repository the
   build is for and the one its recipe names. A checkout of another repository is
   `not-run` before any step, naming both, so a missing manifest is not recorded as
@@ -623,6 +630,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   repository, step and platform. The hub keeps the first 20 errors and failures of each
   run, rewritten as steps finish, and the newest 1000 runs; `hgl-ai build list [--repo R]
   [--failed]`.
+
+  `hgl-ai build list --flaky [--repo R] [--json]` reports flaky passes over
+  completed step runs by repository, platform and step for the last seven
+  days. A passed or failed step counts once, excluding reused builds.
+  Before trimming, the hub retains those outcomes by build ID in nine days
+  of rotating hourly slots (`HGL_STATE/build.flakes.*`). The daily landing
+  table uses seven local dates through the reported day. It recommends moving
+  a step to the integration tier above 5% with at least 20 runs. Override
+  either default in the active recipe with the top-level setting
+  `flakes = { percent = 5, min_runs = 20 }`.
 
 - **BUILD-15 — Gate builds.** Where `[github.gate.<repo>] verdicts` names local build
   verdicts, `gh land`, `gh merge-if-clean` and `gh train` ask for each one that has no `pass` or

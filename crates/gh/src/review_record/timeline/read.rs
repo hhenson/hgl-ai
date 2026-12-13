@@ -216,7 +216,20 @@ pub async fn day<F: Forge>(
         // A forge that answers for none of them: no table, so a later report tries again.
         return Err(invalid("no pull request of that day could be read"));
     }
-    Ok(table::report(day, zone.name(), &timelines, unread))
+    let mut report = table::report(day, zone.name(), &timelines, unread);
+    let window = hgl_ai_build::flakes::Window::ThroughDay(day, zone);
+    report.flaky_steps = hgl_ai_build::flakes::rates(bus, None, window)
+        .await
+        .map_err(|e| invalid(format!("reading step rates: {e}")))?
+        .into_iter()
+        .filter(|r| {
+            r.move_to_integration
+                && s.repos
+                    .iter()
+                    .any(|repo| repo_key(repo) == repo_key(&r.repo))
+        })
+        .collect();
+    Ok(report)
 }
 
 /// Whether one of `reports` is the controller's and already has the table for `day`.

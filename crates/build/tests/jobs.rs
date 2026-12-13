@@ -1331,6 +1331,67 @@ async fn verdict(r: &Rig, head: &str, main: &str) -> (String, Option<String>) {
     (key, v)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flaky_gate_pass_survives_run_trim_and_replay() {
+    use hgl_ai_build::flakes::{Window, rates};
+    use hgl_ai_proto::build::StepStatus;
+
+    let Some(r) = Rig::start().await else { return };
+    store::recipe_put(
+        &r.bus,
+        r#"
+repo = "demo"
+flakes = { percent = 50, min_runs = 1 }
+[[step]]
+name = "unit"
+run = 'if test -e marker; then echo recovered; else touch marker; echo first; exit 1; fi'
+memcap_gb = 1
+[[step]]
+name = "next"
+run = "test -e marker"
+needs = ["step:unit"]
+memcap_gb = 1
+"#,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut job = gate_job(
+        &r,
+        &hgl_ai_proto::build::new_build_id(),
+        &r.heads[1],
+        mine(),
+    );
+    job.keep_going = false;
+    send_pr(&r, &job).await;
+    let s = r.receipt(&job.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    assert!(s.steps[0].flaky);
+    assert_eq!(s.steps[0].first_attempt.as_ref().unwrap().exit, Some(1));
+    assert_eq!(s.steps[1].status, StepStatus::Pass);
+    let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert!(v.unwrap().contains("flaky: unit"));
+    let dir = r.lane.logs.join(&job.id);
+    let local = store::read_status(&dir).unwrap();
+    let read = |name| hgl_ai_build::log::read(&dir, &local, Some(name), None).unwrap();
+    assert_eq!(read("unit@first"), b"first\n");
+    assert_eq!(read("unit"), b"recovered\n");
+    let end = hgl_ai_proto::parse_stamp(s.ended_at.as_deref().unwrap()).unwrap();
+    let read_rates = || rates(&r.bus, Some("demo"), Window::LastWeek(end));
+    let before = read_rates().await.unwrap();
+    assert_eq!(before.len(), 2);
+    assert!(!before[0].move_to_integration);
+    assert_eq!((before[1].flakes, before[1].runs), (1, 1));
+    assert!(before[1].move_to_integration);
+    assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
+    assert_eq!(read_rates().await.unwrap(), before);
+    store::run_put(&r.bus, &s).await.unwrap();
+    assert_eq!(read_rates().await.unwrap(), before);
+    assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
+    assert_eq!(read_rates().await.unwrap(), before);
+    r.stop().await;
+}
+
 /// hgl-ai#1066: with a warm slot already present, an explicit cold gate build starts
 /// from scratch and its verdict sits beside, never in place of, the warm verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

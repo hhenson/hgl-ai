@@ -202,11 +202,27 @@ impl TriggerSkip {
     }
 }
 
-/// One step of a run.
+/// The failed execution preceding a retry. Its log is addressed as STEP@first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedAttempt {
+    pub exit: Option<i32>,
+    pub reason: Option<String>,
+    pub wall_ms: u64,
+    pub log_bytes: u64,
+    pub errors: u64,
+    pub warnings: u64,
+    pub artifacts: Vec<String>,
+}
+
+/// One step of a run. Status and diagnostics describe the final attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepSummary {
     pub name: String,
     pub status: StepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_attempt: Option<Box<FailedAttempt>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flaky: bool,
     /// One-based position in the selected recipe plan, including skipped steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
@@ -260,6 +276,8 @@ impl StepSummary {
         StepSummary {
             name: name.into(),
             status,
+            first_attempt: None,
+            flaky: false,
             index: None,
             exit: None,
             wall_ms: 0,
@@ -1764,6 +1782,22 @@ impl VerdictValue {
                 .map(|x| format!("step {} failed", x.name)),
             VerdictWord::Running => None,
         };
+        // Keep the existing verdict grammar, including the scope and failure reason.
+        // Put the retry first so even a bounded reason shows it.
+        let mut details = Vec::new();
+        for (label, flaky) in [("flaky", true), ("retried", false)] {
+            let names: Vec<_> = s
+                .steps
+                .iter()
+                .filter(|step| step.first_attempt.is_some() && step.flaky == flaky)
+                .map(|step| step.name.as_str())
+                .collect();
+            if !names.is_empty() {
+                details.push(format!("{label}: {}", names.join(", ")));
+            }
+        }
+        details.extend(reason);
+        let reason = (!details.is_empty()).then(|| details.join(", "));
         Some(VerdictValue {
             head,
             main,

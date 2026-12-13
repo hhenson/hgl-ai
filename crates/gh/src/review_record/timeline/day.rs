@@ -60,6 +60,7 @@ pub struct DayReport {
     pub unread: Vec<String>,
     pub rows: Vec<Row>,
     pub slowest: Vec<Slow>,
+    pub flaky_steps: Vec<hgl_ai_build::flakes::Rate>,
 }
 
 fn at(timeline: &Timeline, stage: Stage) -> Option<DateTime<Utc>> {
@@ -145,6 +146,7 @@ pub(super) fn report(
         unread,
         rows,
         slowest,
+        flaky_steps: Vec::new(),
     }
 }
 
@@ -167,6 +169,22 @@ impl DayReport {
         }
         if !self.unread.is_empty() {
             write!(out, " Not readable: {}.", self.unread.join(", ")).expect("a string");
+        }
+        if !self.flaky_steps.is_empty() {
+            out.push_str("\n\nStep flake rates over seven days\n");
+            for r in &self.flaky_steps {
+                writeln!(
+                    out,
+                    "- {} {} `{}` {}/{} ({:.2}%) — move to the integration tier",
+                    r.repo,
+                    r.platform,
+                    r.step,
+                    r.flakes,
+                    r.runs,
+                    r.percent()
+                )
+                .expect("a string");
+            }
         }
         if self.small + self.rest == 0 {
             out.push('\n');

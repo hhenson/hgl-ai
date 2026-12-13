@@ -908,6 +908,17 @@ fn builder_runs_a_remote_build_through_the_hub() {
         std::thread::sleep(Duration::from_millis(200));
     }
 
+    let o = hub.run(&["--json", "build", "list", "--flaky", "--repo", "demo"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let rows: Vec<serde_json::Value> = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let compile = rows.iter().find(|row| row["step"] == "compile").unwrap();
+    assert_eq!(compile["runs"], 1);
+    assert_eq!(compile["flakes"], 0);
+    assert_eq!(compile["percent"], 0.0);
+
     // The comparison command dispatches both missing gate builds and waits for them.
     // This fixture fails both ways, so equal failures are a match (hgl-ai#1066).
     git(
@@ -951,6 +962,10 @@ fn builder_runs_a_remote_build_through_the_hub() {
     );
     let log_dir = hub.dir.0.join("work/builder/logs/lab1").join(&id);
     let log = std::fs::read(log_dir.join("compile.log")).unwrap();
+    assert_eq!(s["steps"][1]["first_attempt"]["exit"], 1);
+    let o = hub.run(&["build", "log", &id, "compile@first"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(o.stdout, log);
     let (a, b) = (
         e["start"].as_u64().unwrap() as usize,
         e["end"].as_u64().unwrap() as usize,

@@ -134,12 +134,29 @@ fn read_in(
             return Err("invalid step name".into());
         }
         format!("{}.log", s.name)
+    } else if let Some(name) = step.strip_suffix("@first")
+        && single_component(name)
+        && summary
+            .steps
+            .iter()
+            .any(|s| s.name == name && s.log.is_some() && s.first_attempt.is_some())
+    {
+        format!("{name}@first.log")
     } else if summary.steps.iter().any(|s| {
+        let named = |stem: &str, artifacts: &[String]| {
+            artifacts.iter().any(|a| a == step)
+                && Path::new(step)
+                    .strip_prefix(Path::new("artifacts").join(stem))
+                    .is_ok_and(|p| !p.as_os_str().is_empty())
+        };
         single_component(&s.name)
-            && s.artifacts.iter().any(|a| a == step)
-            && Path::new(step)
-                .strip_prefix(Path::new("artifacts").join(&s.name))
-                .is_ok_and(|p| !p.as_os_str().is_empty())
+            && match &s.first_attempt {
+                Some(first) => {
+                    named(&s.name, &first.artifacts)
+                        || named(&format!("{}@retry", s.name), &s.artifacts)
+                }
+                None => named(&s.name, &s.artifacts),
+            }
     }) {
         step.to_string()
     } else if is_dependency_log(step) {

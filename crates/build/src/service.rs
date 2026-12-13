@@ -2965,12 +2965,12 @@ async fn execute_job(
         if job.verdict.is_some() && budget.holds(lane.await_wake(bus, cancel)).await {
             let mut s = s0.clone();
             s.base_sha = ws.base_sha.clone();
-            // Bounded: every step's time limit and a margin. A builder not done by then
+            // Bounded: every step's two attempts and a margin. A builder not done by then
             // is presumed gone, and the gate asks another (BUILD-15).
             let limit: Duration = stored
                 .recipe
                 .plan(lane.exec.platform(), None)
-                .map(|p| p.iter().map(|st| st.time_limit()).sum::<Duration>())
+                .map(|p| p.iter().map(|st| st.budget()).sum::<Duration>())
                 .unwrap_or_default()
                 + RUNNING_MARGIN;
             let until = hgl_ai_proto::utc_stamp(
@@ -3264,7 +3264,7 @@ fn identity(
         has_slot: true,
         id: job.id.clone(),
         label: lane.label.clone(),
-        budget: plan.iter().map(|st| st.time_limit()).sum::<Duration>() + RUNNING_MARGIN,
+        budget: plan.iter().map(|st| st.budget()).sum::<Duration>() + RUNNING_MARGIN,
     };
     Some((identity, me))
 }

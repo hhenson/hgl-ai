@@ -65,6 +65,9 @@ pub const DEFAULT_TIME: &str = "60m";
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
     pub repo: String,
+    /// Flag steps above this percentage once the minimum sample is reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flakes: Option<FlakePolicy>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     /// Patterns of files no step reads. Present (even empty), the recipe names every path:
@@ -83,6 +86,22 @@ pub struct Recipe {
     /// Files the repository generates, each set with the step that checks them.
     #[serde(default, rename = "generated", skip_serializing_if = "Vec::is_empty")]
     pub generated: Vec<Generated>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FlakePolicy {
+    pub percent: u8,
+    pub min_runs: u32,
+}
+
+impl Default for FlakePolicy {
+    fn default() -> Self {
+        Self {
+            percent: 5,
+            min_runs: 20,
+        }
+    }
 }
 
 /// Generated files and the step that checks they are current (hgl-ai#1750). The gate
@@ -343,7 +362,7 @@ pub fn sdk_var(name: &str) -> String {
     )
 }
 
-fn name_ok(n: &str) -> bool {
+pub(crate) fn name_ok(n: &str) -> bool {
     let mut c = n.chars();
     c.next()
         .is_some_and(|f| f.is_ascii_lowercase() || f.is_ascii_digit())
@@ -395,6 +414,12 @@ impl Step {
         hgl_ai_config::parse_duration(t).expect("validated")
     }
 
+    /// Allow one retry in the verdict and admission deadlines. Each execution
+    /// still runs under the original cap.
+    pub fn budget(&self) -> Duration {
+        self.time_limit().saturating_mul(2)
+    }
+
     pub fn needs(&self) -> Vec<Need> {
         self.needs
             .iter()
@@ -423,6 +448,12 @@ impl Recipe {
         }
         if self.steps.is_empty() {
             return bad("no steps".into());
+        }
+        if self
+            .flakes
+            .is_some_and(|f| f.percent > 100 || f.min_runs == 0)
+        {
+            return bad("flakes requires percent in 0..=100 and min_runs > 0".into());
         }
         let mut vars = BTreeSet::new();
         for src in &self.sources {
