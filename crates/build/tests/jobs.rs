@@ -1935,11 +1935,13 @@ async fn no_other_build_displaces_a_judged_verdict() {
         &r.heads[1],
         mine(),
     );
-    // While it builds: `running`, bounded by the step's limit and the margin. Each value
+    // While it builds: `running`, bounded by two attempts and the margin. Each value
     // written from before the send is judged, so a `running` that `pass` soon replaces
     // is still seen (hgl-ai#1939).
     let (key, _) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let mut verdicts = r.watch(hgl_ai_proto::KV_STATE, &key).await;
+    let budget = chrono::Duration::minutes(2 * 2 + 15);
+    let lo = hgl_ai_proto::utc_stamp(chrono::Utc::now() + budget);
     send_pr(&r, &honest).await;
     let running = verdicts
         .until("no running verdict", |value| {
@@ -1954,9 +1956,8 @@ async fn no_other_build_displaces_a_judged_verdict() {
         .await;
     assert_eq!(running.recipe, Some(recipe_rev(&r).await));
     let until = running.until.unwrap();
-    let lo = hgl_ai_proto::utc_stamp(chrono::Utc::now() + chrono::Duration::minutes(16));
-    let hi = hgl_ai_proto::utc_stamp(chrono::Utc::now() + chrono::Duration::minutes(18));
-    assert!(until > lo && until <= hi, "{until}");
+    let hi = hgl_ai_proto::utc_stamp(chrono::Utc::now() + budget);
+    assert!(until >= lo && until <= hi, "{until}");
     assert_eq!(r.receipt(&honest.id).await.status, BuildStatus::Pass);
     let (key, pass) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let pass = pass.unwrap();
