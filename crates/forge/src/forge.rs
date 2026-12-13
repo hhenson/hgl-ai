@@ -264,6 +264,92 @@ impl DiffFileStat {
     }
 }
 
+/// Line counts of one changed file for review-tier classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineCountBound {
+    /// Exact Git default `diff --numstat` counts.
+    Exact { additions: u64, deletions: u64 },
+    /// Exact counts could not be established, with a proven lower bound on
+    /// `additions + deletions` (`0` when no lower bound is known).
+    AtLeast(u64),
+}
+
+impl LineCountBound {
+    /// Exact `additions + deletions` when known.
+    pub fn exact_changes(self) -> Option<u64> {
+        match self {
+            Self::Exact {
+                additions,
+                deletions,
+            } => Some(additions.saturating_add(deletions)),
+            Self::AtLeast(_) => None,
+        }
+    }
+
+    /// Proven lower bound on `additions + deletions`.
+    pub fn min_changes(self) -> u64 {
+        match self {
+            Self::Exact {
+                additions,
+                deletions,
+            } => additions.saturating_add(deletions),
+            Self::AtLeast(min) => min,
+        }
+    }
+}
+
+/// One changed file of a pull request for review-tier classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierDiffFile {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub status: String,
+    pub counts: LineCountBound,
+}
+
+impl TierDiffFile {
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.path.as_str()).chain(self.previous_path.as_deref())
+    }
+}
+
+impl From<DiffFileStat> for TierDiffFile {
+    fn from(file: DiffFileStat) -> Self {
+        Self {
+            path: file.path,
+            previous_path: file.previous_path,
+            status: file.status,
+            counts: LineCountBound::Exact {
+                additions: file.additions,
+                deletions: file.deletions,
+            },
+        }
+    }
+}
+
+/// Complete changed files of a pull request for review-tier classification, with exact
+/// per-file counts or proven lower bounds where exact default counts are unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierDiff {
+    pub files: Vec<TierDiffFile>,
+    /// Exact total `additions + deletions` across all `files` in Git's default diff when
+    /// known (e.g. from Forgejo's pull request totals when no `.gitattributes` `diff`
+    /// attribute applies).
+    pub total_changes: Option<u64>,
+}
+
+impl TierDiff {
+    pub fn from_exact(files: Vec<DiffFileStat>) -> Self {
+        let total = files.iter().fold(0u64, |sum, f| {
+            sum.saturating_add(f.additions).saturating_add(f.deletions)
+        });
+        Self {
+            files: files.into_iter().map(TierDiffFile::from).collect(),
+            total_changes: Some(total),
+        }
+    }
+}
+
 /// Commit metadata returned by a bounded commit read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitMeta {
@@ -1181,6 +1267,23 @@ pub trait Forge: Sync {
         head: &str,
     ) -> impl Future<Output = Result<Vec<DiffFileStat>>> + Send;
 
+    /// Complete changed files of pull request `number` at exact `head` against `base` for
+    /// review-tier classification, carrying exact line counts or proven lower bounds where
+    /// exact per-file Git default counts cannot be established.
+    fn pull_tier_diff(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> impl Future<Output = Result<TierDiff>> + Send {
+        async move {
+            Ok(TierDiff::from_exact(
+                self.pull_diff_stats(repo, number, base, head).await?,
+            ))
+        }
+    }
+
     /// Every changed file of pull request `number` at exactly `head` against `base` (their
     /// three-dot comparison) with its patch, for evidence a reader quotes (the judgement
     /// pre-check). Complete, or [`Error::IncompleteComparison`].
@@ -2020,6 +2123,19 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
+    async fn pull_tier_diff(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<TierDiff> {
+        match self {
+            Self::Github(f) => f.pull_tier_diff(repo, number, base, head).await,
+            Self::Forgejo(f) => f.pull_tier_diff(repo, number, base, head).await,
+        }
+    }
+
     async fn pull_patches(
         &self,
         repo: &str,
@@ -2474,6 +2590,17 @@ impl<F: Forge> Forge for Guarded<'_, F> {
     ) -> Result<Vec<DiffFileStat>> {
         self.guard.check("comparing diff stats").await?;
         self.forge.pull_diff_stats(repo, number, base, head).await
+    }
+
+    async fn pull_tier_diff(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<TierDiff> {
+        self.guard.check("comparing diff stats").await?;
+        self.forge.pull_tier_diff(repo, number, base, head).await
     }
 
     async fn pull_patches(

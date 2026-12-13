@@ -895,6 +895,15 @@ impl Forge for Split<'_> {
     ) -> Result<Vec<DiffFileStat>> {
         self.stub.pull_diff_stats(repo, number, base, head).await
     }
+    async fn pull_tier_diff(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<crate::forge::TierDiff> {
+        self.stub.pull_tier_diff(repo, number, base, head).await
+    }
     async fn pull_patches(
         &self,
         repo: &str,
