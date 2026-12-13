@@ -2629,6 +2629,91 @@ fn a_shell_checkout_survives_a_builder_starting() {
     assert_eq!(std::fs::read_to_string(&result).unwrap(), "kept\n");
 }
 
+/// hgl-ai#1298: `hgl-ai build shell` resolves its clone URL through the configured forge
+/// profile and preserves that origin on the shared bare clone instead of resetting it to
+/// the legacy `[github]` URL.
+#[test]
+fn a_shell_checkout_preserves_the_resolved_forge_origin() {
+    let dir = Scratch::new("shell-forge");
+    let remotes = dir.0.join("remotes");
+    let forge_owner = remotes.join("forge-owner");
+    std::fs::create_dir_all(&forge_owner).unwrap();
+    git(
+        &forge_owner,
+        &["init", "--quiet", "--bare", "-b", "main", "demo.git"],
+    );
+    let forge_remote = forge_owner.join("demo.git").display().to_string();
+    let seed = dir.0.join("seed");
+    git(&dir.0, &["clone", "--quiet", &forge_remote, "seed"]);
+    std::fs::write(seed.join("f.txt"), "forge\n").unwrap();
+    git(&seed, &["checkout", "--quiet", "-b", "main"]);
+    git(&seed, &["add", "f.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "c"]);
+    git(&seed, &["push", "--quiet", "origin", "main"]);
+    let head = git(&seed, &["rev-parse", "HEAD"]);
+
+    // Seed the shared bare clone with the resolved forge origin so `build shell` exercises
+    // the `remote set-url origin` path in `crates/build/src/exec/mod.rs`.
+    let clones = dir.0.join("work/builder/clones");
+    std::fs::create_dir_all(&clones).unwrap();
+    git(
+        &clones,
+        &["clone", "--quiet", "--bare", &forge_remote, "demo"],
+    );
+
+    let mut cfg: hgl_ai_config::Config = toml::from_str(&format!(
+        r#"
+host = "lab1"
+[forge]
+default_profile = "main"
+[forge.profiles.main]
+provider = "forgejo"
+owner = "forge-owner"
+web_base = "https://forge.example.test/forge"
+api_base = "https://forge.example.test/forge/api/v1"
+clone_url = "{}/{{owner}}/{{repo}}.git"
+"#,
+        remotes.display(),
+    ))
+    .unwrap();
+    cfg.paths.work_root = dir.0.join("work").display().to_string();
+    cfg.paths.data_dir = dir.0.join("data").display().to_string();
+    cfg.github.repos = vec!["demo".into()];
+    assert_ne!(cfg.github.clone_url_for("demo"), forge_remote);
+    let config = dir.0.join("config.toml");
+    cfg.save(&config).unwrap();
+
+    let recorded = dir.0.join("head");
+    let sh = dir.0.join("shell.sh");
+    std::fs::write(
+        &sh,
+        format!("#!/bin/sh\ngit rev-parse HEAD > '{}'\n", recorded.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = hgl_ai()
+        .arg("--config")
+        .arg(&config)
+        .args(["build", "shell", "--platform", platform(), "demo", "--dir"])
+        .arg(&seed)
+        .env("SHELL", &sh)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_TURN")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(std::fs::read_to_string(&recorded).unwrap().trim(), head);
+    assert_eq!(
+        git(&clones.join("demo"), &["remote", "get-url", "origin"]),
+        forge_remote,
+        "opening a build shell must keep the resolved forge origin"
+    );
+}
+
 #[test]
 fn missing_detached_status_reports_dead_process() {
     let dir = Scratch::new("dead");

@@ -338,6 +338,37 @@ struct Fakes {
     temp: tempfile::TempDir,
 }
 
+/// Restore owner rwx on directories under `root` without following symlinks so
+/// `TempDir::drop` cannot silently leave a read-only test layer behind (hgl-ai#1991).
+fn make_writable(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode() & 0o7777;
+        if mode & 0o700 != 0o700 {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700));
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Fakes {
+    fn drop(&mut self) {
+        make_writable(self.temp.path());
+    }
+}
+
 impl Fakes {
     fn new() -> Self {
         let this = Self {
@@ -434,6 +465,32 @@ fn a_failed_removal_fails_a_successful_run() {
     let error = ran.unwrap_err();
     assert!(error.contains("Device or resource busy"), "{error}");
     assert!(dir.exists());
+}
+
+#[test]
+fn dropping_fakes_after_a_failed_removal_cleans_the_read_only_layer() {
+    let root = {
+        let fakes = Fakes::new();
+        fakes.flag("fail-unshare");
+        let (ran, dir) = fakes.run();
+        assert!(ran.is_err());
+        let layer = dir.join("storage/overlay/layer");
+        assert!(layer.join("file").is_file());
+        assert_eq!(
+            std::fs::symlink_metadata(&layer)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        fakes.state().to_path_buf()
+    };
+    assert!(
+        !root.exists(),
+        "Fakes::drop must restore layer permissions before TempDir drops: {}",
+        root.display()
+    );
 }
 
 #[test]

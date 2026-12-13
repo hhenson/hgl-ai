@@ -1348,11 +1348,46 @@ async fn an_explicit_cold_gate_verdict_sits_beside_the_warm_one() {
         assert_eq!(verdict.word, hgl_ai_proto::build::VerdictWord::Pass);
         assert_eq!(verdict.id.as_deref(), Some(id.as_str()));
     }
-    let held = r.bus.builders().await.unwrap();
+    let expected = hgl_ai_proto::build::ChangeSlot::of("demo", 7, head);
     assert!(
-        held[0]
-            .change_slots
-            .contains(&hgl_ai_proto::build::ChangeSlot::of("demo", 7, head)),
+        r.lane.record().change_slots.contains(&expected),
+        "the lane kept the warm slot after the cold build"
+    );
+    // Job receipts and heartbeats run independently (hgl-ai#1993): wait for a fresh
+    // post-receipt advertisement on `HGL_HOSTS/builder.lab1` so neither an unadvertised
+    // startup nor a stale pre-cold record can be observed.
+    let key = hgl_ai_proto::build::builder_key("lab1");
+    let client = async_nats::ConnectOptions::with_token(r._nats.token().to_string())
+        .connect(r._nats.url())
+        .await
+        .unwrap();
+    let kv = async_nats::jetstream::new(client)
+        .get_key_value(hgl_ai_proto::KV_HOSTS)
+        .await
+        .unwrap();
+    let after_cold_rev = kv.entry(&key).await.unwrap().map_or(0, |e| e.revision);
+    let mut fresh = KeyWatch(
+        kv.watch_from_revision(&key, after_cold_rev + 1)
+            .await
+            .unwrap(),
+    );
+    let advertised = fresh
+        .until("builder lab1 did not advertise after the cold build", |v| {
+            serde_json::from_slice::<BuilderRecord>(v).ok()
+        })
+        .await;
+    assert_eq!(advertised.label, "lab1");
+    assert!(
+        advertised.change_slots.contains(&expected),
+        "the cold build preserved the warm slot"
+    );
+    let held = r.bus.builders().await.unwrap();
+    let listed = held
+        .iter()
+        .find(|b| b.label == "lab1")
+        .expect("lab1 is listed after its post-cold advertisement");
+    assert!(
+        listed.change_slots.contains(&expected),
         "the cold build preserved the warm slot"
     );
 }

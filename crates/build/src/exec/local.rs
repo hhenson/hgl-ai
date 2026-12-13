@@ -2071,10 +2071,17 @@ mod tests {
         for job in [older.join("old"), current.join("a"), current.join("b")] {
             read_only_tree(&job);
         }
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
         // Outside a job directory nothing is changed: these two cannot be unlinked.
         mode(&current, 0o555);
+        let restore = RestoreMode(current.clone());
         let err = local.clean_all(&Default::default()).unwrap_err();
-        mode(&current, 0o755);
+        drop(restore);
         let HostError::Failed(why) = err else {
             panic!("{err:?}")
         };
@@ -2092,6 +2099,72 @@ mod tests {
         );
         local.clean_all(&Default::default()).unwrap();
         assert_eq!(std::fs::read_dir(&current).unwrap().count(), 0);
+    }
+
+    /// hgl-ai#1991: a read-only `two-uid-test/storage/overlay/layer` (`chmod 555`) left
+    /// inside a job's temp dir does not pin either `Local::cleanup` or `Local::clean_all`,
+    /// and a symlink to a read-only directory outside is never followed.
+    #[test]
+    fn cleanup_and_clean_all_remove_read_only_two_uid_layer() {
+        use std::os::unix::fs::PermissionsExt as _;
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let fixture = tempfile::tempdir().unwrap();
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "yes").unwrap();
+        mode(&outside, 0o555);
+        let _restore_outside = RestoreMode(outside.clone());
+
+        let plant = |job: &Path| {
+            let layer = job.join("tmp/.tmp-two-uid/two-uid-test/storage/overlay/layer");
+            std::fs::create_dir_all(&layer).unwrap();
+            std::fs::write(layer.join("file"), "").unwrap();
+            std::os::unix::fs::symlink(&outside, layer.join("link")).unwrap();
+            mode(&layer, 0o555);
+        };
+
+        let root = fixture.path().join("builder");
+        write_generation(&root, 10).unwrap();
+        let local = Local::new(root.clone(), BTreeMap::new(), Git::default())
+            .recorded_with(Method::Rlimit)
+            .unwrap();
+
+        let leftover_gen = root.join("jobs.9");
+        let leftover_job = leftover_gen.join("20261213-030704-cb394b");
+        plant(&leftover_job);
+        local.clean_all(&Default::default()).unwrap();
+        assert!(!leftover_job.exists());
+        assert!(!leftover_gen.exists());
+
+        let active_job = local.jobs_dir().join("20261213-030705-aaaaaa");
+        let ws = Workspace {
+            build: active_job.join("build").display().to_string(),
+            src: active_job.join("src").display().to_string(),
+            tmp: active_job.join("tmp").display().to_string(),
+            job: Some(active_job.display().to_string()),
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        plant(&active_job);
+        local.cleanup(&ws).unwrap();
+        assert!(!active_job.exists());
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("kept")).unwrap(),
+            "yes"
+        );
     }
 
     /// r25 on #1851: an entry gone during the walk leaves the rest of the directory.
