@@ -252,7 +252,7 @@ async fn serve(cfg: &Config, c: &Plain, store: &Store<'_>, journal: &mut Journal
                 put(
                     c,
                     &format!("{}.result.{id}", record(label)),
-                    &journal.results[id],
+                    journal.report(id),
                 )
                 .await?;
             }

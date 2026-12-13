@@ -105,6 +105,8 @@ pub(super) struct Journal {
     change: Option<Change>,
     restart: Option<Restart>,
     pub results: BTreeMap<String, Outcome>,
+    #[serde(default)]
+    refusals: BTreeMap<String, Outcome>,
     pub dirty: BTreeSet<String>,
 }
 
@@ -128,6 +130,20 @@ impl Journal {
         }
     }
 
+    // Both kinds of report use the same hub key. Unverified input must never
+    // overwrite an authenticated result or enter the replay check.
+    pub fn report(&self, id: &str) -> &Outcome {
+        self.results.get(id).unwrap_or_else(|| &self.refusals[id])
+    }
+
+    fn refuse(&mut self, id: &str, why: &str) {
+        if self.results.contains_key(id) {
+            return;
+        }
+        self.refusals.entry(id.into()).or_default().state = why.into();
+        self.dirty.insert(id.into());
+    }
+
     pub fn malformed(&mut self, payload: &[u8]) {
         // Even an unwrapped unsigned order should have a refusal under its ID.
         if let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload)
@@ -137,9 +153,8 @@ impl Journal {
                 .get("id")
                 .and_then(|v| v.as_str())
             && valid_id(id)
-            && !self.results.contains_key(id)
         {
-            self.set(id, "malformed or unsigned order");
+            self.refuse(id, "malformed or unsigned order");
         }
     }
 
@@ -156,11 +171,6 @@ impl Journal {
         if !valid_id(id) {
             return None;
         }
-        if let Some(outcome) = self.results.get_mut(id) {
-            outcome.repeated = true;
-            self.dirty.insert(id.clone());
-            return None;
-        }
         let signer = match order.verify(label, subject, keys) {
             Ok(authority) => {
                 let list = match authority {
@@ -170,14 +180,27 @@ impl Journal {
                 format!("{list}/{}", order.signer)
             }
             Err(why) => {
-                self.set(id, why);
+                self.refuse(id, why);
                 return None;
             }
         };
+        // Older journals also stored refusals in results, without a signer.
+        if let Some(outcome) = self.results.get_mut(id)
+            && outcome.signer.is_some()
+        {
+            outcome.repeated = true;
+            self.dirty.insert(id.clone());
+            return None;
+        }
+        self.results.insert(
+            id.clone(),
+            Outcome {
+                signer: Some(signer),
+                operation: Some(order.order.operation.clone()),
+                ..Outcome::default()
+            },
+        );
         self.set(id, "applying");
-        let result = self.results.get_mut(id).unwrap();
-        result.signer = Some(signer);
-        result.operation = Some(order.order.operation.clone());
         match self.plan(id, &order.order.operation, status, now) {
             Ok(action) => Some(action),
             Err(why) => {

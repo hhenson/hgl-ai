@@ -311,6 +311,62 @@ fn refused_orders_have_results_and_no_helper_action() {
 }
 
 #[test]
+fn refusals_do_not_reserve_ids_or_mark_authenticated_orders_repeated() {
+    let (installer, operator, keys) = keys();
+    let s = initial();
+    let mut bad = signed("install", restart(22, 1000), &operator);
+    bad.order.operation = restart(22, 999);
+    let mut j = Journal::default();
+    assert_eq!(take(&mut j, bad.clone(), &keys, &s, 1000), None);
+    j.malformed(br#"{"order":{"id":"restart"}}"#);
+    assert!(j.dirty.contains("install") && j.dirty.contains("restart"));
+    j.dirty.clear();
+
+    let mut j: Journal = serde_json::from_slice(&serde_json::to_vec(&j).unwrap()).unwrap();
+    assert!(j.results.is_empty());
+    assert_eq!(j.report("install").state, "bad signature");
+    assert_eq!(j.report("restart").state, "malformed or unsigned order");
+    let install = signed("install", install(), &installer);
+    let restart = signed("restart", restart(22, 1000), &operator);
+    assert_eq!(
+        take(&mut j, install.clone(), &keys, &s, 1000),
+        Some(Action::Install(NEW.into()))
+    );
+    assert_eq!(
+        take(&mut j, restart, &keys, &s, 1000),
+        Some(Action::Restart(Service::Builder, 22))
+    );
+    assert!(j.dirty.contains("install") && j.dirty.contains("restart"));
+    j.dirty.clear();
+    assert_eq!(take(&mut j, bad, &keys, &s, 1000), None);
+    j.malformed(br#"{"id":"restart"}"#);
+    assert!(j.dirty.is_empty());
+    for id in ["install", "restart"] {
+        assert_eq!(j.report(id).state, "applying");
+        assert!(!j.report(id).repeated);
+    }
+    assert_eq!(take(&mut j, install, &keys, &s, 1000), None);
+    assert!(j.results["install"].repeated);
+}
+
+#[test]
+fn unsigned_results_in_an_older_journal_do_not_consume_ids() {
+    let (installer, _, keys) = keys();
+    let mut j = Journal::default();
+    j.malformed(br#"{"id":"old"}"#);
+    let mut old = serde_json::to_value(&j).unwrap();
+    old["results"] = old.as_object_mut().unwrap().remove("refusals").unwrap();
+    old["results"]["old"]["repeated"] = true.into();
+    let mut restored: Journal = serde_json::from_value(old).unwrap();
+    let order = signed("old", install(), &installer);
+    assert_eq!(
+        take(&mut restored, order, &keys, &initial(), 1000),
+        Some(Action::Install(NEW.into()))
+    );
+    assert!(!restored.report("old").repeated);
+}
+
+#[test]
 fn signing_lists_are_disjoint_and_named_by_verb() {
     let (installer, operator, mut keys) = keys();
     let wire = serde_json::json!({
