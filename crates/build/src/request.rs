@@ -381,8 +381,13 @@ pub async fn send_recorded(
 
 /// The build envelope, also kept by the train until it has been published.
 pub fn note(sender: Seat, b: &BuilderRecord, job: &BuildJob) -> Result<Note, StoreError> {
+    note_to(sender, b.inbox.clone(), job)
+}
+
+/// Reconstruct a recorded request even after the builder's heartbeat expires.
+pub fn note_to(sender: Seat, inbox: Seat, job: &BuildJob) -> Result<Note, StoreError> {
     let body = serde_json::to_string(job).map_err(|e| StoreError::Other(e.to_string()))?;
-    let mut n = Note::new(sender, b.inbox.clone(), Kind::Build, body);
+    let mut n = Note::new(sender, inbox, Kind::Build, body);
     n.repo = Some(job.repo.clone());
     n.head = Some(job.head.clone());
     n.base = job.base.clone();

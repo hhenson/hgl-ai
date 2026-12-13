@@ -737,7 +737,7 @@ impl Bus {
         expected: Option<NoteFence<'_>>,
         origin: Option<(&Seat, &str)>,
     ) -> Result<SendReceipt> {
-        self.publish_tracked(note, msg_id, expected, origin)
+        self.publish_tracked(note, note.subject(), msg_id, expected, origin)
             .await
             .map_err(NoteSendError::into_error)
     }
@@ -747,18 +747,28 @@ impl Bus {
         &self,
         note: &Note,
     ) -> std::result::Result<SendReceipt, NoteSendError> {
-        self.publish_tracked(note, &note.msg_id(), None, None).await
+        self.publish_tracked(note, note.subject(), &note.msg_id(), None, None)
+            .await
+    }
+
+    /// Publish a terminal receipt under the builder role's grant. Never fall
+    /// back to an ordinary subject if that grant is missing.
+    pub async fn send_builder_receipt(&self, note: &Note, msg_id: &str) -> Result<SendReceipt> {
+        hgl_ai_proto::build::validate_protected_builder_receipt(note).map_err(BusError::Nats)?;
+        self.publish_tracked(note, note.recipient.builder_subject(), msg_id, None, None)
+            .await
+            .map_err(NoteSendError::into_error)
     }
 
     async fn publish_tracked(
         &self,
         note: &Note,
+        subject: String,
         msg_id: &str,
         expected: Option<NoteFence<'_>>,
         origin: Option<(&Seat, &str)>,
     ) -> std::result::Result<SendReceipt, NoteSendError> {
         let payload = encode_note(note)?;
-        let subject = note.subject();
         let mut publish = Publish::build().message_id(msg_id);
         if let Some(key) = &self.note_signer {
             publish = publish.header(

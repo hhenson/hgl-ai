@@ -31,7 +31,7 @@ no GitHub or git library.
 | `roles` | Task and prompt preparation, turn completion, worktree checks and cleanup, controller-inbox screen, and pre-check worker. | `bridge`, `tree`, `seats`, `watchers`, `proto`, `config`, `bus`, `seatbelt`, `usage` |
 | `install` | Hub and client installers, user services, `nats-server` provisioning, skill installation, agent launch. | `config`, `bus`, `forge` |
 | `forge` | Forge port (`Forge`, `ForgeWrite`, release-back ports), shared HTTP and paging layer (`http`), GitHub and Forgejo providers, `gh` runner (`exec`), request ledger (`meter`), landing guard (`guard`), shared `Settings` and `Error`. | `proto`, `config`, `bus`, `usage` |
-| `release` | Release watch, release-back promotion and version publication, bump planning and execution, Homebrew formula rendering and verification. | `proto`, `config`, `bus`, `forge`, `owner` |
+| `release` | Release watch, release-back promotion and version publication, bump planning and execution, Homebrew formula rendering and verification. | `proto`, `config`, `bus`, `forge`, `build`, `owner` |
 | `gh` | Coordinator service, merge gate, landing, pin sync; `backlog` and `HGL_METRICS`. Landing and release watch hold the hub lease `HGL_LOCKS/lock.land.<repo>`, so they exclude each other across hosts. | `proto`, `config`, `bus`, `forge`, `release`, `build`, `owner` |
 | `owner` | Owner channel: thread records, events, the console's fold, status reports, `decisions.log`. | `proto`, `bus` |
 | `notify` | Owner notifications: ntfy, Slack webhook, SMTP; first channel that accepts. | `config` |
@@ -540,8 +540,11 @@ configuration revision, PR head and publication progress under
 `HGL_BUILD/bump.<repo>`. The authenticated fleet account pushes the branch and opens
 the version PR. The owner requests bot review and the lander supplies the
 code-owner approval. The ordinary landing gate checks the exact version edits
-and file modes against main before granting tier 1. A verified landing and
-the owner's authenticated GitHub login authorise a create-only tag push.
+and file modes against main before granting tier 1. A direct bump also requires
+full Linux and macOS builds of the landed version commit before the owner's
+create-only tag push. Rerun `gh bump` to resume pending builds. Each push
+attempt checks both protected receipts against the active recipe revision
+and its complete platform step lists.
 
 For tag-triggered releases, the monitor checks each named workflow on the tag
 and merge SHA. The GitHub release target verifies uploaded asset and sidecar
@@ -3360,8 +3363,10 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   no such run 30 min after the push, was skipped or failed ends the attempt as failed:
   `main` is not moved, one alert is raised, and the fix lands on the fork. After 3
   failed attempts in a day the repository's releases hold for the controller.
-  Publishing workflows listen to tags only, so a candidate publishes nothing. Hosted
-  checks thus gate a release; builders gate each pull request (FORGE-5).
+  Publishing workflows listen to tags only, so a candidate publishes nothing.
+  Once the fork holds R, request full Linux and macOS builds of R alongside
+  hosted checks. Both must pass the same receipt checks as a direct bump (§8)
+  before each attempt to update public `main`, including after a restart.
 - **FORGE-10 — GitHub's refs are closed** (*proposed*; the identity is *agreed*,
   §12.10 E: a GitHub App). On a repository that is released back, nothing is merged on
   GitHub. A repository the GitHub provider serves (the tap, FORGE-12) lands on GitHub

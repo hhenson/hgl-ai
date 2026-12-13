@@ -398,9 +398,116 @@ async fn owner_release_recovers_lost_replies_without_duplicate_refs_pr_tag_tap_o
     // The asynchronous landing gate normally lives in its own process.
     Box::pin(recover()).await;
 }
+
+// The isolated hub carries real build requests and protected receipts.
+// Script only the two builders' work.
+async fn release_builds(
+    bus: &hgl_ai_bus::Bus,
+    worker: &hgl_ai_bus::Bus,
+    bump: impl AsyncFn() -> Result<bump::Outcome>,
+) {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{
+        BuildJob, BuildStatus, BuilderRecord, ReceiptGeneration, StepStatus, StepSummary,
+    };
+    let (_, rev) = store::recipe_put(
+        bus,
+        "repo = 'tool'\n[[step]]\nname = 'suite'\nrun = 'true'\n",
+        None,
+    )
+    .await
+    .unwrap();
+    let mut builders = Vec::new();
+    for platform in ["linux", "macos"] {
+        let builder: BuilderRecord = serde_json::from_value(json!({
+            "label":platform, "inbox":format!("builder-{platform}"), "platform":platform,
+            "executor":"local","reachable":true,"state":"active","slots":1,"busy":0,
+            "updated_at":"20261213T080000Z"
+        }))
+        .unwrap();
+        bus.builder_put(&builder).await.unwrap();
+        builders.push(builder);
+    }
+    let pending = async || {
+        let error = bump().await.unwrap_err();
+        assert!(error.to_string().contains("waiting for"), "{error}");
+        let entry = bus.build_get("bump.tool").await.unwrap().unwrap();
+        let r: Value = serde_json::from_slice(&entry.value).unwrap();
+        assert_eq!(r["tag_intent"], false);
+    };
+    pending().await;
+    let mut deliveries = Vec::new();
+    for builder in &builders {
+        let (notes, _) = bus
+            .read_page(std::slice::from_ref(&builder.inbox), 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1);
+        let note = &notes[0];
+        let job: BuildJob = serde_json::from_str(&note.note.body).unwrap();
+        job.check(&note.note).unwrap();
+        assert!(job.is_release() && job.steps.is_none() && job.verdict.is_none());
+        assert_eq!(job.head, MERGE);
+        assert_eq!(job.recipe_rev, Some(rev));
+        let mut s = request::queued(&job, builder);
+        s.status = BuildStatus::Pass;
+        s.checkout_sha = s.head.clone();
+        s.tree = Some(TREE.into());
+        s.recipe_rev = job.recipe_rev;
+        s.ended_at = Some(s.started_at.clone());
+        let mut step = StepSummary::new("suite", StepStatus::Pass);
+        step.index = Some(1);
+        step.exit = Some(0);
+        s.steps.push(step);
+        s.total_steps = Some(1);
+        store::run_put(bus, &s).await.unwrap();
+        store::send_receipt(bus, &builder.inbox, &job.reply_to, &s, 0)
+            .await
+            .unwrap();
+        deliveries.push((job, s, note.seq));
+    }
+    assert_ne!(deliveries[0].0.id, deliveries[1].0.id);
+    for (builder, (job, s, seq)) in builders.iter().zip(deliveries) {
+        // A mutable run and an ordinary receipt, even alongside one protected
+        // pass, must leave the tag untouched.
+        pending().await;
+        store::publish_job_receipt(worker, &builder.inbox, &job.reply_to, &s, &job, seq)
+            .await
+            .unwrap();
+        let key = ReceiptGeneration::Delivery(seq).message_id(&job.reply_to);
+        assert!(
+            bus.retained_note_on(&job.reply_to.builder_subject(), seq, &key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let (notes, _) = bus
+            .read_page(std::slice::from_ref(&builder.inbox), 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(notes.len(), 1, "resume repeated a build request");
+    }
+}
+
 async fn recover() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
+    use hgl_ai_install::{
+        nats::Auth,
+        users::{Registry, Role},
+    };
+    let mut users = Registry::default();
+    let admin = users.issue("admin", Role::Admin, false).unwrap();
+    let builder = users.issue("builder", Role::Builder, false).unwrap();
+    let Some(h) = super::super::hub_with_auth(&Auth::Users(&users)) else {
+        return;
+    };
+    let connect = async |cred: &str| {
+        hgl_ai_bus::Bus::connect_with(&h.url, hgl_ai_bus::parse_credential(cred).unwrap())
+            .await
+            .unwrap()
+    };
+    let b = connect(&admin).await;
+    b.provision().await.unwrap();
+    let worker = connect(&builder).await;
     let rev = super::import_config(&b, "tool", CONFIG)
         .await
         .unwrap()
@@ -420,7 +527,7 @@ async fn recover() {
         assert!(b.build_get("bump.tool").await.unwrap().is_none());
     }
     for msg in ["creating bump branch", "opening bump PR"] {
-        let client = bus(&h).await;
+        let client = connect(&admin).await;
         let error = run_bump(
             &gh,
             &fleet,
@@ -472,7 +579,7 @@ async fn recover() {
 
     let acquired = tokio::sync::Notify::new();
     let resume = tokio::sync::Notify::new();
-    let other = bus(&h).await;
+    let other = connect(&admin).await;
     let winner = run_bump(
         &gh,
         &fleet,
@@ -555,7 +662,7 @@ async fn recover() {
         s
     };
     for _ in 0..2 {
-        let client = bus(&h).await;
+        let client = connect(&admin).await;
         let outcome = run_bump(
             &gh,
             &fleet,
@@ -586,6 +693,11 @@ async fn recover() {
             "M is recorded for FORGE-17 and the version stays open"
         );
     }
+    Box::pin(release_builds(&b, &worker, async || {
+        run_bump(&gh, &fleet, &s, &b, options(&config, rev), never_land).await
+    }))
+    .await;
+    assert_eq!(gh.0.lock().unwrap().pushes, 0);
     // Pause a real import after its successful confirmation. Give the
     // successor the lease and run it through the last revision check.
     let confirmed = Notify::new();
@@ -682,7 +794,7 @@ async fn recover() {
         r.fail_workflow = false;
         r.wrong_formula = true;
     }
-    let client = bus(&h).await;
+    let client = connect(&admin).await;
     let error = run_bump(&gh, &fleet, &s, &client, retry(), never_land)
         .await
         .unwrap_err()
@@ -716,7 +828,7 @@ async fn recover() {
         .build_update("bump.tool", &before.value, history.last().unwrap().revision)
         .await
         .unwrap();
-    let restarted = bus(&h).await;
+    let restarted = connect(&admin).await;
     // A verified report survives another import and loss of the pinned file.
     super::import_config(&restarted, "tool", &changed)
         .await
