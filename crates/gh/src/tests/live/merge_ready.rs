@@ -422,19 +422,10 @@ async fn github_merge_review_replay_keeps_the_bot_thread_link() {
     let prior_reviewer = std::slice::from_ref(&reviewer);
     let ready = |sender, head: &str| ready(&settings, sender, head);
     let main_ref = json!({"object":{"sha":main}}).to_string();
-    let commit = |start: FakeGh, head: &str, first_parent: &str, second_parent: &str| {
-        start.on(
-            "git/commits/",
-            &json!({"sha": head, "parents": [{"sha": first_parent}, {"sha": second_parent}]})
-                .to_string(),
-        )
-    };
     let gh = |head: &str, first_parent: &str| {
-        commit(
-            FakeGh::default().on("git/ref/heads/main", &main_ref),
-            head,
-            first_parent,
-            &main,
+        FakeGh::default().on("git/ref/heads/main", &main_ref).on(
+            "git/commits/",
+            &json!({"sha": head, "parents": [{"sha": first_parent}, {"sha": main}]}).to_string(),
         )
     };
     let mirror = |head: &str, author: &str| {
@@ -568,6 +559,7 @@ async fn trial_e_defers_and_skips_merge_only_review_until_proof_or_build_fails()
         let bus = self::bus(hub).await;
         let mut s = settings();
         s.repos = vec!["alpha".into()];
+        s.review_bot = "testbot".into();
         let reviewer = Seat::new("r1").unwrap();
         s.review_pools.insert(
             "alpha".into(),
@@ -860,4 +852,622 @@ async fn trial_e_defers_and_skips_merge_only_review_until_proof_or_build_fails()
             "broken proof on newer main must ask review once: {reviews:?}"
         );
     }
+}
+
+/// PR #1957 round 1 follow-ups (r23): stale `MergeReviewCarried` / proof loss after normal pass
+/// (finding 1), Trial E independent of `merge_chain` and `prior_clean` (finding 2), missing /
+/// unschedulable verdicts (`train = false, at_ready = false`, absent recipe; finding 3), and bot
+/// P0/P1 threads on a proof ancestor (finding 5).
+#[tokio::test]
+async fn trial_e_routing_followups_from_round_1_review() {
+    use crate::testutil::forgejo::git::Repos;
+
+    let original: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+    let build_env = async |hub: &Hub, with_recipe: bool, at_ready: bool| {
+        let repos = std::sync::Arc::new(Repos::new());
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(repos.work.join("code"), &original).unwrap();
+        git(&repos.work, &["add", "code"]);
+        git(&repos.work, &["commit", "-qm", "code"]);
+        let base = git(&repos.work, &["rev-parse", "HEAD"]);
+
+        git(&repos.work, &["checkout", "-qb", "pr-e", &base]);
+        std::fs::write(repos.work.join("code"), original.replace("line 10", "pr")).unwrap();
+        git(&repos.work, &["commit", "-qam", "pr"]);
+        let reviewed = git(&repos.work, &["rev-parse", "HEAD"]);
+
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(repos.work.join("code"), original.replace("line 30", "main")).unwrap();
+        git(&repos.work, &["commit", "-qam", "main"]);
+        let main = git(&repos.work, &["rev-parse", "HEAD"]);
+
+        git(&repos.work, &["switch", "pr-e"]);
+        git(&repos.work, &["merge", "--no-edit", "main"]);
+        let head = git(&repos.work, &["rev-parse", "HEAD"]);
+        let tree = git(&repos.work, &["rev-parse", &format!("{head}^{{tree}}")]);
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                "-f",
+                repos.forge.to_str().unwrap(),
+                "main:refs/heads/main",
+                &format!("{head}:refs/pull/7/head"),
+            ],
+        );
+        let http = super::git_http::GitHttp::start(repos.forge.clone()).await;
+
+        let bus = self::bus(hub).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.review_bot = "testbot".into();
+        let r1 = Seat::new("r1").unwrap();
+        let r2 = Seat::new("r2").unwrap();
+        s.review_pools.insert(
+            "alpha".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![r1.clone(), r2.clone()],
+                ..Default::default()
+            },
+        );
+        {
+            let gate = s.gates.entry("alpha".into()).or_default();
+            gate.train = false;
+            gate.at_ready = at_ready;
+            gate.verdicts = vec!["linux".into()];
+            gate.carry_same_patch = true;
+        }
+        register_pr_author(&bus, "alpha").await;
+        crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+            .await
+            .unwrap();
+        bus.host_put(&HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
+            host: "test".into(),
+            seats: vec![
+                SeatRecord {
+                    profile: None,
+                    seat: r1.clone(),
+                    role: Role::Reviewer,
+                    runtime: Runtime::Agy,
+                    family: Family::Claude,
+                    model: "claude-test".into(),
+                    effort: None,
+                    turn: None,
+                    held: None,
+                    activity: None,
+                },
+                SeatRecord {
+                    profile: None,
+                    seat: r2.clone(),
+                    role: Role::Reviewer,
+                    runtime: Runtime::Agy,
+                    family: Family::Gemini,
+                    model: "gemini-test".into(),
+                    effort: None,
+                    turn: None,
+                    held: None,
+                    activity: None,
+                },
+            ],
+            memcap_gb: 64,
+            work_root_free_gb: 200,
+            min_free_gb: None,
+            free_measured: false,
+            updated_at: utc_now_stamp(),
+            bridge: None,
+            accounts_capable: false,
+            seat_builds: None,
+        })
+        .await
+        .unwrap();
+        let review = Note::new(s.controller.clone(), r1.clone(), Kind::Review, "Review");
+        bus.send(&on_pr(review, &reviewed)).await.unwrap();
+        let receipt = Note::new(
+            r1.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            fixture("receipt.json").replace(HEAD, &reviewed),
+        );
+        bus.send(&on_pr(receipt, &reviewed)).await.unwrap();
+
+        let rev = if with_recipe {
+            Some(
+                hgl_ai_build::store::recipe_put(&bus, &GATE_RECIPE.replace("demo", "alpha"), None)
+                    .await
+                    .unwrap()
+                    .1,
+            )
+        } else {
+            None
+        };
+        let mut fx = super::forgejo::gate(&s, "alpha");
+        fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url = http.url.clone();
+        let s = fx.s.clone();
+        fx.api.set(|r| {
+            r.local = Some(repos.clone());
+            r.main = main.clone();
+            let pr = r.pull(7, &head);
+            pr.branch = Some("codex/980-format-patterns".into());
+            pr.base = Some(main.clone());
+            pr.files = vec![
+                json!({"filename": "code", "status": "changed", "additions": 1, "deletions": 1}),
+            ];
+            r.issue(7).comments.clear();
+            r.issue(7).comments.push(json!({
+                "id": 7,
+                "body": ready(&s, "w1", &head).body,
+                "user": {"login": s.note_authors[0]},
+                "created_at": "2026-11-30T18:00:00Z"
+            }));
+            r.set_labels(980, &[]);
+        });
+        let seq = bus.send(&ready(&s, "w1", &head)).await.unwrap().seq;
+        (
+            bus, fx, s, repos, http, r1, r2, reviewed, main, head, tree, rev, seq,
+        )
+    };
+
+    // 1a. Stale MergeReviewCarried in outbox after restart when main moved & broke proof.
+    Box::pin(async {
+        for with_head_main in [true, false] {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, repos, _http, r1, _r2, _reviewed, main, head, _tree, _rev, seq) =
+            build_env(&hub, true, true).await;
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(
+            repos.work.join("code"),
+            original
+                .replace("line 30", "main")
+                .replace("line 12", "context-break"),
+        )
+        .unwrap();
+        git(&repos.work, &["commit", "-qam", "break-proof"]);
+        let newer_main = git(&repos.work, &["rev-parse", "HEAD"]);
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                "-f",
+                repos.forge.to_str().unwrap(),
+                "main:refs/heads/main",
+            ],
+        );
+        fx.api.set(|r| {
+            r.main = newer_main.clone();
+        });
+        let saved_action = if with_head_main {
+            json!({"MergeReviewCarried": {"pr": 7, "head": head, "main": main}})
+        } else {
+            json!({"MergeReviewCarried": {"pr": 7}})
+        };
+        let mut checkpoint = json!({
+            "after": seq - 1,
+            "digest": [],
+            "outbox": {
+                "seq": seq,
+                "action": saved_action,
+                "line": null
+            }
+        });
+        if !with_head_main {
+            checkpoint["outbox"]["action"] = saved_action;
+        }
+        bus.state_put("coord.routing", &checkpoint.to_string())
+            .await
+            .unwrap();
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert_ne!(
+            bus.routing_last(seq)
+                .await
+                .unwrap()
+                .map(|e| e.rule)
+                .as_deref(),
+            Some("ready-merge-only-carried"),
+            "stale outbox must not record carried when main broke proof (with_head_main={with_head_main})"
+        );
+        let reviews = bus
+            .read_page(std::slice::from_ref(&r1), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(reviews.len(), 1, "must fall back to asking review once");
+        }
+    })
+    .await;
+
+    // 1b. Normal pass keeps Ready eligible on open head until proof breaks or PR merges.
+    Box::pin(async {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, repos, _http, r1, _r2, _reviewed, main, head, tree, rev, seq) =
+            build_env(&hub, true, true).await;
+        let rev = rev.unwrap();
+        let vkey = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev);
+        bus.state_put(
+            &vkey,
+            &format!("{head} {main} pass b-1 linux-1 r{rev} tree={tree}"),
+        )
+        .await
+        .unwrap();
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert_eq!(
+            bus.routing_last(seq).await.unwrap().unwrap().rule,
+            "ready-merge-only-carried"
+        );
+        assert!(
+            bus.read_page(std::slice::from_ref(&r1), seq, 20)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        let cp = bus.state_get("coord.routing").await.unwrap().unwrap().value;
+        assert!(cp.contains("merge_wait"), "{cp}");
+
+        // Next round on the same open head & main stays parked without asking or duplicating.
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert!(
+            bus.read_page(std::slice::from_ref(&r1), seq, 20)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
+
+        // Now main moves breaking the proof -> reconsider same open head and ask fallback review.
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(
+            repos.work.join("code"),
+            original
+                .replace("line 30", "main")
+                .replace("line 12", "context-break"),
+        )
+        .unwrap();
+        git(&repos.work, &["commit", "-qam", "break-proof"]);
+        let newer_main = git(&repos.work, &["rev-parse", "HEAD"]);
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                "-f",
+                repos.forge.to_str().unwrap(),
+                "main:refs/heads/main",
+            ],
+        );
+        fx.api.set(|r| {
+            r.main = newer_main.clone();
+        });
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        let reviews = bus
+            .read_page(std::slice::from_ref(&r1), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(reviews.len(), 1, "later proof loss must ask review once");
+    })
+    .await;
+
+    // 1c. Normal pass cleans up silently when the PR merges.
+    Box::pin(async {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, _repos, _http, r1, _r2, _reviewed, main, head, tree, rev, seq) =
+            build_env(&hub, true, true).await;
+        let rev = rev.unwrap();
+        let vkey = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev);
+        bus.state_put(
+            &vkey,
+            &format!("{head} {main} pass b-1 linux-1 r{rev} tree={tree}"),
+        )
+        .await
+        .unwrap();
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        let after_carry = bus
+            .read_page(std::slice::from_ref(&s.controller), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(after_carry.len(), 1, "{after_carry:?}");
+        fx.api.set(|r| {
+            r.pulls.get_mut(&7).unwrap().merged = Some("f".repeat(40));
+        });
+        route(&fx, &bus, &[]).await.unwrap();
+        let cp = bus.state_get("coord.routing").await.unwrap().unwrap().value;
+        assert!(!cp.contains("merge_wait"), "{cp}");
+        assert!(
+            bus.read_page(std::slice::from_ref(&r1), seq, 20)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            bus.read_page(std::slice::from_ref(&s.controller), seq, 20)
+                .await
+                .unwrap()
+                .0
+                .len(),
+            1,
+            "merged PR cleanup must send no extra note or forward"
+        );
+    })
+    .await;
+
+    // 2. Non-train harmless advance of main (merge_chain == None) and cleared findings
+    // (`prior_clean == None`) still evaluate Trial E; breaking advance asks full review.
+    Box::pin(async {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, repos, _http, r1, r2, reviewed, _main, head, _tree, rev, seq) =
+            build_env(&hub, true, true).await;
+        let rev = rev.unwrap();
+        // Record findings by r1 after clean, then independent clean by r2 (past.prior_clean == None).
+        let mut findings: hgl_ai_proto::ReviewReceipt =
+            serde_json::from_str(&fixture("receipt.json")).unwrap();
+        findings.repo = "alpha".into();
+        findings.head.clone_from(&reviewed);
+        findings.reviewer = r1.clone();
+        findings.family = Family::Claude;
+        findings.verdict = hgl_ai_proto::Verdict::Findings;
+        let mut fn_note = Note::new(
+            r1.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&findings).unwrap(),
+        );
+        bus.send(&on_pr(fn_note.clone(), &reviewed)).await.unwrap();
+        let r2_req = Note::new(s.controller.clone(), r2.clone(), Kind::Review, "Review 2");
+        bus.send(&on_pr(r2_req, &reviewed)).await.unwrap();
+        let mut clean2 = findings.clone();
+        clean2.reviewer = r2.clone();
+        clean2.family = Family::Gemini;
+        clean2.verdict = hgl_ai_proto::Verdict::Clean;
+        fn_note.sender = r2.clone();
+        fn_note.body = serde_json::to_string(&clean2).unwrap();
+        let setup_seq = bus.send(&on_pr(fn_note, &reviewed)).await.unwrap().seq;
+
+        // Non-train harmless advance of main (`merge_chain` returns None).
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(repos.work.join("other"), "harmless\n").unwrap();
+        git(&repos.work, &["add", "other"]);
+        git(&repos.work, &["commit", "-qm", "harmless"]);
+        let harmless_main = git(&repos.work, &["rev-parse", "HEAD"]);
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                "-f",
+                repos.forge.to_str().unwrap(),
+                "main:refs/heads/main",
+            ],
+        );
+        let new_tree = {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path();
+            git(d, &["clone", "-q", repos.forge.to_str().unwrap(), "."]);
+            git(d, &["merge-tree", "--write-tree", &harmless_main, &head])
+        };
+        fx.api.set(|r| {
+            r.main = harmless_main.clone();
+        });
+
+        // Builds pending on `harmless_main` -> parks with no full review requested.
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        for seat in [&r1, &r2] {
+            assert!(
+                bus.read_page(std::slice::from_ref(seat), setup_seq + 1, 20)
+                    .await
+                    .unwrap()
+                    .0
+                    .is_empty(),
+                "must defer while Trial E holds across harmless main advance & cleared findings"
+            );
+        }
+
+        // Builds pass on `harmless_main` -> carried without full review.
+        let vkey =
+            hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &harmless_main, rev);
+        bus.state_put(
+            &vkey,
+            &format!("{head} {harmless_main} pass b-1 linux-1 r{rev} tree={new_tree}"),
+        )
+        .await
+        .unwrap();
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert_eq!(
+            bus.routing_last(seq).await.unwrap().unwrap().rule,
+            "ready-merge-only-carried"
+        );
+
+        // Next advance of main breaks the proof -> falls back to full review (not parked/carried).
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(
+            repos.work.join("code"),
+            original
+                .replace("line 30", "main")
+                .replace("line 12", "context-break"),
+        )
+        .unwrap();
+        git(&repos.work, &["commit", "-qam", "break-proof"]);
+        let broken_main = git(&repos.work, &["rev-parse", "HEAD"]);
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                "-f",
+                repos.forge.to_str().unwrap(),
+                "main:refs/heads/main",
+            ],
+        );
+        fx.api.set(|r| {
+            r.main = broken_main.clone();
+        });
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        let asked_total: usize = bus
+            .read_page(&[r1.clone(), r2.clone()], setup_seq + 1, 20)
+            .await
+            .unwrap()
+            .0
+            .len();
+        assert_eq!(
+            asked_total, 1,
+            "broken proof on new main must ask full review once"
+        );
+    })
+    .await;
+
+    // 3. Unschedulable landing builds (`train = false, at_ready = false` OR absent recipe)
+    // must never park silently; they ask the merge-only review immediately.
+    Box::pin(async {
+        for (with_recipe, at_ready) in [(true, false), (false, true)] {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, _repos, _http, r1, _r2, _reviewed, main, head, _tree, _rev, seq) =
+            build_env(&hub, with_recipe, at_ready).await;
+        assert!(
+            !fx.run(crate::gate::has_carried_receipt(
+                &fx.gh, &s, &bus, "alpha", 7, &head, &main
+            ))
+            .await
+            .unwrap(),
+            "unschedulable builds must not claim carried receipt (recipe={with_recipe}, at_ready={at_ready})"
+        );
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        let reviews = bus
+            .read_page(std::slice::from_ref(&r1), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            reviews.len(),
+            1,
+            "unschedulable builds must ask merge-only review immediately (recipe={with_recipe}, at_ready={at_ready})"
+        );
+        }
+    })
+    .await;
+
+    // 5. Open bot P0/P1 thread on proof ancestor rejects Trial E carry in routing and surfaces
+    // the blocking thread URL on the fallback review (while P2 does not block).
+    Box::pin(async {
+        let Some(hub) = hub() else { return };
+        let (bus, _fx, mut s, _repos, http, r1, _r2, reviewed, main, head, tree, rev, seq) =
+            build_env(&hub, true, true).await;
+        let rev = rev.unwrap();
+        s.resolved_repos.remove("alpha");
+        s.review_bot = "chatgpt-codex-connector".into();
+        s.clone_url = http.url.clone();
+        let vkey = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev);
+        bus.state_put(
+            &vkey,
+            &format!("{head} {main} pass b-1 linux-1 r{rev} tree={tree}"),
+        )
+        .await
+        .unwrap();
+
+        let thread_json = |priority: &str, id: u64| {
+            json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{
+                "id": format!("PRRT_{id}"),
+                "isResolved": false,
+                "comments": {"nodes": [{
+                    "author": {"login": s.review_bot, "__typename": "Bot"},
+                    "originalCommit": {"oid": reviewed},
+                    "commit": {"oid": head},
+                    "body": format!("![{priority} Badge](badge) Ancestor {priority} finding"),
+                    "url": format!("https://github.com/hhenson/alpha/pull/7#discussion_r{id}")
+                }]}
+            }]}}}}}).to_string()
+        };
+        let gh_with_thread = |priority: &str, id: u64| {
+            FakeGh::default()
+                .on(
+                    "pulls/7/commits",
+                    &json!([{"sha": head, "commit": {"message": "merge"}}]).to_string(),
+                )
+                .on(
+                    "pulls/7",
+                    &json!({
+                        "number": 7, "state": "open", "merged": false, "merge_commit_sha": null,
+                        "mergeable": true, "mergeable_state": "clean", "draft": false,
+                        "head": {"sha": head, "ref": "codex/980-format-patterns", "repo": {"full_name": s.full("alpha")}},
+                        "base": {"ref": "main"}
+                    })
+                    .to_string(),
+                )
+                .on(
+                    "git/ref/heads/main",
+                    &json!({"object": {"sha": main}}).to_string(),
+                )
+                .on(
+                    "issues/7/comments",
+                    &json!([{
+                        "id": 7,
+                        "body": ready(&s, "w1", &head).body,
+                        "user": {"login": s.note_authors[0]},
+                        "created_at": "2026-11-30T18:00:00Z"
+                    }])
+                    .to_string(),
+                )
+                .on(
+                    "issues/980",
+                    &json!({"number": 980, "labels": []}).to_string(),
+                )
+                .on(
+                    &format!("compare/{main}...{head}?per_page=1"),
+                    r#"{"files":[{"filename":"code","status":"modified","additions":1,"deletions":1}]}"#,
+                )
+                .on("compare/", r#"{"ahead_by":0}"#)
+                .on(
+                    &format!("git/commits/{head}"),
+                    &json!({"parents": [{"sha": reviewed}, {"sha": main}]}).to_string(),
+                )
+                .on("reviewThreads", &thread_json(priority, id))
+        };
+
+        // P2 bot thread on ancestor does not block Trial E carry.
+        let p2_gh = gh_with_thread("P2", 9101);
+        assert!(
+            crate::gate::has_carried_receipt(&p2_gh, &s, &bus, "alpha", 7, &head, &main)
+                .await
+                .unwrap()
+        );
+
+        // P1 bot thread on proof ancestor blocks Trial E carry and surfaces thread URL on fallback.
+        let p1_gh = gh_with_thread("P1", 9102);
+        assert!(
+            !crate::gate::has_carried_receipt(&p1_gh, &s, &bus, "alpha", 7, &head, &main)
+                .await
+                .unwrap()
+        );
+        crate::routing::round(&p1_gh, &s, &bus, &infos(&s, &head))
+            .await
+            .unwrap();
+        assert_ne!(
+            bus.routing_last(seq)
+                .await
+                .unwrap()
+                .map(|e| e.rule)
+                .as_deref(),
+            Some("ready-merge-only-carried")
+        );
+        let reviews = bus
+            .read_page(std::slice::from_ref(&r1), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            reviews.len(),
+            1,
+            "blocking ancestor bot thread must ask review"
+        );
+        assert!(
+            reviews[0].note.body.contains("#discussion_r9102"),
+            "blocking bot thread URL must be surfaced: {}",
+            reviews[0].note.body
+        );
+    })
+    .await;
 }

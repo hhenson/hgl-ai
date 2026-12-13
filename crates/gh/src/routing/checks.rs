@@ -539,6 +539,7 @@ impl<G: Gh> Job<'_, G> {
         evaluator: &impl Judgement,
         digest: &mut Option<String>,
         merge_wait: &mut BTreeMap<u64, (String, u64)>,
+        merge_carried: &mut BTreeSet<u64>,
     ) -> Result<bool> {
         let Self {
             gh,
@@ -829,13 +830,15 @@ impl<G: Gh> Job<'_, G> {
             merge_wait.insert(seq, (planned_repo.clone(), pr));
             return Ok(true);
         }
-        if let Action::MergeReviewCarried { pr: planned } = &action {
+        if let Action::MergeReviewCarried { pr: planned, .. } = &action {
             if *planned != pr {
                 return self
                     .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
                     .await;
             }
             *digest = Some(record_merge_review_carried(bus, lease, s, item, repo, pr, head).await?);
+            merge_wait.insert(seq, (repo.to_owned(), pr));
+            merge_carried.insert(seq);
             return Ok(true);
         }
         if let Action::MergeReview { pr: planned, .. } = &action {
@@ -877,11 +880,27 @@ impl<G: Gh> Job<'_, G> {
                 ExecOutcome::Done(line, _) => *digest = line,
                 ExecOutcome::MergeWait(wait_repo, wait_pr) => {
                     merge_wait.insert(seq, (wait_repo, wait_pr));
+                    merge_carried.remove(&seq);
+                }
+                ExecOutcome::MergeCarried(wait_repo, wait_pr, line) => {
+                    *digest = Some(line);
+                    merge_wait.insert(seq, (wait_repo, wait_pr));
+                    merge_carried.insert(seq);
                 }
             }
             return Ok(true);
         }
-        if !matches!(action, Action::Review { pr: planned, .. } if planned == pr) {
+        let Action::Review {
+            pr: planned,
+            blocking_threads,
+            ..
+        } = &action
+        else {
+            return self
+                .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
+                .await;
+        };
+        if *planned != pr {
             return self
                 .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
                 .await;
@@ -891,6 +910,7 @@ impl<G: Gh> Job<'_, G> {
         note.body.push_str(judgement_note.unwrap_or_default());
         state.append_review_details(&mut note.body);
         add_bot_threads(gh, s, &mut note).await?;
+        append_blocking_bot_threads(s, &mut note, blocking_threads);
         observation.expect_note(&note);
         ledger::save(bus, lease, &s.full(repo), &observation).await?;
         book.pending_route = Some(Routed {
@@ -1196,7 +1216,13 @@ pub(super) async fn drain(
             };
             let mut line = None;
             match job
-                .advance(infos, judgement, &mut line, &mut c.merge_wait)
+                .advance(
+                    infos,
+                    judgement,
+                    &mut line,
+                    &mut c.merge_wait,
+                    &mut c.merge_carried,
+                )
                 .await
             {
                 Ok(true) => (),

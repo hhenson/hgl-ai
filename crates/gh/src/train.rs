@@ -4439,6 +4439,26 @@ async fn settle_pending(
     .into())
 }
 
+async fn needs_merge_review_before_leave<I: Inspect>(
+    url: &str,
+    token: Option<&str>,
+    car: &Car,
+    ahead: &str,
+    failure: GateFailure,
+    inspector: &I,
+) -> Result<bool> {
+    if !matches!(failure, GateFailure::BuildFailed | GateFailure::BuildNotRun)
+        || car.merge != Some(MergeKind::Author)
+        || car.review_asked.as_deref() == Some(car.head.as_str())
+    {
+        return Ok(false);
+    }
+    Ok(matches!(
+        history::predict_position(url, &car.head, ahead, token).await?,
+        history::Prediction::Contained
+    ) && !inspector.receipt_carries(car, ahead).await?)
+}
+
 /// Advance existing cars from front to back. Returns after a durable action so the
 /// next invocation first reconciles its read-back. It never lands a car.
 #[allow(clippy::too_many_arguments)]
@@ -4681,8 +4701,36 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             break;
         };
         let gate = inspector.inspect(&car, &ahead).await?;
-        // A non-retryable gate failure removes a car before any branch build.
-        if matches!(gate, CarGate::Failed(_)) {
+        // A non-retryable gate failure removes a car before any branch build, after
+        // fulfilling any deferred merge-only review on BuildFailed or BuildNotRun.
+        if let CarGate::Failed(failure) = gate {
+            if Box::pin(needs_merge_review_before_leave(
+                url,
+                gh.git_read_token(),
+                &car,
+                &ahead,
+                failure,
+                inspector,
+            ))
+            .await?
+            {
+                if !dry_run {
+                    Box::pin(request_review(
+                        gh, settings, bus, repo, lock, snapshot, index,
+                    ))
+                    .await?;
+                }
+                lines.push(format!(
+                    "#{}: {} merge-only review",
+                    car.pr,
+                    if dry_run {
+                        "would request"
+                    } else {
+                        "requested"
+                    }
+                ));
+                break;
+            }
             if dry_run {
                 lines.push(format!("#{}: would leave after gate failure", car.pr));
             } else {
@@ -5460,8 +5508,21 @@ async fn step_pass<G: crate::exec::Gh>(
             if index == 0 && verdict == CarGate::Ready {
                 ready_front = Some(car.pr);
             }
-            if matches!(verdict, CarGate::Failed(_)) {
-                lines.push(format!("#{}: would leave after gate failure", car.pr));
+            if let CarGate::Failed(failure) = verdict {
+                if Box::pin(needs_merge_review_before_leave(
+                    url,
+                    gh.git_read_token(),
+                    &car,
+                    base,
+                    failure,
+                    &gate,
+                ))
+                .await?
+                {
+                    lines.push(format!("#{}: would request merge-only review", car.pr));
+                } else {
+                    lines.push(format!("#{}: would leave after gate failure", car.pr));
+                }
                 stopped_at = Some(index);
                 break;
             }

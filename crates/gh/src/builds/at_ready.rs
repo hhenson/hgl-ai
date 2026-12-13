@@ -258,6 +258,27 @@ fn wants(s: &Settings, repo: &str) -> bool {
     s.gate_at_ready(repo) && !s.gate_rules(repo).verdicts.is_empty()
 }
 
+/// Whether `at_ready` can still schedule the exact landing-tree build for `(repo#pr, head)`.
+pub(crate) async fn can_schedule(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<bool> {
+    if !wants(s, repo) {
+        return Ok(false);
+    }
+    let (ledger, _) = load(bus).await?;
+    Ok(match ledger.prs.get(&key(repo, pr)) {
+        Some(entry) if entry.head == head && entry.asked => false,
+        Some(entry) if entry.head == head => {
+            parse_stamp(&entry.at).is_some_and(|t| Utc::now() - t <= KEEP)
+        }
+        _ => true,
+    })
+}
+
 /// What one look is made with.
 struct Look<'a, P> {
     ports: &'a P,

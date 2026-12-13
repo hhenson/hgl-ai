@@ -1427,16 +1427,24 @@ fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
 }
 
 /// How a merge-only head carries its prior independent clean receipt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MergeCarry {
     /// Ordinary carry on `hgl-ai`.
     Ordinary,
-    /// Trial E (`same_patch`) Git proof holds on `main`, and landing-tree builds passed.
+    /// Trial E (`same_patch`) Git proof holds on `main`, no blocking ancestor bot threads,
+    /// and landing-tree builds passed.
     SamePatchPassed,
-    /// Trial E (`same_patch`) Git proof holds on `main`, and landing-tree builds are pending.
+    /// Trial E (`same_patch`) Git proof holds on `main`, no blocking ancestor bot threads,
+    /// and landing-tree builds are pending or schedulable.
     SamePatchPending,
-    /// Does not carry (proof failed, a build failed/not-run, or disabled).
-    Ask,
+    /// Does not carry (proof failed, blocking ancestor bot thread, build failed/not-run/unschedulable, or disabled).
+    Ask { blocking_threads: Vec<String> },
+}
+
+fn carry_ask() -> MergeCarry {
+    MergeCarry::Ask {
+        blocking_threads: Vec::new(),
+    }
 }
 
 /// Whether the current head has an independently reviewed ancestor whose receipt carries.
@@ -1460,7 +1468,7 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     let forge = forge::for_repo(gh, s, repo)?;
     Ok(!matches!(
         merge_carry_status(&forge, s, bus, repo, number, head, ahead, &rules).await?,
-        MergeCarry::Ask
+        MergeCarry::Ask { .. }
     ))
 }
 
@@ -1476,10 +1484,10 @@ pub(crate) async fn same_patch_carry_status<F: Forge>(
 ) -> Result<MergeCarry> {
     let rules = s.gate_rules(repo);
     if !rules.receipt || !rules.carry_same_patch || rules.verdicts.is_empty() {
-        return Ok(MergeCarry::Ask);
+        return Ok(carry_ask());
     }
     let Some(facts) = prepare_carry_facts(forge, s, bus, repo, number, head, main).await? else {
-        return Ok(MergeCarry::Ask);
+        return Ok(carry_ask());
     };
     same_patch_carry_status_with_forge(forge, s, bus, repo, number, head, main, &rules, &facts)
         .await
@@ -1499,11 +1507,11 @@ async fn merge_carry_status<F: Forge>(
     let try_ordinary = repo == RECEIPT_CARRY_REPO;
     let try_same_patch = rules.carry_same_patch && !rules.verdicts.is_empty();
     let Some(facts) = prepare_carry_facts(forge, s, bus, repo, number, head, ahead).await? else {
-        return Ok(MergeCarry::Ask);
+        return Ok(carry_ask());
     };
     let verdicts = carry_verdicts(&facts);
     if verdicts.get(head) == Some(&Verdict::Findings) {
-        return Ok(MergeCarry::Ask);
+        return Ok(carry_ask());
     }
     if try_ordinary
         && carry::from_remote(
@@ -1521,11 +1529,11 @@ async fn merge_carry_status<F: Forge>(
         return Ok(MergeCarry::Ordinary);
     }
     if !try_same_patch {
-        return Ok(MergeCarry::Ask);
+        return Ok(carry_ask());
     }
     let main = forge.main_head(repo).await?;
     if ahead != main {
-        return Ok(MergeCarry::Ask);
+        return Ok(carry_ask());
     }
     same_patch_carry_status_with_forge(forge, s, bus, repo, number, head, &main, rules, &facts)
         .await
@@ -1575,7 +1583,7 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
     if verdicts.get(head) == Some(&Verdict::Findings)
         || !verdicts.values().any(|v| *v == Verdict::Clean)
     {
-        return Ok(MergeCarry::Ask);
+        return Ok(carry_ask());
     }
     let url = if repo == RECEIPT_CARRY_REPO {
         s.receipt_carry_url.clone()
@@ -1592,14 +1600,24 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
     .await;
     let proof = match proof {
         Ok(Some(proof)) => proof,
-        Ok(None) => return Ok(MergeCarry::Ask),
+        Ok(None) => return Ok(carry_ask()),
         Err(error) => {
             tracing::warn!(repo, number, head, %error, "same-patch carry proof failed; asking review");
-            return Ok(MergeCarry::Ask);
+            return Ok(carry_ask());
         }
     };
+    if !s.review_bot.is_empty() {
+        let list = forge.review_threads(repo, number).await?;
+        let threads = unresolved_threads(&list, &s.review_bot);
+        if proof.ancestors.iter().any(|sha| threads.bot_at(sha) != 0) {
+            let commits: Vec<&str> = proof.ancestors.iter().map(String::as_str).collect();
+            let blocking_threads =
+                bot_thread_links(forge, repo, number, &list, &s.review_bot, &commits, true);
+            return Ok(MergeCarry::Ask { blocking_threads });
+        }
+    }
     if skip_local_verdicts_with_forge(forge, repo, main, head, &rules.verdicts_skip_paths).await? {
-        return Ok(MergeCarry::Ask);
+        return Ok(carry_ask());
     }
     let trees = crate::builds::LandingTrees::new(url, forge.git_read_token());
     let mut states = Vec::with_capacity(rules.verdicts.len());
@@ -1617,8 +1635,22 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
         .await?;
         states.push((name.clone(), st));
     }
-    if build_failure(&states, false).is_some() {
-        return Ok(MergeCarry::Ask);
+    if build_failure(&states, false).is_some()
+        || states.len() < rules.verdicts.len()
+        || states
+            .iter()
+            .any(|(_, v)| matches!(v, VerdictState::Missing(Some(_))))
+    {
+        return Ok(carry_ask());
+    }
+    let missing = states
+        .iter()
+        .any(|(_, v)| matches!(v, VerdictState::Missing(None)));
+    if missing
+        && !s.train_allowed(repo)
+        && !crate::builds::at_ready::can_schedule(bus, s, repo, number, head).await?
+    {
+        return Ok(carry_ask());
     }
     if states
         .iter()
@@ -1629,7 +1661,7 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
     Ok(if proof.passed(head, main, &states) {
         MergeCarry::SamePatchPassed
     } else {
-        MergeCarry::Ask
+        carry_ask()
     })
 }
 
@@ -1891,17 +1923,42 @@ pub(crate) async fn advisory_bot_threads<G: Gh>(
     }
     let forge = forge::for_repo(gh, s, repo)?;
     let threads = forge.review_threads(repo, pr).await?;
+    Ok(bot_thread_links(
+        &forge,
+        repo,
+        pr,
+        &threads,
+        &s.review_bot,
+        &[head],
+        false,
+    ))
+}
+
+fn bot_thread_links<F: Forge>(
+    forge: &F,
+    repo: &str,
+    pr: u64,
+    threads: &[ReviewThread],
+    bot_login: &str,
+    commits: &[&str],
+    p0_p1_only: bool,
+) -> Vec<String> {
     let mut links = Vec::new();
     for comment in threads
         .iter()
         .filter(|t| !t.resolved)
         .filter_map(|t| t.first_comment.as_ref())
     {
-        if bot_author(comment, &s.review_bot)
+        let priority_ok = !p0_p1_only
+            || comment.body.lines().next().is_some_and(|title| {
+                title.contains("![P0 Badge](") || title.contains("![P1 Badge](")
+            });
+        if bot_author(comment, bot_login)
+            && priority_ok
             && comment
                 .commit
                 .as_deref()
-                .is_some_and(|sha| sha.eq_ignore_ascii_case(head))
+                .is_some_and(|sha| commits.iter().any(|c| sha.eq_ignore_ascii_case(c)))
         {
             let link = comment
                 .discussion_url
@@ -1912,7 +1969,7 @@ pub(crate) async fn advisory_bot_threads<G: Gh>(
             }
         }
     }
-    Ok(links)
+    links
 }
 
 /// The pull request read through `repo`'s configured forge adapter.
