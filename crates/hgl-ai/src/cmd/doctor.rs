@@ -42,6 +42,8 @@ pub async fn run(
     }
     let mut checks = if podman {
         doctor::podman_checks(&sys)
+    } else if local {
+        Box::pin(doctor::run_local(&sys, &BusHub)).await
     } else if fix {
         Box::pin(doctor::run_fix_with(&sys, &BusHub, Some(&PortFiles::new()))).await
     } else {
@@ -76,21 +78,27 @@ async fn builder_tool_preflight(ctx: &Ctx, local: bool) -> Vec<doctor::Check> {
     let Ok(cfg) = ctx.load_config() else {
         return Vec::new();
     };
-    let bus = if cfg.seats.is_empty()
+    let path = if cfg.seats.is_empty()
         && cfg.server.is_none()
         && let Some(path) = cfg.builder.credential.as_deref()
     {
-        let Ok(path) = hgl_ai_config::expand(path) else {
-            return Vec::new();
-        };
-        let Ok(credential) = hgl_ai_bus::read_credential(&path) else {
-            return Vec::new();
-        };
-        hgl_ai_bus::Bus::connect_configured(&cfg, credential).await
+        hgl_ai_config::expand(path)
     } else {
-        hgl_ai_bus::Bus::connect(&cfg).await
+        cfg.token_file()
     };
-    let Ok(bus) = bus else {
+    let Ok(path) = path else {
+        return Vec::new();
+    };
+    let Ok(credential) = hgl_ai_bus::read_credential(&path) else {
+        return Vec::new();
+    };
+    if credential
+        .as_ref()
+        .is_some_and(hgl_ai_bus::Credential::is_host_management)
+    {
+        return Vec::new();
+    }
+    let Ok(bus) = hgl_ai_bus::Bus::connect_configured(&cfg, credential).await else {
         return Vec::new();
     };
     match hgl_ai_build::preflight::active_tool_gaps(&bus).await {

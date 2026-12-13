@@ -156,6 +156,94 @@ fn unready_start_survives_reboot_and_rolls_back_once_while_other_daemon_drains()
 }
 
 #[test]
+fn failed_replacement_survives_reboot_then_releases_the_next_order() {
+    let (installer, operator, keys) = keys();
+    for interrupted in [false, true] {
+        let mut j = Journal::default();
+        let mut s = initial();
+        let order = signed("r", restart(22, 1000), &operator);
+        let action = take(&mut j, order, &keys, &s, 1000).unwrap();
+        if interrupted {
+            // Crash between recording intent and recording the helper's receipt.
+            s.builder = None;
+        } else {
+            j.called(&action, Ok("SIGTERM".into()));
+            s.builder = Some(Daemon {
+                ready: false,
+                ..daemon(OLD, 33)
+            });
+        }
+        assert_eq!(j.observe(&s, 1010), None);
+        assert!(!j.idle());
+        j.dirty.clear();
+        let mut j: Journal = serde_json::from_slice(&serde_json::to_vec(&j).unwrap()).unwrap();
+        assert_eq!(j.observe(&s, 1200), None);
+        assert_eq!(j.results["r"].state, "replacement readiness failed");
+        assert!(j.idle() && j.dirty.contains("r"));
+        assert_eq!(
+            take(
+                &mut j,
+                signed("next", install(), &installer),
+                &keys,
+                &s,
+                1201
+            ),
+            Some(Action::Install(NEW.into()))
+        );
+    }
+}
+
+#[test]
+fn absence_counts_even_without_a_start_report_but_drain_resets_the_wait() {
+    let (installer, _, keys) = keys();
+    for initially_ready in [false, true] {
+        let mut j = Journal::default();
+        let mut s = initial();
+        let action = take(&mut j, signed("i", install(), &installer), &keys, &s, 0).unwrap();
+        j.called(&action, Ok(String::new()));
+        s.installed = NEW.into();
+        if initially_ready {
+            s.bridge = Some(daemon(NEW, 35));
+            assert_eq!(j.observe(&s, 5), None);
+        }
+        s.bridge = None;
+        assert_eq!(j.observe(&s, 10), None);
+        assert!(j.results["i"].state.contains("bridge absent"));
+        if !initially_ready {
+            s.bridge = initial().bridge;
+            assert_eq!(j.observe(&s, 20), None);
+            assert_eq!(j.observe(&s, 1000), None);
+            assert!(j.results["i"].state.contains("bridge draining"));
+            s.bridge = None;
+            assert_eq!(j.observe(&s, 1010), None);
+        }
+        let mut j: Journal = serde_json::from_slice(&serde_json::to_vec(&j).unwrap()).unwrap();
+        assert_eq!(j.observe(&s, 1300), Some(Action::Rollback(NEW.into())));
+    }
+}
+
+#[test]
+fn explicit_rollback_fails_if_the_daemon_never_appears() {
+    let (installer, _, keys) = keys();
+    let mut j = Journal::default();
+    let mut s = initial();
+    s.installed = NEW.into();
+    s.previous = Some(OLD.into());
+    let op = Operation::Rollback {
+        version: NEW.into(),
+        prior: NEW.into(),
+    };
+    let action = take(&mut j, signed("undo", op, &installer), &keys, &s, 0).unwrap();
+    j.called(&action, Ok(String::new()));
+    s.installed = OLD.into();
+    s.builder = None;
+    assert_eq!(j.observe(&s, 10), None);
+    assert_eq!(j.observe(&s, 200), None);
+    assert_eq!(j.results["undo"].state, "rollback readiness failed");
+    assert!(j.idle());
+}
+
+#[test]
 fn refused_orders_have_results_and_no_helper_action() {
     let (installer, operator, keys) = keys();
     let mut j = Journal::default();

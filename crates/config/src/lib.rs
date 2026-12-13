@@ -1402,6 +1402,25 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.controller.validate()?;
+        if let Some(keys) = &self.host_keys {
+            for public in keys.install.iter().chain(&keys.restart) {
+                if !public.starts_with('U')
+                    || !nkeys::KeyPair::from_public_key(public).is_ok_and(|key| {
+                        key.key_pair_type() == nkeys::KeyPairType::User
+                            && key.public_key() == *public
+                    })
+                {
+                    return Err(ConfigError::Invalid(
+                        "host_keys: expected public user NKeys".into(),
+                    ));
+                }
+            }
+            if keys.install.iter().any(|key| keys.restart.contains(key)) {
+                return Err(ConfigError::Invalid(
+                    "host_keys: install and restart must use separate keys".into(),
+                ));
+            }
+        }
         self.power.grace()?;
         for (i, rule) in self.bridge.retry.iter().enumerate() {
             if !(1..=10).contains(&rule.count) {
@@ -2056,6 +2075,47 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_keys_must_be_public_user_keys_on_only_one_list() {
+        let mut cfg = Config::new("alpha");
+        let user = nkeys::KeyPair::new_user();
+        let valid = hgl_ai_proto::host::HostKeys {
+            install: vec![user.public_key()],
+            restart: vec![nkeys::KeyPair::new_user().public_key()],
+        };
+        cfg.host_keys = Some(valid.clone());
+        cfg.validate().unwrap();
+        for bad in [
+            "Ubroken".into(),
+            user.seed().unwrap(),
+            nkeys::KeyPair::new_account().public_key(),
+        ] {
+            for install in [false, true] {
+                let mut keys = valid.clone();
+                if install {
+                    keys.install.push(bad.clone());
+                } else {
+                    keys.restart.push(bad.clone());
+                }
+                cfg.host_keys = Some(keys);
+                let error = cfg.validate().unwrap_err().to_string();
+                assert!(error.contains("host_keys") && !error.contains(&bad));
+            }
+        }
+        cfg.host_keys = Some(valid);
+        cfg.host_keys
+            .as_mut()
+            .unwrap()
+            .restart
+            .push(user.public_key());
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("separate keys")
+        );
+    }
 
     const SAMPLE: &str = r#"
 host = "build-1"

@@ -65,6 +65,10 @@ async fn provisioned_hosts_are_isolated_and_order_publishers_are_separate() {
             .get_consumer_from_stream(consumer(label), ORDERS)
             .await
             .unwrap();
+        assert_eq!(
+            feed.cached_info().config.ack_wait,
+            hgl_ai_bus::INBOX_ACK_WAIT
+        );
         let batch = pull(&feed, 1).await;
         assert_eq!(batch[0].payload, expected);
         batch[0].double_ack().await.unwrap();
