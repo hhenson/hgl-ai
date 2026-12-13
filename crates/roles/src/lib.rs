@@ -18,6 +18,14 @@ pub(crate) mod turn;
 pub use note_send::{AssignmentPublisher, LandCheck, ReviewImporter};
 pub use service::{Deps, Service};
 
+/// A standing fleet `Ready` comment on the task's open pull request at its pushed head
+/// (hgl-ai#1945).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostedReady {
+    pub pr: u64,
+    pub head: String,
+}
+
 /// Answers an issue's GitHub title, which names a new implementor branch (WORK §2 step 3);
 /// else why not (a failed or timed-out `gh`, its stderr), and the note's line names it.
 pub trait IssueTitle {
@@ -48,6 +56,17 @@ pub trait IssueTitle {
         _repo: &str,
         _branch: &str,
     ) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// A standing fleet `Ready` comment on the unique open same-repository PR for `branch`
+    /// at `head`, signed by `seat` and naming that PR (hgl-ai#1945).
+    fn posted_ready(
+        &self,
+        _repo: &str,
+        _branch: &str,
+        _head: &str,
+        _seat: &str,
+    ) -> std::result::Result<Option<PostedReady>, String> {
         Ok(None)
     }
 }
