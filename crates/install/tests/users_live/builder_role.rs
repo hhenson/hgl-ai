@@ -61,8 +61,10 @@ fn settings(origin: String, verdict_write_denial: Option<String>) -> Settings {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lane_serves_only_as_a_builder_user() {
-    for hub in [Hub::start(), Hub::accounts()] {
-        let Some(hub) = hub else { return };
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
         let admin = hub.bus("hub-admin").await;
         admin.provision().await.unwrap();
         let tmp = tempfile::Builder::new().prefix("hbr").tempdir().unwrap();
@@ -719,9 +721,12 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
         let seq2 = seat_bus.send(&m2).await.unwrap().seq;
 
         // Ack msg 1 (sets ack_floor >= seq1) and fetch msg 2 leaving it unacked.
+        // Use a waiting batch pull instead of `no_wait: true` (`fetch`) so delivery
+        // synchronizes on the broker's stream-to-consumer notification (hgl-ai#1523).
         let mut batch = legacy_consumer
-            .fetch()
+            .batch()
             .max_messages(2)
+            .expires(Duration::from_secs(20))
             .messages()
             .await
             .unwrap();
@@ -729,7 +734,14 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
         while let Some(msg) = futures::StreamExt::next(&mut batch).await {
             fetched.push(msg.unwrap());
         }
-        assert_eq!(fetched.len(), 2);
+        assert_eq!(
+            fetched
+                .iter()
+                .map(|m| m.info().unwrap().stream_sequence)
+                .collect::<Vec<_>>(),
+            vec![seq1, seq2],
+            "accounts {accounts}: legacy consumer must deliver both pre-upgrade notes in order"
+        );
         fetched[0].double_ack().await.unwrap();
         let floor_before = stream
             .consumer_info(w1.consumer())
@@ -904,35 +916,26 @@ async fn b2c2_compatible_readers_preserve_order_floors_and_shadow_on_both_layout
             "before upgrade",
         );
         let ctrl_seq = seat_bus.send(&ctrl_msg).await.unwrap().seq;
-        let screen_consumer = Seat::screen().consumer();
-        let mut last_info = None;
-        let first = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let info = stream.consumer_info(&screen_consumer).await.unwrap();
-                let ready = info.num_pending == 1;
-                last_info = Some(info);
-                if ready {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        // Wait event-driven on the broker for the pre-upgrade controller note instead of
+        // polling `consumer_info` + `fetch()` (`no_wait: true`) (hgl-ai#1523).
+        let mut sbatch = old_screen_consumer
+            .batch()
+            .max_messages(1)
+            .expires(Duration::from_secs(20))
+            .messages()
+            .await
+            .unwrap();
+        let sfirst = match futures::StreamExt::next(&mut sbatch).await {
+            Some(message) => message.unwrap(),
+            None => {
+                let info = stream
+                    .consumer_info(Seat::screen().consumer())
+                    .await
+                    .unwrap();
+                panic!(
+                    "accounts {accounts}: screen pull ended without the controller note: {info:?}"
+                );
             }
-            let mut sbatch = old_screen_consumer
-                .fetch()
-                .max_messages(1)
-                .messages()
-                .await
-                .unwrap();
-            futures::StreamExt::next(&mut sbatch).await
-        })
-        .await;
-        let sfirst = match first {
-            Ok(Some(message)) => message.unwrap(),
-            Ok(None) => panic!(
-                "accounts {accounts}: screen pull ended without the controller note: {last_info:?}"
-            ),
-            Err(_) => panic!(
-                "accounts {accounts}: timed out waiting for the screen consumer or pull: {last_info:?}"
-            ),
         };
         assert_eq!(sfirst.info().unwrap().stream_sequence, ctrl_seq);
         sfirst.double_ack().await.unwrap();

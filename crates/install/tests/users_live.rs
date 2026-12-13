@@ -20,6 +20,39 @@ fn ports_file_dir(dir: &std::path::Path) -> String {
     format!("ports_file_dir: {:?}\n", dir.display().to_string())
 }
 
+/// Cap simultaneous live `nats-server` processes in this binary so parallel gate runs do
+/// not saturate disk fsync queues during JetStream provisioning (hgl-ai#1971).
+const MAX_LIVE_HUBS: usize = 4;
+
+fn hub_gate() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
+    static GATE: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()))
+}
+
+struct HubPermit;
+
+impl HubPermit {
+    fn acquire() -> Self {
+        let (lock, cvar) = hub_gate();
+        let active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = cvar
+            .wait_while(active, |count| *count >= MAX_LIVE_HUBS)
+            .unwrap_or_else(|e| e.into_inner());
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for HubPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = hub_gate();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
+
 struct Hub {
     _inner: TestHub,
     _dir: tempfile::TempDir,
@@ -35,6 +68,10 @@ struct Hub {
     accounts: bool,
     /// The WebSocket listener the console's page reads through.
     ws: Websocket,
+    /// Set once JetStream in HUB has answered an account info probe (hgl-ai#1971).
+    js_ready: std::sync::atomic::AtomicBool,
+    /// Released after `_inner` stops and reaps `nats-server` (Rust drops fields in order).
+    _permit: HubPermit,
 }
 
 impl Hub {
@@ -72,6 +109,7 @@ impl Hub {
         edit: impl Fn(&Registry, String) -> String,
     ) -> Option<Hub> {
         hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
+        let permit = HubPermit::acquire();
         let d = tempfile::tempdir().unwrap();
         let mut reg = Registry::default();
         let mut creds = std::collections::BTreeMap::new();
@@ -139,6 +177,8 @@ impl Hub {
             port,
             accounts,
             ws,
+            js_ready: std::sync::atomic::AtomicBool::new(false),
+            _permit: permit,
         })
     }
 
@@ -185,7 +225,18 @@ impl Hub {
         assert!(hgl_ai_install::service::reload_hub(&sys, &self.conf, &self.store).unwrap());
     }
 
+    async fn ensure_jetstream_ready(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.js_ready.load(Ordering::Acquire) {
+            self.admin_js().await.query_account().await.unwrap();
+            self.js_ready.store(true, Ordering::Release);
+        }
+    }
+
     async fn bus(&self, who: &str) -> Bus {
+        if who == "hub-admin" {
+            self.ensure_jetstream_ready().await;
+        }
         Bus::connect_with(&self.url, Some(self.creds[who].clone()))
             .await
             .unwrap()
@@ -1254,6 +1305,86 @@ async fn spy(
     (c, rx)
 }
 
+/// Prove the server refuses every publish in `subjects` on `c`, associating each refusal
+/// with its own subject via a trailing known-denied sentinel publish so single-connection
+/// FIFO server error ordering determines the outcome without a short timeout or
+/// async-nats's 128-event callback queue overflowing (hgl-ai#1971).
+async fn refuse_publishes(
+    c: &async_nats::Client,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    who: &str,
+    subjects: &[String],
+) {
+    while rx.try_recv().is_ok() {}
+    for (batch_idx, batch) in subjects.chunks(16).enumerate() {
+        let sentinel = format!("_hgl.probe.deny.{who}.{batch_idx}");
+        let sentinel_needle = format!("\"{sentinel}\"");
+        for subject in batch {
+            c.publish(subject.clone(), "forged".into()).await.unwrap();
+        }
+        c.publish(sentinel.clone(), "".into()).await.unwrap();
+        c.flush().await.unwrap();
+        let mut got = Vec::new();
+        let mut saw_sentinel = false;
+        while let Some(err) = rx.recv().await {
+            if err.contains(&sentinel_needle) {
+                saw_sentinel = true;
+                break;
+            }
+            got.push(err);
+        }
+        assert!(
+            saw_sentinel,
+            "{who}: error stream closed before denial sentinel {sentinel}; got {got:?}"
+        );
+        for subject in batch {
+            assert!(
+                got.iter().any(|e| e.contains(&format!("\"{subject}\""))),
+                "{who} published {subject}: {got:?}"
+            );
+        }
+    }
+}
+
+/// Run an operation expected to be refused by NATS publish permissions on `subject`.
+/// Fails immediately if the operation succeeds; returns as soon as the server reports the
+/// matching permissions violation or the operation itself errors (hgl-ai#1971).
+async fn expect_denied<T, E>(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    subject: &str,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) {
+    if expect_ok_or_denied(rx, subject, fut).await.is_some() {
+        panic!("{what}: expected refusal for {subject}, got Ok");
+    }
+}
+
+/// Run an operation that either succeeds or is refused on `subject`, returning `None`
+/// as soon as the server reports the matching permissions violation or an error instead
+/// of waiting out a JetStream request timeout (hgl-ai#1971).
+async fn expect_ok_or_denied<T, E>(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    subject: &str,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Option<T> {
+    while rx.try_recv().is_ok() {}
+    let needle = format!("\"{subject}\"");
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            res = &mut fut => return res.ok(),
+            ev = rx.recv() => {
+                match ev {
+                    Some(err) if err.contains(&needle) => return None,
+                    Some(_) => {}
+                    None => return None,
+                }
+            }
+        }
+    }
+}
+
 /// Up to `n` refusals, within a few seconds.
 async fn refusals(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, n: usize) -> Vec<String> {
     let mut got = Vec::new();
@@ -1349,8 +1480,8 @@ impl Hub {
         (c, js)
     }
 
-    /// The admin's own JetStream, in `HUB`.
-    async fn admin_js(&self) -> jetstream::Context {
+    /// The admin's own raw client and JetStream, in `HUB`.
+    async fn admin_raw_js(&self) -> (async_nats::Client, jetstream::Context) {
         let Credential::Nkey { seed, .. } = self.creds["hub-admin"].clone() else {
             unreachable!()
         };
@@ -1359,13 +1490,20 @@ impl Hub {
             .connect(&self.url)
             .await
             .unwrap();
-        jetstream::new(c)
+        let js = jetstream::new(c.clone());
+        (c, js)
+    }
+
+    /// The admin's own JetStream, in `HUB`.
+    async fn admin_js(&self) -> jetstream::Context {
+        self.admin_raw_js().await.1
     }
 }
 
 /// The hub provisioned, with the verdict bucket (hgl-ai#145), two keys in every bucket,
 /// two messages in every stream, and the Slack adapter's link and delivery keys.
 async fn seeded(hub: &Hub) -> jetstream::Context {
+    hub.ensure_jetstream_ready().await;
     hub.bus("hub-admin").await.provision().await.unwrap();
     let js = hub.admin_js().await;
     let buckets: std::collections::BTreeSet<String> = access_table()

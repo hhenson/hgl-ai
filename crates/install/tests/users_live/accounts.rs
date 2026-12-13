@@ -11,7 +11,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
     let rows = access_table();
     let mut expected_caps = "seed";
     for (role, who) in ROLE_USERS {
-        let (conn, js) = hub.js_of(who).await;
+        let (conn, mut rx) = spy(&hub, who).await;
+        let js = jetstream::with_prefix(conn.clone(), hgl_ai_proto::HUB_API_PREFIX);
         for row in &rows {
             if matches!(&row.target, Target::Keys { bucket, .. } if bucket == hgl_ai_proto::KV_PRECHECK_RUNS || bucket == hgl_ai_proto::KV_PRECHECK_REQUESTS)
             {
@@ -52,20 +53,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         // no stream state (counts, key names), no consumer.
                         let p = hgl_ai_proto::HUB_API_PREFIX;
                         let s = format!("KV_{bucket}");
-                        let get = |key: &str| {
-                            let subject = format!("{p}.DIRECT.GET.{s}.$KV.{bucket}.{key}");
-                            let c = conn.clone();
-                            async move {
-                                tokio::time::timeout(
-                                    Duration::from_secs(1),
-                                    c.request(subject, "".into()),
-                                )
-                                .await
-                                .ok()
-                                .and_then(|r| r.ok())
-                                .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
-                            }
-                        };
+                        let direct_subject =
+                            |key: &str| format!("{p}.DIRECT.GET.{s}.$KV.{bucket}.{key}");
                         let (key, private) = match keys.as_str() {
                             "rules" => ("rules", "counter.seed"),
                             "counter.>" => ("counter.seed", "rules"),
@@ -96,7 +85,11 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         } else {
                             "seed"
                         };
-                        let got = get(key).await;
+                        let got = conn
+                            .request(direct_subject(key), "".into())
+                            .await
+                            .ok()
+                            .map(|m| String::from_utf8_lossy(&m.payload).into_owned());
                         // Exact-key rows already hold a preceding role's `ok` or the seed.
                         if keys == hgl_ai_proto::KEY_FORGE_FIXES {
                             assert!(
@@ -126,7 +119,14 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             continue;
                         }
                         if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {
-                            assert_eq!(get(private).await, None, "{what}");
+                            let subject = direct_subject(private);
+                            expect_denied(
+                                &mut rx,
+                                &subject,
+                                &what,
+                                conn.request(subject.clone(), "".into()),
+                            )
+                            .await;
                         }
                         let stream_info = (role != Role::ScreenRules || bucket != KV_SCREEN)
                             && role != Role::ForgeBackup
@@ -135,30 +135,39 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                                     && bucket != hgl_ai_proto::KV_STATE))
                             && bucket != hgl_ai_bus::timers::KV_TIMERS;
                         if stream_info {
-                            unanswered(
-                                &conn,
-                                vec![(
-                                    format!("{p}.STREAM.INFO.{s}"),
-                                    serde_json::json!({"subjects_filter": ">"}),
-                                )],
+                            let subject = format!("{p}.STREAM.INFO.{s}");
+                            expect_denied(
+                                &mut rx,
+                                &subject,
+                                &what,
+                                conn.request(
+                                    subject.clone(),
+                                    serde_json::json!({"subjects_filter": ">"})
+                                        .to_string()
+                                        .into(),
+                                ),
                             )
                             .await;
                         }
-                        unanswered(
-                            &conn,
-                            vec![
-                                (format!("{p}.DIRECT.GET.{s}"), serde_json::json!({"seq": 1})),
-                                (
-                                    format!("{p}.STREAM.MSG.GET.{s}"),
-                                    serde_json::json!({"seq": 1}),
-                                ),
-                                (
-                                    format!("{p}.CONSUMER.CREATE.{s}"),
-                                    serde_json::json!({"stream_name": s, "config": {}}),
-                                ),
-                            ],
-                        )
-                        .await;
+                        for (subject, body) in [
+                            (format!("{p}.DIRECT.GET.{s}"), serde_json::json!({"seq": 1})),
+                            (
+                                format!("{p}.STREAM.MSG.GET.{s}"),
+                                serde_json::json!({"seq": 1}),
+                            ),
+                            (
+                                format!("{p}.CONSUMER.CREATE.{s}"),
+                                serde_json::json!({"stream_name": s, "config": {}}),
+                            ),
+                        ] {
+                            expect_denied(
+                                &mut rx,
+                                &subject,
+                                &what,
+                                conn.request(subject.clone(), body.to_string().into()),
+                            )
+                            .await;
+                        }
                     }
                     Target::Keys { bucket, .. } => {
                         let store = js.get_key_value(bucket).await.expect(&what);
@@ -192,12 +201,17 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         );
                         let p = hgl_ai_proto::HUB_API_PREFIX;
                         let sn = format!("KV_{bucket}");
-                        unanswered(
-                            &conn,
-                            vec![(
-                                format!("{p}.CONSUMER.CREATE.{sn}"),
-                                serde_json::json!({"stream_name": sn, "config": {}}),
-                            )],
+                        let subject = format!("{p}.CONSUMER.CREATE.{sn}");
+                        expect_denied(
+                            &mut rx,
+                            &subject,
+                            &what,
+                            conn.request(
+                                subject.clone(),
+                                serde_json::json!({"stream_name": sn, "config": {}})
+                                    .to_string()
+                                    .into(),
+                            ),
                         )
                         .await;
                     }
@@ -212,25 +226,29 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             .expect(&what);
                         let p = hgl_ai_proto::HUB_API_PREFIX;
                         let sn = format!("KV_{bucket}");
-                        unanswered(
-                            &conn,
-                            vec![
-                                (
-                                    format!("{p}.CONSUMER.CREATE.{sn}"),
-                                    serde_json::json!({"stream_name": sn, "config": {}}),
-                                ),
-                                (
-                                    format!("{p}.CONSUMER.CREATE.{sn}.x.$KV.{bucket}.seed.a"),
-                                    serde_json::json!({"stream_name": sn, "config": {"name": "x", "filter_subject": format!("$KV.{bucket}.seed.a")}}),
-                                ),
-                                (
-                                    format!("{p}.CONSUMER.DURABLE.CREATE.{sn}.d"),
-                                    serde_json::json!({"stream_name": sn, "config": {"durable_name": "d"}}),
-                                ),
-                                (format!("{p}.CONSUMER.LIST.{sn}"), serde_json::json!({})),
-                            ],
-                        )
-                        .await;
+                        for (subject, body) in [
+                            (
+                                format!("{p}.CONSUMER.CREATE.{sn}"),
+                                serde_json::json!({"stream_name": sn, "config": {}}),
+                            ),
+                            (
+                                format!("{p}.CONSUMER.CREATE.{sn}.x.$KV.{bucket}.seed.a"),
+                                serde_json::json!({"stream_name": sn, "config": {"name": "x", "filter_subject": format!("$KV.{bucket}.seed.a")}}),
+                            ),
+                            (
+                                format!("{p}.CONSUMER.DURABLE.CREATE.{sn}.d"),
+                                serde_json::json!({"stream_name": sn, "config": {"durable_name": "d"}}),
+                            ),
+                            (format!("{p}.CONSUMER.LIST.{sn}"), serde_json::json!({})),
+                        ] {
+                            expect_denied(
+                                &mut rx,
+                                &subject,
+                                &what,
+                                conn.request(subject.clone(), body.to_string().into()),
+                            )
+                            .await;
+                        }
                     }
                     Target::Stream(name)
                     | Target::BySequence(name)
@@ -384,14 +402,15 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
 /// stream operations.
 #[tokio::test]
 async fn accounts_refuse_every_write_outside_a_row() {
-    // Each pair has its own server, ephemeral ports and seeded store. A write or
-    // revision from one group cannot satisfy another group's assertions.
-    futures::future::join_all(ROLE_USERS.chunks(2).map(check_write_rows)).await;
+    // Event-driven refusal checks complete in milliseconds per role, so all roles run
+    // against one seeded server instead of spawning 8 parallel nats-servers (hgl-ai#1971).
+    check_write_rows(&ROLE_USERS).await;
 }
 
 async fn check_write_rows(roles: &[(Role, &str)]) {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
+    let (admin_client, admin_check) = hub.admin_raw_js().await;
     let tick_subject = hgl_ai_proto::EventKind::Tick.subject();
     let caps_subject = format!(
         "$KV.{}.{}",
@@ -460,6 +479,14 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             .await
             .unwrap()
             .map(|entry| entry.revision);
+        let forge_fixes_before = admin
+            .get_key_value(hgl_ai_proto::KV_STATE)
+            .await
+            .unwrap()
+            .entry(hgl_ai_proto::KEY_FORGE_FIXES)
+            .await
+            .unwrap()
+            .map(|entry| entry.revision);
         let (c, mut rx) = spy(&hub, who).await;
         let js = jetstream::with_prefix(c.clone(), hgl_ai_proto::HUB_API_PREFIX);
         let mine = writes_of(role);
@@ -485,33 +512,25 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             .flat_map(|s| [local_subject(s), s.clone()])
             .filter(|subject| seen.insert(subject.clone()))
             .collect();
-        // async-nats drops server errors when its 128-event callback queue fills.
-        // Verify every refusal in this batch before sending the next.
-        for batch in subjects.chunks(64) {
-            for subject in batch {
-                c.publish(subject.clone(), "forged".into()).await.unwrap();
-            }
-            c.flush().await.unwrap();
-            let got = refusals(&mut rx, batch.len()).await;
-            for subject in batch {
-                assert!(
-                    got.iter().any(|e| e.contains(&format!("\"{subject}\""))),
-                    "{who} published {subject}: {got:?}"
-                );
-            }
-        }
+        refuse_publishes(&c, &mut rx, who, &subjects).await;
 
         // By the reply route: requests the role may make, replying onto each subject.
-        let request = if role == Role::PrecheckRules {
-            "$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules"
-        } else if role == Role::ControllerBridge {
-            "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.inbox.release.seed"
-        } else if role == Role::ScreenRules {
-            "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.seed"
-        } else {
-            "$JS.API.INFO"
+        let request = match role {
+            Role::PrecheckRules => {
+                Some("$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules")
+            }
+            Role::Precheck => Some("$JS.API.STREAM.INFO.KV_HGL_PRECHECK_REQUESTS"),
+            Role::ControllerBridge => {
+                Some("$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.inbox.release.seed")
+            }
+            Role::ScreenRules => Some("$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.seed"),
+            Role::ForgeAdaptor => None,
+            _ => Some("$JS.API.INFO"),
         };
-        let mut requests = vec![(local_subject(request), String::new())];
+        let mut requests = Vec::new();
+        if let Some(req) = request {
+            requests.push((local_subject(req), String::new()));
+        }
         if let Some(w) = mine.first() {
             requests.push((local_subject(&sample(w, &format!("ok-{role}"))), "x".into()));
         }
@@ -555,6 +574,21 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
                 }
             }
         }
+        // Round-trip a permitted request (or JetStream publish for write-only roles) on
+        // the same connection so the hub processes every reply-route request above before
+        // we inspect the streams and buckets.
+        if let Some(req) = request {
+            c.request(local_subject(req), "".into()).await.unwrap();
+        } else if let Some(w) = mine.first() {
+            js.publish(
+                local_subject(&sample(w, &format!("ok-{role}-sync"))),
+                "x".into(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        }
         // A push consumer delivering a stored value onto each subject. A consumer's
         // create request does not say push or pull in its subject, so the hub creates it;
         // it delivers in `HUB`, where nothing but the admin's own inbox has interest.
@@ -566,7 +600,14 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             let s = js.get_stream(format!("KV_{bucket}")).await.unwrap();
             // (Onto its own subjects the hub refuses it: "forms a cycle".)
             let own = format!("$KV.{bucket}.");
+            let mut push_subs = Vec::new();
             for d in denied.iter().filter(|d| !d.starts_with(&own)) {
+                let sub = admin_client.subscribe(d.clone()).await.unwrap();
+                push_subs.push((d.clone(), sub));
+            }
+            // Confirm HUB has registered all observer subscriptions before creating consumers.
+            admin_check.query_account().await.unwrap();
+            for (d, mut sub) in push_subs {
                 let r = s
                     .create_consumer(consumer::push::Config {
                         deliver_subject: d.clone(),
@@ -575,10 +616,12 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
                     })
                     .await;
                 assert!(r.is_ok(), "{who}: {d}: {:?}", r.err());
+                // Wait for the push consumer's delivery event in HUB instead of sleeping.
+                let delivered = sub.next().await.expect("push consumer delivered");
+                assert_eq!(delivered.payload.as_ref(), b"seed", "{who}: {d}");
             }
         }
         c.flush().await.unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await;
         for s in &denied {
             if s == "$KV.HGL_PRECHECK.rules" {
                 let after = admin
@@ -633,6 +676,22 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
                     .unwrap()
                     .map(|entry| entry.revision);
                 assert_eq!(after, timer_lease_before, "{who} ({role}) wrote {s}");
+            } else if s
+                == &format!(
+                    "$KV.{}.{}",
+                    hgl_ai_proto::KV_STATE,
+                    hgl_ai_proto::KEY_FORGE_FIXES
+                )
+            {
+                let after = admin
+                    .get_key_value(hgl_ai_proto::KV_STATE)
+                    .await
+                    .unwrap()
+                    .entry(hgl_ai_proto::KEY_FORGE_FIXES)
+                    .await
+                    .unwrap()
+                    .map(|entry| entry.revision);
+                assert_eq!(after, forge_fixes_before, "{who} ({role}) wrote {s}");
             } else if s == &tick_subject {
                 let after = last_stored_sequence(&admin, s).await;
                 assert_eq!(after, tick_before, "{who} ({role}) wrote {s}");
@@ -648,30 +707,34 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         }
 
         // The admin's operations.
-        for op in [
+        let admin_ops: Vec<String> = [
             "STREAM.PURGE",
             "STREAM.DELETE",
             "STREAM.UPDATE",
             "STREAM.MSG.DELETE",
-        ] {
-            let local = format!("{}.{op}.HGL_NOTES", hgl_ai_proto::HUB_API_PREFIX);
-            c.publish(local.clone(), "{\"seq\":1}".into())
-                .await
-                .unwrap();
-            c.flush().await.unwrap();
-            assert!(!refusals(&mut rx, 1).await.is_empty(), "{who}: {op}");
-        }
-        assert!(js.delete_stream("HGL_NOTES").await.is_err(), "{who}");
-        assert!(
+        ]
+        .into_iter()
+        .map(|op| format!("{}.{op}.HGL_NOTES", hgl_ai_proto::HUB_API_PREFIX))
+        .collect();
+        refuse_publishes(&c, &mut rx, who, &admin_ops).await;
+        expect_denied(
+            &mut rx,
+            &format!("{}.STREAM.DELETE.HGL_NOTES", hgl_ai_proto::HUB_API_PREFIX),
+            who,
+            js.delete_stream("HGL_NOTES"),
+        )
+        .await;
+        expect_denied(
+            &mut rx,
+            &format!("{}.STREAM.CREATE.EVIL", hgl_ai_proto::HUB_API_PREFIX),
+            who,
             js.create_stream(jetstream::stream::Config {
                 name: "EVIL".into(),
                 subjects: vec!["evil.>".into()],
                 ..Default::default()
-            })
-            .await
-            .is_err(),
-            "{who}"
-        );
+            }),
+        )
+        .await;
     }
     let notes = admin.get_stream("HGL_NOTES").await.unwrap();
     assert!(notes.get_raw_message(1).await.is_ok(), "nothing purged");
@@ -745,17 +808,30 @@ async fn accounts_ack_batch_and_leases_work_across_accounts() {
 
     // Leases: create once, update by revision, a stale update refused.
     for (role, who) in ROLE_USERS {
-        let (_c, js) = hub.js_of(who).await;
+        let (c, mut rx) = spy(&hub, who).await;
+        let js = jetstream::with_prefix(c.clone(), hgl_ai_proto::HUB_API_PREFIX);
         let key = format!("seat.{role}");
         if !role_writes_locks(role) {
             // The console reads the bucket; the scheduler holds only `timer.generator`;
             // Slack does not see it.
-            if let Ok(locks) = js.get_key_value("HGL_LOCKS").await {
+            let locks = expect_ok_or_denied(
+                &mut rx,
+                &format!("{}.STREAM.INFO.KV_HGL_LOCKS", hgl_ai_proto::HUB_API_PREFIX),
+                js.get_key_value("HGL_LOCKS"),
+            )
+            .await;
+            if let Some(locks) = locks {
                 assert!(
                     matches!(role, Role::Console | Role::Scheduler),
                     "unexpected HGL_LOCKS reader {role}"
                 );
-                assert!(locks.create(&key, "x".into()).await.is_err(), "{who}");
+                expect_denied(
+                    &mut rx,
+                    &format!("{}.$KV.HGL_LOCKS.{key}", hgl_ai_proto::HUB_API_PREFIX),
+                    who,
+                    locks.create(&key, "x".into()),
+                )
+                .await;
             }
             continue;
         }
@@ -786,9 +862,7 @@ async fn accounts_ack_batch_and_leases_work_across_accounts() {
     for (_, who) in ROLE_USERS {
         let (c, mut rx) = spy(&hub, who).await;
         let own = jetstream::new(c.clone());
-        let r = tokio::time::timeout(Duration::from_secs(3), own.query_account()).await;
-        assert!(!matches!(r, Ok(Ok(_))), "{who}: {r:?}");
-        assert!(!refusals(&mut rx, 1).await.is_empty(), "{who}");
+        expect_denied(&mut rx, "$JS.API.INFO", who, own.query_account()).await;
     }
 }
 
