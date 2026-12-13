@@ -549,7 +549,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     readers use submission IDs with a day of carry-in. Both filter on the
     actual completion timestamp.
     During handover the incoming builder takes jobs up to `concurrency` less
-    the outgoing builder's running builds (hgl-ai#1530). The pools publish
+    the outgoing builder's running builds (hgl-ai#1530). A profiled macOS
+    lane queues jobs until a fresh run registry scan shows that all outgoing
+    builds have drained. An older process could otherwise reuse a dead
+    peer's reservation without checking its profile records. The pools publish
     reserved bytes in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`).
     Matching `.usage.pool.<pid>.<n>` files let peers credit resident memory
     and count assigned jobs. Missing or inconsistent details give no credit.
@@ -569,6 +572,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     first checks that two live profiles expose distinct process trees and
     readable RSS. Without this capability the lane stays serial. `doctor`
     reads the running daemon's startup decision by PID and start token.
+    With an older daemon it still verifies Seatbelt and reports that
+    the serving mode is unavailable.
     Serial sessions retain a fixed CPU share. If an estimated step's limit
     exceeds the serial pool and one job fits, it runs alone with its limit
     lowered to the pool size.
@@ -581,13 +586,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     sweep finds no live worker, including after cancellation or a limit.
     Before opening the launch gate the daemon records the nonce, leader
     identity and cap. Admission checks every such record against live
-    reservations under the pool gate. Persistent census or RSS failure
-    stops the step and fences the lane. Restart for BUILD-19 takeover,
+    reservations under the pool gate. If a live peer's usage file is torn,
+    a missing profile mapping pauses admission until repair. Persistent
+    census or RSS failure stops the step, fences the lane and requeues
+    affected jobs with the reason. Restart for BUILD-19 takeover,
     which signals the recorded gate and workers and requires a complete
     empty sweep before it removes the record.
     Cargo, CMake and test jobs share idle cores from Darwin host CPU tick
     deltas across ready groups that fit in memory, bounded by the job
-    estimate and step budget. CPU grants stay charged until the sampled window covers their launch.
+    estimate and step budget. CPU grants stay charged until the sampled
+    window covers their launch.
     Step CPU time comes from wait4 on its leader and includes the children
     the leader waited for.
     Local CLI, container and SSH builds also run sequentially.

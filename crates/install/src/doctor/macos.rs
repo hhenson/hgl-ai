@@ -289,11 +289,13 @@ fn role_check(
         cmd = cmd.args(["--config", &path]);
     }
     cmd = cmd.args(["seatbelt-probe", role, &console.to_string()]);
+    let mut legacy = None;
     if role == "builder-step"
         && let Some(pid) = job
             .lines()
             .find_map(|l| l.trim().strip_prefix("pid = ")?.parse::<u32>().ok())
     {
+        legacy = Some(cmd.clone());
         cmd = cmd.args(["--builder-pid", &pid.to_string()]);
     }
     // Steps get the running job's effective PATH, which only `launchctl print` of the
@@ -322,7 +324,24 @@ fn role_check(
         PROBE
     };
     let expected = format!("Seatbelt {role} verified");
-    let (out, failed) = match sys.query(&cmd.timeout(limit)) {
+    let mut result = sys.query(&cmd.timeout(limit));
+    // During an upgrade launchd may still name an older executable.
+    // Only retry an argument rejection, never a failed confinement canary.
+    let mut old_binary = false;
+    if let Some(old) = legacy
+        && let Ok(output) = &result
+        && output.code == Some(2)
+        && output
+            .stderr
+            .contains("unexpected argument '--builder-pid'")
+    {
+        old_binary = true;
+        result = sys.query(
+            &old.args(["--step-path", step_path.as_deref().unwrap_or("")])
+                .timeout(limit),
+        );
+    }
+    let (out, failed) = match result {
         Ok(o) if o.ok() => (o.stdout, None),
         Ok(o) => (String::new(), failed_canary(&o.stderr)),
         Err(_) => (String::new(), None),
@@ -398,13 +417,20 @@ fn role_check(
             ),
         },
     };
+    let trees = if old_binary {
+        Some("serving step mode unavailable")
+    } else {
+        trees
+    };
     if let Some(detail) = trees {
         check.detail.push_str(&format!("; {detail}"));
         if detail != "distinct step trees verified" && check.level == Level::Ok {
             check.level = Level::Warn;
-            check.fix = Some(
-                "check builder.step_memory_gib and the builder account's process visibility".into(),
-            );
+            check.fix = Some(if detail == "serving step mode unavailable" {
+                "verify the loaded builder version and restart it after the upgrade".into()
+            } else {
+                "check builder.step_memory_gib and the builder account's process visibility".into()
+            });
         }
     }
     check
@@ -803,6 +829,45 @@ mod tests {
             .level,
             Level::Fail
         );
+    }
+
+    #[test]
+    fn legacy_builder_keeps_the_seatbelt_canary_and_has_no_serving_mode() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let job = "pid = 42\nprogram = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\nenvironment = {\nPATH => /usr/bin\n}";
+        for (error, level) in [
+            (
+                "error: unexpected argument '--builder-pid' found",
+                Level::Warn,
+            ),
+            ("Seatbelt probe failed: isolation", Level::Fail),
+        ] {
+            f.on(move |c| {
+                let args = c.args.iter().map(String::as_str).collect::<Vec<_>>();
+                match args.as_slice() {
+                    [
+                        ..,
+                        "builder-step",
+                        "501",
+                        "--builder-pid",
+                        "42",
+                        "--step-path",
+                        "/usr/bin",
+                    ] => Output::failure(2, error),
+                    [.., "builder-step", "501", "--step-path", "/usr/bin"] => {
+                        Output::success("Seatbelt builder-step verified\nnode canary passed")
+                    }
+                    _ => Output::failure(1, "unexpected"),
+                }
+            });
+            let check = profile_check(&f, Service::Builder, job, Some("owner"), "agents", 501);
+            assert_eq!(check.level, level, "{check:?}");
+            if level == Level::Warn {
+                assert!(check.detail.contains("node canary passed"));
+                assert!(check.detail.contains("serving step mode unavailable"));
+            }
+        }
     }
 
     #[test]

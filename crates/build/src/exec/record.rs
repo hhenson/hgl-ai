@@ -185,13 +185,17 @@ impl Records {
     /// Called under the pool gate *after* accounting for all live
     /// ledgers. A profile without its full charge fences admission until
     /// takeover has proved it empty, even if takeover already holds its lock.
+    /// Return false while its live owner has a torn usage file. The
+    /// decimal charge still counts and the owner can repair on heartbeat.
     #[cfg(target_os = "macos")]
     pub(crate) fn check_profiles(
         &self,
         charges: &std::collections::BTreeMap<String, u64>,
-    ) -> io::Result<()> {
+        missing_details: &std::collections::BTreeSet<u32>,
+    ) -> io::Result<bool> {
+        let mut covered = true;
         let entries = match std::fs::read_dir(&self.dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
             other => other?,
         };
         for entry in entries {
@@ -207,12 +211,16 @@ impl Records {
                 && (path != file(&self.dir, &record.nonce, "json")
                     || charges.get(&record.nonce) != Some(&cap_bytes))
             {
+                if missing_details.contains(&record.owner) {
+                    covered = false;
+                    continue;
+                }
                 return Err(io::Error::other(format!(
                     "step profile still holds {cap_bytes} bytes, restart the builder for takeover"
                 )));
             }
         }
-        Ok(())
+        Ok(covered)
     }
 
     /// How many records live processes hold now (this one's included).

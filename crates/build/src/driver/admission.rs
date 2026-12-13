@@ -4,6 +4,7 @@
 use super::capacity::{Capacity, CpuWindow};
 use super::peaks::Peaks;
 use crate::Step;
+use crate::exec::HostError;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -235,9 +236,11 @@ impl Host {
     ) -> std::io::Result<Capacity> {
         let mut pool = self.total;
         let mut running: Vec<_> = state.running.values().cloned().collect();
-        if let Some(ledger) = &self.ledger
-            && ledger.peers(&mut running, since, now)?
-        {
+        let peers = match &self.ledger {
+            Some(ledger) => ledger.peers(&mut running, since, now)?,
+            None => Peers::default(),
+        };
+        if peers.blocked {
             pool = 0;
         }
         // Bracket MemAvailable with the same local and peer RSS reads.
@@ -259,9 +262,15 @@ impl Host {
                 .iter()
                 .filter_map(|r| r.profile.clone().map(|nonce| (nonce, r.bytes)))
                 .collect();
-            records.check_profiles(&profiles).inspect_err(|e| {
-                let _ = self.fence.set(e.to_string());
-            })?;
+            if !records
+                .check_profiles(&profiles, &peers.missing_details)
+                .inspect_err(|e| {
+                    let _ = self.fence.set(e.to_string());
+                })?
+            {
+                // Wait for a live writer to repair its details under this gate.
+                pool = 0;
+            }
         }
         free.bytes = free.bytes.min(pool);
         Ok(free)
@@ -395,7 +404,7 @@ impl Client {
         repo: &str,
         step: &Step,
         starting: usize,
-    ) -> Result<Option<Permit>, String> {
+    ) -> Result<Option<Permit>, HostError> {
         self.admit_ready(index, repo, step, starting, &[])
     }
 
@@ -406,10 +415,10 @@ impl Client {
         step: &Step,
         starting: usize,
         ready: &[&Step],
-    ) -> Result<Option<Permit>, String> {
+    ) -> Result<Option<Permit>, HostError> {
         let mut state = self.host.state.lock().unwrap();
         if let Some(reason) = self.host.fence.get() {
-            return Err(reason.clone());
+            return Err(HostError::Unreachable(reason.clone()));
         }
         let expected = state
             .peaks
@@ -433,10 +442,10 @@ impl Client {
         if minimum > self.host.total {
             self.host
                 .remove_waiters(&mut state, |k| k == (self.id, index));
-            return Err(format!(
+            return Err(HostError::Failed(format!(
                 "requests {minimum} bytes, host step budget is {} bytes",
                 self.host.total
-            ));
+            )));
         }
         let permit = self.request(&mut state, index, minimum, monotonic(), true, |free| {
             let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
@@ -476,7 +485,7 @@ impl Client {
         });
         drop(state);
         match self.host.fence.get() {
-            Some(reason) => Err(reason.clone()),
+            Some(reason) => Err(HostError::Unreachable(reason.clone())),
             None => Ok(permit),
         }
     }
@@ -690,6 +699,9 @@ impl SliceRegistration {
                 .gate()
                 .and_then(|_gate| ledger.publish_details(&state))
         {
+            ledger
+                .stale
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             tracing::warn!("step usage update: {e}");
         }
     }
@@ -811,6 +823,13 @@ fn details(path: &std::path::Path) -> std::path::PathBuf {
     ))
 }
 
+#[derive(Default)]
+struct Peers {
+    blocked: bool,
+    #[cfg(target_os = "macos")]
+    missing_details: std::collections::BTreeSet<u32>,
+}
+
 impl Ledger {
     pub(crate) fn open(dir: &std::path::Path) -> std::io::Result<Ledger> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -898,8 +917,8 @@ impl Ledger {
         running: &mut Vec<Running>,
         since: Option<Duration>,
         now: Duration,
-    ) -> std::io::Result<bool> {
-        let mut blocked = false;
+    ) -> std::io::Result<Peers> {
+        let mut peers = Peers::default();
         for entry in std::fs::read_dir(&self.dir)? {
             let entry = entry?;
             let path = entry.path();
@@ -944,7 +963,7 @@ impl Ledger {
                     if now >= deadline
                         && since.is_none_or(|ours| (start, &path) < (ours, &self.path))
                     {
-                        blocked = true;
+                        peers.blocked = true;
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -959,6 +978,16 @@ impl Ledger {
             if let Some(entries) = entries {
                 running.extend(entries);
             } else {
+                #[cfg(target_os = "macos")]
+                if let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(LEDGER_PREFIX))
+                    .and_then(|name| name.split_once('.'))
+                    .and_then(|(pid, _)| pid.parse::<u32>().ok())
+                {
+                    peers.missing_details.insert(pid);
+                }
                 running.push(Running {
                     bytes,
                     jobs: 0,
@@ -968,7 +997,7 @@ impl Ledger {
                 });
             }
         }
-        Ok(blocked)
+        Ok(peers)
     }
 }
 
@@ -1166,7 +1195,7 @@ mod tests {
             .create(Record {
                 nonce: nonce.into(),
                 what: "step".into(),
-                owner: 42,
+                owner: std::process::id(),
                 roots: vec![],
                 container: Container::Profile {
                     sid: 123,
@@ -1175,6 +1204,20 @@ mod tests {
                 },
             })
             .unwrap();
+        assert!(new.take(40, false).is_some());
+        assert!(new.take(41, false).is_none());
+        // Even a telemetry-only update can tear the details. No admission
+        // until repair, but the live owner need not be restarted.
+        let ledger = outgoing.ledger.as_ref().unwrap();
+        let usage = details(&ledger.path);
+        std::fs::remove_file(&usage).unwrap();
+        std::fs::create_dir(&usage).unwrap();
+        held.registration().started(None);
+        std::fs::remove_dir(&usage).unwrap();
+        std::fs::write(&usage, b"[").unwrap();
+        assert!(new.take(1, false).is_none());
+        assert!(incoming.fence.get().is_none());
+        outgoing.repair().unwrap();
         assert!(new.take(40, false).is_some());
         assert!(new.take(41, false).is_none());
         drop(record);

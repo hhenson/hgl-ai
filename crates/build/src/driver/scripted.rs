@@ -845,6 +845,65 @@ fn unfundable_job_names_requested_and_available_bytes() {
 }
 
 #[test]
+fn a_fence_before_or_during_a_step_returns_a_partial_build_for_redelivery() {
+    for before in [true, false] {
+        let host = super::admission::Host::new(2 << 30, 4, false);
+        let build = pooled_build(&host, &[("step", 1, None)]);
+        if before {
+            host.fence.set("census failed".into()).unwrap();
+        }
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
+            assert!(!before);
+            host.fence.set("census failed".into()).unwrap();
+            StepRun {
+                unreachable: true,
+                ..Default::default()
+            }
+        });
+        let result = build.run::<1>(&exec, &Cancel::default(), |_| {});
+        assert!(result.unreachable);
+        assert_eq!(result.summary.reason.as_deref(), Some("census failed"));
+        assert!(!result.summary.status.is_final());
+        assert!(result.summary.ended_at.is_none());
+        assert!(!statuses(&result.summary).contains(&StepStatus::NotRun));
+    }
+}
+
+#[test]
+fn a_failed_prerequisites_group_does_not_take_idle_cores() {
+    let mut host = super::admission::Host::new(12 << 30, 12, false);
+    std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
+    let mut build = pooled_build(
+        &host,
+        &[
+            ("bad", 4, None),
+            ("ready", 4, Some("ready")),
+            ("skipped", 4, Some("skip")),
+        ],
+    );
+    build.opts.keep_going = true;
+    build.recipe.steps[0].parallel_safe = false;
+    build.recipe.steps[1].memory_per_job_mib = Some(256);
+    build.recipe.steps[2].needs.push("step:bad".into());
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        if step.name == "bad" {
+            return StepRun {
+                exit: Some(2),
+                ..Default::default()
+            };
+        }
+        assert_eq!(step.name, "ready");
+        assert!(step.env.contains(&("CARGO_BUILD_JOBS".into(), "12".into())));
+        pass()
+    });
+    let result = build.run::<1>(&exec, &Cancel::default(), |_| {});
+    assert_eq!(
+        statuses(&result.summary),
+        [StepStatus::Fail, StepStatus::Pass, StepStatus::Skipped]
+    );
+}
+
+#[test]
 fn profiled_steps_overlap_without_slices_and_keep_their_caps() {
     use super::admission::Host;
     let mut host = Host::new(8 << 30, 12, false);

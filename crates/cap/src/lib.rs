@@ -994,8 +994,8 @@ fn term_phase(send_term: impl FnOnce(), now: impl FnOnce() -> Instant) -> Phase 
     Phase::Term(now())
 }
 
-// If a profiled wait errors or unwinds, the command must still stop before
-// the worker drops its admission permit. Never signal a reaped leader.
+// A profiled wait error keeps the durable record for takeover. Do not
+// block the fence on an unkillable leader or leave workers unsignalled.
 #[cfg(target_os = "macos")]
 impl Drop for CapChild {
     fn drop(&mut self) {
@@ -1003,10 +1003,12 @@ impl Drop for CapChild {
             if matches!(exited_unreaped(self.id()), Ok(false)) {
                 let _ = self.child.kill();
             }
-            let _ = self.child.wait();
+            // Recovery has a bounded KILL budget of its own. Reap only
+            // if ready, even when the leader is still outside the profile.
             if let Err(e) = tree.recover(None) {
                 eprintln!("builder profile cleanup failed: {e}");
             }
+            let _ = self.child.try_wait();
         }
     }
 }

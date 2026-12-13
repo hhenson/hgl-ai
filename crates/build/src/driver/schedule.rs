@@ -219,7 +219,14 @@ impl<'a> Schedule<'a> {
             .enumerate()
             .filter(|(_, s)| s.summary.is_none() && !s.plan.is_skipped())
             .take_while(|(_, s)| s.step.parallel_safe)
-            .filter(|(i, _)| self.ready(*i, false))
+            .filter(|(_, s)| {
+                s.deps.iter().all(|&dep| {
+                    self.slots[dep]
+                        .summary
+                        .as_ref()
+                        .is_some_and(|st| st.status == StepStatus::Pass)
+                })
+            })
             .map(|(_, s)| s.step)
             .filter(|s| !groups.contains(&s.cargo_group.as_deref().unwrap_or("default")))
             .collect::<Vec<_>>();
@@ -261,7 +268,13 @@ impl<'a> Schedule<'a> {
             match client.admit_ready(i, &ctx.recipe.repo, step, starting, &ready) {
                 Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
                 Ok(None) => blocked = true,
-                Err(reason) => {
+                Err(HostError::Unreachable(reason)) => {
+                    self.summary.reason = Some(reason);
+                    self.unreachable = true;
+                    child.cancel();
+                    return Err(Idle::Retry);
+                }
+                Err(HostError::Failed(reason)) => {
                     let (_, mut st) = self.slots[i].prepared.take().unwrap();
                     st.log = None;
                     st.status = StepStatus::NotRun;
@@ -310,7 +323,12 @@ impl<'a> Schedule<'a> {
         }
         let stop = done.stop_reason(opts);
         let mut st = done.summary;
-        if done.unreachable {
+        if let Some(reason) = opts.admission.as_ref().and_then(|a| a.host.fence.get()) {
+            // A fence can race dispatch, including the pre-launch registration.
+            self.summary.reason = Some(reason.clone());
+            self.unreachable = true;
+            cancel.cancel();
+        } else if done.unreachable {
             self.unreachable = true;
             cancel.cancel();
         } else if let Some(reason) = stop {
