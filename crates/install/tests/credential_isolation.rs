@@ -1,8 +1,11 @@
 //! Exercise the actual credential writer across two mapped Linux UIDs.
-use super::*;
+#![cfg(all(feature = "integration-tests", target_os = "linux"))]
+
 use hgl_ai_config::install::InstallProfile;
+use hgl_ai_install::users::{Registry, Role};
 use hgl_ai_install::{Env, RealSystem, users::write_cred};
 use std::os::unix::fs::PermissionsExt as _;
+use std::process::Command;
 
 #[test]
 fn worker_cannot_read_privileged_credentials() {

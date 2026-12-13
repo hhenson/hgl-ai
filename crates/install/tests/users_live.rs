@@ -15,10 +15,6 @@ use hgl_ai_install::users::{Registry, Role};
 use hgl_ai_proto::{KV_SCREEN, Kind, MetricsSample, Note, Seat};
 use hgl_ai_test_hub::{HubOptions, TestHub};
 
-#[cfg(target_os = "linux")]
-#[path = "users_live/isolation.rs"]
-mod isolation;
-
 /// The conf line that has nats-server write its ports file into `dir`.
 fn ports_file_dir(dir: &std::path::Path) -> String {
     format!("ports_file_dir: {:?}\n", dir.display().to_string())
