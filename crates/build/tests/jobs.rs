@@ -131,7 +131,7 @@ fn fake_ssh() -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn native_lane_applies_its_budget_to_sequential_revisions() {
+async fn native_lane_rejects_an_impossible_job_estimate() {
     let Some(r) = Rig::start_with(Opts {
         step_memory_gib: Some(1),
         ..Opts::default()
@@ -140,7 +140,7 @@ async fn native_lane_applies_its_budget_to_sequential_revisions() {
     else {
         return;
     };
-    let recipe = "repo='demo'\n[[step]]\nname='large'\nrun='exit 42'\nmemcap_gb=2\n";
+    let recipe = "repo='demo'\n[[step]]\nname='large'\nrun='exit 42'\nmemcap_gb=2\nmemory_per_job_mib=2048\n";
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
     r.send(&job).await;
@@ -155,6 +155,7 @@ async fn native_lane_applies_its_budget_to_sequential_revisions() {
             .contains("2147483648 bytes")
     );
     assert!(summary.steps[0].log.is_none());
+    assert!(summary.steps[0].start_offset_ms.is_none());
     r.stop().await;
 }
 
@@ -270,6 +271,7 @@ impl Rig {
         cfg.builder.rust = o.rust;
         cfg.builder.dedupe = o.dedupe;
         cfg.builder.step_memory_gib = o.step_memory_gib;
+        cfg.builder.step_reserve_gib = o.step_memory_gib.map(|_| 0);
         if let Some(concurrency) = o.concurrency {
             cfg.builder.concurrency = concurrency;
         }
@@ -1684,7 +1686,9 @@ time = "2m"
     let step = |name: &str| s.steps.iter().find(|x| x.name == name).unwrap();
     assert_eq!(step("break").status, StepStatus::Fail);
     assert_eq!(step("break").exit, Some(1));
+    assert!(step("break").start_offset_ms.is_some());
     for name in ["dependent", "independent"] {
+        assert!(step(name).start_offset_ms.is_none());
         assert_eq!(step(name).status, StepStatus::Skipped);
         assert_eq!(step(name).reason.as_deref(), Some("earlier failure"));
         assert_eq!(step(name).exit, None);
@@ -5522,6 +5526,13 @@ async fn a_pooled_handover_admits_against_the_outgoing_reservations() {
     for id in [&long.id, &quick.id, &third.id] {
         let s = r.receipt(id).await;
         assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+        let launched = s
+            .steps
+            .iter()
+            .find(|step| step.status == hgl_ai_proto::build::StepStatus::Pass)
+            .unwrap();
+        assert!(launched.start_offset_ms.is_some());
+        assert!(launched.admission_wait_ms.is_some());
     }
     let m = marks(&r);
     let at = |line: String| {

@@ -50,6 +50,7 @@ struct Recorder {
 pub struct Launch {
     recorded: Option<(Held, Method)>,
     slice: Option<container::StepSlice>,
+    pub(crate) registration: Option<crate::driver::SliceRegistration>,
 }
 
 /// What a takeover found in the records of former holders.
@@ -100,6 +101,7 @@ impl Launcher {
             return Ok(Launch {
                 recorded: None,
                 slice: None,
+                registration: None,
             });
         };
         let nonce = new_nonce()?;
@@ -128,6 +130,7 @@ impl Launcher {
         Ok(Launch {
             recorded: Some((held, r.method)),
             slice: None,
+            registration: None,
         })
     }
 
@@ -401,31 +404,51 @@ impl Launch {
         cancel: &Cancel,
         mut r: StepRun,
     ) -> StepRun {
-        let started = Instant::now();
+        let slice = self
+            .slice
+            .as_ref()
+            .and_then(|_| self.nonce().map(container::record_slice));
         let before = children_cpu();
-        let child = match self.spawn(cmd, spec, stdout, stderr) {
-            Ok(c) => c,
+        let ((child, started), _hook) = match cancel.launch(|| {
+            self.spawn(cmd, spec, stdout, stderr).map(|child| {
+                let stopper = child.stopper();
+                ((child, Instant::now()), move || stopper.stop())
+            })
+        }) {
+            Ok(Some(started)) => started,
+            Ok(None) => {
+                self.ended();
+                r.stopped = true;
+                return r;
+            }
             Err(e) => {
                 self.ended();
                 r.error = Some(format!("starting the step: {e}"));
                 return r;
             }
         };
-        let stopper = child.stopper();
-        let _hook = cancel.hook(move || stopper.stop());
+        r.launched = Some(started);
+        if let Some(registration) = &self.registration {
+            registration.started(slice);
+        }
         match child.wait() {
             Ok(o) => {
-                r.exit = Some(o.status);
-                r.peak = o.peak_bytes;
-                r.stopped = o.stopped;
-                r.limit = if o.memory_limit {
-                    Some("memory")
-                } else if o.time_limit {
-                    Some("time")
-                } else {
-                    None
-                };
                 if !o.started {
+                    r.launched = None;
+                }
+                r.exit = Some(o.status);
+                let (memory, peak) = o.step_memory(self.slice.as_ref(), spec.mem_bytes);
+                r.peak = peak;
+                r.stopped = o.stopped;
+                match memory {
+                    hgl_ai_cap::StepMemory::HostOom => {
+                        r.error = Some(hgl_ai_proto::build::HOST_OOM.into())
+                    }
+                    hgl_ai_cap::StepMemory::Limit => r.limit = Some("memory"),
+                    _ if o.time_limit => r.limit = Some("time"),
+                    _ => {}
+                }
+                if !o.started && r.error.is_none() {
                     r.error = Some(o.report(&spec).join("; "));
                 }
             }

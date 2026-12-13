@@ -24,7 +24,7 @@ use hgl_ai_proto::build::Platform;
 
 /// A request to stop: hooks run once, at [`Cancel::cancel`] or at once when added after it.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<Mutex<CancelState>>);
+pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 
 #[derive(Default)]
 struct CancelState {
@@ -48,16 +48,22 @@ impl Drop for Hook {
 
 impl Cancel {
     pub fn cancel(&self) {
+        let run_hooks = self.begin_cancel();
+        run_hooks();
+    }
+
+    /// Close the launch gate before sending the verdict. Run hooks after
+    /// releasing the coordinator lock since a hook may block.
+    pub(crate) fn begin_cancel(&self) -> impl FnOnce() + use<> {
         let hooks = {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if s.cancelled {
-                return;
-            }
             s.cancelled = true;
             std::mem::take(&mut s.hooks)
         };
-        for (_, h) in hooks {
-            h();
+        move || {
+            for (_, h) in hooks {
+                h();
+            }
         }
     }
 
@@ -67,7 +73,49 @@ impl Cancel {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+        self.1
+            .as_ref()
+            .is_some_and(|build| build.lock().unwrap_or_else(|e| e.into_inner()).cancelled)
+            || self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+    }
+
+    /// The scheduler forwards build stops to the child, but an earlier hook
+    /// may still be running. Consult the original decision at launch, too.
+    pub(crate) fn for_worker(&self, build: &Cancel) -> Self {
+        if self.same(build) {
+            self.clone()
+        } else {
+            Self(self.0.clone(), Some(build.0.clone()))
+        }
+    }
+
+    /// Serialize the final spawn and stop-hook registration with cancellation.
+    /// Do setup before this call and wait for the child only after it returns.
+    pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
+        &self,
+        start: impl FnOnce() -> Result<(T, F), E>,
+    ) -> Result<Option<(T, Hook)>, E> {
+        // Always take the build lock first. Both decisions stay fenced until
+        // the child is registered, even before the forwarding hook fires.
+        let build = self
+            .1
+            .as_ref()
+            .map(|b| b.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if s.cancelled || build.as_ref().is_some_and(|b| b.cancelled) {
+            return Ok(None);
+        }
+        let (child, stop) = start()?;
+        let id = s.next;
+        s.next += 1;
+        s.hooks.push((id, Box::new(stop)));
+        Ok(Some((
+            child,
+            Hook {
+                cancel: self.clone(),
+                id,
+            },
+        )))
     }
 
     pub fn hook(&self, f: impl Fn() + Send + 'static) -> Hook {
@@ -212,8 +260,10 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
-    /// Apply the reserved cap to the recorded step slice and its nested scopes.
+    /// Apply the kill limit to the recorded step slice and its nested scopes.
     pub limit_slice: bool,
+    /// The native executor publishes the slice name here for live RSS accounting.
+    pub slice: Option<crate::driver::SliceRegistration>,
     /// A supervisor-prepared directory on the execution host. Internal preflight
     /// commands keep their executor's own temporary directory.
     pub scratch: Option<String>,
@@ -242,6 +292,8 @@ pub enum CargoPaths {
 /// How a step ended.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepRun {
+    /// Set only when the process launch succeeds.
+    pub launched: Option<std::time::Instant>,
     pub exit: Option<i32>,
     pub wall: Duration,
     pub cpu: Option<Duration>,

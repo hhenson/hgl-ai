@@ -10,9 +10,11 @@ use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
 use hgl_ai_proto::build::{StepStatus, StepSummary};
 
 pub(super) struct StepContext<'a> {
+    pub started: std::time::Instant,
     pub selected_sdk: Option<(String, String)>,
     pub exec: &'a dyn Executor,
     pub ws: &'a Workspace,
+    pub build_stop: &'a Cancel,
     pub recipe: &'a Recipe,
     pub opts: &'a Options,
     pub build_env: Vec<(String, String)>,
@@ -148,10 +150,11 @@ impl StepContext<'_> {
             env.retain(|(key, _)| key != "HGL_AI_HGRAPH_TAG");
             env.push(("HGL_AI_HGRAPH_TAG".into(), tag.clone()));
         }
-        if let Some(admission) = &self.opts.admission {
-            admission.bound_jobs(&mut env);
+        if self.opts.admission.is_none() {
+            super::capacity::unpooled(step, exec.kind() == "local", &mut env);
         }
         Ok(StepSpec {
+            slice: Default::default(),
             limit_slice: self
                 .opts
                 .admission
@@ -184,7 +187,11 @@ impl StepContext<'_> {
         let ws = self.ws;
         let log_dir = &self.opts.log_dir;
         let log = self.log(step);
+        let cancel = &cancel.for_worker(self.build_stop);
         let r = exec.run_step(ws, &spec, &log, cancel);
+        st.start_offset_ms = r
+            .launched
+            .map(|t| t.saturating_duration_since(self.started).as_millis() as u64);
         if r.unreachable {
             st.status = StepStatus::Stopped;
             st.reason = Some("the remote dropped".into());
@@ -203,7 +210,10 @@ impl StepContext<'_> {
         st.log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
         st.status = if r.stopped {
             StepStatus::Stopped
-        } else if r.error.as_deref() == Some(crate::store::CARGO_CACHE_MISS) {
+        } else if matches!(
+            r.error.as_deref(),
+            Some(crate::store::CARGO_CACHE_MISS | hgl_ai_proto::build::HOST_OOM)
+        ) {
             StepStatus::NotRun
         } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {
             StepStatus::Pass

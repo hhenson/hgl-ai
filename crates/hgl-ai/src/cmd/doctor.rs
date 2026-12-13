@@ -103,7 +103,7 @@ async fn builder_tool_preflight(ctx: &Ctx, local: bool) -> Vec<doctor::Check> {
     let Ok(bus) = hgl_ai_bus::Bus::connect_configured(&cfg, credential).await else {
         return Vec::new();
     };
-    match hgl_ai_build::preflight::active_tool_gaps(&bus).await {
+    let mut checks: Vec<_> = match hgl_ai_build::preflight::active_tool_gaps(&bus).await {
         Ok(gaps) => gaps
             .into_iter()
             .filter(|gap| !local || gap.builder == cfg.host)
@@ -131,7 +131,27 @@ async fn builder_tool_preflight(ctx: &Ctx, local: bool) -> Vec<doctor::Check> {
             "cannot compare active recipes with live builder tools",
             "check hub access and the active recipes, then rerun doctor",
         )],
+    };
+    let since = chrono::Utc::now() - chrono::Duration::days(1);
+    match hgl_ai_build::store::admission_stats(&bus, |ended| ended >= since).await {
+        Ok(stats) => checks.extend(host_memory_warning(stats.host_oom)),
+        Err(_) => checks.push(doctor::Check::warn(
+            "builder memory",
+            "cannot read retained builder runs",
+            "check hub access and rerun doctor",
+        )),
     }
+    checks
+}
+
+fn host_memory_warning(count: usize) -> Option<doctor::Check> {
+    (count > 0).then(|| {
+        doctor::Check::warn(
+            "builder memory",
+            format!("{count} retained builds stopped with host out of memory in the last 24 hours"),
+            "inspect affected build summaries and adjust the builder reserve or job estimates",
+        )
+    })
 }
 
 /// Release preflight (hgl-ai#1198): for every configured GitHub repository whose
@@ -323,6 +343,17 @@ mod tests {
     use hgl_ai_gh::forge::{Adapter, RoleCredential};
 
     use super::*;
+
+    #[test]
+    fn doctor_warns_only_when_a_host_oom_was_seen() {
+        assert!(host_memory_warning(0).is_none());
+        assert!(
+            host_memory_warning(2)
+                .unwrap()
+                .detail
+                .contains("2 retained builds stopped with host out of memory")
+        );
+    }
 
     /// Replies from a function; records each URL.
     struct Scripted {

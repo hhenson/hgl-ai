@@ -14,7 +14,9 @@ use crate::exec::{Cancel, CargoPaths, Executor, HostError, Workspace};
 use crate::recipe::{Need, Recipe};
 use crate::selection;
 pub(crate) mod admission;
-pub use admission::BuildAdmission;
+pub use admission::{BuildAdmission, SliceRegistration};
+mod capacity;
+mod peaks;
 mod schedule;
 mod step;
 use step::StepContext;
@@ -159,6 +161,15 @@ pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
     s.reason = Some(reason.into());
     s.ended_at = Some(utc_now_stamp());
     s
+}
+
+pub(crate) fn sdk_not_run(s: Summary, why: String) -> Summary {
+    // Admission reports count the exact host OOM reason, including during preparation.
+    if why == hgl_ai_proto::build::HOST_OOM {
+        not_run(s, why)
+    } else {
+        not_run(s, format!("sdk:hgraph-sdks: {why}"))
+    }
 }
 
 /// Only after the executor has reaped its workers. An earlier failure
@@ -685,7 +696,7 @@ fn drive_at_width<const WIDTH: usize>(
             Err(_) if cancel.is_cancelled() => {}
             Err(why) => {
                 return Driven {
-                    summary: not_run(s, format!("sdk:hgraph-sdks: {why}")),
+                    summary: sdk_not_run(s, why),
                     unreachable: false,
                 };
             }
@@ -761,9 +772,11 @@ fn drive_at_width<const WIDTH: usize>(
         }
     };
     let context = StepContext {
+        started,
         selected_sdk,
         exec,
         ws,
+        build_stop: cancel,
         recipe,
         opts,
         build_env,

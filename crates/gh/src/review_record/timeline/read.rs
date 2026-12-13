@@ -216,7 +216,11 @@ pub async fn day<F: Forge>(
         // A forge that answers for none of them: no table, so a later report tries again.
         return Err(invalid("no pull request of that day could be read"));
     }
-    Ok(table::report(day, zone.name(), &timelines, unread))
+    let mut report = table::report(day, zone.name(), &timelines, unread);
+    report.admission = hgl_ai_build::store::admission_stats(bus, |at| zone.date(at) == day)
+        .await
+        .ok();
+    Ok(report)
 }
 
 /// Whether one of `reports` is the controller's and already has the table for `day`.

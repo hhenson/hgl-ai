@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use super::{Local, MacStepMode};
 use crate::Recipe;
 use crate::driver::{Options, SdkAuthority};
-use crate::exec::{Cancel, Executor, ResourceWait as Wait, Workspace};
+use crate::exec::{Cancel, Executor, ResourceWait as Wait, StepRun, Workspace};
 pub(super) use cache::Cache;
-use hgl_ai_proto::build::Platform;
+use hgl_ai_proto::build::{HOST_OOM, Platform};
 
 const MEM: u64 = 32 << 30;
 const SCRIPT: &str = "scripts/provision-hgraph-sdk.sh";
@@ -461,9 +461,16 @@ impl Provision<'_> {
         if result.stopped || self.cancel.is_cancelled() {
             return Err("stopped".into());
         }
-        if result.exit != Some(0) || result.limit.is_some() || result.error.is_some() {
-            return Err(format!("provisioning {tag} failed (log {LOG})"));
-        }
-        Ok(commit)
+        installer_result(tag, commit, result)
     }
+}
+
+fn installer_result(tag: &str, commit: String, result: StepRun) -> Result<String, String> {
+    if result.error.as_deref() == Some(HOST_OOM) {
+        return Err(HOST_OOM.into());
+    }
+    if result.exit != Some(0) || result.limit.is_some() || result.error.is_some() {
+        return Err(format!("provisioning {tag} failed (log {LOG})"));
+    }
+    Ok(commit)
 }

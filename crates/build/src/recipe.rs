@@ -258,6 +258,15 @@ pub struct Step {
     pub paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memcap_gb: Option<u64>,
+    /// Opt in to sharing this checkout with other opted-in steps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parallel_safe: bool,
+    /// Expected memory for one job, also the minimum needed to start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_per_job_mib: Option<u32>,
+    /// Optional working budget for inner jobs, leaving room for other processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_budget_mib: Option<u32>,
     /// Cargo output group for an audited concurrent recipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_group: Option<String>,
@@ -372,6 +381,10 @@ fn generated_path_ok(path: &str) -> bool {
 }
 
 impl Step {
+    pub(crate) fn job_bytes(&self) -> u64 {
+        u64::from(self.memory_per_job_mib.unwrap_or(1024)) << 20
+    }
+
     /// The command on `p`, if the step has one there.
     pub fn run_for(&self, p: Platform) -> Option<&str> {
         match &self.run {
@@ -545,6 +558,21 @@ impl Recipe {
             }
             if s.memcap_gb == Some(0) {
                 return Err(at("memcap_gb must be at least 1"));
+            }
+            if s.job_budget_mib
+                .is_some_and(|mib| (u64::from(mib) << 20) > s.memcap_bytes())
+            {
+                return Err(at("job_budget_mib exceeds memcap_gb"));
+            }
+            if s.memory_per_job_mib == Some(0) {
+                return Err(at("memory_per_job_mib must be at least 1"));
+            }
+            if let Some(budget) = s.job_budget_mib
+                && s.memory_per_job_mib.is_none_or(|job| budget < job)
+            {
+                return Err(at(
+                    "job_budget_mib requires memory_per_job_mib and must fit one job",
+                ));
             }
             if let Some(t) = &s.time
                 && hgl_ai_config::parse_duration(t).is_none_or(|d| d.is_zero())
@@ -898,11 +926,32 @@ time = "40m"
     }
 
     #[test]
-    fn memory_cap_must_fit_the_admission_counter() {
+    fn memory_cap_must_fit_the_byte_counter() {
         let text = "repo = 'demo'\n[[step]]\nname = 'one'\nrun = 'true'\n";
         let max = u64::MAX >> 30;
         assert!(Recipe::parse(&format!("{text}memcap_gb = {max}")).is_ok());
         assert!(Recipe::parse(&format!("{text}memcap_gb = {}", max + 1)).is_err());
+    }
+
+    #[test]
+    fn step_parallelism_is_opt_in_and_estimates_must_fund_a_job() {
+        let parse = |fields: &str| {
+            Recipe::parse(&format!(
+                "repo='demo'\n[[step]]\nname='one'\nrun='true'\n{fields}"
+            ))
+        };
+        let legacy = parse("").unwrap();
+        assert!(!legacy.steps[0].parallel_safe);
+        assert!(!toml::to_string(&legacy).unwrap().contains("parallel_safe"));
+        assert!(parse("memory_per_job_mib=0").is_err());
+        assert!(parse("job_budget_mib=1").is_err());
+        assert!(parse("memory_per_job_mib=1\njob_budget_mib=1025\nmemcap_gb=1").is_err());
+        assert!(parse("memory_per_job_mib=2\njob_budget_mib=1").is_err());
+        let opted = parse("parallel_safe=true\nmemory_per_job_mib=2\njob_budget_mib=2").unwrap();
+        assert_eq!(
+            Recipe::parse(&toml::to_string(&opted).unwrap()).unwrap(),
+            opted
+        );
     }
 
     #[test]

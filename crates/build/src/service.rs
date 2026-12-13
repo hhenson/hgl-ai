@@ -3120,7 +3120,7 @@ async fn execute_job(
         }
         let mut env = driver::build_env(&job.id, &ws);
         // Native lanes without a memory pool still share CPUs between builds.
-        // Pooled lanes also divide by step width, after applying recipe settings.
+        // Pooled lanes size jobs at dispatch, after applying recipe settings.
         if lane.step_pool.is_none() && lane.exec.kind() == "local" {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             let threads = driver::admission::cores_per_build(cores, lane.slots);
@@ -3159,10 +3159,7 @@ async fn execute_job(
         };
         let opts = Options {
             sdk_authority,
-            admission: lane
-                .step_pool
-                .as_ref()
-                .map(|pool| pool.build(&job.repo, stored.revision)),
+            admission: lane.step_pool.as_ref().map(|pool| pool.build()),
             only: job.steps.clone(),
             keep_going: job.keep_going,
             // A full PR verdict still skips main/release-only steps while running every
@@ -3321,6 +3318,12 @@ async fn execute_job(
 fn settle_failed_gate(gate: bool, summary: &mut Summary) -> bool {
     if !gate || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
         return false;
+    }
+    // A host OOM invalidates the gate even if a sibling already failed.
+    if summary.status == BuildStatus::NotRun
+        && summary.reason.as_deref() == Some(hgl_ai_proto::build::HOST_OOM)
+    {
+        return true;
     }
     // A sibling may have lost its connection and left a partial aggregate.
     summary.status = BuildStatus::Fail;
@@ -4717,13 +4720,9 @@ where
         .with_snapshots(cfg.snapshot_dir().map_err(|e| err(&e))?)
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         if let Some(gib) = cfg.builder.step_memory_gib {
-            let pool = driver::admission::Host::native(
-                gib,
-                cfg.builder.concurrency,
-                cfg.builder.parallel_revisions.clone(),
-                lane.runs.dir(),
-            )
-            .map_err(|e| err(&e))?;
+            let pool =
+                driver::admission::Host::native(gib, &cfg.builder, lane.runs.dir(), &lane.logs)
+                    .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));
@@ -5489,6 +5488,27 @@ mod tests {
         assert_eq!(end.status, BuildStatus::Fail);
         assert_eq!(end.steps[1].status, StepStatus::Stopped);
         assert_eq!(end.reason.as_deref(), Some("cancelled by w1"));
+    }
+
+    #[test]
+    fn host_oom_keeps_a_gate_not_run_despite_a_failed_sibling() {
+        use hgl_ai_proto::build::{HOST_OOM, VerdictValue, VerdictWord};
+
+        let mut killed = step("killed", StepStatus::NotRun, Some(137));
+        killed.reason = Some(HOST_OOM.into());
+        let mut run = summary(vec![step("failed", StepStatus::Fail, Some(1)), killed]);
+        run.head = Some("a".repeat(40));
+        run.base_sha = Some("b".repeat(40));
+        run.status = BuildStatus::NotRun;
+        run.reason = Some(HOST_OOM.into());
+        run.ended_at = Some("20261213T120000Z".into());
+
+        assert!(settle_failed_gate(true, &mut run));
+        assert_eq!(run.status, BuildStatus::NotRun);
+        assert_eq!(run.reason.as_deref(), Some(HOST_OOM));
+        let verdict = VerdictValue::of(&run).unwrap();
+        assert_eq!(verdict.word, VerdictWord::NotRun);
+        assert_eq!(verdict.reason.as_deref(), Some(HOST_OOM));
     }
 
     #[test]

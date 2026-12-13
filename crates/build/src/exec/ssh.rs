@@ -15,7 +15,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -454,8 +454,8 @@ struct Captured {
     startup_missing: bool,
 }
 
-fn waiting_for_bootstrap(ack: Option<&AtomicBool>) -> bool {
-    ack.is_some_and(|ack| !ack.load(Ordering::Acquire))
+fn waiting_for_bootstrap(ack: Option<&OnceLock<Instant>>) -> bool {
+    ack.is_some_and(|ack| ack.get().is_none())
 }
 
 fn bootstrap_failure(status: Option<i32>) -> String {
@@ -493,7 +493,7 @@ fn run_with_timeout(
             let _ = w.write_all(&data);
         });
     }
-    let ack = powershell_stdin.then(|| Arc::new(AtomicBool::new(false)));
+    let ack = powershell_stdin.then(|| Arc::new(OnceLock::new()));
     let out = child
         .stdout
         .take()
@@ -543,7 +543,7 @@ fn run_with_timeout(
 /// Consume an initial acknowledgement line without mixing it into Git output,
 /// step logs or stderr diagnostics. SSH may emit diagnostics before it; bound the
 /// scan even when a diagnostic has no newline.
-fn pump_output(r: impl Read, ack: Option<&AtomicBool>, mut emit: impl FnMut(&[u8])) {
+fn pump_output(r: impl Read, ack: Option<&OnceLock<Instant>>, mut emit: impl FnMut(&[u8])) {
     let mut r = BufReader::new(r);
     if let Some(ack) = ack {
         let mut line = Vec::new();
@@ -557,7 +557,7 @@ fn pump_output(r: impl Read, ack: Option<&AtomicBool>, mut emit: impl FnMut(&[u8
                 && matches!(line.strip_suffix(b"\n"), Some(text)
                     if text.strip_suffix(b"\r").unwrap_or(text) == remote_owner::PS_STDIN_ACK.as_bytes())
             {
-                ack.store(true, Ordering::Release);
+                let _ = ack.set(Instant::now());
                 break;
             }
             at_line_start = line.ends_with(b"\n");
@@ -578,7 +578,7 @@ fn pump_output(r: impl Read, ack: Option<&AtomicBool>, mut emit: impl FnMut(&[u8
 fn reader(
     r: impl Read + Send + 'static,
     limit: u64,
-    ack: Option<Arc<AtomicBool>>,
+    ack: Option<Arc<OnceLock<Instant>>>,
 ) -> std::sync::mpsc::Receiver<Vec<u8>> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2772,7 +2772,7 @@ impl Executor for Ssh {
         };
         let recorded_nonce = recorded.as_ref().map(|(_, nonce)| nonce);
         let ack = (self.dialect == Dialect::PowerShell && stdin_bytes.is_some())
-            .then(|| Arc::new(AtomicBool::new(false)));
+            .then(|| Arc::new(OnceLock::new()));
         let mut c = if ack.is_some() {
             conn.powershell_stdin_command()
         } else {
@@ -2787,13 +2787,23 @@ impl Executor for Ssh {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let generation = conn.generation();
-        let mut child = match c.spawn() {
-            Ok(c) => c,
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let (mut child, _hook) = match cancel.launch(|| {
+            c.spawn()
+                .map(|child| (child, move || s2.store(true, Ordering::SeqCst)))
+        }) {
+            Ok(Some(started)) => started,
+            Ok(None) => {
+                r.stopped = true;
+                return r;
+            }
             Err(e) => {
                 r.error = Some(format!("running ssh: {e}"));
                 return r;
             }
         };
+        let transport_started = Instant::now();
         if let (Some(data), Some(mut w)) = (stdin_bytes, child.stdin.take()) {
             std::thread::spawn(move || {
                 let _ = w.write_all(&data);
@@ -2836,9 +2846,6 @@ impl Executor for Ssh {
             });
         }
         drop(done_tx);
-        let stop = Arc::new(AtomicBool::new(false));
-        let s2 = stop.clone();
-        let _hook = cancel.hook(move || s2.store(true, Ordering::SeqCst));
         let deadline = started + step.time;
         let startup_deadline = started + PS_BOOTSTRAP_TIMEOUT.min(step.time);
         let mut startup_timed_out = false;
@@ -2962,12 +2969,20 @@ impl Executor for Ssh {
         }
         let tail = String::from_utf8_lossy(&stderr_tail.lock().unwrap_or_else(|e| e.into_inner()))
             .into_owned();
-        r.wall = started.elapsed();
+        // The deadline includes setup, but step timing begins at the payload's
+        // acknowledgement when the transport provides one. Discard a late
+        // acknowledgement that arrived while draining a timed-out session.
+        r.launched = match ack.as_deref() {
+            None => Some(transport_started),
+            Some(_) if startup_timed_out => None,
+            Some(ack) => ack.get().copied(),
+        };
+        r.wall = r.launched.map_or(Duration::ZERO, |at| at.elapsed());
         r.exit = Some(status.unwrap_or(128 + 9));
         let start = recorded
             .as_ref()
             .map(|(owner, nonce)| (*owner, nonce.as_str()));
-        let startup_missing = startup_timed_out || waiting_for_bootstrap(ack.as_deref());
+        let startup_missing = r.launched.is_none();
         if startup_missing {
             r.stopped = stop.load(Ordering::SeqCst);
             if startup_timed_out {
@@ -3523,7 +3538,7 @@ fn copy_with_tail(
     r: impl Read,
     file: &Mutex<std::fs::File>,
     tail: &Mutex<Vec<u8>>,
-    ack: Option<&AtomicBool>,
+    ack: Option<&OnceLock<Instant>>,
 ) {
     const KEEP: usize = 2048;
     pump_output(r, ack, |chunk| {
@@ -3894,7 +3909,7 @@ mod tests {
         let marker = remote_owner::PS_STDIN_ACK;
         let long_diagnostic = format!("{}{marker}\n", "x".repeat(8192));
         let input = format!("{long_diagnostic}warning\r\n{marker}\r\n{marker}\nerror");
-        let ack = AtomicBool::new(false);
+        let ack = OnceLock::new();
         let mut received = Vec::new();
         pump_output(input.as_bytes(), Some(&ack), |chunk| {
             received.extend_from_slice(chunk)

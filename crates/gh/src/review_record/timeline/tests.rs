@@ -614,6 +614,7 @@ fn the_day_table_groups_by_size_and_names_the_slowest() {
     );
     let text = report.render();
     assert!(text.starts_with("### Landing times · 2026-12-01 (UTC)\n"));
+    assert!(text.contains("Builder admission metrics unavailable."));
     assert!(text.contains("Without a line count: 1. Not readable: alpha#9."));
     assert!(text.contains("| pull request open to merged | 3 | 20m | 1.0h | 1 | 10.0h | 10.0h |"));
     assert!(text.contains("| Ready | 0 | unknown | unknown | 0 | unknown | unknown |"));
@@ -662,4 +663,47 @@ fn only_the_controllers_table_for_that_day_counts_as_carried() {
         &controller,
         day
     ));
+}
+
+#[test]
+fn daily_count_includes_host_oom_even_without_a_merged_pull() {
+    let mut oom = summary("not-run", 1, Some(2));
+    oom.builder_job = true;
+    oom.reason = Some(hgl_ai_proto::build::HOST_OOM.into());
+    oom.steps[0].admission_wait_ms = Some(25);
+    let mut previous = oom.clone();
+    previous.ended_at = Some("20261130T200000Z".into());
+    let mut cap = summary("fail", 3, Some(4));
+    cap.builder_job = true;
+    cap.steps[0].admission_wait_ms = Some(75);
+    let date = at(1).date_naive();
+    let mut reused = oom.clone();
+    reused.reused = Some(hgl_ai_proto::build::Reused {
+        from: BUILD.into(),
+        host: "h".into(),
+        how: hgl_ai_proto::build::ReuseKind::Attached,
+    });
+    let mut samples = hgl_ai_build::store::AdmissionSamples::default();
+    for run in [oom, previous, cap, reused] {
+        samples.record(&run, |t| t.date_naive() == date);
+    }
+    let stats = samples.finish();
+    assert_eq!(stats.host_oom, 1);
+    assert_eq!(stats.median_admission_wait_ms, Some(50));
+    let mut report = day::report(date, "UTC", &[], Vec::new());
+    report.admission = Some(stats);
+    let text = report.render();
+    assert!(text.contains("host out of memory"));
+    assert!(text.contains("Builder admission metrics are incomplete"));
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["admission"]["incomplete"],
+        true
+    );
+
+    report.admission = Some(hgl_ai_build::store::AdmissionSamples::default().finish());
+    assert!(
+        report
+            .render()
+            .contains("Builder admission metrics are incomplete")
+    );
 }
