@@ -251,3 +251,119 @@ async fn a_handoff_during_publication_retires_the_old_delivery() {
             .is_none()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_local_save_with_written_completion_recovers_after_restart() {
+    use hgl_ai_proto::build::{
+        BUILD_COMPLETION_VERSION, BuildCompletion, RunRecord, completion_delivery_key,
+        completion_digest, run_key,
+    };
+
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
+        .await
+        .unwrap();
+    let id = "20261213-061500-abcdef";
+    let mut job = step_job(&r, id, "quick");
+    let notify = Seat::new("w5").unwrap();
+    job.notify = Some(notify.clone());
+    let younger = step_job(&r, "20261213-061501-bcdef0", "quick");
+    r.send(&job).await;
+    let d = take_as_former(&r, &job.id).await;
+
+    // Simulate a crash after failed local final save and durable completion.<seq> create,
+    // before the terminal run.<id> CAS could run.
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(dir.join("summary.json.tmp")).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    let mut running = hgl_ai_build::request::queued(&job, &r.lane.record());
+    running.status = BuildStatus::Running;
+    store::run_put(&r.bus, &running).await.unwrap();
+
+    let mut saved = running.clone();
+    saved.status = BuildStatus::Pass;
+    saved.started_at = "20261213T060000Z".into();
+    saved.ended_at = Some("20261213T060005Z".into());
+    saved.wall_ms = 5000;
+    let completion = BuildCompletion {
+        v: BUILD_COMPLETION_VERSION,
+        delivery: d.seq,
+        job: job.clone(),
+        summary: saved.clone(),
+    };
+    let comp_bytes = serde_json::to_vec(&completion).unwrap();
+    let comp_key = completion_delivery_key(d.seq);
+    let comp_rev = r
+        .bus
+        .build_update_revision(&comp_key, &comp_bytes, 0)
+        .await
+        .unwrap();
+
+    // Direct re-invocation with newer timestamps/duration recovers the existing completion.
+    let mut newer = saved.clone();
+    newer.ended_at = Some("20261213T060099Z".into());
+    newer.wall_ms = 9900;
+    // Exercise redelivery through a restarted builder lane.
+    r.send(&younger).await;
+    d.nak(Duration::ZERO).await.unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+
+    assert_eq!(r.receipt(&job.id).await, saved);
+    assert_eq!(r.receipt(&younger.id).await.status, BuildStatus::Pass);
+    r.halt().await;
+
+    // Only `younger` ran; `job` recovered its saved hub completion without re-executing.
+    assert_eq!(marks(&r), [format!("quick {}", younger.id)]);
+    assert!(!dir.join(store::SUMMARY_FILE).exists());
+    assert_eq!(r.inbox_counts().await.0, 0);
+    assert!(
+        r.bus
+            .build_get("completion.loss.lab1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let run_entry = r.bus.build_get(&run_key(&job.id)).await.unwrap().unwrap();
+    let record: RunRecord = serde_json::from_slice(&run_entry.value).unwrap();
+    assert_eq!(record.summary, saved);
+    let proof = record.completion.expect("recovered completion provenance");
+    assert_eq!(proof.delivery, d.seq);
+    assert_eq!(proof.completion_rev, comp_rev);
+    assert_eq!(proof.digest, completion_digest(&comp_bytes));
+    assert!(proof.completion_rev < run_entry.revision);
+
+    // Calling run_put_claimed with a distinct timestamp recovers the existing completion bytes.
+    assert!(
+        store::run_put_claimed(&r.bus, &newer, &job, d.seq)
+            .await
+            .unwrap()
+    );
+    let after: RunRecord = serde_json::from_slice(
+        &r.bus
+            .build_get(&run_key(&job.id))
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    assert_eq!(after.summary, saved);
+    assert_eq!(after.completion, Some(proof));
+
+    for to in [&job.reply_to, &notify] {
+        let msg_id = store::ReceiptGeneration::Delivery(d.seq).message_id(to);
+        let note = r
+            .bus
+            .retained_note(Some(to), d.seq, &msg_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(store::parse_receipt(&note.note, id).unwrap(), saved);
+    }
+}
