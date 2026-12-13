@@ -793,9 +793,9 @@ impl Runs for PlainRuns {
     }
 }
 
-/// The unconfined modes' archive cache under `root` (`sources/archives`).
-pub(crate) fn archive_dir(root: &Path) -> Result<PathBuf, String> {
-    let archives = root.join("sources").join("archives");
+/// The unconfined modes' archive cache under `sources` (`<sources>/archives`).
+pub(crate) fn archive_dir(sources: &Path) -> Result<PathBuf, String> {
+    let archives = sources.join("archives");
     std::fs::create_dir_all(&archives).map_err(|e| format!("{}: {e}", archives.display()))?;
     Ok(archives)
 }
@@ -931,7 +931,7 @@ mod tests {
 
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
-        let archives = archive_dir(dir.path()).unwrap();
+        let archives = archive_dir(&dir.path().join("sources")).unwrap();
         let runs = dir.path().join("runs");
         let shared = dir.path().join("shared");
         let logs = dir.path().join("logs");

@@ -3501,6 +3501,209 @@ fn seat_submits_a_recipe_build_under_its_profile() {
     );
 }
 
+/// hgl-ai#1963: a foreground local build in a task directory (and under Seatbelt
+/// confinement) caches verified `[[source]]` archives under `<task>/builder/sources/archives`
+/// (single `sources` segment) instead of `<work_root>/builder/sources/sources/archives`,
+/// which Seatbelt and seat sandboxes deny writing.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn local_task_build_stages_sources_without_writing_work_root_builder() {
+    use sha2::Digest as _;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct RestorePermissions(PathBuf);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    let dir = Scratch::new("local-source-cache");
+    let work_root = dir.0.join("work");
+    let task = work_root.join("w1/demo-1");
+    let src = task.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("README.md"), "fixture\n").unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "fixture"]);
+
+    // Build a real .tar.gz fixture archive and a bin directory with the tracked
+    // curl-fixture script so the test needs no network and avoids ETXTBSY.
+    let payload_root = dir.0.join("payload");
+    let payload_dir = payload_root.join("fixture-1.0");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    std::fs::write(payload_dir.join("marker.txt"), "staged-ok\n").unwrap();
+
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let archive = bin.join("archive.tar.gz");
+    let tar_ok = Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive)
+        .arg("-C")
+        .arg(&payload_root)
+        .arg("fixture-1.0")
+        .status()
+        .unwrap();
+    assert!(tar_ok.success(), "creating fixture archive");
+    let archive_bytes = std::fs::read(&archive).unwrap();
+    let sha256 = hex::encode(sha2::Sha256::digest(&archive_bytes));
+    let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/build_cli/curl-fixture");
+    symlink(&stub, bin.join("curl")).unwrap();
+
+    // Mirror a seat's mapped home (`~/hgl-ai/work -> <work_root>`) and config.
+    let seat_home = task.join("seat-home");
+    std::fs::create_dir_all(seat_home.join("hgl-ai")).unwrap();
+    symlink(&work_root, seat_home.join("hgl-ai/work")).unwrap();
+
+    let cfg_path = dir.0.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "host = \"fixture\"\n\
+             [hub]\n\
+             url = \"nats://127.0.0.1:4222\"\n\
+             token_file = {}\n\
+             [paths]\n\
+             work_root = \"~/hgl-ai/work\"\n\
+             data_dir = \"~/.local/share/hgl-ai\"\n",
+            toml::Value::String(dir.0.join("missing.token").display().to_string()),
+        ),
+    )
+    .unwrap();
+
+    let recipe = task.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        format!(
+            "repo = \"demo\"\n\
+             [[source]]\n\
+             name = \"fixture\"\n\
+             url = \"https://example.invalid/fixture-1.0.tar.gz\"\n\
+             sha256 = \"{sha256}\"\n\
+             [[step]]\n\
+             name = \"check\"\n\
+             needs = [\"source:fixture\"]\n\
+             run = 'grep -qx staged-ok \"$HGL_AI_SOURCE_FIXTURE/fixture-1.0/marker.txt\"'\n"
+        ),
+    )
+    .unwrap();
+
+    let mut path_entries = vec![bin.clone()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let test_path = std::env::join_paths(path_entries).unwrap();
+
+    // Deny writes to `<work_root>` (while keeping `<task>` writable): POSIX read-only
+    // everywhere, plus real Seatbelt EPERM on macOS when outside an enclosing sandbox.
+    #[cfg(target_os = "macos")]
+    let (work_root_real, task_real) = (
+        work_root.canonicalize().unwrap(),
+        task.canonicalize().unwrap(),
+    );
+    std::fs::set_permissions(&work_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _restore = RestorePermissions(work_root.clone());
+
+    let run_build = |with_task: bool, extra: &[&str]| {
+        let mut cmd = hgl_ai();
+        #[cfg(target_os = "macos")]
+        if !hgl_ai_seatbelt::probe::is_confined().unwrap() {
+            cmd = in_scratch(Command::new(hgl_ai_seatbelt::EXEC));
+            cmd.arg("-D")
+                .arg(format!("DENIED_WORK={}", work_root_real.display()))
+                .arg("-D")
+                .arg(format!("ALLOWED_TASK={}", task_real.display()))
+                .args([
+                    "-p",
+                    concat!(
+                        "(version 1)",
+                        "(allow default)",
+                        "(deny file-write* (subpath (param \"DENIED_WORK\")))",
+                        "(allow file-write* (subpath (param \"ALLOWED_TASK\")))"
+                    ),
+                ])
+                .arg(env!("CARGO_BIN_EXE_hgl-ai"));
+        }
+        cmd.args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .args(extra)
+            .current_dir(&src)
+            .env("HOME", &seat_home)
+            .env("PATH", &test_path)
+            .env("HGL_AI_CONFIG", &cfg_path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("CARGO_HOME")
+            .env_remove("HGL_AI_HUB_CREDENTIAL")
+            .env_remove("HGL_AI_TURN")
+            .env_remove("HGL_AI_LOG");
+        if with_task {
+            cmd.env("HGL_AI_TASK_DIR", &task);
+        } else {
+            cmd.env_remove("HGL_AI_TASK_DIR");
+        }
+        cmd.output().unwrap()
+    };
+
+    // First run downloads through curl-fixture and caches under <task>/builder/sources/archives.
+    let first = run_build(true, &[]);
+    assert!(first.status.success(), "{}", text(&first));
+    let summary: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{}", text(&first));
+    assert!(
+        task.join("builder/sources/archives")
+            .join(&sha256)
+            .is_file(),
+        "verified archive must be cached at <task>/builder/sources/archives/<sha256>"
+    );
+    assert!(
+        !task.join("builder/sources/sources").exists(),
+        "archive cache path must not double the sources segment"
+    );
+    assert!(
+        !work_root.join("builder").exists(),
+        "in-seat local build must not create <work_root>/builder"
+    );
+
+    // Second run with the fake curl offline still passes from the task's archive cache.
+    std::fs::remove_file(&archive).unwrap();
+    let second = run_build(true, &[]);
+    assert!(second.status.success(), "{}", text(&second));
+    let summary: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{}", text(&second));
+
+    // Under Seatbelt without HGL_AI_TASK_DIR, the fallback stays inside --build-dir.
+    #[cfg(target_os = "macos")]
+    {
+        std::fs::write(&archive, &archive_bytes).unwrap();
+        let no_task_build = task.join("no-task-build");
+        let no_task_logs = task.join("no-task-logs");
+        let third = run_build(
+            false,
+            &[
+                "--dir",
+                src.to_str().unwrap(),
+                "--build-dir",
+                no_task_build.to_str().unwrap(),
+                "--log-dir",
+                no_task_logs.to_str().unwrap(),
+            ],
+        );
+        assert!(third.status.success(), "{}", text(&third));
+        let summary: serde_json::Value = serde_json::from_slice(&third.stdout).unwrap();
+        assert_eq!(summary["status"], "pass", "{}", text(&third));
+        assert!(
+            no_task_build
+                .join("hgl-ai-builder/sources/archives")
+                .join(&sha256)
+                .is_file()
+        );
+        assert!(!work_root.join("builder").exists());
+    }
+}
+
 #[test]
 fn build_watch_wrapper_omits_a_blank_watermark() {
     use std::os::unix::fs::{PermissionsExt, symlink};
