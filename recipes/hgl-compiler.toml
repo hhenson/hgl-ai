@@ -143,11 +143,13 @@ parser = "ctest"
 needs = ["step:runtime-sanitize", "sdk:hgraph-deps"]
 
 # The C++ target on the SDK (the ignored cpp tests), plain then sanitized.
+# The SDK script divides the step budget by up to eight cases and exports
+# the quotient as CMAKE_BUILD_PARALLEL_LEVEL (hgl-ai#2035).
 [[step]]
 name = "sdk-plain"
-run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && jobs=$(nproc) && cases=$((jobs < 8 ? jobs : 8)) && "$([ -x scripts/check-hgraph-sdk.sh ] && echo scripts/check-hgraph-sdk.sh || echo scripts/check-cpp-sdk.sh)" "$jobs" "$cases" --message-format=json'
+run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && jobs=$CMAKE_BUILD_PARALLEL_LEVEL && cases=$((jobs < 8 ? jobs : 8)) && "$([ -x scripts/check-hgraph-sdk.sh ] && echo scripts/check-hgraph-sdk.sh || echo scripts/check-cpp-sdk.sh)" "$jobs" "$cases" --message-format=json'
 platforms = ["linux"]
-env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "" }
+env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "16", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "" }
 cargo_group = "sdk"
 memcap_gb = 36
 time = "90m"
@@ -157,9 +159,9 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 [[step]]
 name = "sdk-sanitize"
 address_limit = false
-run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && jobs=$(nproc) && cases=$((jobs < 8 ? jobs : 8)) && "$([ -x scripts/check-hgraph-sdk.sh ] && echo scripts/check-hgraph-sdk.sh || echo scripts/check-cpp-sdk.sh)" "$jobs" "$cases" --message-format=json'
+run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && jobs=$CMAKE_BUILD_PARALLEL_LEVEL && cases=$((jobs < 8 ? jobs : 8)) && "$([ -x scripts/check-hgraph-sdk.sh ] && echo scripts/check-hgraph-sdk.sh || echo scripts/check-cpp-sdk.sh)" "$jobs" "$cases" --message-format=json'
 platforms = ["linux"]
-env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
+env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "16", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
 cargo_group = "sdk"
 memcap_gb = 44
 time = "120m"
@@ -168,6 +170,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 
 # Core's cases, held to crates/hgl_hgraph/ci/unsupported_cases.toml (before
 # hgl-compiler#1262, crates/hgl_cpp/...) by the build tool.
+# Limit concurrent per-file compiles for both cases and examples (hgl-ai#2035).
 [[step]]
 name = "build-tool-test"
 run = "cargo test --locked -p hgl_build_tool --message-format=json"
@@ -181,7 +184,7 @@ parser = "cargo"
 name = "core-cases"
 run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && cargo build --locked --bin hgl && cargo run --locked --quiet -p hgl_build_tool -- check-core "${CARGO_TARGET_DIR:-target}/debug/hgl" spec/hgl_core'
 platforms = ["linux"]
-env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "core"
 memcap_gb = 16
 time = "60m"
@@ -193,7 +196,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 name = "core-doc-examples"
 run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && "${CARGO_TARGET_DIR:-target}/debug/hgl" test spec/hgl_core/hgl --target "$([ -d crates/hgl_hgraph ] && echo hgraph || echo cpp)"'
 platforms = ["linux"]
-env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
+env = { CXX = "g++-15", CMAKE_BUILD_PARALLEL_LEVEL = "4", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 cargo_group = "core"
 memcap_gb = 8
 time = "60m"
