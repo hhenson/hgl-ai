@@ -1,12 +1,10 @@
 use super::Check;
 use hgl_ai_bus::privilege::Inventory;
-use hgl_ai_config::{CREDENTIAL_ENV, Config};
+use hgl_ai_config::Config;
 
 pub(super) fn checks(env: &crate::Env, cfg: &Config) -> Vec<Check> {
     let dir = env.account_paths.config_dir(&env.home);
-    let selected = std::env::var_os(CREDENTIAL_ENV)
-        .filter(|p| !p.is_empty())
-        .map(|p| env.expand(&p.to_string_lossy()));
+    let selected = env.credential_override.as_deref().map(|p| env.expand(p));
     let mut checks = vec![];
     let result =
         Inventory::scan(cfg, &dir, selected.as_deref(), |p| Ok(env.expand(p))).and_then(|files| {
@@ -37,6 +35,19 @@ mod tests {
     use super::*;
     use crate::doctor::{Level, tests::healthy};
     use hgl_ai_proto::{Role, Seat};
+
+    #[test]
+    fn doctor_checks_an_override_outside_the_account_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        let cfg = Config::load(&f.env.config_path).unwrap();
+        std::fs::write(f.env.home.join("external"), "role = controller").unwrap();
+        f.env.credential_override = Some("~/external".into());
+        let all = checks(&f.env, &cfg);
+        assert!(all.iter().any(|c| c.level == Level::Fail
+            && c.detail.contains("external")
+            && c.detail.contains("w1")));
+    }
 
     #[test]
     fn doctor_checks_the_account_even_with_another_config_and_no_override() {
