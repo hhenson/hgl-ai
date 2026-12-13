@@ -153,12 +153,15 @@ impl Bus {
     /// by it, so a login the host signed out of stops looking current. A newer
     /// observation of such a login from any host replaces the record and clears the mark.
     /// Only a record the host observed before `rec` is marked: a late or stale report never
-    /// hides a login the host reported later (hgl-ai#1585). Observations stamp the second,
-    /// so of two in the same second the one written to the KV first is the earlier, and
-    /// only while the KV holds `rec`'s own observation unmarked: a stale report, or one
-    /// already replaced, marks nothing of its second. Call it after [`Bus::usage_put`].
-    /// Returns the keys marked. A record with a profile is one of several logins the host
-    /// holds at once and replaces nothing.
+    /// hides a login the host reported later (hgl-ai#1585). When the host already holds a
+    /// profile-less record of the runtime reported after `rec`, mark `rec`'s own record
+    /// `replaced_by` the newest of them if the KV still holds `rec`'s observation unmarked
+    /// (same host, same `observed_at`, no profile; hgl-ai#1923), and leave other records
+    /// untouched. Observations stamp the second, so of two in the same second the one
+    /// written to the KV first is the earlier, and only while the KV holds `rec`'s own
+    /// observation unmarked: a stale report, or one already replaced, marks nothing of its
+    /// second. Call it after [`Bus::usage_put`]. Returns the keys marked. A record with a
+    /// profile is one of several logins the host holds at once and replaces nothing.
     pub async fn usage_supersede(&self, rec: &UsageRecord) -> Result<Vec<String>> {
         rec.validate()?;
         let mut marked = Vec::new();
@@ -169,7 +172,8 @@ impl Bus {
         let own = rec.key();
         let prefix = format!("{}.", rec.runtime);
         // The KV revision of `rec`'s own record, when that record is this observation and
-        // current: it orders a record of the same second (hgl-ai#1922).
+        // current: it orders a record of the same second (hgl-ai#1922) and gates marking
+        // `rec`'s own record when a newer login is already held (hgl-ai#1923).
         let own_revision = live_entry(store, &own).await?.and_then(|e| {
             winning(&e.value, &own)
                 .filter(|r| {
@@ -181,7 +185,96 @@ impl Bus {
                 .map(|_| e.revision)
         });
         let names = keys(self, store, |k| k.starts_with(&prefix) && k != own).await?;
+        let mut earlier = Vec::new();
+        let mut newest: Option<(chrono::DateTime<chrono::Utc>, bool, u64, String)> = None;
         for key in names {
+            let Some(e) = live_entry(store, &key).await? else {
+                continue;
+            };
+            let Some(other) = winning(&e.value, &key) else {
+                continue;
+            };
+            if other.host != rec.host
+                || other.profile.is_some()
+                || other.runtime != rec.runtime
+                || other.account == rec.account
+            {
+                continue;
+            }
+            if let Some(rank) = reported_after(&other, e.revision, rec, own_revision) {
+                if newest
+                    .as_ref()
+                    .is_none_or(|best| rank > (best.0, best.1, best.2))
+                {
+                    newest = Some((rank.0, rank.1, rank.2, other.account));
+                }
+            } else if other.replaced_by.as_deref() != Some(rec.account.as_str())
+                && reported_before(&other, e.revision, rec, own_revision)
+            {
+                earlier.push(key);
+            }
+        }
+        if let Some((_, _, _, replacer)) = newest {
+            if own_revision.is_some() {
+                let kv_subject = self.kv_subject(KV_USAGE, &own);
+                for attempt in 0..APPEND_ATTEMPTS {
+                    let Some(e) = live_entry(store, &own).await? else {
+                        break;
+                    };
+                    let Some(mut held) = winning(&e.value, &own) else {
+                        break;
+                    };
+                    if held.host != rec.host
+                        || held.profile.is_some()
+                        || held.observed_at != rec.observed_at
+                        || held.replaced_by.is_some()
+                    {
+                        break;
+                    }
+                    // The history gets the observation as it won the key before the mark
+                    // changes the stored bytes (hgl-ai#1586).
+                    match self
+                        .usage_history_repair(store, &held, &e.value, e.revision)
+                        .await
+                    {
+                        Ok(Repair::Recorded(_)) => {}
+                        Ok(Repair::Moved) | Err(BusError::Conflict { .. }) => {
+                            tokio::time::sleep(backoff(attempt)).await;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    held.replaced_by = Some(replacer.clone());
+                    let value = serde_json::to_vec(&held)
+                        .map_err(|e| nats(&format!("encoding {own}"), e))?;
+                    let res = self
+                        .guarded(&kv_subject, async {
+                            store
+                                .update(&own, value.into(), e.revision)
+                                .await
+                                .map_err(|err| match err.kind() {
+                                    kv::UpdateErrorKind::WrongLastRevision => {
+                                        conflict(&own, e.revision)
+                                    }
+                                    _ => nats(&format!("marking usage {own}"), err),
+                                })
+                        })
+                        .await;
+                    match res {
+                        Ok(_) => {
+                            marked.push(own.clone());
+                            break;
+                        }
+                        Err(BusError::Conflict { .. }) => {
+                            tokio::time::sleep(backoff(attempt)).await;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            return Ok(marked);
+        }
+        for key in earlier {
             let kv_subject = self.kv_subject(KV_USAGE, &key);
             for attempt in 0..APPEND_ATTEMPTS {
                 let Some(e) = live_entry(store, &key).await? else {
@@ -647,6 +740,34 @@ fn reported_before(
         }
         (Some(old_at), Some(new_at)) => old_at < new_at,
         _ => false,
+    }
+}
+
+/// Ordering rank for a same-host record observed after `rec`: `(observed_at, unmarked,
+/// revision)`. In the same second only an unmarked record written to the KV after `rec`'s
+/// own current record counts: a replaced record's KV revision is the mark's, not its
+/// observation's (hgl-ai#1923).
+fn reported_after(
+    other: &UsageRecord,
+    other_revision: u64,
+    rec: &UsageRecord,
+    own_revision: Option<u64>,
+) -> Option<(chrono::DateTime<chrono::Utc>, bool, u64)> {
+    let (Some(other_at), Some(rec_at)) = (
+        parse_stamp(&other.observed_at),
+        parse_stamp(&rec.observed_at),
+    ) else {
+        return None;
+    };
+    if other_at > rec_at {
+        Some((other_at, other.replaced_by.is_none(), other_revision))
+    } else if other_at == rec_at
+        && other.replaced_by.is_none()
+        && own_revision.is_some_and(|own| other_revision > own)
+    {
+        Some((other_at, true, other_revision))
+    } else {
+        None
     }
 }
 
