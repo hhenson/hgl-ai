@@ -477,13 +477,10 @@ async fn review_path(rules: Option<&str>) {
     event(&gh, &s, &b, &forgejo).await;
     let requests = notes_since(&b, first, ALL).await;
     assert_eq!(of_kind(&requests, Kind::Review).len(), 1);
-    assert!(!requests.iter().any(|n| n.body == "unrelated input"));
+    assert!(!requests.iter().any(|n| n.body == unrelated.body));
     round(&gh, &s, &b, &forgejo).await;
     let notes = notes_since(&b, first, ALL).await;
-    assert_eq!(
-        notes.iter().filter(|n| n.body == "unrelated input").count(),
-        1
-    );
+    assert_eq!(notes.iter().filter(|n| n.body == unrelated.body).count(), 1);
     let reviews = of_kind(&notes, Kind::Review);
     assert_eq!(reviews.len(), 1, "{notes:#?}");
     let reviewer = reviews[0].recipient.clone();
