@@ -20,7 +20,7 @@ use super::queue::{self, LandAsk};
 use crate::builds::{LandingTrees, Requests, VerdictState};
 use crate::forge::{ChangedPath, CheckRun, Forge, LandPull};
 use crate::gate::signoff::{self, SignoffNeed};
-use crate::gate::{carry, owner_questions, stack, waiver};
+use crate::gate::{carry, owner_questions, stack};
 use crate::tier::{self, LandingTier};
 use crate::train::history::{self, Prediction};
 use crate::{Error, Result, Settings};
@@ -304,7 +304,7 @@ pub fn evidence(
                         != Some(false) =>
                 {
                     entry.reviews.push(Review {
-                        waiver_reason: waiver::reason(&r).map(str::to_owned),
+                        waiver_reason: crate::gate::waiver::reason(&r).map(str::to_owned),
                         seq: crate::state::review_sequence(seq, msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
                         family: r.family,
@@ -456,7 +456,6 @@ pub struct Facts {
     pub changes: Read<Vec<ChangedPath>>,
     pub merges: Read<Merge>,
     pub authors: Read<Vec<Family>>,
-    pub gpt_author_seats: BTreeSet<String>,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -495,7 +494,6 @@ pub struct Shared {
     pub owner: String,
     pub controller: Seat,
     pub owner_bar: bool,
-    pub gpt_review_waiver: bool,
     pub batch_landing: bool,
     pub signoff_paths: Vec<String>,
     pub owner_question_labels: Vec<String>,
@@ -598,44 +596,27 @@ fn pull_line(f: &Facts) -> Line {
     }
 }
 
-/// The latest eligible clean receipt whose delta base has landed.
+/// The latest independent clean receipt whose delta base has landed.
 pub(crate) fn clean_at<'a>(
     evidence: &'a Evidence,
     head: &str,
     excluded: &BTreeSet<Family>,
     bases_on_main: &BTreeSet<String>,
-    waiver: waiver::Policy<'_>,
 ) -> Option<&'a Review> {
-    let clean = evidence
+    evidence
         .reviews
         .iter()
-        .filter(|r| r.head == head && r.clean);
-    let landed = |r: &&Review| {
-        r.review_base
-            .as_ref()
-            .is_none_or(|b| bases_on_main.contains(b))
-    };
-    // A pending delta cannot grant a waiver, but still supersedes the old one.
-    let waived = clean
-        .clone()
-        .filter(|r| r.family == Family::Gpt)
-        .max_by_key(|r| r.seq)
-        .filter(landed)
-        .filter(|r| r.waiver_reason.is_some() && waiver.permits(&r.reviewer));
-    clean
-        .filter(landed)
-        .filter(|r| !excluded.contains(&r.family))
-        .chain(waived)
+        .filter(|r| r.head == head && r.clean && !excluded.contains(&r.family))
+        .filter(|r| {
+            r.review_base
+                .as_ref()
+                .is_none_or(|b| bases_on_main.contains(b))
+        })
         .max_by_key(|r| r.seq)
 }
 
 /// Item 2 and the clean receipt it found.
-fn receipt_line<'a>(
-    f: &'a Facts,
-    head: &str,
-    signers: &[&Signed],
-    enabled: bool,
-) -> (Line, Option<&'a Review>) {
+fn receipt_line<'a>(f: &'a Facts, head: &str, signers: &[&Signed]) -> (Line, Option<&'a Review>) {
     let authors = match &f.authors {
         Ok(a) if a.is_empty() => {
             return (
@@ -653,14 +634,7 @@ fn receipt_line<'a>(
     };
     let mut excluded: BTreeSet<Family> = authors.iter().copied().collect();
     excluded.extend(signers.iter().map(|s| s.family));
-    let clean = |at: &str| {
-        let waiver = waiver::Policy::new(
-            enabled && at == head,
-            &f.gpt_author_seats,
-            signers.iter().any(|s| s.family == Family::Gpt),
-        );
-        clean_at(&f.evidence, at, &excluded, &f.bases_on_main, waiver)
-    };
+    let clean = |at: &str| clean_at(&f.evidence, at, &excluded, &f.bases_on_main);
     let ordinary = clean(head).or_else(|| {
         let parent = &f.main_merge()?.parent;
         let r = clean(parent)?;
@@ -696,15 +670,6 @@ fn receipt_line<'a>(
         Some(r)
     });
     if let Some(r) = receipt {
-        if excluded.contains(&r.family)
-            && let Some(reason) = &r.waiver_reason
-        {
-            let record = format!(
-                "clean receipt from {} ({}), same family, waived: {reason}",
-                r.reviewer, r.family
-            );
-            return (Line::new(2, Status::Holds, record), Some(r));
-        }
         let source = if ordinary.is_none() {
             format!("{}; ", patch.expect("selected patch proof").line())
         } else {
@@ -1203,8 +1168,8 @@ pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
     decision(f, shared).0
 }
 
-/// Return the receipt item 2 actually selected, including carry.
-pub(crate) fn decision<'a>(f: &'a Facts, shared: &Shared) -> (Vec<Line>, Option<&'a Review>) {
+/// The sequence belongs to the receipt item 2 actually selected, including carry.
+fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
     let first = pull_line(f);
     let Some(head) = f.head().map(str::to_owned) else {
         let mut lines = vec![first];
@@ -1220,7 +1185,28 @@ pub(crate) fn decision<'a>(f: &'a Facts, shared: &Shared) -> (Vec<Line>, Option<
         Vec::new()
     };
     let signed = signers.last().copied();
-    let (receipt, clean) = receipt_line(f, &head, &signers, shared.gpt_review_waiver);
+    let (mut receipt, clean) = receipt_line(f, &head, &signers);
+    // Report the latest GPT recommendation for manual review only. A later
+    // finding or a clean receipt without a reason supersedes an earlier one.
+    if receipt.status == Status::Missing
+        && let Some(review) = f
+            .evidence
+            .reviews
+            .iter()
+            .filter(|r| r.head == head && r.family == Family::Gpt)
+            .max_by_key(|r| r.seq)
+        && review.clean
+        && let Some(reason) = &review.waiver_reason
+    {
+        receipt = Line::new(
+            2,
+            Status::Missing,
+            format!(
+                "GPT waiver from {} not counted ({reason}). {}",
+                review.reviewer, receipt.record
+            ),
+        );
+    }
     (
         vec![
             first,
@@ -1232,7 +1218,7 @@ pub(crate) fn decision<'a>(f: &'a Facts, shared: &Shared) -> (Vec<Line>, Option<
             holds_line(f, shared),
             ask_line(f, &head, shared),
         ],
-        clean,
+        clean.map(|r| r.seq),
     )
 }
 
@@ -1244,8 +1230,8 @@ fn ready_items(lines: &[Line], gate: bool) -> bool {
 }
 
 fn ahead_sequence(f: &Facts, shared: &Shared) -> Option<u64> {
-    let (lines, clean) = decision(f, shared);
-    clean.filter(|_| ready_items(&lines, false)).map(|r| r.seq)
+    let (lines, seq) = decision(f, shared);
+    seq.filter(|_| ready_items(&lines, false))
 }
 
 /// Whether a pull request passes prerequisites 1 to 7 (the batch rule's test).
@@ -1527,15 +1513,11 @@ impl<F: Forge> Gather<'_, F> {
                 BTreeSet::new(),
             ),
         };
-        let mut gpt_author_seats = BTreeSet::new();
         let authors = match &pull {
             Err(e) => Err(e.clone()),
             Ok(p) => {
                 match crate::authors::authors_or_branch_tasks(self.bus, repo, pr, &p.branch).await {
-                    Ok(authors) => {
-                        gpt_author_seats = authors.gpt_seats;
-                        Ok(authors.families)
-                    }
+                    Ok(families) => Ok(families),
                     Err(Error::Invalid(e)) => Err(e),
                     Err(e) => return Err(e),
                 }
@@ -1646,7 +1628,6 @@ impl<F: Forge> Gather<'_, F> {
             changes,
             merges,
             authors,
-            gpt_author_seats,
             evidence,
             carry,
             same_patch,
@@ -1830,7 +1811,6 @@ fn capacity_rules(s: &Settings, repo: &str, rules: &crate::GateRules) -> Shared 
         owner: s.owner.clone(),
         controller: s.controller.clone(),
         owner_bar: rules.owner_bar,
-        gpt_review_waiver: rules.gpt_review_waiver,
         batch_landing: s.batch_landing(repo),
         signoff_paths: rules.signoff_paths.clone(),
         owner_question_labels: rules.owner_question_labels.clone(),
@@ -1954,7 +1934,6 @@ async fn shared_facts(
         owner: s.owner.clone(),
         controller: s.controller.clone(),
         owner_bar: rules.owner_bar,
-        gpt_review_waiver: rules.gpt_review_waiver,
         batch_landing: s.batch_landing(repo),
         signoff_paths: rules.signoff_paths.clone(),
         owner_question_labels: rules.owner_question_labels.clone(),

@@ -78,9 +78,6 @@ pub struct Pull {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Release {
     pub authors: Vec<crate::Family>,
-    /// Present only when the selected clean review relied on a GPT waiver.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waiver_authors: Option<std::collections::BTreeSet<String>>,
     pub skipped_verdicts: bool,
 }
 

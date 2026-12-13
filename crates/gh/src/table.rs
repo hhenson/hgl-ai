@@ -115,7 +115,8 @@ static READY_LABEL_MARKUP: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) enum ReadyFamily {
     None,
     Declared(Family),
-    /// No family can be recorded, and no other field stands in for it.
+    /// A declaration whose whole value is not a family name as written: nothing is recorded
+    /// from the comment, and no other field of it stands in.
     Invalid,
 }
 
@@ -433,8 +434,6 @@ pub struct PrInfo {
     pub note: Option<NoteState>,
     /// Families from every trusted Ready in either comment window, at any head.
     pub ready_families: Vec<Family>,
-    /// GPT signers, with None for any trusted Ready lacking clear provenance.
-    pub(crate) ready_gpt_seats: Vec<Option<hgl_ai_proto::Seat>>,
     /// `created_at` of the `Ready` comment at this head that still stands
     /// ([`crate::bot::ready_mark`]): its place in Ready order (WORK-6).
     pub ready_at: Option<String>,
@@ -580,37 +579,20 @@ pub(crate) fn pr_info(
         .and_then(|m| {
             crate::bot::ready_mark_for_train(&notes, &head, Some(&m.own), gap.as_deref()).at
         });
-    let mut ready_gpt_seats = Vec::new();
     let mut ready_families: Vec<Family> = comments
         .iter()
         .filter(|comment| crate::bot::is_note_author(&comment.author, note_authors))
         .filter_map(|comment| {
             let first = comment.body.lines().next()?.trim();
             let (state, head) = crate::bot::note_header(first)?;
-            if state != NoteState::Ready {
-                return None;
-            }
-            if head.is_none() {
-                ready_gpt_seats.push(None);
+            if state != NoteState::Ready || head.is_none() {
                 return None;
             }
             match ready_family(&comment.body) {
-                ReadyFamily::Declared(family) => {
-                    let seat = crate::bot::ready_signer(comment)
-                        .and_then(|s| hgl_ai_proto::Seat::new(s).ok())
-                        .filter(|s| !s.is_reserved());
-                    if family == Family::Gpt || seat.is_none() {
-                        ready_gpt_seats.push(seat);
-                    }
-                    Some(family)
-                }
-                missing => {
-                    ready_gpt_seats.push(None);
-                    if matches!(missing, ReadyFamily::Invalid) {
-                        tracing::warn!(
-                            "{repo}#{number}: a Ready comment declares an invalid family"
-                        );
-                    }
+                ReadyFamily::Declared(family) => Some(family),
+                ReadyFamily::None => None,
+                ReadyFamily::Invalid => {
+                    tracing::warn!("{repo}#{number}: a Ready comment declares an invalid family; nothing recorded from it");
                     None
                 }
             }
@@ -651,7 +633,6 @@ pub(crate) fn pr_info(
         base: p.base.clone(),
         note: note_state(&notes),
         ready_families,
-        ready_gpt_seats,
         ready_at: mark.at,
         ready_cleared: mark.cleared,
         carried_ready_at,

@@ -858,11 +858,12 @@ standing Ready while it is retained.
 }
 ```
 
-  For a clean GPT review of GPT work, end `evidence` with one verdict line,
-  `second family: needed` or `second family: not needed (reason)`. Supply a
-  nonempty reason. Only the latter can waive ROLE-11 at this head, and only
-  where `[github.gate.<repo>] gpt_review_waiver = true` (default off).
-  Config validation rejects enabling it until batch review ships (hgl-ai#2062).
+  For a clean GPT review of GPT-written work, end `evidence` with a separate
+  line, `second family: needed` or `second family: not needed (reason)`.
+  Give a nonempty reason in parentheses for the latter. The receipt records
+  this recommendation. If item 2 is missing, `land check` shows the latest
+  GPT reviewer's waiver reason at that head for manual review. It does
+  not count toward landing. An absent or malformed line leaves the receipt valid.
 
   For a stack delta review, include `review_base` with the full predecessor SHA
   used for the diff. The gate counts a clean delta receipt once that SHA is
@@ -935,7 +936,7 @@ standing Ready while it is retained.
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
 | `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). `# taskpr REPO ISSUE PR` associates a task with the same-repository open PR on its implementor tree's current branch. With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
-| `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number. Sorted `task ISSUE` and `family FAMILY [SEAT MODEL]` lines. With GPT waivers, retain each GPT author seat from trees and stamped Readys (`-` for unknown model). Record `incomplete-ready` for a comment gap or incomplete Ready provenance, disabling waivers. CAS union only. |
+| `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `train.<repo>` | acting train passes | Console mirror (and legacy migration source) of `landing.<repo>.t`, written under the same landing fence so the `viewer` user's `train.*` watch stays current without letting a superseded holder overwrite it. `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
@@ -967,9 +968,6 @@ standing Ready while it is retained.
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and forge read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [scope=full] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree, and `scope=full` marks a full verdict: every step ran, none left out by path, in the key whose `<pair>` is over `<head> <main> r<rev> full` (hgl-ai#1073). A cold comparison verdict uses `<head> <main> r<rev> cold`, or `cold full` for a cold full build, so it sits beside and never displaces the warm verdict (hgl-ai#1066). The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once the forge reports the pull request merged or closed; swept 15 days after the hub wrote it. |
-
-An unattributed `family gpt` entry stays in the ledger even after a seat is
-recorded. Such a PR or task requires another family to review.
 
 The coordinator records every stamped Ready directly into its addressed number and stamped
 task ledger before routing filters or cursor advancement, without a head or PR lookup. Each

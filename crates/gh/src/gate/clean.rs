@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::{Family, repo_key};
+use hgl_ai_proto::repo_key;
 
 use super::{Pr, carry, signoff};
 use crate::land::check::{self, Evidence, Seats};
@@ -44,14 +44,13 @@ impl<'a> Reviews<'a> {
         let authors =
             crate::authors::authors_or_branch_tasks(self.bus, self.repo, pr.number, &pr.branch)
                 .await?;
-        if authors.families.is_empty() {
+        if authors.is_empty() {
             return Err(crate::invalid(format!(
                 "no author family recorded for #{}",
                 pr.number
             )));
         }
-        let mut excluded: BTreeSet<_> = authors.families.into_iter().collect();
-        let mut gpt_signed = false;
+        let mut excluded: BTreeSet<_> = authors.into_iter().collect();
         if self.rules.owner_bar {
             let changes = signoff::changes_in(git, main, &pr.head).await?;
             if signoff::needed(true, &self.rules.signoff_paths, Ok(&changes)).required() {
@@ -69,18 +68,14 @@ impl<'a> Reviews<'a> {
                 } else {
                     None
                 };
-                for signer in check::applicable_signers(ev, &pr.head, merge.as_ref()) {
-                    gpt_signed |= signer.family == Family::Gpt;
-                    excluded.insert(signer.family);
-                }
+                excluded.extend(
+                    check::applicable_signers(ev, &pr.head, merge.as_ref())
+                        .iter()
+                        .map(|s| s.family),
+                );
             }
         }
         let bases = check::bases_on_main(git, main, ev).await;
-        let waiver = super::waiver::Policy::new(
-            self.rules.gpt_review_waiver,
-            &authors.gpt_seats,
-            gpt_signed,
-        );
-        Ok(check::clean_at(ev, &pr.head, &excluded, &bases, waiver).is_some())
+        Ok(check::clean_at(ev, &pr.head, &excluded, &bases).is_some())
     }
 }

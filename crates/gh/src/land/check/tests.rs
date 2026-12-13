@@ -74,7 +74,6 @@ fn shared(repo: &str) -> Shared {
         owner: "hhenson".into(),
         controller: Seat::new("controller").unwrap(),
         batch_landing: false,
-        gpt_review_waiver: false,
         owner_bar: core || repo == "hgl_spec",
         signoff_paths: if core {
             vec!["spec/".into(), "hgl/".into()]
@@ -133,7 +132,6 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
             })
             .collect()),
         merges: Ok(Merge::Clean),
-        gpt_author_seats: BTreeSet::new(),
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
@@ -212,66 +210,50 @@ fn every_recorded_land_ask_is_eligible() {
 }
 
 #[test]
-fn gpt_waiver_counts_at_the_reviewed_head_and_keeps_the_owner_bar() {
+fn a_gpt_waiver_is_reported_only_when_item_two_is_missing_and_never_counts() {
     let r = recorded();
     let mut c = case(&r, "hgl_core", 406).clone();
-    c.authors = vec!["gpt".into()];
-    let note = &mut c.notes[0].note;
-    let mut receipt = crate::gate::bound_receipt(&r.owner, note, true).unwrap();
-    receipt
-        .evidence
-        .push_str("\nsecond family: not needed (only a pin update)");
-    note.body = serde_json::to_string(&receipt).unwrap();
-    let mut f = facts(&r, &c);
-    let mut rules = shared(&c.repo);
-    rules.gpt_review_waiver = true;
-    let check = |f: &Facts| report(f, &Ok(Vec::new()), &rules);
-    assert_eq!(line(&check(&f), 2).status, Status::Missing, "unknown seat");
-    f.gpt_author_seats.insert("w1".into());
-    assert_eq!(
-        line(&alone(&f), 2).status,
-        Status::Missing,
-        "off by default"
+    let mut receipt = crate::gate::bound_receipt(&r.owner, &c.notes[0].note, true).unwrap();
+    let mut same_family = |evidence: &str| {
+        receipt.evidence = evidence.into();
+        c.notes[0].note.body = serde_json::to_string(&receipt).unwrap();
+        let mut f = facts(&r, &c);
+        // Even a malformed recommendation leaves this independent review valid.
+        let independent = alone(&f);
+        assert_eq!(independent.outcome.exit_code(), 0, "{evidence}");
+        assert!(!line(&independent, 2).record.contains("not counted"));
+        f.authors = Ok(vec![Family::Gpt]);
+        f
+    };
+    let baseline = alone(&same_family("checked the pin"));
+    assert_eq!(baseline.outcome.exit_code(), 3);
+    for evidence in [
+        "second family: needed",
+        "second family: not needed ( )",
+        "second family: needed\nsecond family: not needed (pin only)",
+        "second family: not needed (pin only)\nextra",
+    ] {
+        assert_eq!(line(&alone(&same_family(evidence)), 2), line(&baseline, 2));
+    }
+    let mut f = same_family("checked the pin\nsecond family: not needed (pin only)\n");
+    let report = refused(&f, 2, Status::Missing, "waiver is advisory");
+    assert_eq!(report.outcome, baseline.outcome);
+    assert!(
+        line(&report, 2)
+            .record
+            .contains("GPT waiver from r23 not counted (pin only)")
     );
-    let pass = check(&f);
-    assert_eq!(pass.outcome, Outcome::Ready, "{}", pass.text());
-    assert_eq!(
-        line(&pass, 2).record,
-        "clean receipt from r23 (gpt), same family, waived: only a pin update"
-    );
-    assert_eq!(ahead_sequence(&f, &rules), Some(f.evidence.reviews[0].seq));
-    let release = crate::cap::assess(&f, &rules).0.unwrap();
-    assert_eq!(release.waiver_authors.as_ref(), Some(&f.gpt_author_seats));
-
-    let mut denied = f.clone();
-    denied.gpt_author_seats.insert("r23".into());
-    assert_eq!(line(&check(&denied), 2).status, Status::Missing);
-    let mut denied = f.clone();
-    denied.evidence.signoffs[0].family = Family::Gpt;
-    assert_eq!(line(&check(&denied), 2).status, Status::Missing);
-    denied.evidence.signoffs.clear();
-    assert_eq!(line(&check(&denied), 3).status, Status::Missing);
-    let mut denied = f.clone();
-    denied.evidence.reviews[0].review_base = Some(OTHER.into());
-    assert_eq!(line(&check(&denied), 2).status, Status::Missing);
-    denied.bases_on_main.insert(OTHER.into());
-    assert_eq!(check(&denied).outcome, Outcome::Ready);
-    denied.evidence.reviews[0].head = OTHER.into();
-    assert_eq!(line(&check(&denied), 2).status, Status::Missing);
-
+    assert_eq!(ahead_sequence(&f, &shared(&c.repo)), None);
     let mut newer = f.evidence.reviews[0].clone();
     newer.seq += 1;
-    newer.review_base = Some(OTHER.into());
-    f.evidence.reviews.push(newer.clone());
-    assert_eq!(line(&check(&f), 2).status, Status::Missing);
-    f.evidence.reviews.pop();
     newer.waiver_reason = None;
-    f.evidence.reviews.push(newer);
-    assert_eq!(line(&check(&f), 2).status, Status::Missing);
-    f.bases_on_main.insert(OTHER.into());
-    assert_eq!(line(&check(&f), 2).status, Status::Missing);
-    f.evidence.reviews.last_mut().unwrap().clean = false;
-    assert_eq!(line(&check(&f), 4).status, Status::Fails);
+    newer.head = OTHER.into();
+    f.evidence.reviews.insert(0, newer);
+    assert_eq!(line(&alone(&f), 2), line(&report, 2));
+    f.evidence.reviews[0].head.clone_from(&c.head);
+    assert_eq!(line(&alone(&f), 2), line(&baseline, 2));
+    f.evidence.reviews[0].clean = false;
+    assert_eq!(line(&alone(&f), 2), line(&baseline, 2));
 }
 
 #[test]

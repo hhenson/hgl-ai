@@ -55,15 +55,9 @@ impl<'a> Dispatch<'a> {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
-    let (release, reason) = assess(f, shared);
-    (release.is_none(), reason)
-}
-
 /// A missing build is an ordinary wait. A failed read is not evidence that no build
 /// failed. Let land check decide which families, delta bases and findings qualify.
-pub(crate) fn assess(f: &Facts, shared: &Shared) -> (Option<capacity::Release>, String) {
+pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
     // ROLE-26: capacity frees only on an eligible clean review at the current head.
     let current;
     let f = if f.carry.as_ref().is_ok_and(Option::is_none)
@@ -78,7 +72,7 @@ pub(crate) fn assess(f: &Facts, shared: &Shared) -> (Option<capacity::Release>, 
         };
         &current
     };
-    let (lines, clean) = check::decision(f, shared);
+    let lines = check::judge(f, shared);
     let head = f.head().unwrap_or_default();
     let reason = if let Some(why) = mutable_failure(f, shared, &lines) {
         why
@@ -109,20 +103,12 @@ pub(crate) fn assess(f: &Facts, shared: &Shared) -> (Option<capacity::Release>, 
         if waits.is_empty() {
             waits.push("landing");
         }
-        let authors = f.authors.clone().unwrap_or_default();
-        let waiver_authors = clean
-            .filter(|r| authors.contains(&r.family))
-            .map(|_| f.gpt_author_seats.clone());
         return (
-            Some(capacity::Release {
-                authors,
-                waiver_authors,
-                skipped_verdicts: matches!(f.verdicts, Ok(check::Verdicts::Skipped)),
-            }),
+            false,
             format!("clean at {head}, waits for: {}", waits.join(", ")),
         );
     };
-    (None, format!("{reason} at {head}"))
+    (true, format!("{reason} at {head}"))
 }
 
 fn mutable_failure(f: &Facts, shared: &Shared, lines: &[check::Line]) -> Option<&'static str> {
@@ -430,18 +416,18 @@ impl History {
                 ..Default::default()
             };
             for p in pulls {
-                let (release, reason) = if p.draft {
-                    (None, "draft".into())
+                let (counts, reason) = if p.draft {
+                    (true, "draft".into())
                 } else if let Some(f) = facts.iter().find(|f| f.pr == p.number) {
-                    assess(f, &shared)
+                    counted(f, &shared)
                 } else if let Some(ev) = evidence.get(&(repo_key(repo), p.number)) {
                     if ev.reviews.iter().any(|r| !r.clean && r.head == p.head) {
-                        (None, format!("findings at {}", p.head))
+                        (true, format!("findings at {}", p.head))
                     } else {
-                        (None, "no eligible clean review".into())
+                        (true, "no eligible clean review".into())
                     }
                 } else {
-                    (None, "no review yet".into())
+                    (true, "no review yet".into())
                 };
                 let comments = p
                     .conversation
@@ -449,9 +435,14 @@ impl History {
                     .as_ref()
                     .map_or(&p.conversation.read, |g| &g.after);
                 let trusted = crate::bot::by_note_authors(comments, &s.note_authors);
+                let release = facts.iter().find(|f| !counts && f.pr == p.number).map(|f| {
+                    hgl_ai_proto::capacity::Release {
+                        authors: f.authors.clone().unwrap_or_default(),
+                        skipped_verdicts: matches!(f.verdicts, Ok(check::Verdicts::Skipped)),
+                    }
+                });
                 row.pulls.push(Pull {
                     draft: p.draft,
-                    clean: release.is_some(),
                     release,
                     ready: !p.draft
                         && !p.cross_repository
@@ -460,6 +451,7 @@ impl History {
                     number: p.number,
                     head: p.head.clone(),
                     branch: (!p.cross_repository).then(|| p.branch.clone()),
+                    clean: !counts,
                     exempt: false,
                     reason,
                 });
@@ -538,15 +530,8 @@ fn review_invalidated(
     p: &Pull,
 ) -> bool {
     changes.get(&(repo_key(repo), p.number)).is_some_and(|e| {
-        // A fresh GPT verdict may withdraw the waiver, or require a new
-        // delta-base proof. Leave requalification to the next full round.
-        let waived = p
-            .release
-            .as_ref()
-            .is_some_and(|r| r.waiver_authors.is_some());
-        e.reviews.iter().any(|r| {
-            r.head == p.head && (!r.clean || (waived && r.family == hgl_ai_proto::Family::Gpt))
-        }) || e.objections.iter().any(|r| r.head == p.head)
+        e.reviews.iter().any(|r| r.head == p.head && !r.clean)
+            || e.objections.iter().any(|r| r.head == p.head)
             || e.signoffs.iter().any(|r| r.head == p.head)
             || e.unread
                 .iter()
@@ -702,20 +687,6 @@ async fn reconcile_notes(
             if review_invalidated(&delta.changes, name, p) {
                 p.clean = false;
                 p.reason = format!("review changed at {}", p.head);
-            } else if let Some(seats) = p.release.as_ref().and_then(|r| r.waiver_authors.as_ref()) {
-                // Implementors can change during the final forge reads. Use
-                // the ledgers too, since Work retains only current trees.
-                let authors = crate::authors::authors_or_branch_tasks(
-                    bus,
-                    name,
-                    p.number,
-                    p.branch.as_deref().unwrap_or_default(),
-                )
-                .await;
-                if !authors.is_ok_and(|a| a.gpt_seats == *seats) {
-                    p.clean = false;
-                    p.reason = format!("waiver authors changed or unread at {}", p.head);
-                }
             }
         }
         let key = repo_key(name);
@@ -777,13 +748,6 @@ fn reconcile(row: &mut Row, open: Vec<crate::forge::OpenPull>, full: &str) {
     }
 }
 
-fn authors_unchanged(release: &capacity::Release, facts: &Facts, shared: &Shared) -> bool {
-    facts.authors.as_ref().ok() == Some(&release.authors)
-        && release.waiver_authors.as_ref().is_none_or(|seats| {
-            shared.gpt_review_waiver && !seats.is_empty() && *seats == facts.gpt_author_seats
-        })
-}
-
 async fn refresh_inventory<F: Forge>(
     forge_for: &impl Fn(&str) -> Result<F>,
     bus: &Bus,
@@ -807,7 +771,7 @@ async fn refresh_inventory<F: Forge>(
         } else if let Some(release) = &p.release {
             let (shared, facts) =
                 Box::pin(check::current_facts(&forge, s, bus, repo, &main, p)).await?;
-            if !authors_unchanged(release, &facts, &shared) {
+            if facts.authors.as_ref().ok() != Some(&release.authors) {
                 Some("authors changed or unread")
             } else {
                 let failure = mutable_failure(&facts, &shared, &check::judge(&facts, &shared));

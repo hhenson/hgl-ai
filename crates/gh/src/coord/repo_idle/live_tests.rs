@@ -385,65 +385,6 @@ async fn a_new_tree_binds_a_pending_snapshot_task_to_an_existing_pull_once() {
 }
 
 #[tokio::test]
-async fn waiver_capacity_rechecks_seats_and_new_verdicts_at_unchanged_refs() {
-    let Some(hub) = hub() else { return };
-    let bus = bus(&hub).await;
-    let mut s = crate::testutil::settings();
-    s.open_pr_caps.insert("demo".into(), 1);
-    s.gates.entry("demo".into()).or_default().gpt_review_waiver = true;
-    let head = "a".repeat(40);
-    let main = "b".repeat(40);
-    let fx = Fixture::with_settings(s, &["demo"]);
-    fx.api.set(|r| {
-        r.main.clone_from(&main);
-        r.pull(7, &head).branch = Some("work".into());
-    });
-    let mut tree: hgl_ai_proto::TreeRecord = serde_json::from_value(json!({
-        "host":"test","seat":"w1","task":{"repo":"demo","issue":99},"path":"unused",
-        "branch":"work","created_at":"20260401T080000Z","families":["gpt"]
-    }))
-    .unwrap();
-    bus.tree_put(&tree).await.unwrap();
-    let snap = json!({
-        "observed":chrono::Utc::now().timestamp(),"cadence_secs":300,"through":0,"pending":[],
-        "repos":{"demo":{"main":main,"cap":1,"count":0,"tasks":[],"pulls":[{
-            "number":7,"head":head,"branch":"work","draft":false,"ready":true,"clean":true,
-            "exempt":false,"reason":"clean","release":{"authors":["gpt"],
-                "waiver_authors":["w1"],"skipped_verdicts":false}
-        }]}}
-    });
-    bus.state_put("caps", &snap.to_string()).await.unwrap();
-    let check = async |free| {
-        let (read, _) = refresh(&fx, &bus, &[]).await.unwrap();
-        let row = &read.repos["demo"];
-        assert_eq!(row.available(), free, "{}", row.pulls[0].reason);
-        assert_eq!(row.pulls[0].clean, free);
-    };
-    check(true).await;
-    tree.seat = Seat::new("r1").unwrap();
-    bus.tree_put(&tree).await.unwrap();
-    check(false).await;
-    bus.tree_del(&tree.key()).await.unwrap();
-    check(true).await;
-    let mut note = Note::new(
-        tree.seat,
-        fx.s.controller.clone(),
-        Kind::Receipt,
-        json!({
-            "repo":"demo","pr":7,"head":head,"main":main,"reviewer":"r1",
-            "family":"gpt","model":"gpt-test","verdict":"clean",
-            "evidence":"second family: needed","limitations":"none"
-        })
-        .to_string(),
-    );
-    note.repo = Some("demo".into());
-    note.issue = 7;
-    note.head = Some(head.clone());
-    bus.send(&note).await.unwrap();
-    check(false).await;
-}
-
-#[tokio::test]
 async fn clean_capacity_requires_stable_main_and_pull_through_the_land_reads() {
     let Some(hub) = hub() else { return };
     let bus = bus(&hub).await;

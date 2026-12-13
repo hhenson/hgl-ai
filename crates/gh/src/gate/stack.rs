@@ -89,34 +89,14 @@ pub(super) async fn eligible_receipts(
             pending.insert(base.to_owned());
         }
     }
-    filter_pending(&mut receipts, &pending);
-    Ok(receipts)
-}
-
-/// A pending delta cannot grant a clean review, but still supersedes
-/// earlier GPT waivers at the same head.
-pub(super) fn filter_pending(receipts: &mut Vec<super::SeenReceipt>, pending: &BTreeSet<String>) {
-    if pending.is_empty() {
-        return;
-    }
-    let eligible = |r: &super::SeenReceipt| {
+    receipts.retain(|r| {
         r.receipt.verdict != hgl_ai_proto::Verdict::Clean
             || r.receipt
                 .review_base
                 .as_ref()
                 .is_none_or(|base| !pending.contains(base))
-    };
-    let mut superseded = BTreeSet::new();
-    for r in receipts.iter_mut().rev() {
-        let review = &r.receipt;
-        if review.family == hgl_ai_proto::Family::Gpt && r.sender == review.reviewer.as_str() {
-            r.waiver_superseded = superseded.contains(&review.head);
-            if !eligible(r) {
-                superseded.insert(review.head.clone());
-            }
-        }
-    }
-    receipts.retain(eligible);
+    });
+    Ok(receipts)
 }
 
 #[cfg(test)]

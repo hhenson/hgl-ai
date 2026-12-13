@@ -340,52 +340,6 @@ async fn exact_signoff_and_review_need_an_implementation_family_on_the_bound_tas
 }
 
 #[tokio::test]
-async fn gpt_waiver_excludes_past_authors_after_handoff_and_tree_removal() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let mut s = owner_bar();
-    s.gates.get_mut("alpha").unwrap().gpt_review_waiver = true;
-    register_seats(&b, &s).await;
-    register_pr_author(&b, "alpha").await;
-    bind_pr_task(&b, "alpha").await;
-    let mut tree = b.trees().await.unwrap().pop().unwrap();
-    crate::authors::record_round(&b, &s, &[], std::slice::from_ref(&tree))
-        .await
-        .unwrap();
-    b.tree_del(&tree.key()).await.unwrap();
-    tree.seat = Seat::new("w2").unwrap();
-    b.tree_put(&tree).await.unwrap();
-    let fx = scenario(&s, "alpha", HEAD, MAIN, &[STALE], false);
-    send_receipt(
-        &s,
-        &b,
-        "architect",
-        "architect",
-        HEAD,
-        ReceiptKind::Signoff,
-        Family::Claude,
-    )
-    .await;
-    let mut review = state::parse_receipt(&fixture("receipt.json")).unwrap();
-    review.family = Family::Gpt;
-    review.evidence = "second family: not needed (small diff)".into();
-    for seat in ["w1", "w2", "r3"] {
-        review.reviewer = Seat::new(seat).unwrap();
-        b.send(&receipt_note(&s, seat, &review)).await.unwrap();
-        let result = evaluate(&fx, &b, HEAD).await;
-        let expected = if seat == "r3" {
-            gate::Kind::WouldMerge
-        } else {
-            gate::Kind::Blocked
-        };
-        assert_eq!(result.kind(), expected, "{seat}: {}", result.line);
-    }
-    tree.families.push(Family::Gemini);
-    b.tree_put(&tree).await.unwrap();
-    assert_eq!(evaluate(&fx, &b, HEAD).await.kind(), gate::Kind::Blocked);
-}
-
-#[tokio::test]
 async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independence() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
@@ -609,7 +563,6 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
             &reviewed,
             &Default::default(),
             &Default::default(),
-            Default::default(),
         )
         .unwrap()
         .seq

@@ -148,9 +148,8 @@ pub fn short(sha: &str) -> &str {
 /// The gate settings of one repository, compiled.
 #[derive(Debug, Clone)]
 pub struct GateRules {
-    /// A clean review receipt is required (ROLE-11).
+    /// A clean review receipt from another family is required (ROLE-11).
     pub receipt: bool,
-    pub gpt_review_waiver: bool,
     pub carry_same_patch: bool,
     pub owner_bar: bool,
     /// Under `owner_bar`, the path prefixes whose change needs the sign-off; empty: every
@@ -475,7 +474,6 @@ impl Settings {
         global_paths.extend(r.global_paths.iter().cloned());
         GateRules {
             receipt: r.review_receipt,
-            gpt_review_waiver: r.gpt_review_waiver,
             carry_same_patch: r.carry_same_patch,
             owner_bar: r.owner_bar,
             signoff_paths: r.signoff_paths,

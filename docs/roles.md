@@ -204,17 +204,10 @@ In practice:
   receipt that carries from a reviewed parent. The bridges record the authors'
   families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
   exempt a repository. An architect can sign off on an owner-bar PR they authored.
-  **GPT waiver (hgl-ai#2062).** Config validation rejects enabling this
-  setting until batch review ships. With `[github.gate.<repo>] gpt_review_waiver = true`
-  (default off), the latest GPT clean review of GPT-only work may waive
-  a second family at that exact head. The final line of PROTO-19 `evidence` must
-  be `second family: not needed (reason)`. A missing, ambiguous or
-  `second family: needed` verdict requires another family. A delta review
-  supersedes an older waiver immediately and can grant one only once its base
-  lands. Author seats must be known and exclude the reviewer, including after
-  a handoff. Waivers do not carry. The train requests a fresh full review
-  through the controller when only a waiver covered the original head.
-  The owner bar and architect's family exclusion still apply.
+  The owner's exceptions under Reviewer families (a cross-model GPT reviewer for
+  GPT-written code when no Gemini reviewer is available, and earlier Astra-trial
+  rules before the 2026-12-13 switch to Gemini Carbon review) replace the
+  independent-family requirement for those cases only.
   The gate needs evidence of an implementation family before adding the signer's
   family to the review exclusions, including for carried receipts. The forge has no
   review bot (design.md §12.10 F). The reviewer seats are the review. When a review
@@ -411,7 +404,7 @@ In practice:
   reviewer new to the pull request is in round 1 whenever it is asked, and on the
   compiler repository, for paths that use an Astra final reviewer (in-flight Claude- or
   Kimi-written pull requests; see Reviewer families — pull requests written by
-  `gpt-6.3-astra` follow the GPT rules), the final reviewer reads from round 1
+  `gpt-6.3-astra` go to Gemini Carbon instead), the final reviewer reads from round 1
   alongside the first, not after it. The receipt
   binds the new exact head (ROLE-9); ROLE-10, ROLE-11 and ROLE-20 stay in force.
   Code carries it: every `review` request (the pool's or `hgl-ai note send --kind
@@ -444,14 +437,14 @@ In practice:
   may review architecture and documents. Review rounds come before audits.
   - Code written by Gemini Neon or Hydrogen seats (including the C++ runtime, the
     compiler repository, Core and the plugin): reviewed by GPT.
-  - On repositories with the GPT waiver, send GPT-written work to Sol. Ask
-    another family when Sol requires it or the waiver does not qualify.
-    Elsewhere Gemini Carbon reviews `gpt-6.3-astra` work.
+  - Pull requests written by a `gpt-6.3-astra` seat: reviewed by Gemini Carbon (chosen
+    by author model regardless of task complexity; replacing the 2026-12-12 Sol +
+    architect final trial path).
   - Code written by Claude or Kimi (in-flight tasks): Terra for first rounds, Sol
     for interim rounds; on the compiler repository Astra is the final reviewer,
     reading from round 1 alongside the first, not after it (Review rounds); never a
     seat run through Antigravity.
-  - Other code written by GPT outside the waiver repositories: Gemini through Antigravity, else a cross-model GPT
+  - Other code written by GPT: Gemini through Antigravity, else a cross-model GPT
     reviewer (an owner exception to ROLE-11's independence when no Gemini reviewer is
     available; decision q-45b28c04).
   - Otherwise the reviewer is never of the author's family. Each pull request has one
@@ -605,7 +598,9 @@ replay lacks decision-time inputs. The owner's ruling on the replacement check
 is pending in hgl-ai#1070. C1d pool removal also requires the owner's grid confirmation.
 
 When ROLE-11 requires a receipt, its reviewer is never of the author's family,
-except as Reviewer families and the GPT waiver allow.
+except as Reviewer families allows. A change a `gpt-6.3-astra` seat wrote needs a
+Gemini Carbon receipt (2026-12-13); another GPT-written change needs a Neon or
+Carbon receipt, else the cross-model GPT reviewer that exception names.
 The controller routes specification and Core reviews by hand, following the
 owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
 
@@ -622,7 +617,7 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
   - Gemini Neon and Hydrogen seats implement general work, including the C++ runtime,
     the compiler repository, Core and the plugin, reviewed by GPT.
   - `gpt-6.3-astra` seats are dispatched complex work (carrying `model:gpt-6.3-astra`);
-    their pull requests follow Reviewer families.
+    any pull request written by a `gpt-6.3-astra` seat is reviewed by Gemini Carbon.
   - Active scope restrictions stay in force alongside this rotation: the C++ runtime
     open-PR cap stays at 2 (ROLE-26) with no `gpt-6.3-astra` work on the C++ runtime,
     and compiler repository dispatch stays held outside the #1441 body-tree chain.

@@ -428,13 +428,6 @@ pub fn render_head(cfg: &crate::Config) -> String {
                 .map(|(r, _)| text(r)),
         )
     };
-    let waived = names(&|g| g.gpt_review_waiver);
-    if !waived.is_empty() {
-        let _ = write!(
-            head,
-            "; a different GPT seat may waive a second family for GPT work in {waived}"
-        );
-    }
     let bar = names(&|g| g.owner_bar);
     if !bar.is_empty() {
         let _ = write!(

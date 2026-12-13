@@ -221,8 +221,8 @@ turn's transcript. On a `tick` when the runbook's status cadence says a
 report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Judge each receipt at its exact head on the
-current `main`. A merge needs a clean receipt from another family unless
-`land check` accepts a GPT waiver under ROLE-11. The forge's `main` is
+current `main`. A merge needs a clean receipt from a family other than the
+author's; with no other family available nothing lands. The forge's `main` is
 protected and only the operator, as the lander, merges. Ask for one landing at a time
 only after every Land prerequisite in `skill/controller-runbook.md` tick step 9 holds at
 the exact head on current forge `main`:
@@ -232,7 +232,7 @@ the exact head on current forge `main`:
    `verdicts_skip_paths`).
 2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites:
    (1) open non-draft PR targeting `main` at the exact head,
-   (2) clean independent review receipt, GPT waiver or valid ROLE-11 carry,
+   (2) clean independent review receipt (or valid ROLE-11 carry),
    (3) architect sign-off (at the exact head, or a typed architect receipt carried across
    an eligible merge of `main` with identical file changes and objects, and no later or
    new-head objection; `docs/protocol.md` §4, `applicable_signers`) where
@@ -346,7 +346,8 @@ verdict to `clean` or `findings` and report the checks and validation scope in
 
 For a clean GPT review of GPT-written work, end `evidence` with a separate
 line, `second family: needed` or `second family: not needed (reason)`. Give
-the reason in parentheses. Only the latter can waive another review.
+a nonempty reason in parentheses for the latter. The receipt records your
+recommendation for manual review. It does not count toward landing.
 
 The same JSON fields apply in every runtime.
 

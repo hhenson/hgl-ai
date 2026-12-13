@@ -612,7 +612,8 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             s.push_str(
                 "When reviewing work by your own model family, end clean receipt evidence \
                  with a separate line, `second family: needed` or `second family: not needed (reason)`. \
-                 Give the reason for waiving another family.\n",
+                 Give a reason in parentheses for not requesting another family. \
+                 This recommendation is recorded but does not count toward landing.\n",
             );
             if let Some(t) = c.task.filter(|t| t.review) {
                 s.push_str(&review_rounds(t));
@@ -1488,6 +1489,8 @@ note = "console phases"
         assert!(p.contains("does NOT merge onto main (conflicts: src/x.rs)"));
         assert!(p.contains("PR review comment at the exact head and send the receipt note"));
         assert!(p.contains("second family: not needed (reason)"));
+        assert!(p.contains("second family: needed"));
+        assert!(p.contains("recorded but does not count toward landing"));
         assert!(
             p.contains("carries no round"),
             "a tree with no stamp is told no round, never round 2: {p}"

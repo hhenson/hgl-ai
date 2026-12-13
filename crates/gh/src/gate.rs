@@ -5,8 +5,8 @@
 //!   that bringing it up to date made;
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
-//! - unless exempt, it has an independent clean review or an exact-head GPT waiver
-//!   (ROLE-11), read from the hub. The PR ledger must name its task;
+//! - unless exempt, it has a clean review receipt (PROTO-19) from a model family none of the
+//!   task's authors used (ROLE-11), read from the hub. The PR ledger must name its task;
 //!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
 //!   PR's current branch. It can keep its parent's receipt if updating from main only brings
 //!   in unrelated paths. For hgl-ai, Git verifies receipt carry through merges from main,
@@ -184,15 +184,6 @@ pub type VerdictResult = (String, VerdictState);
 pub struct SeenReceipt {
     pub sender: String,
     pub receipt: ReviewReceipt,
-    /// A later GPT review at this head was filtered out for an unlanded base.
-    pub waiver_superseded: bool,
-}
-
-impl SeenReceipt {
-    /// The reviewer's declaration, independent of whether it still qualifies.
-    pub(crate) fn declares_waiver(&self) -> bool {
-        self.sender == self.receipt.reviewer.as_str() && waiver::reason(&self.receipt).is_some()
-    }
 }
 
 /// Everything the gate may read. `None` is not fetched yet.
@@ -231,7 +222,6 @@ pub struct Facts {
     pub(crate) owner_question: Option<Option<owner_questions::OwnerQuestion>>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
-    pub(crate) gpt_author_seats: std::collections::BTreeSet<String>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
     /// Only requested after the other carry rules have failed.
@@ -898,12 +888,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     if needs_receipt {
         let authors = need!(f.authors, Need::Authors);
         let receipts = need!(f.receipts, Need::Receipts);
-        let waiver = waiver::Policy::new(
-            rules.gpt_review_waiver,
-            &f.gpt_author_seats,
-            matches!(&f.signoff, Some(signoff::Signoff::Architect(s)) if s.contains(&Family::Gpt)),
-        );
-        match receipt_check(authors, receipts, head, waiver) {
+        match receipt_check(authors, receipts, head) {
             Ok(r) => line.push_str(&format!(
                 " reviewed head receipt {}/{}",
                 r.receipt.reviewer, r.receipt.family
@@ -917,7 +902,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                     let mut parent_review = None;
                     if repo != RECEIPT_CARRY_REPO
                         && merged == main
-                        && let Ok(r) = receipt_check(authors, receipts, parent, Default::default())
+                        && let Ok(r) = receipt_check(authors, receipts, parent)
                     {
                         let (mine, theirs) = need!(f.update_files, Need::UpdateFiles);
                         if let Some(w) = moved_in(mine, theirs, &rules.global_paths) {
@@ -1812,13 +1797,12 @@ pub(crate) async fn review_carries_to<G: Gh>(
 }
 
 /// ROLE-11 over what was read: a clean receipt for the given head, sent by the reviewer it
-/// names, independent or explicitly waived. Else why not, and whether waiting may
+/// names, from a family none of the authors used. Else why not, and whether waiting may
 /// bring one.
 fn receipt_check<'a>(
     authors: &std::result::Result<Vec<Family>, String>,
     receipts: &'a std::result::Result<Vec<SeenReceipt>, String>,
     head: &str,
-    waiver: waiver::Policy<'_>,
 ) -> std::result::Result<&'a SeenReceipt, (String, bool)> {
     let authors = match authors {
         Ok(a) if a.is_empty() => {
@@ -1848,19 +1832,12 @@ fn receipt_check<'a>(
         .filter(|r| r.receipt.head == head && r.receipt.reviewer.as_str() == r.sender)
         .collect();
     let names = |fs: &[Family]| fs.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(",");
-    // Only the latest GPT verdict may waive. A later "needed" revokes it.
-    let mut saw_gpt = false;
-    let latest_eligible = at_head.iter().rev().copied().find(|r| {
-        if r.receipt.verdict == Verdict::Findings || independent_clean(r, authors) {
-            return true;
-        }
-        if r.receipt.family != Family::Gpt || saw_gpt {
-            return false;
-        }
-        saw_gpt = true;
-        !r.waiver_superseded && waiver.permits(&r.sender) && r.declares_waiver()
-    });
-    if let Some(r) = latest_eligible.filter(|r| r.receipt.verdict == Verdict::Clean) {
+    let latest_eligible = at_head
+        .iter()
+        .rev()
+        .copied()
+        .find(|r| r.receipt.verdict == Verdict::Findings || independent_clean(r, authors));
+    if let Some(r) = latest_eligible.filter(|r| independent_clean(r, authors)) {
         return Ok(r);
     }
     let why = if at_head
@@ -2144,7 +2121,6 @@ async fn read_receipts_for_owner(
                 let seen = SeenReceipt {
                     sender: sn.note.sender.to_string(),
                     receipt: r,
-                    waiver_superseded: false,
                 };
                 // A genuine reissue can supersede a finding. A delayed copy
                 // must neither supersede it nor roll back a newer reissue.
@@ -2339,21 +2315,9 @@ async fn fill<F: Forge>(
         Need::Authors => {
             f.authors = Some(match bus {
                 Some(b) => {
-                    match crate::authors::gate_authors(
-                        b,
-                        repo,
-                        f.pr.number,
-                        &f.pr.branch,
-                        closes,
-                        rules.gpt_review_waiver,
-                    )
-                    .await
+                    match crate::authors::authors(b, repo, f.pr.number, &f.pr.branch, closes).await
                     {
-                        Ok(crate::authors::Authors {
-                            mut families,
-                            gpt_seats,
-                        }) => {
-                            f.gpt_author_seats = gpt_seats;
+                        Ok(mut families) => {
                             if let Some(signoff) = &f.signoff {
                                 signoff.add_families(&mut families);
                             }
@@ -3668,7 +3632,6 @@ mod tests {
             signoff_files: None,
             owner_question: None,
             authors: Some(Ok(vec![Family::Gpt])),
-            gpt_author_seats: Default::default(),
             receipt_carry: None,
             same_patch: None,
             declared: Vec::new(),
@@ -3689,7 +3652,6 @@ mod tests {
         SeenReceipt {
             sender: sender.into(),
             receipt,
-            waiver_superseded: false,
         }
     }
 
@@ -4194,70 +4156,6 @@ mod tests {
     }
 
     #[test]
-    fn gpt_waiver_needs_an_unambiguous_clean_verdict_from_another_seat() {
-        let mut f = allowed();
-        let mut rules = rules();
-        rules.gpt_review_waiver = true;
-        f.gpt_author_seats.insert("w1".into());
-        let passes = |f: &Facts| {
-            matches!(
-                decide(f, REPO, HEAD, &rules, &Opts::default()),
-                Step::Merge(_)
-            )
-        };
-        let mut gpt = receipt();
-        gpt.family = Family::Gpt;
-        for evidence in [
-            "clean",
-            "second family: needed",
-            "second family: not needed (  )",
-            "second family: not needed (reason) extra",
-            "second family: needed\nsecond family: not needed (reason)",
-            "> second family: not needed (reason)",
-            "second family: not needed (reason)\nmore",
-        ] {
-            gpt.evidence = evidence.into();
-            f.receipts = Some(Ok(vec![seen("r1", gpt.clone())]));
-            assert!(!passes(&f), "{evidence}");
-        }
-        gpt.evidence = "checked\nsecond family: not needed (docs only)\n".into();
-        f.receipts = Some(Ok(vec![seen("r1", gpt.clone())]));
-        assert!(passes(&f));
-        assert!(carry_verdicts(&f).is_empty());
-        f.gpt_author_seats.insert("r1".into());
-        assert!(!passes(&f));
-        f.gpt_author_seats.remove("r1");
-        f.receipts = Some(Ok(vec![seen("w1", gpt.clone())]));
-        assert!(!passes(&f));
-        let mut needed = gpt.clone();
-        needed.evidence = "second family: needed".into();
-        f.receipts = Some(Ok(vec![
-            seen("r1", gpt.clone()),
-            seen("r1", needed.clone()),
-        ]));
-        assert!(!passes(&f));
-        for mut delta in [needed, gpt.clone()] {
-            delta.review_base = Some(MAIN.into());
-            let mut reviews = vec![seen("r1", gpt.clone()), seen("r1", delta)];
-            stack::filter_pending(&mut reviews, &[MAIN.to_owned()].into());
-            assert_eq!(reviews.len(), 1);
-            f.receipts = Some(Ok(reviews));
-            assert!(!passes(&f));
-        }
-        let mut finding = gpt.clone();
-        finding.verdict = Verdict::Findings;
-        f.receipts = Some(Ok(vec![seen("r1", gpt), seen("r1", finding)]));
-        assert!(!passes(&f));
-        f.receipts
-            .as_mut()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .push(seen("r1", receipt()));
-        assert!(passes(&f));
-    }
-
-    #[test]
     fn receipt_chronology_applies_to_exact_head_and_carry_selectors() {
         let head = "a".repeat(40);
         let mut clean_ind = receipt();
@@ -4275,7 +4173,7 @@ mod tests {
             seen("r1", clean_ind.clone()),
             seen("r1", findings.clone()),
         ]);
-        let err = receipt_check(&authors, &r_cf, &head, Default::default()).unwrap_err();
+        let err = receipt_check(&authors, &r_cf, &head).unwrap_err();
         assert!(err.0.contains("have findings"), "{}", err.0);
 
         // Same-family clean cannot clear prior findings.
@@ -4284,7 +4182,7 @@ mod tests {
             seen("r1", findings.clone()),
             seen("r1", clean_author.clone()),
         ]);
-        let err = receipt_check(&authors, &r_cfa, &head, Default::default()).unwrap_err();
+        let err = receipt_check(&authors, &r_cfa, &head).unwrap_err();
         assert!(err.0.contains("have findings"), "{}", err.0);
 
         // A later independent clean clears findings.
@@ -4294,7 +4192,7 @@ mod tests {
             seen("r2", clean_ind_2.clone()),
         ]);
         assert_eq!(
-            receipt_check(&authors, &r_cfi, &head, Default::default())
+            receipt_check(&authors, &r_cfi, &head)
                 .unwrap()
                 .receipt
                 .reviewer
@@ -4381,13 +4279,9 @@ mod tests {
             let receipt = state::bound_receipt("owner", &note, false).unwrap();
             assert_eq!(receipt.repo, "alpha");
             let receipts = Ok(vec![seen("r1", receipt)]);
-            assert!(
-                receipt_check(&Ok(vec![Family::Gpt]), &receipts, HEAD, Default::default()).is_ok()
-            );
-            assert!(receipt_check(&Ok(vec![family]), &receipts, HEAD, Default::default()).is_err());
-            assert!(
-                receipt_check(&Ok(vec![Family::Gpt]), &receipts, MAIN, Default::default()).is_err()
-            );
+            assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, HEAD).is_ok());
+            assert!(receipt_check(&Ok(vec![family]), &receipts, HEAD).is_err());
+            assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, MAIN).is_err());
         }
     }
 
