@@ -1436,7 +1436,7 @@ pub fn upgrade(sys: &dyn System, f: &ForgeInstall, to: &str) -> Result<Vec<Strin
 mod tests {
     use super::*;
     use crate::sys::Output;
-    use crate::sys::fake::Fake;
+    use crate::sys::fake::{Fake, canonical_tempdir};
 
     /// `data` and `bin` under `dir`; the binary's link in `dir/links`.
     fn forge(dir: &Path) -> ForgeInstall {
@@ -1470,6 +1470,15 @@ unit_dir = "{d}/units"
     fn mkdir755(p: &Path) {
         std::fs::create_dir_all(p).unwrap();
         std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    /// Keep the simulated service distinct even on a runner with UID 4242.
+    fn role_uid() -> u32 {
+        // SAFETY: geteuid has no preconditions.
+        match unsafe { libc::geteuid() } {
+            4242 => 4243,
+            _ => 4242,
+        }
     }
 
     /// Whoever made `dir` stands for root in a test: the install trusts the directories it owns.
@@ -1621,7 +1630,7 @@ unit_dir = "{d}/units"
             if line.starts_with("id -u forgejo") || line.starts_with("id -g forgejo") {
                 return match service_uid {
                     Some(u) => Output::success(format!("{u}\n")),
-                    None if made.get() => Output::success("4242\n"),
+                    None if made.get() => Output::success(format!("{}\n", role_uid())),
                     None => Output::failure(1, "no such user"),
                 };
             }
@@ -1665,6 +1674,10 @@ unit_dir = "{d}/units"
         sys
     }
 
+    fn existing_host(dir: &Path) -> Fake {
+        host_with(dir, b"binary", sha(b"binary", "15.0.12"), Some(role_uid()))
+    }
+
     fn host(dir: &Path, body: &'static [u8], hash: String) -> Fake {
         host_with(dir, body, hash, None)
     }
@@ -1682,7 +1695,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_fresh_host_gets_a_user_a_verified_binary_secrets_ini_unit_and_a_start() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
         let next = install(&sys, &f).unwrap();
@@ -1729,7 +1742,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_download_that_does_not_match_its_published_hash_installs_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host(dir.path(), b"tampered", sha(b"binary", "15.0.12"));
         let e = install(&sys, &f).unwrap_err().to_string();
@@ -1741,7 +1754,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_release_that_changed_after_it_was_installed_is_refused_not_trusted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
         install(&sys, &f).unwrap();
@@ -1757,7 +1770,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_second_install_keeps_the_secrets_and_the_owner_token() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
         install(&sys, &f).unwrap();
@@ -1813,7 +1826,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_running_forge_is_adopted_with_its_ini_untouched_and_its_binary_kept_for_rollback() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, sys, ini) = populated(dir.path());
         let out = install(&sys, &f).unwrap();
         assert_eq!(
@@ -1855,7 +1868,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn an_ini_the_configuration_does_not_describe_stops_the_install_before_any_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, sys, ini) = populated(dir.path());
         let changed = String::from_utf8(ini)
             .unwrap()
@@ -1879,7 +1892,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_service_owned_parent_of_what_it_runs_is_refused_before_any_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         // The service user is whoever owns the directories the test made.
         let me = Fake::new(dir.path(), Os::Linux)
@@ -1893,9 +1906,9 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_world_writable_release_directory_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
-        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let sys = existing_host(dir.path());
         let bin = dir.path().join("bin");
         mkdir755(&bin);
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o777))
@@ -1907,7 +1920,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn the_owner_token_is_issued_again_under_a_new_name_after_an_interrupted_issuance() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
         install(&sys, &f).unwrap();
@@ -1933,7 +1946,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn it_needs_root_and_dry_run_changes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = Fake::new(dir.path(), Os::Linux);
         sys.on(|c| {
@@ -1961,7 +1974,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn an_upgrade_stays_on_the_line_and_goes_forward() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         assert!(upgrade_allowed(&f, "15.0.13").is_ok());
         assert!(upgrade_allowed(&f, "15.1.0").is_ok());
@@ -2032,7 +2045,7 @@ unit_dir = "{d}/units"
                 return Output::success("0\n");
             }
             if line.starts_with("id -u forgejo") || line.starts_with("id -g forgejo") {
-                return Output::success("4242\n");
+                return Output::success(format!("{}\n", role_uid()));
             }
             if line == "uname -m" {
                 return Output::success("x86_64\n");
@@ -2070,7 +2083,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn an_upgrade_dumps_stops_switches_and_starts_in_that_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, sys) = upgradable(dir.path(), "", false, false);
         let out = upgrade(&sys, &f, "15.0.13").unwrap();
         let runs = sys.runs();
@@ -2088,7 +2101,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_failure_after_the_stop_goes_back_and_says_it_was_verified() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         // The first switch to the new binary fails; the rollback's succeeds.
         let (f, sys) = upgradable(dir.path(), "mv -T", true, false);
         let e = upgrade(&sys, &f, "15.0.13").unwrap_err().to_string();
@@ -2112,7 +2125,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_rollback_that_fails_is_reported_as_failed_not_as_done() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         // Every restart fails: the new service does not come up and neither does the old.
         let (f, sys) = upgradable(dir.path(), "systemctl restart", false, false);
         let e = upgrade(&sys, &f, "15.0.13").unwrap_err().to_string();
@@ -2122,7 +2135,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn an_upgrade_with_nothing_to_go_back_to_stops_before_stopping_the_service() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, sys) = upgradable(dir.path(), "", false, false);
         std::fs::remove_file(dir.path().join("links/forgejo")).unwrap();
         let e = upgrade(&sys, &f, "15.0.13").unwrap_err().to_string();
@@ -2132,7 +2145,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_writable_higher_ancestor_of_the_releases_is_refused_before_any_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let mut f = forge(dir.path());
         // bin_dir is two levels below a directory that others can write.
         let open = dir.path().join("open");
@@ -2141,7 +2154,7 @@ unit_dir = "{d}/units"
             .unwrap();
         mkdir755(&open.join("deep"));
         f.server.as_mut().unwrap().bin_dir = Some(open.join("deep/bin").display().to_string());
-        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let sys = existing_host(dir.path());
         let e = install(&sys, &f).unwrap_err().to_string();
         assert!(e.contains("open is group- or world-writable"), "{e}");
         assert!(sys.runs().is_empty(), "{:?}", sys.runs());
@@ -2149,12 +2162,12 @@ unit_dir = "{d}/units"
 
     #[test]
     fn an_ancestor_owned_by_another_account_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
-        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let sys = existing_host(dir.path());
         // Root, for this test, is somebody else than the user that made the directories.
         let me = trust_the_test_user(dir.path());
-        set_test_trust(me + 1, dir.path());
+        set_test_trust(me ^ 1, dir.path());
         let e = install(&sys, &f).unwrap_err().to_string();
         assert!(e.contains("not root"), "{e}");
         assert!(sys.runs().is_empty());
@@ -2162,7 +2175,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn the_binary_is_looked_at_through_its_links() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         // The binary's directory is a link to a directory others can write.
         let open = dir.path().join("open");
         mkdir755(&open);
@@ -2170,7 +2183,7 @@ unit_dir = "{d}/units"
             .unwrap();
         std::fs::remove_dir(dir.path().join("links")).ok();
         let mut f = forge(dir.path());
-        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let sys = existing_host(dir.path());
         std::fs::remove_dir(dir.path().join("links")).unwrap();
         std::os::unix::fs::symlink(&open, dir.path().join("links")).unwrap();
         f.binary = dir.path().join("links/forgejo").display().to_string();
@@ -2180,7 +2193,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_retry_with_nothing_left_to_change_still_restarts_a_running_forge_onto_the_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, _, _) = populated(dir.path());
         // The first run changes the link and the unit, then stops before the restart.
         let sys = host_failing(
@@ -2210,7 +2223,7 @@ unit_dir = "{d}/units"
             b"binary",
             sha(b"binary", "15.0.12"),
             HostOpts {
-                service_uid: Some(4242),
+                service_uid: Some(role_uid()),
                 running: Some(release.clone()),
                 ..HostOpts::default()
             },
@@ -2231,7 +2244,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_restart_that_leaves_another_executable_running_is_not_reported_as_running() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, _, _) = populated(dir.path());
         // The service manager reports a main process that runs something else than the release.
         let other = dir.path().join("links/other");
@@ -2241,7 +2254,7 @@ unit_dir = "{d}/units"
             b"binary",
             sha(b"binary", "15.0.12"),
             HostOpts {
-                service_uid: Some(4242),
+                service_uid: Some(role_uid()),
                 running: Some(other),
                 ..HostOpts::default()
             },
@@ -2259,7 +2272,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_forge_running_from_another_configuration_file_is_not_started_a_second_time() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
         let unit = dir.path().join("units/forgejo.service");
@@ -2288,7 +2301,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn an_owner_token_file_is_made_on_one_descriptor_and_a_leftover_is_finished_or_replaced() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let token = dir.path().join("data/admin.token");
         // A new token is created, filled and handed over in one operation, not written by
@@ -2333,7 +2346,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_failure_while_the_owner_token_is_made_leaves_no_file_to_trust() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host_failing(
             dir.path(),
@@ -2348,7 +2361,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_new_process_left_running_means_the_rollback_is_reported_as_failed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         // The switch fails; the process the manager reports is the new binary even after the
         // restart onto the old one.
         let (f, sys) = upgradable(dir.path(), "mv -T", true, true);
@@ -2363,7 +2376,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_writable_directory_holding_a_link_of_the_configured_path_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let mut f = forge(dir.path());
         // The configured bin_dir is a link in a directory others can write; where it points is
         // root's and fine. Whoever can write `open` decides where the configured path leads.
@@ -2377,7 +2390,7 @@ unit_dir = "{d}/units"
         std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o777))
             .unwrap();
         f.server.as_mut().unwrap().bin_dir = Some(open.join("bin").display().to_string());
-        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let sys = existing_host(dir.path());
         let e = install(&sys, &f).unwrap_err().to_string();
         assert!(e.contains("open is group- or world-writable"), "{e}");
         assert!(sys.runs().is_empty(), "{:?}", sys.runs());
@@ -2385,7 +2398,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_directory_that_holds_only_an_intermediate_link_of_a_chain_is_refused_too() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let mut f = forge(dir.path());
         // bin_dir = a/l1/bin, where a/l1 -> ../b/l2 and b/l2 -> ../c. The configured path and
         // where it finally lands (c/bin) never name `b`, but whoever can write `b` decides where
@@ -2402,7 +2415,7 @@ unit_dir = "{d}/units"
         std::os::unix::fs::symlink("../c", b.join("l2")).unwrap();
         std::fs::set_permissions(&b, std::os::unix::fs::PermissionsExt::from_mode(0o777)).unwrap();
         f.server.as_mut().unwrap().bin_dir = Some(a.join("l1/bin").display().to_string());
-        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let sys = existing_host(dir.path());
         let e = install(&sys, &f).unwrap_err().to_string();
         assert!(
             e.contains(&format!("{} is group- or world-writable", b.display())),
@@ -2411,27 +2424,27 @@ unit_dir = "{d}/units"
         assert!(sys.runs().is_empty(), "{:?}", sys.runs());
         // The same chain with every directory root's is accepted.
         std::fs::set_permissions(&b, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let sys = existing_host(dir.path());
         install(&sys, &f).unwrap();
     }
 
     #[test]
     fn a_chain_of_links_that_never_ends_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let mut f = forge(dir.path());
         let a = dir.path().join("loop");
         mkdir755(&a);
         std::os::unix::fs::symlink("y", a.join("x")).unwrap();
         std::os::unix::fs::symlink("x", a.join("y")).unwrap();
         f.server.as_mut().unwrap().bin_dir = Some(a.join("x/bin").display().to_string());
-        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let sys = existing_host(dir.path());
         assert!(install(&sys, &f).is_err());
         assert!(sys.runs().is_empty());
     }
 
     #[test]
     fn a_staged_unit_the_manager_has_not_loaded_is_still_an_installed_unit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let units = dir.path().join("units");
         mkdir755(&units);
@@ -2456,7 +2469,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_link_target_is_followed_byte_for_byte_and_a_dangling_link_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let mut f = forge(dir.path());
         // a/l -> "../w " (a trailing space). `w` is safe; the directory the kernel follows, `w `,
         // is writable by others. A walk that trimmed the target would check `w` and pass.
@@ -2472,7 +2485,7 @@ unit_dir = "{d}/units"
         std::fs::set_permissions(&odd, std::os::unix::fs::PermissionsExt::from_mode(0o777))
             .unwrap();
         f.server.as_mut().unwrap().bin_dir = Some(a.join("l/bin").display().to_string());
-        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let sys = existing_host(dir.path());
         let e = install(&sys, &f).unwrap_err().to_string();
         assert!(
             e.contains(&format!("{} is group- or world-writable", odd.display())),
@@ -2520,7 +2533,7 @@ unit_dir = "{d}/units"
     #[test]
     fn the_owner_token_retry_looks_at_what_is_there_before_it_reads_or_removes_it() {
         // A FIFO at the name: refused, not read (a read would block forever), not removed.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
         install(&sys, &f).unwrap();
@@ -2559,7 +2572,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_nested_owner_token_is_removed_only_through_its_verified_parent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let mut f = forge(dir.path());
         f.server.as_mut().unwrap().admin_token_file = dir
             .path()
@@ -2592,7 +2605,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_unit_staged_beside_a_loaded_one_is_not_written_over() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, _, _) = populated(dir.path());
         let ours = format!("{}/data/custom/conf/app.ini", dir.path().display());
         let loaded = |dir: &Path| {
@@ -2601,7 +2614,7 @@ unit_dir = "{d}/units"
                 b"binary",
                 sha(b"binary", "15.0.12"),
                 HostOpts {
-                    service_uid: Some(4242),
+                    service_uid: Some(role_uid()),
                     unit_exec: Some(format!("/x web --config {ours}")),
                     ..HostOpts::default()
                 },
@@ -2641,7 +2654,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_loaded_unit_with_more_than_one_start_command_is_not_adopted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, _, _) = populated(dir.path());
         let ours = format!("{}/data/custom/conf/app.ini", dir.path().display());
         // The manager lists every command; the first is ours, a second runs something else.
@@ -2654,7 +2667,7 @@ unit_dir = "{d}/units"
                 b"binary",
                 sha(b"binary", "15.0.12"),
                 HostOpts {
-                    service_uid: Some(4242),
+                    service_uid: Some(role_uid()),
                     unit_exec: Some(format!(
                         "/x web --config {ours} ; ignore_errors=no ; }}\nExecStart={{ path=/y ; argv[]={second}"
                     )),
@@ -2669,7 +2682,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_dangling_staged_unit_is_an_unreadable_unit_not_an_absent_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let units = dir.path().join("units");
         mkdir755(&units);
@@ -2682,12 +2695,12 @@ unit_dir = "{d}/units"
 
     #[test]
     fn an_executable_whose_name_ends_in_a_space_keeps_its_name_to_the_rollback_copy() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let real = dir.path().join("real");
         mkdir755(&real);
         std::fs::write(real.join("fg "), b"the owner's build").unwrap();
-        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let sys = existing_host(dir.path());
         std::os::unix::fs::symlink("../real/fg ", dir.path().join("links/forgejo")).unwrap();
         let want = std::fs::canonicalize(real.join("fg ")).unwrap();
         assert_eq!(current_binary(&sys, &f).unwrap(), Some(want.clone()));
@@ -2707,7 +2720,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn two_installers_at_once_cannot_both_decide_from_the_same_state() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
         // One installer is in its read-decide-publish; another that arrives is refused, and it
@@ -2736,7 +2749,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn the_adoption_decision_is_made_under_the_installer_lock_not_before_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, _, ini) = populated(dir.path());
         // An INI the configuration does not describe would make the decision an error; with the
         // lock held by another installer the answer must be "another installer", which proves the
@@ -2765,7 +2778,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_pending_drop_in_that_changes_the_profile_is_refused_before_any_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, _, _) = populated(dir.path());
         let ours = format!("{}/data/custom/conf/app.ini", dir.path().display());
         // The base unit and the running command name this profile's INI; a drop-in written and
@@ -2778,7 +2791,7 @@ unit_dir = "{d}/units"
             b"binary",
             sha(b"binary", "15.0.12"),
             HostOpts {
-                service_uid: Some(4242),
+                service_uid: Some(role_uid()),
                 unit_exec: Some(format!("/x web --config {ours}")),
                 staged_cat: Some(staged),
                 ..HostOpts::default()
@@ -2950,7 +2963,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_pending_drop_in_written_with_spaces_around_the_equals_is_still_a_pending_drop_in() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let (f, _, _) = populated(dir.path());
         let ours = format!("{}/data/custom/conf/app.ini", dir.path().display());
         let staged = format!(
@@ -2961,7 +2974,7 @@ unit_dir = "{d}/units"
             b"binary",
             sha(b"binary", "15.0.12"),
             HostOpts {
-                service_uid: Some(4242),
+                service_uid: Some(role_uid()),
                 unit_exec: Some(format!("/x web --config {ours}")),
                 staged_cat: Some(staged),
                 ..HostOpts::default()
@@ -2977,7 +2990,7 @@ unit_dir = "{d}/units"
             b"binary",
             sha(b"binary", "15.0.12"),
             HostOpts {
-                service_uid: Some(4242),
+                service_uid: Some(role_uid()),
                 unit_exec: Some(format!("/x web --config {ours}")),
                 staged_cat: Some(staged),
                 ..HostOpts::default()
@@ -2991,7 +3004,7 @@ unit_dir = "{d}/units"
     #[test]
     fn configurations_that_share_a_unit_or_an_ini_share_a_lock_whatever_their_release_directories()
     {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         // The same unit, binary and INI; only the release directory differs.
         let mut other = f.clone();
@@ -3016,7 +3029,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn the_same_ini_is_one_lock_whatever_directory_holds_the_unit() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         // Another configuration for the same INI (the same data_dir), with its own unit
         // directory, so none of the unit-side lock paths is shared.
@@ -3039,7 +3052,7 @@ unit_dir = "{d}/units"
     #[cfg(unix)]
     #[test]
     fn a_directory_lock_is_held_on_the_directory_by_whichever_path_names_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let d = dir.path().join("d");
         std::fs::create_dir(&d).unwrap();
         let sys =
@@ -3074,7 +3087,7 @@ unit_dir = "{d}/units"
     #[test]
     fn a_refused_install_leaves_existing_directory_modes_as_it_found_them() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let bin = dir.path().join("bin");
@@ -3101,7 +3114,7 @@ unit_dir = "{d}/units"
         assert!(install(&sys, &f).is_err());
         assert_eq!((mode(&bin), mode(&units)), (0o700, 0o700));
         // A directory the install makes itself, because it was absent, is made with its mode.
-        let fresh = tempfile::tempdir().unwrap();
+        let fresh = canonical_tempdir();
         let f = forge(fresh.path());
         let sys = host(fresh.path(), b"binary", sha(b"binary", "15.0.12"));
         install(&sys, &f).unwrap();
@@ -3111,14 +3124,14 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_path_that_cannot_be_resolved_fails_the_install_before_any_write() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host_opts(
             dir.path(),
             b"binary",
             sha(b"binary", "15.0.12"),
             HostOpts {
-                service_uid: Some(4242),
+                service_uid: Some(role_uid()),
                 unresolvable: true,
                 ..HostOpts::default()
             },
@@ -3130,7 +3143,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn the_unit_the_service_manager_has_loaded_decides_which_ini_the_forge_runs_from() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let ours = format!("{}/data/custom/conf/app.ini", dir.path().display());
         let cases = [
@@ -3178,7 +3191,7 @@ unit_dir = "{d}/units"
 
     #[test]
     fn a_service_manager_that_cannot_answer_is_not_a_unit_that_is_absent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir();
         let f = forge(dir.path());
         let sys = host_opts(
             dir.path(),

@@ -399,6 +399,18 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
+name = "install-script-integration"
+# Real controlling terminals, signals and the printed daemon migration under its lock.
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib -- system::tests::the_printed_prompt client::macos::tests::printed_daemons"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/config/**", "Cargo.*", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+cargo_group = "hub"
+memcap_gb = 8
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "macos-client-handover-fixture"
 run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib client::macos::tests::bridge_install_and_handover_preview_migrate_the_incumbent_and_recover -- --exact"
 platforms = ["linux", "macos"]
