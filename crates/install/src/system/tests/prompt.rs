@@ -1,4 +1,4 @@
-//! Exercise the printed secret step on a fresh controlling terminal.
+//! Exercise the printed secret step on a fresh pseudo-terminal.
 
 use super::*;
 use std::fs::File;
@@ -13,7 +13,7 @@ struct Session(Option<Child>);
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(child) = &mut self.0 {
-            // SAFETY: setsid made the unreaped child its own group leader.
+            // SAFETY: the unreaped child leads its own process group.
             unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
             let _ = child.wait();
         }
@@ -21,6 +21,9 @@ impl Drop for Session {
 }
 
 fn terminal() -> (File, File) {
+    // Some openpty implementations use shared storage for the slave name.
+    static OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = OPEN.lock().unwrap();
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: openpty fills both descriptors on success. Use the system defaults.
     let rc = unsafe {
@@ -38,19 +41,32 @@ fn terminal() -> (File, File) {
     for fd in [&pair.0, &pair.1] {
         rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC).unwrap();
     }
+    // Start from the line discipline the test drives, regardless of host defaults.
+    let mut attrs = settings(&pair.1);
+    attrs.c_lflag |= libc::ECHO | libc::ICANON;
+    attrs.c_cc[libc::VEOF] = 4;
+    // SAFETY: apply the initialized settings to the same open slave.
+    assert_eq!(
+        unsafe { libc::tcsetattr(pair.1.as_raw_fd(), libc::TCSANOW, &attrs) },
+        0
+    );
     pair
 }
 
-fn echoes(tty: &File) -> bool {
+fn settings(tty: &File) -> libc::termios {
     let mut attrs = std::mem::MaybeUninit::uninit();
     // SAFETY: the slave is open and tcgetattr initializes attrs on success.
     unsafe {
         assert_eq!(libc::tcgetattr(tty.as_raw_fd(), attrs.as_mut_ptr()), 0);
-        attrs.assume_init().c_lflag & libc::ECHO != 0
+        attrs.assume_init()
     }
 }
 
-pub(super) fn check(input: impl FnOnce(&mut File, libc::pid_t), continues: bool) {
+fn echoes(tty: &File) -> bool {
+    settings(tty).c_lflag & libc::ECHO != 0
+}
+
+pub(super) fn check(input: impl Fn(&mut File, libc::pid_t), continues: bool) {
     let dir = tempfile::tempdir().unwrap();
     let sys = Fake::new(dir.path(), Os::Linux);
     let mut root = Root {
@@ -66,19 +82,46 @@ pub(super) fn check(input: impl FnOnce(&mut File, libc::pid_t), continues: bool)
         "trap ':' INT TERM HUP\nsudo() {{ echo writer; }}\n{}\necho after",
         root.script.join("\n")
     );
+    // Keep the slave independent of the shell's session lifetime on Darwin.
+    // stty and read use the inherited slave. The prompt pipe closes on early exit
+    // even though the parent keeps its slave open to check the final echo state.
+    let inherited = program
+        .replace("</dev/tty", "<&0")
+        .replace(">/dev/tty", ">&2");
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .args(["-c", &inherited])
+        .process_group(0)
+        .stderr(Stdio::piped());
+    run(shell, &input, continues);
+
+    // Also exercise the unmodified /dev/tty redirections on the Ubuntu path.
+    #[cfg(target_os = "linux")]
+    {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", &program]);
+        // SAFETY: make the slave the child's controlling terminal before exec.
+        unsafe {
+            shell.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        run(shell, &input, continues);
+    }
+}
+
+fn run(mut command: Command, input: &impl Fn(&mut File, libc::pid_t), continues: bool) {
     let (mut master, slave) = terminal();
     assert!(echoes(&slave));
-    let mut command = Command::new("/bin/sh");
     command
-        .args(["-c", &program])
         .stdin(slave.try_clone().unwrap())
         .stdout(Stdio::piped());
-    // SAFETY: only child-side session, terminal and signal setup before exec.
+    // SAFETY: only child-side signal setup before exec.
     unsafe {
         command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(io::Error::last_os_error());
-            }
             for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
                 if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
                     return Err(io::Error::last_os_error());
@@ -94,11 +137,16 @@ pub(super) fn check(input: impl FnOnce(&mut File, libc::pid_t), continues: bool)
     }
 
     let child = command.spawn().unwrap();
+    drop(command);
     let group = child.id() as libc::pid_t;
     let mut session = Session(Some(child));
     // The actual prompt is written only after stty has disabled echo.
     let mut shown = [0; TOKEN_PROMPT.len()];
-    master.read_exact(&mut shown).unwrap();
+    if let Some(pipe) = &mut session.0.as_mut().unwrap().stderr {
+        pipe.read_exact(&mut shown).unwrap();
+    } else {
+        master.read_exact(&mut shown).unwrap();
+    }
     assert_eq!(shown, TOKEN_PROMPT.as_bytes());
     assert!(!echoes(&slave));
     input(&mut master, group);
