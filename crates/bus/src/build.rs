@@ -39,6 +39,14 @@ pub(crate) fn is_builder_key(k: &str) -> bool {
     k.starts_with(BUILDER_PREFIX)
 }
 
+// A run updated between LastPerSubject batches can appear again. Each
+// candidate gets one summary read and one contribution to the sample.
+fn distinct_run_keys(mut keys: Vec<String>) -> Vec<String> {
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// One revision of an `HGL_BUILD` key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildEntry {
@@ -322,7 +330,8 @@ impl Bus {
                     .into_iter()
                     .any(|h| include(submitted.and_utc() + chrono::Duration::hours(h)))
             })
-            .await;
+            .await
+            .map(distinct_run_keys);
         }
         let mut keys = Vec::new();
         kv_read::read(
@@ -355,7 +364,7 @@ impl Bus {
             },
         )
         .await?;
-        Ok(keys)
+        Ok(distinct_run_keys(keys))
     }
 
     /// Write `HGL_HOSTS/builder.<label>`; it expires like a host record.
@@ -1284,6 +1293,16 @@ mod tests {
         CompletionProvenance, Platform, Tests, builder_inbox,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn updated_run_seen_across_batches_is_sampled_once() {
+        let a = "run.20261201-230000-aaaaaa";
+        let b = "run.20261201-230001-bbbbbb";
+        assert_eq!(
+            distinct_run_keys(vec![b.into(), a.into(), b.into()]),
+            [a, b]
+        );
+    }
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
         BuildJob {
