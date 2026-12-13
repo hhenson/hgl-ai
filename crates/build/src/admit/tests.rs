@@ -184,6 +184,7 @@ fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime<Utc>) -> S
         slot: None,
         worktree: false,
         reused: None,
+        reoffered_from: None,
         queued_ms: None,
         queue_position: None,
         status,
@@ -410,6 +411,7 @@ fn unchanged_nightlies_and_releases_cannot_attach_to_a_previous_pass() {
     use hgl_ai_proto::build::Trigger;
     let mut j = job("a");
     j.issue = 0;
+    j.recipe_rev = Some(5);
     for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
         j.worktree_trigger = Some(trigger);
         assert!(Identity::of(&j, 5, &["test"], &facts()).is_none());

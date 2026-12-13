@@ -257,9 +257,14 @@ impl Note {
         Ok(())
     }
 
-    /// The send-time refusal of a prose review request (hgl-ai#1709): only a `review` note
-    /// binds the reviewer's task to its head, so a `note` opening with `Review request`
-    /// leaves the task at the head it had and the typed receipt at the new head is refused.
+    /// The send-time refusals that protect the bus without breaking delivery of retained
+    /// notes:
+    ///
+    /// - A prose review request (hgl-ai#1709): only a `review` note binds the reviewer's
+    ///   task to its head, so a `note` opening with `Review request` is refused.
+    /// - A `Land:` ask to `operator` whose first line disagrees with the stamped envelope
+    ///   (hgl-ai#1944): `land pending` drops a mismatched ask silently, so refuse at send.
+    ///
     /// Not part of [`Note::validate`]: retained notes are still delivered.
     pub fn check_send(&self) -> Result<(), ProtoError> {
         if self.kind == Kind::Note && is_review_request(&self.body) {
@@ -268,6 +273,51 @@ impl Note {
                  head, so the reviewer's task is bound to that head and its receipt is accepted"
                     .into(),
             ));
+        }
+        if self.kind == Kind::Note && self.recipient.as_str() == "operator" {
+            self.check_land_ask()?;
+        }
+        Ok(())
+    }
+
+    fn check_land_ask(&self) -> Result<(), ProtoError> {
+        if !self.body.trim_start().starts_with("Land:") {
+            return Ok(());
+        }
+        if !self.body.starts_with("Land:") {
+            return Err(ProtoError::Note(
+                "Land: must open on the first line without leading whitespace, matching \
+                 `Land: REPO#PR head SHA` and the note target"
+                    .into(),
+            ));
+        }
+        let Some((repo, pr, head)) = parse_land_ask_line(&self.body) else {
+            return Err(ProtoError::Note(
+                "Land: expected `Land: REPO#PR head SHA` (full 40-hex commit) matching the note \
+                 target, or `land pending` will ignore it"
+                    .into(),
+            ));
+        };
+        let stamped_repo = self.repo.as_deref().map(repo_key);
+        if stamped_repo.as_deref() != Some(repo.as_str()) {
+            return Err(ProtoError::Note(format!(
+                "Land: names repository {repo:?}, which disagrees with the note's stamped \
+                 repository {:?}",
+                stamped_repo.as_deref().unwrap_or("<none>")
+            )));
+        }
+        if self.issue != pr {
+            return Err(ProtoError::Note(format!(
+                "Land: names PR #{pr}, which disagrees with the note's stamped issue #{}",
+                self.issue
+            )));
+        }
+        if let Some(envelope) = self.head.as_deref()
+            && !envelope.eq_ignore_ascii_case(&head)
+        {
+            return Err(ProtoError::Note(format!(
+                "Land: names head {head}, which disagrees with the note's stamped head {envelope}"
+            )));
         }
         Ok(())
     }
@@ -393,6 +443,34 @@ fn is_review_request(body: &str) -> bool {
     })
 }
 
+/// Parse the opening `Land: REPO#PR head SHA` line of a Land ask (hgl-ai#1944).
+/// Shared between send-time validation and `land pending` so a Land ask that passes send
+/// is never dropped silently for a header mismatch.
+pub fn parse_land_ask_line(body: &str) -> Option<(String, u64, String)> {
+    let rest = body
+        .lines()
+        .next()?
+        .trim_end()
+        .strip_prefix("Land:")?
+        .trim_start();
+    let (reference, rest) = rest.split_once(char::is_whitespace)?;
+    let (repo, pr) = reference.rsplit_once('#')?;
+    let pr = pr
+        .trim_end_matches([',', ';', '.'])
+        .parse()
+        .ok()
+        .filter(|pr| *pr > 0)?;
+    let repo = repo_key(repo);
+    build::check_repo(&repo).ok()?;
+    let head = rest
+        .strip_prefix("head ")?
+        .split_whitespace()
+        .next()?
+        .trim_matches([',', ';', '.', '(', ')', '[', ']']);
+    check_head(head).ok()?;
+    Some((repo, pr, head.to_ascii_lowercase()))
+}
+
 /// A bounded, unambiguous Git branch name. Never echo the input on failure.
 pub fn check_branch(branch: &str) -> Result<(), ProtoError> {
     if branch.is_empty()
@@ -509,5 +587,76 @@ mod tests {
         )
         .check_send()
         .unwrap();
+    }
+
+    /// hgl-ai#1944: a `Land:` ask to `operator` whose first line disagrees with its stamped
+    /// repository, issue or head would be dropped silently by `land pending`; refuse it at send.
+    #[test]
+    fn a_land_ask_disagreeing_with_its_stamp_is_refused_at_send() {
+        let stale = "6d027623".repeat(5);
+        let fresh = "4e888802".repeat(5);
+        let make = |repo: Option<&str>, issue: u64, head: Option<&str>, body: String| {
+            let mut n = Note::new(
+                Seat::new("controller").unwrap(),
+                Seat::new("operator").unwrap(),
+                Kind::Note,
+                body,
+            );
+            n.repo = repo.map(String::from);
+            n.issue = issue;
+            n.head = head.map(String::from);
+            n
+        };
+        let body = format!("Land: hgl-ai#1872 head {fresh}, clean receipt\n");
+        // Matching target and head (or no envelope head) passes.
+        make(Some("hgl-ai"), 1872, Some(&fresh), body.clone())
+            .check_send()
+            .unwrap();
+        make(Some("hgl-ai"), 1872, None, body.clone())
+            .check_send()
+            .unwrap();
+        // Stale head on the envelope is refused and names both heads.
+        let err = make(Some("hgl-ai"), 1872, Some(&stale), body.clone())
+            .check_send()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&fresh) && err.contains(&stale),
+            "should name both heads: {err}"
+        );
+        // Mismatched repository or PR number is refused.
+        let err = make(Some("other"), 1872, Some(&fresh), body.clone())
+            .check_send()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("repository"), "{err}");
+        let err = make(Some("hgl-ai"), 9999, Some(&fresh), body)
+            .check_send()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("PR #1872") && err.contains("#9999"), "{err}");
+        // Malformed or indented Land: line is refused.
+        for bad in [
+            format!(" Land: hgl-ai#1872 head {fresh}"),
+            "Land: hgl-ai#1872 head 4e888802".into(),
+            format!("Land: hgl-ai#1872 at {fresh}"),
+        ] {
+            let err = make(Some("hgl-ai"), 1872, Some(&fresh), bad.clone())
+                .check_send()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Land:"), "{bad:?}: {err}");
+        }
+        // A note to another seat (not operator) is untouched.
+        let mut other = Note::new(
+            Seat::new("controller").unwrap(),
+            Seat::new("w1").unwrap(),
+            Kind::Note,
+            format!("Land: hgl-ai#1872 head {fresh}"),
+        );
+        other.repo = Some("hgl-ai".into());
+        other.issue = 1872;
+        other.head = Some(stale);
+        other.check_send().unwrap();
     }
 }

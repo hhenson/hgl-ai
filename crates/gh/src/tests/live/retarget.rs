@@ -73,6 +73,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             class_seq: None,
             seq: Some(1),
             handoff_seq: Some(1),
+            assign_seq: None,
             assign_done_seq: None,
             sequence_start: None,
         })

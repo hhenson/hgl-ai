@@ -10,7 +10,6 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use futures::stream::{self, StreamExt, TryStreamExt};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, Platform, RemoteBoot, RestartWindow, StepStatus, Summary,
@@ -366,31 +365,7 @@ fn power_label(p: &hgl_ai_proto::Power) -> &'static str {
 
 async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
     let builders: Vec<BuilderRecord> = bus.builders().await?;
-    let inboxes: Vec<_> = builders
-        .iter()
-        .map(|b| (b.label.clone(), b.inbox.clone()))
-        .collect();
-    let pending: HashMap<_, _> =
-        stream::iter(inboxes.into_iter().map(|(label, inbox)| async move {
-            bus.builder_pending_jobs(&inbox)
-                .await
-                .map(|jobs| (label, jobs))
-        }))
-        .buffer_unordered(FETCH_CONCURRENCY)
-        .try_collect()
-        .await?;
-
-    // Old active runs survive the history trim. Read the retained records regardless of
-    // when a job was created. Read after the inboxes so a newly claimed run takes precedence.
-    let keys = bus.build_keys("run.").await?;
-    let summaries: Vec<Option<Summary>> = stream::iter(keys.into_iter().map(|key| async move {
-        bus.build_get(&key)
-            .await
-            .map(|entry| entry.and_then(|entry| serde_json::from_slice(&entry.value).ok()))
-    }))
-    .buffer_unordered(FETCH_CONCURRENCY)
-    .try_collect()
-    .await?;
+    let activity = bus.build_activity(&builders).await?;
 
     let prs_text = bus
         .state_get("prs")
@@ -420,15 +395,7 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
     let mut running_by_builder: HashMap<String, Vec<RunningBuildOut>> = HashMap::new();
     let mut queued = Vec::new();
     let mut queued_counts: HashMap<String, u64> = HashMap::new();
-    let mut seen = BTreeSet::new();
-
-    for s in summaries.iter().flatten() {
-        seen.insert(s.id.as_str());
-        // The owning host closes confirmed orphans in the run KV. Keep other
-        // active rows even when a builder heartbeat or an inbox delivery is absent.
-        if s.status.is_final() {
-            continue;
-        }
+    for s in &activity.runs {
         let total_steps = match s.total_steps {
             Some(n) => Some(n),
             None if matches!(s.status, BuildStatus::Running | BuildStatus::Paused) => {
@@ -458,12 +425,10 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
                 .then_with(|| a.id.cmp(&c.id))
         });
         let mut queue_depth = queued_counts.get(&b.label).copied().unwrap_or(0);
-        if let Some(jobs) = pending.get(&b.label) {
+        if let Some(jobs) = activity.pending.get(&b.label) {
             for (job, enqueued) in jobs {
-                if seen.insert(job.id.as_str()) {
-                    queue_depth += 1;
-                    queued.push(project_pending(job, &b, enqueued, &lookups, &trees));
-                }
+                queue_depth += 1;
+                queued.push(project_pending(job, &b, enqueued, &lookups, &trees));
             }
         }
         let state = if b.reachable {
@@ -542,6 +507,7 @@ mod tests {
             builder_job: true,
             slot: None,
             worktree: false,
+            reoffered_from: None,
             queued_ms: None,
             queue_position: None,
             source_head: None,

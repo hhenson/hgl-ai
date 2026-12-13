@@ -200,6 +200,68 @@ async fn same_patch_survives_interruption_after_dispatch_before_acknowledgement(
     assert!(log.contains("same-patch"), "{log}");
 }
 
+/// hgl-ai#1935: a recovered pre-dispatch trial E intent records the UUID on its
+/// first actual async acceptance, retires on a failed poll, and lets an exact-head
+/// review land without inheriting the carry marker. A resumed post-dispatch intent
+/// still suppresses the UUID.
+#[tokio::test]
+async fn recovered_pre_dispatch_trial_e_intent_retires_on_failed_async_poll() {
+    let failed = r#"{"status":"failed","details":{"message":"Merge conflict"}}"#;
+    // Post-dispatch recovery (pre_dispatch=false, sent=false): a previous dispatch
+    // may have reached the forge, so the UUID is not recorded and the intent stays.
+    {
+        let Some((_h, b, s)) = setup().await else {
+            return;
+        };
+        let mut uncertain = Progress::intent(HEAD);
+        uncertain.same_patch = true;
+        uncertain.pre_dispatch = false;
+        put(&b, &uncertain).await;
+        let gh = scripted(answer(true, PENDING, ""), Some(failed), &open());
+        let out = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+            .await
+            .unwrap();
+        assert_eq!(out.outcome.kind(), G::Blocked, "{}", out.outcome.line);
+        let kept = record(&b)
+            .await
+            .expect("uncertain prior dispatch must stay");
+        assert!(kept.sent && kept.uuid.is_none() && kept.same_patch);
+    }
+
+    // Pre-dispatch recovery (pre_dispatch=true, sent=false): records UUID and retires.
+    let Some((_h, b, s)) = setup().await else {
+        return;
+    };
+    let mut prior = Progress::intent(HEAD);
+    prior.same_patch = true;
+    assert!(prior.pre_dispatch && !prior.sent);
+    put(&b, &prior).await;
+    let gh = scripted(answer(true, PENDING, ""), Some(failed), &open());
+    let out = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(out.outcome.kind(), G::Blocked, "{}", out.outcome.line);
+    assert!(record(&b).await.is_none(), "failed poll must retire intent");
+    let raw = b.state_get("landing.alpha.7").await.unwrap().unwrap().value;
+    let retired: Progress = serde_json::from_str(&raw).unwrap();
+    assert!(retired.retired);
+    assert_eq!(retired.uuid.as_deref(), Some("u-1"));
+
+    // A later exact-head review lands cleanly with no same-patch carry marker.
+    let gh = scripted(
+        answer(true, MERGED_ASYNC, ""),
+        None,
+        &fixture("pr-merged.json"),
+    );
+    let landed = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &opts(Lander::Controller))
+        .await
+        .unwrap();
+    assert_eq!(landed.outcome.kind(), G::Merged, "{}", landed.outcome.line);
+    let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(!log.contains("same-patch"), "{log}");
+}
+
 /// Rows 4 and 2a (r6's probe 2): accepted and still pending; then a retry whose request is
 /// rate limited, and one refused 4xx. The intent stays, `sent` with its uuid; the rate
 /// limit is the caller's. The late merge lands once.

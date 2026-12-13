@@ -518,9 +518,13 @@ struct Running<D> {
     tick_seqs: Vec<u64>,
     turn_id: String,
     target: Target,
-    /// The stream sequence of the note that made the tree the turn runs in (`task.json`
-    /// `seq`, or this turn's creating note); `None` when unknown.
+    /// The highest stream sequence of this tree's work (`task.json` `effective_seq`, or
+    /// this turn's creating note); `None` when unknown. Used for end-note protection.
     start: Option<u64>,
+    /// Unfinished `assign` stream sequence of this implementor turn (from `task.json`
+    /// `assign_seq`/`seq` ahead of `assign_done_seq`, or the turn's own `assign` note);
+    /// `None` when no assignment replay may defer on it.
+    assign: Option<u64>,
     deliveries: Arc<Mutex<Vec<Arc<D>>>>,
     stop: watch::Sender<Stop>,
     soft_limit_replies: mpsc::UnboundedSender<hgl_ai_proto::SoftLimitAnswer>,

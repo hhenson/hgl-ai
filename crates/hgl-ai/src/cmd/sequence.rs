@@ -275,7 +275,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let outcome = sequence
                 .respond(
                     &settings,
-                    chrono::Utc::now(),
+                    chrono::Utc::now,
                     &settings.controller,
                     &holder,
                     true,
@@ -289,7 +289,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             print_status(
                 ctx,
                 sequence
-                    .status(&settings, chrono::Utc::now())
+                    .status(&settings, chrono::Utc::now)
                     .await
                     .map_err(lift)?,
             )?;

@@ -1559,6 +1559,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             sessions: Default::default(),
             seq: None,
             handoff_seq: None,
+            assign_seq: None,
             assign_done_seq: None,
             sequence_start: None,
             families: Vec::new(),
@@ -1572,6 +1573,19 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     std::fs::write(src.join("untracked"), "snapshot me\n").unwrap();
     let refs = git(&src, &["for-each-ref"]);
     let index = std::fs::read(src.join(".git/index")).unwrap();
+
+    // Subscribe to w1's durable inbox before submitting so all four session receipts
+    // are awaited event-driven and correlated by build id (hgl-ai#1973).
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let token = std::fs::read_to_string(&cfg.hub.token_file).unwrap();
+    let w1 = hgl_ai_proto::Seat::new("w1").unwrap();
+    let (bus, mut inbox) = runtime.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&cfg.hub.url, Some(token.trim().to_string()))
+            .await
+            .unwrap();
+        let inbox = bus.inbox(&w1).await.unwrap();
+        (bus, inbox)
+    });
 
     let o = hub
         .cmd(&[
@@ -1587,6 +1601,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     let submitted: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(submitted["builder"], "lab1");
     assert_eq!(submitted["worktree"], true);
+    assert!(submitted.get("status").is_none(), "not a waited summary");
     let snapshot = submitted["head"].as_str().unwrap();
     assert_ne!(snapshot, pushed);
     let id = submitted["id"].as_str().unwrap();
@@ -1687,6 +1702,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     assert!(o.status.success(), "{}", text(&o));
     let changed: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(changed["head"], snapshot);
+    assert!(changed.get("status").is_none(), "not a waited summary");
     let fresh = changed["id"].as_str().unwrap();
     assert_ne!(fresh, id);
     let o = hub.run(&["--json", "build", "wait", fresh, "--timeout", "60s"]);
@@ -1730,28 +1746,92 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     let o = hub.run(&["--json", "build", "wait", second, "--timeout", "60s"]);
     assert!(o.status.success(), "{}", text(&o));
 
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let token = std::fs::read_to_string(cfg.hub.token_file).unwrap();
-    let bus = runtime.block_on(async {
-        hgl_ai_bus::Bus::connect_url(&cfg.hub.url, Some(token.trim().to_string()))
-            .await
-            .unwrap()
-    });
-    let notes = runtime
-        .block_on(bus.read_notes(
-            &[hgl_ai_proto::Seat::new("w1").unwrap()],
-            1,
-            10,
-            Duration::ZERO,
-        ))
+    // A clean published task HEAD needs no snapshot, even on a host
+    // opted into the worktree trial. The local edits above still did.
+    git(&task, &["clone", "--quiet", &origin, "src"]);
+    let o = hub
+        .cmd(&["--json", "build", "run", "demo", "--steps", "pushed"])
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "turn-3")
+        .output()
         .unwrap();
-    assert_eq!(notes.len(), 3, "{notes:?}");
-    for note in notes {
-        let note = note.note;
-        assert_eq!(note.kind, hgl_ai_proto::Kind::Receipt);
-        assert_eq!(note.issue, 7);
-        assert_eq!(note.repo.as_deref(), Some("demo"));
-        assert_eq!(note.sender.as_str(), "builder-lab1");
+    assert!(o.status.success(), "{}", text(&o));
+    let sent: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(sent["builder"], "lab1");
+    assert!(sent.get("worktree").is_none());
+    let automatic = sent["id"].as_str().unwrap();
+    let msg = runtime
+        .block_on(bus.retained_note(
+            Some(&hgl_ai_proto::Seat::new("builder-lab1").unwrap()),
+            1,
+            &format!("auto-build-{automatic}"),
+        ))
+        .unwrap()
+        .expect("automatic, movable delivery");
+    let job: hgl_ai_proto::build::BuildJob = serde_json::from_str(&msg.note.body).unwrap();
+    assert!(!job.worktree);
+    assert_eq!(job.head, pushed);
+    assert_eq!(job.notify.unwrap().as_str(), "w1");
+
+    let expected = [
+        (id, snapshot, true, "snapshot"),
+        (fresh, snapshot, true, "pushed"),
+        (second, pushed.as_str(), false, "pushed"),
+        (automatic, pushed.as_str(), false, "pushed"),
+    ];
+    let received = runtime.block_on(async {
+        let mut by_id = std::collections::BTreeMap::new();
+        let mut msg_ids = std::collections::BTreeSet::new();
+        while by_id.len() < expected.len() {
+            let batch = inbox
+                .fetch(expected.len() - by_id.len(), Duration::MAX)
+                .await
+                .unwrap();
+            for delivery in batch {
+                let note = delivery.note.clone();
+                let msg_id = delivery.msg_id.clone().expect("receipt msg_id");
+                assert!(msg_ids.insert(msg_id), "duplicate session receipt delivery");
+                assert_eq!(note.kind, hgl_ai_proto::Kind::Receipt);
+                assert_eq!(note.recipient, w1);
+                assert_eq!(note.issue, 7);
+                assert_eq!(note.repo.as_deref(), Some("demo"));
+                assert_eq!(note.sender.as_str(), "builder-lab1");
+                let summary: serde_json::Value = serde_json::from_str(&note.body).unwrap();
+                let build_id = summary["id"].as_str().unwrap().to_string();
+                assert!(
+                    by_id.insert(build_id.clone(), summary).is_none(),
+                    "duplicate session receipt for build {build_id}"
+                );
+                delivery.ack().await.unwrap();
+            }
+        }
+        assert!(
+            inbox.fetch(1, Duration::ZERO).await.unwrap().is_empty(),
+            "unexpected extra session receipt"
+        );
+        by_id
+    });
+    assert_eq!(received.len(), expected.len());
+    for (build_id, head, worktree, step) in expected {
+        let summary = received
+            .get(build_id)
+            .unwrap_or_else(|| panic!("missing session receipt for {build_id}: {received:?}"));
+        assert_eq!(summary["status"], "pass", "{summary}");
+        assert_eq!(summary["head"], head, "{summary}");
+        assert_eq!(
+            summary["worktree"].as_bool().unwrap_or(false),
+            worktree,
+            "{summary}"
+        );
+        assert!(
+            summary["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == step && s["status"] == "pass"),
+            "{summary}"
+        );
     }
 }
 
@@ -1859,9 +1939,37 @@ fn turn_term_build(
     } else {
         ""
     };
+    let _hold_fifo = if interrupt_first {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = src.join("hold.fifo");
+        let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `cpath` is a valid NUL-terminated path for `mkfifo`.
+        assert_eq!(
+            unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) },
+            0,
+            "mkfifo {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        // Keep the FIFO open read+write so `cat < hold.fifo` blocks on the FIFO event
+        // without sleeping and unblocks automatically if the test unwinds (hgl-ai#1961).
+        Some(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let step = if interrupt_first {
-        // The wait builtin can run the trap even if only the shell receives TERM.
-        "trap 'trap - TERM; echo cancelled; exec sleep 60' TERM; sleep 60 & echo started; wait"
+        // Ignore TERM before forking `cat < hold.fifo` so the background child inherits
+        // SIG_IGN atomically and cannot exit from cancellation's SIGTERM before the
+        // shell's `wait` runs its TERM trap (hgl-ai#1961).
+        "trap '' TERM; cat < hold.fifo >/dev/null 2>&1 & bg=$!; trap 'trap - TERM; kill -9 $bg 2>/dev/null; echo cancelled; exec cat < hold.fifo' TERM; echo started; wait $bg"
     } else {
         "echo started; sleep 60"
     };
@@ -2637,6 +2745,91 @@ fn a_shell_checkout_survives_a_builder_starting() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(std::fs::read_to_string(&result).unwrap(), "kept\n");
+}
+
+/// hgl-ai#1298: `hgl-ai build shell` resolves its clone URL through the configured forge
+/// profile and preserves that origin on the shared bare clone instead of resetting it to
+/// the legacy `[github]` URL.
+#[test]
+fn a_shell_checkout_preserves_the_resolved_forge_origin() {
+    let dir = Scratch::new("shell-forge");
+    let remotes = dir.0.join("remotes");
+    let forge_owner = remotes.join("forge-owner");
+    std::fs::create_dir_all(&forge_owner).unwrap();
+    git(
+        &forge_owner,
+        &["init", "--quiet", "--bare", "-b", "main", "demo.git"],
+    );
+    let forge_remote = forge_owner.join("demo.git").display().to_string();
+    let seed = dir.0.join("seed");
+    git(&dir.0, &["clone", "--quiet", &forge_remote, "seed"]);
+    std::fs::write(seed.join("f.txt"), "forge\n").unwrap();
+    git(&seed, &["checkout", "--quiet", "-b", "main"]);
+    git(&seed, &["add", "f.txt"]);
+    git(&seed, &["commit", "--quiet", "-m", "c"]);
+    git(&seed, &["push", "--quiet", "origin", "main"]);
+    let head = git(&seed, &["rev-parse", "HEAD"]);
+
+    // Seed the shared bare clone with the resolved forge origin so `build shell` exercises
+    // the `remote set-url origin` path in `crates/build/src/exec/mod.rs`.
+    let clones = dir.0.join("work/builder/clones");
+    std::fs::create_dir_all(&clones).unwrap();
+    git(
+        &clones,
+        &["clone", "--quiet", "--bare", &forge_remote, "demo"],
+    );
+
+    let mut cfg: hgl_ai_config::Config = toml::from_str(&format!(
+        r#"
+host = "lab1"
+[forge]
+default_profile = "main"
+[forge.profiles.main]
+provider = "forgejo"
+owner = "forge-owner"
+web_base = "https://forge.example.test/forge"
+api_base = "https://forge.example.test/forge/api/v1"
+clone_url = "{}/{{owner}}/{{repo}}.git"
+"#,
+        remotes.display(),
+    ))
+    .unwrap();
+    cfg.paths.work_root = dir.0.join("work").display().to_string();
+    cfg.paths.data_dir = dir.0.join("data").display().to_string();
+    cfg.github.repos = vec!["demo".into()];
+    assert_ne!(cfg.github.clone_url_for("demo"), forge_remote);
+    let config = dir.0.join("config.toml");
+    cfg.save(&config).unwrap();
+
+    let recorded = dir.0.join("head");
+    let sh = dir.0.join("shell.sh");
+    std::fs::write(
+        &sh,
+        format!("#!/bin/sh\ngit rev-parse HEAD > '{}'\n", recorded.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = hgl_ai()
+        .arg("--config")
+        .arg(&config)
+        .args(["build", "shell", "--platform", platform(), "demo", "--dir"])
+        .arg(&seed)
+        .env("SHELL", &sh)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_TURN")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(std::fs::read_to_string(&recorded).unwrap().trim(), head);
+    assert_eq!(
+        git(&clones.join("demo"), &["remote", "get-url", "origin"]),
+        forge_remote,
+        "opening a build shell must keep the resolved forge origin"
+    );
 }
 
 #[test]

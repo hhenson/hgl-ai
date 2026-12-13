@@ -59,10 +59,29 @@ type NoticeSlotState = (Option<hgl_ai_bus::PendingNotice>, u64);
 /// Simulated `HGL_BUILD` KV revisions per key: `key -> Vec<(revision, bytes)>`.
 type BuildEntries = HashMap<String, Vec<(u64, Vec<u8>)>>;
 
+struct StateWatch(tokio::sync::watch::Sender<u64>);
+
+impl Default for StateWatch {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(0).0)
+    }
+}
+
+impl StateWatch {
+    fn bump(&self) {
+        self.0.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.subscribe()
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
     notify: Notify,
+    settled_notify: Notify,
     sent: Mutex<Vec<Note>>,
     sent_ids: Mutex<std::collections::HashSet<String>>,
     /// Every `send_with_id` attempt (message id, note) in call order, including retries.
@@ -199,6 +218,7 @@ struct Inner {
     lease_max_age_ms: AtomicU64,
     /// Sends of these kinds fail, each the given number of times more.
     send_failures: Mutex<HashMap<Kind, u64>>,
+    watch: StateWatch,
 }
 
 #[derive(Clone, Default)]
@@ -213,6 +233,20 @@ impl FakeBus {
         g(&self.0.queues)
             .get(&Seat::new(seat).unwrap())
             .map_or(0, VecDeque::len)
+    }
+    pub fn drop_queued(&self, seat: &str, seq: u64) -> bool {
+        let mut qs = g(&self.0.queues);
+        let Some(q) = qs.get_mut(&Seat::new(seat).unwrap()) else {
+            return false;
+        };
+        let before = q.len();
+        q.retain(|(s, ..)| *s != seq);
+        let removed = q.len() != before;
+        drop(qs);
+        if removed {
+            self.0.watch.bump();
+        }
+        removed
     }
     pub fn set_route(&self, event: hgl_ai_proto::routing::RoutingEvent) {
         g(&self.0.routes).insert(event.trigger, event);
@@ -721,6 +755,7 @@ impl FakeBus {
             .or_default()
             .push_back((seq, delivered, subject, msg_id, note));
         self.0.notify.notify_waiters();
+        self.0.watch.bump();
     }
 
     pub fn events(&self, seq: u64) -> Vec<Ev> {
@@ -730,6 +765,25 @@ impl FakeBus {
             .map(|(_, e)| e.clone())
             .filter(|e| *e != Ev::Progress)
             .collect()
+    }
+
+    pub fn progress_count(&self, seq: u64) -> usize {
+        g(&self.0.events)
+            .iter()
+            .filter(|(s, e)| *s == seq && *e == Ev::Progress)
+            .count()
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub async fn wait_settled(&self, seq: u64) -> Vec<Ev> {
+        loop {
+            let notified = self.0.settled_notify.notified();
+            let evs = self.events(seq);
+            if !evs.is_empty() {
+                return evs;
+            }
+            notified.await;
+        }
     }
 
     #[cfg(feature = "integration-tests")]
@@ -810,6 +864,17 @@ impl FakeBus {
 
     pub fn trees(&self) -> BTreeMap<String, TreeRecord> {
         g(&self.0.trees).clone()
+    }
+
+    pub async fn wait_until(&self, mut pred: impl FnMut() -> bool) {
+        let mut rx = self.0.watch.subscribe();
+        loop {
+            rx.borrow_and_update();
+            if pred() {
+                return;
+            }
+            rx.changed().await.expect("fake bus state watch");
+        }
     }
 
     /// Hold every `tree_merge` before it reads the record, until [`FakeBus::release_tree_merges`].
@@ -1363,6 +1428,7 @@ impl BusApi for FakeBus {
             });
         }
         g(&self.0.sent).push(note.clone());
+        self.0.watch.bump();
         Ok(())
     }
     async fn send_receipt(&self, note: &Note) -> Result<hgl_ai_bus::SendReceipt> {
@@ -1378,6 +1444,7 @@ impl BusApi for FakeBus {
             });
         }
         g(&self.0.sent).push(note.clone());
+        self.0.watch.bump();
         let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(hgl_ai_bus::SendReceipt {
             seq,
@@ -1406,6 +1473,7 @@ impl BusApi for FakeBus {
                 seq,
                 id.to_string(),
             ));
+            self.0.watch.bump();
         }
         if let Some(n) = g(&self.0.send_lost_replies)
             .get_mut(&note.kind)
@@ -1602,6 +1670,7 @@ impl BusApi for FakeBus {
         {
             rec.assign_done_seq = rec.assign_done_seq.max(Some(seq));
         }
+        self.0.watch.bump();
         Ok(())
     }
     async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
@@ -1615,6 +1684,8 @@ impl BusApi for FakeBus {
             .entry(format!("{}.assign", ended_key(seat, task)))
             .or_insert(seq);
         *v = (*v).max(seq);
+        drop(e);
+        self.0.watch.bump();
         Ok(())
     }
     async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
@@ -1631,6 +1702,8 @@ impl BusApi for FakeBus {
         let mut e = g(&self.0.ended);
         let v = e.entry(ended_key(seat, task)).or_insert(seq);
         *v = (*v).max(seq);
+        drop(e);
+        self.0.watch.bump();
         Ok(())
     }
 }
@@ -1765,6 +1838,8 @@ pub struct FakeDelivery {
 impl FakeDelivery {
     fn record(&self, e: Ev) {
         g(&self.bus.0.events).push((self.seq, e));
+        self.bus.0.watch.bump();
+        self.bus.0.settled_notify.notify_waiters();
     }
 }
 

@@ -150,16 +150,16 @@ impl Build {
                 "[[step]]\nname = '{name}'\nrun = '{name}'\nneeds = {needs:?}\n"
             ));
         }
+        Self::from_recipe(Recipe::parse(&text).unwrap())
+    }
+
+    fn from_recipe(recipe: Recipe) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let opts = Options {
             log_dir: tmp.path().join("logs"),
             ..Default::default()
         };
-        Self {
-            tmp,
-            recipe: Recipe::parse(&text).unwrap(),
-            opts,
-        }
+        Self { tmp, recipe, opts }
     }
 
     fn run<const WIDTH: usize>(
@@ -663,6 +663,7 @@ fn ready_steps_backfill_within_share_and_keep_cargo_groups_exclusive() {
     build.recipe.env.extend([
         ("CMAKE_BUILD_PARALLEL_LEVEL".into(), "2".into()),
         ("CARGO_BUILD_JOBS".into(), "90".into()),
+        ("RUST_TEST_THREADS".into(), "2".into()),
         ("TMPDIR".into(), "wrong".into()),
         ("CARGO_TARGET_DIR".into(), "wrong".into()),
     ]);
@@ -694,6 +695,7 @@ fn ready_steps_backfill_within_share_and_keep_cargo_groups_exclusive() {
             format!("slot{group}/intermediates")
         );
         assert_eq!(get("CARGO_BUILD_JOBS"), "4");
+        assert_eq!(get("RUST_TEST_THREADS"), "2");
         assert_eq!(get("CMAKE_BUILD_PARALLEL_LEVEL"), "2");
         pass()
     });
@@ -731,6 +733,43 @@ fn ready_steps_backfill_within_share_and_keep_cargo_groups_exclusive() {
         .summary;
     assert!(backfilled);
     assert_eq!(statuses(&summary), [StepStatus::Pass; 4]);
+}
+
+#[test]
+fn audited_linux_recipe_fits_two_builds_of_four_independent_steps() {
+    use super::admission::Host;
+    let host = Host::new(128 << 30, 32, 2, [("hgl-ai".into(), 7)].into(), true);
+    let recipe = Recipe::parse(include_str!("../../../../recipes/hgl-ai.toml")).unwrap();
+    let names = ["test", "clippy", "web", "fmt"];
+    let steps = &recipe.steps[..names.len()];
+    assert!(steps.iter().map(|s| s.name.as_str()).eq(names));
+    assert_eq!(
+        steps.iter().map(|s| s.memcap_bytes()).sum::<u64>(),
+        64 << 30
+    );
+    let groups: BTreeSet<_> = steps.iter().map(|s| s.cargo_group.as_deref()).collect();
+    assert_eq!(groups.len(), names.len());
+
+    // Neither build releases a worker until both own their full share.
+    let together = std::sync::Barrier::new(8);
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        together.wait();
+        for var in ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"] {
+            assert!(step.env.iter().any(|(k, v)| k == var && v == "4"));
+        }
+        pass()
+    });
+    let run = || {
+        let mut build = Build::from_recipe(recipe.clone());
+        build.opts.only = Some(names.map(String::from).to_vec());
+        build.opts.admission = Some(host.build("hgl-ai", 7));
+        let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(statuses(&summary), [StepStatus::Pass; 4]);
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(run);
+        run();
+    });
 }
 
 #[test]

@@ -15,7 +15,7 @@ use hgl_ai_build::store;
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, VerdictValue, VerdictWord, new_build_id,
-    reply_seat, run_key, train_build_prefix, verdict_key, verdict_platform, verdict_prefix,
+    reply_seat, train_build_prefix, verdict_key, verdict_platform, verdict_prefix,
 };
 use hgl_ai_proto::{Seat, utc_now_stamp};
 use serde::{Deserialize, Serialize};
@@ -403,7 +403,16 @@ impl LandingTrees {
     /// forge's profile header for HTTP(S), transport credentials for SSH, never GitHub's
     /// `token` (hgl-ai#1894, hgl-ai#1898).
     pub(crate) fn for_repo(s: &crate::Settings, repo: &str, token: Option<&str>) -> LandingTrees {
-        let url = s.clone_url_for(repo);
+        Self::for_url(s, repo, token, s.clone_url_for(repo))
+    }
+
+    /// The trees read from `url` using `repo`'s repository-scoped Git read credential.
+    pub(crate) fn for_url(
+        s: &crate::Settings,
+        repo: &str,
+        token: Option<&str>,
+        url: String,
+    ) -> LandingTrees {
         let auth = remote_fetch_auth(s, repo, token, &url).ok();
         LandingTrees {
             url,
@@ -1067,47 +1076,15 @@ async fn committed(
     builders: Vec<BuilderRecord>,
     platform: hgl_ai_proto::build::Platform,
 ) -> Result<Vec<BuilderRecord>> {
-    let mut out = Vec::new();
-    for mut builder in builders.into_iter().filter(|b| b.platform == platform) {
-        // No other lane is chosen for a new job.
-        if !matches!(builder.state.as_str(), "active" | "draining") || !builder.power.awake() {
-            out.push(builder);
-            continue;
-        }
-        let mut queued = std::collections::BTreeSet::new();
-        let mut running = std::collections::BTreeSet::new();
-        for (seq, job) in outstanding(bus, &builder).await? {
-            // Read before the record: one written in between is not taken for none.
-            let revision = bus.build_revision(&run_key(&job.id)).await?;
-            match store::run_get(bus, &job.id).await.map_err(store_err)? {
-                Some(run) if run.host == builder.label => match run.status {
-                    BuildStatus::Queued => {
-                        queued.insert(job.id);
-                    }
-                    BuildStatus::Running => {
-                        running.insert(job.id);
-                    }
-                    _ => {}
-                },
-                // Never recorded: `build run --platform` leaves that to the
-                // builder that takes the job. A trimmed record keeps a revision.
-                None if revision == 0
-                    && request::owns_delivery(bus, &job, &builder.label, seq)
-                        .await
-                        .map_err(store_err)? =>
-                {
-                    queued.insert(job.id);
-                }
-                _ => {}
-            }
-        }
-        builder.busy = builder
-            .busy
-            .max(running.len() as u32)
-            .saturating_add(queued.len() as u32);
-        out.push(builder);
-    }
-    Ok(out)
+    request::committed(
+        bus,
+        builders
+            .into_iter()
+            .filter(|b| b.platform == platform)
+            .collect(),
+    )
+    .await
+    .map_err(store_err)
 }
 
 async fn resolve(
@@ -1282,7 +1259,14 @@ async fn resolve(
             lost = Some(format!("{id} on {label} ended without its verdict"));
         } else if moved && builds.is_none() {
             // A durable handoff precedes its replacement's first heartbeat.
-            return Ok(VerdictState::Building(format!("building {id} on {label}")));
+            let why = run
+                .as_ref()
+                .and_then(|s| s.placement())
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            return Ok(VerdictState::Building(format!(
+                "building {id} on {label}{why}"
+            )));
         } else if !alive(&builders, label) {
             avoid = Some(label);
             lost = Some(format!("builder {label} of {id} is gone"));
@@ -1409,8 +1393,12 @@ async fn resolve(
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(w.slot(), d.asked.clone());
             }
-            // Why it went there, unless the job has since moved.
-            let why = if d.asked.builder == label {
+            let why = if moved {
+                run.as_ref()
+                    .and_then(|s| s.placement())
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default()
+            } else if d.asked.builder == label {
                 d.asked.because()
             } else {
                 String::new()

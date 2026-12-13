@@ -1,6 +1,6 @@
 //! hgl-ai#1466: the coordinator responder against live JetStream and a scripted Forgejo.
 
-use hgl_ai_bus::{BusError, StreamNote};
+use hgl_ai_bus::{BusError, ScriptedClock, StreamNote, TickClock};
 use hgl_ai_gh::forge::forgejo::ForgejoForge;
 use hgl_ai_gh::sequence::responder::{blocks_key, purge_superseded};
 use hgl_ai_gh::sequence::{Outcome, Phase, TaskSequence};
@@ -15,6 +15,7 @@ struct Responder {
     bus: Bus,
     settings: hgl_ai_gh::Settings,
     task: TaskKey,
+    clock: Option<ScriptedClock>,
 }
 
 impl Responder {
@@ -78,7 +79,11 @@ impl Responder {
             }
             .respond(
                 &self.settings,
-                chrono::Utc::now(),
+                || {
+                    self.clock.as_ref().map_or_else(chrono::Utc::now, |clock| {
+                        chrono::DateTime::from_timestamp(clock.now_secs(), 0).unwrap()
+                    })
+                },
                 &Seat::new("coord").unwrap(),
                 "coordinator under test",
                 manual,
@@ -200,6 +205,7 @@ async fn exercise_responder(scenario: Scenario) {
     let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
     let controller_seat = settings.controller.clone();
     let mut responder = Responder {
+        clock: None,
         bus: Bus::connect_with(&hub.url, parse_credential(&coord).unwrap())
             .await
             .unwrap(),
@@ -641,13 +647,13 @@ async fn exercise_responder(scenario: Scenario) {
                 &rev,
             ]))
             .await);
+            assert!(status().await["intent"].is_null());
             assert_eq!(
                 responder.pass(false).await,
                 Outcome::Waiting {
                     phase: Phase::Waiting
                 }
             );
-            assert!(status().await["intent"].is_null());
             fixture.pull(42, NEXT, Some(NEXT_MERGE));
             bus.append_line(
                 "landed.log",
@@ -889,6 +895,11 @@ async fn exercise_responder(scenario: Scenario) {
     let mut started = tree.clone();
     started.branch = Some("codex/q7-start-sequence-item-b".into());
     started.seq = Some(start.seq);
+    started.sequence_start = Some(Box::new(hgl_ai_proto::SequenceAdmission {
+        seq: start.seq,
+        message_id: start.msg_id.clone().unwrap(),
+        ordinal: 1,
+    }));
     bus.tree_put(&started).await.unwrap();
     assert_eq!(
         responder.pass(false).await,
@@ -1103,6 +1114,7 @@ async fn transfer_fixture(accounts: bool) -> TransferFixture {
         .await
         .unwrap();
     let responder = Responder {
+        clock: None,
         bus: Bus::connect_with(&hub.url, parse_credential(&coord).unwrap())
             .await
             .unwrap(),
@@ -1131,6 +1143,150 @@ async fn transfer_fixture(accounts: bool) -> TransferFixture {
         responder,
         record,
     }
+}
+
+#[tokio::test]
+async fn eligibility_ages_a_heartbeat_after_the_predecessor_read() {
+    let mut f = transfer_fixture(false).await;
+    let key = hgl_ai_gh::sequence::key(&f.responder.task);
+    f.bus
+        .state_create(&key, &f.record.to_string())
+        .await
+        .unwrap();
+    f.bus.tree_del(&f.tree.key()).await.unwrap();
+    let mut host = f.bus.hosts().await.unwrap().pop().unwrap();
+    let at = hgl_ai_proto::parse_stamp("20261207T180000Z").unwrap();
+    let clock = ScriptedClock::new(at.timestamp());
+    f.responder.clock = Some(clock.clone());
+    host.updated_at = utc_stamp(at);
+    f.bus.host_put(&host).await.unwrap();
+    clock.advance(hgl_ai_bus::HOSTS_TTL.as_secs() as i64);
+    let stale = f.responder.pass(false).await;
+    assert!(
+        matches!(&stale, Outcome::Blocked { codes, .. } if codes == &["record_unavailable"]),
+        "{stale:?}"
+    );
+    let fresh = f
+        .responder
+        .during(&f.fixture, "/pulls/41", async {
+            clock.advance(1);
+            host.updated_at =
+                utc_stamp(chrono::DateTime::from_timestamp(clock.now_secs(), 0).unwrap());
+            f.bus.host_put(&host).await.unwrap();
+        })
+        .await;
+    assert!(matches!(fresh, Outcome::Queued { .. }), "{fresh:?}");
+}
+
+#[tokio::test]
+async fn binding_fences_a_stalled_publisher_and_keeps_an_accepted_start() {
+    for sent in [false, true] {
+        let mut f = transfer_fixture(false).await;
+        f.use_existing_tree();
+        f.fixture.pull(42, NEXT, None);
+        let key = hgl_ai_gh::sequence::key(&f.responder.task);
+        f.bus
+            .state_create(&key, &f.record.to_string())
+            .await
+            .unwrap();
+        let pause = if sent {
+            f.responder.bus.pause_write_fixture(&key, 1)
+        } else {
+            f.responder
+                .bus
+                .pause_write_fixture(&f.tree.seat.subject(), 0)
+        };
+        let mut publisher = Box::pin(f.responder.try_pass(false));
+        tokio::select! {
+            _ = pause.wait() => {}
+            result = &mut publisher => panic!("publisher did not pause: {result:?}"),
+        }
+        let pending = f.bus.state_get(&key).await.unwrap().unwrap();
+        let reservation: Value = serde_json::from_str(&pending.value).unwrap();
+        assert_eq!(reservation["intent"]["delivery"]["state"], "publishing");
+        let busy = f.bind(pending.revision).await;
+        assert_eq!(busy.status.code(), Some(3), "{busy:?}");
+        assert!(String::from_utf8_lossy(&busy.stderr).contains("coordinator under test"));
+
+        // Displace the stalled lease without waiting for its TTL.
+        let lease = key.replacen("sequence.", "sequence-start.", 1);
+        let snapshot = f.bus.lock_snapshot(&lease).await.unwrap().unwrap();
+        assert!(snapshot.release_unchanged().await.unwrap());
+        let rev = revision(&f.bind(pending.revision).await);
+        let saved = f.bus.state_get(&key).await.unwrap().unwrap();
+        assert_eq!(saved.revision.to_string(), rev);
+        let bound: Value = serde_json::from_str(&saved.value).unwrap();
+        assert_eq!(bound["binding"]["pr"], 42);
+        assert_eq!(bound["generation"], 1);
+        if sent {
+            assert_eq!(bound["intent"]["delivery"]["state"], "queued");
+        } else {
+            assert!(bound["intent"].is_null());
+        }
+        let (_, late) = tokio::join!(pause.wait(), publisher);
+        assert!(matches!(
+            *late.unwrap_err(),
+            hgl_ai_gh::Error::Bus(BusError::LeaseLost { .. })
+        ));
+        let notes = inbox(&f.bus, "w2").await;
+        assert_eq!(notes.len(), usize::from(sent));
+        if sent {
+            assert_eq!(bound["intent"]["delivery"]["seq"], notes[0].seq);
+        }
+    }
+}
+
+#[tokio::test]
+async fn adopting_a_successor_closes_a_legacy_bound_items_reservation() {
+    let mut f = transfer_fixture(false).await;
+    let key = hgl_ai_gh::sequence::key(&f.responder.task);
+    let position = f.bus.reserve_note_position().await.unwrap();
+    f.record["plan"]["seat"] = json!("w2");
+    f.record["plan"]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"C","instructions":"Third"}));
+    f.record["binding"] = json!({"pr":42,"head":NEXT});
+    f.record["intent"]["delivery"] = json!({
+        "state":"publishing", "after":position.after, "stream_created":position.stream_created
+    });
+    f.fixture.pull(42, NEXT, Some(NEXT_MERGE));
+    f.fixture.pull(43, LAST, None);
+    f.bus
+        .append_line(
+            "landed.log",
+            &format!("20261207T180000Z alpha #42 {NEXT_MERGE}"),
+        )
+        .await
+        .unwrap();
+    let rev = f
+        .bus
+        .state_create(&key, &f.record.to_string())
+        .await
+        .unwrap();
+    ok(&run(
+        &f.hub,
+        &f.hub.dir.0.join("hub.token"),
+        &[
+            "--json",
+            "sequence",
+            "bind",
+            "alpha",
+            "7",
+            "C",
+            "43",
+            LAST,
+            "--if-revision",
+            &rev.to_string(),
+        ],
+    )
+    .await);
+    assert!(f.bus.notes_tail().await.unwrap().1 > position.after);
+    let saved: Value =
+        serde_json::from_str(&f.bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(saved["completed"][1]["binding"]["pr"], 42);
+    assert_eq!(saved["binding"]["pr"], 43);
+    assert!(saved["intent"].is_null());
 }
 
 #[tokio::test]
@@ -1191,6 +1347,33 @@ async fn publication_gates_after_reservation_preserve_one_recoverable_start() {
 }
 
 impl TransferFixture {
+    fn use_existing_tree(&mut self) {
+        self.record["plan"]["seat"] = json!("w2");
+        self.record["intent"]["recipient"] = json!("w2");
+        self.record["intent"]["message_id"] = json!("sequence-start/fixture/g1/B/w2");
+        self.record["intent"]["start"] = json!("note");
+    }
+
+    async fn bind(&self, revision: u64) -> Output {
+        run(
+            &self.hub,
+            &self.hub.dir.0.join("hub.token"),
+            &[
+                "--json",
+                "sequence",
+                "bind",
+                "alpha",
+                "7",
+                "B",
+                "42",
+                NEXT,
+                "--if-revision",
+                &revision.to_string(),
+            ],
+        )
+        .await
+    }
+
     // Capture the actual reservation between broker acceptance and the queued CAS.
     async fn publish(&self) -> (String, u64) {
         let key = hgl_ai_gh::sequence::key(&self.responder.task);
@@ -1335,18 +1518,26 @@ async fn an_expired_reservation_checks_exact_admission_before_retry() {
     tree.sequence_start = Some(Box::new(hgl_ai_proto::SequenceAdmission {
         seq,
         message_id: "sequence-start/fixture/g2/B/w1".into(),
+        ordinal: 1,
     }));
     f.bus.tree_put(&tree).await.unwrap();
     assert!(matches!(f.responder.pass(false).await,
         Outcome::Blocked { ref codes, .. } if codes == &["delivery_ambiguous"]));
 
-    // The bridge reports the original assignment after the ambiguous mark.
-    tree.seq = Some(seq);
+    // A report read the reused tree before the new admission. Its
+    // previous HGL_NOTES stream had already passed this sequence.
+    let mut delayed = tree.clone();
+    delayed.sequence_start.as_mut().unwrap().seq = seq + 10;
     tree.sequence_start = Some(Box::new(hgl_ai_proto::SequenceAdmission {
         seq,
         message_id: saved["intent"]["message_id"].as_str().unwrap().into(),
+        ordinal: 2,
     }));
     f.bus.tree_put(&tree).await.unwrap();
+    for report in [&delayed, &tree] {
+        let merged = f.bus.tree_merge(report).await.unwrap();
+        assert_eq!(merged.sequence_start, tree.sequence_start);
+    }
     f.retry(blocked.revision).await;
     assert_eq!(
         f.responder.pass(false).await,
@@ -1383,6 +1574,14 @@ async fn a_successor_pr_preempts_queue_expiry_and_explicit_retry() {
     let blocked = f.bus.state_get(&key).await.unwrap().unwrap();
     f.fixture.pull(42, NEXT, None);
     f.fixture.labels.lock().unwrap().insert(42, json!([]));
+    // A manual bind preserves the broker acknowledgement even after expiry.
+    ok(&f.bind(blocked.revision).await);
+    let bound: Value =
+        serde_json::from_str(&f.bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(bound["binding"]["pr"], 42);
+    assert_eq!(bound["intent"]["delivery"]["state"], "queued");
+    assert_eq!(bound["intent"]["delivery"]["seq"], seq);
+
     f.bus
         .state_put("prs", "# taskpr\talpha\t7\t42\n")
         .await
@@ -1409,6 +1608,65 @@ async fn a_successor_pr_preempts_queue_expiry_and_explicit_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_watermarks_cannot_admit_an_unread_start_on_a_recreated_stream() {
+    let mut f = transfer_fixture(false).await;
+    let js = nats_for(&f.hub, &f.admin).await;
+    let key = hgl_ai_gh::sequence::key(&f.responder.task);
+    let mut old = Note::new(
+        Seat::new("controller").unwrap(),
+        f.tree.seat.clone(),
+        Kind::Assign,
+        "Take alpha#7",
+    );
+    old.repo = Some(f.tree.task.repo.clone());
+    old.issue = f.tree.task.issue;
+    f.tree.seq = Some(f.bus.send(&old).await.unwrap().seq);
+    let through = f.bus.send_with_id(&old, "later-handoff").await.unwrap().seq;
+    f.tree.handoff_seq = Some(through);
+    f.bus.tree_put(&f.tree).await.unwrap();
+    let mut host = f.bus.hosts().await.unwrap().pop().unwrap();
+    let seat = host
+        .seats
+        .iter_mut()
+        .find(|s| s.seat == f.tree.seat)
+        .unwrap();
+    seat.turn = Some(
+        serde_json::from_value(json!({
+            "task": f.tree.task, "through": through, "started_at": "20261207T180000Z"
+        }))
+        .unwrap(),
+    );
+
+    js.delete_stream(STREAM_NOTES).await.unwrap();
+    f.bus.provision().await.unwrap();
+    f.use_existing_tree();
+    f.bus
+        .state_create(&key, &f.record.to_string())
+        .await
+        .unwrap();
+    let queued = f.responder.pass(false).await;
+    let Outcome::Queued { seq, .. } = queued else {
+        panic!("{queued:?}")
+    };
+    assert_eq!(f.tree.seq, Some(seq));
+    assert!(through > seq);
+    assert_eq!(f.responder.pass(false).await, queued, "reused tree");
+
+    // Deliver the old heartbeat after publication, with no tree evidence.
+    f.bus.tree_del(&f.tree.key()).await.unwrap();
+    f.bus.host_put(&host).await.unwrap();
+    assert_eq!(f.responder.pass(false).await, queued, "delayed turn");
+    js.get_stream(STREAM_NOTES)
+        .await
+        .unwrap()
+        .delete_message(seq)
+        .await
+        .unwrap();
+    assert!(matches!(f.responder.pass(false).await,
+        Outcome::Blocked { ref codes, .. } if codes == &["delivery_ambiguous"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recreated_stream_cannot_disprove_a_previous_send() {
     let f = transfer_fixture(false).await;
     let key = hgl_ai_gh::sequence::key(&f.responder.task);
@@ -1423,6 +1681,7 @@ async fn a_recreated_stream_cannot_disprove_a_previous_send() {
     };
     unrelated().await;
     let (pending, seq) = f.publish().await;
+    let queued = f.bus.state_get(&key).await.unwrap().unwrap();
     js.delete_stream(STREAM_NOTES).await.unwrap();
     f.bus.provision().await.unwrap();
     // First the new tail is lower, then another message occupies the old slot.
@@ -1438,6 +1697,28 @@ async fn a_recreated_stream_cannot_disprove_a_previous_send() {
         assert!(inbox(&f.bus, "w1").await.is_empty());
         assert!(inbox(&f.bus, "w2").await.is_empty());
     }
+
+    // A previous broker acknowledgement cannot make a replacement
+    // stream's tree or turn watermark evidence of this delivery.
+    let mut tree = f.tree.clone();
+    tree.seat = Seat::new("w1").unwrap();
+    tree.handoff_seq = Some(seq);
+    f.bus.tree_put(&tree).await.unwrap();
+    f.bus.state_put(&key, &queued.value).await.unwrap();
+    assert!(matches!(f.responder.pass(false).await,
+        Outcome::Blocked { ref codes, .. } if codes == &["delivery_ambiguous"]));
+    f.bus.tree_del(&tree.key()).await.unwrap();
+    let mut host = f.bus.hosts().await.unwrap().pop().unwrap();
+    let seat = host.seats.iter_mut().find(|s| s.seat == tree.seat).unwrap();
+    seat.turn = Some(
+        serde_json::from_value(json!({
+            "task": tree.task, "through": seq + 1, "started_at": "20261207T180000Z"
+        }))
+        .unwrap(),
+    );
+    f.bus.host_put(&host).await.unwrap();
+    assert!(matches!(f.responder.pass(false).await,
+        Outcome::Blocked { ref codes, .. } if codes == &["delivery_ambiguous"]));
 }
 
 async fn transfer(accounts: bool, responder_first: bool, recreate: bool) {

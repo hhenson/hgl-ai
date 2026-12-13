@@ -118,6 +118,8 @@ struct Opts {
     rust: bool,
     /// Admit identical jobs as one build (BUILD-26); the other tests count executions.
     dedupe: bool,
+    /// Controlled clock for lease refresh and expiry tests.
+    lease_clock: Option<Arc<dyn service::LeaseClock>>,
 }
 
 /// The fake `ssh`; its POSIX remotes run the test build of the remote helper.
@@ -291,17 +293,25 @@ impl Rig {
         if let Some(f) = &o.before {
             f(&bus, n.url(), n.token()).await;
         }
-        let lanes = service::lanes_with(&cfg, fake_ssh(), |label, alias, program, _, dialect| {
-            use hgl_ai_build::exec::ssh::Conn;
-            if short::fits(&socket_path, label) {
-                Conn::new(label, alias, program, &socket_path, dialect)
-            } else {
-                let conn = Conn::direct(label, alias, program, &socket_path, dialect)?;
-                assert!(conn.opts().iter().any(|o| o == "ControlPath=none"));
-                Ok(conn)
+        let mut lanes =
+            service::lanes_with(&cfg, fake_ssh(), |label, alias, program, _, dialect| {
+                use hgl_ai_build::exec::ssh::Conn;
+                if short::fits(&socket_path, label) {
+                    Conn::new(label, alias, program, &socket_path, dialect)
+                } else {
+                    let conn = Conn::direct(label, alias, program, &socket_path, dialect)?;
+                    assert!(conn.opts().iter().any(|o| o == "ControlPath=none"));
+                    Ok(conn)
+                }
+            })
+            .unwrap();
+        if let Some(clock) = o.lease_clock {
+            for lane in &mut lanes {
+                Arc::get_mut(lane)
+                    .expect("lane unshared before serve")
+                    .set_lease_clock(clock.clone());
             }
-        })
-        .unwrap();
+        }
         let origin = bare.display().to_string();
         let settings = Settings {
             author: hgl_ai_config::install::InstallProfile::legacy()
@@ -423,6 +433,15 @@ impl Rig {
         self.watch(
             hgl_ai_proto::build::KV_BUILD,
             &hgl_ai_proto::build::run_key(id),
+        )
+        .await
+    }
+
+    /// [`Rig::watch`] on the builder record of `label`.
+    async fn watch_builder(&self, label: &str) -> KeyWatch {
+        self.watch(
+            hgl_ai_proto::KV_HOSTS,
+            &hgl_ai_proto::build::builder_key(label),
         )
         .await
     }
@@ -1348,11 +1367,56 @@ async fn an_explicit_cold_gate_verdict_sits_beside_the_warm_one() {
         assert_eq!(verdict.word, hgl_ai_proto::build::VerdictWord::Pass);
         assert_eq!(verdict.id.as_deref(), Some(id.as_str()));
     }
-    let held = r.bus.builders().await.unwrap();
+    let expected = hgl_ai_proto::build::ChangeSlot::of("demo", 7, head);
     assert!(
-        held[0]
-            .change_slots
-            .contains(&hgl_ai_proto::build::ChangeSlot::of("demo", 7, head)),
+        r.lane.record().change_slots.contains(&expected),
+        "the lane kept the warm slot after the cold build"
+    );
+    // Job receipts and heartbeats run independently (hgl-ai#1993): wait for a fresh
+    // post-receipt advertisement on `HGL_HOSTS/builder.lab1` so neither an unadvertised
+    // startup nor a stale pre-cold record can be observed.
+    let key = hgl_ai_proto::build::builder_key("lab1");
+    let client = async_nats::ConnectOptions::with_token(r._nats.token().to_string())
+        .connect(r._nats.url())
+        .await
+        .unwrap();
+    let kv = async_nats::jetstream::new(client)
+        .get_key_value(hgl_ai_proto::KV_HOSTS)
+        .await
+        .unwrap();
+    let after_cold_rev = kv.entry(&key).await.unwrap().map_or(0, |e| e.revision);
+    let mut fresh = KeyWatch(
+        kv.watch_from_revision(&key, after_cold_rev + 1)
+            .await
+            .unwrap(),
+    );
+    // The heartbeat task runs sequentially and builds `lane.record()` before awaiting
+    // `builder_put`, so at most one in-flight put can have sampled before `after_cold_rev`
+    // was read. The second put after `after_cold_rev` is guaranteed to have sampled
+    // strictly after the cold receipt arrived.
+    let mut puts = 0usize;
+    let advertised = fresh
+        .until(
+            "builder lab1 did not publish a post-cold advertisement",
+            |v| {
+                let rec: BuilderRecord = serde_json::from_slice(v).unwrap();
+                puts += 1;
+                (puts >= 2).then_some(rec)
+            },
+        )
+        .await;
+    assert_eq!(advertised.label, "lab1");
+    assert!(
+        advertised.change_slots.contains(&expected),
+        "the cold build preserved the warm slot"
+    );
+    let held = r.bus.builders().await.unwrap();
+    let listed = held
+        .iter()
+        .find(|b| b.label == "lab1")
+        .expect("lab1 is listed after its post-cold advertisement");
+    assert!(
+        listed.change_slots.contains(&expected),
         "the cold build preserved the warm slot"
     );
 }
@@ -3005,23 +3069,89 @@ fn unconfirmed(e: &str) -> Duration {
     )
 }
 
+/// Controlled clock for `a_partitioned_builder_stops_before_its_lease_expires` so
+/// real checkout and process startup never race a short wall-clock lease deadline.
+struct ControlledLeaseClock {
+    now: tokio::sync::watch::Sender<Duration>,
+    sleeps: tokio::sync::watch::Sender<u64>,
+    timeouts: tokio::sync::watch::Sender<u64>,
+}
+
+impl ControlledLeaseClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now: tokio::sync::watch::channel(Duration::ZERO).0,
+            sleeps: tokio::sync::watch::channel(0).0,
+            timeouts: tokio::sync::watch::channel(0).0,
+        })
+    }
+
+    fn advance(&self, d: Duration) {
+        self.now.send_modify(|t| *t += d);
+    }
+
+    async fn wait_sleep(&self, count: u64) {
+        let mut rx = self.sleeps.subscribe();
+        rx.wait_for(|&n| n >= count).await.unwrap();
+    }
+
+    async fn wait_confirm(&self, count: u64) {
+        let mut rx = self.timeouts.subscribe();
+        rx.wait_for(|&n| n >= count).await.unwrap();
+    }
+}
+
+impl service::LeaseClock for ControlledLeaseClock {
+    fn now(&self) -> Duration {
+        *self.now.borrow()
+    }
+
+    fn sleep_for(
+        &self,
+        d: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        let mut rx = self.now.subscribe();
+        let target = *rx.borrow_and_update() + d;
+        self.sleeps.send_modify(|n| *n += 1);
+        Box::pin(async move {
+            let _ = rx.wait_for(|t| *t >= target).await;
+        })
+    }
+
+    fn timeout_refresh<'a>(
+        &'a self,
+        d: Duration,
+        fut: std::pin::Pin<
+            Box<dyn std::future::Future<Output = hgl_ai_bus::Result<()>> + Send + 'a>,
+        >,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<hgl_ai_bus::Result<()>>> + Send + 'a>,
+    > {
+        let mut rx = self.now.subscribe();
+        let target = *rx.borrow_and_update() + d;
+        self.timeouts.send_modify(|n| *n += 1);
+        Box::pin(async move {
+            tokio::select! {
+                res = fut => Some(res),
+                _ = rx.wait_for(|t| *t >= target) => None,
+            }
+        })
+    }
+}
+
 /// Finding 3: cut off from the hub, a builder stops before its lease can expire and
 /// another take it: no refresh confirmed for half the bucket's `max_age` ends it.
 ///
-/// hgl-ai#1582: the stop path is on the service's own deadlines, not on the hub's
-/// request timeout. After the cut it takes the refresh's half-`max_age` deadline (2 s
-/// here), the inbox read in flight, the running step's kill, and the cancelled job's hub
-/// writes bounded by `HUB_SIGNALS`; unit tests hold the stop budget under paused time
-/// (hgl-ai#305, hgl-ai#1699) and the deadline arithmetically
-/// (`a_lease_unconfirmed_for_half_its_max_age_stops_the_lane`), which covers the upper
-/// bound this live run cannot assert without a loaded host stretching it. Both waits here
-/// are generous watchdogs (AGENTS.md): a host loaded by the rest of `--test jobs` must
-/// make the test slower, not fail it.
+/// hgl-ai#1582, hgl-ai#1969: real git checkout and step startup run before the controlled
+/// lease clock advances; after the step starts, a real refresh succeeds, then the proxy
+/// cut drives missed refreshes across half-`max_age` (`< max_age`), ending the lane and
+/// marking the build requeued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partitioned_builder_stops_before_its_lease_expires() {
+    let clock = ControlledLeaseClock::new();
     let Some(mut r) = Rig::start_with(Opts {
-        locks_max_age: Some(Duration::from_secs(4)),
         proxy: true,
+        lease_clock: Some(clock.clone()),
         ..Opts::default()
     })
     .await
@@ -3031,32 +3161,50 @@ async fn a_partitioned_builder_stops_before_its_lease_expires() {
     let slow = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"echo started; sleep 30\"\nmemcap_gb = 1\ntime = \"2m\"\n";
     store::recipe_put(&r.bus, slow, None).await.unwrap();
     let job = r.job("20261127-140000-bbbbbb", &r.heads[0]);
-    // The child's own marker in the step's log, on this host: the launcher makes the log
-    // before it spawns, so its existence alone could cut the hub before the step runs.
-    // Unlike the hub's running record, a line the child wrote cannot be lost to a slow
-    // hub write when the rest of `--test jobs` loads the machine.
     let step_log = r
         .root
         .join("work/builder/logs/lab1")
         .join(&job.id)
         .join("check.log");
+    let mut run = r.watch_run(&job.id).await;
     r.send(&job).await;
+    run.step_running().await;
     until("the step did not start", || async {
         std::fs::read_to_string(&step_log).is_ok_and(|text| text.contains("started"))
     })
     .await;
+
+    // A real refresh succeeds before the partition and resets `ok_at`.
+    clock.wait_sleep(1).await;
+    clock.advance(Duration::from_millis(300));
+    clock.wait_sleep(2).await;
+
     r.cut
         .as_ref()
         .unwrap()
         .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // One unconfirmed refresh before `max_age / 2` warns without stopping the builder.
+    clock.advance(Duration::from_millis(300));
+    clock.wait_confirm(2).await;
+    clock.advance(Duration::from_millis(300));
+    clock.wait_sleep(3).await;
+
+    // Reaching half-`max_age` (60 s < 120 s `LOCKS_MAX_AGE`) stops the lane.
+    clock.advance(hgl_ai_bus::LOCKS_MAX_AGE / 2);
+    clock.wait_confirm(3).await;
+    clock.advance(Duration::from_millis(300));
+
     let svc = r.svc.take().unwrap();
     match tokio::time::timeout(Duration::from_secs(60), svc).await {
         Ok(Ok(Err(e))) => {
             let e = e.to_string();
             assert!(e.contains("not refreshed"), "{e}");
-            // It stopped on the lease's half-`max_age` deadline, not earlier: a loaded
-            // host can only make the stop later, never this interval shorter.
-            assert!(unconfirmed(&e) >= Duration::from_secs(2), "{e}");
+            let gap = unconfirmed(&e);
+            assert!(
+                gap >= hgl_ai_bus::LOCKS_MAX_AGE / 2 && gap < hgl_ai_bus::LOCKS_MAX_AGE,
+                "{e}"
+            );
         }
         other => panic!("a partitioned builder went on: {other:?}"),
     }
@@ -3631,6 +3779,32 @@ impl KeyWatch {
         })
         .await;
     }
+
+    /// The first builder record accepted by `judge`.
+    async fn builder<T>(
+        &mut self,
+        what: &str,
+        mut judge: impl FnMut(&BuilderRecord) -> Option<T>,
+    ) -> T {
+        self.until(what, |value| {
+            let b: BuilderRecord = serde_json::from_slice(value).unwrap();
+            judge(&b)
+        })
+        .await
+    }
+
+    /// The first run summary accepted by `judge`.
+    async fn run<T>(
+        &mut self,
+        what: &str,
+        mut judge: impl FnMut(&hgl_ai_proto::build::Summary) -> Option<T>,
+    ) -> T {
+        self.until(what, |value| {
+            let s: hgl_ai_proto::build::Summary = serde_json::from_slice(value).unwrap();
+            judge(&s)
+        })
+        .await
+    }
 }
 
 /// The rig's watchdog for a wait on the builder: a receipt, a condition, a run record.
@@ -4005,24 +4179,22 @@ async fn a_remote_lane_hands_over_with_its_own_ssh_master() {
     r.halt().await;
     let mut cfg = r.cfg.clone();
     cfg.builder.remote[0].concurrency = 2;
+    let mut win1 = r.watch_builder("win1").await;
     let (stop, hup, outgoing) = r.incoming(&cfg, None);
     r.stop = stop;
     r.hup = hup;
     r.svc = Some(outgoing);
     store::recipe_put(&r.bus, &recipe, None).await.unwrap();
-    let remote_ready = || async {
-        r.bus
-            .builders()
-            .await
-            .unwrap()
-            .iter()
-            .any(|b| b.label == "win1" && b.reachable)
-    };
-    until("the remote lane did not connect", remote_ready).await;
+    win1.builder("the remote lane did not connect", |b| {
+        (b.reachable && b.ready()).then_some(())
+    })
+    .await;
 
     let mut long = r.job("20261205-120000-aaaaaa", &r.heads[0]);
     long.steps = Some(vec!["long".into()]);
+    let mut long_run = r.watch_run(&long.id).await;
     r.send_to(&long, "builder-win1").await;
+    long_run.step_running().await;
     until("the remote long build did not start", || async {
         std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
     })
@@ -4030,21 +4202,15 @@ async fn a_remote_lane_hands_over_with_its_own_ssh_master() {
 
     let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
     let _ = r.hup.send(true);
-    until(
-        "the incoming builder did not take the remote lane",
-        || async {
-            r.bus
-                .builders()
-                .await
-                .unwrap()
-                .iter()
-                .any(|b| b.label == "win1" && b.outgoing.is_some() && b.reachable)
-        },
-    )
+    win1.builder("the incoming builder did not take the remote lane", |b| {
+        (b.outgoing.is_some() && b.reachable).then_some(())
+    })
     .await;
     let mut quick = r.job("20261205-120001-bbbbbb", &r.heads[1]);
     quick.steps = Some(vec!["quick".into()]);
+    let mut quick_run = r.watch_run(&quick.id).await;
     r.send_to(&quick, "builder-win1").await;
+    quick_run.step_running().await;
     let s = r.receipt(&quick.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
 
@@ -4056,11 +4222,18 @@ async fn a_remote_lane_hands_over_with_its_own_ssh_master() {
         .await
         .unwrap();
     assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+    win1.builder(
+        "the incoming builder did not promote the remote lane",
+        |b| (!b.takeover_pending && b.outgoing.is_none() && b.reachable && b.ready()).then_some(()),
+    )
+    .await;
 
     // The outgoing builder closed its own master only.
     let mut after = r.job("20261205-120002-cccccc", &r.heads[1]);
     after.steps = Some(vec!["quick".into()]);
+    let mut after_run = r.watch_run(&after.id).await;
     r.send_to(&after, "builder-win1").await;
+    after_run.step_running().await;
     let s = r.receipt(&after.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     let m = std::fs::read_to_string(&marks).unwrap();
@@ -4243,19 +4416,12 @@ async fn a_promotion_waiting_for_an_adopted_build_keeps_the_remote_registered() 
     r.halt().await;
     let mut cfg = r.cfg.clone();
     cfg.builder.remote[0].concurrency = 2;
+    let mut win1 = r.watch_builder("win1").await;
     let (stop, hup, outgoing) = r.incoming(&cfg, None);
     r.stop = stop;
     r.hup = hup;
     r.svc = Some(outgoing);
     store::recipe_put(&r.bus, &recipe, None).await.unwrap();
-    let win1 = || async {
-        r.bus
-            .builders()
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|b| b.label == "win1")
-    };
     let has = |what: &'static str| {
         let marks = marks.clone();
         move || {
@@ -4263,30 +4429,29 @@ async fn a_promotion_waiting_for_an_adopted_build_keeps_the_remote_registered() 
             async move { std::fs::read_to_string(&marks).is_ok_and(|m| m.contains(what)) }
         }
     };
-    until("the remote lane did not connect", || async {
-        win1().await.is_some_and(|b| b.reachable)
+    win1.builder("the remote lane did not connect", |b| {
+        (b.reachable && b.ready()).then_some(())
     })
     .await;
     let mut long = r.job("20261211-111000-aaaaaa", &r.heads[0]);
     long.steps = Some(vec!["long".into()]);
+    let mut long_run = r.watch_run(&long.id).await;
     r.send_to(&long, "builder-win1").await;
+    long_run.step_running().await;
     until("the outgoing build did not start", has("long ")).await;
 
     // The incoming builder adopts the outgoing marker and starts a build beside it.
     let (in_stop, _in_hup, incoming) = r.incoming(&cfg, None);
     let _ = r.hup.send(true);
-    until(
-        "the incoming builder did not take the remote lane",
-        || async {
-            win1()
-                .await
-                .is_some_and(|b| b.outgoing.is_some() && b.reachable)
-        },
-    )
+    win1.builder("the incoming builder did not take the remote lane", |b| {
+        (b.outgoing.is_some() && b.reachable).then_some(())
+    })
     .await;
     let mut adopted = r.job("20261211-111001-bbbbbb", &r.heads[1]);
     adopted.steps = Some(vec!["long2".into()]);
+    let mut adopted_run = r.watch_run(&adopted.id).await;
     r.send_to(&adopted, "builder-win1").await;
+    adopted_run.step_running().await;
     until("the adopted build did not start", has("long2 ")).await;
 
     // The outgoing builder ends; the promotion waits for the adopted build.
@@ -4297,44 +4462,37 @@ async fn a_promotion_waiting_for_an_adopted_build_keeps_the_remote_registered() 
         .await
         .unwrap();
     assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
-    until(
-        "the promotion did not wait for the adopted build",
-        || async {
-            // The record says so explicitly: an outgoing builder gone from it alone may be
-            // seen a heartbeat before the promotion starts, with a slot still free.
-            win1().await.is_some_and(|b| {
-                b.takeover_pending
-                    && b.outgoing.is_none()
-                    && b.waiting.is_none()
-                    && b.busy == 1
-                    && b.reachable
-                    && !b.ready()
-                    && b.reason.is_none()
-            })
-        },
-    )
+    win1.builder("the promotion did not wait for the adopted build", |b| {
+        // The record says so explicitly: an outgoing builder gone from it alone may be
+        // seen a heartbeat before the promotion starts, with a slot still free.
+        (b.takeover_pending
+            && b.outgoing.is_none()
+            && b.waiting.is_none()
+            && b.busy == 1
+            && b.reachable
+            && !b.ready()
+            && b.reason.is_none())
+        .then_some(())
+    })
     .await;
     let mut queued_job = r.job("20261211-111002-cccccc", &r.heads[1]);
     queued_job.steps = Some(vec!["quick".into()]);
+    let mut queued_run = r.watch_run(&queued_job.id).await;
     r.send_to(&queued_job, "builder-win1").await;
-    until(
-        "the job sent during the promotion did not queue",
-        || async {
-            win1().await.is_some_and(|b| {
-                b.waiting
-                    .as_ref()
-                    .is_some_and(|w| w.reason.contains("remote takeover pending"))
-            })
-        },
-    )
-    .await;
-    let seen = win1().await.expect("the remote left the hub");
-    until(
-        "the remote's record is not written during the promotion",
-        || async { win1().await.is_some_and(|b| b.updated_at > seen.updated_at) },
-    )
-    .await;
-    let b = win1().await.expect("the remote left the hub");
+    let seen_updated_at = win1
+        .builder("the job sent during the promotion did not queue", |b| {
+            b.waiting
+                .as_ref()
+                .is_some_and(|w| w.reason.contains("remote takeover pending"))
+                .then(|| b.updated_at.clone())
+        })
+        .await;
+    let b = win1
+        .builder(
+            "the remote's record is not written during the promotion",
+            |b| (b.updated_at > seen_updated_at).then(|| b.clone()),
+        )
+        .await;
     assert_eq!(
         (b.state.as_str(), b.busy, b.reachable, b.takeover_pending),
         ("active", 1, true, true),
@@ -4349,6 +4507,11 @@ async fn a_promotion_waiting_for_an_adopted_build_keeps_the_remote_registered() 
     drop(release2);
     let s = r.receipt(&adopted.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    win1.builder("the remote did not promote after the adopted build", |b| {
+        (!b.takeover_pending && b.outgoing.is_none() && b.reachable && b.ready()).then_some(())
+    })
+    .await;
+    queued_run.step_running().await;
     let s = r.receipt(&queued_job.id).await;
     assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
     let m = std::fs::read_to_string(&marks).unwrap();
@@ -4385,26 +4548,28 @@ async fn the_deadline_stops_a_remote_build_waiting_to_reconnect() {
     );
     r.halt().await;
     let cfg = r.cfg.clone();
+    let mut win1 = r.watch_builder("win1").await;
     let (stop, hup, outgoing) = r.incoming(&cfg, Some(Duration::from_secs(1)));
     r.stop = stop;
     r.hup = hup;
     r.svc = Some(outgoing);
     store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    win1.builder("the remote lane did not connect", |b| {
+        (b.reachable && b.ready()).then_some(())
+    })
+    .await;
     let long = r.job("20261205-121000-dddddd", &r.heads[0]);
+    let mut long_run = r.watch_run(&long.id).await;
     r.send_to(&long, "builder-win1").await;
+    long_run.step_running().await;
     until("the remote build did not start", || async {
         std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
     })
     .await;
     // The remote goes away mid-step; the build waits to reconnect.
     std::fs::write(r.root.join("winbox/down"), "").unwrap();
-    until("the build did not lose its remote", || async {
-        r.bus
-            .builders()
-            .await
-            .unwrap()
-            .iter()
-            .any(|b| b.label == "win1" && !b.reachable)
+    win1.builder("the build did not lose its remote", |b| {
+        (!b.reachable).then_some(())
     })
     .await;
     let _ = r.hup.send(true);
@@ -4460,6 +4625,7 @@ async fn the_borrowers_link_follows_the_lane_owner() {
     r.halt().await;
     let mut cfg = r.cfg.clone();
     cfg.builder.remote[0].concurrency = 2;
+    let mut win1_watch = r.watch_builder("win1").await;
     let (stop, hup, outgoing) = r.incoming(&cfg, None);
     r.stop = stop;
     r.hup = hup;
@@ -4477,16 +4643,11 @@ async fn the_borrowers_link_follows_the_lane_owner() {
     .unwrap();
     let link = shell.socket().to_path_buf();
     assert!(!link.as_os_str().is_empty(), "a borrower has a link to use");
-    let win1 = |reachable: bool| {
-        let bus = r.bus.clone();
-        async move {
-            bus.builders()
-                .await
-                .unwrap()
-                .iter()
-                .any(|b| b.label == "win1" && b.reachable == reachable)
-        }
-    };
+    win1_watch
+        .builder("the remote lane did not connect", |b| {
+            (b.reachable && b.ready()).then_some(())
+        })
+        .await;
     until("the outgoing master is not linked", || async {
         std::fs::read_link(&link).is_ok_and(|t| t.exists())
     })
@@ -4494,7 +4655,9 @@ async fn the_borrowers_link_follows_the_lane_owner() {
     let outgoing_socket = std::fs::read_link(&link).unwrap();
 
     let long = r.job("20261205-130000-aaaaaa", &r.heads[0]);
+    let mut long_run = r.watch_run(&long.id).await;
     r.send_to(&long, "builder-win1").await;
+    long_run.step_running().await;
     until("the remote build did not start", || async {
         std::fs::read_to_string(&marks).is_ok_and(|m| m.contains("long "))
     })
@@ -4516,13 +4679,22 @@ async fn the_borrowers_link_follows_the_lane_owner() {
         !outgoing_socket.exists() && !incoming_socket.exists()
     })
     .await;
+    win1_watch
+        .builder("the outage was not observed", |b| {
+            (!b.reachable).then_some(())
+        })
+        .await;
     std::fs::remove_file(state.join("down")).unwrap();
     until("both builders did not reconnect", || async {
         let (out, inc) = (master(&outgoing_socket), master(&incoming_socket));
         !out.is_empty() && out != old_out && !inc.is_empty() && inc != old_in
     })
     .await;
-    until("the incoming builder is not reachable again", || win1(true)).await;
+    win1_watch
+        .builder("the incoming builder is not reachable again", |b| {
+            b.reachable.then_some(())
+        })
+        .await;
     assert_eq!(std::fs::read_link(&link).unwrap(), incoming_socket);
 
     std::fs::write(&go, "").unwrap();
@@ -4557,6 +4729,38 @@ async fn the_borrowers_link_follows_the_lane_owner() {
         Some(std::io::ErrorKind::NotFound),
         "the owner removed its link at its end"
     );
+}
+
+/// hgl-ai#1488: an owned SSH connection whose control socket disappears while its
+/// master process is still tearing down (and the remote already answers a fresh direct
+/// session) still reports `lost_since` true so the step retries instead of exiting 255.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_since_detects_missing_control_socket_while_master_exits() {
+    use hgl_ai_build::exec::ssh::{Conn, Dialect};
+    let tmp = tempfile::Builder::new().prefix("hbr").tempdir().unwrap();
+    let state = tmp.path().join("winbox");
+    std::fs::create_dir_all(&state).unwrap();
+    let (_sock_tmp, sock_dir) = short::socket_tempdir("win1");
+    let conn = Conn::new(
+        "win1",
+        &state.display().to_string(),
+        fake_ssh(),
+        &sock_dir,
+        Dialect::Posix,
+    )
+    .unwrap();
+    conn.connect().unwrap();
+    let g = conn.generation();
+    assert!(!conn.lost_since(g));
+
+    // Remove the control socket while the master child is still alive and `down` is
+    // absent (so a direct `answers()` probe succeeds).
+    std::fs::remove_file(conn.socket()).unwrap();
+    assert!(
+        conn.lost_since(g),
+        "removed control socket must mark the session lost before the master exits"
+    );
+    conn.close();
 }
 
 /// The queue tests' recipe: `long` waits for `go`, `quick` does not; each logs its build
@@ -4799,15 +5003,18 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     store::recipe_put(&r.bus, &queue_recipe(&r.root), None)
         .await
         .unwrap();
-    until("the lane did not probe git", || async {
-        r.lane.record().toolchains.contains_key("git")
+    let mut host = r.watch_builder("lab1").await;
+    host.builder("the lane did not probe git", |b| {
+        b.toolchains.contains_key("git").then_some(())
     })
     .await;
     let first = step_job(&r, "20261211-120000-aaaaaa", "quick");
     r.send(&first).await;
     assert_eq!(r.receipt(&first.id).await.status, BuildStatus::Pass);
     let busy = step_job(&r, "20261211-120001-bbbbbb", "long");
+    let mut busy_run = r.watch_run(&busy.id).await;
     r.send(&busy).await;
+    busy_run.step_running().await;
     until("the slot was not filled", || async { marks(&r).len() == 2 }).await;
     let hit = step_job(&r, "20261211-120002-cccccc", "quick");
     r.send(&hit).await;
@@ -4816,11 +5023,13 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     // A gate requested at Ready yields its place to later ordinary work.
     let mut ready = gate_job(&r, "20261211-120006-111111", &r.heads[1], mine());
     ready.at_ready = true;
+    let mut ready_run = r.watch_run(&ready.id).await;
     send_pr(&r, &ready).await;
-    until("the gate did not queue", || async {
-        queued(&r, &ready.id).await.is_some_and(|p| p.0 == 1)
-    })
-    .await;
+    ready_run
+        .run("the gate did not queue", |s| {
+            (s.status == BuildStatus::Queued && s.queue_position == Some(1)).then_some(())
+        })
+        .await;
     let mut leader = step_job(&r, "20261211-120003-dddddd", "quick");
     leader.keep_going = true;
     let mut follower = step_job(&r, "20261211-120004-eeeeee", "quick");
@@ -4828,29 +5037,107 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     follower.requester = "w2".into();
     let mut other = step_job(&r, "20261211-120005-ffffff", "quick");
     other.head = r.heads[0].clone();
+    let mut leader_run = r.watch_run(&leader.id).await;
+    let mut follower_run = r.watch_run(&follower.id).await;
+    let mut other_run = r.watch_run(&other.id).await;
     for job in [&leader, &follower, &other] {
         r.send(job).await;
     }
-    let ranked = async |handover: bool| {
-        queued(&r, &leader.id)
-            .await
-            .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID")))
-            && queued(&r, &follower.id)
-                .await
-                .is_some_and(|p| p.0 == 1 && p.1.contains(&leader.id))
-            && queued(&r, &other.id).await.is_some_and(|p| p.0 == 2)
-            && queued(&r, &ready.id).await.is_some_and(|p| p.0 == 3)
-            && waiting(&r).await.is_some_and(|w| w.0 == 3)
+    let expect_queued = |s: &hgl_ai_proto::build::Summary, pos: u32, handover: bool| {
+        s.status == BuildStatus::Queued
+            && s.queue_position == Some(pos)
+            && s.reason
+                .as_deref()
+                .is_some_and(|why| !handover || why.contains("outgoing PID"))
     };
-    until("the repeat took a queue place", || ranked(false)).await;
-    let (in_stop, _in_hup, incoming) = r.incoming(&r.cfg, None);
-    let _ = r.hup.send(true);
-    until("the incoming builder did not restore the queue", || {
-        ranked(true)
+    let assert_queued_together = async |handover: bool| {
+        let lp = queued(&r, &leader.id).await;
+        assert!(
+            lp.as_ref()
+                .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID"))),
+            "leader not ranked first: {lp:?}"
+        );
+        let fp = queued(&r, &follower.id).await;
+        assert!(
+            fp.as_ref().is_some_and(|p| {
+                p.0 == 1 && p.1.contains(&leader.id) && (!handover || p.1.contains("outgoing PID"))
+            }),
+            "follower not attached at rank 1: {fp:?}"
+        );
+        let op = queued(&r, &other.id).await;
+        assert!(
+            op.as_ref()
+                .is_some_and(|p| p.0 == 2 && (!handover || p.1.contains("outgoing PID"))),
+            "other not ranked second: {op:?}"
+        );
+        let rp = queued(&r, &ready.id).await;
+        assert!(
+            rp.as_ref()
+                .is_some_and(|p| p.0 == 3 && (!handover || p.1.contains("outgoing PID"))),
+            "ready gate not ranked third: {rp:?}"
+        );
+        let w = waiting(&r).await;
+        assert!(
+            w.as_ref()
+                .is_some_and(|w| w.0 == 3 && (!handover || w.1.contains("outgoing PID"))),
+            "builder waiting count mismatch: {w:?}"
+        );
+    };
+    let what = "the repeat took a queue place";
+    leader_run
+        .run(what, |s| expect_queued(s, 1, false).then_some(()))
+        .await;
+    follower_run
+        .run(what, |s| {
+            (expect_queued(s, 1, false)
+                && s.reason.as_deref().is_some_and(|w| w.contains(&leader.id)))
+            .then_some(())
+        })
+        .await;
+    other_run
+        .run(what, |s| expect_queued(s, 2, false).then_some(()))
+        .await;
+    ready_run
+        .run(what, |s| expect_queued(s, 3, false).then_some(()))
+        .await;
+    host.builder(what, |b| {
+        b.waiting
+            .as_ref()
+            .is_some_and(|w| w.jobs == 3)
+            .then_some(())
     })
     .await;
+    assert_queued_together(false).await;
+
+    let (in_stop, _in_hup, incoming) = r.incoming(&r.cfg, None);
+    let _ = r.hup.send(true);
+    let what = "the incoming builder did not restore the queue";
+    leader_run
+        .run(what, |s| expect_queued(s, 1, true).then_some(()))
+        .await;
+    follower_run
+        .run(what, |s| {
+            (expect_queued(s, 1, true)
+                && s.reason.as_deref().is_some_and(|w| w.contains(&leader.id)))
+            .then_some(())
+        })
+        .await;
+    other_run
+        .run(what, |s| expect_queued(s, 2, true).then_some(()))
+        .await;
+    ready_run
+        .run(what, |s| expect_queued(s, 3, true).then_some(()))
+        .await;
+    host.builder(what, |b| {
+        b.waiting
+            .as_ref()
+            .is_some_and(|w| w.jobs == 3 && w.reason.contains("outgoing PID"))
+            .then_some(())
+    })
+    .await;
+    assert_queued_together(true).await;
     store::cancel_queued(&r.bus, &ready.id).await.unwrap();
-    std::fs::write(go, "").unwrap();
+    std::fs::write(&go, "").unwrap();
     for j in [&busy, &leader, &other] {
         let s = r.receipt(&j.id).await;
         assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
@@ -5194,9 +5481,9 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     })
     .await;
     let j = step_job(&r, "20261212-120002-bbbbbb", "quick");
-    store::run_put(&r.bus, &hgl_ai_build::request::queued(&j, &r.lane.record()))
-        .await
-        .unwrap();
+    let mut moved = hgl_ai_build::request::queued(&j, &r.lane.record());
+    moved.reoffered_from = Some("other".into());
+    store::run_put(&r.bus, &moved).await.unwrap();
     let pause = r
         .bus
         .pause_write_fixture(&hgl_ai_proto::build::run_key(&j.id), 0);
@@ -5220,12 +5507,21 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
         .unwrap();
     let provisional = store::run_get(&r.bus, &j.id).await.unwrap().unwrap();
     assert_eq!(provisional.status, BuildStatus::Running);
+    assert_eq!(provisional.reoffered_from, moved.reoffered_from);
     assert!(marker.is_file());
     rollback.wait().await;
     until("the claim did not return to the drained queue", || async {
         queued(&r, &j.id).await == Some((1, "the builder is draining".into()))
     })
     .await;
+    assert_eq!(
+        store::run_get(&r.bus, &j.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .reoffered_from,
+        moved.reoffered_from
+    );
     assert!(marks(&r).is_empty());
 
     // Restart with the hub record captured before rollback and the real
@@ -5241,7 +5537,9 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     .await;
     assert!(marks(&r).is_empty());
     r.bus.state_del(&gate).await.unwrap();
-    assert_eq!(r.receipt(&j.id).await.status, BuildStatus::Pass);
+    let result = r.receipt(&j.id).await;
+    assert_eq!(result.status, BuildStatus::Pass);
+    assert_eq!(result.reoffered_from, moved.reoffered_from);
     assert_eq!(marks(&r), [format!("quick {}", j.id)]);
     assert!(!marker.exists());
     r.stop().await;
@@ -6065,4 +6363,55 @@ async fn a_run_whose_delivery_aged_out_hides_no_older_job() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_builder_job_writes_completion_evidence_and_run_provenance() {
+    use hgl_ai_proto::build::{
+        BuildCompletion, RunRecord, completion_delivery_key, completion_digest, run_key,
+    };
+
+    let Some(r) = Rig::start().await else {
+        return;
+    };
+    let recipe = "repo='demo'\n[[step]]\nname='ok'\nrun='true'\n";
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let mut job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
+    job.base = Some(r.heads[0].clone());
+    job.issue = 2140;
+    job.verdict = None;
+    let note =
+        hgl_ai_build::request::note(Seat::new("w1").unwrap(), &r.lane.record(), &job).unwrap();
+    r.bus.send(&note).await.unwrap();
+    let receipt = r.receipt(&job.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+
+    let run_entry = r.bus.build_get(&run_key(&job.id)).await.unwrap().unwrap();
+    let record: RunRecord = serde_json::from_slice(&run_entry.value).unwrap();
+    assert_eq!(record.handoff, None);
+    let proof = record
+        .completion
+        .expect("builder writes completion provenance on terminal run");
+    assert!(
+        proof.completion_rev > 0 && proof.completion_rev < run_entry.revision,
+        "completion_rev {} must precede run revision {}",
+        proof.completion_rev,
+        run_entry.revision
+    );
+
+    let comp_entry = r
+        .bus
+        .build_get_revision(
+            &completion_delivery_key(proof.delivery),
+            proof.completion_rev,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completion_digest(&comp_entry.value), proof.digest);
+    let completion: BuildCompletion = serde_json::from_slice(&comp_entry.value).unwrap();
+    completion.check().unwrap();
+    assert_eq!(completion.job, job);
+    assert_eq!(completion.summary, record.summary);
+    r.stop().await;
 }

@@ -151,6 +151,45 @@ fn executable(repo: &Fixture, file: &str, script: &str) {
 }
 
 #[test]
+fn failed_partition_listing_keeps_the_harness_environment_private() {
+    let repo = Fixture::new();
+    let artifact = serde_json::json!({
+        "reason":"compiler-artifact", "package_id":"demo",
+        "manifest_path":repo.root().join("Cargo.toml"),
+        "executable":repo.root().join("harness"),
+        "target":{"kind":["lib"],"name":"hgl_ai_tree","src_path":repo.root().join("src/lib.rs")},
+        "profile":{"test":true}, "fresh":false
+    });
+    repo.write("artifact.jsonl", &format!("{artifact}\n"));
+    executable(&repo, "cargo", "#!/bin/sh\n/bin/cat artifact.jsonl\n");
+    executable(
+        &repo,
+        "harness",
+        r#"#!/bin/sh
+[ "$1" = --list ] && [ "$FIXTURE_PRIVATE" = synthetic-marker ] || exit 2
+exit 37
+"#,
+    );
+    let output = repo
+        .command()
+        .env_clear()
+        .env("PATH", repo.root())
+        .env("TMPDIR", repo.root())
+        .env("FIXTURE_PRIVATE", "synthetic-marker")
+        .arg("test-workspace")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("synthetic-marker"));
+    assert!(!stderr.contains("FIXTURE_PRIVATE"));
+    assert!(
+        stderr.contains("--list") && stderr.contains("37"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn reports_compile_harness_and_stale_test_list_failures() {
     let repo = Fixture::new();
     let manifest = repo.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
@@ -232,15 +271,27 @@ fn a_selection_chooses_harnesses_and_never_reaches_a_child() {
         for key in ["HGL_AI_CHANGED_PATHS", "HGL_AI_CHANGED_ALL"] {
             assert!(std::env::var_os(key).is_none(), "{key} reached a child");
         }"#;
-    for name in ["a", "b"] {
+    // Exercise the measured split with real libtest. The prefix match
+    // belongs to the remainder and an ignored case must stay ignored.
+    let extra = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn anything_that_could_be_lost_keeps_the_tree() {}
+    #[test]
+    #[ignore]
+    fn anything_that_could_be_lost_keeps_the_tree_too() { panic!() }
+}
+"#;
+    for (name, lib, cases) in [("a", "a", ""), ("b", "hgl_ai_tree", extra)] {
         repo.write(
             &format!("{name}/Cargo.toml"),
-            &format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'\n"),
+            &format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'\n[lib]\nname = '{lib}'\n"),
         );
         repo.write(
             &format!("{name}/src/lib.rs"),
             &format!(
-                "/// ```\n/// {}\n/// ```\npub fn f() {{}}\n#[test]\nfn {name}_runs() {{{unseen}\n}}\n",
+                "/// ```\n/// {}\n/// ```\npub fn f() {{}}\n#[test]\nfn {name}_runs() {{{unseen}\n}}\n{cases}",
                 unseen.replace('\n', " ")
             ),
         );
@@ -291,6 +342,18 @@ fn a_selection_chooses_harnesses_and_never_reaches_a_child() {
         &["test a_runs ... ok", "test b_runs ... ok"],
     );
     assert!(!full.contains("test selection:"), "{full}");
+    for line in [
+        "test tests::anything_that_could_be_lost_keeps_the_tree ... ok",
+        "test tests::anything_that_could_be_lost_keeps_the_tree_too ... ignored",
+        "test b_runs ... ok",
+    ] {
+        assert_eq!(full.matches(line).count(), 1, "{full}");
+    }
+    assert_eq!(
+        full.matches("Running unittests src/lib.rs").count(),
+        3,
+        "{full}"
+    );
     // A shared input anywhere in the change: every harness runs.
     assert_output(
         run("a/src/lib.rs", "a/src/lib.rs rust-toolchain.toml"),

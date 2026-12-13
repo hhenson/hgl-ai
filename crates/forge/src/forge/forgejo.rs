@@ -57,9 +57,9 @@ use super::version_only::{Node as TreeNode, VersionReader};
 use super::{
     ChangedPath, CheckRun, Comment, CommitMeta, DiffFileStat, FilePatch, Forge, IssueRef,
     LabelAction, LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot,
-    LandingTarget, MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo,
-    ReviewActivity, ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment, RoleCredential,
-    Submission, TierIssue, TierPullSnapshot,
+    LandingTarget, LineCountBound, MergePoll, OpenPrHead, PrFile, PullRequest, PullReview,
+    ResolvedRepo, ReviewActivity, ReviewEvent, ReviewState, ReviewThread, ReviewThreadComment,
+    RoleCredential, Submission, TierDiff, TierDiffFile, TierIssue, TierPullSnapshot,
 };
 use crate::guard::Guard;
 
@@ -113,6 +113,24 @@ fn read_status(what: &str, reply: &Reply) -> Result<bool> {
 
 fn incomplete(msg: &str) -> Error {
     Error::IncompleteComparison(msg.into())
+}
+
+/// Format untrusted file paths for an `IncompleteComparison` refusal (PC-4: bounded,
+/// single-line, and redacted).
+fn format_unknown_paths(files: &[TierDiffFile], indices: &[usize]) -> String {
+    use hgl_ai_proto::redact::single_line;
+    const MAX_SHOWN: usize = 5;
+    const MAX_PATH_LEN: usize = 80;
+    let shown: Vec<String> = indices
+        .iter()
+        .take(MAX_SHOWN)
+        .map(|&i| single_line(&files[i].path, MAX_PATH_LEN))
+        .collect();
+    if indices.len() > MAX_SHOWN {
+        format!("{}, +{} more", shown.join(", "), indices.len() - MAX_SHOWN)
+    } else {
+        shown.join(", ")
+    }
 }
 
 /// `name` as Git writes a path that needs quoting (`quote_c_style`): in double quotes, with
@@ -1445,34 +1463,52 @@ impl<'a> ForgejoForge<'a> {
         Ok((commits, files, totals))
     }
 
-    /// Git's default `diff --numstat` counts for the files of a pull request diff from
-    /// `merge_base` to `head` (r5 5948). Forgejo's per-file counts are Git's histogram counts
-    /// and its Git does not apply `.gitattributes`, so its counts and totals decide nothing
-    /// per file. Each file is decided here:
+    /// Git's default `diff --numstat` counts (or proven lower bounds when `!require_exact`)
+    /// for the files of a pull request diff from `merge_base` to `head` (r5 5948,
+    /// `hgl-ai#1990`). Forgejo's per-file counts are Git's histogram counts and its Git does
+    /// not apply `.gitattributes`, so its counts and totals decide nothing per file. Each
+    /// file is decided here:
     /// - its `diff` attribute from both trees' `.gitattributes` (they must agree;
     ///   [`numstat::Attributes`]): binary counts nothing, text is counted;
     /// - with no attribute, added and removed files keep Forgejo's counts (no algorithm
     ///   changes them, and its binary test is Git's), and so does a file it counts as
     ///   unchanged; a submodule pointer counts one line a side;
     /// - any other file is counted from its two blobs as Git's default diff counts it
-    ///   ([`numstat::git_line_counts`]).
+    ///   ([`numstat::git_line_counts_bound`]).
     ///
-    /// When no attribute applies, Forgejo's totals are Git's default totals: at most one
-    /// file whose count cannot be shown exact takes their remainder, and otherwise the
-    /// counts must add up to them. Anything else, or past the file or byte budget, is an
-    /// incomplete comparison.
-    async fn default_counts(
+    /// When no attribute applies, Forgejo's totals are Git's default totals: one file whose
+    /// count cannot be shown exact takes their remainder, and exact counts must add up to
+    /// them. With `require_exact`, any remaining uncounted file or budget exceeded is an
+    /// incomplete comparison; without it (for review-tier classification), those files keep
+    /// their proven [`LineCountBound::AtLeast`] lower bounds and `total_changes` carries
+    /// Git's default totals when no attribute applies.
+    async fn count_files(
         &self,
         api: &str,
         merge_base: &str,
         head: &str,
-        mut files: Vec<DiffFileStat>,
+        files: Vec<DiffFileStat>,
         totals: (u64, u64),
-    ) -> Result<Vec<DiffFileStat>> {
+        require_exact: bool,
+    ) -> Result<TierDiff> {
         use numstat::DiffAttr;
         let what = "pull request files";
         if files.len() > MAX_STATS_FILES {
-            return Err(incomplete("too many changed files to count their lines"));
+            if require_exact {
+                return Err(incomplete("too many changed files to count their lines"));
+            }
+            return Ok(TierDiff {
+                files: files
+                    .into_iter()
+                    .map(|f| TierDiffFile {
+                        path: f.path,
+                        previous_path: f.previous_path,
+                        status: f.status,
+                        counts: LineCountBound::AtLeast(0),
+                    })
+                    .collect(),
+                total_changes: None,
+            });
         }
         let before = self.files_at(api, merge_base).await?;
         let after = self.files_at(api, head).await?;
@@ -1485,21 +1521,17 @@ impl<'a> ForgejoForge<'a> {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let attrs_before = self.attributes(api, &before, &dirs, &mut budget).await?;
-        let attrs_after = self.attributes(api, &after, &dirs, &mut budget).await?;
+        let attrs_before = self
+            .attributes(api, &before, &dirs, &mut budget, require_exact)
+            .await?;
+        let attrs_after = self
+            .attributes(api, &after, &dirs, &mut budget, require_exact)
+            .await?;
         let mut attributed = false;
-        let mut unknown: Option<usize> = None;
-        for (i, f) in files.iter_mut().enumerate() {
+        let mut unknown: Vec<usize> = Vec::new();
+        let mut out: Vec<TierDiffFile> = Vec::with_capacity(files.len());
+        for (i, f) in files.into_iter().enumerate() {
             let old_path = f.previous_path.clone().unwrap_or_else(|| f.path.clone());
-            let attr = match (attrs_before.diff(&old_path), attrs_after.diff(&f.path)) {
-                (a, b) if a == b && a != DiffAttr::Unknown => a,
-                _ => {
-                    return Err(incomplete(
-                        "a changed file's diff attribute cannot be reproduced",
-                    ));
-                }
-            };
-            attributed |= attr != DiffAttr::Unspecified;
             let old = before.get(&old_path).filter(|_| f.status != "added");
             let new = after.get(&f.path).filter(|_| f.status != "removed");
             match (old, new) {
@@ -1514,12 +1546,34 @@ impl<'a> ForgejoForge<'a> {
                 }
                 _ => {}
             }
+            let attr = match (attrs_before.diff(&old_path), attrs_after.diff(&f.path)) {
+                (a, b) if a == b && a != DiffAttr::Unknown => a,
+                _ if require_exact => {
+                    return Err(incomplete(
+                        "a changed file's diff attribute cannot be reproduced",
+                    ));
+                }
+                _ => {
+                    attributed = true;
+                    unknown.push(i);
+                    out.push(TierDiffFile {
+                        path: f.path,
+                        previous_path: f.previous_path,
+                        status: f.status,
+                        counts: LineCountBound::AtLeast(0),
+                    });
+                    continue;
+                }
+            };
+            attributed |= attr != DiffAttr::Unspecified;
             // A submodule pointer counts one line on its side. In a type change between a
             // blob and a submodule, Git counts the blob's lines on its side as well, unless
             // the blob is binary, which makes the whole entry binary (r16 6011).
             let is_link = |e: Option<&TreeEntry>| e.is_some_and(|e| e.kind == "commit");
-            if is_link(old) || is_link(new) {
+            let counts = if is_link(old) || is_link(new) {
                 let mut blob_lines = 0;
+                let mut binary = false;
+                let mut over_budget = false;
                 if let Some(b) = [old, new]
                     .into_iter()
                     .flatten()
@@ -1529,102 +1583,200 @@ impl<'a> ForgejoForge<'a> {
                         return Err(resp(what, "a changed file is not a blob"));
                     }
                     if attr == DiffAttr::Binary {
-                        (f.additions, f.deletions) = (0, 0);
-                        continue;
+                        binary = true;
+                    } else if let Some(bytes) =
+                        self.try_budgeted_blob(api, &b.sha, &mut budget).await?
+                    {
+                        if attr == DiffAttr::Unspecified && numstat::is_binary(&bytes) {
+                            binary = true;
+                        } else {
+                            blob_lines = numstat::line_count(&bytes);
+                        }
+                    } else if require_exact {
+                        return Err(incomplete("a changed file is over the byte budget"));
+                    } else {
+                        over_budget = true;
                     }
-                    let bytes = self.budgeted_blob(api, &b.sha, &mut budget).await?;
-                    if attr == DiffAttr::Unspecified && numstat::is_binary(&bytes) {
-                        (f.additions, f.deletions) = (0, 0);
-                        continue;
-                    }
-                    blob_lines = numstat::line_count(&bytes);
                 }
-                let side = |e: Option<&TreeEntry>| match e {
-                    Some(e) if e.kind == "commit" => 1,
-                    Some(_) => blob_lines,
-                    None => 0,
-                };
-                (f.additions, f.deletions) = (side(new), side(old));
-                continue;
+                if over_budget {
+                    unknown.push(i);
+                    LineCountBound::AtLeast(0)
+                } else if binary {
+                    LineCountBound::Exact {
+                        additions: 0,
+                        deletions: 0,
+                    }
+                } else {
+                    let side = |e: Option<&TreeEntry>| match e {
+                        Some(e) if e.kind == "commit" => 1,
+                        Some(_) => blob_lines,
+                        None => 0,
+                    };
+                    LineCountBound::Exact {
+                        additions: side(new),
+                        deletions: side(old),
+                    }
+                }
+            } else {
+                if [old, new].into_iter().flatten().any(|e| e.kind != "blob") {
+                    return Err(resp(what, "a changed file is not a blob"));
+                }
+                let algorithm_free =
+                    old.is_none() || new.is_none() || (f.additions, f.deletions) == (0, 0);
+                if attr == DiffAttr::Binary {
+                    LineCountBound::Exact {
+                        additions: 0,
+                        deletions: 0,
+                    }
+                } else if attr == DiffAttr::Unspecified && algorithm_free {
+                    LineCountBound::Exact {
+                        additions: f.additions,
+                        deletions: f.deletions,
+                    }
+                } else {
+                    let read = |e: Option<&TreeEntry>| e.map(|e| e.sha.clone());
+                    let (old_sha, new_sha) = (read(old), read(new));
+                    let mut text = Vec::with_capacity(2);
+                    let mut over_budget = false;
+                    for sha in [&old_sha, &new_sha] {
+                        match sha {
+                            Some(sha) => {
+                                match self.try_budgeted_blob(api, sha, &mut budget).await? {
+                                    Some(bytes) => text.push(bytes),
+                                    None if require_exact => {
+                                        return Err(incomplete(
+                                            "a changed file is over the byte budget",
+                                        ));
+                                    }
+                                    None => {
+                                        over_budget = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            None => text.push(Vec::new()),
+                        }
+                    }
+                    if over_budget {
+                        unknown.push(i);
+                        LineCountBound::AtLeast(0)
+                    } else if attr == DiffAttr::Unspecified
+                        && (numstat::is_binary(&text[0]) || numstat::is_binary(&text[1]))
+                    {
+                        LineCountBound::Exact {
+                            additions: 0,
+                            deletions: 0,
+                        }
+                    } else {
+                        let bound = numstat::git_line_counts_bound(
+                            &text[0],
+                            &text[1],
+                            numstat::MAX_DIFF_STEPS,
+                        );
+                        if matches!(bound, LineCountBound::AtLeast(_)) {
+                            unknown.push(i);
+                        }
+                        bound
+                    }
+                }
+            };
+            out.push(TierDiffFile {
+                path: f.path,
+                previous_path: f.previous_path,
+                status: f.status,
+                counts,
+            });
+            if require_exact && unknown.len() > 1 {
+                let names = format_unknown_paths(&out, &unknown);
+                return Err(incomplete(&format!(
+                    "Git's default line counts cannot be established for more than one file ({names})"
+                )));
             }
-            if [old, new].into_iter().flatten().any(|e| e.kind != "blob") {
-                return Err(resp(what, "a changed file is not a blob"));
+        }
+        let (mut adds, mut dels, mut min_unknown) = (0u64, 0u64, 0u64);
+        for f in &out {
+            match f.counts {
+                LineCountBound::Exact {
+                    additions,
+                    deletions,
+                } => {
+                    adds = adds.saturating_add(additions);
+                    dels = dels.saturating_add(deletions);
+                }
+                LineCountBound::AtLeast(min) => {
+                    min_unknown = min_unknown.saturating_add(min);
+                }
             }
-            if attr == DiffAttr::Binary {
-                (f.additions, f.deletions) = (0, 0);
-                continue;
-            }
-            let algorithm_free =
-                old.is_none() || new.is_none() || (f.additions, f.deletions) == (0, 0);
-            if attr == DiffAttr::Unspecified && algorithm_free {
-                continue;
-            }
-            let read = |e: Option<&TreeEntry>| e.map(|e| e.sha.clone());
-            let (old_sha, new_sha) = (read(old), read(new));
-            let mut text = Vec::with_capacity(2);
-            for sha in [&old_sha, &new_sha] {
-                text.push(match sha {
-                    Some(sha) => self.budgeted_blob(api, sha, &mut budget).await?,
-                    None => Vec::new(),
-                });
-            }
-            if attr == DiffAttr::Unspecified
-                && (numstat::is_binary(&text[0]) || numstat::is_binary(&text[1]))
-            {
-                (f.additions, f.deletions) = (0, 0);
-                continue;
-            }
-            match numstat::git_line_counts(&text[0], &text[1], numstat::MAX_DIFF_CELLS) {
-                Some((a, d)) => (f.additions, f.deletions) = (a, d),
-                None if unknown.is_none() => unknown = Some(i),
-                None => {
+        }
+        match unknown.as_slice() {
+            [] => {
+                if !attributed && (adds, dels) != totals {
                     return Err(incomplete(
-                        "Git's default line counts cannot be established for more than one file",
+                        "per-file counts do not add up to the pull request's totals",
                     ));
                 }
             }
-        }
-        let (mut adds, mut dels) = (0u64, 0u64);
-        for (i, f) in files.iter().enumerate() {
-            if Some(i) != unknown {
-                adds += f.additions;
-                dels += f.deletions;
-            }
-        }
-        match unknown {
             // Forgejo's totals are Git's default only where no attribute applies.
-            Some(_) if attributed => {
-                return Err(incomplete(
-                    "a file's default line counts cannot be established where attributes apply",
-                ));
-            }
-            Some(i) => {
+            [i] if !attributed => {
                 let (Some(a), Some(d)) = (totals.0.checked_sub(adds), totals.1.checked_sub(dels))
                 else {
                     return Err(incomplete(
                         "per-file counts exceed the pull request's totals",
                     ));
                 };
-                (files[i].additions, files[i].deletions) = (a, d);
+                if a.saturating_add(d) < out[*i].counts.min_changes() {
+                    return Err(incomplete(
+                        "per-file counts do not add up to the pull request's totals",
+                    ));
+                }
+                out[*i].counts = LineCountBound::Exact {
+                    additions: a,
+                    deletions: d,
+                };
             }
-            None if !attributed && (adds, dels) != totals => {
+            [_] if require_exact => {
                 return Err(incomplete(
-                    "per-file counts do not add up to the pull request's totals",
+                    "a file's default line counts cannot be established where attributes apply",
                 ));
             }
-            None => {}
+            _ => {
+                if !attributed {
+                    let (Some(rem_a), Some(rem_d)) =
+                        (totals.0.checked_sub(adds), totals.1.checked_sub(dels))
+                    else {
+                        return Err(incomplete(
+                            "per-file counts exceed the pull request's totals",
+                        ));
+                    };
+                    if rem_a.saturating_add(rem_d) < min_unknown {
+                        return Err(incomplete(
+                            "per-file counts exceed the pull request's totals",
+                        ));
+                    }
+                }
+                if require_exact {
+                    let names = format_unknown_paths(&out, &unknown);
+                    return Err(incomplete(&format!(
+                        "Git's default line counts cannot be established for more than one file ({names})"
+                    )));
+                }
+            }
         }
-        Ok(files)
+        Ok(TierDiff {
+            files: out,
+            total_changes: (!attributed).then(|| totals.0.saturating_add(totals.1)),
+        })
     }
 
-    /// The `.gitattributes` of `dirs` in one tree; one that is not a regular file is kept
-    /// as unknown.
+    /// The `.gitattributes` of `dirs` in one tree; one that is not a regular file (or over
+    /// the byte budget when `!require_exact`) is kept as unknown.
     async fn attributes(
         &self,
         api: &str,
         tree: &BTreeMap<String, TreeEntry>,
         dirs: &BTreeSet<String>,
         budget: &mut usize,
+        require_exact: bool,
     ) -> Result<numstat::Attributes> {
         let mut attrs = numstat::Attributes::default();
         for dir in dirs {
@@ -1632,8 +1784,13 @@ impl<'a> ForgejoForge<'a> {
                 continue;
             };
             if e.kind == "blob" && matches!(e.mode.as_str(), "100644" | "100755") {
-                let bytes = self.budgeted_blob(api, &e.sha, budget).await?;
-                attrs.add(dir, Some(&bytes));
+                match self.try_budgeted_blob(api, &e.sha, budget).await? {
+                    Some(bytes) => attrs.add(dir, Some(&bytes)),
+                    None if require_exact => {
+                        return Err(incomplete("a changed file is over the byte budget"));
+                    }
+                    None => attrs.add(dir, None),
+                }
             } else {
                 attrs.add(dir, None);
             }
@@ -1641,20 +1798,22 @@ impl<'a> ForgejoForge<'a> {
         Ok(attrs)
     }
 
-    /// One blob's bytes, its identity and size checked, within `max` bytes.
-    async fn blob(&self, api: &str, sha: &str, max: usize) -> Result<Vec<u8>> {
+    /// One blob's bytes, its identity and size checked, within `max` bytes; `Ok(None)` when
+    /// the blob exceeds `max` bytes.
+    async fn try_blob(&self, api: &str, sha: &str, max: usize) -> Result<Option<Vec<u8>>> {
         let what = "blob";
-        let v = self
+        let v = match self
             .get(
                 what,
                 &format!("{api}/git/blobs/{sha}"),
                 max.saturating_mul(2) + 4096,
             )
             .await
-            .map_err(|e| match e {
-                Error::ResponseTooLarge => incomplete("a changed file is over the byte budget"),
-                e => e,
-            })?;
+        {
+            Ok(v) => v,
+            Err(Error::ResponseTooLarge) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         if v.get("sha").and_then(Value::as_str) != Some(sha)
             || v.get("encoding").and_then(Value::as_str) != Some("base64")
         {
@@ -1665,7 +1824,7 @@ impl<'a> ForgejoForge<'a> {
             .and_then(Value::as_u64)
             .ok_or_else(|| resp(what, "no size"))?;
         if size > max as u64 {
-            return Err(incomplete("a changed file is over the byte budget"));
+            return Ok(None);
         }
         let encoded: Vec<u8> = v
             .get("content")
@@ -1680,16 +1839,61 @@ impl<'a> ForgejoForge<'a> {
         if bytes.len() as u64 != size {
             return Err(resp(what, "content differs from its size"));
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
-    /// A blob read within, and charged to, the remaining byte budget.
-    async fn budgeted_blob(&self, api: &str, sha: &str, budget: &mut usize) -> Result<Vec<u8>> {
-        let bytes = self.blob(api, sha, (*budget).min(MAX_BLOB)).await?;
-        *budget = budget
-            .checked_sub(bytes.len())
-            .ok_or_else(|| incomplete("changed files are over the byte budget"))?;
-        Ok(bytes)
+    /// A blob read within, and charged to, the remaining byte budget; `Ok(None)` when the
+    /// blob exceeds `MAX_BLOB` or the remaining budget.
+    async fn try_budgeted_blob(
+        &self,
+        api: &str,
+        sha: &str,
+        budget: &mut usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(bytes) = self.try_blob(api, sha, (*budget).min(MAX_BLOB)).await? else {
+            return Ok(None);
+        };
+        let Some(left) = budget.checked_sub(bytes.len()) else {
+            return Ok(None);
+        };
+        *budget = left;
+        Ok(Some(bytes))
+    }
+
+    /// Verified pull request diff inputs at exact `head` when `base` and `head` share the
+    /// pull request's merge base (architect ruling A on #832).
+    async fn pr_diff_inputs(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<(String, String, Vec<DiffFileStat>, (u64, u64))> {
+        check_sha("comparison", base)?;
+        check_sha("comparison", head)?;
+        let api = self.repo_api(repo)?;
+        // The requested comparison is checked against the pull request before any
+        // statistics are read (r5 5948).
+        let pr = self.pr_value(repo, number, MAX_JSON).await?;
+        let [at, _, from] = Self::pr_commits("comparison", &pr)?;
+        if at != head {
+            return Err(resp(
+                "comparison",
+                "the pull request is not at the requested head",
+            ));
+        }
+        let merge_base = self.merge_base(&api, base, head).await?;
+        if from != merge_base {
+            return Err(incomplete(
+                "Forgejo has no line counts for a comparison other than the pull request's own",
+            ));
+        }
+        let ([at, _, from], files, totals) = self.pr_file_list(repo, number, true).await?;
+        if at != head || from != merge_base {
+            return Err(resp("comparison", "the pull request moved"));
+        }
+        let totals = totals.ok_or_else(|| resp("comparison", "no line count totals"))?;
+        Ok((api, merge_base, files, totals))
     }
 
     async fn branch_head(&self, repo: &str, max: usize) -> Result<Option<String>> {
@@ -1981,31 +2185,43 @@ impl Forge for ForgejoForge<'_> {
         base: &str,
         head: &str,
     ) -> Result<Vec<DiffFileStat>> {
-        check_sha("comparison", base)?;
-        check_sha("comparison", head)?;
-        let api = self.repo_api(repo)?;
-        // The requested comparison is checked against the pull request before any
-        // statistics are read (r5 5948).
-        let pr = self.pr_value(repo, number, MAX_JSON).await?;
-        let [at, _, from] = Self::pr_commits("comparison", &pr)?;
-        if at != head {
-            return Err(resp(
-                "comparison",
-                "the pull request is not at the requested head",
-            ));
-        }
-        let merge_base = self.merge_base(&api, base, head).await?;
-        if from != merge_base {
-            return Err(incomplete(
-                "Forgejo has no line counts for a comparison other than the pull request's own",
-            ));
-        }
-        let ([at, _, from], files, totals) = self.pr_file_list(repo, number, true).await?;
-        if at != head || from != merge_base {
-            return Err(resp("comparison", "the pull request moved"));
-        }
-        let totals = totals.ok_or_else(|| resp("comparison", "no line count totals"))?;
-        self.default_counts(&api, &merge_base, head, files, totals)
+        let (api, merge_base, files, totals) =
+            self.pr_diff_inputs(repo, number, base, head).await?;
+        let diff = self
+            .count_files(&api, &merge_base, head, files, totals, true)
+            .await?;
+        diff.files
+            .into_iter()
+            .map(|f| match f.counts {
+                LineCountBound::Exact {
+                    additions,
+                    deletions,
+                } => Ok(DiffFileStat {
+                    path: f.path,
+                    previous_path: f.previous_path,
+                    status: f.status,
+                    additions,
+                    deletions,
+                }),
+                LineCountBound::AtLeast(_) => Err(incomplete(
+                    "Git's default line counts could not be established",
+                )),
+            })
+            .collect()
+    }
+
+    /// Review-tier diff on Forgejo: verified file list with exact per-file Git default
+    /// counts where established and proven lower bounds otherwise (`hgl-ai#1990`).
+    async fn pull_tier_diff(
+        &self,
+        repo: &str,
+        number: u64,
+        base: &str,
+        head: &str,
+    ) -> Result<TierDiff> {
+        let (api, merge_base, files, totals) =
+            self.pr_diff_inputs(repo, number, base, head).await?;
+        self.count_files(&api, &merge_base, head, files, totals, false)
             .await
     }
 

@@ -679,6 +679,53 @@ impl System for DryRun<'_> {
     }
 }
 
+mod probe_loop {
+    use std::future::Future;
+    use std::time::Duration;
+
+    /// Retry `attempt` every 250 ms until it succeeds or `wait` expires.
+    pub(super) async fn probe_hub<F, Fut>(wait: Duration, mut attempt: F) -> bool
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let tries = async {
+            loop {
+                if attempt().await {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        tokio::time::timeout(wait, tries).await.is_ok()
+    }
+}
+
+/// Wait for the server's permissions-violation event on a probe connection; any
+/// disconnect, close or other error ends the round immediately so `probe_hub`
+/// retries instead of stalling until the outer deadline (hgl-ai#2014).
+async fn await_probe_denial(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<async_nats::Event>,
+) -> bool {
+    while let Some(event) = rx.recv().await {
+        match event {
+            async_nats::Event::ServerError(e)
+                if e.to_string()
+                    .to_lowercase()
+                    .contains("permissions violation") =>
+            {
+                return true;
+            }
+            async_nats::Event::Disconnected
+            | async_nats::Event::Closed
+            | async_nats::Event::ServerError(_)
+            | async_nats::Event::ClientError(_) => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether the hub at `url` serves the `nats.conf` that holds the probe key `seed`, by
 /// three answers together: a fresh key the file does not hold is refused as an
 /// authorization violation (so the endpoint checks keys at all: a hub that admits
@@ -695,65 +742,47 @@ pub fn probe_hub(url: &str, seed: &str, wait: Duration) -> bool {
         else {
             return false;
         };
-        rt.block_on(async {
-            let tries = async {
-                loop {
-                    if probe_once(&url, &seed).await {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                }
-            };
-            tokio::time::timeout(wait, tries).await.is_ok()
-        })
+        rt.block_on(probe_loop::probe_hub(wait, || probe_once(&url, &seed)))
     });
     probe.join().unwrap_or(false)
 }
 
 /// One round of [`probe_hub`].
 async fn probe_once(url: &str, seed: &str) -> bool {
-    use std::sync::{Arc, Mutex};
-    let Ok(stranger) = nkeys::KeyPair::new_user().seed() else {
-        return false;
-    };
-    match async_nats::ConnectOptions::with_nkey(stranger)
-        .connect(url)
-        .await
-    {
-        Err(e) if e.kind() == async_nats::ConnectErrorKind::AuthorizationViolation => {}
-        _ => return false,
-    }
-    let denied = Arc::new(Mutex::new(false));
-    let seen = denied.clone();
-    let Ok(c) = async_nats::ConnectOptions::with_nkey(seed.to_string())
-        .event_callback(move |e| {
-            let seen = seen.clone();
-            async move {
-                if let async_nats::Event::ServerError(e) = e
-                    && e.to_string()
-                        .to_lowercase()
-                        .contains("permissions violation")
-                {
-                    *seen.lock().unwrap_or_else(|p| p.into_inner()) = true;
-                }
-            }
-        })
-        .connect(url)
-        .await
-    else {
-        return false;
-    };
-    if c.publish("hgl.probe", "".into()).await.is_err() || c.flush().await.is_err() {
-        return false;
-    }
-    // The server answers a denied publish with an error line; the caller's deadline
-    // bounds the wait for it.
-    loop {
-        if *denied.lock().unwrap_or_else(|p| p.into_inner()) {
-            return true;
+    let check_stranger = async {
+        let Ok(stranger) = nkeys::KeyPair::new_user().seed() else {
+            return Err(());
+        };
+        match async_nats::ConnectOptions::with_nkey(stranger)
+            .max_reconnects(0)
+            .connect(url)
+            .await
+        {
+            Err(e) if e.kind() == async_nats::ConnectErrorKind::AuthorizationViolation => Ok(()),
+            _ => Err(()),
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    };
+    let check_seed = async {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let Ok(c) = async_nats::ConnectOptions::with_nkey(seed.to_string())
+            .max_reconnects(0)
+            .event_callback(move |e| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(e);
+                }
+            })
+            .connect(url)
+            .await
+        else {
+            return Err(());
+        };
+        if c.publish("hgl.probe", "".into()).await.is_err() || c.flush().await.is_err() {
+            return Err(());
+        }
+        await_probe_denial(&mut rx).await.then_some(()).ok_or(())
+    };
+    tokio::try_join!(check_stranger, check_seed).is_ok()
 }
 
 /// Search a `PATH` value for an executable file.
@@ -1082,6 +1111,12 @@ pub(crate) mod fake {
 
     use super::*;
     use crate::env::Os;
+
+    /// Match the physical paths used by file identity checks and installer walks,
+    /// even when the system temporary directory has a symlinked ancestor.
+    pub fn canonical_tempdir() -> tempfile::TempDir {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+    }
 
     pub fn dscl_user(name: &str) -> String {
         format!("/Users/{name}")
@@ -1591,5 +1626,59 @@ mod tests {
         assert!(!p.exists() && !f.env.home.join("dir").exists());
         assert!(f.runs().is_empty());
         assert!(f.output().contains("would run: systemctl --user"));
+    }
+
+    /// hgl-ai#2014: a probe connection that drops after flush before delivering the
+    /// permissions violation ends its round immediately so `probe_hub` retries instead
+    /// of stalling until the outer deadline expires.
+    #[tokio::test(start_paused = true)]
+    async fn probe_hub_retries_when_the_probe_connection_drops_before_denial() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = AtomicUsize::new(0);
+        let ok = probe_loop::probe_hub(Duration::from_secs(5), || {
+            let round = attempts.fetch_add(1, Ordering::AcqRel);
+            async move {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                tx.send(async_nats::Event::Connected).unwrap();
+                match round {
+                    0 => tx.send(async_nats::Event::Disconnected).unwrap(),
+                    1 => tx.send(async_nats::Event::Closed).unwrap(),
+                    2 => tx
+                        .send(async_nats::Event::ServerError(
+                            async_nats::ServerError::AuthorizationViolation,
+                        ))
+                        .unwrap(),
+                    _ => tx
+                        .send(async_nats::Event::ServerError(
+                            async_nats::ServerError::Other(
+                                "Permissions Violation for Publish to \"hgl.probe\"".into(),
+                            ),
+                        ))
+                        .unwrap(),
+                }
+                await_probe_denial(&mut rx).await
+            }
+        })
+        .await;
+        assert!(
+            ok,
+            "probe_hub must retry after disconnect, close, and non-permission errors"
+        );
+        assert_eq!(attempts.load(Ordering::Acquire), 4);
+
+        // A connection that never reports a denial (e.g. a hub that permits publishing
+        // to `hgl.probe`) does not pass.
+        let stalled_attempts = AtomicUsize::new(0);
+        let ok = probe_loop::probe_hub(Duration::from_secs(5), || {
+            stalled_attempts.fetch_add(1, Ordering::AcqRel);
+            async {
+                let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                await_probe_denial(&mut rx).await
+            }
+        })
+        .await;
+        assert!(!ok);
+        assert_eq!(stalled_attempts.load(Ordering::Acquire), 1);
     }
 }

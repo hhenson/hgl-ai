@@ -28,6 +28,8 @@ pub const WORKTREE_BUILD_VERSION: u32 = 3;
 pub const TRIGGER_BUILD_VERSION: u32 = 4;
 /// Explicit full-suite or named-step jobs. Older builders must refuse these.
 pub const EXPLICIT_BUILD_VERSION: u32 = 5;
+/// Full release build of a pushed commit, with a protected reply.
+pub const RELEASE_BUILD_VERSION: u32 = EXPLICIT_BUILD_VERSION;
 /// Longest host-local worktree source path a job may carry.
 pub const MAX_WORKTREE_SOURCE: usize = 1024;
 /// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
@@ -412,6 +414,9 @@ pub struct Summary {
     /// (BUILD-26, hgl-ai#1662).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reused: Option<Reused>,
+    /// Previous builder when the coordinator found free capacity on a peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reoffered_from: Option<String>,
     /// How long the job waited, from its note's stamp (whole seconds) to the start of its
     /// execution on the builder, in milliseconds (hgl-ai#1321). `None` for a local run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,6 +458,15 @@ pub struct Summary {
 }
 
 impl Summary {
+    pub fn placement(&self) -> Option<String> {
+        self.reoffered_from.as_ref().map(|from| {
+            format!(
+                "re-offered from {} for free capacity",
+                crate::redact::single_line(from, 60)
+            )
+        })
+    }
+
     /// How long it has run as of `now`. A running build's record is written at step
     /// boundaries, so its `wall_ms` stands still through a long step; this counts on from
     /// `started_at` (hgl-ai#1712). In any other state, `wall_ms`.
@@ -1449,6 +1463,10 @@ impl BuildJob {
             )
     }
 
+    pub fn is_release(&self) -> bool {
+        !self.worktree && self.worktree_trigger == Some(Trigger::ReleaseTag)
+    }
+
     /// Why this job, from the note `n`, cannot be run (it is then terminated): a version,
     /// id, head, repository or base of the wrong form, a disagreement with the note, a
     /// reply address other than its own, or a `notify` seat that may not get receipts.
@@ -2133,6 +2151,38 @@ mod tests {
         assert!(!may_receive_receipts(&Seat::console()));
     }
 
+    #[test]
+    fn remote_release_jobs_require_full_pinned_non_pr_requests() {
+        let mut job = sample_job("20261213-080000-000001", None);
+        job.issue = 0;
+        job.base = None;
+        job.v = RELEASE_BUILD_VERSION;
+        job.worktree_trigger = Some(Trigger::ReleaseTag);
+        let mut note = crate::Note::new(
+            Seat::new("coord").unwrap(),
+            builder_inbox("lab1").unwrap(),
+            crate::Kind::Build,
+            "{}",
+        );
+        note.repo = Some(job.repo.clone());
+        note.head = Some(job.head.clone());
+        job.check(&note).unwrap();
+        let reject = |edit: fn(&mut BuildJob)| {
+            let mut bad = job.clone();
+            edit(&mut bad);
+            let mut envelope = note.clone();
+            envelope.issue = bad.issue;
+            envelope.base.clone_from(&bad.base);
+            assert!(bad.check(&envelope).is_err());
+        };
+        reject(|j| j.v = BUILD_VERSION);
+        reject(|j| j.steps = Some(vec!["test".into()]));
+        reject(|j| j.issue = 42);
+        reject(|j| j.base = Some("main".into()));
+        reject(|j| j.verdict = Some("linux".into()));
+        reject(|j| j.recipe_rev = None);
+    }
+
     /// hgl-ai#1321: a worktree job has a version of its own, a host-local source, and never
     /// a verdict; an older builder and a job of another form refuse what they cannot honour.
     #[test]
@@ -2465,6 +2515,7 @@ mod tests {
             builder_job: true,
             slot: None,
             worktree: false,
+            reoffered_from: None,
             queued_ms: None,
             queue_position: None,
             source_head: None,
@@ -2585,6 +2636,7 @@ mod tests {
             builder_job: false,
             slot: None,
             worktree: false,
+            reoffered_from: None,
             queued_ms: None,
             queue_position: None,
             source_head: None,
@@ -2685,6 +2737,7 @@ mod tests {
             builder_job: true,
             slot: None,
             worktree: job.worktree,
+            reoffered_from: None,
             queued_ms: None,
             queue_position: None,
             source_head: None,
