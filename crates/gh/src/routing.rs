@@ -502,6 +502,16 @@ enum Action {
         #[serde(default)]
         existing_review: bool,
     },
+    /// A merge-only `ready` parked while Trial E (`same_patch`) waits on landing-tree
+    /// builds (`hgl-ai#1937`).
+    MergeReviewWait {
+        repo: String,
+        pr: u64,
+    },
+    /// A merge-only `ready` skipped because Trial E (`same_patch`) carried and builds passed.
+    MergeReviewCarried {
+        pr: u64,
+    },
     /// A `ready` or `receipt` at a head the pull request has left: dropped once GitHub
     /// confirms it, with a digest line, unless a receipt carries to the new head.
     Superseded {
@@ -880,6 +890,31 @@ impl Facts<'_> {
         {
             return Ok(None);
         }
+        if let Some(bus) = self.bus {
+            let forge = forge::for_repo(gh, self.settings, repo)?;
+            match same_patch_carry_for_routing(
+                &forge,
+                self.settings,
+                bus,
+                repo,
+                pull.number(),
+                head,
+                &main,
+            )
+            .await?
+            {
+                crate::gate::MergeCarry::SamePatchPending => {
+                    return Ok(Some(Action::MergeReviewWait {
+                        repo: repo.clone(),
+                        pr: pull.number(),
+                    }));
+                }
+                crate::gate::MergeCarry::SamePatchPassed => {
+                    return Ok(Some(Action::MergeReviewCarried { pr: pull.number() }));
+                }
+                crate::gate::MergeCarry::Ordinary | crate::gate::MergeCarry::Ask => {}
+            }
+        }
         Ok(Some(Action::MergeReview {
             pr: pull.number(),
             to: to.clone(),
@@ -1224,6 +1259,8 @@ impl Pending {
             )),
             Action::Forward { .. }
             | Action::RejectReceipt { .. }
+            | Action::MergeReviewWait { .. }
+            | Action::MergeReviewCarried { .. }
             | Action::Sendback { .. }
             | Action::Superseded { .. }
             | Action::AlreadyRouted => None,
@@ -1244,6 +1281,8 @@ impl Pending {
             // A superseded note is dropped or, if GitHub says it is current, forwarded.
             Action::Sendback { .. }
             | Action::MergeReview { .. }
+            | Action::MergeReviewWait { .. }
+            | Action::MergeReviewCarried { .. }
             | Action::Candidate { .. }
             | Action::Superseded { .. }
             | Action::Draft { .. }
@@ -1282,10 +1321,16 @@ struct Checkpoint {
     /// a draft.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     drafts: BTreeMap<u64, (String, u64)>,
+    /// Source sequence to repository and PR number of a merge-only `ready` parked while
+    /// Trial E waits on landing-tree builds (hgl-ai#1937).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    merge_wait: BTreeMap<u64, (String, u64)>,
     /// The parked source whose outcome the next digest reports. The parking round's
     /// digest already used `after`'s ID, so this one needs its own (hgl-ai#688).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undraft_digest: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    carry_digest: Option<u64>,
     /// A review set member whose send the next digest reports: a set goes out in a round
     /// that may read no note, whose `after` an earlier digest already used (hgl-ai#1769).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1319,12 +1364,20 @@ impl Checkpoint {
     fn finish(&mut self, seq: u64, line: Option<String>) {
         if let Some(Pending {
             seq: parked,
-            action: Action::Draft { repo, pr },
+            action,
             ..
         }) = &self.outbox
             && *parked == seq
         {
-            self.drafts.insert(seq, (repo.clone(), *pr));
+            match action {
+                Action::Draft { repo, pr } => {
+                    self.drafts.insert(seq, (repo.clone(), *pr));
+                }
+                Action::MergeReviewWait { repo, pr } => {
+                    self.merge_wait.insert(seq, (repo.clone(), *pr));
+                }
+                _ => {}
+            }
         }
         // A parked draft Ready finishes after later notes.
         self.after = self.after.max(seq);
@@ -1349,11 +1402,17 @@ impl Checkpoint {
         retry: bool,
     ) -> Result<()> {
         if !self.digest.is_empty() {
-            let id = match (self.checked_digest, self.undraft_digest, self.set_digest) {
-                (Some(seq), _, _) => format!("coord-routing-digest-checked-{seq}"),
-                (None, Some(seq), _) => format!("coord-routing-digest-undraft-{seq}"),
-                (None, None, Some(seq)) => format!("coord-routing-digest-set-{seq}"),
-                (None, None, None) => format!("coord-routing-digest-{}", self.after),
+            let id = match (
+                self.checked_digest,
+                self.undraft_digest,
+                self.set_digest,
+                self.carry_digest,
+            ) {
+                (Some(seq), _, _, _) => format!("coord-routing-digest-checked-{seq}"),
+                (None, Some(seq), _, _) => format!("coord-routing-digest-undraft-{seq}"),
+                (None, None, Some(seq), _) => format!("coord-routing-digest-set-{seq}"),
+                (None, None, None, Some(seq)) => format!("coord-routing-digest-carry-{seq}"),
+                (None, None, None, None) => format!("coord-routing-digest-{}", self.after),
             };
             if !retry
                 || bus
@@ -1383,6 +1442,7 @@ impl Checkpoint {
             self.checked_digest = None;
             self.undraft_digest = None;
             self.set_digest = None;
+            self.carry_digest = None;
             self.save(bus, lease, revision).await?;
         }
         Ok(())
@@ -1634,7 +1694,7 @@ async fn run<G: Gh>(
                         c.outbox = Some(Pending::new(item, action));
                         c.save(bus, lease, &mut revision).await?;
                     }
-                    execute(
+                    match execute(
                         gh,
                         settings,
                         bus,
@@ -1644,7 +1704,13 @@ async fn run<G: Gh>(
                         c.outbox.as_ref().unwrap(),
                     )
                     .await?
-                    .0
+                    {
+                        ExecOutcome::Done(line, _) => line,
+                        ExecOutcome::MergeWait(repo, pr) => {
+                            c.merge_wait.insert(seq, (repo, pr));
+                            None
+                        }
+                    }
                 }
                 None => {
                     tracing::warn!(seq, "routing source is no longer retained");
@@ -1660,6 +1726,7 @@ async fn run<G: Gh>(
     let room = 4096usize.saturating_sub(
         c.waiting.len()
             + c.drafts.len()
+            + c.merge_wait.len()
             + c.sets.values().map(|set| set.members.len()).sum::<usize>(),
     );
     let (notes, last) = if room == 0 {
@@ -1713,35 +1780,7 @@ async fn run<G: Gh>(
         // Boxed: two inline copies of this future overflow a test thread's stack.
         Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
     }
-    // A Ready parked on a draft is planned again with this round's pull requests.
-    for seq in c.drafts.keys().copied().collect::<Vec<_>>() {
-        let (notes, _) = bus
-            .read_page(std::slice::from_ref(&settings.coord_seat), seq, 1)
-            .await?;
-        let Some(item) = notes.into_iter().find(|item| item.seq == seq) else {
-            tracing::warn!(seq, "parked draft Ready is no longer retained");
-            let (repo, pr) = c.drafts.remove(&seq).expect("listed parked Ready");
-            c.undraft_digest = Some(seq);
-            c.add_line(Some(format!(
-                "{repo}#{pr} → parked Ready at note {seq} expired before the PR left draft; route it by hand"
-            )));
-            c.save(bus, lease, &mut revision).await?;
-            continue;
-        };
-        let action = if settings.review_pools.is_empty() {
-            Action::forward(&settings.controller)
-        } else {
-            let facts = match &facts {
-                Some(facts) => facts,
-                None => facts.insert(Facts::load(bus, settings, infos).await?),
-            };
-            facts.plan(gh, &item.note).await?
-        };
-        if matches!(action, Action::Draft { .. }) {
-            continue;
-        }
-        c.drafts.remove(&seq);
-        c.undraft_digest = Some(seq);
+    for parked in [ParkedKind::Draft, ParkedKind::MergeWait] {
         let route = Route {
             gh,
             settings,
@@ -1750,7 +1789,7 @@ async fn run<G: Gh>(
             infos,
             now,
         };
-        Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
+        Box::pin(route.recheck_parked(parked, &mut c, &mut revision, &mut facts)).await?;
     }
     // Review sets whose window has ended or that are full, and a send a restart cut short.
     if c.sending.is_some() || !c.sets.is_empty() {
@@ -1833,7 +1872,7 @@ impl<'r, G: Gh> Route<'r, G> {
         }
         c.outbox = Some(Pending::new(item, action));
         c.save(bus, lease, revision).await?;
-        let (line, sent) = execute(
+        match execute(
             self.gh,
             self.settings,
             bus,
@@ -1842,15 +1881,97 @@ impl<'r, G: Gh> Route<'r, G> {
             item,
             c.outbox.as_ref().unwrap(),
         )
-        .await?;
-        if let (Some(facts), Some(sent)) = (facts, sent) {
-            let id = routed_id(item.seq);
-            facts
-                .history
-                .record(sent, Some(&id), &facts.pulls, self.settings, &facts.hosts);
+        .await?
+        {
+            ExecOutcome::Done(line, sent) => {
+                if let (Some(facts), Some(sent)) = (facts, sent) {
+                    let id = routed_id(item.seq);
+                    facts.history.record(
+                        *sent,
+                        Some(&id),
+                        &facts.pulls,
+                        self.settings,
+                        &facts.hosts,
+                    );
+                }
+                c.finish(item.seq, line);
+            }
+            ExecOutcome::MergeWait(repo, pr) => {
+                c.merge_wait.insert(item.seq, (repo, pr));
+                c.finish(item.seq, None);
+            }
         }
-        c.finish(item.seq, line);
         c.save(bus, lease, revision).await
+    }
+
+    async fn recheck_parked(
+        &self,
+        kind: ParkedKind,
+        c: &mut Checkpoint,
+        revision: &mut u64,
+        facts: &mut Option<Facts<'r>>,
+    ) -> Result<()> {
+        let seqs: Vec<u64> = match kind {
+            ParkedKind::Draft => c.drafts.keys().copied().collect(),
+            ParkedKind::MergeWait => c.merge_wait.keys().copied().collect(),
+        };
+        let seats = [
+            self.settings.coord_seat.clone(),
+            self.settings.controller.clone(),
+        ];
+        for seq in seqs {
+            let (notes, _) = self.bus.read_page(&seats, seq, 1).await?;
+            let Some(item) = notes.into_iter().find(|item| item.seq == seq) else {
+                tracing::warn!(seq, "parked Ready is no longer retained");
+                let (repo, pr) = match kind {
+                    ParkedKind::Draft => {
+                        c.undraft_digest = Some(seq);
+                        c.drafts.remove(&seq).expect("listed parked Ready")
+                    }
+                    ParkedKind::MergeWait => {
+                        c.carry_digest = Some(seq);
+                        c.merge_wait.remove(&seq).expect("listed parked Ready")
+                    }
+                };
+                let why = match kind {
+                    ParkedKind::Draft => "expired before the PR left draft",
+                    ParkedKind::MergeWait => "expired while waiting on same-patch builds",
+                };
+                c.add_line(Some(format!(
+                    "{repo}#{pr} → parked Ready at note {seq} {why}; route it by hand"
+                )));
+                c.save(self.bus, self.lease, revision).await?;
+                continue;
+            };
+            let action = if self.settings.review_pools.is_empty() {
+                Action::forward(&self.settings.controller)
+            } else {
+                let loaded = match facts {
+                    Some(loaded) => loaded,
+                    None => facts.insert(Facts::load(self.bus, self.settings, self.infos).await?),
+                };
+                loaded.plan(self.gh, &item.note).await?
+            };
+            let still_parked = match kind {
+                ParkedKind::Draft => matches!(action, Action::Draft { .. }),
+                ParkedKind::MergeWait => matches!(action, Action::MergeReviewWait { .. }),
+            };
+            if still_parked {
+                continue;
+            }
+            match kind {
+                ParkedKind::Draft => {
+                    c.drafts.remove(&seq);
+                    c.undraft_digest = Some(seq);
+                }
+                ParkedKind::MergeWait => {
+                    c.merge_wait.remove(&seq);
+                    c.carry_digest = Some(seq);
+                }
+            }
+            Box::pin(self.dispatch(c, revision, facts, &item, action)).await?;
+        }
+        Ok(())
     }
 
     /// A first review joins its repository's review set (hgl-ai#1769) unless the pool's
@@ -2398,6 +2519,73 @@ async fn merge_review_current(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ParkedKind {
+    Draft,
+    MergeWait,
+}
+
+enum ExecOutcome {
+    Done(Option<String>, Option<Box<StreamNote>>),
+    MergeWait(String, u64),
+}
+
+impl ExecOutcome {
+    fn done(line: Option<String>, sent: Option<StreamNote>) -> Self {
+        Self::Done(line, sent.map(Box::new))
+    }
+}
+
+async fn same_patch_carry_for_routing(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    main: &str,
+) -> Result<crate::gate::MergeCarry> {
+    let rules = s.gate_rules(repo);
+    if !rules.carry_same_patch || rules.verdicts.is_empty() {
+        return Ok(crate::gate::MergeCarry::Ask);
+    }
+    match crate::gate::same_patch_carry_status(forge, s, bus, repo, pr, head, main).await {
+        Ok(status) => Ok(status),
+        Err(Error::Invalid(why)) => {
+            tracing::warn!(repo, pr, head, %why, "same-patch carry check invalid; asking review");
+            Ok(crate::gate::MergeCarry::Ask)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn record_merge_review_carried(
+    bus: &Bus,
+    lease: &LandLock,
+    s: &Settings,
+    item: &StreamNote,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<String> {
+    events::record(
+        bus,
+        lease,
+        s,
+        item,
+        repo,
+        pr,
+        "ready-merge-only-carried",
+        "carried",
+        None,
+        "same-patch carry passed landing-tree builds",
+    )
+    .await?;
+    Ok(format!(
+        "{repo}#{pr} at {head} → merge-only review not asked (same-patch carry)"
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_merge_review<D, Fut>(
     gh: &impl Gh,
@@ -2409,7 +2597,7 @@ async fn execute_merge_review<D, Fut>(
     details: &str,
     infos: &[PrInfo],
     deliver_note: D,
-) -> Result<(Option<String>, Option<StreamNote>)>
+) -> Result<ExecOutcome>
 where
     D: FnOnce(Note, Option<String>) -> Fut,
     Fut: std::future::Future<Output = Result<(Option<String>, Option<StreamNote>)>>,
@@ -2471,19 +2659,33 @@ where
                 let forwarded = forward_ready(&settings.controller, item, Some(&handoff));
                 record_handoff(bus, lease, settings, item, &handoff, &forwarded).await?;
                 let line = ready_forward_line(&forwarded, Some(&handoff));
-                return deliver_note(forwarded, line).await;
+                let (line, sent) = deliver_note(forwarded, line).await?;
+                return Ok(ExecOutcome::done(line, sent));
             }
             MergeReady::Superseded => {
                 events::record(bus, lease, settings, item, repo, *pr, "ready-merge-only-stale",
                     "superseded", None, "pull request no longer open at the requested head on main").await?;
-                return Ok((Some(format!("{repo}#{pr} at {head} → merge-only Ready superseded")), None));
+                return Ok(ExecOutcome::done(Some(format!("{repo}#{pr} at {head} → merge-only Ready superseded")), None));
             }
         }
         if let Some(lock) = &landing {
             lock.confirm("routing a train merge-only review").await?;
         }
         if already_requested || *existing_review {
-            return Ok((None, None));
+            return Ok(ExecOutcome::done(None, None));
+        }
+        let forge = forge::for_repo(gh, settings, repo)?;
+        match same_patch_carry_for_routing(&forge, settings, bus, repo, *pr, head, main).await? {
+            crate::gate::MergeCarry::SamePatchPending => {
+                return Ok(ExecOutcome::MergeWait(repo.to_owned(), *pr));
+            }
+            crate::gate::MergeCarry::SamePatchPassed => {
+                let line =
+                    record_merge_review_carried(bus, lease, settings, item, repo, *pr, head)
+                        .await?;
+                return Ok(ExecOutcome::done(Some(line), None));
+            }
+            crate::gate::MergeCarry::Ordinary | crate::gate::MergeCarry::Ask => {}
         }
         events::record(
             bus, lease, settings, item, repo, *pr, "ready-merge-only-review",
@@ -2495,7 +2697,8 @@ where
         body.push_str(details);
         let mut review = routed_note(&settings.coord_seat, to, note, Kind::Review, *pr, body);
         add_bot_threads(gh, settings, &mut review).await?;
-        deliver_note(review, pending.line.clone()).await
+        let (line, sent) = deliver_note(review, pending.line.clone()).await?;
+        Ok(ExecOutcome::done(line, sent))
     }.await;
     if let Some(landing) = landing {
         landing.release().await;
@@ -2511,7 +2714,7 @@ async fn execute<G: Gh>(
     infos: &[PrInfo],
     item: &StreamNote,
     pending: &Pending,
-) -> Result<(Option<String>, Option<StreamNote>)> {
+) -> Result<ExecOutcome> {
     let n = &item.note;
     let repo = n.repo.as_deref().unwrap_or("");
     let repo = if n.kind == Kind::Receipt {
@@ -2565,9 +2768,16 @@ async fn execute<G: Gh>(
                 pending,
                 "",
                 infos,
-                |note, line| async move { deliver(bus, &s.coord_seat, lease, item, line, note).await },
+                |note, line| async move {
+                    deliver(bus, &s.coord_seat, lease, item, line, note).await
+                },
             ))
             .await;
+        }
+        Action::MergeReviewWait { .. } => return Ok(ExecOutcome::done(None, None)),
+        Action::MergeReviewCarried { pr } => {
+            let line = record_merge_review_carried(bus, lease, s, item, repo, *pr, head).await?;
+            return Ok(ExecOutcome::done(Some(line), None));
         }
         Action::Sendback {
             pr,
@@ -2593,19 +2803,22 @@ async fn execute<G: Gh>(
             {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, &s.coord_seat, lease, item, None, note).await;
+                let (line, sent) = deliver(bus, &s.coord_seat, lease, item, None, note).await?;
+                return Ok(ExecOutcome::done(line, sent));
             }
             let trees = bus.trees().await?;
             let issue = state::pr_task(&trees, repo, branch, *pr);
             let Some(owner) = state::current_implementor(&trees, repo, issue) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, &s.coord_seat, lease, item, None, note).await;
+                let (line, sent) = deliver(bus, &s.coord_seat, lease, item, None, note).await?;
+                return Ok(ExecOutcome::done(line, sent));
             };
             let Some(receipt) = state::routed_receipt(&s.owner, n) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, &s.coord_seat, lease, item, None, note).await;
+                let (line, sent) = deliver(bus, &s.coord_seat, lease, item, None, note).await?;
+                return Ok(ExecOutcome::done(line, sent));
             };
             let findings = format!(
                 "Review findings from {} ({} {}).\n\n{}\n\nLimitations: {}",
@@ -2652,7 +2865,9 @@ async fn execute<G: Gh>(
                         snapshot: &current,
                     };
                     match Box::pin(findings_after_push(gh, s, bus, lease, item, &moved)).await? {
-                        Pushed::Dropped(digest) => return Ok((Some(digest), None)),
+                        Pushed::Dropped(digest) => {
+                            return Ok(ExecOutcome::done(Some(digest), None));
+                        }
                         Pushed::Forward(digest) => {
                             line = digest;
                             forward(fallback, item)
@@ -2684,7 +2899,7 @@ async fn execute<G: Gh>(
             request,
         } => {
             // Its own future: `execute` is already one of the largest in routing.
-            return Box::pin(execute_superseded(
+            let (line, sent) = Box::pin(execute_superseded(
                 gh,
                 s,
                 bus,
@@ -2693,7 +2908,8 @@ async fn execute<G: Gh>(
                 pending,
                 (*pr, branch.as_deref(), *request),
             ))
-            .await;
+            .await?;
+            return Ok(ExecOutcome::done(line, sent));
         }
         Action::Candidate { pr } => {
             events::record(
@@ -2709,7 +2925,7 @@ async fn execute<G: Gh>(
                 "clean receipt",
             )
             .await?;
-            return Ok((line, None));
+            return Ok(ExecOutcome::done(line, None));
         }
         Action::Draft { pr, .. } => {
             // Its own message ID: the later review takes this input's routed ID.
@@ -2740,9 +2956,9 @@ async fn execute<G: Gh>(
                 "pull request is a draft",
             )
             .await?;
-            return Ok((line, None));
+            return Ok(ExecOutcome::done(line, None));
         }
-        Action::AlreadyRouted => return Ok((line, None)),
+        Action::AlreadyRouted => return Ok(ExecOutcome::done(line, None)),
     };
     if note.kind == Kind::Ready {
         line = pending.delivered_line(&note);
@@ -2764,7 +2980,8 @@ async fn execute<G: Gh>(
     } else {
         record_note(bus, lease, s, item, pr, &note, rule).await?;
     }
-    deliver(bus, &s.coord_seat, lease, item, line, note).await
+    let (line, sent) = deliver(bus, &s.coord_seat, lease, item, line, note).await?;
+    Ok(ExecOutcome::done(line, sent))
 }
 
 async fn record_handoff(

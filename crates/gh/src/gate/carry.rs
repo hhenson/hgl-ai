@@ -720,6 +720,58 @@ mod tests {
     }
 
     #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn same_patch_refuses_main_global_path_even_when_unshared() {
+        let original = (1..=40).map(|i| format!("line {i}\n")).collect::<String>();
+        let build_history = |touch_toml_in_merge: bool| {
+            let repo = History::new();
+            repo.commit("code", &original);
+            repo.commit("Cargo.toml", "base = 1\n");
+            repo.git(&["switch", "main"]);
+            repo.git(&["merge", "--ff-only", "pr"]);
+            repo.git(&["switch", "pr"]);
+            let reviewed = repo.commit("code", &original.replace("line 10", "pr"));
+            let far = original.replace("line 30", "main");
+            repo.advance_main("code", &far);
+            let merged_main = if touch_toml_in_merge {
+                repo.advance_main("Cargo.toml", "base = 2\n")
+            } else {
+                repo.git(&["rev-parse", "main"])
+            };
+            repo.git(&["merge", "--no-edit", "main"]);
+            let head = repo.git(&["rev-parse", "HEAD"]);
+            let next_main = if touch_toml_in_merge {
+                merged_main
+            } else {
+                repo.advance_main("Cargo.toml", "base = 2\n")
+            };
+            (repo, reviewed, head, next_main)
+        };
+
+        let global = ["Cargo.toml".into()];
+        for touch_toml_in_merge in [true, false] {
+            let (repo, reviewed, head, main) = build_history(touch_toml_in_merge);
+            let git = repo.0.path().join(".git");
+            let candidates = BTreeMap::from([(reviewed.as_str(), Verdict::Clean)]);
+            let proof = same_patch(&git, &head, &main, &global, &candidates)
+                .await
+                .unwrap();
+            assert!(
+                proof.is_none(),
+                "main touching global path must refuse carry (in_merge={touch_toml_in_merge})"
+            );
+            // Without Cargo.toml in global paths, the patch-ids match and carry succeeds.
+            assert!(
+                same_patch(&git, &head, &main, &[], &candidates)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "equal patch-ids must carry when global_paths is empty (in_merge={touch_toml_in_merge})"
+            );
+        }
+    }
+
+    #[cfg(feature = "integration-tests")]
     async fn check_carry(
         repo: &History,
         parent: &str,

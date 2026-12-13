@@ -516,3 +516,348 @@ async fn github_merge_review_replay_keeps_the_bot_thread_link() {
     assert!(reviews[0].note.body.contains("#discussion_r739"));
     assert!(restarted.state_keys("botreq.").await.unwrap().is_empty());
 }
+
+/// hgl-ai#1937: where `carry::same_patch` holds on `main`, a merge-only review is not
+/// asked while landing-tree builds are pending, and not at all once they pass. A failed
+/// build (or `carry_same_patch = false`) asks it once.
+#[tokio::test]
+async fn trial_e_defers_and_skips_merge_only_review_until_proof_or_build_fails() {
+    use crate::testutil::forgejo::git::Repos;
+
+    let repos = std::sync::Arc::new(Repos::new());
+    let original: String = (1..=40).map(|i| format!("line {i}\n")).collect();
+    git(&repos.work, &["switch", "main"]);
+    std::fs::write(repos.work.join("code"), &original).unwrap();
+    git(&repos.work, &["add", "code"]);
+    git(&repos.work, &["commit", "-qm", "code"]);
+    let base = git(&repos.work, &["rev-parse", "HEAD"]);
+
+    git(&repos.work, &["checkout", "-qb", "pr-e", &base]);
+    std::fs::write(repos.work.join("code"), original.replace("line 10", "pr")).unwrap();
+    git(&repos.work, &["commit", "-qam", "pr"]);
+    let reviewed = git(&repos.work, &["rev-parse", "HEAD"]);
+
+    git(&repos.work, &["switch", "main"]);
+    std::fs::write(repos.work.join("code"), original.replace("line 30", "main")).unwrap();
+    git(&repos.work, &["commit", "-qam", "main"]);
+    let main = git(&repos.work, &["rev-parse", "HEAD"]);
+
+    git(&repos.work, &["switch", "pr-e"]);
+    git(&repos.work, &["merge", "--no-edit", "main"]);
+    let head = git(&repos.work, &["rev-parse", "HEAD"]);
+    let tree = git(&repos.work, &["rev-parse", &format!("{head}^{{tree}}")]);
+    git(
+        &repos.work,
+        &[
+            "push",
+            "-q",
+            "-f",
+            repos.forge.to_str().unwrap(),
+            "main:refs/heads/main",
+            &format!("{head}:refs/pull/7/head"),
+        ],
+    );
+    let http = super::git_http::GitHttp::start(repos.forge.clone()).await;
+
+    let setup_case = async |hub: &Hub, carry_same_patch: bool| {
+        let repos = repos.clone();
+        let reviewed = reviewed.clone();
+        let main = main.clone();
+        let head = head.clone();
+        let http_url = http.url.clone();
+        let bus = self::bus(hub).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        let reviewer = Seat::new("r1").unwrap();
+        s.review_pools.insert(
+            "alpha".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![reviewer.clone()],
+                tier3: Some(vec![Seat::new("r2").unwrap()]),
+                ..Default::default()
+            },
+        );
+        {
+            let gate = s.gates.entry("alpha".into()).or_default();
+            gate.train = false;
+            gate.tier3_paths = Some(vec!["sensitive/".into()]);
+            gate.verdicts = vec!["linux".into()];
+            gate.carry_same_patch = carry_same_patch;
+        }
+        register_pr_author(&bus, "alpha").await;
+        crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+            .await
+            .unwrap();
+        bus.host_put(&HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
+            host: "test".into(),
+            seats: vec![SeatRecord {
+                profile: None,
+                seat: reviewer.clone(),
+                role: Role::Reviewer,
+                runtime: Runtime::Agy,
+                family: Family::Claude,
+                model: "claude-test".into(),
+                effort: None,
+                turn: None,
+                held: None,
+                activity: None,
+            }],
+            memcap_gb: 64,
+            work_root_free_gb: 200,
+            min_free_gb: None,
+            free_measured: false,
+            updated_at: utc_now_stamp(),
+            bridge: None,
+            accounts_capable: false,
+            seat_builds: None,
+        })
+        .await
+        .unwrap();
+        // Send independent clean receipt on `reviewed` (round 1).
+        let review = Note::new(
+            s.controller.clone(),
+            reviewer.clone(),
+            Kind::Review,
+            "Review",
+        );
+        bus.send(&on_pr(review, &reviewed)).await.unwrap();
+        let receipt = Note::new(
+            reviewer.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            fixture("receipt.json").replace(HEAD, &reviewed),
+        );
+        bus.send(&on_pr(receipt, &reviewed)).await.unwrap();
+
+        let (_, rev) =
+            hgl_ai_build::store::recipe_put(&bus, &GATE_RECIPE.replace("demo", "alpha"), None)
+                .await
+                .unwrap();
+        let vkey = hgl_ai_proto::build::verdict_key("alpha", 7, "linux", &head, &main, rev);
+
+        let mut fx = super::forgejo::gate(&s, "alpha");
+        fx.s.resolved_repos.get_mut("alpha").unwrap().clone_url = http_url;
+        let s = fx.s.clone();
+        fx.api.set(|r| {
+            r.local = Some(repos);
+            r.main = main.clone();
+            let pr = r.pull(7, &head);
+            pr.branch = Some("codex/980-format-patterns".into());
+            pr.base = Some(main.clone());
+            pr.files = vec![
+                json!({"filename": "code", "status": "changed", "additions": 1, "deletions": 1}),
+            ];
+            r.issue(7).comments.clear();
+            r.issue(7).comments.push(json!({
+                "id": 7,
+                "body": ready(&s, "w1", &head).body,
+                "user": {"login": s.note_authors[0]},
+                "created_at": "2026-11-30T18:00:00Z"
+            }));
+            r.set_labels(980, &[]);
+        });
+        let seq = bus.send(&ready(&s, "w1", &head)).await.unwrap().seq;
+        (bus, fx, s, reviewer, rev, vkey, seq)
+    };
+
+    // 1. Proof holds & builds pending -> no request; builds pass -> still none.
+    {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, reviewer, rev, vkey, seq) = setup_case(&hub, true).await;
+        assert!(
+            fx.run(crate::gate::has_carried_receipt(
+                &fx.gh, &s, &bus, "alpha", 7, &head, &main
+            ))
+            .await
+            .unwrap()
+        );
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert!(
+            bus.read_page(std::slice::from_ref(&reviewer), seq, 20)
+                .await
+                .unwrap()
+                .0
+                .is_empty(),
+            "no merge-only review while landing builds are pending"
+        );
+
+        // Builds pass on the landing tree -> unparks without asking a review.
+        bus.state_put(
+            &vkey,
+            &format!("{head} {main} pass b-1 linux-1 r{rev} tree={tree}"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            fx.run(crate::gate::has_carried_receipt(
+                &fx.gh, &s, &bus, "alpha", 7, &head, &main
+            ))
+            .await
+            .unwrap()
+        );
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert!(
+            bus.read_page(std::slice::from_ref(&reviewer), seq, 20)
+                .await
+                .unwrap()
+                .0
+                .is_empty(),
+            "no merge-only review after landing builds pass"
+        );
+        assert_eq!(
+            bus.routing_last(seq).await.unwrap().unwrap().rule,
+            "ready-merge-only-carried"
+        );
+    }
+
+    // 2. Proof holds & builds pending -> a build fails -> asked once (including PC-10 restart).
+    {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, reviewer, rev, vkey, seq) = setup_case(&hub, true).await;
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert!(
+            bus.read_page(std::slice::from_ref(&reviewer), seq, 20)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        bus.state_put(
+            &vkey,
+            &format!("{head} {main} fail b-1 linux-1 r{rev} tree={tree}"),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !fx.run(crate::gate::has_carried_receipt(
+                &fx.gh, &s, &bus, "alpha", 7, &head, &main
+            ))
+            .await
+            .unwrap()
+        );
+
+        // Simulate a failure between planning and delivery (PC-10), then restart.
+        fx.api.on(
+            Method::Get,
+            "issues/7/comments",
+            1,
+            Hook::Fail(Reply::new(502, "interrupted")),
+        );
+        assert!(route(&fx, &bus, &infos(&s, &head)).await.is_err());
+        let saved = bus.state_get("coord.routing").await.unwrap().unwrap().value;
+        assert!(saved.contains("MergeReview"));
+
+        let restarted = self::bus(&hub).await;
+        route(&fx, &restarted, &infos(&s, &head)).await.unwrap();
+        // Replay once more with the saved outbox to verify at-most-once delivery.
+        restarted.state_put("coord.routing", &saved).await.unwrap();
+        route(&fx, &restarted, &infos(&s, &head)).await.unwrap();
+        let reviews = restarted
+            .read_page(std::slice::from_ref(&reviewer), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        let last_ev = restarted.routing_last(seq).await.unwrap();
+        let ctrl_notes = restarted
+            .read_page(std::slice::from_ref(&s.controller), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            reviews.len(),
+            1,
+            "must ask once across restart: {reviews:?}, event={last_ev:?}, ctrl={ctrl_notes:?}"
+        );
+        assert_eq!(
+            restarted.routing_last(seq).await.unwrap().unwrap().rule,
+            "ready-merge-only-review"
+        );
+    }
+
+    // 3. `carry_same_patch = false` -> asked immediately at Ready even with pending builds.
+    {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, reviewer, _, _, seq) = setup_case(&hub, false).await;
+        assert!(
+            !fx.run(crate::gate::has_carried_receipt(
+                &fx.gh, &s, &bus, "alpha", 7, &head, &main
+            ))
+            .await
+            .unwrap()
+        );
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        let reviews = bus
+            .read_page(std::slice::from_ref(&reviewer), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(reviews.len(), 1, "must ask immediately when setting is off");
+        assert_eq!(
+            bus.routing_last(seq).await.unwrap().unwrap().rule,
+            "ready-merge-only-review"
+        );
+    }
+
+    // 4. Proof holds & builds pending -> main advances breaking proof -> review asked once.
+    {
+        let Some(hub) = hub() else { return };
+        let (bus, fx, s, reviewer, _, _, seq) = setup_case(&hub, true).await;
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        assert!(
+            bus.read_page(std::slice::from_ref(&reviewer), seq, 20)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        git(&repos.work, &["switch", "main"]);
+        std::fs::write(
+            repos.work.join("code"),
+            original
+                .replace("line 30", "main")
+                .replace("line 12", "context-change"),
+        )
+        .unwrap();
+        git(&repos.work, &["commit", "-qam", "break-same-patch"]);
+        let newer_main = git(&repos.work, &["rev-parse", "HEAD"]);
+        git(
+            &repos.work,
+            &[
+                "push",
+                "-q",
+                "-f",
+                repos.forge.to_str().unwrap(),
+                "main:refs/heads/main",
+            ],
+        );
+        fx.api.set(|r| {
+            r.main = newer_main.clone();
+        });
+        assert!(
+            !fx.run(crate::gate::has_carried_receipt(
+                &fx.gh,
+                &s,
+                &bus,
+                "alpha",
+                7,
+                &head,
+                &newer_main
+            ))
+            .await
+            .unwrap()
+        );
+        route(&fx, &bus, &infos(&s, &head)).await.unwrap();
+        let reviews = bus
+            .read_page(std::slice::from_ref(&reviewer), seq, 20)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            reviews.len(),
+            1,
+            "broken proof on newer main must ask review once: {reviews:?}"
+        );
+    }
+}

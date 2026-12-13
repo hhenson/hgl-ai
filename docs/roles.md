@@ -234,9 +234,9 @@ In practice:
   hand-resolved merge or a changed patch-id keeps the merge-only review."
   The gate and `land check` verify each first-parent merge against a single merge
   base and a second parent reachable from `main`. They compare the whole PR patch
-  with three context lines and whitespace preserved (`--verbatim`). Shared global
-  paths rule out this carry. If `main` advances, the prospective landing must pass
-  the same base, patch and shared-path checks. Findings at a reviewed commit need
+  with three context lines and whitespace preserved (`--verbatim`). A change by
+  `main` under a global path rules out this carry. If `main` advances, the
+  prospective landing must pass the same base, patch and shared-path checks. Findings at a reviewed commit need
   a later independent clean review there. Every required platform must pass on
   the landing tree. Skipped or absent builds give no proof.
   The review record in `landed.log` marks `"carried":"same-patch"`. Set
