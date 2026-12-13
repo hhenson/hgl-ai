@@ -339,7 +339,7 @@ mod tests {
         for errno in [Errno::ACCESS, Errno::PERM] {
             let temp = tempfile::tempdir().unwrap();
             let layout = Layout::new(temp.path()).unwrap();
-            let dir = temp.path().join("tree");
+            let dir = layout.root().join("tree");
             std::fs::create_dir_all(dir.join("storage/overlay")).unwrap();
             let outside = temp.path().join("outside");
             std::fs::create_dir(&outside).unwrap();
@@ -432,7 +432,7 @@ mod tests {
     fn foreign_uid_fails_closed_with_exact_path_and_uid() {
         let temp = tempfile::tempdir().unwrap();
         let layout = Layout::new(temp.path()).unwrap();
-        let dir = temp.path().join("tree");
+        let dir = layout.root().join("tree");
         std::fs::create_dir_all(&dir).unwrap();
         let err = finish_with(
             &layout,
@@ -461,7 +461,7 @@ mod tests {
         ] {
             let temp = tempfile::tempdir().unwrap();
             let layout = Layout::new(temp.path()).unwrap();
-            let dir = temp.path().join("tree");
+            let dir = layout.root().join("tree");
             std::fs::create_dir_all(&dir).unwrap();
             let expected = failure.to_string();
             let err = finish_with(
