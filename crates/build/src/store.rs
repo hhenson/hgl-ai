@@ -1035,6 +1035,28 @@ pub async fn publish_receipt(
     publish_receipt_inner(bus, from, to, s, issue, generation, true).await
 }
 
+/// Complete an interrupted delivery on the ordinary receipt path. A retained
+/// receipt is never authority to emit a builder verdict event.
+pub(crate) async fn relay_receipt(
+    bus: &Bus,
+    from: &Seat,
+    to: &Seat,
+    s: &Summary,
+    issue: u64,
+    seq: u64,
+) -> Result<(), StoreError> {
+    publish_receipt_inner(
+        bus,
+        from,
+        to,
+        s,
+        issue,
+        Some(ReceiptGeneration::Delivery(seq)),
+        false,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn publish_receipt_inner(
     bus: &Bus,
@@ -1066,8 +1088,12 @@ async fn publish_receipt_inner(
             .retained_note(Some(to), generation.sequence(), &msg_id)
             .await?
             .is_none()
+            && let Err(e) = bus.send_with_id(&n, &msg_id).await
         {
-            bus.send_with_id(&n, &msg_id).await?;
+            // The bus reports an oversized envelope as a NATS error too.
+            // A reconnect cannot repair an invalid receipt.
+            hgl_ai_bus::check_note(&n).map_err(|invalid| StoreError::Other(invalid.to_string()))?;
+            return Err(e.into());
         }
     } else {
         bus.send(&n).await?;

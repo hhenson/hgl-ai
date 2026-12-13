@@ -3,8 +3,8 @@
 Status: proposed. §1, §2 (with BUILD-26), §2a, BUILD-15 and BUILD-16's role prerequisite are implemented
 (`crates/build`, `crates/gh`);
 §3, the merge queue, is not: today the controller sends the operator a Land ask once
-the gate builds pass at the exact head on current forge `main` (`docs/roles.md` ROLE-20;
-those runs write no BUILD-15 verdict), and the operator merges on the forge (`docs/roles.md` ROLE-2,
+the BUILD-15 gate verdicts pass at the exact head on current forge `main` (`docs/roles.md` ROLE-20;
+`hgl-ai build gate REPO PR`), and the operator merges on the forge (`docs/roles.md` ROLE-2,
 `docs/protocol.md` §4, §8). The forge runs no hosted checks; these builds are the pull
 request's checks. GitHub's hosted checks gate a release to the public mirror, not a pull request
 (owner decision H, `docs/design.md` §12.10). The
@@ -337,18 +337,22 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   returns the summary as a `receipt`. The agent's own host need not have that platform.
   - Builders advertise in `HGL_HOSTS/builder.<label>` (platform, reachable, active,
     draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
-    one, the one holding the change's build slot first, then the least busy
-    (`--builder LABEL` to choose); with none ready, the holder first, and an unreachable
-    one holds the job until it is back. If no active builder can serve the job, a
-    draining builder queues it until resume. The gate follows that same request
-    through the drain and handover. A job no ready builder holds the slot of builds
-    cold, and its summary says so.
+    one (it can start the job now), the one holding the change's build slot first, then the
+    least busy (`--builder LABEL` to choose); with none ready, the job queues: the holder
+    first, and an unreachable one holds the job until it is back. If no active builder can
+    serve the job, a draining builder queues it until resume. The gate follows that same
+    request through the drain and handover. A job no ready builder holds the slot of builds
+    cold, and its summary says so. A gate counts the jobs a builder has been sent and not
+    finished against its slots, as the heartbeat's busy counts only running ones
+    (hgl-ai#1928). The sender and the gate say why a builder was chosen: explicit choice,
+    free capacity or queue fallback, its load, and the slot holder.
     Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them). The sender, `build compare` and the gate place a job only
     on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
     step selection, its trigger's `on` exclusions and the steps a running step needs. A
     gate build's path-filtered steps may be skipped by the change, which the sender cannot
-    compare: their keys only prefer a builder, never refuse one. A builder that reports no
+    compare: their keys only prefer a builder, never refuse one, and a ready builder comes
+    before that preference. A builder that reports no
     keys (an older one) is taken only when none advertises them. With none, the request is
     refused at submit time naming the missing key. A build that
     still does not run for a missing SDK (on any step) is asked again once, on another
@@ -427,7 +431,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   final job can replay publication without credit or a queue position because its ACK
   may arrive late. The builder keeps the saved result through publication of
   both the reply and any turn notification so redelivery can finish either.
-  After hub and log cleanup, the builder checks each receipt for that delivery.
+  If the summary save fails, publication continues from memory. With no saved
+  result on restart, the builder checks each recipient by delivery for both
+  final and trimmed runs.
+  A matching builder receipt can supply the missing copy. On an NKey hub it
+  must be builder-protected or signed by this builder. Shared-token hubs retain
+  ordinary receipt compatibility. This relay writes no run, verdict or event.
+  A refused reply does not prevent sending the notification. Transport
+  failures remain retryable regardless of earlier handovers or queue returns.
+  Without a usable copy or on permanent refusal, the builder logs the loss,
+  records the latest one in `HGL_BUILD/completion.loss.<label>` when available
+  and terminates the delivery so younger jobs can start. The builder releases
+  saved logs for pruning after the hub confirms acknowledgement or termination.
   The bound: the builder inbox hands out at most H + slots + 4 jobs unacknowledged (H = its held limit,
   64; held, running, handed back and held elsewhere alike), set on the durable as
   `max_ack_pending`, so the lane holds at most H and remembers at most that many handed
@@ -564,31 +579,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   run just linux builds for normal checkins. We can enforce full platform builds on
   our side", hgl-ai#342). Manual CI runs also include macOS. The recipe runs on
   Linux and macOS.
-  - **Stand-in on the forge.** `build gate` uses the Forgejo profile (hgl-ai#1894).
-    Where the deployed gate still needs a GitHub `gh` sign-in (hgl-ai#1738),
-    a `build run` pass stands in for each verdict the gate
-    names. That is linux and macOS for hgl-ai (ROLE-10); each other repository's gate list
-    names its own. A pass stands in only if all three of these hold:
-    1. **Full recipe.** It is
-       `hgl-ai build run REPO --platform P --head SHA --base main --issue PR`, and every
-       step passed. The only steps allowed to be skipped are those the recipe limits to
-       another trigger or platform (for example `main-release-only`); no step may be left
-       out by path. `hgl-ai build status ID` marks the steps `(full build)`.
-    2. **Current main.** Fetch forge `main` and pin its commit:
-       `git fetch origin main && M=$(git rev-parse FETCH_HEAD)`, and check that
-       `git ls-remote origin main` prints M. The `tree` in
-       `hgl-ai --json build status ID` must equal `git merge-tree --write-tree M SHA`.
-       A build of an older `main` does not count (ROLE-10).
-    3. **Current recipe.** Its `recipe_rev` is the newest revision in
-       `hgl-ai build recipe history REPO`, and `hgl-ai build recipe export REPO` is
-       identical to `git show M:recipes/<repo>.toml`, at the same M as check 2. Never
-       compare it against a local tracking ref such as `origin/main`, which can be older
-       than the forge. `hgl-ai build recipe check` is the same check, but it also needs
-       `gh` from a seat (hgl-ai#1738).
-
-    Run checks 2 and 3 again, with a fresh fetch, immediately before the Land ask.
-    A stand-in pass writes no verdict key. A new commit, a moved `main` or a new recipe
-    revision voids it, as it voids a verdict.
+  - **On the forge.** `hgl-ai build gate REPO PR` (and `hgl-ai build gate REPO --ahead PR...`
+    for queued clean pull requests on successive projected bases) reads the repository
+    through its configured `[forge]` profile with no GitHub sign-in (hgl-ai#1894), asks
+    builders for every applicable verdict named in `[github.gate.<repo>] verdicts` on
+    current forge `main` under the active recipe (skipping all verdicts when every changed
+    path matches `verdicts_skip_paths`), and judges the resulting `HGL_VERDICTS` keys
+    (reusing a passing verdict for an identical landing merge-tree under the same recipe).
+    `hgl-ai build recipe check` verifies that the active hub recipe matches forge `main`.
   - The builder refuses a verdict for another platform, a job without a pull request, a
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
     revision. It merges the head onto `base`, runs the current recipe with its path

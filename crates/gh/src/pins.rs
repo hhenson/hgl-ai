@@ -22,6 +22,7 @@ use crate::guard::{Checked, Guard};
 use crate::intent::Lander;
 use crate::land::{self, LandOpts};
 use crate::landing::{self, Found, Verdict};
+use crate::lock::LandLock;
 use crate::progress::{self, Progress};
 use crate::{Error, Result, Settings, invalid, short};
 
@@ -237,12 +238,25 @@ pub async fn sync<G: Gh>(
     o: &PinOpts,
     dry_run: bool,
 ) -> Result<Synced> {
+    Ok(sync_holding_source(gh, s, bus, o, dry_run, None).await?.0)
+}
+
+/// Discharge the landing's own source last. Keep its lease through the
+/// caller's final record check so no work remains when the purge starts.
+pub(crate) async fn sync_holding_source<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    o: &PinOpts,
+    dry_run: bool,
+    source: Option<&str>,
+) -> Result<(Synced, Option<LandLock>)> {
     // The hold read before every GitHub call, a dry run's and the plan's reads included
     // (r5's finding 10 on #257); a stopped call stops the sync: HOLD.
     let checked = Checked::new(gh, Guard::new(bus, None));
     let r = match sync_pins(gh, &checked, s, bus, o, dry_run).await {
         Err(Error::Held { until, before }) => {
-            return Ok(Synced::NotLanded(Outcome::new(
+            let outcome = Outcome::new(
                 Kind::Hold,
                 format!(
                     "{}: hold until {until}; stopped before {before}; the pins are not synced HOLD",
@@ -250,20 +264,30 @@ pub async fn sync<G: Gh>(
                 ),
                 true,
                 "",
-            )));
+            );
+            return Ok((Synced::NotLanded(outcome), None));
         }
         r => r?,
     };
     if let (Some(b), false, Synced::Current(_) | Synced::Landed(_)) = (bus, dry_run, &r) {
         // Each source once; a failure (a fenced or failed write, the lock, a read) is the
         // sync's, at once: nothing more is written (r5's finding 1 on #257).
-        for repo in s.pin_sources() {
-            for l in discharge(gh, s, b, repo, o.timeout).await? {
+        let mut sources = s.pin_sources();
+        sources.sort_by_key(|repo| Some(*repo) == source);
+        for repo in sources {
+            let (lines, lock) = discharge(gh, s, b, repo, o.timeout).await?;
+            for l in lines {
                 eprintln!("{l}");
+            }
+            if Some(repo) == source {
+                return Ok((r, lock));
+            }
+            if let Some(lock) = lock {
+                lock.release().await;
             }
         }
     }
-    Ok(r)
+    Ok((r, None))
 }
 
 /// The fencing design, section 4: each record of `repo` that is finished but for the pins
@@ -280,7 +304,7 @@ pub(crate) async fn discharge<G: Gh>(
     bus: &Bus,
     repo: &str,
     wait: Duration,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Option<LandLock>)> {
     let prefix = progress::key(repo, 0);
     let prefix = prefix.trim_end_matches('0');
     let mut owing = Vec::new();
@@ -296,7 +320,7 @@ pub(crate) async fn discharge<G: Gh>(
         }
     }
     if owing.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let who = crate::lock::holder(s, &format!("pins sync: discharge {repo}"));
     let lock = crate::lock::LandLock::acquire(bus, repo, &who, wait).await?;
@@ -348,8 +372,13 @@ pub(crate) async fn discharge<G: Gh>(
         Ok(lines)
     }
     .await;
-    lock.release().await;
-    r
+    match r {
+        Ok(lines) => Ok((lines, Some(lock))),
+        Err(e) => {
+            lock.release_on_exit().await;
+            Err(e)
+        }
+    }
 }
 
 /// A record [`discharge`] may mark or retire: a valid Merged record (row 17), any lander's
@@ -489,7 +518,7 @@ async fn sync_pins<G: Gh>(
     if p.current() {
         let stop = match bus {
             Some(b) if !dry_run => unsettled(gh, s, b, &wrapper_head).await?,
-            _ => wrapper_mismatch(gh, s, &wrapper_head).await?,
+            _ => wrapper_mismatch(s, &wrapper_head, &gate::main_head(gh, s, &s.wrapper).await?),
         };
         if let Some(o) = stop {
             return Ok(Synced::NotLanded(o));
@@ -665,9 +694,8 @@ fn land_opts(o: &PinOpts, what: Option<String>) -> LandOpts {
 }
 
 /// A current plan is stale if the wrapper's main moved since the gitlinks were read.
-async fn wrapper_mismatch<G: Gh>(gh: &G, s: &Settings, planned: &str) -> Result<Option<Outcome>> {
-    let current = gate::main_head(gh, s, &s.wrapper).await?;
-    Ok((planned != current).then(|| {
+fn wrapper_mismatch(s: &Settings, planned: &str, current: &str) -> Option<Outcome> {
+    (planned != current).then(|| {
         Outcome::new(
             Kind::Wait,
             format!(
@@ -677,7 +705,7 @@ async fn wrapper_mismatch<G: Gh>(gh: &G, s: &Settings, planned: &str) -> Result<
             true,
             "",
         )
-    }))
+    })
 }
 
 /// Before reporting the pins current, reassess the pin records and confirm the planned
@@ -721,7 +749,8 @@ async fn unsettled<G: Gh>(
             )));
         }
         let checked = Checked::new(gh, Guard::new(Some(bus), Some(&lock)));
-        if let Some(o) = wrapper_mismatch(&checked, s, wrapper_head).await? {
+        let current = gate::main_head(&checked, s, &s.wrapper).await?;
+        if let Some(o) = wrapper_mismatch(s, wrapper_head, &current) {
             return Ok(Some(o));
         }
         // The scan counts only while the lease held: lost meanwhile (expired, taken by

@@ -35,6 +35,12 @@ impl std::str::FromStr for Target {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Part {
+    pub pr: u64,
+    pub head: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Position {
     pub pr: u64,
     pub head: String,
@@ -43,6 +49,10 @@ pub struct Position {
     #[serde(skip)]
     pub states: Vec<VerdictResult>,
     parts: Vec<String>,
+    #[serde(default)]
+    pub(super) base_main: Option<String>,
+    #[serde(default)]
+    pub(super) ahead: Vec<Part>,
     skip: bool,
 }
 
@@ -129,6 +139,7 @@ async fn project(
     };
     let mut projection = Projection::fetch_as(&s.clone_url_for(repo), main, &heads, auth).await?;
     let patterns = s.gate_rules(repo).verdicts_skip_paths;
+    let mut ahead: Vec<Part> = Vec::new();
     let mut heads = heads.into_iter().peekable();
     while let Some((pr, head)) = heads.next() {
         if projection.parts.len() > MAX_TRAIN_BASE {
@@ -150,6 +161,8 @@ async fn project(
             base,
             tree,
             parts,
+            base_main: (!ahead.is_empty()).then(|| main.to_owned()),
+            ahead: ahead.clone(),
             skip,
             states: Vec::new(),
         };
@@ -170,6 +183,10 @@ async fn project(
                 break;
             }
         }
+        ahead.push(Part {
+            pr,
+            head: pos.head.clone(),
+        });
         report.positions.push(pos);
     }
     Ok(report)
@@ -331,7 +348,7 @@ impl Queue {
             let mut scoped = builds.ahead(&pos.parts);
             scoped.at_ready = true;
             scoped.asked = builds.asked.clone();
-            let trees = LandingTrees::new(String::new(), None);
+            let trees = LandingTrees::local(String::new());
             trees
                 .seen
                 .lock()
