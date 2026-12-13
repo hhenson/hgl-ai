@@ -97,10 +97,13 @@ async fn preserves_patch(
     };
     let mine = changed_paths(git, base, parent).await?;
     let theirs = changed_paths(git, base, merged).await?;
+    if theirs
+        .iter()
+        .any(|path| global.iter().any(|p| path.starts_with(p.as_bytes())))
+    {
+        return Ok(false);
+    }
     for path in mine.intersection(&theirs) {
-        if global.iter().any(|p| path.starts_with(p.as_bytes())) {
-            return Ok(false);
-        }
         shared.insert(path.clone());
     }
     Ok(patch_id(git, base, parent).await? == patch_id(git, merged, tree).await?)

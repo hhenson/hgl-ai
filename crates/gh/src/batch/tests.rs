@@ -506,6 +506,7 @@ async fn register(bus: &Bus, repo: &Repo) {
             class_seq: None,
             seq: None,
             handoff_seq: None,
+            assign_seq: None,
             assign_done_seq: None,
             sequence_start: None,
         })

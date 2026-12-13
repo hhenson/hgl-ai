@@ -231,7 +231,7 @@ export const RUNS: TableDef = {
   sort: ["started", "desc"],
   columns: [
     c("run", "Run", "code"), c("repo", "Repository"), c("head", "Head", "code"), c("host", "Builder"),
-    c("platform", "Platform"), c("status", "Status"), c("started", "Started", "stamp"),
+    c("platform", "Platform"), c("status", "Status"), c("placement", "Placement", "long"), c("started", "Started", "stamp"),
     c("wall_s", "Took (s)", "num", { tip: "Wall-clock seconds" }),
     c("errors", "Errors", "num"), c("passed", "Tests passed", "num"), c("failed", "Tests failed", "num"),
   ],
@@ -830,7 +830,9 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const executorRaw = preferLive ? (live.proxy ? `${live.executor} via ${live.proxy}` : live.executor) : (snap ? (snap.proxy ? `${snap.executor} via ${snap.proxy}` : snap.executor) : "");
     const toolObj = ((preferLive ? live.toolchains : snap?.toolchains ?? live?.toolchains) ?? {}) as Record<string, string>;
     const tools = Object.entries(toolObj).map(([k, t]) => `${k} ${t}`);
-    const queueDepth = Math.max(snap?.queue_depth ?? 0, queuedCountByHost.get(label) ?? 0);
+    // activeRunsById already merged snapshot-only deliveries with the live
+    // owner of each run. A stale per-host total would count a move twice.
+    const queueDepth = queuedCountByHost.get(label) ?? 0;
     out.builders.push({
       id: `builder.${label}`,
       builder: label,
@@ -1224,6 +1226,8 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       host: s.host,
       platform: s.platform,
       status: runStatus(s, sleepingBuilders),
+      placement: typeof s.reoffered_from === "string" && /^[a-z0-9_-]{1,32}$/.test(s.reoffered_from)
+        ? `Re-offered from ${s.reoffered_from} for free capacity` : null,
       started: opt(s.started_at),
       wall_s: Math.floor((s.wall_ms ?? 0) / 1000),
       errors: s.errors_total ?? 0,

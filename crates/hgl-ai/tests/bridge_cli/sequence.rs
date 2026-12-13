@@ -158,7 +158,7 @@ fn a_transferred_assign_runs_once_in_the_existing_tree() {
     rt.block_on(sequence.register(rev, serde_json::from_value(plan).unwrap()))
         .unwrap();
     let pass = || {
-        rt.block_on(sequence.respond(&settings, chrono::Utc::now(), &sender, "coord", false))
+        rt.block_on(sequence.respond(&settings, chrono::Utc::now, &sender, "coord", false))
             .unwrap()
     };
     let published = pass();
@@ -187,6 +187,7 @@ fn a_transferred_assign_runs_once_in_the_existing_tree() {
         .find(|tree| tree.task == task && tree.seat == seat && !tree.review)
         .unwrap();
     let admitted = registered.sequence_start.unwrap();
+    assert_eq!(admitted.ordinal, 1);
     assert_eq!(admitted.seq, seq);
     assert_eq!(saved["intent"]["message_id"], admitted.message_id);
     let calls = std::fs::read_to_string(codex_home(&dir).join("calls")).unwrap();

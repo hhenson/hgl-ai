@@ -195,6 +195,7 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             .map_err(lift)?;
         let opts = PassOpts::from_settings(
             &settings,
+            &bus,
             PrepareOpts::from_settings(
                 &settings,
                 &args.repo,
@@ -466,6 +467,7 @@ async fn publish_selected(
             VersionOutcome::NeedsReleaseBack(why) => {
                 let mut opts = PassOpts::from_settings(
                     &owner.settings,
+                    &owner.bus,
                     PrepareOpts::from_settings(
                         &owner.settings,
                         &args.repo,

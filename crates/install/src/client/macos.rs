@@ -803,7 +803,7 @@ mod tests {
     #[cfg(feature = "integration-tests")]
     #[test]
     fn bridge_install_and_handover_preview_migrate_the_incumbent_and_recover() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::sys::fake::canonical_tempdir();
         let fixture = dir.path().join("Library");
         fs::create_dir_all(&fixture).unwrap();
         let mut f = Fake::new(&fixture, Os::MacOs);
@@ -959,7 +959,7 @@ mod tests {
     #[test]
     #[cfg(feature = "integration-tests")]
     fn printed_daemons_migrate_login_jobs_and_resume_after_interruption() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::sys::fake::canonical_tempdir();
         // A builder's scratch may sit under /Library (mac256: /Library/_hgl-build/...).
         // Keep the fixture there too, so every run exercises the script's rewrite.
         let fixture = dir.path().join("Library");

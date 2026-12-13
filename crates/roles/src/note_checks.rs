@@ -6,6 +6,15 @@ use hgl_ai_tree::TaskFile;
 use crate::note_send::TurnContext;
 use hgl_ai_bridge::note_send::refusal;
 
+/// Result of checking whether a task tree is clean at its branch's pushed head (hgl-ai#1945).
+/// Distinct from operational `git`/`ls-remote` failures, which return `Err` and are never
+/// silently treated as `NotPushed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PushState {
+    Pushed(String),
+    NotPushed,
+}
+
 impl TurnContext {
     /// The tree's `HEAD`: the implementor's head for every note of the turn.
     pub(crate) async fn tree_head(&self) -> Result<String, String> {
@@ -20,6 +29,37 @@ impl TurnContext {
             )));
         }
         Ok(head)
+    }
+
+    /// Classify the task tree for turn-end Ready recovery: `Ok(Pushed(head))` when clean
+    /// and matching `origin/<branch>`, `Ok(NotPushed)` when dirty, branchless, unpushed or
+    /// diverged, and `Err` on operational `git`/`ls-remote` failures so they are never
+    /// dropped silently (hgl-ai#1945).
+    pub(crate) async fn check_push_state(&self, task: &TaskFile) -> Result<PushState, String> {
+        let status = self
+            .git_run(vec!["status".into(), "--porcelain".into()])
+            .await
+            .map_err(|e| format!("cannot read the task tree: {e}"))?;
+        if status.lines().any(|line| !line.is_empty()) {
+            return Ok(PushState::NotPushed);
+        }
+        let Some(branch) = task.branch.as_deref().filter(|branch| !branch.is_empty()) else {
+            return Ok(PushState::NotPushed);
+        };
+        let head = self.tree_head().await?;
+        let refname = format!("refs/heads/{branch}");
+        let listed = self
+            .git_run(vec!["ls-remote".into(), "origin".into(), refname.clone()])
+            .await
+            .map_err(|e| format!("cannot read the pushed head of {branch}: {e}"))?;
+        let pushed = listed.lines().find_map(|line| {
+            let (sha, name) = line.split_once('\t')?;
+            (name == refname && hgl_ai_proto::turns::is_head(sha)).then(|| sha.to_string())
+        });
+        match pushed {
+            Some(pushed) if pushed == head => Ok(PushState::Pushed(head)),
+            _ => Ok(PushState::NotPushed),
+        }
     }
 
     /// A Ready is only sent from a clean tree at the branch's pushed head (hgl-ai#475):

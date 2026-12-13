@@ -265,7 +265,7 @@ pub async fn round<F: Forge>(
                     target_branch: &port.target_branch,
                     branch_prefix: &port.branch_prefix,
                 }
-                .respond(settings, Utc::now(), sender, holder, false)
+                .respond(settings, Utc::now, sender, holder, false)
                 .await
             }
             Err(reason) => Err(invalid(reason)),
@@ -327,7 +327,7 @@ impl<F: Forge> TaskSequence<'_, F> {
     pub async fn respond(
         &self,
         settings: &Settings,
-        now: DateTime<Utc>,
+        now: impl Fn() -> DateTime<Utc> + Copy,
         sender: &Seat,
         holder: &str,
         manual: bool,
@@ -377,7 +377,7 @@ impl<F: Forge> TaskSequence<'_, F> {
     async fn step(
         &self,
         settings: &Settings,
-        now: DateTime<Utc>,
+        now: impl Fn() -> DateTime<Utc> + Copy,
         sender: &Seat,
         holder: &str,
         lease: &mut Lease,
@@ -399,7 +399,7 @@ impl<F: Forge> TaskSequence<'_, F> {
         }
         let index = sequence.completed.len();
         let current = sequence.plan.items[index].clone();
-        if self.observe_start(&mut sequence, now).await? {
+        if self.observe_start(&mut sequence, now()).await? {
             self.save(&sequence, revision).await?;
             return Ok(None);
         }
@@ -425,7 +425,7 @@ impl<F: Forge> TaskSequence<'_, F> {
                     self.record(
                         settings,
                         sender,
-                        now,
+                        now(),
                         &sequence,
                         &current.id,
                         proof.as_ref(),
@@ -508,7 +508,7 @@ impl<F: Forge> TaskSequence<'_, F> {
                 self.record(
                     settings,
                     sender,
-                    now,
+                    now(),
                     &sequence,
                     &dispatch.item,
                     proof,
@@ -538,7 +538,7 @@ impl<F: Forge> TaskSequence<'_, F> {
         settings: &Settings,
         sequence: &Sequence,
         revision: u64,
-        now: DateTime<Utc>,
+        now: impl Fn() -> DateTime<Utc> + Copy,
     ) -> Result<Option<ClaimStop>> {
         let started = sequence.intent.as_ref().expect("claimed intent");
         let proof = sequence.completed.last().expect("claim has a predecessor");
@@ -578,7 +578,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             return Ok(Some(ClaimStop::Blocked(vec![Reported {
                 code: "assignment_changed".into(),
                 reference: started.item.clone(),
-                since: utc_stamp(now),
+                since: utc_stamp(now()),
                 detail: "the current start no longer matches the claim".into(),
                 clears: "reconcile the assignment and recheck the item".into(),
             }])));
@@ -591,11 +591,12 @@ impl<F: Forge> TaskSequence<'_, F> {
         settings: &Settings,
         recipient: &Seat,
         revision: u64,
+        now: impl Fn() -> DateTime<Utc>,
     ) -> Result<Option<ClaimStop>> {
         if self.bus.state_last(&key(self.task)).await?.1 != revision {
             return Ok(Some(ClaimStop::Changed));
         }
-        let blocks = self.publication_blocks(settings, recipient, Utc::now).await;
+        let blocks = self.publication_blocks(settings, recipient, now).await;
         Ok((!blocks.is_empty())
             .then(|| ClaimStop::Blocked(blocks.iter().map(Reported::from).collect())))
     }
@@ -606,7 +607,7 @@ impl<F: Forge> TaskSequence<'_, F> {
         settings: &Settings,
         mut sequence: Sequence,
         revision: u64,
-        now: DateTime<Utc>,
+        now: impl Fn() -> DateTime<Utc> + Copy,
         lease: &mut Lease,
     ) -> Result<Option<Outcome>> {
         let started = sequence.intent.clone().expect("claimed intent");
@@ -628,7 +629,8 @@ impl<F: Forge> TaskSequence<'_, F> {
             }
             let note = self.instruction(&sequence, &started)?;
             let recheck = Box::pin(self.check_claim(settings, &sequence, revision, now));
-            let hub_gates = Box::pin(self.check_hub_gates(settings, &started.recipient, revision));
+            let hub_gates =
+                Box::pin(self.check_hub_gates(settings, &started.recipient, revision, now));
             let publish = async {
                 // Only reserve the broker position after both guards pass.
                 // The CAS fences edits and lets a transfer close this position.
@@ -646,7 +648,7 @@ impl<F: Forge> TaskSequence<'_, F> {
                 // Leave Publishing intact on refusal so the next pass fences
                 // and reconciles this exact position before it retries.
                 if let Some(stop) = self
-                    .check_hub_gates(settings, &started.recipient, revision)
+                    .check_hub_gates(settings, &started.recipient, revision, now)
                     .await?
                 {
                     return Ok(Admission::Refused(stop));
@@ -667,7 +669,7 @@ impl<F: Forge> TaskSequence<'_, F> {
                     ClaimStop::Blocked(vec![Reported {
                         code: "dispatch_capacity".into(),
                         reference: started.item.clone(),
-                        since: utc_stamp(now),
+                        since: utc_stamp(now()),
                         detail: why,
                         clears: "retry when capacity is available".into(),
                     }])
@@ -700,7 +702,7 @@ impl<F: Forge> TaskSequence<'_, F> {
                     self.record(
                         settings,
                         &started.sender,
-                        now,
+                        now(),
                         &sequence,
                         &started.item,
                         sequence.completed.last(),
@@ -715,7 +717,7 @@ impl<F: Forge> TaskSequence<'_, F> {
             };
             delivery = Delivery::Queued {
                 seq,
-                at: utc_stamp(now),
+                at: utc_stamp(now()),
             };
         }
         let intent = sequence.intent.as_mut().expect("claimed intent");
@@ -810,8 +812,9 @@ impl<F: Forge> TaskSequence<'_, F> {
         Ok(adopted)
     }
 
-    /// Evidence that the seat's bridge took the queued start: a tree made or handed off by
-    /// it, a turn admitting it, or the item's bound pull request.
+    /// The bridge registers the exact start in the tree before advertising
+    /// the turn. Tree and turn watermarks lack a stream identity and can
+    /// predate even a retained note after HGL_NOTES is recreated.
     async fn admission(
         &self,
         started: &Intent,
@@ -821,16 +824,7 @@ impl<F: Forge> TaskSequence<'_, F> {
         if let Some(binding) = binding {
             return Ok(Some(format!("PR #{} bound", binding.pr)));
         }
-        // An ordinary assignment can take the exact slot, even for this task
-        // and seat. Neither a tree sequence nor a turn watermark identifies it.
-        let candidate = matches!(
-            started.delivery,
-            Delivery::Ambiguous {
-                candidate: true,
-                ..
-            }
-        );
-        let trees = if candidate {
+        let trees = if matches!(started.delivery, Delivery::Ambiguous { .. }) {
             self.bus.trees_strict().await?
         } else {
             self.bus.trees().await?
@@ -848,33 +842,8 @@ impl<F: Forge> TaskSequence<'_, F> {
                     tree.host, tree.seat, started.message_id
                 )));
             }
-            if !candidate && let Some(n) = tree.seq.max(tree.handoff_seq).filter(|n| *n >= seq) {
-                return Ok(Some(format!(
-                    "HGL_TREES {}/{} at note #{n}",
-                    tree.host, tree.seat
-                )));
-            }
         }
-        if candidate {
-            return Ok(None);
-        }
-        Ok(self
-            .bus
-            .hosts()
-            .await?
-            .iter()
-            .flat_map(|host| &host.seats)
-            .filter(|seat| seat.seat == started.recipient)
-            .filter_map(|seat| seat.turn.as_ref())
-            .find(|turn| {
-                turn.task.as_ref() == Some(self.task) && !turn.review && turn.through >= Some(seq)
-            })
-            .map(|turn| {
-                format!(
-                    "turn through note #{}",
-                    turn.through.expect("compared above")
-                )
-            }))
+        Ok(None)
     }
 
     /// Bind the started item's pull request from the coordinator's PR table (`# taskpr`),

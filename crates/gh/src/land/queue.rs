@@ -87,26 +87,20 @@ pub(crate) fn ask(note: &Note, controller: &Seat, operator: &Seat) -> Option<Lan
     {
         return None;
     }
-    let (repo, pr, rest) = pull_ref(first_line(note, "Land:")?)?;
-    let head = rest
-        .strip_prefix("head ")?
-        .split_whitespace()
-        .next()?
-        .trim_matches([',', ';', '.', '(', ')', '[', ']']);
-    check_head(head).ok()?;
+    let (repo, pr, head) = hgl_ai_proto::parse_land_ask_line(&note.body)?;
     if note.repo.as_deref().map(repo_key).as_deref() != Some(repo.as_str())
         || note.issue != pr
         || note
             .head
             .as_deref()
-            .is_some_and(|envelope| !envelope.eq_ignore_ascii_case(head))
+            .is_some_and(|envelope| !envelope.eq_ignore_ascii_case(&head))
     {
         return None;
     }
     Some(LandAsk {
         repo,
         pr,
-        head: head.to_ascii_lowercase(),
+        head,
         seq: 0,
         asked_at: note.created_at.clone(),
         body: note.body.clone(),

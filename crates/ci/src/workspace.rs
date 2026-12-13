@@ -120,22 +120,44 @@ impl Harness {
         }
     }
 
+    // The longest cases in the two slowest binaries in the #2005 baseline.
+    // These fixtures have independent repositories. Keep harnesses that
+    // depend on process-local coordination intact.
+    fn long_cases(&self) -> &'static [&'static str] {
+        match (self.kind(), self.artifact.target.name.as_str()) {
+            ("lib", "hgl_ai_release") => &[
+                "release_back::tests::promote::stopped_at_each_step_a_restart_finishes_once",
+                "release_back::tests::promote::version::a_version_release_tags_r_with_m_tree_in_both_histories",
+                "release_back::tests::promote::version::stopped_at_each_publication_write_a_restart_publishes_once",
+                "release_back::tests::restore_rejects_invalid_release_parent_layouts_and_accepts_valid_squash_and_full",
+                "release_back::tests::second_cutover_resumes_after_blocked_public_ref_and_rejects_unrelated_move",
+            ],
+            ("lib", "hgl_ai_tree") => &[
+                "tests::a_new_tree_starts_at_the_task_head_whatever_the_clone_holds",
+                "tests::anything_that_could_be_lost_keeps_the_tree",
+                "tests::refresh_bounds_and_escapes_ignored_collision_diagnostics",
+            ],
+            _ => &[],
+        }
+    }
+
     fn order(&self) -> (usize, &str, &str, &str, &Path) {
         let name = self.artifact.target.name.as_str();
         let kind = self.kind();
         let rank = match (kind, name) {
-            ("test", "users_live") => 0,
-            ("lib", "hgl_ai_roles") => 1,
-            ("lib", "hgl_ai_bridge") => 2,
-            ("test", "bridge_cli") => 3,
-            ("test", "proxy") => 4,
-            ("test", "recipes") => 5,
-            ("test", "build_cli") => 6,
-            ("bin" | "test" | "example" | "bench", _) => 8,
-            _ => 7,
+            ("lib", "hgl_ai_release") => 0,
+            ("lib", "hgl_ai_tree") => 1,
+            ("test", "recipes") => 2,
+            ("lib", "hgl_ai_gh") => 3,
+            ("lib", "hgl_ai_roles") => 4,
+            ("test", "build_cli") => 5,
+            ("lib", "hgl_ai_install") => 6,
+            ("bin", "hgl-ai-ci") | ("test", "bridge_cli" | "local") => 7,
+            ("bin" | "test" | "example" | "bench", _) => 9,
+            _ => 8,
         };
         let package = self.artifact.package_id.as_str();
-        if rank == 8 {
+        if rank == 9 {
             (rank, kind, name, package, &self.executable)
         } else {
             (rank, package, name, "", &self.executable)
@@ -364,21 +386,26 @@ fn capture(mut command: Command, log: &File) -> Result<ExitStatus> {
     Ok(status)
 }
 
+fn harness_command(harness: &Harness, bins: &Binaries, base: &Env) -> Command {
+    let mut command = select::child(&harness.executable);
+    command
+        .current_dir(harness.manifest_dir())
+        .envs(harness_env(harness, bins, base));
+    command
+}
+
 fn run_harness(
     harness: &Harness,
+    args: &[&str],
     bins: &Binaries,
     base: &Env,
     log: &Path,
-    args: &[&str],
 ) -> Result<bool> {
     let mut log = File::create(log)?;
     let exe = &harness.executable;
     writeln!(log, "     Running {} ({})", harness.label(), exe.display())?;
-    let mut command = select::child(exe);
-    command
-        .args(args)
-        .current_dir(harness.manifest_dir())
-        .envs(harness_env(harness, bins, base));
+    let mut command = harness_command(harness, bins, base);
+    command.args(args);
     let status = capture(command, &log).with_context(|| format!("run {}", exe.display()))?;
     if !status.success() {
         #[cfg(unix)]
@@ -408,6 +435,45 @@ fn print_log(path: &Path, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+/// The builder's libtest allowance covers the entire step. Cargo builds and
+/// doctests are separate phases, so neither competes with the worker pool.
+fn parallelism(base: &Env, available: usize, jobs: usize) -> (usize, usize) {
+    let mut budget = available.max(1);
+    for key in ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"] {
+        if let Some(limit) = base
+            .get(std::ffi::OsStr::new(key))
+            .and_then(|v| v.to_str())
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+        {
+            budget = budget.min(limit);
+        }
+    }
+    let workers = jobs.clamp(1, 4).min(budget);
+    (workers, (budget / workers).min(8))
+}
+
+// Use the same exact names on both sides. A new or renamed case always
+// runs in the remainder, including names with a measured name as a prefix.
+fn partitions(long: &'static [&'static str], list: &str) -> Vec<Vec<&'static str>> {
+    let mut only = vec!["--exact"];
+    let mut rest = vec!["--exact"];
+    let mut other = false;
+    for name in list.lines().filter_map(|line| line.strip_suffix(": test")) {
+        if let Some(&case) = long.iter().find(|&&case| case == name) {
+            only.push(case);
+            rest.extend(["--skip", case]);
+        } else {
+            other = true;
+        }
+    }
+    if only.len() == 1 || !other {
+        vec![vec![]]
+    } else {
+        vec![only, rest]
+    }
+}
+
 fn run_harnesses(
     discovery: &Discovery,
     base: &Env,
@@ -415,20 +481,39 @@ fn run_harnesses(
     args: &[&str],
     out: &mut impl Write,
 ) -> Result<bool> {
+    let available = thread::available_parallelism().map_or(1, usize::from);
+    let mut jobs = Vec::new();
+    for harness in &discovery.harnesses {
+        let long = harness.long_cases();
+        if long.is_empty() {
+            jobs.push((harness, args.to_vec()));
+        } else {
+            let command = harness_command(harness, &discovery.package_bins, base);
+            let list = test_list(command, "workspace harness")?;
+            for partition in partitions(long, &list) {
+                jobs.push((harness, [partition.as_slice(), args].concat()));
+            }
+        }
+    }
+    let (workers, threads) = parallelism(base, available, jobs.len());
+    let mut env = base.clone();
+    env.insert("RUST_TEST_THREADS".into(), threads.to_string().into());
+    let base = &env;
     let next = AtomicUsize::new(0);
     thread::scope(|scope| {
         let (send, recv) = mpsc::channel();
-        for _ in 0..4.min(discovery.harnesses.len()) {
+        for _ in 0..workers.min(jobs.len()) {
             let send = send.clone();
             let next = &next;
+            let jobs = &jobs;
             scope.spawn(move || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(harness) = discovery.harnesses.get(i) else {
+                    let Some((harness, args)) = jobs.get(i) else {
                         break;
                     };
                     let log = dir.join(i.to_string());
-                    let result = run_harness(harness, &discovery.package_bins, base, &log, args);
+                    let result = run_harness(harness, args, &discovery.package_bins, base, &log);
                     if send.send((log, result)).is_err() {
                         break;
                     }
@@ -436,7 +521,7 @@ fn run_harnesses(
             });
         }
         drop(send);
-        collect_results(recv, discovery.harnesses.len(), out)
+        collect_results(recv, jobs.len(), out)
     })
 }
 
@@ -458,10 +543,14 @@ fn collect_results(
     Ok(passed)
 }
 
-fn checked_stdout(command: &mut Command) -> Result<String> {
-    let output = command.stderr(Stdio::inherit()).output()?;
+fn test_list(mut command: Command, source: &'static str) -> Result<String> {
+    let output = command
+        .args(["--list", "--format", "terse"])
+        .stderr(Stdio::inherit())
+        .output()?;
     if !output.status.success() {
-        bail!("{command:?}: {}", output.status);
+        // Command's Debug output includes the harness's inherited environment.
+        bail!("{source} --list failed ({})", output.status);
     }
     Ok(String::from_utf8(output.stdout)?)
 }
@@ -470,8 +559,7 @@ fn verify_test_list(discovery: &Discovery, root: &Path, out: &mut impl Write) ->
     let Some(sample) = &discovery.sample else {
         return Ok(());
     };
-    let args = ["--list", "--format", "terse"];
-    let warm = checked_stdout(select::child(&sample.executable).args(args))?;
+    let warm = test_list(select::child(&sample.executable), "reused harness")?;
     let temp = tempfile::tempdir()?;
     let mut cargo = select::child("cargo");
     cargo
@@ -484,7 +572,8 @@ fn verify_test_list(discovery: &Discovery, root: &Path, out: &mut impl Write) ->
     if !sample.artifact.features.is_empty() {
         cargo.args(["--features", &sample.artifact.features.join(",")]);
     }
-    let cold = checked_stdout(cargo.arg("--").args(args))?;
+    cargo.arg("--");
+    let cold = test_list(cargo, "cold build")?;
     compare_lists(&sample.artifact.target.name, &warm, &cold, out)
 }
 
@@ -636,16 +725,13 @@ fn execute(
     base.remove(std::ffi::OsStr::new(select::CHANGED_ENV));
     base.remove(std::ffi::OsStr::new(select::CHANGED_ALL_ENV));
     ensure_target_tmpdir(root, &base)?;
-    base.entry("RUST_TEST_THREADS".into()).or_insert_with(|| {
-        thread::available_parallelism()
-            .map_or(1, |n| n.get().min(8))
-            .to_string()
-            .into()
-    });
     apply_cargo_env(&mut base, root)?;
+    let available = thread::available_parallelism().map_or(1, usize::from);
     let dir = tempfile::tempdir()?;
     let mut passed = run_harnesses(discovery, &base, dir.path(), args, out)?;
     if discovery.doctests {
+        let (_, threads) = parallelism(&base, available, 1);
+        base.insert("RUST_TEST_THREADS".into(), threads.to_string().into());
         let path = dir.path().join("doc");
         let mut cargo = cargo_tests();
         cargo.arg("--doc").current_dir(root).envs(base);
@@ -675,6 +761,19 @@ mod tests {
         let cold = "one: test\ntwo: test\n";
         assert!(compare_lists("demo", "two: test\none: test", cold, &mut io::sink()).is_ok());
         assert!(compare_lists("demo", "one: test", cold, &mut io::sink()).is_err());
+    }
+
+    #[test]
+    fn workers_and_threads_share_one_step_budget() {
+        let mut env = Env::new();
+        assert_eq!(parallelism(&env, 64, 12), (4, 8));
+        assert_eq!(parallelism(&env, 2, 12), (2, 1));
+        env.insert("CARGO_BUILD_JOBS".into(), "9".into());
+        assert_eq!(parallelism(&env, 64, 12), (4, 2));
+        assert_eq!(parallelism(&env, 64, 1), (1, 8));
+        env.insert("RUST_TEST_THREADS".into(), "3".into());
+        assert_eq!(parallelism(&env, 64, 12), (3, 1));
+        assert_eq!(parallelism(&env, 64, 1), (1, 3));
     }
 
     #[test]

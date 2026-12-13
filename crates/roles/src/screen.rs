@@ -58,6 +58,8 @@ pub async fn run_screen(
             controller,
             usage: &usage,
             cadence: CADENCE,
+            #[cfg(test)]
+            digest_due: None,
         };
         let (cancel, cancelled) = watch::channel(false);
         let work = worker.run(cancelled);
@@ -103,6 +105,8 @@ struct Screen<'a> {
     controller: Seat,
     usage: &'a UsageQueues,
     cadence: Duration,
+    #[cfg(test)]
+    digest_due: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Screen<'_> {
@@ -139,6 +143,13 @@ impl Screen<'_> {
             self.flush(&mut digest, revision).await?;
             return Ok(());
         }
+        #[cfg(test)]
+        let wait = if self.digest_due.is_some() {
+            Duration::MAX
+        } else {
+            digest.remaining(self.cadence, Utc::now()).min(FETCH_POLL)
+        };
+        #[cfg(not(test))]
         let wait = digest.remaining(self.cadence, Utc::now()).min(FETCH_POLL);
         if let Some(delivery) = inbox.fetch(1, wait).await?.pop() {
             let result = tokio::select! {
@@ -184,9 +195,17 @@ impl Screen<'_> {
                 let classify = self.classify(delivery, &matter);
                 tokio::pin!(classify);
                 let wait = digest.remaining(self.cadence, Utc::now());
+                let due = async {
+                    #[cfg(test)]
+                    if let Some(due) = &self.digest_due {
+                        due.notified().await;
+                        return;
+                    }
+                    tokio::time::sleep(wait).await;
+                };
                 let checked = tokio::select! {
                     log = &mut classify => log,
-                    _ = tokio::time::sleep(wait), if digest.opened.is_some() => {
+                    _ = due, if digest.opened.is_some() => {
                         revision = self.flush(digest, revision).await?;
                         classify.await
                     }

@@ -490,7 +490,15 @@ fn reconcile(expected: Cases, mut actual: Option<Cases>) -> Result<Vec<Row>> {
 
 fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
     let (prefix, args) = line.split_once("cargo test ").context("cargo test")?;
-    let args = args.replace("$selection_env", "--test selection_env");
+    // Match roles-fixtures-integration's shell expansion and four-thread cap.
+    let threads = env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(4)
+        .min(4);
+    let args = args
+        .replace("$selection_env", "--test selection_env")
+        .replace(r#""$threads""#, &threads.to_string());
     let args: Vec<_> = args
         .split_whitespace()
         .filter(|s| !s.starts_with("--message-format="))

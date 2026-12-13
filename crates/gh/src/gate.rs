@@ -1421,17 +1421,30 @@ fn eligible_verdicts(f: &Facts) -> impl Iterator<Item = (&str, Verdict)> {
     })
 }
 
-/// Ordinary carry accepts any independent clean receipt at the same commit.
+/// Findings and independent clean reviews, keeping the latest eligible verdict per commit.
 fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
-    let mut verdicts = BTreeMap::new();
-    for (head, verdict) in eligible_verdicts(f) {
-        if verdict == Verdict::Clean {
-            verdicts.insert(head, verdict);
-        } else {
-            verdicts.entry(head).or_insert(verdict);
-        }
+    carry::latest_verdicts(eligible_verdicts(f))
+}
+
+/// How a merge-only head carries its prior independent clean receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MergeCarry {
+    /// Ordinary carry on `hgl-ai`.
+    Ordinary,
+    /// Trial E (`same_patch`) Git proof holds on `main`, no blocking ancestor bot threads,
+    /// and landing-tree builds passed.
+    SamePatchPassed,
+    /// Trial E (`same_patch`) Git proof holds on `main`, no blocking ancestor bot threads,
+    /// and landing-tree builds are pending or schedulable.
+    SamePatchPending,
+    /// Does not carry (proof failed, blocking ancestor bot thread, build failed/not-run/unschedulable, or disabled).
+    Ask { blocking_threads: Vec<String> },
+}
+
+fn carry_ask() -> MergeCarry {
+    MergeCarry::Ask {
+        blocking_threads: Vec::new(),
     }
-    verdicts
 }
 
 /// Whether the current head has an independently reviewed ancestor whose receipt carries.
@@ -1447,43 +1460,217 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     ahead: &str,
 ) -> Result<bool> {
     let rules = s.gate_rules(repo);
-    if repo != RECEIPT_CARRY_REPO || !rules.receipt {
+    let try_ordinary = repo == RECEIPT_CARRY_REPO;
+    let try_same_patch = rules.carry_same_patch && !rules.verdicts.is_empty();
+    if !rules.receipt || (!try_ordinary && !try_same_patch) {
         return Ok(false);
     }
     let forge = forge::for_repo(gh, s, repo)?;
-    let pr = forge.fetch_pr(repo, number).await?;
-    if pr.head != head {
-        return Ok(false);
+    Ok(!matches!(
+        merge_carry_status(&forge, s, bus, repo, number, head, ahead, &rules).await?,
+        MergeCarry::Ask { .. }
+    ))
+}
+
+/// Trial E (`same_patch`) status for routing a merge-only `Ready` against `main`.
+pub(crate) async fn same_patch_carry_status<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    main: &str,
+) -> Result<MergeCarry> {
+    let rules = s.gate_rules(repo);
+    if !rules.receipt || !rules.carry_same_patch || rules.verdicts.is_empty() {
+        return Ok(carry_ask());
     }
-    let branch = pr.branch.clone();
-    let carry =
-        carry_authors_with_forge(&forge, s, bus, repo, number, &branch, Some(pr), ahead).await?;
-    if !carry.signed {
-        return Ok(false);
-    }
-    let facts = Facts {
-        authors: Some(Ok(carry.families)),
-        receipts: Some(Ok(receipts_on_main_with_forge(
-            &forge, s, bus, repo, number,
-        )
-        .await?)),
-        ..Facts::default()
+    let Some(facts) = prepare_carry_facts(forge, s, bus, repo, number, head, main).await? else {
+        return Ok(carry_ask());
+    };
+    same_patch_carry_status_with_forge(forge, s, bus, repo, number, head, main, &rules, &facts)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_carry_status<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    ahead: &str,
+    rules: &GateRules,
+) -> Result<MergeCarry> {
+    let try_ordinary = repo == RECEIPT_CARRY_REPO;
+    let try_same_patch = rules.carry_same_patch && !rules.verdicts.is_empty();
+    let Some(facts) = prepare_carry_facts(forge, s, bus, repo, number, head, ahead).await? else {
+        return Ok(carry_ask());
     };
     let verdicts = carry_verdicts(&facts);
     if verdicts.get(head) == Some(&Verdict::Findings) {
-        return Ok(false);
+        return Ok(carry_ask());
     }
-    Ok(carry::from_remote(
-        &s.receipt_carry_url,
-        head,
-        &[ahead],
-        &verdicts,
-        forge.git_read_token(),
-        carry::Policy::Review,
-    )
-    .await
-    .map_err(Error::Invalid)?
-    .is_some())
+    if try_ordinary {
+        let auth = crate::builds::remote_fetch_auth(
+            s,
+            repo,
+            forge.git_read_token(),
+            &s.receipt_carry_url,
+        )?;
+        if carry::from_remote_declared_as(
+            &s.receipt_carry_url,
+            head,
+            &[ahead],
+            &verdicts,
+            auth.git_read(),
+            carry::Policy::Review,
+            &[],
+        )
+        .await
+        .map_err(Error::Invalid)?
+        .is_some()
+        {
+            return Ok(MergeCarry::Ordinary);
+        }
+    }
+    if !try_same_patch {
+        return Ok(carry_ask());
+    }
+    let main = forge.main_head(repo).await?;
+    if ahead != main {
+        return Ok(carry_ask());
+    }
+    same_patch_carry_status_with_forge(forge, s, bus, repo, number, head, &main, rules, &facts)
+        .await
+}
+
+async fn prepare_carry_facts<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    base: &str,
+) -> Result<Option<Facts>> {
+    let pr = forge.fetch_pr(repo, number).await?;
+    if pr.head != head {
+        return Ok(None);
+    }
+    let branch = pr.branch.clone();
+    let carry =
+        carry_authors_with_forge(forge, s, bus, repo, number, &branch, Some(pr), base).await?;
+    if !carry.signed {
+        return Ok(None);
+    }
+    Ok(Some(Facts {
+        authors: Some(Ok(carry.families)),
+        receipts: Some(Ok(
+            receipts_on_main_with_forge(forge, s, bus, repo, number).await?
+        )),
+        ..Facts::default()
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn same_patch_carry_status_with_forge<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    main: &str,
+    rules: &GateRules,
+    facts: &Facts,
+) -> Result<MergeCarry> {
+    let verdicts = carry_verdicts(facts);
+    if verdicts.get(head) == Some(&Verdict::Findings)
+        || !verdicts.values().any(|v| *v == Verdict::Clean)
+    {
+        return Ok(carry_ask());
+    }
+    let url = if repo == RECEIPT_CARRY_REPO {
+        s.receipt_carry_url.clone()
+    } else {
+        s.clone_url_for(repo)
+    };
+    let proof = async {
+        let auth = forge::fetch_auth(forge.git_read_token(), s, repo).map_err(|e| e.to_string())?;
+        let dir = crate::train::history::fetch_commits_as(&url, &[head, main], auth.git_read())
+            .await
+            .map_err(|e| e.to_string())?;
+        carry::same_patch(dir.path(), head, main, &rules.global_paths, &verdicts).await
+    }
+    .await;
+    let proof = match proof {
+        Ok(Some(proof)) => proof,
+        Ok(None) => return Ok(carry_ask()),
+        Err(error) => {
+            tracing::warn!(repo, number, head, %error, "same-patch carry proof failed; asking review");
+            return Ok(carry_ask());
+        }
+    };
+    if !s.review_bot.is_empty() {
+        let list = forge.review_threads(repo, number).await?;
+        let threads = unresolved_threads(&list, &s.review_bot);
+        if proof.ancestors.iter().any(|sha| threads.bot_at(sha) != 0) {
+            let commits: Vec<&str> = proof.ancestors.iter().map(String::as_str).collect();
+            let blocking_threads =
+                bot_thread_links(forge, repo, number, &list, &s.review_bot, &commits, true);
+            return Ok(MergeCarry::Ask { blocking_threads });
+        }
+    }
+    if skip_local_verdicts_with_forge(forge, repo, main, head, &rules.verdicts_skip_paths).await? {
+        return Ok(carry_ask());
+    }
+    let trees = crate::builds::LandingTrees::for_url(s, repo, forge.git_read_token(), url);
+    let mut states = Vec::with_capacity(rules.verdicts.len());
+    for name in &rules.verdicts {
+        let st = Box::pin(crate::builds::verdict_state_with(
+            Some(bus),
+            Requests::Train(None),
+            Some(&trees),
+            repo,
+            number,
+            name,
+            head,
+            main,
+        ))
+        .await?;
+        states.push((name.clone(), st));
+    }
+    if build_failure(&states, false).is_some()
+        || states.len() < rules.verdicts.len()
+        || states
+            .iter()
+            .any(|(_, v)| matches!(v, VerdictState::Missing(Some(_))))
+    {
+        return Ok(carry_ask());
+    }
+    let missing = states
+        .iter()
+        .any(|(_, v)| matches!(v, VerdictState::Missing(None)));
+    if missing
+        && !s.train_allowed(repo)
+        && !crate::builds::at_ready::can_schedule(bus, s, repo, number, head).await?
+    {
+        return Ok(carry_ask());
+    }
+    if states
+        .iter()
+        .any(|(_, v)| matches!(v, VerdictState::Missing(_) | VerdictState::Building(_)))
+    {
+        return Ok(MergeCarry::SamePatchPending);
+    }
+    Ok(if proof.passed(head, main, &states) {
+        MergeCarry::SamePatchPassed
+    } else {
+        carry_ask()
+    })
 }
 
 /// The families ROLE-11 counts as authors for a carried receipt, as the train reads them: the
@@ -1644,7 +1831,12 @@ fn receipt_check<'a>(
         .filter(|r| r.receipt.head == head && r.receipt.reviewer.as_str() == r.sender)
         .collect();
     let names = |fs: &[Family]| fs.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(",");
-    if let Some(r) = at_head.iter().rev().find(|r| independent_clean(r, authors)) {
+    let latest_eligible = at_head
+        .iter()
+        .rev()
+        .copied()
+        .find(|r| r.receipt.verdict == Verdict::Findings || independent_clean(r, authors));
+    if let Some(r) = latest_eligible.filter(|r| independent_clean(r, authors)) {
         return Ok(r);
     }
     let why = if at_head
@@ -1739,17 +1931,42 @@ pub(crate) async fn advisory_bot_threads<G: Gh>(
     }
     let forge = forge::for_repo(gh, s, repo)?;
     let threads = forge.review_threads(repo, pr).await?;
+    Ok(bot_thread_links(
+        &forge,
+        repo,
+        pr,
+        &threads,
+        &s.review_bot,
+        &[head],
+        false,
+    ))
+}
+
+fn bot_thread_links<F: Forge>(
+    forge: &F,
+    repo: &str,
+    pr: u64,
+    threads: &[ReviewThread],
+    bot_login: &str,
+    commits: &[&str],
+    p0_p1_only: bool,
+) -> Vec<String> {
     let mut links = Vec::new();
     for comment in threads
         .iter()
         .filter(|t| !t.resolved)
         .filter_map(|t| t.first_comment.as_ref())
     {
-        if bot_author(comment, &s.review_bot)
+        let priority_ok = !p0_p1_only
+            || comment.body.lines().next().is_some_and(|title| {
+                title.contains("![P0 Badge](") || title.contains("![P1 Badge](")
+            });
+        if bot_author(comment, bot_login)
+            && priority_ok
             && comment
                 .commit
                 .as_deref()
-                .is_some_and(|sha| sha.eq_ignore_ascii_case(head))
+                .is_some_and(|sha| commits.iter().any(|c| sha.eq_ignore_ascii_case(c)))
         {
             let link = comment
                 .discussion_url
@@ -1760,7 +1977,7 @@ pub(crate) async fn advisory_bot_threads<G: Gh>(
             }
         }
     }
-    Ok(links)
+    links
 }
 
 /// The pull request read through `repo`'s configured forge adapter.
@@ -2827,6 +3044,13 @@ async fn evaluate_with<F: Forge>(
                         &f.pr.head,
                     ));
                 }
+                let same_patch = f
+                    .same_patch
+                    .as_ref()
+                    .and_then(|p| p.as_ref().ok())
+                    .and_then(Option::as_ref)
+                    .is_some();
+                let carried = selected_carried_ancestors(&f);
                 // Every outcome of the merge step is the approved gate's.
                 let merging = Box::pin(merge_step(
                     forge,
@@ -2838,10 +3062,8 @@ async fn evaluate_with<F: Forge>(
                     f.main.as_deref().expect("the gate read main"),
                     &line,
                     advisory.as_deref(),
-                    f.same_patch
-                        .as_ref()
-                        .and_then(|p| p.as_ref().ok())
-                        .and_then(Option::as_ref),
+                    same_patch,
+                    carried,
                     opts,
                     lock,
                     f.declared_closing.as_deref().unwrap_or(&[]),
@@ -2861,6 +3083,21 @@ async fn evaluate_with<F: Forge>(
             }
         }
     }
+}
+
+fn selected_carried_ancestors(f: &Facts) -> &[String] {
+    if let Some(Ok(Some(proof))) = &f.same_patch {
+        return proof.ancestors.as_slice();
+    }
+    if matches!(f.generated_proof, Some(generated::Proof::Passed(_)))
+        && let Some(Ok(Some(g))) = &f.generated_carry
+    {
+        return g.ancestors.as_slice();
+    }
+    if let Some(Ok(Some(ancestors))) = &f.receipt_carry {
+        return ancestors.as_slice();
+    }
+    &[]
 }
 
 #[cfg(test)]
@@ -2926,7 +3163,8 @@ async fn merge_step<F: Forge>(
     main: &str,
     line: &str,
     advisory: Option<&str>,
-    same_patch: Option<&carry::SamePatch>,
+    same_patch: bool,
+    carried: &[String],
     opts: &Opts,
     lock: Option<&LandLock>,
     declared_closing: &[IssueRef],
@@ -2985,17 +3223,11 @@ async fn merge_step<F: Forge>(
     // The intent's rows 1, 8 and 12: the record this request is sent under. A pin source's
     // intent owes the pins from here on (the fencing design, section 4).
     let pins = s.pin_sources().contains(&repo);
-    let mut begun = match intent::begin(
-        opts.by,
-        head,
-        &pr.branch,
-        pins,
-        same_patch.is_some(),
-        record.as_ref(),
-    ) {
-        Ok(b) => b,
-        Err(why) => return Landing::Blocked(why).outcome(repo, number, head),
-    };
+    let mut begun =
+        match intent::begin(opts.by, head, &pr.branch, pins, same_patch, record.as_ref()) {
+            Ok(b) => b,
+            Err(why) => return Landing::Blocked(why).outcome(repo, number, head),
+        };
     if begun.fresh
         && let Change::Write(p) = &mut begun.change
     {
@@ -3082,7 +3314,7 @@ async fn merge_step<F: Forge>(
         rec.as_ref(),
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
         &s.review_bot,
-        same_patch.map_or(&[][..], |p| p.ancestors.as_slice()),
+        carried,
         declared_closing,
     ))
     .await
@@ -3112,7 +3344,7 @@ async fn merge_step<F: Forge>(
     // records what the forge answered. A failure to write it after the forge reported the merge is
     // PARTIAL (rule 0a): the merge is evidenced.
     if let Some(p) = rec.as_mut() {
-        let c = intent::sent(p, &first, begun.fresh, failure.as_mut());
+        let c = intent::sent(p, &first, first_request, failure.as_mut());
         if c != Change::Keep {
             // A synchronous success is already evidence. Its fenced sent write
             // shares the read-back budget, even before we enter reconciliation.
@@ -3920,6 +4152,104 @@ mod tests {
             ..Opts::default()
         };
         assert!(matches!(decide(&f, REPO, HEAD, &r, &tool), Step::Merge(_)));
+    }
+
+    #[test]
+    fn receipt_chronology_applies_to_exact_head_and_carry_selectors() {
+        let head = "a".repeat(40);
+        let mut clean_ind = receipt();
+        clean_ind.head.clone_from(&head);
+        let mut findings = clean_ind.clone();
+        findings.verdict = Verdict::Findings;
+        let mut clean_author = clean_ind.clone();
+        clean_author.family = Family::Gpt;
+        let mut clean_ind_2 = clean_ind.clone();
+        clean_ind_2.reviewer = hgl_ai_proto::Seat::new("r2").unwrap();
+        clean_ind_2.family = Family::Gemini;
+
+        let authors = Ok(vec![Family::Gpt]);
+        let r_cf = Ok(vec![
+            seen("r1", clean_ind.clone()),
+            seen("r1", findings.clone()),
+        ]);
+        let err = receipt_check(&authors, &r_cf, &head).unwrap_err();
+        assert!(err.0.contains("have findings"), "{}", err.0);
+
+        // Same-family clean cannot clear prior findings.
+        let r_cfa = Ok(vec![
+            seen("r1", clean_ind.clone()),
+            seen("r1", findings.clone()),
+            seen("r1", clean_author.clone()),
+        ]);
+        let err = receipt_check(&authors, &r_cfa, &head).unwrap_err();
+        assert!(err.0.contains("have findings"), "{}", err.0);
+
+        // A later independent clean clears findings.
+        let r_cfi = Ok(vec![
+            seen("r1", clean_ind.clone()),
+            seen("r1", findings.clone()),
+            seen("r2", clean_ind_2.clone()),
+        ]);
+        assert_eq!(
+            receipt_check(&authors, &r_cfi, &head)
+                .unwrap()
+                .receipt
+                .reviewer
+                .as_str(),
+            "r2"
+        );
+
+        // Carry map follows the latest eligible verdict at each commit.
+        let mut f = allowed();
+        f.pr.head.clone_from(&head);
+        f.parents = Some(vec![HEAD.into(), MAIN.into()]);
+        f.receipts = Some(r_cf);
+        assert_eq!(
+            carry_verdicts(&f).get(head.as_str()),
+            Some(&Verdict::Findings)
+        );
+        f.receipts = Some(r_cfa);
+        assert_eq!(
+            carry_verdicts(&f).get(head.as_str()),
+            Some(&Verdict::Findings)
+        );
+        f.receipts = Some(r_cfi);
+        assert_eq!(carry_verdicts(&f).get(head.as_str()), Some(&Verdict::Clean));
+
+        // Ancestor chronology: clean -> findings stops carry; later independent clean restores it.
+        let mut anc_clean = receipt();
+        anc_clean.head = HEAD.into();
+        let mut anc_findings = anc_clean.clone();
+        anc_findings.verdict = Verdict::Findings;
+        let mut anc_clean_2 = anc_clean.clone();
+        anc_clean_2.reviewer = hgl_ai_proto::Seat::new("r2").unwrap();
+        anc_clean_2.family = Family::Gemini;
+
+        f.receipts = Some(Ok(vec![
+            seen("r1", anc_clean.clone()),
+            seen("r1", anc_findings.clone()),
+        ]));
+        assert_eq!(carry_verdicts(&f).get(HEAD), Some(&Verdict::Findings));
+        f.receipts = Some(Ok(vec![
+            seen("r1", anc_clean),
+            seen("r1", anc_findings),
+            seen("r2", anc_clean_2),
+        ]));
+        assert_eq!(carry_verdicts(&f).get(HEAD), Some(&Verdict::Clean));
+
+        // Selected carry proof ancestors cover ordinary, generated, and same-patch carry.
+        let mut ord = allowed();
+        ord.receipt_carry = Some(Ok(Some(vec!["c".repeat(40), HEAD.into()])));
+        assert_eq!(
+            selected_carried_ancestors(&ord),
+            ["c".repeat(40), HEAD.into()]
+        );
+
+        let (gen_facts, _, _) = generated_facts();
+        assert_eq!(
+            selected_carried_ancestors(&gen_facts),
+            ["b".repeat(40), HEAD.into()]
+        );
     }
 
     #[test]

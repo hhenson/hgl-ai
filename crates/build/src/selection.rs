@@ -51,6 +51,16 @@ fn trigger_skip_reason(on: &[StepTrigger]) -> TriggerSkip {
     }
 }
 
+impl Step {
+    /// An exclusion by `on` is the only permitted skip in a full release build.
+    pub fn trigger_skip(&self, trigger: &Trigger) -> Option<TriggerSkip> {
+        self.on
+            .as_deref()
+            .filter(|on| !trigger_matches(on, trigger))
+            .map(trigger_skip_reason)
+    }
+}
+
 /// Compare the prepared checkout with its exact base. Resolve HEAD once so all
 /// filters use the same commit. A missing base or a checkout off that base runs fully.
 fn comparison_head(exec: &dyn Executor, ws: &Workspace, base: &str) -> Option<String> {
@@ -350,12 +360,10 @@ pub(crate) fn plan_by<'a>(
     let mut needed = BTreeSet::new();
     let mut plan = Vec::with_capacity(steps.len());
     for step in steps.into_iter().rev() {
-        let mut planned = if let Some(on) = &step.on
-            && !trigger_matches(on, trigger)
-        {
+        let mut planned = if let Some(reason) = step.trigger_skip(trigger) {
             StepPlan {
                 selection: None,
-                trigger_skip: Some(trigger_skip_reason(on)),
+                trigger_skip: Some(reason),
             }
         } else {
             let selection = step.paths.as_ref().map(|paths| match trigger {

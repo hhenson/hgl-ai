@@ -32,6 +32,7 @@ use super::{
     AttemptState, ConfirmedRelease, Preparation, PrepareOpts, ReleaseAttempt, ReleaseBackRecord,
     ensure_baseline_held, prepare_release_for_pass,
 };
+use crate::builds::{Fleet, Verdict};
 use crate::{Error, Result, Settings, invalid, short};
 
 /// FORGE-9: after this many failed attempts within a day the repository's releases hold.
@@ -159,6 +160,7 @@ impl ReleaseAlerts for BusAlerts<'_> {
 
 /// Inputs of one release pass.
 pub struct PassOpts<'a> {
+    pub builds: &'a dyn Fleet,
     /// A publication pass may only release its own version commit and tag.
     pub expected: Option<(&'a str, &'a str)>,
     pub prepare: PrepareOpts<'a>,
@@ -172,11 +174,13 @@ pub struct PassOpts<'a> {
 impl<'a> PassOpts<'a> {
     pub fn from_settings(
         settings: &'a Settings,
+        bus: &'a Bus,
         prepare: PrepareOpts<'a>,
         holder: &'a str,
     ) -> Self {
         let config = settings.release_config.as_ref();
         Self {
+            builds: bus,
             expected: None,
             checks: config
                 .and_then(|c| c.repos.get(&hgl_ai_proto::repo_key(prepare.repo)))
@@ -196,7 +200,7 @@ pub enum PassOutcome {
         attempt: String,
         release_commit: String,
     },
-    /// Waiting on hosted checks or on a reply's time limit; run again later.
+    /// Waiting on builds, hosted checks or a reply's time limit; run again later.
     Waiting(String),
     /// The attempt failed (FORGE-9) and is closed; the next pass starts a new one on P.
     Failed { attempt: String, reason: String },
@@ -270,6 +274,18 @@ impl Pass<'_> {
             .attempt
             .as_mut()
             .expect("pass works on a stored attempt")
+    }
+
+    /// Also covers attempts journalled before the fleet gate was installed.
+    async fn builds(&mut self, fleet: &dyn Fleet, commit: &str) -> Result<Verdict> {
+        if self.attempt().builds.is_none() {
+            let requests = fleet.plan(&self.repo, commit).await?;
+            self.attempt_mut().builds = Some(requests);
+            self.save("storing release build requests").await?;
+        }
+        let requests = self.attempt().builds.as_ref().expect("stored above");
+        self.lease.confirm("checking release builds").await?;
+        fleet.check(requests, &self.repo, commit).await
     }
 
     /// The durable identity of one alert: delivering it again raises no second alert.
@@ -384,6 +400,7 @@ impl Pass<'_> {
         &mut self,
         runs: &[checks::WorkflowRun],
         seen: &str,
+        builds: Verdict,
     ) -> Result<Option<PassOutcome>> {
         let a = self.attempt();
         let r = a
@@ -416,6 +433,9 @@ impl Pass<'_> {
                     .await?;
             }
             CheckVerdict::Passed => {
+                if let Verdict::Pending(why) = builds {
+                    return Ok(Some(PassOutcome::Waiting(why)));
+                }
                 // Step 6: `promoting` is stored before the update is sent.
                 self.attempt_mut().state = AttemptState::Promoting;
                 self.save("storing promoting").await?;
@@ -841,6 +861,7 @@ async fn start_attempt(
         alerted: Vec::new(),
         owed: None,
         checks: opts.checks.to_vec(),
+        builds: None,
     });
     pass.remember_tick(Some(plan.attempt_id.clone()));
     pass.save("storing the release attempt").await?;
@@ -891,6 +912,8 @@ async fn drive(
                         continue;
                     }
                 }
+                let builds = remotes.opts.builds.plan(&pass.repo, &r).await?;
+                pass.attempt_mut().builds = Some(builds);
                 pass.attempt_mut().state = AttemptState::Checking;
                 pass.save("storing checking").await?;
             }
@@ -898,6 +921,13 @@ async fn drive(
                 let main = remotes.public_main().await?;
                 if main.as_deref() != Some(p.as_str()) {
                     return pass.foreign_main(main.as_deref()).await;
+                }
+                // Start both jobs before the candidate push. Hosted checks
+                // can run while the builders are working.
+                let builds = pass.builds(remotes.opts.builds, &r).await?;
+                if let Verdict::Failed(reason) = builds {
+                    pass.fail(reason).await?;
+                    continue;
                 }
                 let branch = checks::candidate_branch(&a.id);
                 let full = format!("refs/heads/{branch}");
@@ -949,7 +979,7 @@ async fn drive(
                     }
                     Err(e) => return Err(e),
                 };
-                if let Some(stop) = pass.judge_candidate(&runs, &seen).await? {
+                if let Some(stop) = pass.judge_candidate(&runs, &seen, builds).await? {
                     return Ok(stop);
                 }
             }
@@ -960,6 +990,15 @@ async fn drive(
                     remotes.ensure_release_commit(&a).await?;
                     if a.tag.is_some() {
                         fork_port.check_version_blockers(&pass.repo).await?;
+                    }
+                    // A restart can enter here without visiting Checking.
+                    match pass.builds(remotes.opts.builds, &r).await? {
+                        Verdict::Passed => {}
+                        Verdict::Pending(why) => return Ok(PassOutcome::Waiting(why)),
+                        Verdict::Failed(why) => {
+                            pass.fail(why).await?;
+                            continue;
+                        }
                     }
                     pass.lease.confirm("updating the public main").await?;
                     let public = remotes.public.clone();
@@ -1319,7 +1358,9 @@ mod scripted {
             let mut pass = resume(rec, 0);
             let seen = now.to_rfc3339();
             assert!(matches!(
-                pass.judge_candidate(&[], &seen).await.unwrap(),
+                pass.judge_candidate(&[], &seen, Verdict::Passed)
+                    .await
+                    .unwrap(),
                 Some(PassOutcome::Waiting(_))
             ));
             let run = checks::WorkflowRun {
@@ -1334,7 +1375,12 @@ mod scripted {
                     conclusion: Some(conclusion.into()),
                 }],
             };
-            assert!(pass.judge_candidate(&[run], &seen).await.unwrap().is_none());
+            assert!(
+                pass.judge_candidate(&[run], &seen, Verdict::Passed)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             let (rec, rev) = store.load_record("demo").await.unwrap().unwrap();
             let mut restarted = resume(rec, rev);
             if conclusion == "failure" {

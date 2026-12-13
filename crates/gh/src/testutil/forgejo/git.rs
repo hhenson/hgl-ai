@@ -228,18 +228,26 @@ impl Repos {
             "parents": parents.iter().map(|p| json!({"sha": p})).collect::<Vec<_>>(),
         })
     }
+    fn blob(&self, spec: &str) -> Option<Vec<u8>> {
+        if !git_ok(&self.forge, &["cat-file", "-e", spec]) {
+            return None;
+        }
+        Some(
+            std::process::Command::new("git")
+                .current_dir(&self.forge)
+                .args(["cat-file", "blob", spec])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+    }
+
     fn contents(&self, file: &str, rev: &str) -> Reply {
         // As Forgejo's contents API: a file's blob id and base64 content.
         let spec = format!("{}:{file}", rev);
-        if !git_ok(&self.forge, &["cat-file", "-e", &spec]) {
+        let Some(content) = self.blob(&spec) else {
             return missing();
-        }
-        let content = std::process::Command::new("git")
-            .current_dir(&self.forge)
-            .args(["cat-file", "blob", &spec])
-            .output()
-            .unwrap()
-            .stdout;
+        };
         use base64::Engine as _;
         ok(json!({"type": "file", "encoding": "base64",
                     "sha": git(&self.forge, &["rev-parse", &spec]),
@@ -412,6 +420,43 @@ impl Repo {
                 }
                 ["git", "commits", sha] if local.at(&local.forge, sha).is_some() => {
                     ok(local.commit_json(sha))
+                }
+                ["git", "trees", sha] if local.at(&local.forge, sha).is_some() => {
+                    let mut args = vec!["ls-tree", "--full-tree"];
+                    if query(req.url, "recursive") == Some("true") {
+                        args.push("-r");
+                    }
+                    args.push(sha);
+                    let tree: Vec<Value> = git(&local.forge, &args)
+                        .lines()
+                        .filter_map(|line| {
+                            let (meta, file) = line.split_once('\t')?;
+                            let [mode, kind, oid] = meta.split_whitespace().collect::<Vec<_>>()[..]
+                            else {
+                                return None;
+                            };
+                            Some(json!({"type": kind, "mode": mode, "path": file, "sha": oid}))
+                        })
+                        .collect();
+                    ok(json!({
+                        "sha": sha,
+                        "page": 1,
+                        "total_count": tree.len(),
+                        "truncated": false,
+                        "tree": tree
+                    }))
+                }
+                ["git", "blobs", sha] => {
+                    use base64::Engine as _;
+                    let Some(content) = local.blob(&format!("{sha}^{{blob}}")) else {
+                        return missing();
+                    };
+                    ok(json!({
+                        "sha": sha,
+                        "encoding": "base64",
+                        "size": content.len(),
+                        "content": base64::engine::general_purpose::STANDARD.encode(&content)
+                    }))
                 }
                 ["contents", file @ ..] if !file.is_empty() => {
                     local.contents(&file.join("/"), q("ref"))

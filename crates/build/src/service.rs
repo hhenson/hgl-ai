@@ -1716,6 +1716,35 @@ async fn lane_loop(
                 for h in held.values() {
                     let _ = tokio::time::timeout_at(by, h.d.in_progress()).await;
                 }
+                // A full or drained lane may not reach the claim check for
+                // a long time. Release retired deliveries within this same
+                // maintenance budget so they stop occupying inbox credit.
+                let mut retired = Vec::new();
+                for (&seq, h) in &mut held {
+                    if !crate::request::automatic(&h.job.id, h.d.msg_id.as_deref()) {
+                        continue;
+                    }
+                    let owner = crate::request::owns_delivery(&bus, &h.job, &lane.label, seq);
+                    match tokio::time::timeout_at(by, owner).await {
+                        Ok(Ok(false)) => {
+                            // Keep accounting for a renewed delivery until
+                            // the broker confirms it has left the inbox.
+                            if let Ok(Ok(())) = tokio::time::timeout_at(by, h.d.ack()).await {
+                                publication_ended(&lane, &h.job, seq, false);
+                                retired.push(seq);
+                            } else {
+                                // The ACK may have landed without a reply.
+                                // Settle it before counting pending credit.
+                                h.replay = true;
+                            }
+                        }
+                        Err(_) => break,
+                        _ => {}
+                    }
+                }
+                for seq in retired {
+                    held.remove(&seq);
+                }
                 kept_at = tokio::time::Instant::now();
             }
             if !accepting || (held.len() >= held_max && !older_elsewhere) {
@@ -2551,7 +2580,7 @@ async fn run_job(
     enqueued: &str,
     submission: &mut Submission,
 ) -> JobOutcome {
-    let meta = Meta {
+    let mut meta = Meta {
         builder_job: true,
         id: job.id.clone(),
         repo: job.repo.clone(),
@@ -2566,6 +2595,7 @@ async fn run_job(
         recipe_rev: None,
         slot: None,
         worktree: job.worktree,
+        reoffered_from: None,
         queued_ms: queued_ms(enqueued, chrono::Utc::now()),
     };
     if !budget.holds(lane.await_wake(bus, cancel)).await {
@@ -2596,7 +2626,22 @@ async fn run_job(
                     );
                     return JobOutcome::Done;
                 }
+                // Keep placement through queue updates and retries. Only
+                // carry a builder label into the builder-authored result.
+                if let Some(from) = &previous.reoffered_from
+                    && hgl_ai_proto::build::builder_inbox(from).is_ok()
+                {
+                    meta.reoffered_from = Some(from.clone());
+                    s0.reoffered_from.clone_from(&meta.reoffered_from);
+                }
                 if let Some(reason) = store::recorded_refusal(previous) {
+                    if orphan::is_orphan_stop(previous) {
+                        match store::completion_result(bus, &lane.label, job, seq).await {
+                            Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
+                            Ok(None) => {}
+                            Err(_) => return JobOutcome::Retry,
+                        }
+                    }
                     // Construct the refusal from the validated job. Never publish a
                     // verdict or receipt derived from an untrusted hub run summary.
                     return JobOutcome::Publish(Box::new(driver::not_run(s0, reason)));
@@ -2611,10 +2656,15 @@ async fn run_job(
                 }
             }
             // A trimmed result still owes exactly the same recipients.
+            if replay && entry.is_none() && revision != 0 {
+                return JobOutcome::Recover;
+            }
+            match store::completion_result(bus, &lane.label, job, seq).await {
+                Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
+                Ok(None) => {}
+                Err(_) => return JobOutcome::Retry,
+            }
             if replay {
-                if entry.is_none() && revision != 0 {
-                    return JobOutcome::Recover;
-                }
                 // A non-final run needs normal admission before execution.
                 return JobOutcome::Retry;
             }
@@ -2657,6 +2707,7 @@ async fn run_job(
                         _ => crate::request::queued(job, &lane.record()),
                     };
                     queued.recipe_rev = queued.recipe_rev.or(s0.recipe_rev);
+                    queued.reoffered_from.clone_from(&s0.reoffered_from);
                     if let Err(e) = store::run_update_revision(bus, &queued, claimed).await {
                         tracing::warn!("returning build {} to the queue: {e}", job.id);
                     }
@@ -2688,6 +2739,7 @@ async fn run_job(
     {
         lane.note_queue(ms);
     }
+    let reoffered_from = meta.reoffered_from.clone();
     match Box::pin(execute_job(
         bus, lane, settings, job, cancel, budget, meta, s0, seq, run, submission,
     ))
@@ -2703,6 +2755,7 @@ async fn run_job(
             mark_requeued(&log_dir);
             if submission.share.is_some() {
                 let mut queued = crate::request::queued(job, &lane.record());
+                queued.reoffered_from = reoffered_from;
                 queued.reason = Some("waiting for readmission".into());
                 let _ = budget
                     .run(store::run_put_claimed(bus, &queued, job, seq))
@@ -2941,6 +2994,13 @@ async fn execute_job(
             }
         }
         let mut env = driver::build_env(&job.id, &ws);
+        // Native lanes without a memory pool still share CPUs between builds.
+        // Pooled lanes also divide by step width, after applying recipe settings.
+        if lane.step_pool.is_none() && lane.exec.kind() == "local" {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let threads = driver::admission::cores_per_build(cores, lane.slots);
+            env.push(("RUST_TEST_THREADS".into(), threads.to_string()));
+        }
         env.push((
             "HGL_AI_BUILD_COLD".into(),
             if job.cold { "1" } else { "0" }.into(),
@@ -3743,6 +3803,14 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
     if store::saved_builder_result(&dir, &job.id, Some(d.seq)).is_some() {
         return Some(true);
     }
+    match store::completion_result(bus, &lane.label, job, d.seq).await {
+        Ok(Some(_)) => return Some(true),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("checking completion for redelivered build {}: {e}", job.id);
+            return None;
+        }
+    }
     match store::run_revision(bus, &job.id).await {
         Ok(Some((s, rev))) => {
             // A restart interrupted the gate check or rollback. Restore
@@ -3757,6 +3825,7 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
             {
                 let mut queued = crate::request::queued(job, &lane.record());
                 queued.recipe_rev = s.recipe_rev;
+                queued.reoffered_from = s.reoffered_from;
                 store::run_update_revision(bus, &queued, rev).await.ok()?;
             }
             Some(s.status.is_final())
@@ -4164,15 +4233,7 @@ async fn finish(
             for seat in to {
                 let sent = match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
                     Ok(true) => {
-                        store::publish_receipt(
-                            bus,
-                            &lane.inbox,
-                            seat,
-                            s,
-                            job.issue,
-                            Some(store::ReceiptGeneration::Delivery(seq)),
-                        )
-                        .await
+                        store::publish_job_receipt(bus, &lane.inbox, seat, s, job, seq).await
                     }
                     Ok(false) => return Settlement::Ack,
                     Err(e) => Err(e),

@@ -184,6 +184,7 @@ fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime<Utc>) -> S
         slot: None,
         worktree: false,
         reused: None,
+        reoffered_from: None,
         queued_ms: None,
         queue_position: None,
         status,
@@ -403,6 +404,15 @@ async fn a_handover_attachment_cannot_inherit_a_replacements_failure() {
         };
         assert_eq!(outcome.unwrap(), Some(Outcome::Run(Some(key))));
     }
+}
+
+#[test]
+fn release_builds_neither_attach_nor_reuse_a_pass() {
+    let mut j = job("a");
+    j.worktree_trigger = Some(hgl_ai_proto::build::Trigger::ReleaseTag);
+    j.issue = 0;
+    j.recipe_rev = Some(5);
+    assert!(Identity::of(&j, 5, &["test"], &facts()).is_none());
 }
 
 #[test]

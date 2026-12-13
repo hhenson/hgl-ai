@@ -58,10 +58,21 @@ export function BuildersTable({ store, timezone, caption = "Builders and running
     return () => clearInterval(t);
   }, []);
 
+  const queued = new Map<string, number>();
+  for (const row of rows) {
+    const platform = String(row.platform ?? "unknown");
+    queued.set(platform, (queued.get(platform) ?? 0) + Number(row.queue_depth ?? 0));
+  }
+
   return (
     <OwnerTimeZone.Provider value={timezone}>
       <section aria-label={caption} className="builders-section">
         <p className="caption">{caption}</p>
+        {queued.size > 0 && (
+          <p className="meta tabular-nums">
+            Queued builds by platform {" · "}{[...queued].map(([platform, n]) => `${platform} ${n}`).join(" · ")}
+          </p>
+        )}
         {!rows.length ? (
           <p className="empty">No live builder.</p>
         ) : (
