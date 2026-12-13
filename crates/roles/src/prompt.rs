@@ -609,6 +609,11 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                  skill's Reviewer section in the body file. Use the seat, family and model above. \
                  If note send rejects the receipt, correct the body and resend it.\n",
             );
+            s.push_str(
+                "When reviewing work by your own model family, end clean receipt evidence \
+                 with a separate line, `second family: needed` or `second family: not needed (reason)`. \
+                 Give the reason for waiving another family.\n",
+            );
             if let Some(t) = c.task.filter(|t| t.review) {
                 s.push_str(&review_rounds(t));
                 if !c.set.is_empty() {
@@ -1482,6 +1487,7 @@ note = "console phases"
         )));
         assert!(p.contains("does NOT merge onto main (conflicts: src/x.rs)"));
         assert!(p.contains("PR review comment at the exact head and send the receipt note"));
+        assert!(p.contains("second family: not needed (reason)"));
         assert!(
             p.contains("carries no round"),
             "a tree with no stamp is told no round, never round 2: {p}"

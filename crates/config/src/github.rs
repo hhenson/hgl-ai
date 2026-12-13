@@ -191,6 +191,9 @@ pub struct RepoGate {
     /// from a model family other than the author's (docs/roles.md ROLE-11). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub review_receipt: bool,
+    /// Allow a different GPT seat to waive a second family for GPT work at this head.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gpt_review_waiver: bool,
     /// ROLE-11 trial (hgl-ai#1794 E). Require a fresh review on overlap when disabled.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub carry_same_patch: bool,
@@ -339,6 +342,7 @@ impl Default for RepoGate {
     fn default() -> Self {
         RepoGate {
             review_receipt: true,
+            gpt_review_waiver: false,
             carry_same_patch: true,
             owner_bar: false,
             batch_landing: false,

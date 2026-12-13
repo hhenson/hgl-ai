@@ -174,6 +174,7 @@ spec_repos = ["hgl_spec", "hgl_core"]
 # hgl-project tracks project main branches in projects.toml, so submodule pins stay unset.
 
 [github.gate.hgl-compiler]
+gpt_review_waiver = true
 global_paths = ["spec/hgl_spec", "spec/hgl_core"]
 verdicts = ["linux", "mac", "windows"]
 checks = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)", "cpp (plain, sdk)", "cpp (sanitize, runtime and core)", "cpp (sanitize, sdk)"]
@@ -182,6 +183,7 @@ relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)
 relax_optional = ['^test \((macos|windows)-latest\)$']
 
 [github.gate.hgl-ai]
+gpt_review_waiver = true
 checks = ["lint", "test (ubuntu-latest)"]
 verdicts_skip_paths = ['^docs/', '\.md$', '^\.github/workflows/']
 relax_paths = ['^docs/', '\.md$', '^\.github/workflows/']
@@ -211,6 +213,7 @@ owner_bar = true
 review_receipt = true
 
 [github.gate.hgl_core]
+gpt_review_waiver = true
 owner_bar = true
 signoff_paths = ["spec/", "hgl/"]
 review_receipt = true
@@ -219,7 +222,11 @@ review_receipt = true
 review_receipt = true
 
 [github.gate.hgraph]
+gpt_review_waiver = true
 hosted = "required"
+
+[github.gate.hgl_jetbrains_plugin]
+gpt_review_waiver = true
 
 [github.gate.hgl-runtime]
 review_receipt = true

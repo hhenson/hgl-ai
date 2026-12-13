@@ -1575,7 +1575,7 @@ pub(crate) async fn round_with<G: Gh>(
     let result = async {
         lease.confirm("recording PR authorship").await?;
         let trees = bus.trees().await?;
-        crate::authors::record_round(bus, infos, &trees).await?;
+        crate::authors::record_round(bus, settings, infos, &trees).await?;
         record_controller_readys(bus, settings).await?;
         if manual {
             Ok(())
@@ -1610,7 +1610,7 @@ async fn record_controller_readys(bus: &Bus, settings: &Settings) -> Result<()> 
             .await?;
         for item in notes {
             if item.note.kind == Kind::Ready {
-                crate::authors::record_ready(bus, &item.note).await?;
+                crate::authors::record_ready(bus, settings, &item.note).await?;
             }
         }
         match last {
@@ -1839,7 +1839,7 @@ async fn run<G: Gh>(
         let direct = n.recipient == settings.controller;
         if !direct {
             lease.confirm("recording Ready authorship").await?;
-            crate::authors::record_ready(bus, n).await?;
+            crate::authors::record_ready(bus, settings, n).await?;
             #[cfg(test)]
             if bus.state_get("test.fault.ready-authors").await?.is_some() {
                 return Err(invalid("stopped after recording Ready authorship"));

@@ -1,12 +1,12 @@
 //! Append-only per-pull-request authorship ledgers for ROLE-11.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use hgl_ai_bus::{Bus, BusError};
-use hgl_ai_proto::{Family, Note, TreeRecord};
+use hgl_ai_proto::{Family, Note, Seat, TreeRecord};
 
 use crate::table::PrInfo;
-use crate::{Result, invalid};
+use crate::{Result, Settings, invalid};
 
 const PREFIX: &str = "authors.";
 const RECORD_ATTEMPTS: usize = 200;
@@ -15,7 +15,7 @@ const RECORD_ATTEMPTS: usize = 200;
 pub(crate) struct Ledger {
     pub tasks: BTreeSet<u64>,
     pub families: BTreeSet<Family>,
-    family_details: BTreeMap<Family, (String, String)>,
+    family_details: BTreeSet<(Family, String, String)>,
 }
 
 impl Ledger {
@@ -36,10 +36,12 @@ impl Ledger {
                 }
                 ["family", family] | ["family", family, _, _] => {
                     let family = family.parse().ok()?;
-                    if fields.len() == 4 && !ledger.families.contains(&family) {
-                        ledger
-                            .family_details
-                            .insert(family, (fields[2].to_string(), fields[3].to_string()));
+                    if fields.len() == 4 {
+                        ledger.family_details.insert((
+                            family,
+                            fields[2].to_string(),
+                            fields[3].to_string(),
+                        ));
                     }
                     ledger.families.insert(family);
                 }
@@ -54,12 +56,22 @@ impl Ledger {
             .tasks
             .iter()
             .map(|issue| format!("task {issue}"))
-            .chain(self.families.iter().map(|family| {
-                self.family_details.get(family).map_or_else(
-                    || format!("family {family}"),
-                    |(seat, model)| format!("family {family} {seat} {model}"),
-                )
-            }))
+            .chain(
+                self.families
+                    .iter()
+                    .filter(|f| {
+                        !self
+                            .family_details
+                            .iter()
+                            .any(|(family, _, _)| family == *f)
+                    })
+                    .map(|family| format!("family {family}")),
+            )
+            .chain(
+                self.family_details
+                    .iter()
+                    .map(|(family, seat, model)| format!("family {family} {seat} {model}")),
+            )
             .collect::<Vec<_>>();
         lines.sort();
         lines.join("\n") + if lines.is_empty() { "" } else { "\n" }
@@ -87,6 +99,17 @@ pub(crate) async fn record(
     tasks: impl IntoIterator<Item = u64>,
     families: impl IntoIterator<Item = Family>,
 ) -> Result<()> {
+    record_with_seat(bus, repo, pr, tasks, families, None).await
+}
+
+async fn record_with_seat(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    tasks: impl IntoIterator<Item = u64>,
+    families: impl IntoIterator<Item = Family>,
+    seat: Option<&Seat>,
+) -> Result<()> {
     let tasks = tasks.into_iter().collect::<BTreeSet<_>>();
     let families = families.into_iter().collect::<BTreeSet<_>>();
     let key = key(repo, pr);
@@ -102,6 +125,15 @@ pub(crate) async fn record(
         let before = ledger.clone();
         ledger.tasks.extend(tasks.iter().copied());
         ledger.families.extend(families.iter().copied());
+        // Preserve every GPT implementor through handoffs. Neither a Ready stamp nor
+        // a tree attributes a model to each family, so leave the model unspecified.
+        if let Some(seat) = seat
+            && families.contains(&Family::Gpt)
+        {
+            ledger
+                .family_details
+                .insert((Family::Gpt, seat.to_string(), "-".into()));
+        }
         if ledger == before {
             return Ok(());
         }
@@ -117,14 +149,23 @@ pub(crate) async fn record(
 }
 
 /// Record every live tree in its task ledger, then each open pull request's direct facts.
-pub(crate) async fn record_round(bus: &Bus, infos: &[PrInfo], trees: &[TreeRecord]) -> Result<()> {
+pub(crate) async fn record_round(
+    bus: &Bus,
+    s: &Settings,
+    infos: &[PrInfo],
+    trees: &[TreeRecord],
+) -> Result<()> {
     for tree in trees.iter().filter(|tree| !tree.review) {
-        record(
+        record_with_seat(
             bus,
             &tree.task.repo,
             tree.task.issue,
             [tree.task.issue],
             tree.families.iter().copied(),
+            s.gates
+                .get(&tree.task.repo)
+                .is_some_and(|g| g.gpt_review_waiver)
+                .then_some(&tree.seat),
         )
         .await?;
     }
@@ -147,19 +188,25 @@ pub(crate) async fn record_round(bus: &Bus, infos: &[PrInfo], trees: &[TreeRecor
 }
 
 /// Record a stamp where it says, with no pull request or head lookup.
-pub(crate) async fn record_ready(bus: &Bus, note: &Note) -> Result<()> {
+pub(crate) async fn record_ready(bus: &Bus, s: &Settings, note: &Note) -> Result<()> {
     let Some(stamp) = &note.ready_authors else {
         return Ok(());
     };
     let Some(repo) = note.repo.as_deref() else {
         return Ok(());
     };
-    record(
+    let seat = s
+        .gates
+        .get(repo)
+        .is_some_and(|g| g.gpt_review_waiver)
+        .then_some(&note.sender);
+    record_with_seat(
         bus,
         repo,
         note.issue,
         [stamp.task.issue],
         stamp.families.iter().copied(),
+        seat,
     )
     .await?;
     let mut families = stamp.families.iter().copied().collect::<BTreeSet<_>>();
@@ -170,13 +217,40 @@ pub(crate) async fn record_ready(bus: &Bus, note: &Note) -> Result<()> {
             .filter(|tree| !tree.review && tree.task == stamp.task)
             .flat_map(|tree| tree.families.iter().copied()),
     );
-    record(bus, repo, stamp.task.issue, [stamp.task.issue], families).await
+    record_with_seat(
+        bus,
+        repo,
+        stamp.task.issue,
+        [stamp.task.issue],
+        families,
+        seat,
+    )
+    .await
 }
 
 pub(crate) const TASK_UNKNOWN: &str =
     "ROLE-11: task unknown; send a Ready addressed to the pull request number from the task's tree";
 
-/// The gate's read-only author set: a bound PR ledger plus task ledgers and live trees.
+/// Author identity is separate from the architect families excluded by the gate.
+#[derive(Debug, Default)]
+pub(crate) struct Authors {
+    pub families: Vec<Family>,
+    /// Empty unless GPT is the sole implementation family.
+    pub gpt_seats: BTreeSet<String>,
+}
+
+impl Ledger {
+    fn seats(&self) -> impl Iterator<Item = String> + '_ {
+        self.family_details.iter().filter_map(|(_, seat, _)| {
+            Seat::new(seat)
+                .ok()
+                .filter(|s| !s.is_reserved())
+                .map(|s| s.to_string())
+        })
+    }
+}
+
+/// Carry uses the original family rule and requires a bound PR ledger.
 pub(crate) async fn authors(
     bus: &Bus,
     repo: &str,
@@ -184,16 +258,50 @@ pub(crate) async fn authors(
     branch: &str,
     closes: Option<u64>,
 ) -> Result<Vec<Family>> {
+    Ok(gate_authors(bus, repo, pr, branch, closes, false)
+        .await?
+        .families)
+}
+
+pub(crate) async fn gate_authors(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    branch: &str,
+    closes: Option<u64>,
+    waiver: bool,
+) -> Result<Authors> {
     let ledger = read(bus, repo, pr).await?;
     if ledger.tasks.is_empty() {
         return Err(invalid(TASK_UNKNOWN));
     }
-    let trees = bus.trees().await?;
+    let trees = if waiver {
+        bus.trees_strict().await?
+    } else {
+        bus.trees().await?
+    };
     from_ledger(bus, repo, branch, closes, ledger, &trees).await
 }
 
-/// The families of `ledger`, its tasks (with `closes` and the trees on `branch`) and those
-/// tasks' ledgers and trees.
+/// Land check can also bind a plain Ready through the registered branch.
+/// Without a task binding only the branch tasks attest to authorship.
+pub(crate) async fn authors_or_branch_tasks(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    branch: &str,
+) -> Result<Authors> {
+    let mut ledger = read(bus, repo, pr).await?;
+    let trees = bus
+        .trees_strict()
+        .await
+        .map_err(|e| invalid(format!("tree records not read whole: {e}")))?;
+    if ledger.tasks.is_empty() {
+        ledger = Ledger::default();
+    }
+    from_ledger(bus, repo, branch, None, ledger, &trees).await
+}
+
 async fn from_ledger(
     bus: &Bus,
     repo: &str,
@@ -201,73 +309,54 @@ async fn from_ledger(
     closes: Option<u64>,
     ledger: Ledger,
     trees: &[TreeRecord],
-) -> Result<Vec<Family>> {
+) -> Result<Authors> {
+    let mine = |tree: &&TreeRecord| !tree.review && tree.task.repo == repo;
+    let mut seats: BTreeSet<_> = ledger.seats().collect();
     let mut tasks = ledger.tasks;
     tasks.extend(closes);
     tasks.extend(
         trees
             .iter()
-            .filter(|tree| {
-                !tree.review && tree.task.repo == repo && tree.branch.as_deref() == Some(branch)
-            })
+            .filter(mine)
+            .filter(|tree| !branch.is_empty() && tree.branch.as_deref() == Some(branch))
             .map(|tree| tree.task.issue),
     );
-    let mut families = ledger.families;
-    for task in &tasks {
-        families.extend(read(bus, repo, *task).await?.families);
-    }
-    families.extend(
-        trees
-            .iter()
-            .filter(|tree| {
-                !tree.review && tree.task.repo == repo && tasks.contains(&tree.task.issue)
-            })
-            .flat_map(|tree| tree.families.iter().copied()),
-    );
-    Ok(families.into_iter().collect())
-}
-
-/// [`authors`]; for a pull request whose own ledger names no task (its Ready a plain note on
-/// the forge, hgl-ai#1761), the tasks of the implementor trees the bridges registered on its
-/// branch, with those tasks' ledgers and trees. No tree: [`TASK_UNKNOWN`]. The trees are read
-/// strictly on both paths: one unreadable record fails the read (an [`invalid`] error), so a
-/// partial author set never passes for a whole one.
-pub(crate) async fn authors_or_branch_tasks(
-    bus: &Bus,
-    repo: &str,
-    pr: u64,
-    branch: &str,
-) -> Result<Vec<Family>> {
-    let ledger = read(bus, repo, pr).await?;
-    let trees = bus
-        .trees_strict()
-        .await
-        .map_err(|e| invalid(format!("tree records not read whole: {e}")))?;
-    if !ledger.tasks.is_empty() {
-        return from_ledger(bus, repo, branch, None, ledger, &trees).await;
-    }
-    let mine = |tree: &&TreeRecord| !tree.review && tree.task.repo == repo;
-    let tasks: BTreeSet<u64> = trees
-        .iter()
-        .filter(mine)
-        .filter(|tree| !branch.is_empty() && tree.branch.as_deref() == Some(branch))
-        .map(|tree| tree.task.issue)
-        .collect();
     if tasks.is_empty() {
         return Err(invalid(TASK_UNKNOWN));
     }
-    let mut families = BTreeSet::new();
+    let mut families = ledger.families;
+    let mut complete = true;
     for task in &tasks {
-        families.extend(read(bus, repo, *task).await?.families);
+        let task_ledger = read(bus, repo, *task).await?;
+        // A family-only legacy entry for one task cannot borrow the known
+        // seat from another task on this PR.
+        if task_ledger.families.contains(&Family::Gpt)
+            && task_ledger.seats().next().is_none()
+            && !trees
+                .iter()
+                .filter(mine)
+                .any(|t| t.task.issue == *task && t.families.contains(&Family::Gpt))
+        {
+            complete = false;
+        }
+        seats.extend(task_ledger.seats());
+        families.extend(task_ledger.families);
     }
-    families.extend(
-        trees
-            .iter()
-            .filter(mine)
-            .filter(|tree| tasks.contains(&tree.task.issue))
-            .flat_map(|tree| tree.families.iter().copied()),
-    );
-    Ok(families.into_iter().collect())
+    for tree in trees
+        .iter()
+        .filter(mine)
+        .filter(|tree| tasks.contains(&tree.task.issue))
+    {
+        families.extend(tree.families.iter().copied());
+        seats.insert(tree.seat.to_string());
+    }
+    if !complete || families.len() != 1 || !families.contains(&Family::Gpt) {
+        seats.clear();
+    }
+    Ok(Authors {
+        families: families.into_iter().collect(),
+        gpt_seats: seats,
+    })
 }
 
 #[cfg(test)]

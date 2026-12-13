@@ -2953,6 +2953,20 @@ anchor = "x"
         };
         expected.gate.get_mut("hgl-ai").unwrap().tier3_paths =
             Some(github::default_tier3_paths("hgl-ai"));
+        assert!(expected.gate.values().all(|g| !g.gpt_review_waiver));
+        for repo in [
+            "hgl-compiler",
+            "hgl-ai",
+            "hgl_core",
+            "hgraph",
+            "hgl_jetbrains_plugin",
+        ] {
+            expected
+                .gate
+                .entry(repo.into())
+                .or_default()
+                .gpt_review_waiver = true;
+        }
         for spec in &expected.spec_repos {
             expected.gate.get_mut(spec).unwrap().owner_bar = true;
         }

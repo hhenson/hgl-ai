@@ -2,6 +2,7 @@
 # Keep the other repositories' tables and any stricter local policy.
 [github.gate.hgl-ai]
 review_receipt = true
+gpt_review_waiver = true
 checks = ["lint", "test (ubuntu-latest)", "web"]
 hosted = "advisory"
 verdicts = ["macos", "linux"]

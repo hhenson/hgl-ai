@@ -858,6 +858,11 @@ standing Ready while it is retained.
 }
 ```
 
+  For a clean GPT review of GPT work, end `evidence` with one verdict line,
+  `second family: needed` or `second family: not needed (reason)`. Supply a
+  nonempty reason. Only the latter can waive ROLE-11 at this head, and only
+  where `[github.gate.<repo>] gpt_review_waiver = true` (default off).
+
   For a stack delta review, include `review_base` with the full predecessor SHA
   used for the diff. The gate counts a clean delta receipt once that SHA is
   reachable from the current `main`. Full reviews omit `review_base`.
@@ -929,7 +934,7 @@ standing Ready while it is retained.
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
 | `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). `# taskpr REPO ISSUE PR` associates a task with the same-repository open PR on its implementor tree's current branch. With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
-| `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
+| `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number. Sorted `task ISSUE` and `family FAMILY [SEAT MODEL]` lines. With GPT waivers, retain each GPT author seat from trees and stamped Readys (`-` for unknown model). CAS union only. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `train.<repo>` | acting train passes | Console mirror (and legacy migration source) of `landing.<repo>.t`, written under the same landing fence so the `viewer` user's `train.*` watch stays current without letting a superseded holder overwrite it. `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
