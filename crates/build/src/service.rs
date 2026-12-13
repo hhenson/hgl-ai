@@ -244,6 +244,15 @@ pub struct Lane {
 }
 
 impl Lane {
+    #[cfg(target_os = "macos")]
+    pub fn step_mode(&self) -> &'static str {
+        match self.step_pool.as_deref() {
+            None => "serial steps (no memory pool)",
+            Some(pool) if pool.profiles => "distinct step trees verified",
+            Some(_) => "serial steps (cannot distinguish process trees)",
+        }
+    }
+
     pub fn new(
         label: String,
         inbox: Seat,
@@ -1307,6 +1316,7 @@ async fn lane_loop(
     let (sweep_snapshots, mut snapshot_sweeps) = mpsc::channel(1);
     // Heartbeat: gate, takeover (remote), probe, record.
     let hb = {
+        let fence = stop_tx.clone();
         let (bus, lane, settings, mut stop, lost, lease) = (
             bus.clone(),
             lane.clone(),
@@ -1334,11 +1344,18 @@ async fn lane_loop(
                 // A step pool whose last ledger write failed rewrites its record even
                 // while idle, so a peer is not stopped on it (hgl-ai#1530 r23).
                 if let Some(pool) = lane.step_pool.clone() {
-                    match blocking(move || pool.repair()).await {
+                    let checking = pool.clone();
+                    match blocking(move || checking.repair()).await {
                         Ok(()) => {}
                         Err(e) => {
                             tracing::warn!(builder = %lane.label, "repairing the step pool ledger: {e}")
                         }
+                    }
+                    if let Some(reason) = pool.fence.get() {
+                        tracing::error!(builder = %lane.label, "step admission fenced: {reason}");
+                        *lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
+                        let _ = fence.send(true);
+                        break;
                     }
                 }
                 let reachable = lane.reachable();
@@ -4565,7 +4582,8 @@ where
         if let Some(gib) = cfg.builder.step_memory_gib {
             #[cfg(target_os = "macos")]
             let profiles = require_seatbelt
-                && match hgl_ai_cap::procs::macos::probe() {
+                && cfg.builder.image_digest.is_none()
+                && match crate::exec::launch::profiles::probe(cfg.egress.proxy_port.get()) {
                     Ok(()) => true,
                     Err(e) => {
                         tracing::warn!("serial build steps: cannot verify process isolation: {e}");
@@ -4574,9 +4592,16 @@ where
                 };
             #[cfg(not(target_os = "macos"))]
             let profiles = false;
-            let pool =
-                driver::admission::Host::native(profiles, gib, &cfg.builder, lane.runs.dir(), &lane.logs)
-                    .map_err(|e| err(&e))?;
+            let pool = driver::admission::Host::native(
+                profiles,
+                #[cfg(target_os = "macos")]
+                crate::exec::record::Records::new(root.join("records")),
+                gib,
+                &cfg.builder,
+                lane.runs.dir(),
+                &lane.logs,
+            )
+            .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));

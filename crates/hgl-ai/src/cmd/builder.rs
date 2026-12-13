@@ -274,6 +274,23 @@ fn builder_signals(
     Ok((rx, hup_rx))
 }
 
+// Keep the decisions of the incoming and outgoing daemons separate.
+// A report only describes the launchd PID with this exact start token.
+#[cfg(target_os = "macos")]
+pub(crate) fn serving_mode(dir: &std::path::Path, pid: u32) -> Option<String> {
+    let process = hgl_ai_cap::procs::Process::open(pid).ok()?;
+    let token = process.start_token().ok()?;
+    let key = format!("{pid} {token} ");
+    let mode = ["a", "b", "legacy"].into_iter().find_map(|slot| {
+        std::fs::read_to_string(dir.join(format!("builder-steps-{slot}")))
+            .ok()?
+            .strip_prefix(&key)?
+            .strip_suffix('\n')
+            .map(str::to_owned)
+    })?;
+    (process.start_token().ok()? == token).then_some(mode)
+}
+
 pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
     if let Cmd::Handover { dry_run } = args.cmd {
         return handover(ctx, dry_run);
@@ -410,6 +427,24 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                 },
             )
             .await?;
+            #[cfg(target_os = "macos")]
+            if require_seatbelt && let Some(local) = lanes.iter().find(|l| l.label == cfg.host) {
+                use hgl_ai_install::service::Slot;
+                let slot = match launchd_slot {
+                    Some(Slot::A) => "a",
+                    Some(Slot::B) => "b",
+                    None => "legacy",
+                };
+                let pid = std::process::id();
+                let mode = local.step_mode();
+                let path = cfg.data_dir()?.join(format!("builder-steps-{slot}"));
+                if let Err(e) = hgl_ai_cap::procs::Process::open(pid)
+                    .and_then(|p| p.start_token())
+                    .and_then(|token| std::fs::write(path, format!("{pid} {token} {mode}\n")))
+                {
+                    tracing::warn!("cannot report serving step mode: {e}");
+                }
+            }
             // A remote's master takes a direct LAN path when one proves the remote's
             // identity, else Tailscale (hgl-ai#1159, docs/lan-paths.md).
             let router = Arc::new(hgl_ai_build::exec::route::Router::new(

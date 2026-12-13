@@ -507,6 +507,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             run.contains("ctest --test-dir \"$HGL_AI_BUILD_DIR/"),
             "{run}"
         );
+        assert!(run.contains(r#"--parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-1}""#));
         assert_eq!(s.parser, ParserKind::Ctest);
         assert!(
             s.needs()

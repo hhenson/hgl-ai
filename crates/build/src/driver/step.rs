@@ -175,7 +175,11 @@ impl StepContext<'_> {
         let r = exec.run_step(ws, &spec, &log, cancel);
         if r.unreachable {
             st.status = StepStatus::Stopped;
-            st.reason = Some("the remote dropped".into());
+            st.reason = if spec.track_profile {
+                r.error
+            } else {
+                Some("the remote dropped".into())
+            };
             return Completion {
                 summary: st,
                 parsed: Parsed::default(),

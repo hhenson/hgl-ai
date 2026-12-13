@@ -531,8 +531,33 @@ impl Local {
                 registration.set(hgl_ai_cap::container::record_slice(nonce))?;
             }
         }
+        #[cfg(target_os = "macos")]
+        if step.track_profile {
+            let registration = step
+                .slice
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("missing profile reservation"))?;
+            registration.profile(
+                launch
+                    .nonce()
+                    .ok_or_else(|| std::io::Error::other("missing step record"))?,
+                spec.mem_bytes,
+            )?;
+        }
         let cmd = cmd(&mut launch)?;
-        Ok(launch.run(&cmd, spec, log, cancel))
+        let result = launch.run(&cmd, spec, log, cancel);
+        #[cfg(target_os = "macos")]
+        if result.unreachable
+            && let Some(registration) = &step.slice
+        {
+            registration.fence(
+                result
+                    .error
+                    .as_deref()
+                    .unwrap_or("step profile cleanup failed"),
+            );
+        }
+        Ok(result)
     }
 
     fn profiled_step(
@@ -583,9 +608,7 @@ impl Local {
         let command = |launch: &mut super::launch::Launch| {
             #[cfg(target_os = "macos")]
             if step.track_profile {
-                // Same literal metadata-only rule as the log. The marker
-                // does not exist and grants no access to file contents.
-                run.stdio_file(Path::new(launch.track_profile()?))?;
+                launch.track_profile(&mut run)?;
             }
             let mut cmd = run.command("/usr/bin/env")?;
             step_environment(&mut cmd, step, &run.env, launch.nonce())?;

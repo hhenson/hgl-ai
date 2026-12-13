@@ -191,7 +191,7 @@ pub struct StepRun {
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
     pub stopped: bool,
-    /// The connection dropped during the step: not a build failure.
+    /// The connection dropped or step supervision failed. The lane must recover.
     pub unreachable: bool,
     /// It could not start.
     pub error: Option<String>,

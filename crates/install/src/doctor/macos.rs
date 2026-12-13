@@ -289,6 +289,13 @@ fn role_check(
         cmd = cmd.args(["--config", &path]);
     }
     cmd = cmd.args(["seatbelt-probe", role, &console.to_string()]);
+    if role == "builder-step"
+        && let Some(pid) = job
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("pid = ")?.parse::<u32>().ok())
+    {
+        cmd = cmd.args(["--builder-pid", &pid.to_string()]);
+    }
     // Steps get the running job's effective PATH, which only `launchctl print` of the
     // loaded job shows: its `environment`, else launchd's `default environment`. Not
     // the plist on disk, which may differ, nor sudo's or doctor's own PATH. Filter
@@ -326,6 +333,7 @@ fn role_check(
             "builder-step",
             Some(
                 "distinct step trees verified"
+                | "serving step mode unavailable"
                 | "serial steps (no memory pool)"
                 | "serial steps (cannot distinguish process trees)",
             ),
@@ -392,7 +400,7 @@ fn role_check(
     };
     if let Some(detail) = trees {
         check.detail.push_str(&format!("; {detail}"));
-        if detail.starts_with("serial") && check.level == Level::Ok {
+        if detail != "distinct step trees verified" && check.level == Level::Ok {
             check.level = Level::Warn;
             check.fix = Some(
                 "check builder.step_memory_gib and the builder account's process visibility".into(),
@@ -801,7 +809,7 @@ mod tests {
     fn builder_probe_uses_the_loaded_job_path_and_reports_missing_node() {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::MacOs);
-        let job = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
+        let job = "pid = 42\nprogram = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
                    default environment = {\nPATH => /usr/bin:/bin\n}\n\
                    environment = {\nPATHEXT => x\nPATH => /opt/homebrew/bin:/usr/bin\n}";
         let verified = "Seatbelt builder-step verified";
@@ -815,6 +823,10 @@ mod tests {
                 format!(
                     "{verified}\nnode canary passed\nserial steps (cannot distinguish process trees)"
                 ),
+                Level::Warn,
+            ),
+            (
+                format!("{verified}\nnode canary passed\nserving step mode unavailable"),
                 Level::Warn,
             ),
             (
@@ -841,6 +853,8 @@ mod tests {
                         "seatbelt-probe",
                         "builder-step",
                         "501",
+                        "--builder-pid",
+                        "42",
                         "--step-path",
                         "/opt/homebrew/bin:/usr/bin",
                     ] => Output::success(out.clone()),
@@ -1382,7 +1396,7 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                             ("seat", []) | ("fetch", ["--step-path", "/usr/bin"]) => {
                                 format!("Seatbelt {role} verified")
                             }
-                            ("builder-step", ["--step-path", "/usr/bin"]) => {
+                            ("builder-step", ["--builder-pid", "41", "--step-path", "/usr/bin"]) => {
                                 format!("Seatbelt {role} verified\nnode canary passed")
                             }
                             _ => String::new(),

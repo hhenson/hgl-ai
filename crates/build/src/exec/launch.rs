@@ -26,6 +26,9 @@ use hgl_ai_cap::{CapCommand, CapSpec, Method};
 use super::record::{Container, Held, Record, Records};
 use super::{Cancel, StepRun};
 
+#[cfg(target_os = "macos")]
+pub(crate) mod profiles;
+
 /// How long a recorded command's leftovers have between TERM and KILL.
 const GRACE: Duration = Duration::from_secs(5);
 
@@ -176,6 +179,13 @@ impl Launcher {
                         s.unproven.push(Some(record.roots.clone()));
                     }
                 }
+                #[cfg(target_os = "macos")]
+                Container::Profile { sid, leader, .. } => {
+                    let tree = hgl_ai_cap::procs::macos::StepTree::new(&record.nonce)?;
+                    s.killed += tree.recover(Some((*sid, *leader)))?;
+                    s.proven += 1;
+                    dead.remove()?;
+                }
                 Container::Session { sid, leader } => {
                     if let Some(sid) = sid {
                         let session = container::Session {
@@ -200,6 +210,8 @@ fn cgroup_of(c: &Container) -> (&str, Option<&str>) {
     match c {
         Container::Slice { name } => (name, None),
         Container::Scope { unit, slice } => (slice, Some(unit)),
+        #[cfg(target_os = "macos")]
+        Container::Profile { .. } => ("", None),
         Container::Session { .. } => ("", None),
     }
 }
@@ -231,12 +243,15 @@ fn copy(cmd: &Command) -> Command {
 
 impl Launch {
     #[cfg(target_os = "macos")]
-    pub fn track_profile(&mut self) -> io::Result<&str> {
+    pub fn track_profile(&mut self, run: &mut hgl_ai_seatbelt::Launch) -> io::Result<()> {
         let Some((held, Method::Rlimit)) = &self.recorded else {
             return Err(io::Error::other("step profile requires a recorded session"));
         };
         let tree = hgl_ai_cap::procs::macos::StepTree::new(&held.record().nonce)?;
-        Ok(self.tree.insert(tree).marker())
+        // A literal metadata-only rule, like the log, on a nonexistent name.
+        run.stdio_file(Path::new(tree.marker()))?;
+        self.tree = Some(tree);
+        Ok(())
     }
 
     pub fn limit_slice(&mut self, spec: &CapSpec) -> io::Result<()> {
@@ -404,7 +419,11 @@ impl Launch {
         mut r: StepRun,
     ) -> StepRun {
         let started = Instant::now();
-        let before = children_cpu();
+        #[cfg(target_os = "macos")]
+        let profiled = self.tree.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let profiled = false;
+        let before = (!profiled).then(children_cpu);
         let child = match self.spawn(cmd, spec, stdout, stderr) {
             Ok(c) => c,
             Err(e) => {
@@ -423,7 +442,18 @@ impl Launch {
         };
         let stopper = child.stopper();
         let _hook = cancel.hook(move || stopper.stop());
-        match child.wait() {
+        #[cfg(target_os = "macos")]
+        let waited = if profiled {
+            child.wait_profile().map(|(o, cpu)| {
+                r.cpu = Some(cpu);
+                o
+            })
+        } else {
+            child.wait()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let waited = child.wait();
+        match waited {
             Ok(o) => {
                 r.exit = Some(o.status);
                 let (memory, peak) = o.step_memory(self.slice.as_ref(), spec.mem_bytes);
@@ -441,10 +471,20 @@ impl Launch {
                     r.error = Some(o.report(&spec).join("; "));
                 }
             }
+            Err(e) if profiled => {
+                // No proof. Leave the durable charge for takeover and
+                // stop this build as an infrastructure failure.
+                self.recorded.take();
+                r.unreachable = true;
+                r.error = Some(format!("builder step profile fenced: {e}"));
+                tracing::error!("builder step profile fenced: {e}");
+            }
             Err(e) => r.error = Some(format!("waiting for the step: {e}")),
         }
         self.ended();
-        r.cpu = Some(children_cpu().saturating_sub(before));
+        if let Some(before) = before {
+            r.cpu = Some(children_cpu().saturating_sub(before));
+        }
         r.wall = started.elapsed();
         r
     }
@@ -527,6 +567,8 @@ impl Launch {
                     Container::Scope { unit, slice } => {
                         cap.container_scope(unit.clone(), slice.clone())
                     }
+                    #[cfg(target_os = "macos")]
+                    Container::Profile { .. } => cap.container_session(),
                     Container::Session { .. } => cap.container_session(),
                 }
             }
@@ -570,6 +612,14 @@ impl Launch {
             // leader's start token the session could not be proven at a takeover (macOS
             // shows no nonce): the gate is not released (hgl-ai#778 r3 7180 F1).
             Some((held, _)) => leader_token(pid).and_then(|token| {
+                #[cfg(target_os = "macos")]
+                if self.tree.is_some() {
+                    return held.set_container(Container::Profile {
+                        sid: pid,
+                        leader: token,
+                        cap_bytes: spec.mem_bytes,
+                    });
+                }
                 held.set_container(Container::Session {
                     sid: Some(pid),
                     leader: Some(token),
@@ -621,6 +671,8 @@ impl Launch {
                     Ok(())
                 }
             }
+            #[cfg(target_os = "macos")]
+            (Container::Profile { .. }, None) => held.remove(),
             (Container::Session { sid, leader }, None) => {
                 if let Some(sid) = sid {
                     let session = container::Session {
@@ -646,6 +698,9 @@ impl Drop for Launch {
         }
         // A launch that never started (an error before its spawn) leaves no record.
         if let Some((held, _)) = self.recorded.take()
+            // An unwind after releasing a profile gate leaves the record
+            // in place, just like daemon death.
+            && !held.record().container.is_profile()
             && let Err(e) = held.remove()
         {
             tracing::warn!("removing an unused record: {e}");

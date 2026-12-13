@@ -864,13 +864,13 @@ fn profiled_steps_overlap_without_slices_and_keep_their_caps() {
     let release = Gate::new();
     let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
         assert!(spec.track_profile && !spec.limit_slice);
-        if spec.name == "first" {
+        if spec.name != "third" {
             for key in [
                 "CARGO_BUILD_JOBS",
                 "RUST_TEST_THREADS",
                 "CMAKE_BUILD_PARALLEL_LEVEL",
             ] {
-                assert!(spec.env.contains(&(key.into(), "4".into())));
+                assert!(spec.env.contains(&(key.into(), "6".into())));
             }
         }
         if spec.name != "third" {

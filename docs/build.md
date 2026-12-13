@@ -556,7 +556,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     until its subtree is empty. A pooled macOS daemon with `--require-seatbelt`
     first checks that two live profiles expose distinct process trees and
     readable RSS. Without this capability the lane stays serial. `doctor`
-    runs the same probe as the builder account.
+    reads the running daemon's startup decision by PID and start token.
+    Serial sessions retain a fixed CPU share. If an estimated step's limit
+    exceeds the serial pool and one job fits, it runs alone with its limit
+    lowered to the pool size.
 
     Each macOS step gets a unique metadata-only rule on a nonexistent name.
     The watchdog checks the inherited profile against that name and a control,
@@ -564,9 +567,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     This includes workers that changed session or cleared their environment.
     The ledger holds the full step cap until the leader exits and a complete
     sweep finds no live worker, including after cancellation or a limit.
-    A failed sweep keeps the charge. Crash recovery still follows BUILD-19.
+    Before opening the launch gate the daemon records the nonce, leader
+    identity and cap. Admission checks every such record against live
+    reservations under the pool gate. Persistent census or RSS failure
+    stops the step and fences the lane. Restart for BUILD-19 takeover,
+    which signals the recorded gate and workers and requires a complete
+    empty sweep before it removes the record.
     Cargo, CMake and test jobs share idle cores from Darwin host CPU tick
-    deltas across ready groups, bounded by the job estimate and step budget.
+    deltas across ready groups that fit in memory, bounded by the job
+    estimate and step budget. Grants stay charged until release.
+    Step CPU time comes from wait4 on its leader and includes the children
+    the leader waited for.
     Local CLI, container and SSH builds also run sequentially.
     At dispatch Linux shares idle cores measured from host CPU counters
     over at least two seconds among ready groups, reserving assigned jobs.

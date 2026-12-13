@@ -304,6 +304,13 @@ mod imp {
         (bsd.pbi_pid == pid).then(|| proc(&bsd, 0))
     }
 
+    // A zombie has no task and may no longer answer the generation query.
+    pub(super) fn zombie_birth(pid: u32) -> Option<(u64, u64)> {
+        let b: libc::proc_bsdinfo = pidinfo(pid as c_int, libc::PROC_PIDTBSDINFO, 1)?;
+        (b.pbi_pid == pid && b.pbi_status == libc::SZOMB)
+            .then_some((b.pbi_start_tvsec, b.pbi_start_tvusec))
+    }
+
     fn proc(bsd: &libc::proc_bsdinfo, rss: u64) -> Proc {
         let zombie = bsd.pbi_status == libc::SZOMB;
         Proc {

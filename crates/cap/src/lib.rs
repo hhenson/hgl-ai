@@ -1000,7 +1000,9 @@ impl Drop for CapChild {
                 let _ = self.child.kill();
             }
             let _ = self.child.wait();
-            tree.drain(0, Duration::ZERO);
+            if let Err(e) = tree.recover(None) {
+                eprintln!("builder profile cleanup failed: {e}");
+            }
         }
     }
 }
@@ -1013,47 +1015,131 @@ impl CapChild {
         self.step_tree = Some(tree);
     }
 
-    fn resident(&self) -> (u64, u64) {
+    /// Reap just this step, including the children it waited for. The
+    /// daemon-wide RUSAGE_CHILDREN would count concurrently reaped peers.
+    #[cfg(target_os = "macos")]
+    pub fn wait_profile(self) -> io::Result<(CapOutcome, Duration)> {
+        let started = self.started;
+        let time = self.spec.time;
+        self.supervise_profile(|now| time.is_some_and(|t| now - started >= t))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn supervise_profile(
+        mut self,
+        mut expired: impl FnMut(Instant) -> bool,
+    ) -> io::Result<(CapOutcome, Duration)> {
+        let tree = self.step_tree.as_ref().expect("profiled step");
         let pid = self.id();
-        #[cfg(target_os = "macos")]
-        if let Some(tree) = &self.step_tree {
-            let sample = tree.sample(pid);
-            let leader = procs::get(pid).map_or(0, |p| p.rss);
-            return (
-                sample.members.len() as u64 + 1,
-                sample.rss.saturating_add(leader),
-            );
-        }
-        let (members, rss) = tree_rss(pid);
-        (members.len() as u64, rss)
-    }
-
-    fn signal(&self, cg: Option<&Path>, sig: i32, spare: Option<u32>) {
-        #[cfg(target_os = "macos")]
-        if let Some(tree) = &self.step_tree {
-            // The leader is still our unreaped child. All other signals use
-            // audit tokens, including when a worker switched sessions.
-            send(self.id(), sig);
-            tree.sample(self.id()).signal(sig);
-            return;
-        }
-        signal_tree(self.id(), cg, sig, spare, self.pgid);
-    }
-
-    fn drain_children(&mut self, killed: bool) {
-        #[cfg(target_os = "macos")]
-        if let Some(tree) = &self.step_tree {
-            let grace = if killed {
-                Duration::ZERO
+        // Keep the leader unreaped until the last complete census. The
+        // same watchdog covers normal execution and cleanup of leftovers.
+        let mut out = CapOutcome {
+            status: 0,
+            command_status: 0,
+            method: self.method,
+            memory_limit: false,
+            time_limit: false,
+            stopped: false,
+            killed: false,
+            oom_kills: 0,
+            local_oom: false,
+            peak_bytes: None,
+            started: true,
+            forwarded: false,
+        };
+        let mut term = None;
+        let mut kill = None;
+        let mut incomplete = 0;
+        let mut next = Instant::now();
+        loop {
+            let exited = exited_unreaped(pid)?;
+            let now = Instant::now();
+            if !exited
+                && term.is_none()
+                && kill.is_none()
+                && now < next
+                && !self.stop.load(Ordering::SeqCst)
+                && !expired(now)
+            {
+                std::thread::sleep(POLL);
+                continue;
+            }
+            let mut sample = tree.sample(pid);
+            if !exited {
+                sample.add_rss(procs::get(pid).map(|p| p.rss));
+            }
+            if sample.rss > 0 {
+                out.peak_bytes = out.peak_bytes.max(Some(sample.rss));
+            }
+            if sample.complete {
+                incomplete = 0;
+                next = now + SAMPLE;
             } else {
-                self.spec.kill_after
-            };
-            tree.drain(self.id(), grace);
-            self.step_tree = None;
-            return;
+                // Retry a fork/exit race on the next poll. Never keep
+                // running indefinitely on a lower bound.
+                next = now;
+                incomplete += 1;
+                if incomplete >= 8 {
+                    return Err(io::Error::other("incomplete step process or RSS census"));
+                }
+            }
+            let now = Instant::now();
+            if !out.memory_limit && !out.stopped && !out.time_limit {
+                if self.stop.load(Ordering::SeqCst) {
+                    out.stopped = true;
+                } else if expired(now) {
+                    out.time_limit = true;
+                } else if sample.rss > self.spec.mem_bytes {
+                    out.memory_limit = true;
+                    out.oom_kills = sample.members.len() as u64 + u64::from(!exited);
+                }
+            }
+            if exited && sample.complete && sample.members.is_empty() {
+                break;
+            }
+            if exited || out.stopped || out.time_limit || out.memory_limit {
+                let since = *term.get_or_insert(now);
+                let sig = if sample.rss > self.spec.mem_bytes
+                    || now.duration_since(since) >= self.spec.kill_after
+                    || kill.is_some()
+                {
+                    let start = *kill.get_or_insert(now);
+                    if now.duration_since(start) >= Duration::from_secs(5) {
+                        return Err(io::Error::other("step profile did not drain after KILL"));
+                    }
+                    out.killed = out.stopped || out.time_limit;
+                    libc::SIGKILL
+                } else {
+                    libc::SIGTERM
+                };
+                if !exited {
+                    send(pid, sig);
+                }
+                sample.signal(sig);
+            }
+            std::thread::sleep(POLL);
         }
-        let _ = killed;
-        drain_session(self.id(), self.spec.kill_after);
+        self.step_tree = None;
+        let mut status = 0;
+        // SAFETY: wait4 writes only to these two outputs. This unreaped
+        // child belongs to us and no other waiter holds it.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        loop {
+            if unsafe { libc::wait4(pid as i32, &mut status, 0, &mut usage) } == pid as i32 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        let duration = |t: libc::timeval| {
+            Duration::from_secs(t.tv_sec.max(0) as u64)
+                + Duration::from_micros(t.tv_usec.max(0) as u64)
+        };
+        out.command_status = status_code(ExitStatus::from_raw(status));
+        out.status = final_status(&out);
+        Ok((out, duration(usage.ru_utime) + duration(usage.ru_stime)))
     }
 
     pub fn id(&self) -> u32 {
@@ -1127,6 +1213,10 @@ impl CapChild {
         signals: Option<&AtomicU32>,
         mut expired: impl FnMut(Instant) -> bool,
     ) -> io::Result<CapOutcome> {
+        #[cfg(target_os = "macos")]
+        if self.step_tree.is_some() {
+            return self.supervise_profile(expired).map(|(out, _)| out);
+        }
         let me = self.child.id();
         let mut phase = Phase::Running;
         let mut time_limit = false;
@@ -1145,7 +1235,7 @@ impl CapChild {
                 // and every process in the session is this command's (docs/build.md
                 // BUILD-19, hgl-ai#778 r3 7180 F1).
                 if exited_unreaped(me)? {
-                    self.drain_children(matches!(phase, Phase::Kill(_)));
+                    drain_session(me, self.spec.kill_after);
                     break self.child.wait()?;
                 }
             } else if let Some(status) = self.child.try_wait()? {
@@ -1161,7 +1251,7 @@ impl CapChild {
             if let Some(flags) = signals {
                 for sig in take_signals(flags) {
                     forwarded = true;
-                    self.signal(scope_cg.as_deref(), sig, None);
+                    signal_tree(me, scope_cg.as_deref(), sig, None, self.pgid);
                 }
             }
             match phase {
@@ -1172,12 +1262,12 @@ impl CapChild {
                         time_limit = over_time;
                         stopped = !over_time;
                         phase = term_phase(
-                            || self.signal(scope_cg.as_deref(), libc::SIGTERM, None),
+                            || signal_tree(me, scope_cg.as_deref(), libc::SIGTERM, None, self.pgid),
                             Instant::now,
                         );
                     } else if self.method == Method::Rlimit && now >= next_sample {
                         next_sample = now + SAMPLE;
-                        let (members, rss) = self.resident();
+                        let (members, rss) = tree_rss(me);
                         if rss > 0 {
                             peak = Some(peak.unwrap_or(0).max(rss));
                         }
@@ -1185,7 +1275,7 @@ impl CapChild {
                             // Like the kernel at a cgroup limit: KILL, no grace. The Kill
                             // phase repeats it until the tree is gone.
                             memory_limit = true;
-                            watchdog_kills = members;
+                            watchdog_kills = members.len() as u64;
                             phase = Phase::Kill(now);
                         }
                     }
@@ -1202,7 +1292,7 @@ impl CapChild {
                 let spare = (self.method == Method::Scope
                     && now.duration_since(since) < SHELL_GRACE)
                     .then_some(me);
-                self.signal(scope_cg.as_deref(), libc::SIGKILL, spare);
+                signal_tree(me, scope_cg.as_deref(), libc::SIGKILL, spare, self.pgid);
             }
             std::thread::sleep(POLL);
         };

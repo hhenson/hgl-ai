@@ -283,7 +283,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "source:doctest"]
 
 [[step]]
 name = "macos-runtime-plain-test"
-run = 'export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && ctest --test-dir "$HGL_AI_BUILD_DIR/cpp-macos-plain" --output-on-failure'
+run = 'export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && ctest --test-dir "$HGL_AI_BUILD_DIR/cpp-macos-plain" --output-on-failure --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-1}"'
 platforms = ["macos"]
 cargo_group = "cpp-plain"
 parallel_safe = true
@@ -319,7 +319,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "source:doctest"]
 
 [[step]]
 name = "macos-runtime-sanitize-test"
-run = 'export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && ctest --test-dir "$HGL_AI_BUILD_DIR/cpp-macos-sanitize" --output-on-failure'
+run = 'export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && ctest --test-dir "$HGL_AI_BUILD_DIR/cpp-macos-sanitize" --output-on-failure --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-1}"'
 platforms = ["macos"]
 address_limit = false
 cargo_group = "cpp-sanitize"
