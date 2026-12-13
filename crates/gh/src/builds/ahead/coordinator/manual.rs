@@ -1,5 +1,5 @@
-//! Manual gates borrow the coordinator's projection under its lease. Only
-//! heads outside the queue may ask for work, independently on actual main.
+//! Manual gates borrow the coordinator's projection under its lease. Heads
+//! outside the active queue may ask for work independently on actual main.
 use super::*;
 
 impl Snapshot {
@@ -165,6 +165,10 @@ impl Replacement<'_> {
             return Ok(report);
         }
         for pos in report.positions.iter_mut().filter(|p| !p.skip) {
+            // The first clean candidate has a saved position before dispatch
+            // starts. A lone survivor of an active queue stays coordinator-owned.
+            let manual =
+                pos.base == main && (!saved.active || outside.iter().any(|(pr, _)| *pr == pos.pr));
             let trees = pos.trees();
             for name in &self.names {
                 let want = pos.want(repo, name, self.recipe);
@@ -173,7 +177,7 @@ impl Replacement<'_> {
                 {
                     VerdictState::Building(id.into())
                 } else {
-                    let requests = if outside.iter().any(|(pr, _)| *pr == pos.pr) {
+                    let requests = if manual {
                         Requests::Manual(self.builds, self.lock, &pos.tree)
                     } else {
                         Requests::InspectAhead

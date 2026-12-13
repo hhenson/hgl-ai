@@ -780,6 +780,95 @@ async fn a_manual_gate_reuses_a_pass_but_rechecks_a_changed_tree() {
 }
 
 #[tokio::test]
+async fn manual_gate_dispatches_a_lone_candidate_but_leaves_an_active_survivor_to_the_queue() {
+    let t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let lone = t.snapshot().await;
+    assert_eq!(lone["active"], false);
+    assert!(t.jobs().await.is_empty());
+
+    let report = t.ask("7").await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    let first = &jobs[0];
+    assert_eq!(first.base.as_ref(), Some(&t.main));
+    assert!(!first.at_ready && first.train_base.is_empty());
+    assert!(
+        matches!(&report.positions[0].states[0].1, VerdictState::Building(id) if id.contains(&first.id))
+    );
+    let repeat = t.ask(&format!("7@{}", t.r.head)).await;
+    assert!(
+        matches!(&repeat.positions[0].states[0].1, VerdictState::Building(id) if id == &first.id)
+    );
+    assert_eq!(t.jobs().await.len(), 1);
+    assert_eq!(t.snapshot().await, lone);
+    assert!(t.r.b.state_get("gate.ahead.demo").await.unwrap().is_none());
+
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Findings).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let survivor = t.snapshot().await;
+    assert_eq!(survivor["active"], true);
+    assert_eq!(survivor["targets"], json!([{"pr":8,"expected":t.b}]));
+    let jobs = t.jobs().await;
+    let last = jobs.last().unwrap();
+    assert_eq!(last.base.as_ref(), Some(&t.main));
+    runs::cancel_queued(&t.r.b, &last.id).await.unwrap();
+    let report = t.ask("8").await;
+    assert!(matches!(
+        report.positions[0].states[0].1,
+        VerdictState::Missing(_)
+    ));
+    assert_eq!(t.jobs().await.len(), jobs.len());
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn manual_gate_reuses_then_replaces_an_expired_ready_build_for_a_lone_candidate() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let builds = crate::builds::GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
+    crate::builds::verdict_state(
+        Some(bus),
+        Some(&builds),
+        "demo",
+        7,
+        t.r.name,
+        &t.r.head,
+        &t.main,
+    )
+    .await
+    .unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let first = &t.jobs().await[0];
+    let live = t.ask("7").await;
+    assert!(
+        matches!(&live.positions[0].states[0].1, VerdictState::Building(id) if id == &first.id)
+    );
+    let mut run = t.run(first).await;
+    run.status = BuildStatus::Running;
+    runs::run_put(bus, &run).await.unwrap();
+    runs::verdict_put(bus, first, &run, Some("20000101T000000Z".into()))
+        .await
+        .unwrap();
+    let retry = t.ask("7").await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].base.as_ref(), Some(&t.main));
+    assert!(
+        matches!(&retry.positions[0].states[0].1, VerdictState::Building(id) if id.contains(&jobs[1].id))
+    );
+    assert!(bus.state_get("gate.ahead.demo").await.unwrap().is_none());
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
     let t = Rig::start(false).await;
     t.review(7, &t.r.head, Verdict::Clean).await;

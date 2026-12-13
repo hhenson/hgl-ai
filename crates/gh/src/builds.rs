@@ -137,7 +137,7 @@ pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
     Ahead(&'a GateBuilds, &'a LandLock),
-    /// Main-only request outside the coordinator's queue. Never take over an ahead job.
+    /// Main-only request outside the active queue. Never take over an ahead job.
     Manual(&'a GateBuilds, &'a LandLock, &'a str),
     /// Read-only ahead poll. An unfinished dispatch needs the writer back.
     InspectAhead,
@@ -1180,7 +1180,7 @@ async fn resolve(
             || run.as_ref().is_some_and(|r| r.status.is_final())
             || !dispatch
                 .as_ref()
-                .is_some_and(|d| d.asked_ahead || d.ahead_priority || d.at_ready)
+                .is_some_and(|d| d.asked_ahead || d.ahead_priority)
     });
     let memory = builds.and_then(|b| b.asked(w));
     let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
@@ -1297,6 +1297,10 @@ async fn resolve(
                 "{id} is queued again with builder {label}, which takes no jobs"
             ));
         } else if let Some(d) = dispatch.as_ref() {
+            // A manual gate can retry a lost Ready job above, but must leave
+            // a live Ready dispatch at its original priority.
+            let builds =
+                builds.filter(|_| !d.at_ready || !matches!(requests, Requests::Manual(..)));
             // A landing never waits behind a build asked at Ready (hgl-ai#1741): one not yet
             // started is cancelled and asked again as the landing's, ahead of them in the
             // builder's queue. One that has started is waited for as it is.

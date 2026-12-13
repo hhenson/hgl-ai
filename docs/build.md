@@ -755,6 +755,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     among unblocked PRs. Ancestors precede descendants. For shared unlanded
     history, projection and landing break cycles by fewest open tips contained,
     then lowest PR number. Projection starts with two PRs and keeps a lone survivor.
+    Before the queue activates, a manual gate can request missing or lost builds
+    for the first clean PR on current `main`.
     The coordinator follows live queued and running jobs across builders.
     A changed base can reuse a job for the same PR, tree, verdict and recipe.
     Different PRs can share an exact head, base, platform and recipe. Lost or
