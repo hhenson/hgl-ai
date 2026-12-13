@@ -358,9 +358,9 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     // another install's: replacing its mark would let a user change land before that
     // install provisions (hgl-ai#1624). Checked under the locks before anything is
     // installed, nats-server included.
-    let registry = Registry::load(sys, &data_dir)?;
-    rotation::require_finished(&registry)?;
-    if let Some(active) = registry.installing.as_deref()
+    let mut reg = Registry::load(sys, &data_dir)?;
+    rotation::require_finished(&reg)?;
+    if let Some(active) = reg.installing.as_deref()
         && o.take_over_handoff.as_deref() != Some(active)
     {
         return Err(other(format!(
@@ -417,7 +417,6 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
             ))
         }
         HubAuth::Users => {
-            let mut reg = Registry::load(sys, &data_dir)?;
             let cdir = env.config_dir();
             let admin = format!("{}-admin", cfg.host);
             creds.admin = Some(ensure_user(
