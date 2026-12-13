@@ -125,7 +125,7 @@ pub(crate) async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Ledger> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 pub(crate) async fn record(
     bus: &Bus,
     repo: &str,
