@@ -583,6 +583,28 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
             .ends_with(".cancel.part")
     }));
 
+    // Cancel only after the SSH stand-in starts, before it reads the payload.
+    let event = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    std::fs::write(
+        w.state.join("no-ack"),
+        event.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    let cancel = Cancel::default();
+    let stopped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            event.accept().unwrap();
+            cancel.cancel();
+        });
+        ex.run_step(
+            &ws,
+            &step("unit", "exit 0", Duration::from_secs(90)),
+            &w.root.join("before-payload.log"),
+            &cancel,
+        )
+    });
+    assert!(stopped.stopped && stopped.exit.is_none(), "{stopped:?}");
+
     std::fs::write(w.state.join("no-ack"), "").unwrap();
     let result = ex.run_step(
         &ws,

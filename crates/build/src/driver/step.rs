@@ -1,7 +1,6 @@
 //! Preparation, execution and parsing of an individual recipe step.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::RwLock;
 use std::time::Instant;
 
 use super::{Options, read_log};
@@ -16,7 +15,6 @@ pub(super) struct StepContext<'a> {
     pub ws: &'a Workspace,
     /// Captured before the first step, even if a command later moves HEAD.
     pub tree: Option<String>,
-    pub checkout: RwLock<()>,
     pub build_stop: &'a Cancel,
     pub recipe: &'a Recipe,
     pub opts: &'a Options,
@@ -176,7 +174,7 @@ impl StepContext<'_> {
     }
 
     /// Verification is an ordinary capped, cancellable execution in the same
-    /// checkout. Charge both checks and the retry to one attempt's deadline.
+    /// checkout. Charge the check and retry to one attempt's deadline.
     fn verify_retry(
         &self,
         spec: &StepSpec,
@@ -229,25 +227,12 @@ impl StepContext<'_> {
     ) -> Completion {
         let cancel = &cancel.for_worker(self.build_stop);
         let mut versions = BTreeSet::new();
-        // First attempts run together. Release the shared guard before trying
-        // to take the exclusive one, including when multiple siblings fail.
-        let run = {
-            let _shared = self.checkout.read().unwrap_or_else(|e| e.into_inner());
-            self.exec.run_step(self.ws, &spec, &self.log(step), cancel)
-        };
+        let run = self.exec.run_step(self.ws, &spec, &self.log(step), cancel);
         let mut first = self.finish(step, &spec, st.clone(), cancel, &mut versions, run);
         if first.summary.status != StepStatus::Fail
             || first.summary.limit.is_some()
             || cancel.is_cancelled()
         {
-            return first;
-        }
-        // No sibling can edit and restore tracked files between the checks.
-        let exclusive = self
-            .tree
-            .as_ref()
-            .map(|_| self.checkout.write().unwrap_or_else(|e| e.into_inner()));
-        if cancel.is_cancelled() {
             return first;
         }
         let started = Instant::now();
@@ -293,13 +278,6 @@ impl StepContext<'_> {
             }
             return first;
         }
-        let verified =
-            if run.exit == Some(0) && run.limit.is_none() && !run.stopped && run.error.is_none() {
-                self.verify_retry(&spec, cancel, started)
-            } else {
-                Ok(())
-            };
-        drop(exclusive);
         let failed = first.summary;
         let mut retry = st;
         retry.first_attempt = Some(Box::new(FailedAttempt {
@@ -312,9 +290,6 @@ impl StepContext<'_> {
             artifacts: failed.artifacts,
         }));
         let mut done = self.finish(step, &retry_spec, retry, cancel, &mut versions, run);
-        if let Err(check) = verified {
-            done.verification_failed(check);
-        }
         let result = &mut done.summary;
         result.flaky = result.status == StepStatus::Pass;
         result.wall_ms = result.wall_ms.saturating_add(failed.wall_ms);

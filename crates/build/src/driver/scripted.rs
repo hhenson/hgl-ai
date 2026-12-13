@@ -535,65 +535,6 @@ fn passes_limits_stops_and_cancellation_do_not_retry() {
 }
 
 #[test]
-fn only_the_retry_excludes_parallel_checkout_writers() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let mut build = Build::new(&[("unit", &[])]);
-    build.opts.gate = true;
-    let (running, release) = (Gate::new(), Gate::new());
-    let first = AtomicBool::new(true);
-    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
-        running.open();
-        release.wait();
-        if first.swap(false, Ordering::SeqCst) {
-            StepRun {
-                exit: Some(1),
-                ..Default::default()
-            }
-        } else {
-            pass()
-        }
-    });
-    let cancel = Cancel::default();
-    let ctx = super::step::StepContext {
-        exec: &exec,
-        ws: &Workspace {
-            src: "src".into(),
-            build: "build".into(),
-            tmp: "scratch".into(),
-            job: None,
-            clone: None,
-            base_sha: None,
-            slot: false,
-        },
-        tree: Some("c".repeat(40)),
-        checkout: Default::default(),
-        build_stop: &cancel,
-        recipe: &build.recipe,
-        opts: &build.opts,
-        build_env: vec![],
-        mirrors: Default::default(),
-        changed: Default::default(),
-        cargo_root: "cargo".into(),
-        scratch_root: "scratch".into(),
-    };
-    let step = &build.recipe.steps[0];
-    let spec = ctx.prepare(0, step).unwrap();
-    let st = hgl_ai_proto::build::StepSummary::new("unit", StepStatus::Running);
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(|| ctx.execute(step, spec, st, &Cancel::default()));
-        running.wait();
-        let shared = ctx.checkout.try_read().is_ok();
-        let guarded = ctx.checkout.try_write().is_err();
-        release.open();
-        running.wait();
-        let exclusive = ctx.checkout.try_read().is_err();
-        release.open();
-        assert!(worker.join().unwrap().summary.flaky);
-        assert!(shared && guarded && exclusive);
-    });
-}
-
-#[test]
 fn build_stop_before_forwarding_prevents_retry_launch() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};

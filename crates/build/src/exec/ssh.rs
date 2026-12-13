@@ -3021,8 +3021,12 @@ impl Executor for Ssh {
         let startup_missing = startup_timed_out || waiting_for_bootstrap(ack.as_deref());
         if startup_missing {
             r.stopped = stop.load(Ordering::SeqCst);
-            if startup_timed_out {
-                r.exit = Some(if r.stopped { 143 } else { 124 });
+            if r.stopped {
+                // Only the transport started. No recipe exit means the
+                // driver restores the original failure log on a retry.
+                r.exit = None;
+            } else if startup_timed_out {
+                r.exit = Some(124);
             }
             let why = if r.stopped {
                 "stopped before Windows PowerShell acknowledged its script".into()

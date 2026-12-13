@@ -669,7 +669,6 @@ fn drive_at_width<const WIDTH: usize>(
         exec,
         ws,
         tree: s.tree.clone(),
-        checkout: Default::default(),
         build_stop: cancel,
         recipe,
         opts,
