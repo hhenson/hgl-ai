@@ -726,6 +726,9 @@ async fn an_interrupted_reassignment_in_a_retained_tree_runs_again() {
     assert_eq!(h.bus.events(a3), [Ev::Nak(nak_delay)]);
     assert_eq!(h.bus.events(sb4), [Ev::Nak(nak_delay)]);
 
+    // Wait for both independent NAK timers to re-queue so restart replays one grouped turn.
+    h.bus.wait_until(|| h.bus.queued("w1") == 2).await;
+
     // Restart: the redelivered assignment and sendback both complete without dropping a3.
     let (tx, j) = h.start(&["w1"]);
     h.bus
@@ -800,6 +803,138 @@ async fn a_replayed_end_leaves_a_completed_reassignment_in_a_retained_tree_alone
     );
     assert_eq!(
         h.bus.trees()["build-1.w1.demo-896"].assign_done_seq,
+        Some(a3)
+    );
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+}
+
+/// hgl-ai#1895 (r5 P2): after an interrupted grouped reassignment (`assign 3` + `sendback 4`)
+/// in a retained tree, if `sendback 4` starts alone on restart while `assign 3` arrives while
+/// that turn is running, `assign 3` must be deferred and complete after `sendback 4` finishes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_reassignment_in_a_retained_tree_runs_after_a_solo_followup() {
+    use tokio::io::AsyncReadExt;
+
+    let mut h = harness();
+    let nak_delay = Duration::from_millis(50);
+    h.opts.nak_delay = nak_delay;
+    h.opts.hub_retry = Duration::from_millis(60);
+    h.opts.in_progress_every = Duration::from_millis(40);
+    h.opts.shutdown_grace = Duration::from_millis(50);
+    h.opts.kill_grace = Duration::from_millis(50);
+    h.opts.cleanup_retry = Duration::from_secs(3600);
+    let s2_fifo = h.calls.join("s2.fifo");
+    let h2_fifo = h.calls.join("h2.fifo");
+    let s3_fifo = h.calls.join("s3.fifo");
+    let h3_fifo = h.calls.join("h3.fifo");
+    for p in [&s2_fifo, &h2_fifo, &s3_fifo, &h3_fifo] {
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        // SAFETY: NUL-terminated path inside our test's temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+    h.script(
+        "codex",
+        &format!(
+            "if [ \"$n\" -eq 2 ]; then printf 'x' > '{s2}'; read -r _ < '{h2}'; fi\nif [ \"$n\" -eq 3 ]; then printf 'x' > '{s3}'; read -r _ < '{h3}'; fi\ncat '{f}'",
+            s2 = s2_fifo.display(),
+            h2 = h2_fifo.display(),
+            s3 = s3_fifo.display(),
+            h3 = h3_fifo.display(),
+            f = fixture("codex-ok.jsonl")
+        ),
+    );
+    let assign = note(
+        Kind::Assign,
+        "w1",
+        897,
+        "[claude] Assign: demo#897 Retained Solo Followup",
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a1 = h.bus.push("w1", assign.clone());
+    h.bus.wait_until(|| h.bus.events(a1) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 1);
+
+    let dir = h.work().join("w1/demo-897");
+    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let l2 = h.bus.push("w1", landed_for(&h, "w1", 897, false));
+    h.bus.wait_until(|| h.bus.events(l2) == [Ev::Ack]).await;
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    std::fs::remove_dir_all(&obstruction).unwrap();
+
+    // Group assign 3 and sendback 4 cleanly, then interrupt mid-turn.
+    let mut s2_rx = tokio::net::unix::pipe::OpenOptions::new()
+        .open_receiver(&s2_fifo)
+        .unwrap();
+    let a3 = h.bus.push("w1", assign.clone());
+    let sb4 = h.bus.push(
+        "w1",
+        note(Kind::Sendback, "w1", 897, "[claude] Sent back: demo#897"),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let mut byte = [0u8; 1];
+    s2_rx.read_exact(&mut byte).await.unwrap();
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    assert_eq!(h.bus.events(a3), [Ev::Nak(nak_delay)]);
+    assert_eq!(h.bus.events(sb4), [Ev::Nak(nak_delay)]);
+
+    // Let sendback 4 start alone on restart while assign 3 stays delayed out of the queue.
+    h.bus.wait_until(|| h.bus.queued("w1") == 2).await;
+    assert!(h.bus.drop_queued("w1", a3));
+
+    let mut s3_rx = tokio::net::unix::pipe::OpenOptions::new()
+        .open_receiver(&s3_fifo)
+        .unwrap();
+    let (tx, j) = h.start(&["w1"]);
+    s3_rx.read_exact(&mut byte).await.unwrap();
+
+    // Deliver assign 3 while solo sendback 4 is held open (`Running.start == sb4`).
+    h.bus.redeliver("w1", a3, assign);
+    h.bus
+        .wait_until(|| h.bus.has_progress(a3) || h.bus.events(a3).contains(&Ev::Ack))
+        .await;
+    assert!(
+        !h.bus.events(a3).contains(&Ev::Ack),
+        "assign 3 must defer while solo sendback 4 runs: {:?}",
+        h.bus.events(a3)
+    );
+
+    // Release sendback 4; deferred assign 3 then runs and completes.
+    tokio::task::spawn_blocking({
+        let p = h3_fifo.clone();
+        move || std::fs::write(&p, b"\n")
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    h.bus
+        .wait_until(|| {
+            h.bus.events(a3).last() == Some(&Ev::Ack)
+                && h.bus.events(sb4) == [Ev::Nak(nak_delay), Ev::Ack]
+        })
+        .await;
+    assert_eq!(
+        h.calls("codex").len(),
+        4,
+        "solo sendback and deferred assign both ran"
+    );
+    assert!(
+        h.bus
+            .sent_containing("dropped duplicate `assign`")
+            .is_empty(),
+        "must not drop its own assignment"
+    );
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq,
+        Some(a3)
+    );
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-897"].assign_done_seq,
         Some(a3)
     );
     tx.send(RunState::Shutdown).unwrap();

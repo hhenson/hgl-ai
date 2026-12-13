@@ -260,19 +260,39 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         let create = self.roles.choose_create(creates);
+        let group_assign = group
+            .iter()
+            .filter(|d| d.note().kind == Kind::Assign)
+            .map(|d| d.seq())
+            .max();
         // The tree the turn runs in: one kept from before (a review always gets a new one),
         // or the one its creating note makes.
-        let start = match &target {
-            Target::Inbox => None,
+        let (start, assign) = match &target {
+            Target::Inbox => (None, None),
             Target::Tree { task, review } => {
                 let fresh = matches!(create, Some((_, Create::Review { .. })));
                 match self.roles.existing(seat.name(), task, *review) {
-                    Some(dir) if !fresh => self
-                        .roles
-                        .read_task(&dir)
-                        .and_then(|f| f.effective_seq())
-                        .max(create.as_ref().map(|(seq, _)| *seq)),
-                    _ => create.as_ref().map(|(seq, _)| *seq),
+                    Some(dir) if !fresh => {
+                        let file = self.roles.read_task(&dir);
+                        let start = file
+                            .as_ref()
+                            .and_then(|f| f.effective_seq())
+                            .max(create.as_ref().map(|(seq, _)| *seq));
+                        let file_assign = (!*review)
+                            .then(|| {
+                                file.as_ref().and_then(|f| {
+                                    f.assign_seq
+                                        .or(f.seq)
+                                        .filter(|a| f.assign_done_seq < Some(*a))
+                                })
+                            })
+                            .flatten();
+                        (start, file_assign.max(group_assign))
+                    }
+                    _ => (
+                        create.as_ref().map(|(seq, _)| *seq),
+                        (!*review).then_some(group_assign).flatten(),
+                    ),
                 }
             }
         };
@@ -353,6 +373,7 @@ impl<B: BusApi> Bridge<B> {
             turn_id,
             target,
             start,
+            assign,
             deliveries: Arc::new(Mutex::new(group)),
             stop: stop_tx,
             soft_limit_replies: soft_limit_tx,

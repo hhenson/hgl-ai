@@ -479,11 +479,11 @@ impl<B: BusApi> Bridge<B> {
                     task: task.clone(),
                     review: false,
                 })
-            && live(r.start)
+            && live(r.start.max(r.assign))
         {
-            // The same assignment in a running turn was already coalesced.
-            // A follow-up may still be registering a local-only completion.
-            if r.start == Some(seq) {
+            // The same assignment in a running turn (or interrupted in this tree
+            // while a follow-up runs ahead of its replay) must wait, not drop.
+            if r.assign == Some(seq) {
                 return Err(BridgeError::Invalid("assignment tree in use".into()));
             }
             return Ok(Some(format!(

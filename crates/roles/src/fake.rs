@@ -233,6 +233,20 @@ impl FakeBus {
             .get(&Seat::new(seat).unwrap())
             .map_or(0, VecDeque::len)
     }
+    pub fn drop_queued(&self, seat: &str, seq: u64) -> bool {
+        let mut qs = g(&self.0.queues);
+        let Some(q) = qs.get_mut(&Seat::new(seat).unwrap()) else {
+            return false;
+        };
+        let before = q.len();
+        q.retain(|(s, ..)| *s != seq);
+        let removed = q.len() != before;
+        drop(qs);
+        if removed {
+            self.0.watch.bump();
+        }
+        removed
+    }
     pub fn set_route(&self, event: hgl_ai_proto::routing::RoutingEvent) {
         g(&self.0.routes).insert(event.trigger, event);
     }
@@ -740,6 +754,7 @@ impl FakeBus {
             .or_default()
             .push_back((seq, delivered, subject, msg_id, note));
         self.0.notify.notify_waiters();
+        self.0.watch.bump();
     }
 
     pub fn events(&self, seq: u64) -> Vec<Ev> {
@@ -749,6 +764,12 @@ impl FakeBus {
             .map(|(_, e)| e.clone())
             .filter(|e| *e != Ev::Progress)
             .collect()
+    }
+
+    pub fn has_progress(&self, seq: u64) -> bool {
+        g(&self.0.events)
+            .iter()
+            .any(|(s, e)| *s == seq && *e == Ev::Progress)
     }
 
     #[cfg(feature = "integration-tests")]
@@ -960,7 +981,6 @@ impl Registry for FakeBus {
             return Err(no_responders());
         }
         g(&self.0.trees).insert(rec.key(), rec.clone());
-        self.0.watch.bump();
         Ok(())
     }
     async fn tree_merge(&self, rec: &TreeRecord) -> Result<TreeRecord> {
@@ -970,7 +990,6 @@ impl Registry for FakeBus {
         let gate = g(&self.0.merge_gate).clone();
         if let Some(s) = gate {
             self.0.merges_held.fetch_add(1, Ordering::SeqCst);
-            self.0.watch.bump();
             let _ = s.acquire().await;
             self.0.merges_held.fetch_sub(1, Ordering::SeqCst);
         }
@@ -980,13 +999,10 @@ impl Registry for FakeBus {
             merged.merge_held(held);
         }
         trees.insert(rec.key(), merged.clone());
-        drop(trees);
-        self.0.watch.bump();
         Ok(merged)
     }
     async fn tree_del(&self, key: &str) -> Result<()> {
         g(&self.0.trees).remove(key);
-        self.0.watch.bump();
         Ok(())
     }
     async fn tree_del_of(&self, rec: &TreeRecord) -> Result<()> {
@@ -997,8 +1013,6 @@ impl Registry for FakeBus {
         {
             trees.remove(&rec.key());
         }
-        drop(trees);
-        self.0.watch.bump();
         Ok(())
     }
     async fn trees(&self) -> Result<Vec<TreeRecord>> {
