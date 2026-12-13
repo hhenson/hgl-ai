@@ -468,7 +468,7 @@ fn a_rejected_step_request_is_marked_but_a_blocked_step_is_not() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let ex = OfflineFetch::plain(tmp.path());
+    let ex = OfflineFetch::plain(tmp.path(), Fetch::NoSources);
     let recipe = hgl_ai_build::Recipe::parse(
         "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"true\"\nmemcap_gb = 1\nneeds = [\"tool:no-such-tool-for-hgl-ai-tests\"]\n",
     )
@@ -529,7 +529,7 @@ fn rejected_step_request_lists_valid_steps_and_inspection_command() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let ex = OfflineFetch::plain(tmp.path());
+    let ex = OfflineFetch::plain(tmp.path(), Fetch::NoSources);
     let platform = ex.platform();
     let other_platform = match platform {
         Platform::Linux => Platform::Macos,
@@ -613,7 +613,6 @@ enum Fetch {
     Offline,
     #[cfg(feature = "integration-tests")]
     Stage(std::path::PathBuf),
-    #[cfg(feature = "integration-tests")]
     NoSources,
     /// The fetch stages nothing and the gate preflight finds the builder's Cargo cache
     /// incomplete, as a macOS profiled builder may (hgl-ai#1073).
@@ -621,11 +620,11 @@ enum Fetch {
 }
 
 impl OfflineFetch {
-    fn plain(root: &Path) -> Self {
+    fn plain(root: &Path, fetch: Fetch) -> Self {
         Self {
             inner: Local::new(root.join("builder"), BTreeMap::new(), Git::default()),
             fetched: Default::default(),
-            fetch: Fetch::Offline,
+            fetch,
             asked: Default::default(),
             origin_url: None,
         }
@@ -704,9 +703,7 @@ impl Executor for OfflineFetch {
             .extend(sources.iter().map(|s| s.name.clone()));
         match &self.fetch {
             Fetch::Offline => {}
-            #[cfg(feature = "integration-tests")]
-            Fetch::NoSources => return Ok(Vec::new()),
-            Fetch::CacheMiss => return Ok(Vec::new()),
+            Fetch::NoSources | Fetch::CacheMiss => return Ok(Vec::new()),
             #[cfg(feature = "integration-tests")]
             Fetch::Stage(dir) => {
                 return Ok(sources
@@ -814,7 +811,7 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let ex = OfflineFetch::plain(tmp.path());
+    let ex = OfflineFetch::plain(tmp.path(), Fetch::Offline);
     let ws = Workspace {
         src: src.display().to_string(),
         build: tmp.path().join("build").display().to_string(),
@@ -864,13 +861,7 @@ fn a_full_gate_build_runs_the_gate_preflight() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let ex = OfflineFetch {
-        inner: Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default()),
-        fetched: Default::default(),
-        fetch: Fetch::CacheMiss,
-        asked: Default::default(),
-        origin_url: None,
-    };
+    let ex = OfflineFetch::plain(tmp.path(), Fetch::CacheMiss);
     let ws = Workspace {
         src: src.display().to_string(),
         build: tmp.path().join("build").display().to_string(),
