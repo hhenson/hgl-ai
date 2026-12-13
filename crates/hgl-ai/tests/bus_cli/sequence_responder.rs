@@ -484,6 +484,111 @@ async fn exercise_responder(scenario: Scenario) {
                 .iter()
                 .all(|n| n.note.kind != Kind::Assign)
         );
+
+        // 3) Sendback + registered tree for alpha#7 on w2 during final forge reads:
+        // Work::read retires w2's pending assignment into work.trees, and check_admission
+        // refuses the start to w1 because w2 holds the live worktree (even with cap open).
+        bus.tree_del_of(&owned).await.unwrap();
+        fixture.pulls.lock().unwrap().remove(&78);
+        let (covered_80, snap_80) = add_clean_pr(80, NEXT, "covered-80", "w3", 2);
+        bus.tree_put(&covered_80).await.unwrap();
+        bus.state_put("caps", &snap_80.to_string()).await.unwrap();
+        let mut w2_tree = tree.clone();
+        w2_tree.seat = Seat::new("w2").unwrap();
+        w2_tree.branch = Some("codex/q7-w2".into());
+        let holder_refused = responder
+            .during_nth(&fixture, "/branches/main", 1, async {
+                let mut sendback = Note::new(
+                    controller_seat.clone(),
+                    Seat::new("w2").unwrap(),
+                    Kind::Sendback,
+                    "moved to w2",
+                );
+                sendback.repo = Some("alpha".into());
+                sendback.issue = 7;
+                sendback.head = Some(HEAD.into());
+                let sb_seq = bus.send(&sendback).await.unwrap().seq;
+                w2_tree.seq = Some(sb_seq);
+                w2_tree.handoff_seq = Some(sb_seq);
+                bus.tree_put(&w2_tree).await.unwrap();
+            })
+            .await;
+        assert!(
+            matches!(&holder_refused, Outcome::Blocked { codes, .. } if codes == &["dispatch_capacity"]),
+            "{holder_refused:?}"
+        );
+        let detail = status().await["recorded"]["reasons"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            detail.contains("already held by w2 (live worktree registered)"),
+            "{detail}"
+        );
+        assert!(
+            inbox(&bus, "w1")
+                .await
+                .iter()
+                .all(|n| n.note.kind != Kind::Assign)
+        );
+        let w2_end = bus.send(&post_findings(80, NEXT)).await.unwrap().seq;
+        bus.ended_put(&Seat::new("w2").unwrap(), &task, w2_end)
+            .await
+            .unwrap();
+        bus.tree_del_of(&w2_tree).await.unwrap();
+        bus.tree_del_of(&covered_80).await.unwrap();
+        fixture.pulls.lock().unwrap().remove(&80);
+
+        // 4) Closed for another seat during final forge reads keeps a prior reservation
+        // from row.tasks (count = 2 == cap 2 once #79 gets findings), while a broadcast
+        // Closed withdraws it so #79 alone (count = 1 < 2) admits item B.
+        let (covered_79, mut snap_79) = add_clean_pr(79, REVIEWED, "covered-79", "w3", 2);
+        snap_79["through"] = json!(w2_end);
+        snap_79["repos"]["alpha"]["tasks"] = json!([99]);
+        snap_79["repos"]["alpha"]["count"] = json!(1);
+        bus.tree_put(&covered_79).await.unwrap();
+        bus.state_put("caps", &snap_79.to_string()).await.unwrap();
+        let kept_refused = responder
+            .during_nth(&fixture, "/branches/main", 1, async {
+                bus.send(&post_findings(79, REVIEWED)).await.unwrap();
+                let mut closed_other = Note::new(
+                    controller_seat.clone(),
+                    Seat::new("w2").unwrap(),
+                    Kind::Closed,
+                    "closed for another seat",
+                );
+                closed_other.repo = Some("alpha".into());
+                closed_other.issue = 99;
+                bus.send(&closed_other).await.unwrap();
+            })
+            .await;
+        assert!(
+            matches!(&kept_refused, Outcome::Blocked { codes, .. } if codes == &["dispatch_capacity"]),
+            "{kept_refused:?}"
+        );
+        let detail = status().await["recorded"]["reasons"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(detail.contains("cap reached: alpha 2 of 2"), "{detail}");
+        assert!(detail.contains("task #99"), "{detail}");
+        assert!(
+            inbox(&bus, "w1")
+                .await
+                .iter()
+                .all(|n| n.note.kind != Kind::Assign)
+        );
+
+        let mut closed_all = Note::new(
+            controller_seat.clone(),
+            Seat::broadcast(),
+            Kind::Closed,
+            "closed for all",
+        );
+        closed_all.repo = Some("alpha".into());
+        closed_all.issue = 99;
+        bus.send(&closed_all).await.unwrap();
+        assert!(matches!(responder.pass(false).await, Outcome::Queued { item, .. } if item == "B"));
         return;
     }
 

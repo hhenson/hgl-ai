@@ -448,8 +448,7 @@ impl History {
 
 struct NoteDelta {
     changes: BTreeMap<(String, u64), check::Evidence>,
-    pending_changed: bool,
-    closed: BTreeSet<(String, u64)>,
+    closed: Vec<(String, u64, Seat)>,
 }
 
 async fn scan_notes(
@@ -459,20 +458,16 @@ async fn scan_notes(
     snapshot: &mut Snapshot,
 ) -> Result<NoteDelta> {
     let mut tail = Vec::new();
-    let mut pending_changed = false;
-    let mut closed = BTreeSet::new();
+    let mut closed = Vec::new();
     while let (page, Some(last)) = bus
         .read_note_history_page(snapshot.through + 1, 1000)
         .await?
     {
         for n in page {
-            if matches!(n.note.kind, Kind::Assign | Kind::Sendback | Kind::Closed)
+            if n.note.kind == Kind::Closed
                 && let Some(task) = n.note.task()
             {
-                pending_changed = true;
-                if n.note.kind == Kind::Closed {
-                    closed.insert((repo_key(&task.repo), task.issue));
-                }
+                closed.push((repo_key(&task.repo), task.issue, n.note.recipient.clone()));
             }
             fold(&mut snapshot.pending, n.seq, &n.note);
             if n.note.kind == Kind::Receipt && hgl_ai_proto::build::is_build_address(&n.note.sender)
@@ -503,11 +498,7 @@ async fn scan_notes(
         &s.controller,
         &check::Seats::from_hosts(hosts),
     );
-    Ok(NoteDelta {
-        changes,
-        pending_changed,
-        closed,
-    })
+    Ok(NoteDelta { changes, closed })
 }
 
 fn review_invalidated(
@@ -544,7 +535,12 @@ async fn observe_with_prior<F: Forge>(
     s: &Settings,
     hosts: &[HostRecord],
     repo: &str,
-) -> Result<(Snapshot, Work, Releases, BTreeMap<String, Vec<u64>>)> {
+) -> Result<(
+    Snapshot,
+    Work,
+    Releases,
+    BTreeMap<String, Vec<(u64, Option<Seat>)>>,
+)> {
     let mut snapshot = bus
         .state_get(KEY)
         .await?
@@ -586,20 +582,26 @@ async fn observe_with_prior<F: Forge>(
         // the note fold, HGL_ENDED and the current tree-to-PR binding.
         let prior = std::mem::take(&mut row.tasks);
         work.recount(s, hosts, name, row);
-        let kept: Vec<u64> = prior
-            .into_iter()
-            .filter(|&issue| {
-                !before
-                    .iter()
-                    .any(|a| a.task.repo == *name && a.task.issue == issue)
-                    && !work
-                        .trees
-                        .iter()
-                        .any(|t| t.task.repo.eq_ignore_ascii_case(name) && t.task.issue == issue)
-                    && !row.pulls.iter().any(|p| p.number == issue)
-            })
-            .collect();
-        row.tasks.extend(kept.iter().copied());
+        let key = repo_key(name);
+        let kept: Vec<(u64, Option<Seat>)> =
+            prior
+                .into_iter()
+                .filter(|&issue| {
+                    let closed = delta.closed.iter().any(|(r, i, recipient)| {
+                        *r == key && *i == issue && recipient.is_broadcast()
+                    });
+                    !closed
+                        && !before
+                            .iter()
+                            .any(|a| a.task.repo == *name && a.task.issue == issue)
+                        && !work.trees.iter().any(|t| {
+                            t.task.repo.eq_ignore_ascii_case(name) && t.task.issue == issue
+                        })
+                        && !row.pulls.iter().any(|p| p.number == issue)
+                })
+                .map(|issue| (issue, None))
+                .collect();
+        row.tasks.extend(kept.iter().map(|(issue, _)| *issue));
         row.tasks.sort_unstable();
         row.tasks.dedup();
         row.count = row.total();
@@ -618,11 +620,35 @@ async fn reconcile_notes(
     hosts: &[HostRecord],
     snapshot: &mut Snapshot,
     work: &mut Work,
-    prior_tasks: &mut BTreeMap<String, Vec<u64>>,
+    prior_tasks: &mut BTreeMap<String, Vec<(u64, Option<Seat>)>>,
 ) -> Result<()> {
     let delta = scan_notes(bus, s, hosts, snapshot).await?;
-    if delta.pending_changed {
-        *work = Work::read(bus, hosts, &mut snapshot.pending).await?;
+    let prev_trees = std::mem::take(&mut work.trees);
+    *work = Work::read(bus, hosts, &mut snapshot.pending).await?;
+    for t in prev_trees {
+        let live_now = work
+            .trees
+            .iter()
+            .any(|cur| cur.task == t.task && cur.seat == t.seat);
+        let pending_now = work
+            .pending
+            .iter()
+            .any(|a| a.task == t.task && a.seat == t.seat);
+        if live_now || pending_now || exempt(s, hosts, &t.seat, t.class) {
+            continue;
+        }
+        let seq = t.handoff_seq.max(t.seq);
+        let ended = bus
+            .ended_get(&t.seat, &t.task)
+            .await?
+            .is_some_and(|end| seq.is_none_or(|n| end.seq >= n));
+        if !ended
+            && let Some((_, kept)) = prior_tasks
+                .iter_mut()
+                .find(|(name, _)| name.eq_ignore_ascii_case(&t.task.repo))
+        {
+            kept.push((t.task.issue, Some(t.seat)));
+        }
     }
     for (name, row) in &mut snapshot.repos {
         let Some(kept) = prior_tasks.get_mut(name) else {
@@ -634,21 +660,24 @@ async fn reconcile_notes(
                 p.reason = format!("review changed at {}", p.head);
             }
         }
-        if delta.pending_changed {
-            let key = repo_key(name);
-            kept.retain(|issue| {
-                !delta.closed.contains(&(key.clone(), *issue))
-                    && !work
-                        .trees
-                        .iter()
-                        .any(|t| t.task.repo.eq_ignore_ascii_case(name) && t.task.issue == *issue)
-                    && !row.pulls.iter().any(|p| p.number == *issue)
+        let key = repo_key(name);
+        kept.retain(|(issue, seat)| {
+            let closed = delta.closed.iter().any(|(r, i, recipient)| {
+                *r == key
+                    && *i == *issue
+                    && (recipient.is_broadcast() || seat.as_ref() == Some(recipient))
             });
-            work.recount(s, hosts, name, row);
-            row.tasks.extend(kept.iter().copied());
-            row.tasks.sort_unstable();
-            row.tasks.dedup();
-        }
+            !closed
+                && !work
+                    .trees
+                    .iter()
+                    .any(|t| t.task.repo.eq_ignore_ascii_case(name) && t.task.issue == *issue)
+                && !row.pulls.iter().any(|p| p.number == *issue)
+        });
+        work.recount(s, hosts, name, row);
+        row.tasks.extend(kept.iter().map(|(issue, _)| *issue));
+        row.tasks.sort_unstable();
+        row.tasks.dedup();
         row.count = row.total();
     }
     Ok(())
@@ -1100,7 +1129,7 @@ struct PendingState {
     repo: String,
     snapshot: Snapshot,
     work: Work,
-    prior_tasks: BTreeMap<String, Vec<u64>>,
+    prior_tasks: BTreeMap<String, Vec<(u64, Option<Seat>)>>,
 }
 
 impl PendingState {
@@ -1150,17 +1179,35 @@ fn check_admission(
     second_task: Option<&str>,
     ready: &BTreeSet<(&str, &str)>,
 ) -> std::result::Result<(), String> {
-    if let Some(task) = note.task()
-        && let Some(a) = work
+    if let Some(task) = note.task() {
+        let foreign: BTreeSet<_> = work
+            .trees
+            .iter()
+            .filter(|t| {
+                t.task.repo.eq_ignore_ascii_case(repo)
+                    && t.task.issue == task.issue
+                    && t.seat != note.recipient
+            })
+            .map(|t| t.seat.as_str())
+            .collect();
+        if !foreign.is_empty() {
+            let names = foreign.into_iter().collect::<Vec<_>>().join(", ");
+            return Err(format!(
+                "task {}#{} is already held by {names} (live worktree registered); send `closed` first or use `hgl-ai gh sendback --to` to move it",
+                task.repo, task.issue
+            ));
+        }
+        if let Some(a) = work
             .pending
             .iter()
             .find(|a| a.task.issue == task.issue && a.task.repo == repo)
-        && a.seat != note.recipient
-    {
-        return Err(format!(
-            "task {repo}#{} is already held by {}",
-            task.issue, a.seat
-        ));
+            && a.seat != note.recipient
+        {
+            return Err(format!(
+                "task {repo}#{} is already held by {}",
+                task.issue, a.seat
+            ));
+        }
     }
     if let Some(why) = repo_refusal(s, hosts, snapshot, repo, note, over_cap) {
         return Err(why);
