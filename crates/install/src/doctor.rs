@@ -399,7 +399,9 @@ async fn run_inner(
     let mut live_hosts = Err("the hub is unreachable".into());
     let mut check_builder_role = false;
     if let Some(c) = cfg.as_ref().filter(|_| client_user.is_none()) {
-        let shown = if builder_only {
+        let shown = if local && let Some(path) = &env.credential_override {
+            path
+        } else if builder_only {
             c.builder.credential.as_ref().unwrap_or(&c.hub.token_file)
         } else {
             &c.hub.token_file
@@ -480,7 +482,7 @@ async fn run_inner(
             }
         });
         let mut health_cfg = c.clone();
-        health_cfg.hub.token_file = env.expand(shown).display().to_string();
+        health_cfg.hub.token_file = tp.display().to_string();
         let health = hub.health(&health_cfg).await;
         let reached = health.is_ok();
         let management = matches!(&cred, Ok(Some(c)) if c.is_host_management());
@@ -5149,6 +5151,29 @@ base = "https://api.kimi.example.test/coding/v1"
         assert!(!power(&run_local(&f, &hub).await));
         hub.hosts[0].host = crate::load_config(&f, &f.env).unwrap().unwrap().host;
         assert!(power(&run_local(&f, &hub).await));
+    }
+
+    #[tokio::test]
+    async fn local_doctor_uses_override_role_instead_of_installed_seat() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        let cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        let cred = hgl_ai_bus::Credential::render_nkey(
+            &format!("{}-host", cfg.host),
+            "host",
+            &nkeys::KeyPair::new_user().seed().unwrap(),
+        );
+        let path = f.env.home.join("agent.cred");
+        f.write(&path, cred.as_bytes(), 0o600).unwrap();
+        f.env.credential_override = Some("~/agent.cred".into());
+        let hub = FakeHub::up();
+        let checks = run_local(&f, &hub).await;
+        let token = check(&checks, "token").unwrap();
+        assert_eq!(token.level, Level::Ok);
+        assert!(token.detail.contains("(host)"));
+        assert_eq!(hub.creds.borrow()[0], path.display().to_string());
+        assert!(!hub.calls.borrow().contains(&"hosts"));
+        assert!(!hub.calls.borrow().contains(&"builder_role"));
     }
 
     #[tokio::test]

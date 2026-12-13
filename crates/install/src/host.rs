@@ -20,7 +20,7 @@ fn error(e: impl std::fmt::Display) -> crate::Error {
     other(e.to_string())
 }
 
-fn matches_host(cfg: &Config, cred: Option<&Credential>) -> bool {
+pub(crate) fn matches_host(cfg: &Config, cred: Option<&Credential>) -> bool {
     matches!(cred, Some(Credential::Nkey { user: Some(u), role: Some(r), .. })
         if r == "host" && u == &format!("{}-host", cfg.host))
 }
@@ -156,7 +156,8 @@ async fn boundary(c: &Plain) -> Result<()> {
     }
 }
 
-async fn feed(c: &Plain, label: &str) -> Result<PullConsumer> {
+/// Look up and validate the durable without starting a pull.
+pub(crate) async fn feed(c: &Plain, label: &str) -> Result<PullConsumer> {
     let feed: PullConsumer =
         c.js.get_consumer_from_stream(consumer(label), ORDERS)
             .await

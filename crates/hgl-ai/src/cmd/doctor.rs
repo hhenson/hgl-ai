@@ -78,7 +78,9 @@ async fn builder_tool_preflight(ctx: &Ctx, local: bool) -> Vec<doctor::Check> {
     let Ok(cfg) = ctx.load_config() else {
         return Vec::new();
     };
-    let path = if cfg.seats.is_empty()
+    let path = if local && hgl_ai_config::credential_override().is_some() {
+        cfg.token_file()
+    } else if cfg.seats.is_empty()
         && cfg.server.is_none()
         && let Some(path) = cfg.builder.credential.as_deref()
     {
