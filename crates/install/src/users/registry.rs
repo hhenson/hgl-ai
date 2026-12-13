@@ -226,12 +226,32 @@ impl Registry {
     /// Add `name` with a fresh key, or give it a fresh key (`rotate`). Returns the
     /// credential text, to be written once and never printed.
     pub fn issue(&mut self, name: &str, role: Role, rotate: bool) -> Result<String> {
+        self.issue_for_seat(name, role, rotate, None)
+    }
+
+    pub fn issue_for_seat(
+        &mut self,
+        name: &str,
+        role: Role,
+        rotate: bool,
+        seat: Option<&hgl_ai_proto::Seat>,
+    ) -> Result<String> {
+        if seat.is_some_and(|s| role != Role::Controller || s.is_reserved()) {
+            return Err(other(
+                "--seat requires --role controller and a non-reserved seat name",
+            ));
+        }
         let kp = nkeys::KeyPair::new_user();
         let seed = kp
             .seed()
             .map_err(|e| other(format!("making an NKey: {e}")))?;
         self.register(name, role, &kp.public_key(), rotate)?;
-        Ok(Credential::render_nkey(name, role.as_str(), &seed))
+        Ok(Credential::render_for_seat(
+            name,
+            role.as_str(),
+            &seed,
+            seat,
+        ))
     }
 
     /// Add `name` by a public NKey whose seed stays on its host (a host that made its own

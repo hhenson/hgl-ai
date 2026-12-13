@@ -69,6 +69,9 @@ enum UserCmd {
         /// seat, host, host-restart, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-adaptor, forge-backup, review-recipe or admin.
         #[arg(long, value_parser = |s: &str| s.parse::<install::users::Role>())]
         role: install::users::Role,
+        /// The only seat allowed in the controller credential's account (default none).
+        #[arg(long, conflicts_with = "nkey")]
+        seat: Option<hgl_ai_proto::Seat>,
         /// Register this public NKey (U...) instead of making a credential: the
         /// user's seed stays on its own host. Required for screen-rules and precheck-rules.
         #[arg(long, value_name = "PUBKEY")]
@@ -427,13 +430,22 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             UserCmd::Add {
                 name,
                 role,
+                seat,
                 nkey,
                 rotate,
                 dry_run,
             } => {
-                server::user_add(pick(dry_run), &BusHub, &name, role, nkey.as_deref(), rotate)
-                    .await
-                    .map_err(lift)?;
+                server::user_add_for_seat(
+                    pick(dry_run),
+                    &BusHub,
+                    &name,
+                    role,
+                    nkey.as_deref(),
+                    rotate,
+                    seat.as_ref(),
+                )
+                .await
+                .map_err(lift)?;
             }
             UserCmd::List => {
                 let users = server::user_list(&real).map_err(lift)?;

@@ -604,53 +604,66 @@ App provisioning and schedule activation are the operator's steps.
 
 #### Controller and operator accounts
 
-Keep private credentials in the holder's default hgl-ai config directory,
+Keep credentials only in the recipient's default hgl-ai config directory,
 mode 0600. Run other seats as another OS user. File permissions provide
-isolation. The role check detects installation mistakes.
+isolation. The account check detects installation mistakes.
 
-| Account | Allowed seat rows | Credentials |
-| --- | --- | --- |
-| Operator | None | Operator's own `controller` and `host-restart` |
-| Controller | Only the seat named by `[github] controller`, role `controller` | `[hub] token_file` of role `seat`, `controller.cred` of role `controller`, and `[controller] credential_file` of role `controller-bridge` for release decisions |
-| Shared seats | As configured | Ordinary `seat` credential |
+| Credential | Permitted seat rows |
+| --- | --- |
+| Operator's `controller` without a seat line | None |
+| Controller's `controller.cred` with `seat = "S"` | None or just S, role controller, with `[github] controller` set to S |
+| Operator's `host-restart` | None |
 
-Before placing a privileged credential, run
-`hgl-ai config check FILE --credential-role controller` or
-`--credential-role host-restart` as its recipient. A controller credential
-also permits zero seats. A restart credential always requires zero.
-`doctor`, bridge startup, seat reload and local seat addition check role
-lines in the account directory even with another config file. They also check
-`[hub] token_file` and `HGL_AI_HUB_CREDENTIAL`. Files elsewhere are invisible
-unless named there. `doctor` reports credentials without a role as unknown.
-An invalid reload leaves the serving seats unchanged.
+Every credential must allow the rows in both the default config and the
+file in use. The check looks for role and seat lines in the account's config
+directory, both configs' `[hub] token_file` and `HGL_AI_HUB_CREDENTIAL`.
+Files elsewhere are invisible unless named there. Startup and local seat
+addition refuse a violation. An invalid reload leaves the serving seats
+unchanged. `doctor` also reports credentials without a role as unknown.
+
+Before installing the credential, run
+`hgl-ai config check FILE --credential-role controller --seat S` as the
+recipient. Omit `--seat S` for the operator. Use
+`--credential-role host-restart` for the restart key. Issue the controller's
+credential with `hgl-ai server user add NAME --role controller --seat S`.
+Repeat `--seat S` on `--rotate`. Other roles refuse `--seat`.
 
 Leave `HGL_AI_HUB_CREDENTIAL` unset for the bridge and ordinary turns.
-Fleet writers use the explicit variable first, otherwise exactly one credential
-beside the active config with role `controller` (upgrade, settings, SDK and
-remote seat changes) or `host-restart` (forced restart). Commands added under
-#2036 call `hgl_ai_bus::privilege::writer_credential` before connecting.
+They use `[hub] token_file` of role `seat`. Fleet writers use the explicit
+variable first, otherwise exactly one credential beside the active config
+with role `controller` (upgrade, settings, SDK and remote seat changes) or
+`host-restart` (forced restart). Reads use the ordinary credential.
 
 **Moving a headless controller** (#2054, operator setup)
 
-1. Remove only the controller seat row from the old config. Wait for the turn
-   to end and the hub's `seat.<name>` lease to clear.
+1. Remove only the controller seat row from the shared config. Wait for
+   the turn to end and the hub's `seat.<name>` lease to clear.
 2. Prepare a separate OS account, data directory, login profiles, fallbacks
-   and bridge. Keep the host label. Copy the seat row and `[controller]` table.
-   Check the new config, issue the three credentials above and rotate the
-   release key. Save the old **public** user NKey. Before starting the new
-   bridge, write that key, a space and the last pre-cutover `KV_HGL_STATE`
-   stream sequence to `controller-bridge.cred.previous` (append `.previous` to
-   the new release credential path). The bridge uses this pin to verify old
-   decisions and pending notice bodies through that revision. Later writes
-   require the new signature.
-3. Start the new bridge. Verify one lease, one settlement of an outstanding
-   decision and a note in, turn and note out. Run `hgl-ai doctor` in both
-   accounts. Check that the shared user cannot read any private credential.
-4. Remove the old table and release credential and run `hgl-ai bridge handover`
-   in the old account. Remove the pin once no old records remain.
-   To back out before cleanup, stop the new bridge and restore the old seat
-   row. After rotation also install the replacement release credential and pin
-   in the old account and hand over its bridge to load them.
+   and bridge. Keep the host label. Copy the seat row and `[controller]`
+   table. Check the config, issue a seat credential and a bound controller
+   credential. Copy the **current** release credential to the new account
+   at `[controller] credential_file`. Both bridges can now verify pending
+   decisions. The lease fences writes.
+3. Start the new bridge. Check one lease, one settlement of a pending
+   decision and a note in, turn and note out. Run `doctor` in both accounts.
+4. To back out before cleanup, stop the new bridge, delete its copy of the
+   release credential and restore the old seat row. Retry from step 1.
+5. To finish, remove the old table and release credential and run
+   `hgl-ai bridge handover` in the shared account. Rotate with
+   `hgl-ai server user add NAME --role controller-bridge --rotate`. Immediately
+   install the new credential and its adjacent `.previous` file only in the
+   new account and hand over that bridge. Until then handled deliveries wait.
+   Destroy old credential copies. Check one settlement with the new key, no
+   unauthenticated release warning, hub refusal of the old key and file
+   unreadability from the shared account. Returning requires a new setup.
+
+The server pins the registry's old public key and the last `HGL_STATE`
+sequence read after confirmation. The bridge accepts that key for the
+index and notice slots only through that sequence. Earlier forgeries remain
+indistinguishable from legitimate records. All writes use the new key.
+Remove `NAME.cred.previous` when the bridge logs `used=false` for the
+previous release key at startup. **Never retain a pin across replacement
+of the bucket.** Its sequences would start over.
 
 Before host bootstrap, provision the operator's restart user and both
 controller users with their respective grants (#2056). Bootstrap both

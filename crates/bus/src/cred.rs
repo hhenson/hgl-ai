@@ -8,6 +8,7 @@
 //! seed = "SU..."
 //! ```
 
+use hgl_ai_proto::Seat;
 use std::path::Path;
 
 use crate::{BusError, Result};
@@ -22,6 +23,8 @@ pub enum Credential {
         seed: String,
         user: Option<String>,
         role: Option<String>,
+        /// Only this controller seat may share the account. None permits no seat.
+        seat: Option<Seat>,
     },
 }
 
@@ -79,6 +82,13 @@ impl Credential {
         matches!(self, Credential::Token(_))
     }
 
+    pub fn seat(&self) -> Option<&Seat> {
+        match self {
+            Self::Nkey { seat, .. } => seat.as_ref(),
+            Self::Token(_) => None,
+        }
+    }
+
     /// Parse this credential's NKey seed into its Ed25519 keypair, if it is an NKey.
     pub fn nkey_keypair(&self) -> Result<Option<nkeys::KeyPair>> {
         match self {
@@ -91,25 +101,66 @@ impl Credential {
 
     /// The file text for a hub user's credential.
     pub fn render_nkey(user: &str, role: &str, seed: &str) -> String {
+        Self::render_for_seat(user, role, seed, None)
+    }
+
+    pub fn render_for_seat(user: &str, role: &str, seed: &str, seat: Option<&Seat>) -> String {
+        let binding = seat.map_or_else(String::new, |s| format!("seat = \"{s}\"\n"));
         format!(
             "# hgl-ai hub credential; mode 0600, never commit or print it.\n\
-             user = \"{user}\"\nrole = \"{role}\"\nseed = \"{seed}\"\n"
+             user = \"{user}\"\nrole = \"{role}\"\n{binding}seed = \"{seed}\"\n"
         )
     }
 }
 
-pub(super) fn unquote(v: &str) -> &str {
+fn unquote(v: &str) -> &str {
     let v = v.trim();
     v.strip_prefix('"')
         .and_then(|x| x.strip_suffix('"'))
         .unwrap_or(v)
 }
 
+/// Shared by the account check and the full reader. Never include field
+/// values in parse errors, even when a secret was pasted into the wrong field.
+#[derive(Default)]
+pub(super) struct Header {
+    pub role: Option<String>,
+    pub seat: Option<Seat>,
+}
+
+impl Header {
+    pub fn field(&mut self, k: &str, v: &str) -> std::result::Result<(), &'static str> {
+        match k {
+            "role" if self.role.is_some() => return Err("duplicate credential role"),
+            "role" => self.role = Some(unquote(v).to_owned()),
+            "seat" if self.seat.is_some() => return Err("duplicate credential seat"),
+            "seat" => {
+                let seat = Seat::new(unquote(v)).map_err(|_| "invalid credential seat")?;
+                if seat.is_reserved() {
+                    return Err("reserved credential seat");
+                }
+                self.seat = Some(seat);
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), &'static str> {
+        if self.seat.is_some()
+            && self.role.as_deref() != Some(hgl_ai_proto::Role::Controller.as_str())
+        {
+            return Err("only a controller credential can name a seat");
+        }
+        Ok(())
+    }
+}
+
 /// Parse a credential file's text; `None` when it holds nothing.
 pub fn parse_credential(text: &str) -> std::result::Result<Option<Credential>, String> {
     let mut seed = None;
     let mut user = None;
-    let mut role = None;
+    let mut header = Header::default();
     let mut keyed = false;
     for line in text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
@@ -118,22 +169,18 @@ pub fn parse_credential(text: &str) -> std::result::Result<Option<Credential>, S
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let v = unquote(v).to_string();
         match k.trim() {
             "seed" => {
                 keyed = true;
-                seed = Some(v)
+                seed = Some(unquote(v).to_string())
             }
             "user" => {
                 keyed = true;
-                user = Some(v)
+                user = Some(unquote(v).to_string())
             }
-            "role" => {
-                if role.is_some() {
-                    return Err("duplicate credential role".into());
-                }
+            "role" | "seat" => {
                 keyed = true;
-                role = Some(v)
+                header.field(k.trim(), v)?;
             }
             _ => {}
         }
@@ -143,7 +190,13 @@ pub fn parse_credential(text: &str) -> std::result::Result<Option<Credential>, S
         if !seed.starts_with("SU") || seed.len() < 20 {
             return Err("the seed is not an NKey user seed (SU...)".into());
         }
-        return Ok(Some(Credential::Nkey { seed, user, role }));
+        header.validate()?;
+        return Ok(Some(Credential::Nkey {
+            seed,
+            user,
+            role: header.role,
+            seat: header.seat,
+        }));
     }
     let token: Vec<&str> = text
         .lines()
@@ -157,6 +210,7 @@ pub fn parse_credential(text: &str) -> std::result::Result<Option<Credential>, S
             seed: t.to_string(),
             user: None,
             role: None,
+            seat: None,
         })),
         [t] => Ok(Some(Credential::Token(t.to_string()))),
         _ => Err("a token file holds one line".into()),
@@ -196,6 +250,28 @@ mod tests {
     }
 
     #[test]
+    fn controller_binding_round_trips_and_invalid_fields_stay_private() {
+        let seed = nkeys::KeyPair::new_user().seed().unwrap();
+        let seat = Seat::new("leader").unwrap();
+        let role = hgl_ai_proto::Role::Controller.as_str();
+        let text = Credential::render_for_seat("writer", role, &seed, Some(&seat));
+        assert_eq!(
+            parse_credential(&text).unwrap().unwrap().seat(),
+            Some(&seat)
+        );
+        let unbound = Credential::render_nkey("operator", role, &seed);
+        assert_eq!(parse_credential(&unbound).unwrap().unwrap().seat(), None);
+        for bad in [
+            format!("{text}seat = duplicate"),
+            format!("{unbound}seat = {seed}"),
+            Credential::render_for_seat("restart", "host-restart", &seed, Some(&seat)),
+        ] {
+            let error = parse_credential(&bad).unwrap_err();
+            assert!(!error.contains(&seed));
+        }
+    }
+
+    #[test]
     fn tokens_and_users() {
         assert_eq!(
             parse_credential("  s3cret\n").unwrap(),
@@ -210,7 +286,8 @@ mod tests {
             Credential::Nkey {
                 seed: seed.clone(),
                 user: Some("build-1".into()),
-                role: Some("seat".into())
+                role: Some("seat".into()),
+                seat: None,
             }
         );
         assert_eq!(c.describe(), "hub user build-1 (seat)");

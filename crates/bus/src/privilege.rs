@@ -1,14 +1,15 @@
 //! Account isolation for controller and forced-restart credentials (#2054).
-//! Inspect role headers only. Only the selected writer opens a signing key.
+//! Read only the role and seat metadata. Only the selected writer parses a seed.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use hgl_ai_config::{Config, expand};
-use hgl_ai_proto::Role;
+use hgl_ai_proto::{Role, Seat};
 
-use crate::{BusError, Credential, Result, read_credential};
+use crate::{BusError, Credential, Result, cred::Header, read_credential};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Privilege {
@@ -19,32 +20,9 @@ pub enum Privilege {
 impl Privilege {
     fn role(self) -> &'static str {
         match self {
-            Self::Controller => "controller",
+            Self::Controller => Role::Controller.as_str(),
             Self::HostRestart => "host-restart",
         }
-    }
-
-    /// Also used before provisioning, when there is no credential to inspect yet.
-    pub fn check(self, cfg: &Config, file: &Path) -> Result<()> {
-        for (i, seat) in cfg.seats.iter().enumerate() {
-            let allowed = match self {
-                Self::HostRestart => "no seats".to_string(),
-                Self::Controller => {
-                    if i == 0 && seat.role == Role::Controller && seat.name == cfg.controller()? {
-                        continue;
-                    }
-                    format!("only the controller seat {}", cfg.github.controller)
-                }
-            };
-            return Err(BusError::Nats(format!(
-                "{} credential {} permits {allowed} in this OS account, found seat {} ({})",
-                self.role(),
-                file.display(),
-                seat.name,
-                seat.role
-            )));
-        }
-        Ok(())
     }
 }
 
@@ -52,7 +30,7 @@ impl std::str::FromStr for Privilege {
     type Err = &'static str;
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s {
-            "controller" => Ok(Self::Controller),
+            value if value == Role::Controller.as_str() => Ok(Self::Controller),
             "host-restart" => Ok(Self::HostRestart),
             _ => Err("expected controller or host-restart"),
         }
@@ -66,123 +44,212 @@ fn io_error(path: &Path, source: io::Error) -> BusError {
     }
 }
 
-// A credential has a flat header. Stop at the role, before the seed in
-// Credential::render_nkey. Never interpret a config's [[seat]] role as a hub role.
-fn header(path: &Path, named: bool) -> io::Result<Option<String>> {
-    for line in BufReader::new(File::open(path)?).lines() {
+// Inspect flat credential headers regardless of filename. Never mistake
+// [[seat]] role lines in config files for hub credentials.
+fn header(path: &Path, mut named: bool) -> io::Result<Option<Header>> {
+    let mut header = Header::default();
+    let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
+    for line in BufReader::new(File::open(path)?).split(b'\n') {
         let line = line?;
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let Some(first) = line.iter().position(|b| !b.is_ascii_whitespace()) else {
+            continue;
+        };
+        let line = &line[first..];
+        if line.starts_with(b"#") {
             continue;
         }
-        match line.split_once('=').map(|(k, v)| (k.trim(), v)) {
-            Some(("role", value)) => return Ok(Some(crate::cred::unquote(value).to_string())),
-            Some(("user" | "seed", _)) => (),
+        let Some(i) = line.iter().position(|b| *b == b'=') else {
+            if !named {
+                break;
+            }
+            continue;
+        };
+        let key = std::str::from_utf8(&line[..i]).unwrap_or("").trim();
+        match key {
+            "user" | "seed" => named = true,
+            "role" | "seat" => {
+                named = true;
+                let value = std::str::from_utf8(&line[i + 1..])
+                    .map_err(|_| invalid("invalid credential header"))?;
+                header.field(key, value).map_err(invalid)?;
+            }
             _ if !named => break,
             _ => (),
         }
     }
-    Ok(None)
+    header.validate().map_err(invalid)?;
+    Ok(named.then_some(header))
 }
 
-#[derive(Default)]
+fn paths(dir: &Path) -> Result<BTreeSet<PathBuf>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(io_error(dir, e)),
+    };
+    entries
+        .map(|e| e.map(|e| e.path()).map_err(|e| io_error(dir, e)))
+        .collect()
+}
+
 pub struct Inventory {
-    privileged: Vec<(PathBuf, Privilege)>,
+    default: Option<Box<Config>>,
+    privileged: BTreeMap<PathBuf, (Privilege, Option<Seat>)>,
+    seats: BTreeSet<PathBuf>,
     pub unknown: Vec<PathBuf>,
 }
 
 impl Inventory {
+    pub fn scan(
+        cfg: &Config,
+        dir: &Path,
+        explicit: Option<&Path>,
+        resolve: impl Fn(&str) -> hgl_ai_config::Result<PathBuf>,
+    ) -> Result<Self> {
+        let default_path = dir.join("config.toml");
+        let default = if default_path
+            .try_exists()
+            .map_err(|e| io_error(&default_path, e))?
+        {
+            Some(Box::new(Config::load(&default_path)?))
+        } else {
+            None
+        };
+        let mut named = BTreeSet::from([resolve(&cfg.hub.token_file)?]);
+        if let Some(c) = &default {
+            named.insert(resolve(&c.hub.token_file)?);
+        }
+        if let Some(p) = explicit {
+            named.insert(p.to_owned());
+        }
+        let mut files = Self {
+            default,
+            privileged: BTreeMap::new(),
+            seats: BTreeSet::new(),
+            unknown: vec![],
+        };
+        for path in paths(dir)?.union(&named) {
+            files.inspect(path, named.contains(path))?;
+        }
+        Ok(files)
+    }
+
     fn inspect(&mut self, path: &Path, named: bool) -> Result<()> {
-        let named = named
-            || path.extension().is_some_and(|ext| ext == "cred")
-            || path.file_name().is_some_and(|name| name == "hub.token");
         match fs::metadata(path) {
             Ok(meta) if !meta.is_file() => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io_error(path, e)),
             _ => (),
         }
-        match header(path, named) {
-            Ok(Some(role)) if !role.is_empty() => {
-                if let Ok(role) = role.parse() {
-                    self.privileged.push((path.to_owned(), role));
+        let named = named
+            || path.extension().is_some_and(|ext| ext == "cred")
+            || path.file_name().is_some_and(|name| name == "hub.token");
+        if let Some(header) = header(path, named).map_err(|e| io_error(path, e))? {
+            match header.role.as_deref() {
+                None | Some("") => self.unknown.push(path.to_owned()),
+                Some("seat") => {
+                    self.seats.insert(path.to_owned());
+                }
+                Some(s) => {
+                    if let Ok(role) = s.parse() {
+                        self.privileged.insert(path.to_owned(), (role, header.seat));
+                    }
                 }
             }
-            Ok(_) if named => self.unknown.push(path.to_owned()),
-            Ok(_) => (),
-            Err(e) if !named && e.kind() == io::ErrorKind::InvalidData => (),
-            Err(e) => return Err(io_error(path, e)),
         }
         Ok(())
     }
 
-    fn directory(dir: &Path) -> Result<Self> {
-        let mut files = Self::default();
-        let entries = match fs::read_dir(dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(files),
-            Err(e) => return Err(io_error(dir, e)),
-        };
-        for entry in entries {
-            files.inspect(&entry.map_err(|e| io_error(dir, e))?.path(), false)?;
+    // Apply each credential to both files, including a proposed edit in memory.
+    fn check_one(
+        &self,
+        cfg: &Config,
+        role: Privilege,
+        allowed: Option<&Seat>,
+        path: &Path,
+    ) -> Result<()> {
+        if role == Privilege::HostRestart && allowed.is_some() {
+            return Err(BusError::Nats("host-restart cannot name a seat".into()));
         }
-        files.privileged.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(files)
-    }
-
-    pub fn scan(dir: &Path, token: &Path, override_file: Option<&Path>) -> Result<Self> {
-        let mut files = Self::directory(dir)?;
-        for path in [Some(token), override_file].into_iter().flatten() {
-            if !files.unknown.iter().any(|p| p == path)
-                && !files.privileged.iter().any(|(p, _)| p == path)
-            {
-                files.inspect(path, true)?;
+        for c in std::iter::once(cfg).chain(self.default.as_deref()) {
+            for (i, row) in c.seats.iter().enumerate() {
+                if i == 0
+                    && allowed == Some(&row.name)
+                    && row.role == Role::Controller
+                    && row.name == c.controller()?
+                {
+                    continue;
+                }
+                let rule = allowed.map_or_else(
+                    || "no seats".to_owned(),
+                    |s| format!("only controller seat {s} with matching [github] controller"),
+                );
+                return Err(BusError::Nats(format!(
+                    "{} credential {} permits {rule} in this OS account, found seat {} ({}) with [github] controller {}",
+                    role.role(),
+                    path.display(),
+                    row.name,
+                    row.role,
+                    c.github.controller
+                )));
             }
         }
-        Ok(files)
+        Ok(())
     }
 
-    pub fn check(&self, cfg: &Config) -> Result<()> {
-        for (path, role) in &self.privileged {
-            role.check(cfg, path)?;
+    fn check(&self, cfg: &Config) -> Result<()> {
+        for (path, (role, seat)) in &self.privileged {
+            self.check_one(cfg, *role, seat.as_ref(), path)?;
+        }
+        Ok(())
+    }
+
+    pub fn check_bridge(&self, cfg: &Config, selected: &Path) -> Result<()> {
+        self.check(cfg)?;
+        if !self.privileged.is_empty() && !cfg.seats.is_empty() && !self.seats.contains(selected) {
+            return Err(BusError::Nats(format!(
+                "{} must have role seat for the controller bridge and ordinary turns",
+                selected.display()
+            )));
         }
         Ok(())
     }
 }
 
-/// Commands with existing explicit role selection (for example, review imports)
-/// must also enforce isolation for a credential supplied outside the directory.
-pub(crate) fn check_selected(cfg: &Config, credential: Option<&Credential>) -> Result<()> {
-    if let Some(role) = credential
-        .and_then(Credential::role)
-        .and_then(|s| s.parse::<Privilege>().ok())
-    {
-        let selected = cfg.token_file()?;
-        role.check(cfg, &selected)?;
-        Inventory::scan(
-            &Config::account_config_dir()?,
-            &expand(&cfg.hub.token_file)?,
-            Some(&selected),
-        )?
-        .check(cfg)?;
-    }
-    Ok(())
+fn account(cfg: &Config) -> Result<Inventory> {
+    Inventory::scan(
+        cfg,
+        &Config::account_config_dir()?,
+        Config::credential_override()?.as_deref(),
+        expand,
+    )
+}
+
+pub fn check_seats(cfg: &Config) -> Result<()> {
+    account(cfg)?.check(cfg)
 }
 
 /// Check all rows before filtering to the seats this process would serve.
-pub fn check_seats(cfg: &Config) -> Result<()> {
-    let selected = cfg.token_file()?;
-    let files = Inventory::scan(
-        &Config::account_config_dir()?,
-        &expand(&cfg.hub.token_file)?,
-        Some(&selected),
-    )?;
+pub fn check_bridge(cfg: &Config) -> Result<()> {
+    account(cfg)?.check_bridge(cfg, &cfg.token_file()?)
+}
+
+/// Check both configurations before the operator installs a credential.
+pub fn check_proposed(cfg: &Config, role: Privilege, seat: Option<&Seat>) -> Result<()> {
+    let files = account(cfg)?;
     files.check(cfg)?;
-    if files.privileged.iter().any(|(path, _)| path == &selected) {
-        return Err(BusError::Nats(format!(
-            "{} is privileged, the bridge and ordinary turns need a seat credential",
-            selected.display()
-        )));
+    files.check_one(cfg, role, seat, &Config::account_config_dir()?)
+}
+
+/// Existing commands that explicitly select a privileged credential also
+/// enforce the account rule, even for a file outside the account directory.
+pub(crate) fn check_selected(cfg: &Config, credential: Option<&Credential>) -> Result<()> {
+    if let Some(cred) = credential
+        && let Some(role) = cred.role().and_then(|s| s.parse().ok())
+    {
+        let files = account(cfg)?;
+        files.check(cfg)?;
+        files.check_one(cfg, role, cred.seat(), &cfg.token_file()?)?;
     }
     Ok(())
 }
@@ -205,19 +272,24 @@ fn select_writer(
     dir: &Path,
     explicit: Option<PathBuf>,
 ) -> Result<Credential> {
-    let files = Inventory::scan(dir, &expand(&cfg.hub.token_file)?, explicit.as_deref())?;
-    files.check(cfg)?;
+    let mut files = Inventory::scan(cfg, dir, explicit.as_deref(), expand)?;
     let path = if let Some(path) = explicit {
+        files.check(cfg)?;
         path
     } else {
-        let parent = std::path::absolute(config_path).map_err(|e| io_error(config_path, e))?;
-        let parent = parent.parent().unwrap_or(dir);
-        let nearby = Inventory::directory(parent)?;
-        nearby.check(cfg)?;
-        let matches: Vec<_> = nearby
+        let full = std::path::absolute(config_path).map_err(|e| io_error(config_path, e))?;
+        let parent = full.parent().unwrap_or(dir);
+        if parent != dir {
+            for path in paths(parent)? {
+                files.inspect(&path, false)?;
+            }
+        }
+        files.check(cfg)?;
+        let matches: Vec<_> = files
             .privileged
-            .into_iter()
-            .filter_map(|(p, role)| (role == need).then_some(p))
+            .iter()
+            .filter(|(p, (role, _))| *role == need && p.parent() == Some(parent))
+            .map(|(p, _)| p)
             .collect();
         let [path] = matches.as_slice() else {
             return Err(BusError::Nats(format!(
@@ -227,11 +299,13 @@ fn select_writer(
                 matches.len()
             )));
         };
-        path.clone()
+        (*path).clone()
     };
-    need.check(cfg, &path)?;
     match read_credential(&path)? {
-        Some(cred) if cred.role() == Some(need.role()) => Ok(cred),
+        Some(cred) if cred.role() == Some(need.role()) => {
+            files.check_one(cfg, need, cred.seat(), &path)?;
+            Ok(cred)
+        }
         _ => Err(BusError::Nats(format!(
             "{} requires role {}",
             path.display(),
@@ -268,7 +342,7 @@ mod tests {
                 .to_string()
                 .contains("found 0")
         );
-        let controller = write("custom.name", "controller");
+        let controller = write("custom.name", Role::Controller.as_str());
         write("other.cred", "host-restart");
         for role in [Controller, HostRestart] {
             assert_eq!(select(role, None).unwrap().role(), Some(role.role()));
@@ -283,7 +357,7 @@ mod tests {
                 .to_string()
                 .contains("requires role controller")
         );
-        write("another.cred", "controller");
+        write("another.cred", Role::Controller.as_str());
         let error = select(Controller, None).unwrap_err().to_string();
         assert!(
             error.contains("found 2")
@@ -292,7 +366,7 @@ mod tests {
         );
         assert_eq!(
             select(Controller, Some(controller)).unwrap().role(),
-            Some("controller")
+            Some(Role::Controller.as_str())
         );
     }
 

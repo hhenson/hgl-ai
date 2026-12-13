@@ -8,8 +8,8 @@ pub(super) fn checks(env: &crate::Env, cfg: &Config) -> Vec<Check> {
         .filter(|p| !p.is_empty())
         .map(|p| env.expand(&p.to_string_lossy()));
     let mut checks = vec![];
-    let result = Inventory::scan(&dir, &env.expand(&cfg.hub.token_file), selected.as_deref())
-        .and_then(|files| {
+    let result =
+        Inventory::scan(cfg, &dir, selected.as_deref(), |p| Ok(env.expand(p))).and_then(|files| {
             for file in &files.unknown {
                 checks.push(Check::warn(
                     "credential role",
@@ -17,7 +17,12 @@ pub(super) fn checks(env: &crate::Env, cfg: &Config) -> Vec<Check> {
                     "install a credential with a role line",
                 ));
             }
-            files.check(cfg)
+            files.check_bridge(
+                cfg,
+                selected
+                    .as_deref()
+                    .unwrap_or(&env.expand(&cfg.hub.token_file)),
+            )
         });
     let name = "controller credential isolation";
     checks.push(match result {
@@ -60,7 +65,7 @@ mod tests {
         verify(&cfg, None);
         std::fs::write(
             dir.join("other.cred"),
-            "role = \"controller\"\nseed = hidden",
+            "role = \"controller\"\nseat = \"leader\"\nseed = hidden",
         )
         .unwrap();
         verify(&cfg, Some("w1"));
@@ -70,15 +75,36 @@ mod tests {
         verify(&cfg, Some("w1"));
         cfg.seats.remove(0);
         verify(&cfg, Some("w1"));
-        cfg.seats = vec![control];
+        cfg.seats = vec![control.clone()];
+        // The default still has the worker even though the supplied config passes.
+        verify(&cfg, Some("w1"));
+        let default = dir.join("config.toml");
+        cfg.save(&default).unwrap();
         verify(&cfg, None);
+        let mut other = cfg.clone();
+        other.github.controller = "ctl2".into();
+        other.seats[0].name = Seat::new("ctl2").unwrap();
+        verify(&other, Some("ctl2"));
+        std::fs::write(dir.join("second.cred"), "role = controller\nseat = ctl2").unwrap();
+        verify(&cfg, Some("leader"));
+        verify(&other, Some("ctl2"));
+        std::fs::remove_file(dir.join("second.cred")).unwrap();
+        cfg.seats.clear();
+        cfg.save(&default).unwrap();
+        verify(&cfg, None);
+        cfg.seats = vec![control];
+        std::fs::write(dir.join("other.cred"), "role = controller").unwrap();
+        verify(&cfg, Some("leader"));
         std::fs::write(dir.join("restart.cred"), "role = host-restart").unwrap();
         verify(&cfg, Some("leader"));
-        cfg.seats = vec![worker];
         std::fs::remove_file(dir.join("other.cred")).unwrap();
+        verify(&cfg, Some("leader"));
+        cfg.seats = vec![worker];
         verify(&cfg, Some("w1"));
         cfg.seats.clear();
         std::fs::write(dir.join("other.cred"), "role = controller").unwrap();
+        verify(&cfg, None);
+        std::fs::remove_file(dir.join("restart.cred")).unwrap();
         verify(&cfg, None);
         std::fs::write(dir.join("missing.cred"), "seed = hidden").unwrap();
         let all = checks(&f.env, &cfg);

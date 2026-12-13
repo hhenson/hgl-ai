@@ -30,6 +30,9 @@ enum Cmd {
         /// Check this account before installing a controller or host-restart credential.
         #[arg(long)]
         credential_role: Option<hgl_ai_bus::privilege::Privilege>,
+        /// Seat binding of the proposed controller credential. Omit for the operator.
+        #[arg(long, requires = "credential_role")]
+        seat: Option<hgl_ai_proto::Seat>,
     },
 }
 
@@ -55,12 +58,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             file,
             coordinator,
             credential_role,
+            seat,
         } => {
             let coordinator = coordinator
                 .as_deref()
                 .map(hgl_ai_config::Config::load)
                 .transpose()?;
-            let Some(cfg) = check(ctx, &file, credential_role)? else {
+            let Some(cfg) = check(ctx, &file, credential_role.map(|r| (r, seat)))? else {
                 return Ok(EXIT_FAIL);
             };
             if credential_role.is_some() {
@@ -125,20 +129,16 @@ async fn check_caps(
 fn check(
     ctx: &Ctx,
     file: &std::path::Path,
-    credential_role: Option<hgl_ai_bus::privilege::Privilege>,
+    credential_role: Option<(hgl_ai_bus::privilege::Privilege, Option<hgl_ai_proto::Seat>)>,
 ) -> anyhow::Result<Option<hgl_ai_config::Config>> {
     let mut problems: Vec<String> = Vec::new();
     let config = hgl_ai_config::Config::load(file);
     match &config {
         Ok(cfg) => {
-            if let Some(role) = credential_role {
-                let dir = hgl_ai_config::Config::account_config_dir()?;
-                if let Err(e) = role
-                    .check(cfg, &dir)
-                    .and_then(|()| hgl_ai_bus::privilege::check_seats(cfg))
-                {
-                    problems.push(e.to_string());
-                }
+            if let Some((role, seat)) = credential_role
+                && let Err(e) = hgl_ai_bus::privilege::check_proposed(cfg, role, seat.as_ref())
+            {
+                problems.push(e.to_string());
             }
             for m in cfg.missing_deployment_values() {
                 problems.push(format!("missing {}: {}; fix: {}", m.name, m.detail, m.fix));

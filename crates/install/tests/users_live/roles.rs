@@ -651,6 +651,7 @@ async fn only_builders_write_verdicts() {
         seed,
         user: None,
         role: None,
+        seat: None,
     };
     let bare = Bus::connect_with(&hub.url, Some(bare)).await.unwrap();
     assert!(may_write_verdicts(&bare, "lab1").await.unwrap());

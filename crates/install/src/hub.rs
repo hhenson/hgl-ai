@@ -33,6 +33,22 @@ pub struct SchedulerHealth {
 }
 
 pub trait Hub {
+    /// Cutoff for the previous release key, after the server confirms rotation.
+    fn state_sequence(
+        &self,
+        cfg: &Config,
+        admin: hgl_ai_bus::Credential,
+    ) -> impl Future<Output = Result<u64, String>> {
+        async {
+            let hub = connect_as(cfg, Some(admin)).await?;
+            let stream = hub
+                .js
+                .get_stream(format!("KV_{}", hgl_ai_bus::KV_STATE))
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(stream.cached_info().state.last_sequence)
+        }
+    }
     /// Connect with the host configuration (client install).
     fn check(&self, cfg: &Config) -> impl Future<Output = Result<(), BusError>>;
     /// Authenticate an explicitly supplied role, independently of the installer environment.
@@ -998,6 +1014,14 @@ pub(crate) mod fake {
     }
 
     impl Hub for FakeHub {
+        async fn state_sequence(
+            &self,
+            _cfg: &Config,
+            admin: hgl_ai_bus::Credential,
+        ) -> Result<u64, String> {
+            assert_eq!(admin.role(), Some("admin"));
+            Ok(112)
+        }
         async fn check(&self, cfg: &Config) -> Result<(), BusError> {
             self.answer("check", cfg)
         }

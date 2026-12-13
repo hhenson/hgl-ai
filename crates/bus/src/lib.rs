@@ -73,7 +73,7 @@ pub use inbox_release::{
     InboxRelease, NoticeReason, PendingNotice, PendingNoticeMeta, RELEASE_ADMIT_LIMIT,
     RELEASE_FENCE_LIMIT, RELEASE_VALUE_LIMIT, ReleaseDecision, ReleaseEntry, ReleaseFence,
     SlotAllocator, encoded_inbox_release_size, generate_release_seed, inbox_release_key,
-    inbox_release_notice_slot_key,
+    inbox_release_notice_slot_key, release_pin_path,
 };
 pub use inbox_wait::{CHECK_BUDGET, Deadline, InboxHeld, MAX_LISTED, WallDeadline, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
