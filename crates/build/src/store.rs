@@ -1086,7 +1086,7 @@ pub async fn send_receipt(
     s: &Summary,
     issue: u64,
 ) -> Result<(), StoreError> {
-    publish_receipt_inner(bus, from, to, s, issue, None, false).await
+    publish_receipt_inner(bus, from, to, s, issue, None, ReceiptRoute::Ordinary).await
 }
 
 pub use hgl_ai_proto::build::{
@@ -1160,7 +1160,41 @@ pub async fn publish_receipt(
     issue: u64,
     generation: Option<ReceiptGeneration>,
 ) -> Result<(), StoreError> {
-    publish_receipt_inner(bus, from, to, s, issue, generation, true).await
+    publish_receipt_inner(bus, from, to, s, issue, generation, ReceiptRoute::WithEvent).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptRoute {
+    Ordinary,
+    WithEvent,
+    Protected,
+}
+
+/// A release needs evidence on the protected builder subject. It never
+/// publishes a PR verdict or accepts an ordinary reply as delivery proof.
+pub async fn publish_job_receipt(
+    bus: &Bus,
+    from: &Seat,
+    to: &Seat,
+    s: &Summary,
+    job: &BuildJob,
+    seq: u64,
+) -> Result<(), StoreError> {
+    let route = if job.is_release() {
+        ReceiptRoute::Protected
+    } else {
+        ReceiptRoute::WithEvent
+    };
+    publish_receipt_inner(
+        bus,
+        from,
+        to,
+        s,
+        job.issue,
+        Some(ReceiptGeneration::Delivery(seq)),
+        route,
+    )
+    .await
 }
 
 /// Complete an interrupted delivery on the ordinary receipt path. A retained
@@ -1180,12 +1214,11 @@ pub(crate) async fn relay_receipt(
         s,
         issue,
         Some(ReceiptGeneration::Delivery(seq)),
-        false,
+        ReceiptRoute::Ordinary,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn publish_receipt_inner(
     bus: &Bus,
     from: &Seat,
@@ -1193,7 +1226,7 @@ async fn publish_receipt_inner(
     s: &Summary,
     issue: u64,
     generation: Option<ReceiptGeneration>,
-    sidecar: bool,
+    route: ReceiptRoute,
 ) -> Result<(), StoreError> {
     let Some(head) = s
         .head
@@ -1212,6 +1245,34 @@ async fn publish_receipt_inner(
     n.issue = issue;
     let msg_id = generation.map_or_else(|| n.msg_id(), |generation| generation.message_id(to));
     if let Some(generation) = generation {
+        if route == ReceiptRoute::Protected {
+            hgl_ai_bus::check_note(&n).map_err(|e| StoreError::Other(e.to_string()))?;
+            let subject = to.builder_subject();
+            let retained = || bus.retained_note_on(&subject, generation.sequence(), &msg_id);
+            let copy = match retained().await? {
+                Some(copy) => copy,
+                None => {
+                    if !bus.send_builder_receipt(&n, &msg_id).await?.duplicate {
+                        return Ok(());
+                    }
+                    // Message IDs deduplicate across subjects. Retry until
+                    // the protected copy exists or the collision expires.
+                    retained().await?.ok_or_else(|| {
+                        BusError::Nats(format!(
+                            "duplicate {msg_id} without a protected builder receipt"
+                        ))
+                    })?
+                }
+            };
+            n.created_at.clone_from(&copy.note.created_at);
+            return if copy.note == n {
+                Ok(())
+            } else {
+                Err(StoreError::Other(format!(
+                    "conflicting protected receipt {msg_id}"
+                )))
+            };
+        }
         if bus
             .retained_note(Some(to), generation.sequence(), &msg_id)
             .await?
@@ -1226,7 +1287,9 @@ async fn publish_receipt_inner(
     } else {
         bus.send(&n).await?;
     }
-    if sidecar && let Some(event) = build_event(&n, s, generation) {
+    if route == ReceiptRoute::WithEvent
+        && let Some(event) = build_event(&n, s, generation)
+    {
         bus.publish_hub_event_best_effort(&event).await;
     }
     Ok(())

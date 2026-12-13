@@ -4191,15 +4191,7 @@ async fn finish(
             for seat in to {
                 let sent = match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
                     Ok(true) => {
-                        store::publish_receipt(
-                            bus,
-                            &lane.inbox,
-                            seat,
-                            s,
-                            job.issue,
-                            Some(store::ReceiptGeneration::Delivery(seq)),
-                        )
-                        .await
+                        store::publish_job_receipt(bus, &lane.inbox, seat, s, job, seq).await
                     }
                     Ok(false) => return Settlement::Ack,
                     Err(e) => Err(e),

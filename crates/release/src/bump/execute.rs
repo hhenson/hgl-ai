@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     Error, Result, Settings,
+    builds::{Fleet, Requests, Verdict},
     exec::{self, Gh},
     forge::{
         self, Adapter, BranchPulls, Fence, Forge, ForgeWrite, NewPullRequest, PullRequest,
@@ -133,6 +134,8 @@ pub(super) struct Record {
     head: Option<String>,
     pr: Option<u64>,
     landed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    builds: Option<Requests>,
     tag_intent: bool,
     tagged: bool,
     status_after: Option<u64>,
@@ -650,6 +653,7 @@ async fn run<G: Gh, L: LockAcquire, P: LandingProgress>(
             head: None,
             pr: None,
             landed: None,
+            builds: None,
             tag_intent: false,
             tagged: false,
             status_after: None,
@@ -969,6 +973,27 @@ impl<G: Gh> Operation<'_, G> {
                 publish::validate_targets(gh, target, s, release, r, &merged, None).await?;
                 publish::preflight(gh, api, release, &merged).await?;
                 owner(gh, target, target.owner()).await?;
+                guard.check("requesting release builds").await?;
+                let key = hgl_ai_proto::repo_key(repo);
+                if r.builds.is_none() {
+                    r.builds = Some(bus.plan(&key, &merged).await?);
+                    journal.save(r).await?;
+                }
+                let builds = r.builds.as_ref().expect("stored above");
+                match bus.check(builds, &key, &merged).await? {
+                    Verdict::Passed => {}
+                    Verdict::Pending(why) => {
+                        return Err(Error::LandingStopped(format!(
+                            "{why}. Rerun gh bump to resume"
+                        )));
+                    }
+                    Verdict::Failed(why) => {
+                        // A new invocation may retry both platforms together.
+                        r.builds = None;
+                        journal.save(r).await?;
+                        return Err(invalid(why));
+                    }
+                }
                 if target.main_head(gh).await? != tip {
                     return Err(invalid("main advanced during tag preflight; tag refused"));
                 }

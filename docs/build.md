@@ -70,11 +70,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   of the default branch with no pull request head; `release` is the release workflow or a
   release tag (`refs/tags/*`). Local/CI `hgl-ai build run` classifies `main`,
   `pull-request`, `release`, `workflow-dispatch`, and `nightly` from `GITHUB_REF`,
-  `GITHUB_EVENT_NAME`, and `--pr-base`; remote builder jobs (`BuildJob`) do not carry an
-  external workflow event or tag trigger, so they classify as pull request (`verdict`,
-  `issue > 0`, or `base`) or `main` (otherwise). `release`, `workflow-dispatch`, and
-  `nightly`-only differentiation therefore applies to local/CI `hgl-ai build run`
-  invocations (`release.yml` calls `ci/release-package.sh` directly). Pull request builds
+  `GITHUB_EVENT_NAME`, and `--pr-base`. Remote jobs without an explicit trigger
+  classify as pull request (`verdict`, `issue > 0`, or `base`) or `main` (otherwise).
+  Remote release jobs pin the active recipe and use the release trigger before
+  publication. They request every platform step, bypass pass reuse and return
+  a protected builder receipt. Each platform needs at least one release step.
+  Only steps excluded by `on` may be skipped. The gate requires an NKey hub
+  with builder grants and upgraded builders. On single-user builders, map
+  each publishing hub user (the `user` in the admin or lander credential)
+  to its public NKey in `single_user.seat_keys`. Keep the host and seat names
+  mapped to their seat keys. A pending `gh bump` exits 3. Rerun it to
+  resume. A lost or displaced delivery fails the attempt. Pull request builds
   skip `on = ["main", "release"]` steps as `skipped (main/release only)` even on a
   `full` gate build, and full-step gate counts exclude them unless a selected downstream
   step is skipped because its trigger-excluded prerequisite did not run (hgl-ai#1385).

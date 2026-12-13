@@ -406,6 +406,15 @@ async fn a_handover_attachment_cannot_inherit_a_replacements_failure() {
 }
 
 #[test]
+fn release_builds_neither_attach_nor_reuse_a_pass() {
+    let mut j = job("a");
+    j.worktree_trigger = Some(hgl_ai_proto::build::Trigger::ReleaseTag);
+    j.issue = 0;
+    j.recipe_rev = Some(5);
+    assert!(Identity::of(&j, 5, &["test"], &facts()).is_none());
+}
+
+#[test]
 fn an_explicit_trigger_is_part_of_the_snapshot_identity() {
     use hgl_ai_proto::build::Trigger;
     let mut j = job("a");
