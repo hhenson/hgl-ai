@@ -35,6 +35,7 @@ pub(crate) mod generated;
 pub(crate) mod owner_questions;
 pub(crate) mod signoff;
 pub(crate) mod stack;
+pub(crate) mod waiver;
 
 use std::collections::BTreeMap;
 
