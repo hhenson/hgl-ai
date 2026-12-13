@@ -4,6 +4,93 @@
 repo = "hgl-ai"
 env = { CARGO_TERM_COLOR = "never" }
 
+# The first four steps can overlap on audited Linux builders (docs/build.md).
+# Keep CI checks together, and let Cargo fingerprint each integration invocation
+# in the default group. Hub fixtures and the in-checkout build keep their own roots.
+[[step]]
+name = "test"
+# The live tests use nats-server from PATH and skip without it.
+# Builders also run this imported recipe against checkouts predating the runner.
+run = """
+# Match the hosted Linux job, including the cap and nested turn OOM cases.
+if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
+if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
+  cargo test --workspace --locked --message-format=json
+else
+  cargo run --locked -p hgl-ai-ci -- test-workspace --message-format=json --verify-test-list
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+# An iteration build gives the runner its changed paths; it runs the harnesses of the
+# changed packages and their dependents. A gate build always runs all (hgl-ai#1698).
+env = { HGL_AI_TEST_SELECT = "changed-paths" }
+cargo_group = "workspace"
+memcap_gb = 40
+time = "40m"
+parser = "cargo"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "clippy"
+run = "cargo clippy --workspace --all-targets --all-features --locked --message-format=json -- -D warnings"
+platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", "clippy.toml", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", "release.toml", "containers/versions.toml", ".github/workflows/release.yml"]
+cargo_group = "clippy"
+memcap_gb = 16
+time = "30m"
+parser = "cargo"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "web"
+# The console's telemetry page: npm ci, types, vitest, the build; and the checked-in
+# web/dist must be what the sources build to (the binary embeds it).
+run = '''
+if [ ! -d crates/console/web ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']web["'"'"']' recipes/hgl-ai.toml; then
+  echo 'skipped: no crates/console/web'
+else
+  set -eu
+  src=$(cd crates/console/web && pwd -P)
+  stage=$(mktemp -d "${TMPDIR:?}/web.XXXXXXXX")
+  (cd "$src" && tar --exclude=./node_modules --exclude=./dist -cf "$stage/inputs.tar" .)
+  mkdir "$stage/src"
+  cd "$stage/src"
+  tar -xf "$stage/inputs.tar"
+  npm ci --no-audit --no-fund
+  npm run typecheck
+  if [ -n "${RUST_TEST_THREADS:-}" ]; then
+    npm test -- --maxWorkers="$RUST_TEST_THREADS"
+  else
+    npm test
+  fi
+  npm run build
+  diff -qr "$src/dist" dist
+fi
+'''
+platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**"]
+cargo_group = "web"
+memcap_gb = 4
+# Node and WASM reserve far more address space than they use.
+address_limit = false
+time = "15m"
+parser = "lines"
+needs = ["tool:node", "tool:npm"]
+
+[[step]]
+name = "fmt"
+run = "cargo fmt --all --check"
+platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**"]
+cargo_group = "fmt"
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+# `Diff in <file>:<line>:` per unformatted hunk.
+patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
+
 [[step]]
 name = "deployment-literals"
 # Imported recipes run on Python-era checkouts too. The CI package name
@@ -51,7 +138,7 @@ fi
 """
 platforms = ["linux", "macos"]
 # Check every change because script paths and farm inputs can occur anywhere.
-cargo_group = "structure"
+cargo_group = "checks"
 memcap_gb = 4
 time = "10m"
 parser = "lines"
@@ -160,30 +247,6 @@ parser = "lines"
 needs = ["tool:cargo", "tool:podman"]
 
 [[step]]
-name = "fmt"
-run = "cargo fmt --all --check"
-platforms = ["linux", "macos"]
-paths = ["crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**"]
-cargo_group = "checks"
-memcap_gb = 4
-time = "10m"
-parser = "lines"
-needs = ["tool:cargo"]
-# `Diff in <file>:<line>:` per unformatted hunk.
-patterns = { error = ['^Diff in (?P<file>.+?):(?P<line>\d+):'] }
-
-[[step]]
-name = "clippy"
-run = "cargo clippy --workspace --all-targets --all-features --locked --message-format=json -- -D warnings"
-platforms = ["linux", "macos"]
-paths = ["crates/**", "Cargo.*", "clippy.toml", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", "release.toml", "containers/versions.toml", ".github/workflows/release.yml"]
-cargo_group = "clippy"
-memcap_gb = 16
-time = "30m"
-parser = "cargo"
-needs = ["tool:cargo"]
-
-[[step]]
 name = "test-workspace"
 # The parallel workspace test runner: unit tests, binary stability, and coloured Cargo output (#1335, #1353).
 run = """
@@ -199,30 +262,6 @@ cargo_group = "checks"
 memcap_gb = 4
 time = "10m"
 parser = "lines"
-needs = ["tool:cargo"]
-
-[[step]]
-name = "test"
-# The live tests use nats-server from PATH and skip without it.
-# Builders also run this imported recipe against checkouts predating the runner.
-run = """
-# Match the hosted Linux job, including the cap and nested turn OOM cases.
-if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
-if [ ! -f crates/ci/Cargo.toml ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'hgl-ai-ci' recipes/hgl-ai.toml; then
-  cargo test --workspace --locked --message-format=json
-else
-  cargo run --locked -p hgl-ai-ci -- test-workspace --message-format=json --verify-test-list
-fi
-"""
-platforms = ["linux", "macos"]
-paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
-# An iteration build gives the runner its changed paths; it runs the harnesses of the
-# changed packages and their dependents. A gate build always runs all (hgl-ai#1698).
-env = { HGL_AI_TEST_SELECT = "changed-paths" }
-cargo_group = "workspace"
-memcap_gb = 40
-time = "40m"
-parser = "cargo"
 needs = ["tool:cargo"]
 
 [[step]]
@@ -524,7 +563,6 @@ paths = [
     "recipes/hgl-ai.toml",
     ".github/workflows/ci.yml",
 ]
-cargo_group = "forge"
 memcap_gb = 16
 time = "10m"
 parser = "lines"
@@ -580,38 +618,6 @@ memcap_gb = 8
 time = "15m"
 parser = "lines"
 needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:nats-server", "tool:podman"]
-
-[[step]]
-name = "web"
-# The console's telemetry page: npm ci, types, vitest, the build; and the checked-in
-# web/dist must be what the sources build to (the binary embeds it).
-run = '''
-if [ ! -d crates/console/web ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']web["'"'"']' recipes/hgl-ai.toml; then
-  echo 'skipped: no crates/console/web'
-else
-  set -eu
-  src=$(cd crates/console/web && pwd -P)
-  stage=$(mktemp -d "${TMPDIR:?}/web.XXXXXXXX")
-  (cd "$src" && tar --exclude=./node_modules --exclude=./dist -cf "$stage/inputs.tar" .)
-  mkdir "$stage/src"
-  cd "$stage/src"
-  tar -xf "$stage/inputs.tar"
-  npm ci --no-audit --no-fund
-  npm run typecheck
-  npm test
-  npm run build
-  diff -qr "$src/dist" dist
-fi
-'''
-platforms = ["linux", "macos"]
-paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**"]
-cargo_group = "web"
-memcap_gb = 4
-# Node and WASM reserve far more address space than they use.
-address_limit = false
-time = "15m"
-parser = "lines"
-needs = ["tool:node", "tool:npm"]
 
 [[step]]
 name = "bridge-integration-linux"
@@ -709,7 +715,6 @@ name = "gh-routing-integration"
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::routing_tiers coord::idle::tests::alerts_"
 platforms = ["linux", "macos"]
 paths = ["crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
-cargo_group = "forge"
 memcap_gb = 16
 time = "10m"
 parser = "lines"
@@ -781,7 +786,6 @@ name = "release-import-integration"
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::bump_import && cargo test -p hgl-ai-forge --locked --features integration-tests --lib -- forge::github::git::real_git_push_creates_only_a_missing_tag forge::github::git::real_git_moves_a_branch_only_from_the_expected_commit"
 platforms = ["linux", "macos"]
 paths = ["release.toml", "crates/release/**", "crates/forge/src/forge/git.rs", "crates/forge/src/forge/github/git.rs", "crates/forge/src/forge/version_only.rs", "crates/gh/src/tests/live/bump*.rs", "crates/gh/src/tier.rs", "crates/forge/src/exec.rs", "crates/forge/src/guard.rs", "crates/bus/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
-cargo_group = "forge"
 memcap_gb = 16
 time = "10m"
 parser = "lines"
@@ -794,7 +798,6 @@ name = "forge-write-integration"
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- forge::tests::forgejo_live_write"
 platforms = ["linux"]
 paths = ["crates/forge/src/forge/forgejo.rs", "crates/forge/src/forge/forgejo/**", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/forge/src/forge/private_text.rs", "crates/forge/src/forge/write.rs", "crates/hgl-ai/src/cmd/forge.rs", "crates/gh/src/forge/tests/forgejo_live_write.rs", "crates/gh/src/forge/tests/forgejo_live_write/**", "crates/gh/src/thread_resolve.rs", "crates/config/**", "crates/bus/**", "crates/proto/**", "crates/install/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
-cargo_group = "forge"
 memcap_gb = 16
 time = "15m"
 parser = "lines"
@@ -806,7 +809,6 @@ name = "release-back-credentials"
 run = "cargo test -p hgl-ai-forge --locked --features integration-tests --lib -- forge::github::app::service::live_tests"
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/src/cmd/gh/release_back*", "crates/forge/src/forge/github/app.rs", "crates/forge/src/forge/github/app/**", "examples/release-back*.toml", "packaging/release-back/**", "recipes/hgl-ai.toml"]
-cargo_group = "forge"
 memcap_gb = 8
 time = "10m"
 parser = "lines"
@@ -819,7 +821,6 @@ name = "release-back-integration"
 run = "cargo test -p hgl-ai-release --locked --features integration-tests --lib -- release_back::tests::promote::live_"
 platforms = ["linux", "macos"]
 paths = ["crates/release/**", "crates/forge/src/forge/git.rs", "crates/forge/src/forge/release_back.rs", "crates/forge/src/forge/github/release_back.rs", "crates/forge/src/forge/forgejo/release_back.rs", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
-cargo_group = "forge"
 memcap_gb = 8
 time = "10m"
 parser = "lines"
@@ -884,8 +885,10 @@ name = "roles-fixtures-integration"
 # Keep the number of simultaneous fixture processes independent of builder size.
 # Skip the fake-only cases and those covered by dedicated integration steps.
 run = """
+threads="${RUST_TEST_THREADS:-4}"
+if [ "$threads" -gt 4 ]; then threads=4; fi
 cargo test --locked -p hgl-ai-roles --features integration-tests --lib -- \
-  --test-threads=4 \
+  --test-threads="$threads" \
   tests::build_receipts:: tests::class:: tests::clean:: tests::disk:: tests::ends:: \
   tests::failover:: tests::hold:: tests::leases:: tests::priority:: tests::registry:: \
   tests::reuse:: tests::soft_limit:: tests::trees:: tests::turns:: tests::work:: \
@@ -1060,7 +1063,6 @@ paths = [
     "recipes/hgl-ai.toml",
     ".github/workflows/ci.yml",
 ]
-cargo_group = "forge"
 memcap_gb = 16
 time = "30m"
 parser = "lines"

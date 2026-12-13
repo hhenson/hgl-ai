@@ -232,15 +232,27 @@ fn a_selection_chooses_harnesses_and_never_reaches_a_child() {
         for key in ["HGL_AI_CHANGED_PATHS", "HGL_AI_CHANGED_ALL"] {
             assert!(std::env::var_os(key).is_none(), "{key} reached a child");
         }"#;
-    for name in ["a", "b"] {
+    // Exercise the measured split with real libtest. The prefix match
+    // belongs to the remainder and an ignored case must stay ignored.
+    let extra = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn anything_that_could_be_lost_keeps_the_tree() {}
+    #[test]
+    #[ignore]
+    fn anything_that_could_be_lost_keeps_the_tree_too() { panic!() }
+}
+"#;
+    for (name, lib, cases) in [("a", "a", ""), ("b", "hgl_ai_tree", extra)] {
         repo.write(
             &format!("{name}/Cargo.toml"),
-            &format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'\n"),
+            &format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'\n[lib]\nname = '{lib}'\n"),
         );
         repo.write(
             &format!("{name}/src/lib.rs"),
             &format!(
-                "/// ```\n/// {}\n/// ```\npub fn f() {{}}\n#[test]\nfn {name}_runs() {{{unseen}\n}}\n",
+                "/// ```\n/// {}\n/// ```\npub fn f() {{}}\n#[test]\nfn {name}_runs() {{{unseen}\n}}\n{cases}",
                 unseen.replace('\n', " ")
             ),
         );
@@ -291,6 +303,18 @@ fn a_selection_chooses_harnesses_and_never_reaches_a_child() {
         &["test a_runs ... ok", "test b_runs ... ok"],
     );
     assert!(!full.contains("test selection:"), "{full}");
+    for line in [
+        "test tests::anything_that_could_be_lost_keeps_the_tree ... ok",
+        "test tests::anything_that_could_be_lost_keeps_the_tree_too ... ignored",
+        "test b_runs ... ok",
+    ] {
+        assert_eq!(full.matches(line).count(), 1, "{full}");
+    }
+    assert_eq!(
+        full.matches("Running unittests src/lib.rs").count(),
+        3,
+        "{full}"
+    );
     // A shared input anywhere in the change: every harness runs.
     assert_output(
         run("a/src/lib.rs", "a/src/lib.rs rust-toolchain.toml"),

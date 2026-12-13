@@ -215,6 +215,22 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
   executable it compares one reused harness's test list with a cold build, and fails
   on a difference.
+- For hgl-ai, enable overlap on a native Linux builder by setting `hgl-ai` under
+  `[builder.parallel_revisions]` to the exact revision reported by the lander
+  after import. Check the step pool and cgroup support first. To run the first
+  four steps together allow 64 GiB and 16 cores per build. Leave macOS serial.
+  Recheck this audit before advancing the revision.
+  - `test`, `clippy`, `web` and `fmt` use distinct groups. Formatting reads
+    sources. Web installs and builds in step scratch and only compares tracked
+    dist. Scans share `checks`. The filtered role image builds in `role-image`.
+  - Integration invocations in the default group share Cargo fingerprints,
+    including forge and CLI tests. Hub steps keep their own group. Each command
+    still builds its own targets with its original features and filters. No
+    command needs an earlier step's output. Live fixtures keep private servers,
+    ports, accounts and stores. Only `build_cli` redirects both Cargo directories
+    to the ignored checkout target. The other layout uses the default group.
+  - Only the musl step writes the release directory. No other step consumes it.
+    All steps retain their individual names for `--steps`.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.
@@ -501,7 +517,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     in arrival order. A cap above the pool maximum yields `not-run`. An audited
     build gets one step per four cores in its CPU share, from one to eight.
     The lane divides that CPU share among step slots for `CARGO_BUILD_JOBS`
-    and `CMAKE_BUILD_PARALLEL_LEVEL`, preserving smaller recipe settings.
+    and `CMAKE_BUILD_PARALLEL_LEVEL`, and sets `RUST_TEST_THREADS` the same way,
+    preserving smaller recipe settings. Native builders without a pool also
+    default libtest to the build's CPU share. The hgl-ai workspace runner
+    divides the smaller of available CPUs, Cargo jobs and libtest threads
+    among up to four simultaneous harnesses, at most eight threads each.
+    Doctests run separately. The web step uses the thread limit for Vitest.
     One process takes a builder's jobs: it holds a `flock` on this host and the lease
     `HGL_LOCKS/builder.<label>` (holder `<host> pid <pid> (builder) id <host-id>`, taken
     over as PROTO-6 says) before it cleans, connects or takes a job; a second `builder

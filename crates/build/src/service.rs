@@ -2818,6 +2818,13 @@ async fn execute_job(
             }
         }
         let mut env = driver::build_env(&job.id, &ws);
+        // Native lanes without a memory pool still share CPUs between builds.
+        // Pooled lanes also divide by step width, after applying recipe settings.
+        if lane.step_pool.is_none() && lane.exec.kind() == "local" {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let threads = driver::admission::cores_per_build(cores, lane.slots);
+            env.push(("RUST_TEST_THREADS".into(), threads.to_string()));
+        }
         env.push((
             "HGL_AI_BUILD_COLD".into(),
             if job.cold { "1" } else { "0" }.into(),
