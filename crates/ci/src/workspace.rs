@@ -1,6 +1,7 @@
 //! Discover Cargo's unified workspace harnesses, then run the prebuilt executables.
 //! Invoking Cargo separately for each harness can replace a shared binary while a
 //! different harness is spawning it (hgl-ai#1335).
+pub(crate) mod inventory;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -427,15 +428,26 @@ fn run_harnesses(
             });
         }
         drop(send);
-        let mut passed = true;
-        for (log, result) in recv {
-            if log.is_file() {
-                print_log(&log, out)?;
-            }
-            passed &= result?;
-        }
-        Ok(passed)
+        collect_results(recv, discovery.harnesses.len(), out)
     })
+}
+
+fn collect_results(
+    results: impl IntoIterator<Item = (PathBuf, Result<bool>)>,
+    expected: usize,
+    out: &mut impl Write,
+) -> Result<bool> {
+    let mut passed = true;
+    let mut seen = BTreeSet::new();
+    for (log, result) in results {
+        if log.is_file() {
+            print_log(&log, out)?;
+        }
+        passed &= result?;
+        seen.insert(log);
+    }
+    anyhow::ensure!(seen.len() == expected, "missing workspace harness result");
+    Ok(passed)
 }
 
 fn checked_stdout(command: &mut Command) -> Result<String> {
@@ -465,11 +477,14 @@ fn verify_test_list(discovery: &Discovery, root: &Path, out: &mut impl Write) ->
         cargo.args(["--features", &sample.artifact.features.join(",")]);
     }
     let cold = checked_stdout(cargo.arg("--").args(args))?;
+    compare_lists(&sample.artifact.target.name, &warm, &cold, out)
+}
+
+fn compare_lists(name: &str, warm: &str, cold: &str, out: &mut impl Write) -> Result<()> {
     let mut actual: Vec<_> = warm.lines().collect();
     let mut expected: Vec<_> = cold.lines().collect();
     actual.sort_unstable();
     expected.sort_unstable();
-    let name = &sample.artifact.target.name;
     if actual != expected {
         eprint!("{}", test_list_diff(&actual, &expected));
         bail!("{name}: reused and cold test lists differ");
@@ -626,6 +641,21 @@ pub(crate) fn run(options: &Options) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_pass_cannot_hide_a_failed_or_missing_harness() {
+        let results = |first| [("one".into(), Ok(first)), ("two".into(), Ok(true))];
+        assert!(collect_results(results(true), 2, &mut io::sink()).unwrap());
+        assert!(!collect_results(results(false), 2, &mut io::sink()).unwrap());
+        assert!(collect_results(results(true), 3, &mut io::sink()).is_err());
+    }
+
+    #[test]
+    fn a_reused_harness_must_include_every_cold_test() {
+        let cold = "one: test\ntwo: test\n";
+        assert!(compare_lists("demo", "two: test\none: test", cold, &mut io::sink()).is_ok());
+        assert!(compare_lists("demo", "one: test", cold, &mut io::sink()).is_err());
+    }
 
     #[test]
     fn applies_config_fallback_override_and_relative_settings() {
