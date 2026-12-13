@@ -101,10 +101,6 @@ impl<B: BusApi> RoleService<B> for Service {
         hgl_ai_tree::read_task_or_removing(dir).ok()
     }
 
-    fn tree_record(&self, dir: &Path, file: &TaskFile) -> hgl_ai_proto::TreeRecord {
-        self.trees.record(dir, file, 0)
-    }
-
     fn task_dir_name(&self, task: &TaskKey, review: bool) -> String {
         hgl_ai_tree::layout::task_dir_name(task, review)
     }

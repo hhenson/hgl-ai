@@ -180,8 +180,6 @@ struct Inner {
     tree_scans: AtomicU64,
     tree_read_down: AtomicBool,
     tree_put_down: AtomicBool,
-    tree_del_failures: Mutex<usize>,
-    tree_del_attempts: AtomicU64,
     state_down: AtomicBool,
     /// Remaining `state_get` failures by key.
     state_get_failures: Mutex<HashMap<String, u64>>,
@@ -833,14 +831,6 @@ impl FakeBus {
         g(&self.0.trees).clone()
     }
 
-    pub fn fail_tree_dels(&self, count: usize) {
-        *g(&self.0.tree_del_failures) = count;
-    }
-
-    pub fn tree_del_attempts(&self) -> u64 {
-        self.0.tree_del_attempts.load(Ordering::SeqCst)
-    }
-
     pub async fn wait_until(&self, mut pred: impl FnMut() -> bool) {
         let mut rx = self.0.watch.subscribe();
         loop {
@@ -995,27 +985,11 @@ impl Registry for FakeBus {
         Ok(merged)
     }
     async fn tree_del(&self, key: &str) -> Result<()> {
-        self.0.tree_del_attempts.fetch_add(1, Ordering::SeqCst);
-        {
-            let mut left = g(&self.0.tree_del_failures);
-            if *left > 0 {
-                *left -= 1;
-                return Err(no_responders());
-            }
-        }
         g(&self.0.trees).remove(key);
         self.0.watch.bump();
         Ok(())
     }
     async fn tree_del_of(&self, rec: &TreeRecord) -> Result<()> {
-        self.0.tree_del_attempts.fetch_add(1, Ordering::SeqCst);
-        {
-            let mut left = g(&self.0.tree_del_failures);
-            if *left > 0 {
-                *left -= 1;
-                return Err(no_responders());
-            }
-        }
         let mut trees = g(&self.0.trees);
         if trees
             .get(&rec.key())

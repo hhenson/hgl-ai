@@ -283,110 +283,21 @@ impl<B: BusApi> Bridge<B> {
             }
         }
     }
-}
 
-pub(crate) struct RegistryEntry {
-    pub(crate) mutex: Arc<tokio::sync::Mutex<()>>,
-    released: watch::Sender<u64>,
-}
-
-impl RegistryEntry {
-    fn new() -> Self {
-        Self {
-            mutex: Arc::default(),
-            released: watch::channel(0).0,
-        }
-    }
-}
-
-/// Result of attempting to acquire an in-process registry mutex without blocking.
-pub(crate) enum RegistryTry {
-    Acquired(RegistryGuard),
-    Busy(watch::Receiver<u64>),
-}
-
-/// Guard holding an in-process registry mutex; notifies seats waiting on this key on drop.
-pub struct RegistryGuard {
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-    released: watch::Sender<u64>,
-    #[cfg(any(test, feature = "test-util"))]
-    notify: watch::Sender<u64>,
-}
-
-impl Drop for RegistryGuard {
-    fn drop(&mut self) {
-        self.guard.take();
-        self.released.send_modify(|n| *n = n.wrapping_add(1));
-        #[cfg(any(test, feature = "test-util"))]
-        self.notify.send_modify(|n| *n = n.wrapping_add(1));
-    }
-}
-
-fn registry_entry_locked(
-    reg: &mut std::collections::BTreeMap<String, Arc<RegistryEntry>>,
-    key: &str,
-) -> Arc<RegistryEntry> {
-    reg.retain(|_, e| {
-        Arc::strong_count(e) > 1
-            || Arc::strong_count(&e.mutex) > 1
-            || e.released.receiver_count() > 0
-    });
-    reg.entry(key.to_string())
-        .or_insert_with(|| Arc::new(RegistryEntry::new()))
-        .clone()
-}
-
-impl<B: BusApi> Bridge<B> {
-    /// The registry lock of the tree `key` (hgl-ai#58). Entries no one holds, clones, or waits
-    /// for are dropped here.
-    fn registry_entry(&self, key: &str) -> Arc<RegistryEntry> {
+    /// The registry lock of the tree `key` (hgl-ai#58). Locks no one holds or waits for are
+    /// dropped here.
+    fn registry_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut reg = lock(&self.registry);
-        registry_entry_locked(&mut reg, key)
+        reg.retain(|_, m| Arc::strong_count(m) > 1);
+        reg.entry(key.to_string()).or_default().clone()
     }
 
-    fn build_guard(
-        &self,
-        entry: &RegistryEntry,
-        guard: tokio::sync::OwnedMutexGuard<()>,
-    ) -> RegistryGuard {
-        #[cfg(any(test, feature = "test-util"))]
-        self.registry_notify.send_modify(|n| *n = n.wrapping_add(1));
-        RegistryGuard {
-            guard: Some(guard),
-            released: entry.released.clone(),
-            #[cfg(any(test, feature = "test-util"))]
-            notify: self.registry_notify.clone(),
-        }
+    pub async fn registry_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.registry_mutex(key).lock_owned().await
     }
 
-    pub async fn registry_lock(&self, key: &str) -> RegistryGuard {
-        let entry = self.registry_entry(key);
-        let guard = entry.mutex.clone().lock_owned().await;
-        self.build_guard(&entry, guard)
-    }
-
-    pub(crate) fn try_registry_lock_or_watch(&self, key: &str) -> RegistryTry {
-        let mut reg = lock(&self.registry);
-        let entry = registry_entry_locked(&mut reg, key);
-        let rx = entry.released.subscribe();
-        match entry.mutex.clone().try_lock_owned() {
-            Ok(guard) => {
-                drop(rx);
-                drop(reg);
-                RegistryTry::Acquired(self.build_guard(&entry, guard))
-            }
-            Err(_) => {
-                drop(reg);
-                RegistryTry::Busy(rx)
-            }
-        }
-    }
-
-    pub fn try_registry_lock(&self, key: &str) -> Option<RegistryGuard> {
-        match self.try_registry_lock_or_watch(key) {
-            RegistryTry::Acquired(guard) => Some(guard),
-            RegistryTry::Busy(_) => None,
-        }
+    pub fn try_registry_lock(&self, key: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.registry_mutex(key).try_lock_owned().ok()
     }
 
     pub(crate) async fn report(&self, stopped: Option<watch::Receiver<bool>>) {
@@ -404,7 +315,6 @@ pub(crate) fn cleanup_body(
     removed: &[Removed],
     stopped: bool,
     errors: &[String],
-    deferred_deregister: &[String],
     root: &Path,
 ) -> String {
     let mut s = format!(
@@ -454,37 +364,6 @@ pub(crate) fn cleanup_body(
     if !errors.is_empty() {
         let _ = write!(s, "; errors: {}", errors.join("; "));
     }
-    if !deferred_deregister.is_empty() {
-        let _ = write!(
-            s,
-            "; registry deregistration deferred ({})",
-            deferred_deregister.join("; ")
-        );
-    }
     s.push('.');
     s
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-
-    use super::*;
-
-    #[test]
-    fn registry_entry_stays_live_from_lookup_through_lock_or_watch() {
-        let mut reg: BTreeMap<String, Arc<RegistryEntry>> = BTreeMap::new();
-        let entry = registry_entry_locked(&mut reg, "k1");
-        let _ = registry_entry_locked(&mut reg, "k2");
-        assert!(Arc::ptr_eq(&entry, &registry_entry_locked(&mut reg, "k1")));
-        let _guard = entry.mutex.clone().try_lock_owned().unwrap();
-        let again = registry_entry_locked(&mut reg, "k1");
-        assert!(again.mutex.clone().try_lock_owned().is_err());
-        drop(_guard);
-        drop(entry);
-        drop(again);
-        let _ = registry_entry_locked(&mut reg, "k2");
-        assert!(!reg.contains_key("k1"));
-    }
 }

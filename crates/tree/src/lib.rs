@@ -988,21 +988,7 @@ impl Trees {
         let record = dir.join(TASK_FILE);
         let removing = dir.join(REMOVING_FILE);
         let resumed = !record.is_file() && removing.is_file();
-        let file = match read_task(&dir) {
-            Ok(f) => Some(f),
-            Err(_) if removing.is_file() => {
-                let f = read_task_file(&removing)?;
-                if (f.seat.as_str(), &f.task(), f.review) != (seat.as_str(), task, review) {
-                    return Err(TreeError::Invalid(format!(
-                        "{}: {} is not a readable record of this tree; the directory is kept",
-                        dir.display(),
-                        REMOVING_FILE
-                    )));
-                }
-                Some(f)
-            }
-            Err(_) => None,
-        };
+        let file = read_task(&dir).or_else(|_| read_task_file(&removing)).ok();
         let freed_bytes = dir_size(&dir);
         let src = dir.join("src");
         let clone = self
@@ -1112,7 +1098,6 @@ impl Trees {
                 local_branch = Some(b.to_string());
             }
         }
-        let record = file.as_ref().map(|f| self.record(&dir, f, 0));
         self.remove_dir(&dir)?;
         let key = hgl_ai_proto::tree_key(&self.host, seat, task, review);
         Ok(Some(Removed {
@@ -1122,7 +1107,6 @@ impl Trees {
             local_branch,
             freed_bytes,
             salvage,
-            record,
         }))
     }
 

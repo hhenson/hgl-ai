@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use hgl_ai_bus::power::DisplacedTree;
 use hgl_ai_config::SeatConfig;
 use hgl_ai_proto::task_tree::{Create, Removed, TaskFile};
-use hgl_ai_proto::{Family, Note, Seat, TaskKey, TreeRecord};
+use hgl_ai_proto::{Family, Note, Seat, TaskKey};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -23,7 +23,6 @@ pub trait RoleService<B: BusApi>: Send + Sync + 'static {
     fn assignment_file(&self, seat: &Seat, task: &TaskKey) -> crate::Result<Option<TaskFile>>;
     fn read_task(&self, dir: &Path) -> Option<TaskFile>;
     fn read_removal(&self, dir: &Path) -> Option<TaskFile>;
-    fn tree_record(&self, dir: &Path, file: &TaskFile) -> TreeRecord;
     fn task_dir_name(&self, task: &TaskKey, review: bool) -> String;
     fn checkout_matches<'a>(
         &'a self,

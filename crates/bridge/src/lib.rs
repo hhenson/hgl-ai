@@ -52,7 +52,7 @@ use seats::usage;
 pub use seats::{adapter, proc};
 
 use crate::assign_drops::AssignDrops;
-use crate::cleanup::{Cleanup, DeregisterKey, DeregisterQueue};
+use crate::cleanup::Cleanup;
 use crate::ended::EndedTasks;
 use crate::lock::FileLock;
 use crate::proc::{Stop, TreeSlot};
@@ -237,15 +237,7 @@ pub struct Bridge<B: BusApi> {
     /// that a listed tree is still there through its write, and by a removal across its
     /// deregistering, so the report never registers a tree removed after its listing
     /// (hgl-ai#58).
-    registry: Mutex<BTreeMap<String, Arc<service::RegistryEntry>>>,
-    #[cfg(any(test, feature = "test-util"))]
-    registry_notify: watch::Sender<u64>,
-    #[cfg(any(test, feature = "test-util"))]
-    cleanup_retried: watch::Sender<u64>,
-    #[cfg(any(test, feature = "test-util"))]
-    cleanup_due_delay: watch::Sender<Option<Duration>>,
-    #[cfg(any(test, feature = "test-util"))]
-    deferred_retried: watch::Sender<u64>,
+    registry: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Write the host record now: a seat's turn started or ended.
     beat_now: Arc<tokio::sync::Notify>,
 }
@@ -301,8 +293,6 @@ pub struct SeatRt {
     assign_drops: Mutex<AssignDrops>,
     /// Tree removals that failed, tried again until they work.
     cleanup: Mutex<Cleanup>,
-    /// Post-removal registry deregistrations owed per generation.
-    deregister: Mutex<DeregisterQueue>,
     /// No turn starts before this: a quota refusal with no binding left (PROTO-17).
     quota_until: Mutex<Option<Instant>>,
     /// When the seat last moved to a fallback binding; it returns to the primary after the
@@ -378,7 +368,6 @@ impl SeatRt {
         SeatRt {
             lost_why: Mutex::default(),
             cleanup: Mutex::default(),
-            deregister: Mutex::default(),
             cfg,
             usage,
             binding: Mutex::new(0),
@@ -403,11 +392,6 @@ impl SeatRt {
         *lock(&self.ended) = EndedTasks::load(bridge.join("ended").join(&file));
         *lock(&self.assign_drops) = AssignDrops::load(bridge.join("assign-drops").join(&file));
         *lock(&self.cleanup) = Cleanup::load(bridge.join("cleanup").join(&file));
-        *lock(&self.deregister) = DeregisterQueue::load(
-            bridge
-                .join("cleanup")
-                .join(format!("{}.deregister.json", self.name())),
-        );
         *lock(&self.activity) =
             activity::Activity::load(bridge.join("activity").join(&file), chrono::Utc::now());
     }
@@ -480,17 +464,6 @@ struct SeatState<D> {
     resolved_receipts: HashMap<u64, hgl_ai_proto::build::ResolvedReceipt>,
     /// Recently completed build completion identities handled cleanly by this seat (bounded).
     completed_completions: std::collections::VecDeque<hgl_ai_proto::build::CompletionDedupKey>,
-    /// Contended registry mutex release watchers, keyed by tree registry key.
-    deregister_wait: HashMap<String, watch::Receiver<u64>>,
-    /// Per-generation retry deadlines for deferred deregistrations.
-    deregister_due: HashMap<DeregisterKey, Instant>,
-    /// Generations currently waiting on release of their tree key's registry lock.
-    deregister_contended: HashSet<DeregisterKey>,
-    /// Next retry deadline for local cleanup removals (`seat.cleanup`).
-    cleanup_due: Option<Instant>,
-    /// Deferred end deliveries (by note sequence) whose initial journal-outage failure receipt
-    /// was already reported.
-    cleanup_failure_told: HashSet<u64>,
 }
 
 const MAX_COMPLETED_COMPLETIONS: usize = 1024;
@@ -515,26 +488,6 @@ impl<D> SeatState<D> {
             hold_deferred: Default::default(),
             resolved_receipts: HashMap::new(),
             completed_completions: std::collections::VecDeque::new(),
-            deregister_wait: HashMap::new(),
-            deregister_due: HashMap::new(),
-            deregister_contended: HashSet::new(),
-            cleanup_due: None,
-            cleanup_failure_told: HashSet::new(),
-        }
-    }
-
-    fn next_cleanup_due(&self) -> Option<Instant> {
-        self.cleanup_due
-            .into_iter()
-            .chain(self.deregister_due.values().copied())
-            .min()
-    }
-
-    pub(crate) fn clear_deregister(&mut self, id: &DeregisterKey) {
-        self.deregister_contended.remove(id);
-        self.deregister_due.remove(id);
-        if !self.deregister_contended.iter().any(|k| k.key == id.key) {
-            self.deregister_wait.remove(&id.key);
         }
     }
 
@@ -619,14 +572,6 @@ impl<B: BusApi> Bridge<B> {
             served: Mutex::default(),
             leases: tokio::sync::Mutex::default(),
             registry: Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            registry_notify: watch::channel(0).0,
-            #[cfg(any(test, feature = "test-util"))]
-            cleanup_retried: watch::channel(0).0,
-            #[cfg(any(test, feature = "test-util"))]
-            cleanup_due_delay: watch::channel(None).0,
-            #[cfg(any(test, feature = "test-util"))]
-            deferred_retried: watch::channel(0).0,
             beat_now: Arc::default(),
         })
     }
@@ -1012,26 +957,10 @@ impl<B: BusApi> Bridge<B> {
         let mut forced = false;
         let mut caught_up = false;
         let mut sync_pending = false;
-        // Removals and deregistrations owed from before (a restart) are tried at once, after the
-        // inbox has handed over its notes (hgl-ai#872): a reassignment still in the stream proves
-        // the tree is the task's again, and it must not be removed first. While local removal
-        // still owns a matching generation on disk, suspend that entry's deregistration deadline
-        // so a failing removal retry never leaves an expired startup deregistration spinning; keep
-        // older generations scheduled.
-        let owed_removals = lock(&seat.cleanup).list();
-        if !owed_removals.is_empty() {
-            st.cleanup_due = Some(Instant::now());
-        }
-        for d in lock(&seat.deregister).list() {
-            let task = d.task();
-            let removal_owed = owed_removals
-                .iter()
-                .any(|o| o.task() == task && o.review == d.review);
-            if !(removal_owed && self.deregister_dir_matches(seat.name(), &d)) {
-                st.deregister_due.insert(d.generation_key(), Instant::now());
-            }
-        }
-        let mut cleanup_wait_drain: Option<Instant> = None;
+        // Removals owed from before (a restart) are tried at once, after the inbox has
+        // handed over its notes (hgl-ai#872): a reassignment still in the stream proves
+        // the tree is the task's again, and it must not be removed first.
+        let mut cleanup_at = Instant::now();
         let every = self.opts.in_progress_every;
         let mut tick = tokio::time::interval_at(Instant::now() + every, every);
         loop {
@@ -1127,26 +1056,7 @@ impl<B: BusApi> Bridge<B> {
             } else {
                 None
             };
-            let owed_due = st.next_cleanup_due().map(|at| {
-                if let Some(drain_at) = cleanup_wait_drain {
-                    at.max(drain_at)
-                } else {
-                    at
-                }
-            });
-            let has_contended = !st.deregister_wait.is_empty();
-            #[cfg(any(test, feature = "test-util"))]
-            {
-                let delay = owed_due.map(|at| at.saturating_duration_since(Instant::now()));
-                self.cleanup_due_delay.send_if_modified(|cur| {
-                    if *cur == delay {
-                        false
-                    } else {
-                        *cur = delay;
-                        true
-                    }
-                });
-            }
+            let owed = !lock(&seat.cleanup).is_empty();
             tokio::select! {
                 _ = control.changed(), if control_open => {}
                 _ = down(&mut lost), if !forced => {}
@@ -1192,25 +1102,8 @@ impl<B: BusApi> Bridge<B> {
                         .into_iter()
                         .partition(|(_, at)| *at <= now);
                     st.deferred = later;
-                    let mut hold_drain = false;
                     for (d, _) in ready {
-                        if !hold_drain && d.note().kind.ends_task() && (!caught_up || !rx.is_empty())
-                        {
-                            hold_drain = true;
-                            let _ = sync_tx.send(());
-                        }
-                        if hold_drain {
-                            st.deferred
-                                .push((d, Instant::now() + self.opts.fetch_wait));
-                            continue;
-                        }
-                        #[cfg(any(test, feature = "test-util"))]
-                        let is_end = d.note().kind.ends_task();
                         self.on_delivery(seat, d, &mut st, &control).await;
-                        #[cfg(any(test, feature = "test-util"))]
-                        if is_end {
-                            self.deferred_retried.send_modify(|n| *n = n.wrapping_add(1));
-                        }
                     }
                 }
                 _ = tokio::time::sleep_until(release_due.unwrap_or_else(Instant::now)), if release_due.is_some() => {
@@ -1219,31 +1112,21 @@ impl<B: BusApi> Bridge<B> {
                 _ = tokio::time::sleep_until(report_due.unwrap_or_else(Instant::now)), if report_due.is_some() && !stopping => {
                     self.flush_failed_reports(seat, &mut st).await;
                 }
-                Some(released_key) = wait_contended(&mut st.deregister_wait), if has_contended && !stopping => {
-                    let now = Instant::now();
-                    for id in &st.deregister_contended {
-                        if id.key == released_key {
-                            st.deregister_due.insert(id.clone(), now);
-                        }
-                    }
-                }
                 // A note newer than the end retires the removal (hgl-ai#872); one still
                 // in the stream or the channel cannot be seen before the inbox hands it
                 // over, so a pass asks for the drain first and removes nothing before it
                 // (start_next's idiom: caught up and the channel empty).
-                _ = tokio::time::sleep_until(owed_due.unwrap_or_else(Instant::now)), if owed_due.is_some() && !stopping => {
+                _ = tokio::time::sleep_until(cleanup_at), if owed && !stopping => {
                     if *control.borrow() != RunState::Serving {
                         continue;
                     }
                     if !caught_up || !rx.is_empty() {
                         let _ = sync_tx.send(());
-                        cleanup_wait_drain = Some(Instant::now() + self.opts.fetch_wait);
+                        cleanup_at = Instant::now() + self.opts.fetch_wait;
                         continue;
                     }
-                    cleanup_wait_drain = None;
                     self.retry_cleanup(seat, &mut st).await;
-                    #[cfg(any(test, feature = "test-util"))]
-                    self.cleanup_retried.send_modify(|n| *n = n.wrapping_add(1));
+                    cleanup_at = Instant::now() + self.opts.cleanup_retry;
                 }
             }
         }
@@ -1287,21 +1170,6 @@ impl<B: BusApi> Bridge<B> {
         }
         end
     }
-}
-
-async fn wait_contended(waits: &mut HashMap<String, watch::Receiver<u64>>) -> Option<String> {
-    if waits.is_empty() {
-        std::future::pending::<()>().await;
-        return None;
-    }
-    let keys: Vec<String> = waits.keys().cloned().collect();
-    let futs = waits.values_mut().map(|rx| Box::pin(rx.changed()));
-    let (_, idx, _) = futures::future::select_all(futs).await;
-    keys.get(idx).map(|key| {
-        let key = key.clone();
-        waits.remove(&key);
-        key
-    })
 }
 
 /// The first line of a dead letter's body.

@@ -538,18 +538,7 @@ standing Ready while it is retained.
   asks for the inbox drain first, and retires without touching the tree once a
   delivered note newer than the end targets it, or the tree's record names a
   newer handoff or completed assign (hgl-ai#872): a later note of the task
-  takes the tree over instead. Before deleting the directory, cleanup persists
-  the removed generation's deregistration intent in
-  `<data_dir>/bridge/cleanup/<seat>.deregister.json` (if saving that intent fails,
-  the directory stays on disk and retries with owed cleanup) and attempts
-  deregistration under the key's per-key lock without blocking the seat loop
-  (hgl-ai#1887): if that lock is held (for instance during a report) or the bus
-  call fails, local cleanup settles (or stays in `<seat>.json` if local removal
-  failed), the cleanup receipt reports the deferred deregistration and its retry
-  trigger (lock release or retry cadence), only the contended key wakes when its
-  lock releases while bus failures keep their backoff, and a `done` receipt is
-  sent once the removed generation's deregistration settles (leaving any
-  replacement record at the key intact). A tree whose removal
+  takes the tree over instead. A tree whose removal
   stopped part way (`task.removing.json` left) is no tree: the next create finishes the
   removal first, its local branch included unless a live tree has it now; refused, the
   note is held. Every create makes the tree at the task head fetched from origin in that
