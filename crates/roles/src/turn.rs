@@ -1719,7 +1719,7 @@ impl<B: BusApi> Execution<'_, B> {
 
 /// Bounded candidate PR hints for turn-end Ready verification, ordered from most specific
 /// (PRs positively named in this turn's confirmed Ready notes, then distinct PR refs from
-/// trigger notes, then the task number itself for PR-numbered tasks).
+/// trigger notes excluding the task issue itself).
 fn collect_pr_hints(
     repo: &str,
     issue: u64,
@@ -1744,7 +1744,6 @@ fn collect_pr_hints(
             }
         }
     }
-    push(issue);
     out
 }
 
@@ -2447,6 +2446,34 @@ mod tests {
         assert_eq!(
             svc.plan(&reviewer, &follow).target,
             Target::Tree { task, review: true }
+        );
+    }
+
+    /// hgl-ai#1945: PR hints exclude the task issue number itself (avoiding probing plain
+    /// issues as PRs), ignore foreign repos/owners, and bound candidates cleanly.
+    #[test]
+    fn collect_pr_hints_skips_task_issue_and_foreign_refs() {
+        let mk = |body: &str| {
+            (
+                1u64,
+                1u64,
+                Note::new(
+                    Seat::new("controller").unwrap(),
+                    Seat::new("w1").unwrap(),
+                    Kind::Sendback,
+                    body.to_string(),
+                ),
+            )
+        };
+        let assign_only = [mk("[claude] Assign: demo#5 Five")];
+        assert!(collect_pr_hints("demo", 5, "o", &assign_only, &[]).is_empty());
+
+        let sendback = [mk(
+            "Sendback: demo#1953, other#17, unrelated/demo#1999, o/demo#1954, #5",
+        )];
+        assert_eq!(
+            collect_pr_hints("demo", 5, "o", &sendback, &[1950]),
+            vec![1950, 1953, 1954]
         );
     }
 }
