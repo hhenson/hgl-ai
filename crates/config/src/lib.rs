@@ -2926,6 +2926,28 @@ anchor = "x"
     }
 
     #[test]
+    fn gpt_review_waiver_requires_batch_support_even_with_batch_landing() {
+        let mut cfg = Config::new("test");
+        let repo = "alpha".to_owned();
+        cfg.github.gate.insert(
+            repo.clone(),
+            toml::from_str("gpt_review_waiver = false").unwrap(),
+        );
+        cfg.validate().unwrap();
+        for landing in [false, true] {
+            let gate = cfg.github.gate.get_mut(&repo).unwrap();
+            gate.gpt_review_waiver = true;
+            gate.batch_landing = landing;
+            let error = cfg.validate().unwrap_err().to_string();
+            assert!(
+                error.contains("github.gate.alpha.gpt_review_waiver")
+                    && error.contains("batch review"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn hgl_example_preserves_fleet_defaults_and_enables_spec_owner_bar() {
         let text = format!(
             "host = \"example\"\n{}",
@@ -2953,20 +2975,7 @@ anchor = "x"
         };
         expected.gate.get_mut("hgl-ai").unwrap().tier3_paths =
             Some(github::default_tier3_paths("hgl-ai"));
-        assert!(expected.gate.values().all(|g| !g.gpt_review_waiver));
-        for repo in [
-            "hgl-compiler",
-            "hgl-ai",
-            "hgl_core",
-            "hgraph",
-            "hgl_jetbrains_plugin",
-        ] {
-            expected
-                .gate
-                .entry(repo.into())
-                .or_default()
-                .gpt_review_waiver = true;
-        }
+        assert!(cfg.github.gate.values().all(|g| !g.gpt_review_waiver));
         for spec in &expected.spec_repos {
             expected.gate.get_mut(spec).unwrap().owner_bar = true;
         }

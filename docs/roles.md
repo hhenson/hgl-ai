@@ -204,7 +204,8 @@ In practice:
   receipt that carries from a reviewed parent. The bridges record the authors'
   families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
   exempt a repository. An architect can sign off on an owner-bar PR they authored.
-  **GPT waiver (hgl-ai#2062).** With `[github.gate.<repo>] gpt_review_waiver = true`
+  **GPT waiver (hgl-ai#2062).** Config validation rejects enabling this
+  setting until batch review ships. With `[github.gate.<repo>] gpt_review_waiver = true`
   (default off), the latest eligible GPT clean review of GPT-only work may waive
   a second family at that exact head. The final line of PROTO-19 `evidence` must
   be `second family: not needed (reason)`. A missing, ambiguous or

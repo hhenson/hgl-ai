@@ -109,6 +109,92 @@ fn assert_claude_blocked(outcome: &crate::gate::Outcome) {
 }
 
 #[tokio::test]
+async fn legacy_author_cannot_waive_after_handoff_or_ledger_replay() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.gates.entry("alpha".into()).or_default().gpt_review_waiver = true;
+    register_pr_author(&b, "alpha").await;
+    let mut tree = b.trees().await.unwrap().pop().unwrap();
+    let branch = tree.branch.as_deref().unwrap();
+    // w1 worked before the ledger tracked seats. Only w2's tree remains.
+    crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    crate::authors::record(&b, "alpha", 7, [980], [])
+        .await
+        .unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
+    tree.seat = Seat::new("w2").unwrap();
+    b.tree_put(&tree).await.unwrap();
+    let check = async |bus: &Bus| {
+        for authors in [
+            crate::authors::gate_authors(bus, "alpha", 7, branch, None, true)
+                .await
+                .unwrap(),
+            crate::authors::authors_or_branch_tasks(bus, "alpha", 7, branch)
+                .await
+                .unwrap(),
+        ] {
+            assert_eq!(authors.families, [Family::Gpt]);
+            assert!(
+                !crate::gate::waiver::Policy::new(true, &authors.gpt_seats, false).permits("w1")
+            );
+        }
+    };
+    check(&b).await;
+    let mut ready = stamped_ready(HEAD);
+    ready.sender = tree.seat.clone();
+    crate::authors::record_ready(&b, &s, &ready).await.unwrap();
+    crate::authors::record_round(&b, &s, &[], std::slice::from_ref(&tree))
+        .await
+        .unwrap();
+    b.tree_del(&tree.key()).await.unwrap();
+    let restarted = bus(&h).await;
+    check(&restarted).await;
+    let key = crate::authors::key("alpha", 980);
+    assert_eq!(
+        restarted.state_get(&key).await.unwrap().unwrap().value,
+        "family gpt\nfamily gpt w2 -\ntask 980\n"
+    );
+}
+
+#[tokio::test]
+async fn waiver_requires_seats_for_every_ready_on_the_pr() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.gates.entry("alpha".into()).or_default().gpt_review_waiver = true;
+    register_pr_author(&b, "alpha").await;
+    let trees = b.trees().await.unwrap();
+    let branch = trees[0].branch.as_deref().unwrap();
+    let signed = comment(
+        1,
+        "[codex] (w2) Ready: alpha#7 at 1f461fa7 (family gpt, model gpt-sol)",
+    );
+    let unsigned = comment(
+        2,
+        "[codex] Ready: alpha#7 at 1f461fa7 (family gpt, model gpt-sol)",
+    );
+    for (comments, known) in [
+        (vec![signed.clone()], true),
+        (vec![signed.clone(), unsigned], false),
+        (vec![signed], false),
+    ] {
+        let pr = info(7, HEAD, branch, &comments);
+        crate::authors::record_round(&b, &s, &[pr], &trees)
+            .await
+            .unwrap();
+        let authors = crate::authors::authors_or_branch_tasks(&b, "alpha", 7, branch)
+            .await
+            .unwrap();
+        let policy = crate::gate::waiver::Policy::new(true, &authors.gpt_seats, false);
+        assert!(!policy.permits("w1") && !policy.permits("w2"));
+        assert_eq!(policy.permits("r3"), known);
+    }
+}
+
+#[tokio::test]
 async fn coordinator_preserves_authorship_through_moves_removal_and_new_heads() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;

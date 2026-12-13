@@ -191,7 +191,7 @@ pub struct RepoGate {
     /// from a model family other than the author's (docs/roles.md ROLE-11). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub review_receipt: bool,
-    /// Allow a different GPT seat to waive a second family for GPT work at this head.
+    /// Reserved for GPT waivers. Enabling requires the batch review implementation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gpt_review_waiver: bool,
     /// ROLE-11 trial (hgl-ai#1794 E). Require a fresh review on overlap when disabled.
@@ -658,6 +658,12 @@ pub fn validate_gates(
         ));
     }
     for (repo, gate) in gates {
+        // hgl-ai#2062 part 2 must account for every waived landing before opt-in.
+        if gate.gpt_review_waiver {
+            return Err(format!(
+                "github.gate.{repo}.gpt_review_waiver requires batch review support, unavailable in this binary"
+            ));
+        }
         if !gate.signoff_paths.is_empty() && !gate.owner_bar {
             return Err(format!(
                 "github.gate.{repo}.signoff_paths needs owner_bar = true"

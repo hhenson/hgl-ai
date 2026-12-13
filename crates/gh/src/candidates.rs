@@ -151,6 +151,7 @@ mod tests {
             base: "main".into(),
             note,
             ready_families: Vec::new(),
+            ready_gpt_seats: Vec::new(),
             ready_at: ready_at.map(String::from),
             ready_cleared: None,
             carried_ready_at: None,
