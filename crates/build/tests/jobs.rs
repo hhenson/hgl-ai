@@ -4372,21 +4372,33 @@ async fn the_borrowers_link_follows_the_lane_owner() {
     let master = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
     let (old_out, old_in) = (master(&outgoing_socket), master(&incoming_socket));
     let changes = Signal::new(&state.join("master-events"));
+    let mut reachability = r
+        .watch_current(
+            hgl_ai_proto::KV_HOSTS,
+            &hgl_ai_proto::build::builder_key("win1"),
+        )
+        .await;
     std::fs::write(state.join("down"), "").unwrap();
     for _ in 0..2 {
         assert_eq!(changes.next().await, "down");
     }
     assert!(!outgoing_socket.exists() && !incoming_socket.exists());
+    // Keep the outage in place until the incoming builder advertises it.
+    // Its next reachable record follows the health check and link publication.
+    reachability
+        .builder("outage not advertised", |b| (!b.reachable).then_some(()))
+        .await;
     std::fs::remove_file(state.join("down")).unwrap();
     for _ in 0..2 {
         assert_eq!(changes.next().await, "up");
     }
     let (out, inc) = (master(&outgoing_socket), master(&incoming_socket));
     assert!(!out.is_empty() && out != old_out && !inc.is_empty() && inc != old_in);
-    r.builder_when("win1", "the incoming builder is not reachable again", |b| {
-        b.reachable
-    })
-    .await;
+    reachability
+        .builder("the incoming builder is not reachable again", |b| {
+            b.reachable.then_some(())
+        })
+        .await;
     assert_eq!(std::fs::read_link(&link).unwrap(), incoming_socket);
 
     r.release("go");
@@ -4680,18 +4692,21 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
         r.send(job).await;
     }
     let ranked = async |handover: bool| {
-        r.queued_when(&leader.id, "leader", |n, why| {
-            n == 1 && (!handover || why.contains("outgoing PID"))
-        })
-        .await;
+        // Only the incoming lane describes the busy slot as an outgoing
+        // reservation. A pre-handover record can have the same rank.
+        let owner = |why: &str| !handover || why.contains("outgoing PID");
+        r.queued_when(&leader.id, "leader", |n, why| n == 1 && owner(why))
+            .await;
         r.queued_when(&follower.id, "follower", |n, why| {
-            n == 1 && why.contains(&leader.id)
+            n == 1 && why.contains(&leader.id) && owner(why)
         })
         .await;
-        r.queued_when(&other.id, "other", |n, _| n == 2).await;
-        r.queued_when(&ready.id, "Ready gate", |n, _| n == 3).await;
+        r.queued_when(&other.id, "other", |n, why| n == 2 && owner(why))
+            .await;
+        r.queued_when(&ready.id, "Ready gate", |n, why| n == 3 && owner(why))
+            .await;
         r.builder_when("lab1", "three waiting", |b| {
-            b.waiting.as_ref().is_some_and(|w| w.jobs == 3)
+            (!handover || b.outgoing.is_some()) && b.waiting.as_ref().is_some_and(|w| w.jobs == 3)
         })
         .await;
     };
@@ -5183,10 +5198,12 @@ async fn a_handover_keeps_a_later_job_behind_an_older_one_held_elsewhere() {
         .await
         .unwrap();
     assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
-    r.queued_when(&b.id, "B does not wait for A after X2 ends", |n, reason| {
-        n == 1 && reason == why
-    })
-    .await;
+    recovery_passes(&lane).await;
+    assert_eq!(
+        queued(&r, &b.id).await,
+        Some((1, why.to_string())),
+        "B does not wait for A after X2 ends"
+    );
     assert_eq!(lane.first_dispatch.get(), None);
     assert!(
         !marks(&r).iter().any(|m| m.starts_with("quick ")),

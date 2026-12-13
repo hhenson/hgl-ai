@@ -37,7 +37,13 @@ async fn coordinator_observes_the_oldest_note_without_touching_the_inbox() {
     assert_eq!(after.ack_floor, before.ack_floor);
     assert_eq!(after.num_ack_pending, before.num_ack_pending);
     assert_eq!(stream.info().await.unwrap().state.consumer_count, consumers);
-    let got = inbox.fetch(3, Duration::ZERO).await.unwrap();
+    // A no-wait pull can see only part of a new consumer's backlog.
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        let batch = inbox.fetch(1, Duration::MAX).await.unwrap();
+        assert_eq!(batch.len(), 1);
+        got.extend(batch);
+    }
     assert_eq!(
         got.iter().map(|d| (d.seq, d.delivered)).collect::<Vec<_>>(),
         [(first.seq, 1), (second.seq, 1), (third.seq, 1),]
@@ -88,18 +94,21 @@ async fn fetch_returns_at_the_first_note_and_respects_max(layout: Layout) {
     let sender = hub.ready().await;
     let proxy = SlowAck::start(&hub.url).await;
     let bus = hub.connect_at(&proxy.url, HubRole::Seat).await;
-    let mut inbox = bus.inbox(&seat("w3")).await.unwrap();
+    let mut inbox = bus.inbox(&seat("w4")).await.unwrap();
     let prefix = if bus.uses_role_account() {
         HUB_API_PREFIX
     } else {
         "$JS.API"
     };
     let (seen, release) =
-        proxy.hold_next_outbound(format!("{prefix}.CONSUMER.MSG.NEXT.HGL_NOTES.inbox-w3"));
+        proxy.hold_next_outbound(format!("{prefix}.CONSUMER.MSG.NEXT.HGL_NOTES.inbox-w4"));
     let publish = async {
         seen.await.unwrap();
         release.send(()).unwrap();
-        sender.send(&note("claude", "w3", "late")).await.unwrap();
+        // A reply on the same proxied connection puts MSG.NEXT at the
+        // server before the publisher on the other connection runs.
+        bus.inbox_info(&seat("w4")).await.unwrap();
+        sender.send(&note("claude", "w4", "late")).await.unwrap();
     };
     let fetch = tokio::time::timeout(Duration::from_secs(20), inbox.fetch(10, Duration::MAX));
     let (got, ()) = tokio::join!(fetch, publish);
@@ -107,11 +116,23 @@ async fn fetch_returns_at_the_first_note_and_respects_max(layout: Layout) {
     assert_eq!(got.len(), 1);
     got[0].ack().await.unwrap();
 
+    // Create a fresh durable over an already committed backlog. DeliverAll
+    // snapshots the three notes at creation, before the first waiting pull
+    // can race a live publish and leave the no-wait part of fetch empty.
     for i in 0..3 {
         bus.send(&note("claude", "w3", &format!("n{i}")))
             .await
             .unwrap();
     }
+    let mut inbox = bus.inbox(&seat("w3")).await.unwrap();
+    let stream = hub
+        .raw()
+        .await
+        .get_stream(hgl_ai_proto::STREAM_NOTES)
+        .await
+        .unwrap();
+    let pending = stream.consumer_info("inbox-w3").await.unwrap();
+    assert_eq!(pending.num_pending, 3);
     let got = inbox.fetch(2, LONG).await.unwrap();
     assert_eq!(
         got.iter().map(|d| d.note.body.as_str()).collect::<Vec<_>>(),
@@ -122,6 +143,7 @@ async fn fetch_returns_at_the_first_note_and_respects_max(layout: Layout) {
     }
     let rest = inbox.fetch(10, Duration::ZERO).await.unwrap();
     assert_eq!(rest.len(), 1, "a zero wait still returns what is pending");
+    assert_eq!(rest[0].note.body, "n2\n");
     rest[0].ack().await.unwrap();
 }
 

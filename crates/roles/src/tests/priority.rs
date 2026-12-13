@@ -374,7 +374,7 @@ struct GatedInbox {
     inner: hgl_ai_bus::Inbox,
     calls: usize,
     acquired: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
+    release: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 #[cfg(feature = "integration-tests")]
@@ -399,8 +399,11 @@ impl hgl_ai_bridge::InboxApi for GatedInbox {
             self.calls += 1;
         }
         if self.calls == 2 && !ds.is_empty() {
+            // Cancellation drops the receiver with this fetch. The test's
+            // release then fails even if another pull immediately starts.
+            let release = self.release.take().unwrap();
             self.acquired.notify_one();
-            self.release.notified().await;
+            release.await.unwrap();
         }
         Ok(ds)
     }
@@ -524,7 +527,7 @@ async fn live_control_close_bounds_delivery_processing_and_returns_held_notes() 
 }
 
 #[cfg(feature = "integration-tests")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn live_wakeup_does_not_cancel_a_fetch_holding_a_closed_note() {
     let Some(hub) = LiveHub::start() else { return };
     let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
@@ -534,12 +537,12 @@ async fn live_wakeup_does_not_cancel_a_fetch_holding_a_closed_note() {
     let seat = seat("r1");
     let inbox = bus.inbox(&seat).await.unwrap();
     let acquired = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
+    let (release, held) = tokio::sync::oneshot::channel();
     let inbox = GatedInbox {
         inner: inbox,
         calls: 0,
         acquired: acquired.clone(),
-        release: release.clone(),
+        release: Some(held),
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let (sync_tx, sync_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -547,7 +550,7 @@ async fn live_wakeup_does_not_cancel_a_fetch_holding_a_closed_note() {
     let mut review = note(Kind::Review, "r1", 7, "review");
     review.head = Some("a".repeat(40));
     bus.send(&review).await.unwrap();
-    let task = tokio::spawn(hgl_ai_bridge::testing::fetch_inbox(
+    let fetch = hgl_ai_bridge::testing::fetch_inbox(
         seat.clone(),
         tx,
         sync_rx,
@@ -555,20 +558,23 @@ async fn live_wakeup_does_not_cancel_a_fetch_holding_a_closed_note() {
         inbox,
         (8, Duration::from_secs(30)),
         watch::channel(true).1,
-    ));
-    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    );
+    tokio::pin!(fetch);
+    let first = tokio::select! {
+        _ = &mut fetch => panic!("fetcher stopped before the first delivery"),
+        first = rx.recv() => first.unwrap().unwrap(),
+    };
     assert_eq!(first.note.kind, Kind::Review);
     bus.send(&note(Kind::Closed, "r1", 7, "closed"))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), acquired.notified())
-        .await
-        .expect("closed note acquired by the second fetch");
+    tokio::select! {
+        _ = &mut fetch => panic!("fetcher stopped before the second delivery"),
+        _ = acquired.notified() => {}
+    }
     sync_tx.send(()).unwrap();
+    // Drive the fetcher with sync ready while the second delivery is held.
+    assert!(futures::poll!(&mut fetch).is_pending());
     assert!(
         matches!(
             rx.try_recv(),
@@ -576,27 +582,20 @@ async fn live_wakeup_does_not_cancel_a_fetch_holding_a_closed_note() {
         ),
         "no catch-up marker while a fetch holds the ending"
     );
-    release.notify_one();
-    let closed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    release.send(()).expect("the held fetch was cancelled");
+    let closed = tokio::select! {
+        _ = &mut fetch => panic!("fetcher stopped before catch-up"),
+        closed = async {
+            let closed = rx.recv().await.unwrap().unwrap();
+            assert!(rx.recv().await.unwrap().is_none());
+            closed
+        } => closed,
+    };
     assert_eq!(closed.note.kind, Kind::Closed);
-    assert!(
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none()
-    );
     first.ack().await.unwrap();
     closed.ack().await.unwrap();
     stop.send_replace(true);
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap();
+    fetch.await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -610,12 +609,12 @@ async fn live_fetch_returns_held_delivery_when_receiver_disappears() {
     let seat = seat("r1");
     let inbox = bus.inbox(&seat).await.unwrap();
     let acquired = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
+    let (release, held) = tokio::sync::oneshot::channel();
     let inbox = GatedInbox {
         inner: inbox,
         calls: 0,
         acquired: acquired.clone(),
-        release: release.clone(),
+        release: Some(held),
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let (_sync_tx, sync_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -643,7 +642,7 @@ async fn live_fetch_returns_held_delivery_when_receiver_disappears() {
         .await
         .expect("ending acquired");
     drop(rx);
-    release.notify_one();
+    release.send(()).expect("the held fetch was cancelled");
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
@@ -657,7 +656,7 @@ async fn live_fetch_returns_held_delivery_when_receiver_disappears() {
 }
 
 #[cfg(feature = "integration-tests")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn live_shutdown_waits_for_inflight_fetch_and_hands_back_its_delivery() {
     let Some(hub) = LiveHub::start() else { return };
     let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
@@ -667,18 +666,18 @@ async fn live_shutdown_waits_for_inflight_fetch_and_hands_back_its_delivery() {
     let seat = seat("r1");
     let inbox = bus.inbox(&seat).await.unwrap();
     let acquired = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
+    let (release, held) = tokio::sync::oneshot::channel();
     let inbox = GatedInbox {
         inner: inbox,
         calls: 0,
         acquired: acquired.clone(),
-        release: release.clone(),
+        release: Some(held),
     };
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let (_sync_tx, sync_rx) = tokio::sync::mpsc::unbounded_channel();
     let (stop, stopped) = watch::channel(false);
     bus.send(&note(Kind::Note, "r1", 7, "first")).await.unwrap();
-    let task = tokio::spawn(hgl_ai_bridge::testing::fetch_inbox(
+    let fetch = hgl_ai_bridge::testing::fetch_inbox(
         seat.clone(),
         tx,
         sync_rx,
@@ -686,40 +685,26 @@ async fn live_shutdown_waits_for_inflight_fetch_and_hands_back_its_delivery() {
         inbox,
         (8, Duration::from_secs(30)),
         watch::channel(true).1,
-    ));
-    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    );
+    tokio::pin!(fetch);
+    let first = tokio::select! {
+        _ = &mut fetch => panic!("fetcher stopped before the first delivery"),
+        first = rx.recv() => first.unwrap().unwrap(),
+    };
     first.ack().await.unwrap();
     bus.send(&note(Kind::Closed, "r1", 7, "closed"))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), acquired.notified())
-        .await
-        .expect("ending acquired");
+    tokio::select! {
+        _ = &mut fetch => panic!("fetcher stopped before the second delivery"),
+        _ = acquired.notified() => {}
+    }
     stop.send_replace(true);
-    // The fetcher parks inside the held fetch until `release` fires, so it cannot
-    // observe the stop signal before the delivery is handed back; the yield gives a
-    // cancellation bug its chance to poll (hgl-ai#309: the Notify gate replaces the
-    // fixed negative sleep).
-    tokio::task::yield_now().await;
-    assert!(
-        !task.is_finished(),
-        "shutdown must not cancel the in-flight fetch"
-    );
-    release.notify_one();
-    let closed = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    assert!(futures::poll!(&mut fetch).is_pending());
+    release.send(()).expect("the held fetch was cancelled");
+    fetch.await;
+    let closed = rx.try_recv().unwrap().unwrap();
     assert_eq!(closed.note.kind, Kind::Closed);
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap();
     closed.nak(Duration::ZERO).await.unwrap();
     let mut inbox = bus.inbox(&seat).await.unwrap();
     let again = inbox.fetch(1, Duration::from_secs(5)).await.unwrap();
