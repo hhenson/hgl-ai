@@ -81,6 +81,13 @@ pub type Result<T> = std::result::Result<T, ConfigError>;
 /// Overrides `hub.token_file` for one process: a service that has a hub user of its own.
 pub const CREDENTIAL_ENV: &str = "HGL_AI_HUB_CREDENTIAL";
 
+/// Unexpanded process override, shared by the hub clients and local doctor.
+pub fn credential_override() -> Option<String> {
+    std::env::var_os(CREDENTIAL_ENV)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Power {
@@ -2007,10 +2014,7 @@ impl Config {
     }
 
     pub fn credential_override() -> Result<Option<PathBuf>> {
-        std::env::var_os(CREDENTIAL_ENV)
-            .filter(|p| !p.is_empty())
-            .map(|p| expand(&p.to_string_lossy()))
-            .transpose()
+        credential_override().as_deref().map(expand).transpose()
     }
     /// `<data_dir>/console`: the console's passkeys and cookie key.
     pub fn console_dir(&self) -> Result<PathBuf> {

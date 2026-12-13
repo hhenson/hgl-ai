@@ -690,10 +690,20 @@ async fn health_as(
     cfg: &Config,
     cred: Option<hgl_ai_bus::Credential>,
 ) -> Result<Vec<String>, String> {
+    let matches_host = crate::host::matches_host(cfg, cred.as_ref());
     let c = connect_as(cfg, cred).await?;
     let (streams, buckets) = health_scope(c.who);
     let durables = durable_scope(c.who);
     let mut missing = Vec::new();
+    if c.who == Who::Role(Role::Host) {
+        use hgl_ai_proto::host::{ORDERS, consumer};
+        if !matches_host || !c.accounts || crate::host::feed(&c, &cfg.host).await.is_err() {
+            missing.push(format!(
+                "{ORDERS}/{} with both host filters",
+                consumer(&cfg.host)
+            ));
+        }
+    }
     // The event responders' durables (hgl-ai#1006) are checked through the handle
     // of the scoped stream lookup itself: a role whose scope has no `HGL_EVENTS`
     // (the viewer) makes no request for it, a failed lookup is the one missing

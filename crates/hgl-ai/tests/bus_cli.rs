@@ -312,8 +312,13 @@ fn ok(o: &Output) -> String {
 }
 
 #[cfg(feature = "integration-tests")]
-#[test]
-fn local_doctor_with_host_credential_skips_fleet_buckets() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_doctor_with_host_credential_skips_fleet_buckets() {
+    use hgl_ai_proto::host::{ORDERS, consumer, subject};
+    use std::os::unix::fs::PermissionsExt;
+
+    let label = "test-host";
+    let durable = consumer(label);
     let mut registry = Registry::default();
     let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
     let host = registry
@@ -321,23 +326,77 @@ fn local_doctor_with_host_credential_skips_fleet_buckets() {
         .unwrap();
     let hub = Hub::start_users("host-doctor", &admin, &Auth::Accounts(&registry)).unwrap();
     ok(&hub.run(&["init"]));
-    std::fs::write(hub.dir.0.join("hub.token"), host).unwrap();
-    let output = hub
-        .cmd(&["--json", "doctor", "--local"])
-        .env("HOME", &hub.dir.0)
-        .output()
+    // The installed path is missing. Only the process override identifies this user.
+    let installed = hub.dir.0.join("hub.token");
+    std::fs::remove_file(&installed).unwrap();
+    let override_path = hub.dir.0.join("agent.cred");
+    std::fs::write(&override_path, host).unwrap();
+    std::fs::set_permissions(&override_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let doctor = |use_override: bool| {
+        let mut cmd = hub.cmd(&["--json", "doctor", "--local"]);
+        if use_override {
+            cmd.env(hgl_ai_config::CREDENTIAL_ENV, "~/agent.cred");
+        }
+        let output = cmd.env("HOME", &hub.dir.0).output().unwrap();
+        let checks: Vec<serde_json::Value> =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", err(&output)));
+        let check = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap();
+        assert_eq!(check("token")["level"], "ok", "{checks:?}");
+        assert!(
+            check("token")["detail"]
+                .as_str()
+                .unwrap()
+                .contains("test-host-host (host)")
+        );
+        assert!(
+            !checks.iter().any(|c| c["name"] == "builder recipe tools"),
+            "{checks:?}"
+        );
+        check("hub").clone()
+    };
+
+    let missing = doctor(true);
+    assert_eq!(missing["level"], "fail", "{missing}");
+    assert!(missing["detail"].as_str().unwrap().contains(&durable));
+
+    let js = nats_for(&hub, &admin).await;
+    let stream = js.get_stream(ORDERS).await.unwrap();
+    // The right name and filter count are insufficient if one route is wrong.
+    stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            durable_name: Some(durable.clone()),
+            filter_subjects: vec![subject(label, false), subject("other", true)],
+            ..Default::default()
+        })
+        .await
         .unwrap();
-    let checks: Vec<serde_json::Value> =
-        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", err(&output)));
-    assert!(
-        checks
-            .iter()
-            .any(|c| c["name"] == "hub" && c["level"] == "ok"),
-        "{checks:?}"
-    );
-    assert!(
-        !checks.iter().any(|c| c["name"] == "builder recipe tools"),
-        "{checks:?}"
+    let wrong = doctor(true);
+    assert_eq!(wrong["level"], "fail", "{wrong}");
+    assert!(wrong["detail"].as_str().unwrap().contains(&durable));
+    stream.delete_consumer(&durable).await.unwrap();
+
+    let bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
+        .await
+        .unwrap();
+    bus.provision_host(label).await.unwrap();
+    for restart in [false, true] {
+        js.publish(subject(label, restart), "pending".into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    assert_eq!(doctor(true)["level"], "ok");
+    std::fs::rename(&override_path, &installed).unwrap();
+    assert_eq!(doctor(false)["level"], "ok");
+    let info = stream.consumer_info(&durable).await.unwrap();
+    assert_eq!(
+        (
+            info.num_pending,
+            info.num_ack_pending,
+            info.delivered.consumer_sequence
+        ),
+        (2, 0, 0)
     );
     let log = std::fs::read_to_string(hub.inner.log_path().unwrap()).unwrap();
     for line in log
