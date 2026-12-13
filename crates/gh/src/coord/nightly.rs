@@ -20,9 +20,9 @@ use crate::exec::{GhCli, GhLaunch};
 use crate::forge::{self, Forge};
 use crate::guard::Guard;
 use crate::lock::LandLock;
+use crate::tier::LANDING_REPO as REPO;
 use crate::{Result, Settings, invalid};
 
-const REPO: &str = "hgl-ai";
 const PLATFORMS: [Platform; 2] = [Platform::Linux, Platform::Macos];
 const DAY: i64 = 86_400;
 

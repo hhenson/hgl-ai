@@ -861,18 +861,6 @@ pub fn is_landing_hold(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case("hold")
 }
 
-fn pull_held(pr: &serde_json::Value) -> Result<bool> {
-    let Some(labels) = pr.get("labels") else {
-        return Ok(false);
-    };
-    let unreadable = || crate::invalid("unreadable landing labels");
-    let mut held = false;
-    for label in labels.as_array().ok_or_else(unreadable)? {
-        held |= is_landing_hold(label["name"].as_str().ok_or_else(unreadable)?);
-    }
-    Ok(held)
-}
-
 /// The fleet-wide reads of the coordinator, the backlog and intake (FORGE-2, 2b). A provider
 /// owns its batching, paging and allowance; each answer is complete or an error.
 pub trait FleetReads: Sync {

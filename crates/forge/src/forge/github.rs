@@ -245,7 +245,7 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
         merge_commit,
         url: s(&["html_url"]).unwrap_or_default(),
         review_tier: super::label_tier(v),
-        held: super::pull_held(v)?,
+        held: super::types::pull_held(v)?,
         merged_at: s(&["merged_at"]).as_deref().and_then(super::parse_time),
     })
 }
@@ -2178,7 +2178,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         let pr: Value =
             serde_json::from_str(&current).map_err(|_| invalid("unreadable landing target"))?;
         Ok(LandingPullSnapshot {
-            held: super::pull_held(&pr)?,
+            held: super::types::pull_held(&pr)?,
             number: pr["number"].as_u64().unwrap_or(0),
             open: pr["state"] == "open",
             draft: pr["draft"] != false,

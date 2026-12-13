@@ -263,7 +263,7 @@ impl ForgejoForge<'_> {
         if !pr["labels"].is_array() {
             return Err(invalid("unreadable landing labels"));
         }
-        let held = crate::forge::pull_held(&pr)?;
+        let held = crate::forge::types::pull_held(&pr)?;
         let body = opt_text(&pr, "body")?;
         let title = match pr.get("title") {
             Some(Value::String(s)) => s.clone(),
