@@ -1724,6 +1724,11 @@ async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_
     foreground.issue = None;
     foreground.base = None;
     foreground.base_sha = None;
+    foreground.tree = Some(git(
+        &t.r.seed,
+        &["rev-parse", &format!("{}^{{tree}}", t.r.head)],
+    ));
+    assert_ne!(foreground.tree, summary.tree);
     runs::run_put(bus, &foreground).await.unwrap();
     let err = verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
         .await
@@ -1753,5 +1758,60 @@ async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_
     assert_eq!(verified.tree, report.positions[0].tree);
     assert_eq!(verified.builds.len(), 1);
     assert!(verified.builds[0].contains(&job.id));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn foreground_citations_recommend_gate_only_for_required_builds() {
+    let mut t = Rig::start(false).await;
+    t.r.head = commit_on(&t.r.seed, "feature", &t.main, "g.txt", "g\n");
+    let report = t.ask("7").await;
+    let bus = &t.r.b;
+    let job = t.jobs().await.remove(0);
+    let mut run = t.run(&job).await;
+    run.id = "20261212-100000-2333a1".into();
+    run.builder_job = false;
+    run.executor = "local".into();
+    run.issue = None;
+    run.base = None;
+    run.status = BuildStatus::Pass;
+    run.tree = Some(report.positions[0].tree.clone());
+    runs::run_put(bus, &run).await.unwrap();
+
+    // The PR head already includes this base, so a clean run has the merge tree.
+    let mut fx = t.queue_forge(false);
+    fx.api.set(|r| r.change_file(7, "g.txt", "", "g\n"));
+    let ask = format!("Land: demo#7 head {}\nBuilds: {}\n", t.r.head, run.id);
+    let gate = "hgl-ai build gate demo 7";
+    let build = format!(
+        "hgl-ai build run demo --platform {} --head {} --base {} --issue 7",
+        run.platform, t.r.head, t.main
+    );
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(gate) && !err.contains(&build), "{err}");
+
+    t.finish(&job, &json!(run.tree), BuildStatus::Pass).await;
+    run.dirty = true;
+    run.tree = None;
+    runs::run_put(bus, &run).await.unwrap();
+    let prose = format!(
+        "Land: demo#7 head {}\nBuilds: {}\nAlso ran {}\n",
+        t.r.head, job.id, run.id
+    );
+    let err = verify_ask(&fx, bus, 7, &t.r.head, prose)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&build) && !err.contains(gate), "{err}");
+
+    fx.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec![r"^g\.txt$".into()];
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&build) && !err.contains(gate), "{err}");
     t.r.stop().await;
 }
