@@ -939,6 +939,7 @@ mod tests {
     /// `index.lock: Read-only file system`, these commit.
     #[test]
     #[ignore = "needs codex and git; run by hand"]
+    #[cfg(feature = "integration-tests")]
     fn codex_profile_live() {
         use std::process::Command;
         let run = |c: &mut Command| {

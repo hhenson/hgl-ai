@@ -225,6 +225,74 @@ time = "40m"
 parser = "cargo"
 needs = ["tool:cargo"]
 
+# Keep the former workspace fixtures explicit until the tier triggers switch.
+[[step]]
+name = "git-fixtures-integration"
+run = """
+cargo test --locked -p hgl-ai-tree --features integration-tests --lib -- tests:: \
+  --skip removal_uses_rootless_podman --skip deep_rename_retries \
+  --skip a_stale_index_lock_does_not_stop_the_removal --skip a_turn_end_registers_only_the_tasks_clean_pushed_branch --skip detached_recovery &&
+cargo test --locked -p hgl-ai-gh --features integration-tests --lib -- \
+  gate::carry::tests:: train::history::tests:: batch::git::tests:: \
+  batch::tests::batch_orders_two_parent batch::tests::batch_rejects_stacked \
+  coord::tests::dry_run_once coord::tests::a_failed_backlog_round_fails_once \
+  no_gh::no_repository_on_github_means_no_gh_process precheck::tests::merge_shape_ \
+  forge::tests::real_cli_launches forge::tests::forgejo_land:: \
+  exec::controller_merge::tests::only_exact_head --skip gate::carry::tests::land_check_ &&
+cargo test --locked -p hgl-ai-forge --features integration-tests,test-util --lib -- \
+  exec::controller_merge::tests::controller_diagnostics exec::conditional::tests::rounds_over_ \
+  exec::conditional::tests::failures_are_classified &&
+cargo test --locked -p hgl-ai-release --features integration-tests,test-util --lib -- \
+  release_back::tests:: bump::publish::tests::the_release_host_check \
+  --skip release_back::tests::live_scratch:: --skip release_back::tests::promote::live_
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "process-fixtures-integration"
+run = """
+if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
+cargo test --locked -p hgl-ai-cap --features integration-tests --test cap -- \
+  --skip time_limit_terms_then_kills --skip stopper_ends_the_tree \
+  --skip the_process_group_reaches_an_orphan --skip a_forwarded_signal_before_start_is_not_rerun &&
+cargo test --locked -p hgl-ai-bridge --features integration-tests,test-util --lib holder::tests::dead_holders &&
+cargo test --locked -p hgl-ai-seats --features integration-tests,test-util --lib adapter::tests:: &&
+cargo test --locked -p hgl-ai-console --features integration-tests --test tls &&
+cargo test --locked -p hgl-ai-build --features integration-tests --lib -- \
+  exec::ssh::tests::a_direct_connection exec::ssh::tests::a_stalled_artifact \
+  exec::local::tests::a_cleanup_prunes exec::local::tests::confined_steps_drop &&
+cargo test --locked -p hgl-ai-build --features integration-tests --test recipes --test local -- \
+  --skip builder_only_profile_builds_core_with_a_fresh_compiler_cache &&
+cargo test --locked -p hgl-ai-install --features integration-tests --lib -- \
+  system::tests:: sys::tests::exec_ hub::probe:: client::macos::tests::printed_daemons \
+  doctor::macos::tests::checks_running_uids forge::reconcile::tests::push_create_only_branch &&
+cargo test --locked -p hgl-ai --features integration-tests --bin hgl-ai -- \
+  cmd::bridge::tests:: cmd::gh::crossing::tests:: cmd::gh::bump::tests:: \
+  cmd::build::tests::step_reaped cmd::build::tests::exit_143_without_parent &&
+cargo test --locked -p hgl-ai --features integration-tests --test non_utf8_args --test server_install_args
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "recipes/**", "ci/**"]
+memcap_gb = 32
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "server-install-pty-integration"
+run = "cargo test --locked -p hgl-ai --features integration-tests --test server_install_pty"
+platforms = ["linux"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml"]
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
 [[step]]
 name = "tree-integration"
 run = "cargo test -p hgl-ai-tree --locked --features integration-tests -- a_stale_index_lock_does_not_stop_the_removal a_turn_end_registers_only_the_tasks_clean_pushed_branch"
@@ -981,7 +1049,10 @@ name = "hgl-ai-cli-integration"
 # (hgl-ai#938, hgl-ai#305). The narrower steps above still select individual cases for
 # a quick rerun; this runs every CLI integration target in full. Fails without
 # nats-server.
-run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --test build_cli --test bus_cli"
+run = """
+if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
+cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --test build_cli --test bus_cli
+"""
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/install/**", "crates/owner/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 32

@@ -3,6 +3,7 @@
 //! and runs the server user's credential reader and token writer. The coordinator's token is typed at
 //! the prompt; nothing under `sudo` reads the terminal, and every step after it runs.
 //! Nothing here touches a running hub or service: the "hub" is a listener of the test.
+#![cfg(feature = "integration-tests")]
 #![cfg(target_os = "linux")]
 
 use std::io::{Read as _, Write as _};

@@ -245,7 +245,7 @@ pub struct Status {
 pub(crate) enum Until {
     Push,
     /// After the commit is the branch head and owed.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "integration-tests"))]
     Commit,
     /// After the journal is written, before the branch moves.
     #[cfg(test)]
@@ -906,23 +906,12 @@ impl Trees {
             self.finish_moved(src, git_dir, j, None, locks, Until::Push)?;
         }
         // Every ancestry lookup the record needs succeeds before the journal goes.
-        let replaces = match &rec.pending {
-            None => true,
-            Some(p) => self.holds(src, &j.commit, p)?,
-        };
-        if let Some(p) = &rec.pushed {
-            self.holds(src, &j.commit, p)?;
-        }
-        if !replaces {
-            return Err(TreeError::Invalid(format!(
-                "the journaled commit {} lacks the owed {}",
-                j.commit,
-                rec.pending.as_deref().unwrap_or_default()
-            )));
-        }
-        self.keep(src, local, Some(&j.commit))?;
-        rec.pending = Some(j.commit.clone());
-        rec.committing = None;
+        recover_owed(
+            rec,
+            j,
+            |p| self.holds(src, &j.commit, p),
+            |id| self.keep(src, local, Some(id)),
+        )?;
         write_work(dir, rec)
     }
 
@@ -1764,6 +1753,82 @@ pub fn task_dir_from_env() -> Result<PathBuf> {
         )));
     }
     Ok(d)
+}
+
+fn recover_owed(
+    rec: &mut WorkRecord,
+    j: &Journal,
+    mut holds: impl FnMut(&str) -> Result<bool>,
+    pin: impl FnOnce(&str) -> Result<()>,
+) -> Result<()> {
+    let replaces = match &rec.pending {
+        None => true,
+        Some(p) => holds(p)?,
+    };
+    if let Some(p) = &rec.pushed {
+        holds(p)?;
+    }
+    if !replaces {
+        return Err(TreeError::Invalid(format!(
+            "the journaled commit {} lacks the owed {}",
+            j.commit,
+            rec.pending.as_deref().unwrap_or_default()
+        )));
+    }
+    pin(&j.commit)?;
+    rec.pending = Some(j.commit.clone());
+    rec.committing = None;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_keeps_the_journal_until_ancestry_and_the_pin_succeed() {
+    let j = Journal {
+        commit: "next".into(),
+        parent: "parent".into(),
+        merged: vec![],
+        index: None,
+    };
+    let original = WorkRecord {
+        pending: Some("owed".into()),
+        pushed: Some("remote".into()),
+        committing: Some(j.clone()),
+        ..Default::default()
+    };
+    for failure in ["owed", "remote", "diverged", "pin", "none"] {
+        let mut rec = original.clone();
+        let mut calls = vec![];
+        let mut pinned = false;
+        let result = recover_owed(
+            &mut rec,
+            &j,
+            |at| {
+                calls.push(at.to_owned());
+                if failure == at {
+                    return Err(TreeError::Invalid("lookup".into()));
+                }
+                Ok(failure != "diverged")
+            },
+            |id| {
+                assert_eq!(id, "next");
+                if failure == "pin" {
+                    return Err(TreeError::Invalid("update-ref".into()));
+                }
+                pinned = true;
+                Ok(())
+            },
+        );
+        assert_eq!(result.is_ok(), failure == "none");
+        assert_eq!(pinned, result.is_ok());
+        if pinned {
+            assert_eq!(calls, ["owed", "remote"]);
+            assert_eq!(rec.pending.as_deref(), Some("next"));
+            assert!(rec.committing.is_none());
+        } else {
+            assert_eq!(rec, original);
+        }
+    }
 }
 
 #[cfg(test)]

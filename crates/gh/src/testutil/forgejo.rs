@@ -18,6 +18,7 @@ mod pulls;
 mod reviews;
 mod statuses;
 
+#[cfg(feature = "integration-tests")]
 use git::Repos;
 
 /// A `gh` that must not run: each run is recorded and fails.
@@ -130,6 +131,7 @@ impl Fixture {
 pub(crate) struct Repo {
     full: String,
     pub main: String,
+    #[cfg(feature = "integration-tests")]
     pub local: Option<Arc<Repos>>,
     pub archived: bool,
     pub pulls: BTreeMap<u64, pulls::Pull>,
@@ -142,6 +144,7 @@ pub(crate) struct Repo {
     pub trees: BTreeMap<String, Vec<Value>>,
     pub blobs: BTreeMap<String, String>,
     pub page_size: Option<usize>,
+    #[cfg(feature = "integration-tests")]
     pub marks: usize,
     pub updates: Vec<String>,
     /// Branch tips, for pull requests opened through the API.
@@ -153,9 +156,22 @@ pub(crate) type Refs = Box<dyn Fn(&str) -> Option<String> + Send>;
 
 impl Repo {
     fn main(&self) -> String {
-        self.local
-            .as_ref()
-            .map_or_else(|| self.main.clone(), |r| r.main())
+        #[cfg(feature = "integration-tests")]
+        if let Some(repo) = &self.local {
+            return repo.main();
+        }
+        self.main.clone()
+    }
+
+    fn has_local(&self) -> bool {
+        #[cfg(feature = "integration-tests")]
+        {
+            self.local.is_some()
+        }
+        #[cfg(not(feature = "integration-tests"))]
+        {
+            false
+        }
     }
 
     fn dispatch(&mut self, req: Request<'_>, path: &[&str], login: &str) -> Reply {
@@ -272,6 +288,7 @@ impl Fake {
         })
     }
 
+    #[cfg(feature = "integration-tests")]
     pub fn landing(repos: Arc<Repos>, owner: &str, api: &'static str) -> Arc<Self> {
         let fake = Self::memory(std::iter::once(format!("{owner}/alpha")), "hgl-bot", api);
         fake.set(|s| {
@@ -355,6 +372,7 @@ impl Fake {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
     pub fn on_repo_read(&self, n: usize, hook: impl FnOnce() + Send + 'static) {
         self.on(Method::Get, "", n, Hook::Before(Box::new(hook)));
     }

@@ -730,6 +730,7 @@ mod tests {
     use super::*;
     use crate::sys::fake::Fake;
     use crate::{Os, Output};
+    #[cfg(feature = "integration-tests")]
     use std::{fs, process::Command};
 
     #[test]
@@ -761,6 +762,7 @@ mod tests {
     /// /Library/_hgl-build/...) would otherwise have its own path rewritten a second time.
     /// The shell still executes the emitted account checks, redirections, lock, plist
     /// writes and migration.
+    #[cfg(feature = "integration-tests")]
     fn redirect(script: &str, fixture: &Path) -> String {
         const HELD: &str = "@fixture@";
         let fixture_text = fixture.to_str().unwrap();
@@ -955,6 +957,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn printed_daemons_migrate_login_jobs_and_resume_after_interruption() {
         let dir = tempfile::tempdir().unwrap();
         // A builder's scratch may sit under /Library (mac256: /Library/_hgl-build/...).

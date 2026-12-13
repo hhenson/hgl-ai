@@ -995,6 +995,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn merge_shape_rejects_extra_changes_in_a_merge() {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str]| -> String {
@@ -1050,6 +1051,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn merge_shape_requires_conflicts_to_be_listed() {
         let dir = tempfile::tempdir().unwrap();
         let run = |args: &[&str], success: bool| -> String {

@@ -6,30 +6,42 @@
 //! landing (`gh land` / `gh merge-if-clean`) use live isolated JetStream and a GitHub that
 //! fails every call (FORGE-13).
 
+#[cfg(feature = "integration-tests")]
 use std::path::PathBuf;
+#[cfg(feature = "integration-tests")]
 use std::sync::{Arc, Mutex};
 
 use super::*;
+#[cfg(feature = "integration-tests")]
 use crate::forge::forgejo::ForgejoForge;
+#[cfg(feature = "integration-tests")]
 use crate::forge::http::{Boxed, Method, Reply, Request, Transport};
 #[cfg(feature = "integration-tests")]
 use crate::forge::{
     BranchPull, BranchPulls, CommentRecord, HeadCommit, IssueSummary, OpenPull, OpenPullEvidence,
     PullIdentity,
 };
+#[cfg(feature = "integration-tests")]
 use crate::testutil::forgejo::{
     Fake, Hook,
     git::{Repos, git, git_ok},
 };
 
+#[cfg(feature = "integration-tests")]
 const WEB: &str = "https://forge.example.test/forge";
+#[cfg(feature = "integration-tests")]
 const API: &str = "https://forge.example.test/forge/api/v1";
+#[cfg(feature = "integration-tests")]
 const TOKEN: &str = "tok-forgejo-lander";
+#[cfg(feature = "integration-tests")]
 const PROFILE: &str = "tok-forgejo-profile";
+#[cfg(feature = "integration-tests")]
 const OWNER_LOGIN: &str = "org-alpha";
 
+#[cfg(feature = "integration-tests")]
 struct LandingTransport(Arc<Fake>);
 
+#[cfg(feature = "integration-tests")]
 impl Transport for LandingTransport {
     fn send<'a>(&'a self, request: Request<'a>) -> Boxed<'a, Result<Reply>> {
         // Only the lander may acknowledge a merge, including on restart.
@@ -41,6 +53,7 @@ impl Transport for LandingTransport {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 struct Fx {
     repos: Arc<Repos>,
     fake: Arc<Fake>,
@@ -50,6 +63,7 @@ struct Fx {
     profile: PathBuf,
 }
 
+#[cfg(feature = "integration-tests")]
 impl Fx {
     fn new() -> Self {
         Self::owned(OWNER_LOGIN)
@@ -106,6 +120,7 @@ impl Fx {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 async fn merge(f: &ForgejoForge<'_>, t: &LandingTarget, main: &str) -> Result<Merge> {
     let (sub, _) = f
         .merge_at_head(t, main, Guard::new(None, None), &NoLandingChecks)
@@ -118,6 +133,7 @@ async fn merge(f: &ForgejoForge<'_>, t: &LandingTarget, main: &str) -> Result<Me
 
 /// The landing made, in order, and nothing else: the merge of exactly the base and head is
 /// `main` on both hosts, the pull request shows it merged, and its staged ref is gone.
+#[cfg(feature = "integration-tests")]
 fn assert_landed_once(fx: &Fx, n: u64, base: &str) -> String {
     let main = fx.repos.main();
     assert_eq!(
@@ -144,6 +160,7 @@ fn assert_landed_once(fx: &Fx, n: u64, base: &str) -> String {
 
 /// PC-1 end to end on Forgejo: a head pushed after the gate is refused at gate entry and at
 /// landing, with nothing staged and `main` unmoved.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn forgejo_conformance_pc1_moved_head_refused() {
     let fx = Fx::new();
@@ -157,6 +174,7 @@ async fn forgejo_conformance_pc1_moved_head_refused() {
 }
 
 /// PC-1 end to end on Forgejo: a `main` that moved after the gate refuses the landing.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn forgejo_conformance_pc1_moved_base_refused() {
     let fx = Fx::new();
@@ -175,6 +193,7 @@ async fn forgejo_conformance_pc1_moved_base_refused() {
 
 /// FORGE-15's order: staged on the second host, the forge's `main`, the second host's
 /// `main`, the pull request marked merged; then the staged ref goes.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_landing_is_staged_then_moves_both_mains_and_marks_the_pull_request() {
     let fx = Fx::new();
@@ -209,11 +228,13 @@ async fn a_landing_is_staged_then_moves_both_mains_and_marks_the_pull_request() 
     assert_eq!(fx.repos.landings(), 1);
 }
 
+#[cfg(feature = "integration-tests")]
 fn land_changed() -> &'static str {
     "changed after the gate"
 }
 
 /// No second host configured: nothing is landed off the host's own copy (FORGE-15).
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn without_a_second_host_nothing_lands() {
     let fx = Fx::new();
@@ -225,6 +246,7 @@ async fn without_a_second_host_nothing_lands() {
 }
 
 /// A restored repository still archived refuses before anything is staged.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn an_archived_repository_refuses_before_staging() {
     let fx = Fx::new();
@@ -239,6 +261,7 @@ async fn an_archived_repository_refuses_before_staging() {
 
 /// PC-1 between the steps: a push to the head after the merge is staged and before `main`
 /// moves refuses, and `main` stays at the base.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_head_pushed_after_staging_refuses_before_main_moves() {
     let fx = Fx::new();
@@ -256,6 +279,7 @@ async fn a_head_pushed_after_staging_refuses_before_main_moves() {
 
 /// PC-1 and PC-11 at the move: `main` moved by another lander between the last check and
 /// the push is never overwritten; the lease refuses.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn main_moved_at_the_push_is_never_overwritten() {
     let fx = Fx::new();
@@ -277,6 +301,7 @@ async fn main_moved_at_the_push_is_never_overwritten() {
 /// The exact base, not only a fast-forward: `main` moved to a commit the merge descends from
 /// (here the pull request's own head, fast-forwarded by someone else) is still another base,
 /// and the lease refuses where a plain push would accept.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn main_moved_to_an_ancestor_of_the_merge_is_still_refused() {
     let fx = Fx::new();
@@ -315,6 +340,7 @@ async fn main_moved_to_an_ancestor_of_the_merge_is_still_refused() {
 
 /// PC-11: two landers on one tip, two pull requests based on it, at once: one moves `main`,
 /// the other is refused, and nothing is lost or landed twice.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn two_landers_race_one_tip_and_one_lands() {
     let fx = Fx::new();
@@ -366,6 +392,7 @@ async fn failed_dispatch_record_stops_the_forgejo_push_to_main() {
 
 /// PC-10, stopped after the merge was staged and before `main` moved: the restart lands the
 /// same staged merge once.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn stopped_after_staging_the_restart_lands_the_staged_merge_once() {
     let fx = Fx::new();
@@ -386,6 +413,7 @@ async fn stopped_after_staging_the_restart_lands_the_staged_merge_once() {
 /// PC-10, stopped after `main` moved, at each later step: the second host's `main`, then
 /// the mark. The lander's next attempt finds its intent and the provider finishes it once:
 /// the same merge, no second commit on `main`.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn stopped_after_main_moved_the_landing_is_finished_once() {
     // Stopped before the second host's `main` (it is unreachable) and before the mark.
@@ -447,6 +475,7 @@ async fn stopped_after_main_moved_the_landing_is_finished_once() {
 
 /// A `post-receive` hook on the second host that takes a push and then undoes it for the
 /// refs matching `pattern`: Git's answer is success, and the host does not show the ref.
+#[cfg(feature = "integration-tests")]
 fn lying_second_host(repos: &Repos, pattern: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let hook = repos.mirror.join("hooks/post-receive");
@@ -460,6 +489,7 @@ fn lying_second_host(repos: &Repos, pattern: &str) -> PathBuf {
 
 /// What a second-host failure's text must hold: the host named, no URL, no path, no user,
 /// no credential and no Git output (PC-4).
+#[cfg(feature = "integration-tests")]
 fn assert_names_the_second_host_only(fx: &Fx, err: &Error) {
     let text = err.to_string();
     assert!(text.contains("second host"), "{text}");
@@ -480,6 +510,7 @@ fn assert_names_the_second_host_only(fx: &Fx, err: &Error) {
 /// hgl-ai#1225: the second host takes the push of the staged ref and does not show it. The
 /// forge's `main` does not move and nothing is acknowledged. Without the read back, `git
 /// push` answers success and `main` moves on a staged ref the second host does not hold.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_staged_ref_the_second_host_does_not_show_stops_the_landing_before_main_moves() {
     let fx = Fx::new();
@@ -507,6 +538,7 @@ async fn a_staged_ref_the_second_host_does_not_show_stops_the_landing_before_mai
 /// takes the push and does not show it, refuses it, or cannot be read. Nothing is
 /// acknowledged ([`ForgejoForge::resume_landing`] has not finished), the text says `main`
 /// moved and names the second host; with the host back the landing finishes once (PC-10).
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_second_host_failing_after_main_moved_names_it_and_the_restart_finishes_once() {
     for case in ["not shown", "refused", "unreadable"] {
@@ -569,6 +601,7 @@ async fn a_second_host_failing_after_main_moved_names_it_and_the_restart_finishe
 }
 
 /// The second host cannot be read before the landing starts: nothing moved, and it says so.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn an_unreadable_second_host_before_staging_stops_with_nothing_moved() {
     let fx = Fx::new();
@@ -586,6 +619,7 @@ async fn an_unreadable_second_host_before_staging_stops_with_nothing_moved() {
 
 /// hgl-ai#1225: a resumed landing whose second host cannot be read names the host and the
 /// step, not Git's `ls-remote failed`.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_resumed_landing_with_an_unreadable_second_host_names_it() {
     let fx = Fx::new();
@@ -641,6 +675,7 @@ fn the_second_host_alert_is_one_per_head_and_names_what_moved() {
 }
 
 /// Nothing staged, or a staged merge `main` does not hold: nothing to finish.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn resume_finishes_only_a_merge_main_holds() {
     let fx = Fx::new();
@@ -670,6 +705,7 @@ async fn resume_finishes_only_a_merge_main_holds() {
 }
 
 /// A head that conflicts with `main` is refused with nothing staged.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_conflict_is_refused_with_nothing_staged() {
     let fx = Fx::new();
@@ -697,6 +733,7 @@ async fn a_conflict_is_refused_with_nothing_staged() {
 }
 
 /// The owner's changes-requested review refuses before anything is read from Git.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn the_owners_requested_changes_refuse() {
     let fx = Fx::new();
@@ -721,6 +758,7 @@ async fn the_owners_requested_changes_refuse() {
 
 /// FORGE-5 at landing: a finding opened after the gate's read refuses the merge, read from
 /// the forge right before it; a thread list cut short refuses it too.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn findings_are_read_from_the_forge_at_landing() {
     // Opened between the gate and the merge (no record of it on the hub yet).
@@ -775,6 +813,7 @@ async fn findings_are_read_from_the_forge_at_landing() {
 }
 
 /// The branch update is asked at the expected head only.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn the_branch_update_is_asked_at_the_expected_head_only() {
     let fx = Fx::new();
@@ -791,6 +830,7 @@ async fn the_branch_update_is_asked_at_the_expected_head_only() {
 }
 
 /// The lander's credential never appears in an error (PC-4).
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn landing_errors_carry_no_credential() {
     let fx = Fx::new();
@@ -1309,6 +1349,7 @@ async fn an_owner_thread_without_a_record_blocks_the_landing() {
 /// PC-1 in the last window (r15 P2 on #931): the head pushed after the final check and
 /// before `main` moved. The reviewed head lands on both hosts, the pull request is not marked
 /// merged, and the answer says so and is not retried.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn a_head_pushed_in_the_last_window_is_reported_and_left_open() {
     let fx = Fx::new();
@@ -1540,6 +1581,7 @@ async fn a_second_host_failure_alerts_the_controller_once_across_attempts() {
 /// hgl-ai#1380: refuse merges whose PR body has negated or undeclared closing keywords
 /// (including cross-repo references and the hgl-compiler#1364/#1039 evidence), while
 /// preserving declared task closures (`Closes #N` for its task or `Closes-task:`).
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn pr_body_closing_keywords_guard_land_at_head() {
     for (branch, body, expected_quote) in [
@@ -1604,6 +1646,7 @@ async fn pr_body_closing_keywords_guard_land_at_head() {
 
 /// hgl-ai#1787: named references Forgejo does not act on (`repo#N` without an owner, a full
 /// URL, a later item after one keyword) are warnings and do not refuse the merge.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn named_but_not_acted_on_references_land_without_refusal() {
     for body in [
@@ -1628,6 +1671,7 @@ async fn named_but_not_acted_on_references_land_without_refusal() {
 
 /// PC-1: a PR body edited to introduce an undeclared closing keyword between the initial
 /// check and moving `main` is still refused before `main` moves.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn pr_body_edited_after_check_refuses_before_moving_main() {
     let fx = Fx::new();
@@ -1648,6 +1692,7 @@ async fn pr_body_edited_after_check_refuses_before_moving_main() {
 
 /// hgl-ai#1380: commit messages entering `main` (`main..head`) with closing/reopen keywords are
 /// checked before staging and on the exact-head pre-move check, and `branch_prefix` matches config.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn commit_messages_and_configured_branch_prefix_guard_land_at_head() {
     for (commit_msg, expected_substr) in [
@@ -1700,6 +1745,7 @@ async fn commit_messages_and_configured_branch_prefix_guard_land_at_head() {
 
 /// hgl-ai#1380: an empty configured branch prefix (`""`) disables branch-derived task
 /// declarations consistently at direct Forgejo landing.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn empty_branch_prefix_does_not_declare_branch_task_at_land_at_head() {
     let fx = Fx::new();

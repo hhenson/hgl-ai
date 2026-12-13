@@ -1840,6 +1840,7 @@ mod tests {
 
     /// `script` with the terminal replaced by files under `d`, `answer` its input, and
     /// `stty` by nothing: a test never reads the real terminal.
+    #[cfg(feature = "integration-tests")]
     fn off_tty(d: &Path, script: &str, answer: &str) -> String {
         let (tin, tout) = (d.join("tty.in"), d.join("tty.out"));
         std::fs::write(&tin, answer).unwrap();
@@ -1855,11 +1856,13 @@ mod tests {
     /// Run `script` in `sh` with `sudo` replaced by a function that records its words,
     /// one step per paragraph: what root would run, as the shell parses it. Enter at
     /// every prompt.
+    #[cfg(feature = "integration-tests")]
     fn sudo_words(d: &Path, script: &str) -> Vec<Vec<String>> {
         sudo_words_answering(d, script, "\n")
     }
 
     /// [`sudo_words`], `answer` typed at the prompts.
+    #[cfg(feature = "integration-tests")]
     fn sudo_words_answering(d: &Path, script: &str, answer: &str) -> Vec<Vec<String>> {
         let script = &off_tty(d, script, answer);
         let rec = d.join("sudo.words");
@@ -1903,6 +1906,7 @@ mod tests {
     /// The agents run as their own OS user: the client credential goes to it, the
     /// script quotes every path, and nothing is handed to the installer.
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn a_separate_client_user() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path(), Os::Linux, false);
@@ -1992,6 +1996,7 @@ mod tests {
         assert_eq!(previous(&f).client_user.as_deref(), Some("agents"));
     }
 
+    #[cfg(feature = "integration-tests")]
     fn uid() -> String {
         let o = std::process::Command::new("id").arg("-u").output().unwrap();
         String::from_utf8_lossy(&o.stdout).trim().to_string()
@@ -2001,6 +2006,7 @@ mod tests {
     /// with `sudo -u` as this (unprivileged) user: the credential's two ends run, every
     /// other step is only recorded. Nothing outside the client's home changes.
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn a_planted_symlink_reaches_nothing() {
         if uid() == "0" {
             eprintln!("skipped: needs an unprivileged user");
@@ -2221,6 +2227,7 @@ mod tests {
     /// Printed, the script's own shell reads the token at the terminal and pipes it to
     /// the server user's writer; Enter keeps the file.
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn the_printed_token_step() {
         let d = tempfile::tempdir().unwrap();
         let f = fake(d.path(), Os::Linux, true);
@@ -2290,6 +2297,7 @@ mod tests {
     /// The server user's writer: from its input through a temporary file, 0600; an
     /// empty input fails and keeps the file.
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn the_secret_writer() {
         use std::io::Write as _;
         let d = tempfile::tempdir().unwrap();
@@ -2312,6 +2320,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn the_printed_prompt_signal_test_handles_inherited_ignored_hup() {
         use std::os::unix::process::CommandExt as _;
 
@@ -2341,6 +2350,7 @@ mod tests {
 
     /// A signal at the printed prompt turns echo back on and stops the script.
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn the_printed_prompt_restores_echo_on_a_signal() {
         use std::os::unix::process::CommandExt as _;
         // Always reap both process groups, including when an assertion fails.

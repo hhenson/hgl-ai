@@ -57,6 +57,7 @@ pub(super) struct ScheduledTick<'a> {
 
 impl<'a> ScheduledTick<'a> {
     #[cfg(test)]
+    #[cfg(feature = "integration-tests")]
     pub(super) fn scripted(id: &'a str, at: DateTime<Utc>, clock: &'a dyn TickClock) -> Self {
         Self {
             id,

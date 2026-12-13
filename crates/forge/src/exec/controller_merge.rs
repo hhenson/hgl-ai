@@ -288,7 +288,7 @@ async fn send_inner(
     })
 }
 
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(any(all(test, feature = "integration-tests"), feature = "test-util"))]
 pub fn test_fixture(dir: &std::path::Path, script: &str) -> GhCli {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
@@ -323,16 +323,20 @@ mod tests {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
+    #[cfg(feature = "integration-tests")]
     const HEAD: &str = "1111111111111111111111111111111111111111";
 
+    #[cfg(feature = "integration-tests")]
     fn fixture(dir: &std::path::Path, script: &str) -> GhCli {
         test_fixture(dir, script)
     }
 
     // Test directories may be below a shared tmp directory. Anchor the fixture
     // at its private directory; the production reader always anchors at /.
+    #[cfg(feature = "integration-tests")]
     struct Fixture<'a>(&'a GhCli, &'a std::path::Path);
 
+    #[cfg(feature = "integration-tests")]
     impl super::super::Gh for Fixture<'_> {
         async fn exec(&self, args: Vec<String>, input: Option<Vec<u8>>) -> Result<Output> {
             self.0.exec(args, input).await
@@ -352,6 +356,7 @@ mod tests {
     // `hgl-ai-gh::exec::controller_merge::tests` because it exercises `merge::approve_and_merge`.
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn controller_diagnostics_stay_private_and_bounded() {
         use crate::exec::Gh;
         let request = MergeRequest::new("o/r", 7, HEAD).unwrap();

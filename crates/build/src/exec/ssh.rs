@@ -3838,6 +3838,7 @@ mod tests {
     /// read that as a drop: it left a healthy remote down every heartbeat, and a job
     /// preparation landing in the gap was refused as unreachable.
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn a_direct_connection_stays_reachable_across_checks() {
         let tmp = tempfile::Builder::new().prefix("hbd").tempdir().unwrap();
         let state = tmp.path().join("remote");
@@ -4055,6 +4056,7 @@ mod tests {
     /// A transfer that stalls (a FIFO no one writes) ends at its deadline, or at a cancel,
     /// with the session killed.
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn a_stalled_artifact_transfer_ends() {
         let tmp = tempfile::Builder::new().prefix("hbf").tempdir().unwrap();
         let (_socket_tmp, socket_path) = short::tempdir();

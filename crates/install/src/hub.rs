@@ -1171,7 +1171,7 @@ mod scope {
 
 /// [`BusHub::shared_inbox`] against a scripted broker: a late denial and a silent hub
 /// (r6 on #119).
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 mod probe {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

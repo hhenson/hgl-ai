@@ -3,13 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(feature = "integration-tests")]
 use std::process::Command;
+#[cfg(feature = "integration-tests")]
 use std::sync::Arc;
 
 use hgl_ai_build::exec::local::Local;
 use hgl_ai_build::exec::{Checkout, Executor};
 use hgl_ai_tree::Git;
 
+#[cfg(feature = "integration-tests")]
 fn git(dir: &Path, args: &[&str]) -> String {
     let o = Command::new("git")
         .args([
@@ -93,6 +96,7 @@ fn local_merge_uses_builder_author_even_with_release_identity_in_environment() {
 
 /// Carbon's finding 6 on #12: concurrent checkouts and removals on one bare clone.
 #[test]
+#[cfg(feature = "integration-tests")]
 fn concurrent_checkouts_share_a_clone() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -149,6 +153,7 @@ fn concurrent_checkouts_share_a_clone() {
 /// hgl-ai#1078: a shared clone whose `core.bare` holds a path rather than a boolean is
 /// refused before any checkout is made from it.
 #[test]
+#[cfg(feature = "integration-tests")]
 fn a_clone_whose_core_bare_is_not_a_boolean_is_refused() {
     use hgl_ai_build::exec::Prep;
     let tmp = tempfile::tempdir().unwrap();
@@ -407,6 +412,7 @@ printf '#!/bin/sh\n' >"$CARGO_TARGET_DIR/release/hgl"
 /// Carbon's second review of #12, finding 8: a step sees every SDK the builder has, not
 /// only the ones it needs (an optional prefix, as `recipes/hgraph.toml` reads).
 #[test]
+#[cfg(feature = "integration-tests")]
 fn every_configured_sdk_reaches_a_step() {
     use hgl_ai_build::driver::{self, Meta, Options};
     use hgl_ai_build::exec::{Cancel, Workspace};
@@ -605,7 +611,9 @@ struct OfflineFetch {
 
 enum Fetch {
     Offline,
+    #[cfg(feature = "integration-tests")]
     Stage(std::path::PathBuf),
+    #[cfg(feature = "integration-tests")]
     NoSources,
     /// The fetch stages nothing and the gate preflight finds the builder's Cargo cache
     /// incomplete, as a macOS profiled builder may (hgl-ai#1073).
@@ -672,7 +680,10 @@ impl Executor for OfflineFetch {
             .extend(sources.iter().map(|s| s.name.clone()));
         match &self.fetch {
             Fetch::Offline => {}
-            Fetch::NoSources | Fetch::CacheMiss => return Ok(Vec::new()),
+            #[cfg(feature = "integration-tests")]
+            Fetch::NoSources => return Ok(Vec::new()),
+            Fetch::CacheMiss => return Ok(Vec::new()),
+            #[cfg(feature = "integration-tests")]
             Fetch::Stage(dir) => {
                 return Ok(sources
                     .iter()
@@ -887,6 +898,7 @@ fn a_full_gate_build_runs_the_gate_preflight() {
 /// checkout would fail on core's missing manifest and be recorded as a compiler test
 /// failure. The verdict is `not-run` and names both repositories.
 #[test]
+#[cfg(feature = "integration-tests")]
 fn a_recipe_is_not_run_in_another_repositorys_checkout() {
     use hgl_ai_build::driver::{self, Meta, Options};
     use hgl_ai_build::exec::{Cancel, Workspace};
@@ -951,6 +963,7 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
 /// repository's tree (a test fixture under a target dir in a checkout, as on GitHub CI).
 /// The enclosing repository's origin names another repository, and the recipe still runs.
 #[test]
+#[cfg(feature = "integration-tests")]
 fn a_plain_directory_inside_another_repository_runs_its_recipe() {
     use hgl_ai_build::driver::{self, Meta, Options};
     use hgl_ai_build::exec::{Cancel, Workspace};
@@ -1010,6 +1023,7 @@ fn a_plain_directory_inside_another_repository_runs_its_recipe() {
 }
 
 /// hgl-ai#636: the recipe of [`a_step_reads_the_sources_it_needs_from_the_fetch`].
+#[cfg(feature = "integration-tests")]
 const SOURCES: &str = r#"repo = "demo"
 
 [[source]]
@@ -1055,6 +1069,7 @@ memcap_gb = 1
 /// other. A step that needs one sees its directory, as does every other step. Where the
 /// executor stages none, a step that needs one is not run, and says why.
 #[test]
+#[cfg(feature = "integration-tests")]
 fn a_step_reads_the_sources_it_needs_from_the_fetch() {
     use hgl_ai_build::driver::{self, Meta, Options};
     use hgl_ai_build::exec::{Cancel, Workspace};

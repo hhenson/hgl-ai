@@ -942,6 +942,7 @@ fn hgraph_core_wheel_tests_run_the_installed_consumers() {
 }
 
 /// Run git in `dir`: its exit status (0 or 1) and standard output.
+#[cfg(feature = "integration-tests")]
 fn git_in(dir: &std::path::Path, args: &[&str]) -> (i32, Vec<u8>) {
     let out = std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
@@ -957,6 +958,7 @@ fn git_in(dir: &std::path::Path, args: &[&str]) -> (i32, Vec<u8>) {
 /// `unnamed_files_args`, and a change to one is found by the pathspecs the planner
 /// uses; a file a step's `paths` or an `inert` pattern names is in neither.
 #[test]
+#[cfg(feature = "integration-tests")]
 fn unnamed_files_are_listed_and_found_by_git() {
     let recipe = |inert: &str| {
         Recipe::parse(&format!(
@@ -1059,25 +1061,37 @@ fn unnamed_files_are_listed_and_found_by_git() {
 /// the base and the head touches them, or when a selected later step needs it.
 fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> Vec<String> {
     use hgl_ai_build::recipe::Need;
+    #[cfg(feature = "integration-tests")]
     let dir = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| git_in(dir.path(), args).0;
-    git(&["init", "-q"]);
-    std::fs::write(dir.path().join("README.md"), "base").unwrap();
-    git(&["add", "."]);
-    git(&["commit", "-q", "-m", "base"]);
-    for c in changed {
-        let f = dir.path().join(c);
-        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        std::fs::write(f, "change").unwrap();
-    }
-    git(&["add", "."]);
-    git(&["commit", "-q", "-m", "head"]);
+    #[cfg(feature = "integration-tests")]
+    let git = {
+        let git = |args: &[&str]| git_in(dir.path(), args).0;
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("README.md"), "base").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        for c in changed {
+            let f = dir.path().join(c);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "change").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "head"]);
+        git
+    };
+    let touched = |args: &[&str]| {
+        let specs = &args[args.iter().position(|s| *s == "--").unwrap() + 1..];
+        let scripted = changed.iter().any(|p| pathspec::pathspecs_match(specs, p));
+        #[cfg(feature = "integration-tests")]
+        assert_eq!(scripted, git(args) == 1, "{args:?} for {changed:?}");
+        scripted
+    };
     // hgl-ai#1742: with an `inert` list, a change nothing names runs every step.
     let unnamed = r.named_patterns().is_some() && {
         let specs = hgl_ai_build::recipe::unnamed_pathspecs(&r.every_named_pattern());
         let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
         args.extend(specs.iter().map(String::as_str));
-        git(&args) == 1
+        touched(&args)
     };
     let mut needed = std::collections::BTreeSet::new();
     let mut picked = Vec::new();
@@ -1089,7 +1103,7 @@ fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> V
                 let specs: Vec<_> = paths.iter().map(|x| format!(":(top,glob){x}")).collect();
                 let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
                 args.extend(specs.iter().map(String::as_str));
-                git(&args) == 1 || needed.contains(&s.name)
+                touched(&args) || needed.contains(&s.name)
             }
         };
         if on {
@@ -2211,8 +2225,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        67,
-        "67 Linux steps in recipes/hgl-ai.toml"
+        70,
+        "70 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -2224,15 +2238,20 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        66,
-        "66 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        69,
+        "69 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
-    assert!(
-        pr_applicable
-            .iter()
-            .any(|step| step.name == "release-back-credentials"),
-        "Linux PR builds include the release-back credential fixtures"
-    );
+    for name in [
+        "release-back-credentials",
+        "git-fixtures-integration",
+        "process-fixtures-integration",
+        "server-install-pty-integration",
+    ] {
+        assert!(
+            pr_applicable.iter().any(|step| step.name == name),
+            "missing {name} in the Linux PR plan"
+        );
+    }
     let s = step_of(&r, "package-x86_64-unknown-linux-musl");
     assert_eq!(s.platforms.as_deref(), Some(&[Platform::Linux][..]));
     assert_eq!(
@@ -2507,3 +2526,6 @@ fn hgl_compiler_and_core_steps_can_overlap() {
     };
     assert_ne!(cache("sdk-plain"), cache("sdk-sanitize"));
 }
+
+#[path = "support/pathspec.rs"]
+mod pathspec;

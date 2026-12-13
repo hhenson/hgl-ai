@@ -5,6 +5,8 @@
 //! (the kernel or the watchdog kills them, which a desktop reports as an
 //! out-of-memory kill) run only with `HGL_AI_OOM_TESTS=1`, as CI sets it.
 
+#![cfg(feature = "integration-tests")]
+
 use std::io::{BufRead as _, Read};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

@@ -977,6 +977,7 @@ pub(super) async fn push_reset_from_dir_in(
 /// Reset with an exact remote-head lease. The caller must have proved the train's
 /// ownership of the commits and durably recorded its intent first.
 #[cfg(test)]
+#[cfg(feature = "integration-tests")]
 pub(super) async fn push_reset(
     url: &str,
     branch: &str,
@@ -1140,6 +1141,7 @@ pub(crate) async fn push_with_lease_in(
 /// Test probes shared by the batch and train push tests: a host Git configuration, and the
 /// requests a scripted HTTP remote receives.
 #[cfg(test)]
+#[cfg(feature = "integration-tests")]
 pub(crate) mod push_probe {
     /// Global Git configuration with `lines`, as a push's environment would carry it.
     pub(crate) fn global(dir: &std::path::Path, name: &str, lines: &str) -> Vec<(String, String)> {
@@ -1194,6 +1196,7 @@ pub(crate) mod push_probe {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "integration-tests")]
     use std::process::Command;
 
     #[test]
@@ -1214,7 +1217,9 @@ mod tests {
         assert!(header_config(None, "x").is_err());
     }
 
+    #[cfg(feature = "integration-tests")]
     struct Repo(tempfile::TempDir);
+    #[cfg(feature = "integration-tests")]
     impl Repo {
         fn git(&self, args: &[&str]) -> String {
             let out = Command::new("git")
@@ -1242,6 +1247,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn authenticated_git_reads_configure_credential_helper() {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "--bare", "-q"]);
@@ -1261,6 +1267,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn predicts_contained_clean_and_conflict() {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q", "--template=", "-b", "main"]);
@@ -1299,6 +1306,7 @@ mod tests {
     /// hgl-ai#600: a car built on the car ahead lands the same tree once that car lands
     /// with a merge commit; an unrelated landing changes it; a conflict has none.
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn merged_tree_survives_a_landing_ahead_and_changes_with_main() {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q", "--template=", "-b", "main"]);
@@ -1346,6 +1354,7 @@ mod tests {
     /// Codex on #632: with `merge=union` the merge order shows in the tree. The landing
     /// tree is the builder's: the base checked out and the head merged into it.
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn merged_tree_merges_in_the_builders_direction() {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q", "--template=", "-b", "main"]);
@@ -1378,6 +1387,7 @@ mod tests {
         assert_eq!(display_conflict_path(&[0xff]), "[non-UTF-8 path]");
     }
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn reset_requires_every_first_parent_merge_to_be_recorded() {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q", "--template=", "-b", "main"]);
@@ -1412,6 +1422,7 @@ mod tests {
         assert!(!reset_proven(url, &own, &merged, &[wrong]).await.unwrap());
     }
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn reset_lease_rejects_intervening_push() {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q", "--template=", "-b", "main"]);
@@ -1445,6 +1456,7 @@ mod tests {
         assert_eq!(String::from_utf8(current.stdout).unwrap().trim(), foreign);
     }
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn author_merge_requires_both_ancestors_and_no_new_nonmerge_commits() {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q", "--template=", "-b", "main"]);
@@ -1492,6 +1504,7 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn dry_run_predicts_conflict_against_synthetic_car_ahead() {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q", "--template=", "-b", "main"]);
@@ -1517,6 +1530,7 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn untrusted_branch_and_remote_errors_are_not_echoed() {
         let sha = "a".repeat(40);
         let error = push_reset(
@@ -1597,6 +1611,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn github_https_configures_gh_credential_helper_without_explicit_token() {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "--bare", "-q"]);
@@ -1625,6 +1640,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn configure_git_auth_selects_host_slot_and_clears_alternatives() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1689,6 +1705,7 @@ printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOK
 
     /// A car branch `car` the train merged `ahead` into (`merged`), its own head (`own`),
     /// and a bare copy holding both, as a reset push's scratch repository.
+    #[cfg(feature = "integration-tests")]
     fn reset_fixture() -> (Repo, String, String, tempfile::TempDir) {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q", "--template=", "-b", "main"]);
@@ -1711,6 +1728,7 @@ printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOK
         (repo, merged, own, scratch)
     }
 
+    #[cfg(feature = "integration-tests")]
     fn head_of(remote: &str, branch: &str) -> String {
         let out = Command::new("git")
             .args([
@@ -1729,6 +1747,7 @@ printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOK
     /// URLs to its forge) would push as another principal to another repository: refused
     /// before any write, neither repository changed. Without one, the reset lands.
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn a_reset_push_goes_only_to_the_verified_destination() {
         use super::push_probe::global;
         let (repo, merged, own, scratch) = reset_fixture();
@@ -1789,6 +1808,7 @@ printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOK
     /// it names, not as the provider's writer chosen for it): neither a plain, a URL-scoped,
     /// a prefix-scoped nor an environment one.
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn the_reset_push_sends_no_configured_http_header() {
         use super::push_probe::{global, requests_during};
         let (_repo, merged, own, scratch) = reset_fixture();
@@ -1833,6 +1853,7 @@ printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOK
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn push_reset_classifies_lease_mismatch_and_remote_refusals() {
         let repo = Repo(tempfile::tempdir().unwrap());
         repo.git(&["init", "-q", "--template=", "-b", "main"]);
