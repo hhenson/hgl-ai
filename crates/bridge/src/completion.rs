@@ -343,6 +343,7 @@ impl<B: BusApi> Bridge<B> {
                 Box::new(hgl_ai_proto::SequenceAdmission {
                     seq: delivery.seq(),
                     message_id: id.into(),
+                    ordinal: 0, // Assigned when the turn updates its tree.
                 })
             })
         });

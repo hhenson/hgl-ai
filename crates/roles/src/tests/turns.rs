@@ -1340,3 +1340,621 @@ read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; es
         stop(tx, j).await;
     }
 }
+
+/// hgl-ai#1945: an implementor turn that pushes its branch with a standing PR Ready comment
+/// without a hub-confirmed matching Ready note fails via `Ending::NoHandoff` naming the PR,
+/// full SHA, recipient, and what the turn confirmed (zero synthetic sends); matching routed
+/// typed Ready and forge Ready notes pass; mismatched sends, hold, ls-remote, and lookup
+/// errors surface cleanly (even outside `owes`); non-qualifying/withdrawn Ready preserves
+/// ordinary behavior.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_that_posts_ready_on_pr_without_note_fails_naming_send() {
+    #[derive(Clone, Debug)]
+    struct ReadyQuery {
+        head: String,
+    }
+    struct ReadyOnPr {
+        reply: std::sync::Mutex<Result<Option<u64>, String>>,
+        asked: Arc<std::sync::Mutex<Vec<ReadyQuery>>>,
+    }
+    impl ReadyOnPr {
+        fn standing(pr: u64, asked: Arc<std::sync::Mutex<Vec<ReadyQuery>>>) -> Self {
+            Self {
+                reply: std::sync::Mutex::new(Ok(Some(pr))),
+                asked,
+            }
+        }
+        fn none(asked: Arc<std::sync::Mutex<Vec<ReadyQuery>>>) -> Self {
+            Self {
+                reply: std::sync::Mutex::new(Ok(None)),
+                asked,
+            }
+        }
+        fn err(msg: &str, asked: Arc<std::sync::Mutex<Vec<ReadyQuery>>>) -> Self {
+            Self {
+                reply: std::sync::Mutex::new(Err(msg.to_string())),
+                asked,
+            }
+        }
+    }
+    impl crate::IssueTitle for ReadyOnPr {
+        fn issue_title(&self, _: &str, issue: u64) -> Result<String, String> {
+            Ok(format!("issue-{issue}"))
+        }
+        fn posted_ready(
+            &self,
+            _: &str,
+            _: &str,
+            head: &str,
+            _: &str,
+        ) -> Result<Option<crate::PostedReady>, String> {
+            self.asked.lock().unwrap().push(ReadyQuery {
+                head: head.to_string(),
+            });
+            match self.reply.lock().unwrap().clone()? {
+                Some(pr) => Ok(Some(crate::PostedReady {
+                    pr,
+                    head: head.to_string(),
+                })),
+                None => Ok(None),
+            }
+        }
+    }
+
+    const GIT_COMMIT: &str = "git -c user.name=test -c user.email=test@example.invalid commit -q";
+    let push_and = |fixture_name: &str| {
+        format!(
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
+             git push -q origin HEAD && cat '{}'",
+            fixture(fixture_name)
+        )
+    };
+    let send_via_endpoint = |to: &str, kind: &str, body: &str| {
+        format!(
+            r#"bash -c 'exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
+printf "{{\"token\":\"%s\",\"draft\":{{\"to\":\"{to}\",\"kind\":\"{kind}\",\"body\":\"{body}\"}}}}\n" "$HGL_AI_NOTE_TOKEN" >&3
+read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; esac'"#
+        )
+    };
+    let try_send_via_endpoint = |to: &str, kind: &str, body: &str| {
+        format!(
+            r#"bash -c 'exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
+printf "{{\"token\":\"%s\",\"draft\":{{\"to\":\"{to}\",\"kind\":\"{kind}\",\"body\":\"{body}\"}}}}\n" "$HGL_AI_NOTE_TOKEN" >&3
+read -r _reply <&3 || true'"#
+        )
+    };
+    let failed_why = |bus: &FakeBus| -> Vec<String> {
+        bus.failed_events()
+            .into_iter()
+            .map(|ev| match ev.ending {
+                Some(hgl_ai_proto::EventEnding::Crashed {
+                    exit: None,
+                    why: Some(why),
+                }) => why,
+                other => panic!("expected Ending::NoHandoff failed event, got: {other:?}"),
+            })
+            .collect()
+    };
+
+    // 1. Unmatched standing Ready on Claude (`owes`) fails via Ending::NoHandoff naming
+    //    repo#PR, full SHA, and "missing or unconfirmed Ready note send to <recipient>",
+    //    with zero synthetic Ready notes sent.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
+        h.cfg.seats[0].fallback.clear();
+        h.script("claude", &push_and("claude-ok.jsonl"));
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1941, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert!(
+            h.bus.sent().iter().all(|n| n.kind != Kind::Ready),
+            "must send zero synthetic Ready notes: {:?}",
+            h.bus.sent()
+        );
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
+        let whys = failed_why(&h.bus);
+        assert_eq!(whys.len(), 1, "{whys:?}");
+        let why = &whys[0];
+        assert!(
+            why.contains("demo#1943")
+                && why.contains(&pushed_head)
+                && why.contains("missing or unconfirmed Ready note send to claude")
+                && why.contains("this turn confirmed no matching Ready"),
+            "unexpected failure diagnostic: {why}"
+        );
+        stop(tx, j).await;
+    }
+
+    let enable_routing = |cfg: &mut hgl_ai_config::Config| {
+        cfg.github.coord_seat = "coord".into();
+        if !cfg.github.repos.iter().any(|r| r == "demo") {
+            cfg.github.repos.push("demo".into());
+        }
+        cfg.github.review_pools.insert(
+            "demo".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![seat("r1")],
+                ..Default::default()
+            },
+        );
+    };
+
+    // 2. Matching hub-acknowledged sends succeed on a routed repo (`coord_seat = coord`,
+    //    `controller = claude`): routed typed `Kind::Ready` to `coord` AND forge `Kind::Note`
+    //    opening with `Ready:` to `claude` (controller).
+    for (to, kind) in [("coord", "ready"), ("claude", "note")] {
+        let mut h = harness();
+        enable_routing(&mut h.cfg);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        let script = format!(
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
+             git push -q origin HEAD && {} && cat '{}'",
+            send_via_endpoint(to, kind, "[codex] Ready: demo#1943"),
+            fixture("codex-ok.jsonl")
+        );
+        h.script("codex", &script);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1942, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert!(
+            h.bus.failed_events().is_empty(),
+            "matching {kind} to {to} must pass: {:?}",
+            h.bus.failed_events()
+        );
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        stop(tx, j).await;
+    }
+
+    // 2b. Mixed-forge config (passing production validation): repo's resolved forge owner
+    //     overrides legacy `github.owner` for confirmed Ready notes (`actual-owner/demo#1943`
+    //     passes; `<legacy-owner>/demo#1943` fails).
+    {
+        let configure_mixed = |cfg: &mut hgl_ai_config::Config, tok: &std::path::Path| -> String {
+            std::fs::create_dir_all(tok.parent().unwrap()).unwrap();
+            std::fs::write(tok, "tok-test\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let legacy_owner = cfg.github.owner.clone();
+            if !cfg.github.repos.iter().any(|r| r == "demo") {
+                cfg.github.repos.push("demo".into());
+            }
+            cfg.github
+                .profile_tokens
+                .insert("alt".into(), tok.display().to_string());
+            let mut profiles = std::collections::BTreeMap::new();
+            profiles.insert(
+                "alt".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Forgejo,
+                    owner: "actual-owner".into(),
+                    web_base: "https://forge.example.test/forge".into(),
+                    api_base: "https://forge.example.test/forge/api/v1".into(),
+                    clone_url: cfg.github.clone_url.clone(),
+                },
+            );
+            let mut repos = std::collections::BTreeMap::new();
+            repos.insert(
+                "demo".into(),
+                hgl_ai_config::ForgeRepoOverride {
+                    profile: Some("alt".into()),
+                    owner: None,
+                },
+            );
+            cfg.forge = Some(hgl_ai_config::Forge {
+                default_profile: Some("alt".into()),
+                profiles,
+                repos,
+                ..Default::default()
+            });
+            cfg.validate().expect("valid production mixed-forge config");
+            let resolved = cfg
+                .resolve_forge_repos()
+                .expect("production forge repo resolution succeeds");
+            assert!(
+                cfg.profile_token_file(&resolved["demo"]).is_some(),
+                "active Forgejo profile must name a token file"
+            );
+            legacy_owner
+        };
+        for expect_pass in [true, false] {
+            let mut h = harness();
+            let tok = h.work().join("forgejo-alt.tok");
+            let legacy_owner = configure_mixed(&mut h.cfg, &tok);
+            let body = if expect_pass {
+                "[codex] Ready: actual-owner/demo#1943".to_string()
+            } else {
+                format!("[codex] Ready: {legacy_owner}/demo#1943")
+            };
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+            let script = format!(
+                "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
+                 git push -q origin HEAD && {} && cat '{}'",
+                send_via_endpoint("claude", "ready", &body),
+                fixture("codex-ok.jsonl")
+            );
+            h.script("codex", &script);
+            let (tx, j) = h.start(&["w1"]);
+            let a = h.bus.push("w1", note(Kind::Assign, "w1", 1951, "Work"));
+            assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+            if expect_pass {
+                assert!(
+                    h.bus.failed_events().is_empty(),
+                    "resolved repo owner must confirm Ready: {:?}",
+                    h.bus.failed_events()
+                );
+            } else {
+                let whys = failed_why(&h.bus);
+                assert_eq!(
+                    whys.len(),
+                    1,
+                    "legacy owner must not confirm Ready: {whys:?}"
+                );
+                assert!(
+                    whys[0].contains("demo#1943")
+                        && whys[0].contains("missing or unconfirmed Ready note send to claude"),
+                    "{}",
+                    whys[0]
+                );
+            }
+            stop(tx, j).await;
+        }
+    }
+
+    // 3a. Detached build (`turn-pending`) + earlier Ready for head A cannot cover head B:
+    //     fails naming demo#1943, full head B, recipient, and what the turn confirmed,
+    //     with zero synthetic sends.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        let script = format!(
+            "echo a > work.txt && git add work.txt && {GIT_COMMIT} -m a && \
+             git push -q origin HEAD && {} && \
+             echo build > \"$HGL_AI_TASK_DIR/turn-pending\" && \
+             echo b > work.txt && git add work.txt && {GIT_COMMIT} -m b && \
+             git push -q origin HEAD && cat '{}'",
+            send_via_endpoint("claude", "ready", "[codex] Ready: demo#1943"),
+            fixture("codex-ok.jsonl")
+        );
+        h.script("codex", &script);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1943, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        let ready: Vec<_> = h
+            .bus
+            .sent()
+            .into_iter()
+            .filter(|n| n.kind == Kind::Ready)
+            .collect();
+        assert_eq!(ready.len(), 1, "zero synthetic Ready sends: {ready:?}");
+        let head_a = ready[0].head.as_deref().unwrap();
+        let head_b = asked.lock().unwrap()[0].head.clone();
+        assert_ne!(head_a, head_b);
+        let whys = failed_why(&h.bus);
+        assert_eq!(whys.len(), 1, "{whys:?}");
+        let why = &whys[0];
+        assert!(
+            why.contains("demo#1943")
+                && why.contains(&head_b)
+                && why.contains("missing or unconfirmed Ready note send to claude")
+                && why.contains(&head_a[..12]),
+            "unexpected head-A/head-B diagnostic: {why}"
+        );
+        stop(tx, j).await;
+    }
+
+    // 3b. Mismatched PR (`demo#9999`), foreign repo (`other#17`), and wrong recipient
+    //     (`Kind::Ready` to controller `claude` instead of routed `coord`) all fail with
+    //     zero synthetic sends.
+    for (to, body) in [
+        ("coord", "[codex] Ready: demo#9999"),
+        ("coord", "[codex] Ready: other#17"),
+        ("claude", "[codex] Ready: demo#1943"),
+    ] {
+        let mut h = harness();
+        enable_routing(&mut h.cfg);
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        let script = format!(
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
+             git push -q origin HEAD && {} && cat '{}'",
+            send_via_endpoint(to, "ready", body),
+            fixture("codex-ok.jsonl")
+        );
+        h.script("codex", &script);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1944, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert_eq!(
+            h.bus
+                .sent()
+                .iter()
+                .filter(|n| n.kind == Kind::Ready)
+                .count(),
+            1,
+            "zero synthetic sends for {to}/{body}"
+        );
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
+        let whys = failed_why(&h.bus);
+        assert_eq!(whys.len(), 1, "{to}/{body}: {whys:?}");
+        assert!(
+            whys[0].contains("demo#1943")
+                && whys[0].contains(&pushed_head)
+                && whys[0].contains("missing or unconfirmed Ready note send to coord"),
+            "{to}/{body}: {}",
+            whys[0]
+        );
+        stop(tx, j).await;
+    }
+
+    // 3c. Failed / unacknowledged hub send leaves Ready unconfirmed -> fails naming
+    //     "missing or unconfirmed Ready note send to claude" with zero synthetic sends.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.bus.fail_sends(Kind::Ready, 1);
+        let script = format!(
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
+             git push -q origin HEAD && {} && cat '{}'",
+            try_send_via_endpoint("claude", "ready", "[codex] Ready: demo#1943"),
+            fixture("codex-ok.jsonl")
+        );
+        h.script("codex", &script);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1945, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert!(
+            h.bus.sent().iter().all(|n| n.kind != Kind::Ready),
+            "unconfirmed send must produce zero synthetic Ready notes"
+        );
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
+        let whys = failed_why(&h.bus);
+        assert_eq!(whys.len(), 1, "{whys:?}");
+        assert!(
+            whys[0].contains("demo#1943")
+                && whys[0].contains(&pushed_head)
+                && whys[0].contains("missing or unconfirmed Ready note send to claude"),
+            "{}",
+            whys[0]
+        );
+        stop(tx, j).await;
+    }
+
+    // 4. Withdrawn / foreign / non-qualifying Ready (`posted_ready` returns `Ok(None)`)
+    //    preserves ordinary Clean behavior with zero failed events and zero synthetic sends.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::none(asked.clone()));
+        h.script("codex", &push_and("codex-ok.jsonl"));
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1946, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert!(h.bus.failed_events().is_empty());
+        assert!(h.bus.sent().iter().all(|n| n.kind != Kind::Ready));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        stop(tx, j).await;
+    }
+
+    // 5. Hold raised while the agent is running (dispatch snapshot had no hold) is rechecked
+    //    at turn end, skips forge calls, and surfaces "Ready send unverified" with cause and
+    //    known identifiers, even on a follow-up outside `owes`.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::none(asked.clone()));
+        h.script("codex", &push_and("codex-ok.jsonl"));
+        let (tx, j) = h.start(&["w1"]);
+        // Seed the pushed branch cleanly before the follow-up turn.
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1947, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert!(h.bus.failed_events().is_empty());
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
+        asked.lock().unwrap().clear();
+
+        // Dispatch a follow-up Question (outside `owes`) with NO hold; raise hold mid-turn
+        // on the event-driven TCP handshake before letting the agent finish.
+        let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = gate.local_addr().unwrap().port();
+        h.script(
+            "codex",
+            &format!(
+                "bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port}; read -r _ <&3 || true' && cat '{}'",
+                fixture("codex-ok.jsonl")
+            ),
+        );
+        let q = h
+            .bus
+            .push("w1", note(Kind::Question, "w1", 1947, "Check demo#1943"));
+        let (sock, _) = gate.accept().await.unwrap();
+        h.bus.set_state("hold", "rate-limit");
+        drop(sock);
+        assert_eq!(h.bus.wait_settled(q).await, [Ev::Ack]);
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "forge must not be called under hold: {:?}",
+            asked.lock().unwrap()
+        );
+        let whys = failed_why(&h.bus);
+        assert_eq!(whys.len(), 1, "{whys:?}");
+        assert!(
+            whys[0].contains("Ready send unverified")
+                && whys[0].contains("forge hold active (rate-limit)")
+                && whys[0].contains("demo#1947")
+                && whys[0].contains(&pushed_head)
+                && whys[0].contains("claude")
+                && whys[0].contains("demo#1943"),
+            "unexpected hold diagnostic: {}",
+            whys[0]
+        );
+        assert!(h.bus.sent().iter().all(|n| n.kind != Kind::Ready));
+        stop(tx, j).await;
+    }
+
+    // 6. Operational `ls-remote` error on Codex and forge lookup / ambiguity errors on a
+    //    follow-up Question (outside `owes`) surface "Ready send unverified" with cause and
+    //    known identifiers, and zero synthetic sends.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        let break_remote = format!(
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
+             git push -q origin HEAD && git remote set-url origin /nonexistent-remote-1945 && \
+             cat '{}'",
+            fixture("codex-ok.jsonl")
+        );
+        h.script("codex", &break_remote);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1948, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        assert!(asked.lock().unwrap().is_empty());
+        let whys = failed_why(&h.bus);
+        assert_eq!(whys.len(), 1, "{whys:?}");
+        assert!(
+            whys[0].contains("Ready send unverified")
+                && whys[0].contains("demo#1948")
+                && whys[0].contains("cannot read the pushed head"),
+            "unexpected ls-remote diagnostic: {}",
+            whys[0]
+        );
+        assert!(h.bus.sent().iter().all(|n| n.kind != Kind::Ready));
+        stop(tx, j).await;
+    }
+    for err_msg in [
+        "forge 503",
+        "multiple open PRs on this branch at this head (demo#1943, demo#1944)",
+    ] {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        h.title = Arc::new(ReadyOnPr::err(err_msg, asked.clone()));
+        h.script("codex", &push_and("codex-ok.jsonl"));
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1949, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+        let q = h
+            .bus
+            .push("w1", note(Kind::Question, "w1", 1949, "Still ok?"));
+        assert_eq!(h.bus.wait_settled(q).await, [Ev::Ack]);
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
+        let whys = failed_why(&h.bus);
+        assert_eq!(whys.len(), 2, "{err_msg}: {whys:?}");
+        assert!(
+            whys[1].contains("Ready send unverified")
+                && whys[1].contains(err_msg)
+                && whys[1].contains("demo#1949")
+                && whys[1].contains(&pushed_head),
+            "{err_msg}: {}",
+            whys[1]
+        );
+        assert!(h.bus.sent().iter().all(|n| n.kind != Kind::Ready));
+        stop(tx, j).await;
+    }
+
+    // 6b. Even when the turn sends a confirmed Ready for PR A (`demo#1943`), branch
+    //     ambiguity across two open PRs at the same `(branch, head)` still surfaces
+    //     "Ready send unverified" naming both PRs.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ambig = "multiple open PRs on this branch at this head (demo#1943, demo#1944)";
+        h.title = Arc::new(ReadyOnPr::err(ambig, asked.clone()));
+        let script = format!(
+            "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
+             git push -q origin HEAD && {} && cat '{}'",
+            send_via_endpoint("claude", "ready", "[codex] Ready: demo#1943"),
+            fixture("codex-ok.jsonl")
+        );
+        h.script("codex", &script);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1952, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        let pushed_head = asked
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected posted_ready lookup; failed events: {:?}",
+                    h.bus.failed_events()
+                )
+            })
+            .head
+            .clone();
+        let whys = failed_why(&h.bus);
+        assert_eq!(whys.len(), 1, "{whys:?}");
+        assert!(
+            whys[0].contains("Ready send unverified")
+                && whys[0].contains(ambig)
+                && whys[0].contains(&pushed_head),
+            "ambiguity must surface even with a confirmed Ready for PR A: {}",
+            whys[0]
+        );
+        stop(tx, j).await;
+    }
+}

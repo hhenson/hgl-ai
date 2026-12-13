@@ -81,6 +81,7 @@ impl StateWatch {
 struct Inner {
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
     notify: Notify,
+    settled_notify: Notify,
     sent: Mutex<Vec<Note>>,
     sent_ids: Mutex<std::collections::HashSet<String>>,
     /// Every `send_with_id` attempt (message id, note) in call order, including retries.
@@ -770,6 +771,18 @@ impl FakeBus {
         g(&self.0.events)
             .iter()
             .any(|(s, e)| *s == seq && *e == Ev::Progress)
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub async fn wait_settled(&self, seq: u64) -> Vec<Ev> {
+        loop {
+            let notified = self.0.settled_notify.notified();
+            let evs = self.events(seq);
+            if !evs.is_empty() {
+                return evs;
+            }
+            notified.await;
+        }
     }
 
     #[cfg(feature = "integration-tests")]
@@ -1825,6 +1838,7 @@ impl FakeDelivery {
     fn record(&self, e: Ev) {
         g(&self.bus.0.events).push((self.seq, e));
         self.bus.0.watch.bump();
+        self.bus.0.settled_notify.notify_waiters();
     }
 }
 

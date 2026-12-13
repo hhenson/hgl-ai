@@ -1367,11 +1367,56 @@ async fn an_explicit_cold_gate_verdict_sits_beside_the_warm_one() {
         assert_eq!(verdict.word, hgl_ai_proto::build::VerdictWord::Pass);
         assert_eq!(verdict.id.as_deref(), Some(id.as_str()));
     }
-    let held = r.bus.builders().await.unwrap();
+    let expected = hgl_ai_proto::build::ChangeSlot::of("demo", 7, head);
     assert!(
-        held[0]
-            .change_slots
-            .contains(&hgl_ai_proto::build::ChangeSlot::of("demo", 7, head)),
+        r.lane.record().change_slots.contains(&expected),
+        "the lane kept the warm slot after the cold build"
+    );
+    // Job receipts and heartbeats run independently (hgl-ai#1993): wait for a fresh
+    // post-receipt advertisement on `HGL_HOSTS/builder.lab1` so neither an unadvertised
+    // startup nor a stale pre-cold record can be observed.
+    let key = hgl_ai_proto::build::builder_key("lab1");
+    let client = async_nats::ConnectOptions::with_token(r._nats.token().to_string())
+        .connect(r._nats.url())
+        .await
+        .unwrap();
+    let kv = async_nats::jetstream::new(client)
+        .get_key_value(hgl_ai_proto::KV_HOSTS)
+        .await
+        .unwrap();
+    let after_cold_rev = kv.entry(&key).await.unwrap().map_or(0, |e| e.revision);
+    let mut fresh = KeyWatch(
+        kv.watch_from_revision(&key, after_cold_rev + 1)
+            .await
+            .unwrap(),
+    );
+    // The heartbeat task runs sequentially and builds `lane.record()` before awaiting
+    // `builder_put`, so at most one in-flight put can have sampled before `after_cold_rev`
+    // was read. The second put after `after_cold_rev` is guaranteed to have sampled
+    // strictly after the cold receipt arrived.
+    let mut puts = 0usize;
+    let advertised = fresh
+        .until(
+            "builder lab1 did not publish a post-cold advertisement",
+            |v| {
+                let rec: BuilderRecord = serde_json::from_slice(v).unwrap();
+                puts += 1;
+                (puts >= 2).then_some(rec)
+            },
+        )
+        .await;
+    assert_eq!(advertised.label, "lab1");
+    assert!(
+        advertised.change_slots.contains(&expected),
+        "the cold build preserved the warm slot"
+    );
+    let held = r.bus.builders().await.unwrap();
+    let listed = held
+        .iter()
+        .find(|b| b.label == "lab1")
+        .expect("lab1 is listed after its post-cold advertisement");
+    assert!(
+        listed.change_slots.contains(&expected),
         "the cold build preserved the warm slot"
     );
 }
@@ -6265,4 +6310,55 @@ async fn a_run_whose_delivery_aged_out_hides_no_older_job() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_builder_job_writes_completion_evidence_and_run_provenance() {
+    use hgl_ai_proto::build::{
+        BuildCompletion, RunRecord, completion_delivery_key, completion_digest, run_key,
+    };
+
+    let Some(r) = Rig::start().await else {
+        return;
+    };
+    let recipe = "repo='demo'\n[[step]]\nname='ok'\nrun='true'\n";
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let mut job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
+    job.base = Some(r.heads[0].clone());
+    job.issue = 2140;
+    job.verdict = None;
+    let note =
+        hgl_ai_build::request::note(Seat::new("w1").unwrap(), &r.lane.record(), &job).unwrap();
+    r.bus.send(&note).await.unwrap();
+    let receipt = r.receipt(&job.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+
+    let run_entry = r.bus.build_get(&run_key(&job.id)).await.unwrap().unwrap();
+    let record: RunRecord = serde_json::from_slice(&run_entry.value).unwrap();
+    assert_eq!(record.handoff, None);
+    let proof = record
+        .completion
+        .expect("builder writes completion provenance on terminal run");
+    assert!(
+        proof.completion_rev > 0 && proof.completion_rev < run_entry.revision,
+        "completion_rev {} must precede run revision {}",
+        proof.completion_rev,
+        run_entry.revision
+    );
+
+    let comp_entry = r
+        .bus
+        .build_get_revision(
+            &completion_delivery_key(proof.delivery),
+            proof.completion_rev,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completion_digest(&comp_entry.value), proof.digest);
+    let completion: BuildCompletion = serde_json::from_slice(&comp_entry.value).unwrap();
+    completion.check().unwrap();
+    assert_eq!(completion.job, job);
+    assert_eq!(completion.summary, record.summary);
+    r.stop().await;
 }

@@ -301,6 +301,10 @@ pub fn bridge_key(host: &str, id: &str) -> String {
 pub struct SequenceAdmission {
     pub seq: u64,
     pub message_id: String,
+    /// Order in this tree's task file, independent of HGL_NOTES recreation.
+    /// Legacy reports have zero and sort by broker sequence among themselves.
+    #[serde(default)]
+    pub ordinal: u64,
 }
 
 /// `HGL_TREES/<host>.<seat>.<repo>-<issue>` (PROTO-13).
@@ -376,8 +380,8 @@ impl TreeRecord {
         self.handoff_seq = self.handoff_seq.max(held.handoff_seq);
         self.assign_seq = self.assign_seq.max(held.assign_seq);
         self.assign_done_seq = self.assign_done_seq.max(held.assign_done_seq);
-        if held.sequence_start.as_ref().map(|s| s.seq) > self.sequence_start.as_ref().map(|s| s.seq)
-        {
+        let order = |s: &SequenceAdmission| (s.ordinal, s.seq);
+        if held.sequence_start.as_deref().map(order) > self.sequence_start.as_deref().map(order) {
             self.sequence_start.clone_from(&held.sequence_start);
         }
         match (held.class_seq, self.class_seq) {

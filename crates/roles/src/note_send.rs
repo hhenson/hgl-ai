@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::FutureExt as _;
@@ -14,6 +15,16 @@ use hgl_ai_tree::{Git, TaskFile};
 /// Check the controller's stamped Land ask against the live forge and build records.
 pub trait LandCheck: Send + Sync {
     fn check<'a>(&'a self, note: &'a Note) -> futures::future::BoxFuture<'a, Result<(), String>>;
+}
+
+/// A Ready handoff confirmed on the hub during this turn (hgl-ai#1945).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfirmedReady {
+    kind: Kind,
+    recipient: Seat,
+    repo: String,
+    pr: u64,
+    head: String,
 }
 
 /// What the bridge knows about the turn whose notes it stamps: the sender and binding
@@ -28,15 +39,25 @@ pub struct TurnContext {
     /// and pushed branch the Ready check reads: `<task dir>/src`, or the inbox.
     pub checkout: PathBuf,
     pub git: Git,
+    /// Fallback forge owner used when `repo_owners` has no entry for a note's stamped repo.
+    pub owner: String,
+    /// Resolved forge owner per repository (`repo_key(repo) -> owner`), matching the forge
+    /// lookup's resolved owner in mixed-forge configs (hgl-ai#1945).
+    pub repo_owners: std::collections::BTreeMap<String, String>,
     pub family: String,
     pub model: String,
     pub runtime: String,
     pub controller: Seat,
+    /// Configured coordinator seat for routed `ready` and `receipt` handoffs.
+    pub coord: Option<Seat>,
     /// Whether the turn's seat is triage (high-priority assignments).
     pub triage: bool,
     pub land_check: Option<std::sync::Arc<dyn LandCheck>>,
     /// Set once the turn publishes a note that [`hands_on`] its task (hgl-ai#1864).
     pub handed_on: AtomicBool,
+    /// Confirmed Ready handoffs acknowledged by the hub during this turn, positively bound
+    /// by recipient, repo, PR and full head (hgl-ai#1945).
+    pub(crate) ready_sent: Mutex<Vec<ConfirmedReady>>,
 }
 
 /// The application supplies its dispatch policy. The turn handler passes
@@ -62,6 +83,16 @@ impl TurnContext {
         draft: Draft,
         assignments: Option<(&hgl_ai_config::Config, AssignmentPublisher)>,
     ) -> Result<Sent, String> {
+        self.publish_for_task(bus, None, draft, assignments).await
+    }
+
+    pub(crate) async fn publish_for_task<B: BusApi>(
+        &self,
+        bus: &B,
+        task_override: Option<&TaskFile>,
+        draft: Draft,
+        assignments: Option<(&hgl_ai_config::Config, AssignmentPublisher)>,
+    ) -> Result<Sent, String> {
         let mut note = Note::new(
             self.seat.clone(),
             draft.to.clone(),
@@ -76,11 +107,12 @@ impl TurnContext {
             note.review = draft.review.clone();
         }
         // A review set's receipt names its member; that member's tree is its header.
-        let task = match &self.task {
+        let base_task = task_override.or(self.task.as_ref());
+        let task = match base_task {
             Some(task) if task.review && draft.kind == Kind::Receipt => {
                 Some(set_member(&draft.body, &self.set).unwrap_or(task))
             }
-            task => task.as_ref(),
+            task => task,
         };
         match task {
             Some(task) => {
@@ -138,7 +170,7 @@ impl TurnContext {
         if note.sender == self.controller
             && note.recipient.as_str() == "operator"
             && note.kind == Kind::Note
-            && note.body.starts_with("Land:")
+            && note.body.trim_start().starts_with("Land:")
         {
             self.land_check
                 .as_ref()
@@ -157,8 +189,17 @@ impl TurnContext {
                 .await
                 .map_err(|e| refusal(format!("the hub refused the note: {e}")))?
         };
-        if hands_on(&note, &self.controller) {
+        if hands_on(&note, &self.controller, self.coord.as_ref()) {
             self.handed_on.store(true, Ordering::Relaxed);
+        }
+        let owner = note
+            .repo
+            .as_deref()
+            .map_or(self.owner.as_str(), |repo| self.owner_for(repo));
+        if let Some(confirmed) =
+            confirmed_ready_from_note(&note, owner, &self.controller, self.coord.as_ref())
+        {
+            self.record_confirmed_ready(confirmed);
         }
         if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
             bus.publish_event_best_effort(event).boxed().await;
@@ -172,6 +213,89 @@ impl TurnContext {
             model: self.model.clone(),
             runtime: self.runtime.clone(),
         })
+    }
+
+    fn owner_for(&self, repo: &str) -> &str {
+        let key = hgl_ai_proto::repo_key(repo);
+        self.repo_owners
+            .get(&key)
+            .map(String::as_str)
+            .unwrap_or(&self.owner)
+    }
+
+    fn record_confirmed_ready(&self, confirmed: ConfirmedReady) {
+        self.ready_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(confirmed);
+    }
+
+    /// Whether a hub-acknowledged Ready handoff was published during this turn for exact
+    /// `(repo, pr, head)` to the proper recipient: either a typed `Kind::Ready` to
+    /// `ready_recipient` (routed coordinator when configured, else controller) or a forge
+    /// `Kind::Note` opening with `Ready:` to `self.controller` (hgl-ai#1945).
+    pub(crate) fn has_confirmed_ready_for(
+        &self,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        ready_recipient: &Seat,
+    ) -> bool {
+        let want_repo = hgl_ai_proto::repo_key(repo);
+        self.ready_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| {
+                let recipient_ok = match r.kind {
+                    Kind::Ready => r.recipient == *ready_recipient,
+                    Kind::Note => r.recipient == self.controller,
+                    _ => false,
+                };
+                recipient_ok
+                    && hgl_ai_proto::repo_key(&r.repo) == want_repo
+                    && r.pr == pr
+                    && r.head.eq_ignore_ascii_case(head)
+            })
+    }
+
+    /// Unique PR numbers positively named in confirmed Ready handoffs for `(repo, head)`
+    /// during this turn, used as O(1) verification hints (hgl-ai#1945).
+    pub(crate) fn confirmed_ready_prs_for(&self, repo: &str, head: &str) -> Vec<u64> {
+        let want_repo = hgl_ai_proto::repo_key(repo);
+        let mut out = Vec::new();
+        for r in self
+            .ready_sent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            if hgl_ai_proto::repo_key(&r.repo) == want_repo
+                && r.head.eq_ignore_ascii_case(head)
+                && !out.contains(&r.pr)
+            {
+                out.push(r.pr);
+            }
+        }
+        out
+    }
+
+    /// Short description of any Ready handoffs confirmed by the hub during this turn, for
+    /// failure diagnostics when none matched the standing PR Ready (hgl-ai#1945).
+    pub(crate) fn confirmed_ready_summary(&self) -> Option<String> {
+        let sent = self.ready_sent.lock().unwrap_or_else(|e| e.into_inner());
+        if sent.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for r in sent.iter().take(3) {
+            let short = r.head.get(..12).unwrap_or(&r.head);
+            parts.push(format!("{}#{}@{}->{}", r.repo, r.pr, short, r.recipient));
+        }
+        if sent.len() > 3 {
+            parts.push(format!("+{} more", sent.len() - 3));
+        }
+        Some(parts.join(", "))
     }
 
     /// `HGL_STATE` `main` at send, when it names the task's repository.
@@ -196,14 +320,15 @@ impl TurnContext {
 }
 
 /// Whether `note` hands its task on or resolves it, so someone else now acts: it gives a
-/// seat work, or it takes the task back to the controller. Forge handoffs are of kind
-/// `note` and name themselves on the first line. Any other note only informs.
-fn hands_on(note: &Note, controller: &Seat) -> bool {
+/// seat work, or it takes the task back to the controller (or the coordinator for routed
+/// `ready` and `receipt` notes). Forge handoffs are of kind `note` and name themselves on
+/// the first line. Any other note only informs.
+fn hands_on(note: &Note, controller: &Seat, coord: Option<&Seat>) -> bool {
+    let to_coord = coord.is_some_and(|c| note.recipient == *c);
     match note.kind {
         Kind::Assign | Kind::Review | Kind::Sendback | Kind::Approved => true,
-        Kind::Ready | Kind::Blocked | Kind::Done | Kind::Receipt | Kind::Question => {
-            note.recipient == *controller
-        }
+        Kind::Ready | Kind::Receipt => note.recipient == *controller || to_coord,
+        Kind::Blocked | Kind::Done | Kind::Question => note.recipient == *controller,
         Kind::Note => note.recipient == *controller && names_a_handoff(&note.body),
         _ => false,
     }
@@ -212,7 +337,7 @@ fn hands_on(note: &Note, controller: &Seat) -> bool {
 /// `Ready:`, `Blocked:`, `Done:`, `Receipt:` or `Signoff:` opens `body`, after any tags.
 /// Without the colon only a tagged word alone on its line counts (`[codex] Ready`), so
 /// progress such as `[codex] Ready to start` does not.
-fn names_a_handoff(body: &str) -> bool {
+fn handoff_action(body: &str) -> Option<(&str, &str)> {
     let mut line = body.trim_start().lines().next().unwrap_or("");
     let tagged = line.starts_with('[');
     while let Some(rest) = line
@@ -226,8 +351,100 @@ fn names_a_handoff(body: &str) -> bool {
         .find(|c: char| !c.is_ascii_alphabetic())
         .unwrap_or(line.len());
     let (word, rest) = line.split_at(end);
-    matches!(word, "Ready" | "Blocked" | "Done" | "Receipt" | "Signoff")
+    if matches!(word, "Ready" | "Blocked" | "Done" | "Receipt" | "Signoff")
         && (rest.starts_with(':') || tagged && rest.trim().is_empty())
+    {
+        Some((word, rest.strip_prefix(':').unwrap_or(rest).trim_start()))
+    } else {
+        None
+    }
+}
+
+fn names_a_handoff(body: &str) -> bool {
+    handoff_action(body).is_some()
+}
+
+/// Extract a confirmed Ready handoff (positively bound PR + stamped full head) from a note
+/// that was just acknowledged by the hub (hgl-ai#1945).
+fn confirmed_ready_from_note(
+    note: &Note,
+    expected_owner: &str,
+    controller: &Seat,
+    coord: Option<&Seat>,
+) -> Option<ConfirmedReady> {
+    let to_coord = coord.is_some_and(|c| note.recipient == *c);
+    let is_ready = match note.kind {
+        Kind::Ready => note.recipient == *controller || to_coord,
+        Kind::Note => {
+            note.recipient == *controller
+                && matches!(handoff_action(&note.body), Some(("Ready", _)))
+        }
+        _ => false,
+    };
+    if !is_ready {
+        return None;
+    }
+    let stamped_repo = note.repo.as_deref()?;
+    let stamped_head = note.head.as_deref()?;
+    let mut pr = None;
+    if let Some(("Ready", rest)) = handoff_action(&note.body) {
+        let mut words = rest.split_whitespace();
+        if let Some(first) = words.next() {
+            let token = first
+                .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':'));
+            if let Some((repo_part, num_part)) = token.split_once('#') {
+                let n = num_part.parse::<u64>().ok().filter(|n| *n > 0)?;
+                if !repo_part.is_empty() {
+                    let bare = match repo_part.split_once('/') {
+                        Some((owner_part, repo_only)) => {
+                            if owner_part.is_empty()
+                                || repo_only.contains('/')
+                                || !owner_part.eq_ignore_ascii_case(expected_owner)
+                            {
+                                return None;
+                            }
+                            repo_only
+                        }
+                        None => repo_part,
+                    };
+                    if hgl_ai_proto::repo_key(bare) != hgl_ai_proto::repo_key(stamped_repo) {
+                        return None;
+                    }
+                }
+                pr = Some(n);
+            }
+        }
+        // If the first line declares `head <hex>` or `at <hex>`, require it to match the
+        // stamped head so a stale-head Ready note cannot cover a new head.
+        let mut iter = rest.split_whitespace();
+        while let Some(w) = iter.next() {
+            if w.eq_ignore_ascii_case("head") || w.eq_ignore_ascii_case("at") {
+                if let Some(tok) = iter.next() {
+                    let sha = tok.trim_matches(|c: char| {
+                        matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':')
+                    });
+                    if sha.len() >= 7
+                        && sha.len() <= 40
+                        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                        && !stamped_head
+                            .get(..sha.len())
+                            .is_some_and(|p| p.eq_ignore_ascii_case(sha))
+                    {
+                        return None;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    let pr = pr.or_else(|| (note.issue > 0).then_some(note.issue))?;
+    Some(ConfirmedReady {
+        kind: note.kind,
+        recipient: note.recipient.clone(),
+        repo: stamped_repo.to_string(),
+        pr,
+        head: stamped_head.to_ascii_lowercase(),
+    })
 }
 
 /// The set member a receipt body (PROTO-19 JSON) names by repository and pull request.
@@ -363,13 +580,17 @@ mod tests {
             set: Vec::new(),
             checkout: f.seed.clone(),
             git: f.git.clone(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "gpt".into(),
             model: "gpt-6.2-sol".into(),
             runtime: "codex".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         }
     }
 
@@ -393,8 +614,14 @@ mod tests {
             (Kind::Note, "[codex] Ready: demo#1 head abc"),
             (Kind::Note, "[claude] (architect) Signoff: demo#1"),
         ] {
-            assert!(hands_on(&note("controller", kind, body), &boss), "{body}");
-            assert!(!hands_on(&note("w2", kind, body), &boss), "w2: {body}");
+            assert!(
+                hands_on(&note("controller", kind, body), &boss, None),
+                "{body}"
+            );
+            assert!(
+                !hands_on(&note("w2", kind, body), &boss, None),
+                "w2: {body}"
+            );
         }
         for (kind, body) in [
             (Kind::Note, "the disk is filling"),
@@ -406,9 +633,28 @@ mod tests {
             (Kind::Note, "progress\nReady: not the first line"),
             (Kind::Answer, "Ready: an answer"),
         ] {
-            assert!(!hands_on(&note("controller", kind, body), &boss), "{body}");
+            assert!(
+                !hands_on(&note("controller", kind, body), &boss, None),
+                "{body}"
+            );
         }
-        assert!(hands_on(&note("w2", Kind::Assign, "take it"), &boss));
+        let coord = seat("coord");
+        assert!(hands_on(
+            &note("coord", Kind::Ready, "x"),
+            &boss,
+            Some(&coord)
+        ));
+        assert!(hands_on(
+            &note("coord", Kind::Receipt, "x"),
+            &boss,
+            Some(&coord)
+        ));
+        assert!(!hands_on(
+            &note("coord", Kind::Note, "Ready: x"),
+            &boss,
+            Some(&coord)
+        ));
+        assert!(hands_on(&note("w2", Kind::Assign, "take it"), &boss, None));
     }
 
     #[tokio::test]
@@ -463,13 +709,17 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let head = "c".repeat(40);
         let draft = Draft {
@@ -508,13 +758,17 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let draft = Draft {
             repo: Some("alpha".into()),
@@ -547,13 +801,17 @@ mod tests {
             set: Vec::new(),
             checkout: PathBuf::new(),
             git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "gpt".into(),
             model: "model".into(),
             runtime: "codex".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: Some(std::sync::Arc::new(Stale)),
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let mut draft = ready_draft();
         draft.kind = Kind::Note;
@@ -570,6 +828,49 @@ mod tests {
         assert!(bus.events_published().is_empty());
     }
 
+    /// hgl-ai#1944: a Land ask whose body head disagrees with the stamped task head is
+    /// refused before publishing, even without a live LandCheck.
+    #[tokio::test]
+    async fn a_land_ask_disagreeing_with_a_stamped_head_is_refused() {
+        let stale = "6d027623".repeat(5);
+        let fresh = "4e888802".repeat(5);
+        let mut task = task_file(true, "review/pr", Some(stale.clone()), &stale);
+        task.repo = "hgl-ai".into();
+        task.issue = 1872;
+        let ctx = TurnContext {
+            seat: seat("controller"),
+            task: Some(task),
+            set: Vec::new(),
+            checkout: PathBuf::new(),
+            git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
+            family: "claude".into(),
+            model: "model".into(),
+            runtime: "claude".into(),
+            controller: seat("controller"),
+            coord: None,
+            triage: false,
+            land_check: None,
+            handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
+        };
+        let mut draft = ready_draft();
+        draft.kind = Kind::Note;
+        draft.to = seat("operator");
+        draft.repo = Some("hgl-ai".into());
+        draft.issue = Some(1872);
+        draft.head = Some(fresh.clone());
+        draft.body = format!("Land: hgl-ai#1872 head {fresh}, clean receipt\n");
+        let bus = FakeBus::default();
+        let err = ctx.send(&bus, draft).await.unwrap_err();
+        assert!(
+            err.contains(&fresh) && err.contains(&stale),
+            "should refuse naming both heads: {err}"
+        );
+        assert!(bus.sent().is_empty());
+    }
+
     /// hgl-ai#1709 (hgl_std#9, hgl-ai#1696): a re-review asked for in a prose note left
     /// the reviewer's task at the earlier head, so the typed receipt at the new head was
     /// refused. The bridge refuses that note, names `--kind review`, and publishes nothing.
@@ -583,13 +884,17 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let head = "4a3a5337".repeat(5);
         let draft = |kind| Draft {
@@ -659,13 +964,17 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let draft = Draft {
             over_cap: None,
@@ -708,13 +1017,17 @@ mod tests {
             set: vec![member],
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let receipt = |body: &str| Draft {
             over_cap: None,
@@ -818,13 +1131,17 @@ mod tests {
             set: Vec::new(),
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
+            owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
             controller: seat("controller"),
+            coord: None,
             triage: false,
             land_check: None,
             handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
         };
         let endpoint = Endpoint::bind().await.unwrap();
         let (address, token) = (endpoint.address(), endpoint.token().to_string());
@@ -903,5 +1220,135 @@ mod tests {
             err.contains(&pushed),
             "the pushed head must be named: {err}"
         );
+    }
+
+    /// hgl-ai#1945: confirmed Ready matching requires hub acknowledgement, proper recipient,
+    /// matching repo, positive PR binding (no wildcard), and matching full head.
+    #[tokio::test]
+    async fn confirmed_ready_requires_positive_pr_binding() {
+        let f = fixture();
+        let head = f.head.clone();
+        let other_head = "9".repeat(40);
+        let boss = seat("controller");
+        let coord = seat("claude");
+
+        // 1. Task is issue #1 (PR #1943): Ready naming another repo, another owner,
+        //    another PR, no PR, or another head must NOT match PR #1943.
+        for body in [
+            "[codex] Ready: other#17\n",
+            "[codex] Ready: unrelated/demo#1943\n",
+            "[codex] Ready: demo#9999\n",
+            "[codex] Ready\n",
+            "[codex] Ready: all green\n",
+            &format!("[codex] Ready: demo#1943 at {other_head}\n"),
+        ] {
+            let ctx = context(&f, Some(task_file(false, &f.branch, None, &head)));
+            let mut draft = ready_draft();
+            draft.body = body.into();
+            ctx.send(&f.bus, draft).await.unwrap();
+            assert!(
+                !ctx.has_confirmed_ready_for("demo", 1943, &head, &boss),
+                "must not match PR #1943 for body {body:?}"
+            );
+        }
+
+        // 2. Explicit matching PR (`demo#1943`, `o/demo#1943`, `#1943`) positively binds to
+        //    (demo, 1943, head) for the proper recipient and never another repo, PR, head,
+        //    or recipient.
+        for body in [
+            "[codex] Ready: demo#1943\n",
+            "[codex] Ready: o/demo#1943\n",
+            "[codex] Ready: #1943\n",
+        ] {
+            let ctx = context(&f, Some(task_file(false, &f.branch, None, &head)));
+            let mut draft = ready_draft();
+            draft.body = body.into();
+            ctx.send(&f.bus, draft).await.unwrap();
+            assert!(
+                ctx.has_confirmed_ready_for("demo", 1943, &head, &boss),
+                "should confirm PR #1943 for body {body:?}"
+            );
+            assert!(!ctx.has_confirmed_ready_for("other", 1943, &head, &boss));
+            assert!(!ctx.has_confirmed_ready_for("demo", 1944, &head, &boss));
+            assert!(!ctx.has_confirmed_ready_for("demo", 1943, &other_head, &boss));
+            assert!(!ctx.has_confirmed_ready_for("demo", 1943, &head, &coord));
+        }
+
+        // 3. Routed typed Ready to coord counts only when routed to coord; forge Ready note
+        //    to controller counts even on routed repos, while forge note to coord does not.
+        let mut ctx_routed = context(&f, Some(task_file(false, &f.branch, None, &head)));
+        ctx_routed.coord = Some(coord.clone());
+        let mut routed = ready_draft();
+        routed.to = coord.clone();
+        routed.body = "[codex] Ready: demo#1943\n".into();
+        ctx_routed.send(&f.bus, routed).await.unwrap();
+        assert!(ctx_routed.has_confirmed_ready_for("demo", 1943, &head, &coord));
+        assert!(!ctx_routed.has_confirmed_ready_for("demo", 1943, &head, &boss));
+
+        let mut ctx_note = context(&f, Some(task_file(false, &f.branch, None, &head)));
+        ctx_note.coord = Some(coord.clone());
+        let mut forge_note = ready_draft();
+        forge_note.kind = Kind::Note;
+        forge_note.to = boss.clone();
+        forge_note.body = "[codex] Ready: demo#1943\n".into();
+        ctx_note.send(&f.bus, forge_note).await.unwrap();
+        assert!(ctx_note.has_confirmed_ready_for("demo", 1943, &head, &coord));
+        assert!(ctx_note.has_confirmed_ready_for("demo", 1943, &head, &boss));
+
+        let mut ctx_bad_note = context(&f, Some(task_file(false, &f.branch, None, &head)));
+        ctx_bad_note.coord = Some(coord.clone());
+        let mut note_to_coord = ready_draft();
+        note_to_coord.kind = Kind::Note;
+        note_to_coord.to = coord.clone();
+        note_to_coord.body = "[codex] Ready: demo#1943\n".into();
+        ctx_bad_note.send(&f.bus, note_to_coord).await.unwrap();
+        assert!(!ctx_bad_note.has_confirmed_ready_for("demo", 1943, &head, &coord));
+
+        // 4. Unacknowledged send (lost ack / hub refusal) is NOT confirmed.
+        let f_lost = fixture();
+        f_lost.bus.fail_sends(Kind::Ready, 1);
+        let ctx_lost = context(
+            &f_lost,
+            Some(task_file(false, &f_lost.branch, None, &f_lost.head)),
+        );
+        let mut lost = ready_draft();
+        lost.body = "[codex] Ready: demo#1943\n".into();
+        assert!(ctx_lost.send(&f_lost.bus, lost).await.is_err());
+        assert!(!ctx_lost.has_confirmed_ready_for("demo", 1943, &f_lost.head, &boss));
+
+        // 5. When the task envelope itself identifies PR #1943 (`task.issue == 1943`), a
+        //    PR-less Ready binds to #1943, while a foreign-repo Ready still binds nothing.
+        let mut pr_task = task_file(false, &f.branch, None, &head);
+        pr_task.issue = 1943;
+        let ctx_pr = context(&f, Some(pr_task.clone()));
+        let mut bare_ready = ready_draft();
+        bare_ready.body = "[codex] Ready\n".into();
+        ctx_pr.send(&f.bus, bare_ready).await.unwrap();
+        assert!(ctx_pr.has_confirmed_ready_for("demo", 1943, &head, &boss));
+        assert!(!ctx_pr.has_confirmed_ready_for("demo", 1944, &head, &boss));
+
+        let ctx_foreign = context(&f, Some(pr_task));
+        let mut foreign_ready = ready_draft();
+        foreign_ready.body = "[codex] Ready: other#17\n".into();
+        ctx_foreign.send(&f.bus, foreign_ready).await.unwrap();
+        assert!(!ctx_foreign.has_confirmed_ready_for("demo", 1943, &head, &boss));
+
+        // 6. Mixed-forge config: per-repo resolved owner overrides global fallback owner.
+        let mut ctx_mixed = context(&f, Some(task_file(false, &f.branch, None, &head)));
+        ctx_mixed.owner = "global-owner".into();
+        ctx_mixed
+            .repo_owners
+            .insert("demo".into(), "actual-owner".into());
+        let mut global_ref = ready_draft();
+        global_ref.body = "[codex] Ready: global-owner/demo#1943\n".into();
+        ctx_mixed.send(&f.bus, global_ref).await.unwrap();
+        assert!(
+            !ctx_mixed.has_confirmed_ready_for("demo", 1943, &head, &boss),
+            "global owner must not qualify when repo resolved to actual-owner"
+        );
+        let mut actual_ref = ready_draft();
+        actual_ref.body = "[codex] Ready: actual-owner/demo#1943\n".into();
+        ctx_mixed.send(&f.bus, actual_ref).await.unwrap();
+        assert!(ctx_mixed.has_confirmed_ready_for("demo", 1943, &head, &boss));
     }
 }

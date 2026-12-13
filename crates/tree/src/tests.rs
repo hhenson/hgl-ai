@@ -555,6 +555,64 @@ fn removal_deletes_read_only_go_caches_without_following_links() {
     std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// hgl-ai#1309: a read-only remote-jobs test directory left under a task tree's `tmp/`
+/// (mode 0500) is removed by both `Trees::remove` and `Trees::remove_if_clean`, without
+/// altering anything linked outside the tree.
+#[test]
+fn removal_deletes_read_only_test_job_directories_in_tmp() {
+    use std::os::unix::fs::PermissionsExt as _;
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let e = env();
+    let outside = e.root.join("outside-jobs-target");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), "keep me").unwrap();
+    std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let _restore_outside = RestoreMode(outside.clone());
+
+    let plant = |tree_dir: &Path| {
+        let jobs = tree_dir.join("tmp/hb123/remote/jobs");
+        let leftover = jobs.join("20261126-000000-000000/src");
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+        std::os::unix::fs::symlink(&outside, jobs.join("external")).unwrap();
+        std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o500)).unwrap();
+    };
+
+    let c = e
+        .trees
+        .create(&seat("w1"), &task(1309), &implement("Read-only tmp jobs"))
+        .unwrap();
+    plant(&c.dir);
+    e.trees.remove(&seat("w1"), &task(1309), false).unwrap();
+    assert!(!c.dir.exists());
+
+    let (dir, h) = pushed_tree(&e, 1310);
+    plant(&dir);
+    let listed = read_task(&dir).unwrap();
+    let Clean::Removed(_, record) = e
+        .trees
+        .remove_if_clean(&dir, &listed, &merged_with(&h, &h))
+        .unwrap()
+    else {
+        panic!("expected clean removal of tree with read-only tmp job dir");
+    };
+    assert_eq!(e.trees.finish_removal(&dir, &record).unwrap(), None);
+    assert!(!dir.exists());
+    assert_eq!(
+        std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("kept")).unwrap(),
+        "keep me"
+    );
+}
+
 #[cfg(all(feature = "integration-tests", target_os = "linux"))]
 #[test]
 fn removal_uses_rootless_podman_for_subordinate_uid_storage() {

@@ -275,6 +275,10 @@ impl Service {
             target: Target::Inbox,
             create: None,
         };
+        // Controller turns are always inbox turns, never bound to a task tree (hgl-ai#1944).
+        if seat.role == Role::Controller {
+            return inbox;
+        }
         let Some(task) = n.task() else { return inbox };
         let tree = |review| Target::Tree {
             task: task.clone(),
@@ -858,8 +862,15 @@ impl<B: BusApi> Execution<'_, B> {
                 f.assign_seq = Some(n);
             }
             let admitted = implementor && job.sequence_start.is_some();
-            if admitted {
-                f.sequence_start.clone_from(&job.sequence_start);
+            if implementor && let Some(mut start) = job.sequence_start.take() {
+                // A delayed report may still carry the previous stream's
+                // higher sequence. Order admissions by the tree's own writes.
+                let previous = f.sequence_start.as_ref().map_or(0, |s| s.ordinal);
+                let Some(next) = previous.checked_add(1) else {
+                    return Outcome::PrepFailed("sequence admission counter exhausted".into());
+                };
+                start.ordinal = next;
+                f.sequence_start = Some(start);
             }
             let reclassed = (f.class, f.class_seq) != (class, class_seq);
             if reclassed {
@@ -1064,19 +1075,49 @@ impl<B: BusApi> Execution<'_, B> {
             Ok(controller) => controller,
             Err(e) => return Outcome::PrepFailed(format!("github.controller: {e}")),
         };
+        let coord = Seat::new(&self.cfg.github.coord_seat)
+            .ok()
+            .filter(|coord| !coord.is_reserved() && *coord != controller_seat);
+        let mut repo_owners = std::collections::BTreeMap::new();
+        for repo in &self.cfg.github.repos {
+            repo_owners.insert(
+                hgl_ai_proto::repo_key(repo),
+                resolved_repo_owner(self.cfg, repo),
+            );
+        }
+        if let Some(f) = file.as_ref() {
+            repo_owners.insert(
+                hgl_ai_proto::repo_key(&f.repo),
+                resolved_repo_owner(self.cfg, &f.repo),
+            );
+        }
+        for (_, t) in &set_trees {
+            repo_owners.insert(
+                hgl_ai_proto::repo_key(&t.repo),
+                resolved_repo_owner(self.cfg, &t.repo),
+            );
+        }
+        let owner = file
+            .as_ref()
+            .map(|f| resolved_repo_owner(self.cfg, &f.repo))
+            .unwrap_or_else(|| self.cfg.github.owner.clone());
         let turn_send = crate::note_send::TurnContext {
             seat: name.clone(),
             task: file.clone(),
             set: set_trees.iter().map(|(_, t)| t.clone()).collect(),
             checkout: cwd.clone(),
             git: self.trees.git().clone(),
+            owner,
+            repo_owners,
             family: r.family.to_string(),
             model: r.model.clone(),
             runtime: r.runtime.as_str().to_string(),
             controller: controller_seat,
+            coord,
             land_check: self.land_check.clone(),
             triage: seat.config().role == Role::Triage,
             handed_on: Default::default(),
+            ready_sent: Default::default(),
         };
         spec.env.push((
             hgl_ai_bridge::note_send::ENDPOINT_ENV.into(),
@@ -1397,10 +1438,37 @@ impl<B: BusApi> Execution<'_, B> {
         {
             tracing::warn!(dir = %dir.display(), "saving the session id: {e}");
         }
+        // A turn that owes its task an answer (hgl-ai#1864).
+        let owes = seat.config().role == Role::Implementor
+            && matches!(job.target, Target::Tree { review: false, .. })
+            && (!job.resolved_receipts.is_empty()
+                || job
+                    .notes
+                    .iter()
+                    .any(|(_, _, n)| matches!(n.kind, Kind::Assign | Kind::Sendback)));
+        // hgl-ai#1945: check local push state under the turn lock for otherwise-successful
+        // implementor task turns, then run any hold/forge verification after releasing the lock.
+        let push_check = if run.reaped
+            && matches!(run.ended, Ended::Exited(_))
+            && parsed.success(exited_ok)
+            && rollback_error.is_none()
+            && seat.config().role == Role::Implementor
+            && let (Some(f), Target::Tree { review: false, .. }) = (file.as_ref(), &job.target)
+        {
+            Some(turn_send.check_push_state(f).await)
+        } else {
+            None
+        };
         if !run.reaped {
             tracing::error!(seat = %name, "a process of the turn survived; the turn lock stays held by it");
         }
         drop(held);
+        let ready_check_error = if let (Some(push_state), Some(f)) = (push_check, file.as_ref()) {
+            self.check_unconfirmed_ready(&name, f, &turn_send, &job.notes, push_state)
+                .await
+        } else {
+            None
+        };
         let quota =
             matches!(run.ended, Ended::Exited(_)) && parsed.quota && !parsed.success(exited_ok);
         if !matches!(
@@ -1462,13 +1530,6 @@ impl<B: BusApi> Execution<'_, B> {
             }))
         };
         // A Claude turn that ends well can still leave its task with nobody (hgl-ai#1864).
-        let owes = seat.config().role == Role::Implementor
-            && matches!(job.target, Target::Tree { review: false, .. })
-            && (!job.resolved_receipts.is_empty()
-                || job
-                    .notes
-                    .iter()
-                    .any(|(_, _, n)| matches!(n.kind, Kind::Assign | Kind::Sendback)));
         let silent = (hgl_ai_bridge::adapter::leaves_background_tasks(r.runtime) && !handed_off)
             .then(|| silent_ending(owes, &run.stderr_tail))
             .flatten();
@@ -1499,10 +1560,15 @@ impl<B: BusApi> Execution<'_, B> {
             Ended::Exited(_) if rollback_error.is_some() => {
                 Outcome::PrepFailed(rollback_error.unwrap())
             }
-            Ended::Exited(_) if parsed.success(exited_ok) => match silent {
-                Some(why) => fail(why.into(), Ending::NoHandoff { why: why.into() }, None),
-                None => Outcome::Clean,
-            },
+            Ended::Exited(_) if parsed.success(exited_ok) => {
+                if let Some(why) = ready_check_error {
+                    fail(why.clone(), Ending::NoHandoff { why }, None)
+                } else if let Some(why) = silent {
+                    fail(why.into(), Ending::NoHandoff { why: why.into() }, None)
+                } else {
+                    Outcome::Clean
+                }
+            }
             Ended::Exited(code) if quota => {
                 // A vendor rate limit is a passing cause when a written rule says so;
                 // otherwise the refusal keeps today's fallback path (until hgl-ai#1028).
@@ -1547,10 +1613,236 @@ impl<B: BusApi> Execution<'_, B> {
         }
     }
 
+    /// The recipient for a turn-end Ready note: the coordinator when `repo` routes
+    /// notes automatically, otherwise the controller (matching `routing::redirect`).
+    fn ready_recipient(&self, repo: &str, controller: &Seat) -> Seat {
+        if self.cfg.github.routes_notes(repo)
+            && let Ok(coord) = Seat::new(&self.cfg.github.coord_seat)
+            && !coord.is_reserved()
+            && coord != *controller
+        {
+            return coord;
+        }
+        controller.clone()
+    }
+
+    /// At an otherwise successful implementor task turn end, check whether a standing fleet
+    /// `Ready` comment on the open same-repository branch PR at the pushed head lacks a
+    /// hub-confirmed matching Ready note send in this turn (hgl-ai#1945).
+    ///
+    /// Returns `Some(why)` for `Ending::NoHandoff` when a standing Ready is unconfirmed or
+    /// when verification is blocked (active forge hold), ambiguous, or fails; returns `None`
+    /// to preserve ordinary behavior when no Ready qualifies or a matching Ready was confirmed.
+    async fn check_unconfirmed_ready(
+        &self,
+        name: &Seat,
+        f: &hgl_ai_tree::TaskFile,
+        turn_send: &crate::note_send::TurnContext,
+        notes: &[(u64, u64, Note)],
+        push_state: Result<crate::note_checks::PushState, String>,
+    ) -> Option<String> {
+        let recipient = self.ready_recipient(&f.repo, &turn_send.controller);
+        let repo_owner = resolved_repo_owner(self.cfg, &f.repo);
+        let branch_label = f
+            .branch
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .unwrap_or("unknown");
+        let head = match push_state {
+            Ok(crate::note_checks::PushState::Pushed(head)) => head,
+            Ok(crate::note_checks::PushState::NotPushed) => return None,
+            Err(why) => {
+                let hints = collect_pr_hints(&f.repo, f.issue, &repo_owner, notes, &[]);
+                return Some(format!(
+                    "Ready send unverified for {}#{} (branch {branch_label}, recipient {recipient}{}): {}",
+                    f.repo,
+                    f.issue,
+                    format_pr_hints(&f.repo, f.issue, &hints),
+                    single_line(&why, 200),
+                ));
+            }
+        };
+        let branch = f.branch.clone().filter(|b| !b.is_empty())?;
+        let confirmed_prs = turn_send.confirmed_ready_prs_for(&f.repo, &head);
+        let hints = collect_pr_hints(&f.repo, f.issue, &repo_owner, notes, &confirmed_prs);
+        let hints_text = format_pr_hints(&f.repo, f.issue, &hints);
+        // Recheck the current hold right before any forge call; skip forge under hold.
+        match self.bus.state_get("hold").await {
+            Ok(Some(hold)) => {
+                let reason = if hold.trim().is_empty() {
+                    "set".to_string()
+                } else {
+                    single_line(&hold, 120)
+                };
+                return Some(format!(
+                    "Ready send unverified for {}#{} at {head} (branch {branch}, recipient {recipient}{hints_text}): forge hold active ({reason})",
+                    f.repo, f.issue,
+                ));
+            }
+            Err(e) => {
+                return Some(format!(
+                    "Ready send unverified for {}#{} at {head} (branch {branch}, recipient {recipient}{hints_text}): cannot read hold state ({})",
+                    f.repo,
+                    f.issue,
+                    single_line(&e.to_string(), 120),
+                ));
+            }
+            Ok(None) => {}
+        }
+        let lookup = self.deps.title.clone();
+        let repo = f.repo.clone();
+        let branch_for_lookup = branch.clone();
+        let head_for_lookup = head.clone();
+        let seat_name = name.as_str().to_string();
+        let found = tokio::task::spawn_blocking(move || {
+            lookup.posted_ready(&repo, &branch_for_lookup, &head_for_lookup, &seat_name)
+        })
+        .await;
+        let posted = match found {
+            Ok(Ok(Some(posted))) => posted,
+            Ok(Ok(None)) => return None,
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    seat = %name,
+                    task = %f.task(),
+                    head = %head,
+                    error = %single_line(&e, 240),
+                    "turn end: could not check for a standing Ready comment"
+                );
+                return Some(format!(
+                    "Ready send unverified for {}#{} at {head} (branch {branch}, recipient {recipient}{hints_text}): {}",
+                    f.repo,
+                    f.issue,
+                    single_line(&e, 200),
+                ));
+            }
+            Err(e) => {
+                tracing::warn!(
+                    seat = %name,
+                    task = %f.task(),
+                    "turn end: standing Ready check failed: {e}"
+                );
+                return Some(format!(
+                    "Ready send unverified for {}#{} at {head} (branch {branch}, recipient {recipient}{hints_text}): {}",
+                    f.repo,
+                    f.issue,
+                    single_line(&e.to_string(), 200),
+                ));
+            }
+        };
+        if turn_send.has_confirmed_ready_for(&f.repo, posted.pr, &posted.head, &recipient) {
+            return None;
+        }
+        let confirmed = match turn_send.confirmed_ready_summary() {
+            Some(summary) => format!("this turn confirmed {summary}"),
+            None => "this turn confirmed no matching Ready".to_string(),
+        };
+        Some(format!(
+            "standing Ready on {}#{} at {}: missing or unconfirmed Ready note send to {recipient} ({confirmed})",
+            f.repo, posted.pr, posted.head,
+        ))
+    }
+
     /// The rule a passing cause is retried by, if the configuration writes one
     /// (hgl-ai#1023, seats.md 6).
     fn retry_rule(&self, cause: RetryCause) -> Option<&hgl_ai_config::RetryRule> {
         self.opts.retry.iter().find(|rule| rule.cause == cause)
+    }
+}
+
+/// The resolved forge owner for `repo`, matching `Settings::owner_for` in `GhTitle`: the
+/// shared `Config::resolve_forge_repo` owner for repositories in `github.repos`, falling
+/// back directly to `github.owner` otherwise (hgl-ai#1945).
+fn resolved_repo_owner(cfg: &Config, repo: &str) -> String {
+    cfg.resolve_forge_repo(repo)
+        .map(|resolved| resolved.owner)
+        .unwrap_or_else(|_| cfg.github.owner.clone())
+}
+
+/// Bounded candidate PR hints for turn-end Ready verification, ordered from most specific
+/// (PRs positively named in this turn's confirmed Ready notes, then distinct PR refs from
+/// trigger notes excluding the task issue itself).
+fn collect_pr_hints(
+    repo: &str,
+    issue: u64,
+    owner: &str,
+    notes: &[(u64, u64, Note)],
+    confirmed_prs: &[u64],
+) -> Vec<u64> {
+    const MAX_HINTS: usize = 4;
+    let mut out = Vec::new();
+    let mut push = |n: u64| {
+        if n > 0 && out.len() < MAX_HINTS && !out.contains(&n) {
+            out.push(n);
+        }
+    };
+    for &pr in confirmed_prs {
+        push(pr);
+    }
+    for (_, _, note) in notes {
+        for n in extract_repo_pr_refs(&note.body, owner, repo) {
+            if n != issue {
+                push(n);
+            }
+        }
+    }
+    out
+}
+
+fn extract_repo_pr_refs(body: &str, expected_owner: &str, expected_repo: &str) -> Vec<u64> {
+    let want_repo = hgl_ai_proto::repo_key(expected_repo);
+    let mut out = Vec::new();
+    for raw in body.split_whitespace() {
+        let token = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':' | '\'' | '"'
+            )
+        });
+        let Some((repo_part, num_part)) = token.split_once('#') else {
+            continue;
+        };
+        let Ok(n) = num_part.parse::<u64>() else {
+            continue;
+        };
+        if n == 0 {
+            continue;
+        }
+        if !repo_part.is_empty() {
+            let bare = match repo_part.split_once('/') {
+                Some((owner_part, repo_only)) => {
+                    if owner_part.is_empty()
+                        || repo_only.contains('/')
+                        || !owner_part.eq_ignore_ascii_case(expected_owner)
+                    {
+                        continue;
+                    }
+                    repo_only
+                }
+                None => repo_part,
+            };
+            if hgl_ai_proto::repo_key(bare) != want_repo {
+                continue;
+            }
+        }
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+fn format_pr_hints(repo: &str, issue: u64, hints: &[u64]) -> String {
+    let extra: Vec<_> = hints
+        .iter()
+        .copied()
+        .filter(|&n| n != issue)
+        .map(|n| format!("{repo}#{n}"))
+        .collect();
+    if extra.is_empty() {
+        String::new()
+    } else {
+        format!(", hints {}", extra.join(", "))
     }
 }
 
@@ -2097,5 +2389,195 @@ mod tests {
         assert_eq!(seq, 5);
         assert_eq!(branch, "current");
         assert_eq!(verdict_heads, ["b".repeat(40), "a".repeat(40)]);
+    }
+
+    /// hgl-ai#1944: controller turns are never bound to a task tree, even when a stale
+    /// review or implementor tree exists on disk or an assign/review note arrives.
+    #[test]
+    fn controller_turns_always_plan_for_inbox_even_with_existing_task_trees() {
+        struct NoPulls;
+        impl hgl_ai_tree::clean::GitHubPulls for NoPulls {
+            fn pulls_with(&self, _: &str, _: &str) -> Option<Vec<hgl_ai_tree::clean::Pull>> {
+                None
+            }
+            fn pr_state(&self, _: &str, _: u64) -> Option<hgl_ai_tree::clean::PrState> {
+                None
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = hgl_ai_tree::Layout::new(tmp.path().to_path_buf()).unwrap();
+        let cfg = Config::new("h");
+        let trees = hgl_ai_tree::Trees::with(layout, "h", &cfg.github, hgl_ai_tree::Git::default());
+        let task = TaskKey {
+            repo: "demo".into(),
+            issue: 1872,
+        };
+        let seat_cfg = |name: &str, role: Role| SeatConfig {
+            name: Seat::new(name).unwrap(),
+            role,
+            binding: hgl_ai_config::Binding {
+                profile: None,
+                runtime: Runtime::Claude,
+                family: None,
+                tier: Some(hgl_ai_proto::Tier::Frontier),
+                model: None,
+                effort: None,
+            },
+            cost: None,
+            qualities: Vec::new(),
+            fallback: Vec::new(),
+            memcap_gb: None,
+            headless: role == Role::Controller,
+        };
+        let controller = seat_cfg("controller", Role::Controller);
+        let reviewer = seat_cfg("r1", Role::Reviewer);
+        // Seed stale review and implementor task directories for controller, plus a review
+        // directory for r1, without spawning git.
+        let head = "6d027623".repeat(5);
+        for (seat_name, review) in [
+            (&controller.name, true),
+            (&controller.name, false),
+            (&reviewer.name, true),
+        ] {
+            let dir = trees.layout().task_dir(seat_name, &task, review).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            let file: hgl_ai_tree::TaskFile = serde_json::from_value(serde_json::json!({
+                "seat": seat_name.as_str(),
+                "repo": "demo",
+                "issue": 1872,
+                "review": review,
+                "head": head,
+                "branch": "review/pr",
+                "base": "origin/main",
+                "start": head,
+                "created_at": "20261213T000000Z",
+            }))
+            .unwrap();
+            hgl_ai_tree::write_task(&dir, &file).unwrap();
+        }
+        let svc = Service::new(
+            trees,
+            Deps {
+                closed: Arc::new(|_: &str, _: u64, _: bool| Some(false)),
+                pr: Arc::new(NoPulls),
+                title: Arc::new(|_: &str, _: u64| Ok("t".into())),
+            },
+        );
+        for kind in [
+            Kind::Note,
+            Kind::Receipt,
+            Kind::Ready,
+            Kind::Review,
+            Kind::Assign,
+        ] {
+            let mut n = Note::new(Seat::new("r1").unwrap(), controller.name.clone(), kind, "x");
+            n.repo = Some("demo".into());
+            n.issue = 1872;
+            n.head = Some("4e888802".repeat(5));
+            let plan = svc.plan(&controller, &n);
+            assert_eq!(plan.target, Target::Inbox, "controller {kind}");
+            assert!(plan.create.is_none(), "controller {kind}");
+        }
+        // Reviewers with an existing review tree still route to that tree.
+        let mut follow = Note::new(
+            controller.name.clone(),
+            reviewer.name.clone(),
+            Kind::Note,
+            "x",
+        );
+        follow.repo = Some("demo".into());
+        follow.issue = 1872;
+        assert_eq!(
+            svc.plan(&reviewer, &follow).target,
+            Target::Tree { task, review: true }
+        );
+    }
+
+    /// hgl-ai#1945: PR hints exclude the task issue number itself (avoiding probing plain
+    /// issues as PRs), ignore foreign repos/owners, and bound candidates cleanly.
+    #[test]
+    fn collect_pr_hints_skips_task_issue_and_foreign_refs() {
+        let mk = |body: &str| {
+            (
+                1u64,
+                1u64,
+                Note::new(
+                    Seat::new("controller").unwrap(),
+                    Seat::new("w1").unwrap(),
+                    Kind::Sendback,
+                    body.to_string(),
+                ),
+            )
+        };
+        let assign_only = [mk("[claude] Assign: demo#5 Five")];
+        assert!(collect_pr_hints("demo", 5, "o", &assign_only, &[]).is_empty());
+
+        let sendback = [mk(
+            "Sendback: demo#1953, other#17, unrelated/demo#1999, o/demo#1954, #5",
+        )];
+        assert_eq!(
+            collect_pr_hints("demo", 5, "o", &sendback, &[1950]),
+            vec![1950, 1953, 1954]
+        );
+    }
+
+    /// hgl-ai#1945: mixed-forge config resolves each configured repository's forge owner
+    /// through the shared production validator and falls back to `github.owner` for
+    /// repositories outside `github.repos`, matching `Settings::owner_for`.
+    #[test]
+    fn resolved_repo_owner_prefers_repo_forge_profile_and_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tok = tmp.path().join("forgejo-main.tok");
+        std::fs::write(&tok, "tok-test\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut cfg = Config::new("h");
+        let legacy_owner = cfg.github.owner.clone();
+        cfg.github.repos = vec!["demo".into(), "alt".into()];
+        cfg.github
+            .profile_tokens
+            .insert("main".into(), tok.display().to_string());
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(
+            "main".into(),
+            hgl_ai_config::ForgeProfile {
+                provider: hgl_ai_config::ForgeProvider::Forgejo,
+                owner: "profile-owner".into(),
+                web_base: "https://forge.example.test/forge".into(),
+                api_base: "https://forge.example.test/forge/api/v1".into(),
+                clone_url: cfg.github.clone_url.clone(),
+            },
+        );
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            "demo".into(),
+            hgl_ai_config::ForgeRepoOverride {
+                profile: Some("main".into()),
+                owner: Some("actual-owner".into()),
+            },
+        );
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("main".into()),
+            profiles,
+            repos,
+            ..Default::default()
+        });
+        assert!(cfg.validate().is_ok(), "{:?}", cfg.validate());
+        let resolved = cfg
+            .resolve_forge_repos()
+            .expect("production forge repo resolution succeeds");
+        for r in resolved.values() {
+            assert!(
+                cfg.profile_token_file(r).is_some(),
+                "active Forgejo profile {} must name a token file",
+                r.profile_id
+            );
+        }
+        assert_eq!(resolved_repo_owner(&cfg, "demo"), "actual-owner");
+        assert_eq!(resolved_repo_owner(&cfg, "alt"), "profile-owner");
+        assert_eq!(resolved_repo_owner(&cfg, "unlisted"), legacy_owner);
     }
 }

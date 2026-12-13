@@ -486,6 +486,7 @@ mod tests {
         held.sequence_start = Some(Box::new(SequenceAdmission {
             seq: 9,
             message_id: "sequence-start/fixture/g1/B/w1".into(),
+            ordinal: 1,
         }));
         held.size_bytes = 1;
 
@@ -497,6 +498,23 @@ mod tests {
         assert_eq!(m.assign_done_seq, Some(3));
         assert_eq!(m.sequence_start, held.sequence_start);
         assert_eq!(m.size_bytes, 7, "the listing measures the size");
+
+        // A reused tree admits C on a replacement stream. B's delayed
+        // report and a subsequent refresh must both preserve C.
+        for seq in [2, 9] {
+            let mut current = held.clone();
+            current.sequence_start = Some(Box::new(SequenceAdmission {
+                seq,
+                message_id: "sequence-start/fixture/g1/C/w1".into(),
+                ordinal: 2,
+            }));
+            let mut delayed = held.clone();
+            delayed.merge_held(&current);
+            assert_eq!(delayed.sequence_start, current.sequence_start);
+            let mut refresh = current.clone();
+            refresh.merge_held(&delayed);
+            assert_eq!(refresh.sequence_start, current.sequence_start);
+        }
 
         // A fresher listing is kept whole.
         let mut m = held.clone();

@@ -2597,6 +2597,13 @@ async fn run_job(
                     return JobOutcome::Done;
                 }
                 if let Some(reason) = store::recorded_refusal(previous) {
+                    if orphan::is_orphan_stop(previous) {
+                        match store::completion_result(bus, &lane.label, job, seq).await {
+                            Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
+                            Ok(None) => {}
+                            Err(_) => return JobOutcome::Retry,
+                        }
+                    }
                     // Construct the refusal from the validated job. Never publish a
                     // verdict or receipt derived from an untrusted hub run summary.
                     return JobOutcome::Publish(Box::new(driver::not_run(s0, reason)));
@@ -2611,10 +2618,15 @@ async fn run_job(
                 }
             }
             // A trimmed result still owes exactly the same recipients.
+            if replay && entry.is_none() && revision != 0 {
+                return JobOutcome::Recover;
+            }
+            match store::completion_result(bus, &lane.label, job, seq).await {
+                Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
+                Ok(None) => {}
+                Err(_) => return JobOutcome::Retry,
+            }
             if replay {
-                if entry.is_none() && revision != 0 {
-                    return JobOutcome::Recover;
-                }
                 // A non-final run needs normal admission before execution.
                 return JobOutcome::Retry;
             }
@@ -2941,6 +2953,13 @@ async fn execute_job(
             }
         }
         let mut env = driver::build_env(&job.id, &ws);
+        // Native lanes without a memory pool still share CPUs between builds.
+        // Pooled lanes also divide by step width, after applying recipe settings.
+        if lane.step_pool.is_none() && lane.exec.kind() == "local" {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let threads = driver::admission::cores_per_build(cores, lane.slots);
+            env.push(("RUST_TEST_THREADS".into(), threads.to_string()));
+        }
         env.push((
             "HGL_AI_BUILD_COLD".into(),
             if job.cold { "1" } else { "0" }.into(),
@@ -3742,6 +3761,14 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
     let dir = lane.logs.join(&job.id);
     if store::saved_builder_result(&dir, &job.id, Some(d.seq)).is_some() {
         return Some(true);
+    }
+    match store::completion_result(bus, &lane.label, job, d.seq).await {
+        Ok(Some(_)) => return Some(true),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("checking completion for redelivered build {}: {e}", job.id);
+            return None;
+        }
     }
     match store::run_revision(bus, &job.id).await {
         Ok(Some((s, rev))) => {

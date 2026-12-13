@@ -23,8 +23,10 @@
 
 use std::collections::HashMap;
 
-/// Most diff cells (old × new lines after the common ends) one count may take.
-pub(super) const MAX_DIFF_CELLS: usize = 16_000_000;
+use super::super::LineCountBound;
+
+/// Most Myers diagonal and snake steps one count may take.
+pub(super) const MAX_DIFF_STEPS: usize = 16_000_000;
 /// The edit cost at which xdiff's heuristics may make its diff non-minimal.
 /// The largest kept-line edit whose search finishes before xdiff's heuristics can apply.
 const MAX_EXACT_COST: u64 = 510;
@@ -35,9 +37,14 @@ pub(super) fn is_binary(bytes: &[u8]) -> bool {
 }
 
 /// Lines added and deleted by Git's default diff of `old` to `new` (a line keeps its
-/// newline, so a changed last-line ending counts as Git counts it), or `None` when that
-/// cannot be shown equal to a minimal diff, or past `max_cells`.
-pub(super) fn git_line_counts(old: &[u8], new: &[u8], max_cells: usize) -> Option<(u64, u64)> {
+/// newline, so a changed last-line ending counts as Git counts it), or a proven lower bound
+/// on `additions + deletions` when exact counts cannot be established within
+/// [`MAX_EXACT_COST`] and `max_steps`.
+///
+/// Uses Myers' `O((N + M) * D)` forward search bounded by `D <= MAX_EXACT_COST`, so large
+/// files with edits within the exact cost (e.g. >4,000 kept lines, `hgl-ai#1990`) still get
+/// exact counts instead of failing a quadratic `N * M` cell cap.
+pub(super) fn git_line_counts_bound(old: &[u8], new: &[u8], max_steps: usize) -> LineCountBound {
     let a: Vec<&[u8]> = old.split_inclusive(|c| *c == b'\n').collect();
     let b: Vec<&[u8]> = new.split_inclusive(|c| *c == b'\n').collect();
     let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
@@ -49,34 +56,119 @@ pub(super) fn git_line_counts(old: &[u8], new: &[u8], max_cells: usize) -> Optio
         .count();
     let (am, bm) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
     if am.is_empty() || bm.is_empty() {
-        return Some((bm.len() as u64, am.len() as u64));
+        return LineCountBound::Exact {
+            additions: bm.len() as u64,
+            deletions: am.len() as u64,
+        };
     }
     let (in_a, in_b) = (occurrences(&a), occurrences(&b));
-    // `xdl_cleanup_records`: the lines Git discards before its search are changed.
+    // `xdl_cleanup_records`: the lines Git discards before its search are always changed.
     let ka = kept(am, &in_b, multimatch_limit(a.len()));
     let kb = kept(bm, &in_a, multimatch_limit(b.len()));
-    if ka.len().checked_mul(kb.len())? > max_cells {
-        return None;
+    let discarded = ((am.len() - ka.len()) as u64).saturating_add((bm.len() - kb.len()) as u64);
+    let len_diff = ka.len().abs_diff(kb.len()) as u64;
+    if len_diff > MAX_EXACT_COST {
+        return LineCountBound::AtLeast(discarded.saturating_add(len_diff));
     }
-    // Longest common subsequence of the kept lines, one row at a time.
-    let mut prev = vec![0u32; kb.len() + 1];
-    let mut cur = vec![0u32; kb.len() + 1];
-    for x in &ka {
-        for (j, y) in kb.iter().enumerate() {
-            cur[j + 1] = if x == y {
-                prev[j] + 1
-            } else {
-                cur[j].max(prev[j + 1])
-            };
+    // Intern kept lines to `u32` IDs so the Myers snake compares integers.
+    fn intern<'a>(ids: &mut HashMap<&'a [u8], u32>, lines: &[&'a [u8]]) -> Vec<u32> {
+        lines
+            .iter()
+            .map(|l| {
+                let next = ids.len() as u32;
+                *ids.entry(*l).or_insert(next)
+            })
+            .collect()
+    }
+    let mut ids: HashMap<&[u8], u32> = HashMap::with_capacity(ka.len().min(kb.len()));
+    let ia = intern(&mut ids, &ka);
+    let ib = intern(&mut ids, &kb);
+    let n = ia.len();
+    let m = ib.len();
+    let max_d = MAX_EXACT_COST as usize;
+    let off = max_d + 1;
+    // `v[k + off]` holds the furthest `x` reached on diagonal `k = x - y`, or `-1` when
+    // unreachable. Keeping bounds checked (`0 <= x <= n`, `0 <= y <= m`) prevents an
+    // out-of-bounds diagonal from overwriting a reachable grid point.
+    let mut v = vec![-1isize; 2 * max_d + 3];
+    let mut steps = 0usize;
+    let mut x = 0usize;
+    while x < n && x < m && ia[x] == ib[x] {
+        steps += 1;
+        if steps > max_steps {
+            return LineCountBound::AtLeast(discarded);
         }
-        std::mem::swap(&mut prev, &mut cur);
+        x += 1;
     }
-    let common = prev[kb.len()] as usize;
-    // Below this cost xdiff's search is exact (minimal) on the kept lines.
-    if (ka.len() + kb.len() - 2 * common) as u64 > MAX_EXACT_COST {
-        return None;
+    v[off] = x as isize;
+    if x == n && x == m {
+        return LineCountBound::Exact {
+            additions: (bm.len() - n) as u64,
+            deletions: (am.len() - n) as u64,
+        };
     }
-    Some(((bm.len() - common) as u64, (am.len() - common) as u64))
+    for d in 1..=max_d {
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            steps += 1;
+            if steps > max_steps {
+                return LineCountBound::AtLeast(discarded.saturating_add(d as u64));
+            }
+            let idx = (k + off as isize) as usize;
+            let down = if k < d_i && v[idx + 1] >= 0 {
+                let xd = v[idx + 1];
+                (xd - k <= m as isize).then_some(xd)
+            } else {
+                None
+            };
+            let right = if k > -d_i && v[idx - 1] >= 0 {
+                let xr = v[idx - 1] + 1;
+                (xr <= n as isize).then_some(xr)
+            } else {
+                None
+            };
+            let Some(start_x) = down.max(right) else {
+                v[idx] = -1;
+                k += 2;
+                continue;
+            };
+            let mut x = start_x as usize;
+            let mut y = (start_x - k) as usize;
+            while x < n && y < m && ia[x] == ib[y] {
+                steps += 1;
+                if steps > max_steps {
+                    return LineCountBound::AtLeast(discarded.saturating_add(d as u64));
+                }
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x as isize;
+            if x == n && y == m {
+                let common = (n + m - d) / 2;
+                return LineCountBound::Exact {
+                    additions: (bm.len() - common) as u64,
+                    deletions: (am.len() - common) as u64,
+                };
+            }
+            k += 2;
+        }
+    }
+    // Every minimal edit of `ka` to `kb` has cost strictly greater than `MAX_EXACT_COST`.
+    LineCountBound::AtLeast(discarded.saturating_add(MAX_EXACT_COST + 1))
+}
+
+/// Exact Git default line counts, or `None` when [`git_line_counts_bound`] could only
+/// establish a lower bound.
+#[cfg(test)]
+fn git_line_counts(old: &[u8], new: &[u8], max_steps: usize) -> Option<(u64, u64)> {
+    match git_line_counts_bound(old, new, max_steps) {
+        LineCountBound::Exact {
+            additions,
+            deletions,
+        } => Some((additions, deletions)),
+        LineCountBound::AtLeast(_) => None,
+    }
 }
 
 /// `XDL_SIMSCAN_WINDOW` and `XDL_KPDIS_RUN` of xdiff.
@@ -440,7 +532,7 @@ mod tests {
     }
 
     fn n(a: &str, b: &str) -> Option<(u64, u64)> {
-        git_line_counts(a.as_bytes(), b.as_bytes(), MAX_DIFF_CELLS)
+        git_line_counts(a.as_bytes(), b.as_bytes(), MAX_DIFF_STEPS)
     }
 
     #[test]
@@ -485,11 +577,35 @@ mod tests {
         let up = lines(300, "l");
         let down: String = (0..300).rev().map(|i| format!("l{i}\n")).collect();
         assert_eq!(n(&up, &down), None);
+        assert_eq!(
+            git_line_counts_bound(up.as_bytes(), down.as_bytes(), MAX_DIFF_STEPS),
+            LineCountBound::AtLeast(MAX_EXACT_COST + 1)
+        );
         // An edit of 398 (200 reversed lines) is within the bound: Git gives 199/199.
         let up2 = lines(200, "l");
         let down2: String = (0..200).rev().map(|i| format!("l{i}\n")).collect();
         assert_eq!(n(&up2, &down2), Some((199, 199)));
-        assert_eq!(git_line_counts(up.as_bytes(), down.as_bytes(), 100), None);
+        // Step cap bounds search work and still returns a valid lower bound.
+        assert_eq!(git_line_counts(up2.as_bytes(), down2.as_bytes(), 100), None);
+        assert!(matches!(
+            git_line_counts_bound(up2.as_bytes(), down2.as_bytes(), 100),
+            LineCountBound::AtLeast(bound) if bound <= 398
+        ));
+        // hgl-ai#1990: large files (>4,000 kept lines, >16M N*M cells) with edits inside
+        // MAX_EXACT_COST get exact counts under Myers' O((N+M)*D) search.
+        let mut big_old: Vec<String> = (0..5000).map(|i| format!("row_{i}\n")).collect();
+        let mut big_new = big_old.clone();
+        big_new[5] = "changed_top\n".into();
+        big_new.insert(2500, "inserted_mid_1\n".into());
+        big_new.insert(2501, "inserted_mid_2\n".into());
+        big_new[4990] = "changed_bot\n".into();
+        let big_old_s = big_old.concat();
+        let big_new_s = big_new.concat();
+        assert_eq!(n(&big_old_s, &big_new_s), Some((4, 2)));
+        // Asymmetric kept lengths (`n != m`) never pollute reachable diagonals.
+        big_old.truncate(1);
+        let asym_new = "z\n".repeat(5) + &big_old[0];
+        assert_eq!(n(&big_old[0], &asym_new), Some((5, 0)));
     }
 
     fn attrs(files: &[(&str, &str)]) -> Attributes {
@@ -750,7 +866,7 @@ mod tests {
                 .try_into()
                 .map(|v: [u64; 2]| (v[0], v[1]))
                 .unwrap_or((0, 0));
-            match git_line_counts(old.as_bytes(), new.as_bytes(), MAX_DIFF_CELLS) {
+            match git_line_counts(old.as_bytes(), new.as_bytes(), MAX_DIFF_STEPS) {
                 Some(mine) => {
                     assert_eq!(mine, git, "round {round}: {old:?} -> {new:?}");
                     given += 1;

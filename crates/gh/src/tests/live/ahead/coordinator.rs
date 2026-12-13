@@ -1448,7 +1448,9 @@ async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() 
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains(&job.id) && error.contains("no matching builder verdict"),
+        error.contains(&job.id)
+            && error.contains("no matching builder verdict")
+            && error.contains("completion carries a job verdict"),
         "{error}"
     );
     t.r.stop().await;
@@ -1485,14 +1487,114 @@ async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
         .await
         .unwrap();
-    assert!(check().await.is_err());
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("no completion proof"), "{err}");
+
     let mut wrong = proof.clone();
     wrong.digest = "0".repeat(64);
     record.completion = Some(wrong);
     bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
         .await
         .unwrap();
-    assert!(check().await.is_err());
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("completion digest mismatch"), "{err}");
+
+    let mut rev_zero = proof.clone();
+    rev_zero.completion_rev = 0;
+    record.completion = Some(rev_zero);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("completion_rev is 0"), "{err}");
+
+    let mut missing_rev = proof.clone();
+    missing_rev.completion_rev = 1;
+    record.completion = Some(missing_rev);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("missing completion proof"), "{err}");
+
+    let mut bad_delivery = proof.clone();
+    bad_delivery.delivery = delivery + 1;
+    let bad_del_rev = bus
+        .build_put(
+            &hgl_ai_proto::build::completion_delivery_key(bad_delivery.delivery),
+            &bus.build_get_revision(
+                &hgl_ai_proto::build::completion_delivery_key(delivery),
+                proof.completion_rev,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        )
+        .await
+        .unwrap();
+    bad_delivery.completion_rev = bad_del_rev;
+    record.completion = Some(bad_delivery);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("completion delivery mismatch"), "{err}");
+
+    let invalid_json_rev = bus
+        .build_put(
+            &hgl_ai_proto::build::completion_delivery_key(delivery + 2),
+            b"not-json",
+        )
+        .await
+        .unwrap();
+    record.completion = Some(hgl_ai_proto::build::CompletionProvenance {
+        delivery: delivery + 2,
+        completion_rev: invalid_json_rev,
+        digest: hgl_ai_proto::build::completion_digest(b"not-json"),
+    });
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("invalid completion record JSON"), "{err}");
+
+    let mut summary_diff = record.summary.clone();
+    summary_diff.wall_ms += 1;
+    let diff_proof = write_completion(bus, &job, &summary_diff, delivery + 3).await;
+    record.completion = Some(diff_proof);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(
+        err.contains("completion summary differs from run record"),
+        "{err}"
+    );
+
+    let mut rev_above = proof.clone();
+    rev_above.completion_rev = u64::MAX;
+    record.completion = Some(rev_above);
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("not below run revision"), "{err}");
+
+    record.completion = Some(proof.clone());
+    record.handoff = Some(BuildMove {
+        through: delivery,
+        job: job.clone(),
+        from: Some(record.summary.host.clone()),
+        to: Some("spare".into()),
+    });
+    bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
+        .await
+        .unwrap();
+    let err = check().await.unwrap_err().to_string();
+    assert!(err.contains("run record has a pending handoff"), "{err}");
+    record.handoff = None;
+
     record.completion = Some(proof);
     bus.build_put(&key, &serde_json::to_vec(&record).unwrap())
         .await
@@ -1510,12 +1612,61 @@ async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     )
     .await
     .unwrap();
+    let err = check().await.unwrap_err().to_string();
     assert!(
-        check()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("no matching builder verdict or completion")
+        err.contains("no matching builder verdict or completion")
+            && err.contains("movement does not own delivery"),
+        "{err}"
     );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_passing_nongate_repo_build_verifies_via_builder_completion_and_names_missing_proof() {
+    let t = Rig::start(false).await;
+    let report = t.ask("7").await;
+    let bus = &t.r.b;
+    let mut job = t.jobs().await.remove(0);
+    job.verdict = None;
+    job.at_ready = false;
+    let mut summary = t.run(&job).await;
+    summary.status = BuildStatus::Pass;
+    summary.tree = Some(report.positions[0].tree.clone());
+    summary.base_sha.clone_from(&job.base);
+
+    // Repository with no configured local verdicts (like hgraph).
+    let mut fx = t.queue_forge(false);
+    fx.s.gates.get_mut("demo").unwrap().verdicts.clear();
+
+    // Without builder completion provenance (what refused 20261213-030516-0d1c0e,
+    // 20261213-030516-20d042 and 20261213-030517-aa5c1d), verify_ask refuses and names why.
+    runs::run_put(bus, &summary).await.unwrap();
+    let ask = format!(
+        "Land: demo#7 head {} onto main {}\nBuilds: {} {}\n",
+        t.r.head, t.main, t.r.name, job.id
+    );
+    let err = verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(&job.id) && err.contains("no completion proof"),
+        "{err}"
+    );
+
+    // When published through the builder's claimed run writer (`run_put_claimed`),
+    // builder completion evidence is written and the passing build verifies.
+    assert!(
+        runs::run_put_claimed(bus, &summary, &job, 99)
+            .await
+            .unwrap()
+    );
+    let verified = verify_ask(&fx, bus, 7, &t.r.head, ask)
+        .await
+        .unwrap()
+        .expect("ask with cited build ID verifies");
+    assert_eq!(verified.tree, report.positions[0].tree);
+    assert_eq!(verified.builds.len(), 1);
+    assert!(verified.builds[0].contains(&job.id));
     t.r.stop().await;
 }

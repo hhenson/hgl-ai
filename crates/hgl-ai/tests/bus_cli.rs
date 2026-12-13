@@ -4178,13 +4178,87 @@ esac
     assert_eq!(missing.status.code(), Some(3), "{}", err(&missing));
     assert!(err(&missing).contains("cap not read: demo"));
     let head = "a".repeat(40);
-    let row = serde_json::json!({
+    let mut row = serde_json::json!({
         "observed":chrono::Utc::now().timestamp(), "cadence_secs":300, "through":0, "pending":[],
         "repos":{"demo":{"cap":8, "count":1, "main":head, "tasks":[],
             "pulls":[{"number":101, "head":head, "branch":"work", "ready":false,
                      "clean":false, "exempt":false, "reason":"draft"}]}}
     });
+    let check = || hub.run(&["--json", "config", "check", hub.config.to_str().unwrap()]);
+    let mut omitted = row.clone();
+    omitted["repos"] = serde_json::json!({});
+    bus.state_put("caps", &omitted.to_string()).await.unwrap();
+    let warning = check();
+    assert_eq!(ok(&warning).trim(), "[]");
+    assert!(err(&warning).contains("cap not read: demo (no current capacity row)"));
+    for (cap, reason) in [
+        (None, "coordinator has no cap for demo (local cap 8)"),
+        (
+            Some(4),
+            "cap mismatch for demo (coordinator cap 4, local cap 8)",
+        ),
+    ] {
+        row["repos"]["demo"]["cap"] = serde_json::json!(cap);
+        bus.state_put("caps", &row.to_string()).await.unwrap();
+        let refused = assign(1, &[]);
+        assert_eq!(refused.status.code(), Some(3));
+        assert!(err(&refused).contains(reason), "{}", err(&refused));
+        let warning = check();
+        assert_eq!(ok(&warning).trim(), "[]");
+        assert!(err(&warning).contains(reason), "{}", err(&warning));
+    }
+    row["repos"]["demo"]["cap"] = serde_json::json!(8);
     bus.state_put("caps", &row.to_string()).await.unwrap();
+    let matched = check();
+    ok(&matched);
+    assert!(!err(&matched).contains("[fleet.open_prs]"));
+
+    // A coordinator-only cap must stop both entry points even below the limit.
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let mut uncapped = cfg.clone();
+    uncapped.fleet.open_prs.clear();
+    uncapped.save(&hub.config).unwrap();
+    let reason = "no local cap for demo (coordinator cap 8)";
+    let refused = assign(1, &[]);
+    assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+    assert!(err(&refused).contains(reason), "{}", err(&refused));
+    let pick = run(&["gh", "pick-worker", "demo", "1"]);
+    assert_eq!(pick.status.code(), Some(3), "{}", err(&pick));
+    assert!(out(&pick).contains(reason), "{}", out(&pick));
+    // An unreadable inventory must not erase the only evidence of a cap.
+    let no_forge = hub
+        .cmd(&["gh", "pick-worker", "demo", "1"])
+        .env("PATH", hub.dir.0.join("empty"))
+        .output()
+        .unwrap();
+    assert_eq!(no_forge.status.code(), Some(3), "{}", err(&no_forge));
+    assert!(out(&no_forge).contains(reason), "{}", out(&no_forge));
+    let warning = check();
+    assert_eq!(ok(&warning).trim(), "[]");
+    assert!(err(&warning).contains(reason));
+    cfg.save(&hub.config).unwrap();
+
+    let staged = hub.dir.0.join("coordinator.toml");
+    let compare = || {
+        hub.run(&[
+            "config",
+            "check",
+            hub.config.to_str().unwrap(),
+            "--coordinator",
+            staged.to_str().unwrap(),
+        ])
+    };
+    cfg.github.repos = vec!["other".into()];
+    cfg.save(&staged).unwrap();
+    let offline = compare();
+    ok(&offline);
+    assert!(err(&offline).contains("demo is missing from coordinator github.repos"));
+    cfg.fleet.open_prs = [("other".into(), 2)].into();
+    cfg.save(&staged).unwrap();
+    let offline = compare();
+    ok(&offline);
+    assert!(err(&offline).contains("coordinator has no cap for demo"));
+    assert!(err(&offline).contains("no local cap for other"));
     for i in 1..=7 {
         ok(&assign(i, &[]));
     }

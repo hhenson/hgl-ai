@@ -2443,6 +2443,29 @@ fn executor_for(cfg: &Config, platform: Platform) -> anyhow::Result<(Arc<dyn Exe
     ))
 }
 
+fn shell_checkout(
+    cfg: &Config,
+    author: hgl_ai_config::CommitIdentity,
+    id: String,
+    repo: String,
+    head: String,
+    a: &ShellArgs,
+) -> Checkout {
+    Checkout {
+        author,
+        train_base: Vec::new(),
+        id,
+        url: super::builder::configured_clone_url(cfg, &repo),
+        repo,
+        head,
+        base: a.base.clone(),
+        issue: a.issue,
+        shell: true,
+        slot: None,
+        worktree: None,
+    }
+}
+
 async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     super::client::require_legacy_mode(&cfg)?;
@@ -2455,19 +2478,8 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     };
     hgl_ai_proto::check_head(&head)?;
     let id = new_build_id();
-    let c = Checkout {
-        author: hgl_ai_config::install::InstallProfile::load()?.builder_git,
-        train_base: Vec::new(),
-        id: id.clone(),
-        repo: repo.clone(),
-        url: cfg.github.clone_url_for(&repo),
-        head,
-        base: a.base.clone(),
-        issue: a.issue,
-        shell: true,
-        slot: None,
-        worktree: None,
-    };
+    let author = hgl_ai_config::install::InstallProfile::load()?.builder_git;
+    let c = shell_checkout(&cfg, author, id, repo, head, &a);
     let cfg2 = cfg.clone();
     let platform = a.platform;
     let code = tokio::task::spawn_blocking(move || -> anyhow::Result<i32> {
@@ -3685,5 +3697,64 @@ mod tests {
             local_builder_root(None, &build, Some(&cfg), false),
             host_work.join("builder")
         );
+    }
+
+    #[test]
+    fn shell_checkout_resolves_forge_url_and_preserves_legacy_fallback() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+host = "test"
+[forge]
+default_profile = "main"
+[forge.profiles.main]
+provider = "forgejo"
+owner = "forge-owner"
+web_base = "https://forge.example.test/forge"
+api_base = "https://forge.example.test/forge/api/v1"
+clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
+"#,
+        )
+        .unwrap();
+        cfg.github.repos = vec!["demo".into()];
+        cfg.validate().unwrap();
+        assert_ne!(
+            cfg.github.clone_url_for("demo"),
+            "https://forge.example.test/forge/forge-owner/demo.git"
+        );
+        let args = ShellArgs {
+            platform: Platform::Linux,
+            repo: None,
+            dir: None,
+            head: None,
+            base: None,
+            issue: 0,
+        };
+        let author = hgl_ai_config::install::InstallProfile::legacy()
+            .builder_git
+            .clone();
+        let head = "1111111122222222333333334444444455555555".to_string();
+
+        let forge = shell_checkout(
+            &cfg,
+            author.clone(),
+            "20261213-040000-000001".into(),
+            "demo".into(),
+            head.clone(),
+            &args,
+        );
+        assert_eq!(
+            forge.url,
+            "https://forge.example.test/forge/forge-owner/demo.git"
+        );
+
+        let fallback = shell_checkout(
+            &cfg,
+            author,
+            "20261213-040000-000002".into(),
+            "unlisted".into(),
+            head,
+            &args,
+        );
+        assert_eq!(fallback.url, cfg.github.clone_url_for("unlisted"));
     }
 }

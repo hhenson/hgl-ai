@@ -198,6 +198,11 @@ fn lease_name(task: &TaskKey) -> String {
 enum StartEdit {
     Transfer(Plan),
     RetryAmbiguous,
+    /// Already validated at the revision rechecked under the lease.
+    Bind {
+        binding: Binding,
+        completed: Vec<LandingProof>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -386,17 +391,29 @@ impl<F: Forge> TaskSequence<'_, F> {
                 .edit_at(revision)
                 .await?
                 .ok_or_else(|| invalid("register the sequence first"))?;
-            let retry = matches!(edit, StartEdit::RetryAmbiguous);
-            match edit {
-                StartEdit::Transfer(plan) => sequence.plan = plan,
-                StartEdit::RetryAmbiguous => sequence.responder = true,
-            }
-            sequence.generation += 1;
             if let Some(intent) = sequence.intent.as_mut()
                 && intent.outstanding()
             {
                 intent.delivery = intent.reconcile_delivery(self.bus, &mut lease).await?;
             }
+            let retry = matches!(edit, StartEdit::RetryAmbiguous);
+            match edit {
+                StartEdit::Bind { binding, completed } => {
+                    sequence.binding = Some(binding);
+                    // Older writers could bind without retiring a start.
+                    // A successor adoption must close that reservation too.
+                    sequence.intent = sequence
+                        .intent
+                        .filter(|_| completed.len() == sequence.completed.len())
+                        .and_then(Intent::confirmed_publication);
+                    sequence.completed = completed;
+                    lease.refresh().await?;
+                    return self.save(&sequence, revision).await;
+                }
+                StartEdit::Transfer(plan) => sequence.plan = plan,
+                StartEdit::RetryAmbiguous => sequence.responder = true,
+            }
+            sequence.generation += 1;
             self.observe_start(&mut sequence, Utc::now()).await?;
             // Only an explicit retry can release a start outside retention.
             if let Some(intent) = sequence.intent.as_mut()
@@ -497,7 +514,15 @@ impl<F: Forge> TaskSequence<'_, F> {
             .edit_at(revision)
             .await?
             .ok_or_else(|| invalid("register the sequence first"))?;
+        let outstanding = sequence.intent.as_ref().is_some_and(Intent::outstanding);
         self.prepare_binding(&mut sequence, item, binding).await?;
+        if outstanding {
+            let edit = StartEdit::Bind {
+                binding: sequence.binding.expect("prepared binding"),
+                completed: sequence.completed,
+            };
+            return self.edit_start(revision, edit).await;
+        }
         self.save(&sequence, revision).await
     }
 
@@ -592,12 +617,16 @@ impl<F: Forge> TaskSequence<'_, F> {
     }
 
     /// Read-only. A confirmed item stays current until an explicit successor adoption.
-    pub async fn status(&self, settings: &Settings, now: DateTime<Utc>) -> Result<Option<Status>> {
+    pub async fn status(
+        &self,
+        settings: &Settings,
+        now: impl Fn() -> DateTime<Utc>,
+    ) -> Result<Option<Status>> {
         let Some(entry) = self.bus.state_get(&key(self.task)).await? else {
             return Ok(None);
         };
         let revision = entry.revision;
-        let registered_at = DateTime::from_timestamp(entry.created, 0).unwrap_or(now);
+        let registered_at = DateTime::from_timestamp(entry.created, 0).unwrap_or_else(&now);
         let sequence = self.decode(entry)?;
         let index = sequence.completed.len();
         let current = &sequence.plan.items[index];
