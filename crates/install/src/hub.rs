@@ -1033,10 +1033,12 @@ pub(crate) mod fake {
     impl Hub for FakeHub {
         async fn state_sequence(
             &self,
-            _cfg: &Config,
+            cfg: &Config,
             admin: hgl_ai_bus::Credential,
         ) -> Result<u64, String> {
             assert_eq!(admin.role(), Some("admin"));
+            self.answer("state_sequence", cfg)
+                .map_err(|e| e.to_string())?;
             Ok(112)
         }
         async fn check(&self, cfg: &Config) -> Result<(), BusError> {

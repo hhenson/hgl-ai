@@ -13,6 +13,8 @@ use crate::token::{self, TokenAction};
 use crate::users::{self, Registry, Role};
 use crate::{Error, HUB_WAIT_SECS, Result, done, io_at, load_config, other, save_config};
 
+mod rotation;
+
 /// The default host label of a fresh hub configuration.
 pub const DEFAULT_HOST: &str = "hub";
 
@@ -356,7 +358,9 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     // another install's: replacing its mark would let a user change land before that
     // install provisions (hgl-ai#1624). Checked under the locks before anything is
     // installed, nats-server included.
-    if let Some(active) = Registry::load(sys, &data_dir)?.installing.as_deref()
+    let registry = Registry::load(sys, &data_dir)?;
+    rotation::require_finished(&registry)?;
+    if let Some(active) = registry.installing.as_deref()
         && o.take_over_handoff.as_deref() != Some(active)
     {
         return Err(other(format!(
@@ -873,6 +877,7 @@ fn locked_for_change(
         let (guard, cfg, srv) = locked_hub_config(sys)?;
         let data_dir = sys.env().expand(&cfg.paths.data_dir);
         let reg = load_registry(sys, &data_dir, &srv)?;
+        rotation::require_finished(&reg)?;
         if reg.installing.is_none() {
             return Ok((guard, cfg, srv, data_dir, reg));
         }
@@ -1096,6 +1101,11 @@ pub async fn user_add_for_seat(
     rotate: bool,
     seat: Option<&hgl_ai_proto::Seat>,
 ) -> Result<UserAdded> {
+    if rotate && role == Role::ControllerBridge && nkey.is_some() {
+        return Err(other(
+            "controller-bridge --rotate cannot use --nkey. Issue the credential and pin together",
+        ));
+    }
     if seat.is_some() && (nkey.is_some() || role != Role::Controller) {
         return Err(other("--seat requires --role controller without --nkey"));
     }
@@ -1106,21 +1116,14 @@ pub async fn user_add_for_seat(
     }
     let (_registry, cfg, srv, data_dir, mut reg) = locked_for_change(sys)?;
     let env = sys.env();
-    // Fail before rotating if the administrator cannot read the cutoff.
-    let predecessor = reg
-        .get(name)
-        .filter(|u| rotate && nkey.is_none() && role == Role::ControllerBridge && u.role == role)
-        .filter(|_| !sys.dry_run() && srv.auth == HubAuth::Users)
-        .map(|u| -> Result<_> {
-            let path = users::cred_path(&env.config_dir(), &format!("{}-admin", cfg.host));
-            let admin = token::read_credential(sys, &path)?
-                .filter(|c| c.role() == Some("admin"))
-                .ok_or_else(|| {
-                    other("release rotation needs the hub admin credential for its pin")
-                })?;
-            Ok((u.nkey.clone(), admin))
-        })
-        .transpose()?;
+    if rotate && role == Role::ControllerBridge {
+        if srv.auth != HubAuth::Users {
+            return Err(other(
+                "controller-bridge rotation requires a hub serving NKey users",
+            ));
+        }
+        rotation::begin(sys, &cfg, &mut reg, name)?;
+    }
     let cred = match nkey {
         Some(k) => {
             if matches!(role, Role::ScreenRules | Role::PrecheckRules)
@@ -1140,11 +1143,21 @@ pub async fn user_add_for_seat(
         None => {
             let text = reg.issue_for_seat(name, role, rotate, seat)?;
             let cred = users::cred_path(&env.config_dir(), name);
-            users::write_cred(sys, &cred, &text)?;
             let shown = env.contract(&cred);
-            sys.say(&format!(
-                "credential: {shown} (hub user {name}, {role}, mode 600)"
-            ));
+            if reg.release_rotation.is_some() {
+                users::write_cred(sys, &rotation::staged(&cred), &text)?;
+                if !sys.dry_run() {
+                    rotation::sync_dir(cred.parent().unwrap())?;
+                }
+                sys.say(&format!(
+                    "staging the replacement for {shown} until its pin is ready"
+                ));
+            } else {
+                users::write_cred(sys, &cred, &text)?;
+                sys.say(&format!(
+                    "credential: {shown} (hub user {name}, {role}, mode 600)"
+                ));
+            }
             if role == Role::Seat {
                 sys.say(&format!(
                     "copy {shown} to host {name}, then there: hgl-ai client install --hub <hub url> --token-file <copied file> --host {name}"
@@ -1158,7 +1171,7 @@ pub async fn user_add_for_seat(
                     "copy {shown} to the builder's host, readable only by the OS user that runs `hgl-ai builder run`; there set [builder] credential = <copied file>"
                 ));
             }
-            if role == Role::ControllerBridge {
+            if role == Role::ControllerBridge && reg.release_rotation.is_none() {
                 sys.say(&format!(
                     "copy {shown} to the controller host, readable only by the bridge service; there set [controller] credential_file = <copied file>"
                 ));
@@ -1183,25 +1196,7 @@ pub async fn user_add_for_seat(
         }
     }
     reg.save(sys, &data_dir)?;
-    let applied = apply_users(sys, &cfg, &srv, &reg)?;
-    confirmed(sys, &data_dir, &mut reg, applied)?;
-    if let (Some((public, admin)), Some(path)) = (predecessor, &cred)
-        && applied != UsersApplied::NotApplied
-    {
-        // Query exactly the server that answered the reload probe.
-        let mut local = cfg;
-        local.hub.url = local_url(&srv.listen, srv.port);
-        let through = hub
-            .state_sequence(&local, admin)
-            .await
-            .map_err(|e| other(format!("release key rotated but cannot pin {public}: {e}")))?;
-        let pin = hgl_ai_bus::release_pin_path(path);
-        users::write_cred(sys, &pin, &format!("{public} {through}\n"))?;
-        sys.say(&format!(
-            "copy {} beside the new credential before bridge handover. Remove after startup reports used=false and always before replacing HGL_STATE.",
-            env.contract(&pin)
-        ));
-    }
+    let applied = apply_and_finish(sys, hub, &cfg, &srv, &data_dir, &mut reg).await?;
     Ok(UserAdded {
         cred,
         hub_restarted: applied != UsersApplied::NotApplied,
@@ -1239,18 +1234,49 @@ pub fn user_remove(sys: &dyn System, name: &str) -> Result<bool> {
     Ok(true)
 }
 
+async fn apply_and_finish(
+    sys: &dyn System,
+    hub: &impl Hub,
+    cfg: &Config,
+    srv: &hgl_ai_config::Server,
+    data_dir: &Path,
+    reg: &mut Registry,
+) -> Result<UsersApplied> {
+    let rotating = reg.release_rotation.is_some();
+    let result: Result<_> = async {
+        if rotating && !sys.dry_run() {
+            rotation::sync_dir(data_dir)?;
+        }
+        let applied = apply_users(sys, cfg, srv, reg)?;
+        confirmed(sys, data_dir, reg, applied)?;
+        if applied != UsersApplied::NotApplied {
+            rotation::finish(sys, hub, cfg, srv, data_dir, reg).await?;
+        }
+        Ok(applied)
+    }
+    .await;
+    result.map_err(|e| {
+        if rotating {
+            other(format!(
+                "{e}. Run `hgl-ai server user apply` to finish the release rotation before copying the credential and pin"
+            ))
+        } else {
+            e
+        }
+    })
+}
+
 /// `hgl-ai server user apply`: under the registry lock, make the hub serve the registry
-/// (reload, or restart where this user may) and finish the pending removals once it
+/// (reload, or restart where this user may) and finish pending rotations and removals once it
 /// does. Changes no user. The system installer runs it with its `handoff` id once the
 /// hub runs and `init` has provisioned it; that confirmed run alone ends the handoff
 /// its server step began (`installing`).
-pub fn user_apply(sys: &dyn System, handoff: Option<&str>) -> Result<()> {
+pub async fn user_apply(sys: &dyn System, hub: &impl Hub, handoff: Option<&str>) -> Result<()> {
     let (_registry, cfg, srv) = locked_hub_config(sys)?;
     let data_dir = sys.env().expand(&cfg.paths.data_dir);
     let mut reg = load_registry(sys, &data_dir, &srv)?;
-    let applied = apply_users(sys, &cfg, &srv, &reg)?;
     let n = reg.revoking.len();
-    confirmed(sys, &data_dir, &mut reg, applied)?;
+    let applied = apply_and_finish(sys, hub, &cfg, &srv, &data_dir, &mut reg).await?;
     if let Some(id) = reg.installing.as_deref() {
         if handoff == Some(id) && applied != UsersApplied::NotApplied {
             // The system install's last step: user changes go on from here.
@@ -1831,7 +1857,10 @@ mod tests {
                 err.contains("the system install of this hub (handoff h1) has not finished"),
                 "{err}"
             );
-            let err = user_apply(&f, Some("h1")).unwrap_err().to_string();
+            let err = user_apply(&f, &FakeHub::up(), Some("h1"))
+                .await
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("not applied"),
                 "{os:?}: no hub service yet: {err}"
@@ -1855,12 +1884,12 @@ mod tests {
             let hup = format!("signal {} 4242", libc::SIGHUP);
             // hgl-ai#1624, round 4: an apply that is not the install's own reloads the
             // hub, finishes nothing of the install's, and the handoff stays.
-            user_apply(&f, None).unwrap();
-            user_apply(&f, Some("other")).unwrap();
+            user_apply(&f, &FakeHub::up(), None).await.unwrap();
+            user_apply(&f, &FakeHub::up(), Some("other")).await.unwrap();
             assert_eq!(marked(&f).as_deref(), Some("h1"));
             assert!(f.output().contains("only its own last step ends that"));
             // The installer's last step: the hub serves the registry; the handoff ends.
-            user_apply(&f, Some("h1")).unwrap();
+            user_apply(&f, &FakeHub::up(), Some("h1")).await.unwrap();
             assert_eq!(marked(&f), None);
             assert!(
                 user_add(&f, &hub, "a", Role::Seat, None, false)
@@ -2081,6 +2110,115 @@ mod tests {
             format!("{original} 112\n")
         );
         assert_ne!(cred_key(&sys, &path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn release_rotation_rejects_external_issuance_before_changing_files() {
+        let d = tempfile::tempdir().unwrap();
+        let sys = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        let cfg = install(&sys, &hub, &ServerOpts::default()).await.unwrap();
+        let data = sys.env.expand(&cfg.paths.data_dir);
+        let role = Role::ControllerBridge;
+        let path = user_add(&sys, &hub, "release", role, None, false)
+            .await
+            .unwrap()
+            .cred
+            .unwrap();
+        let reg = Registry::load(&sys, &data).unwrap();
+        let public = nkeys::KeyPair::new_user().public_key();
+        let err = user_add(&sys, &hub, "release", role, Some(&public), true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--nkey"));
+        assert_eq!(Registry::load(&sys, &data).unwrap(), reg);
+        assert_eq!(
+            cred_key(&sys, &path).unwrap(),
+            reg.get("release").unwrap().nkey
+        );
+        assert!(!rotation::staged(&path).exists());
+    }
+
+    #[tokio::test]
+    async fn apply_resumes_release_rotation_through_every_publication_boundary() {
+        let d = tempfile::tempdir().unwrap();
+        let sys = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        let cfg = install(&sys, &hub, &ServerOpts::default()).await.unwrap();
+        let data = sys.env.expand(&cfg.paths.data_dir);
+        let registry = || Registry::load(&sys, &data).unwrap();
+        let add = |rotate| user_add(&sys, &hub, "release", Role::ControllerBridge, None, rotate);
+        let path = add(false).await.unwrap().cred.unwrap();
+        let pin = hgl_ai_bus::release_pin_path(&path);
+        let next = rotation::staged(&path);
+        let old = cred_key(&sys, &path).unwrap();
+        sys.serves.set(false);
+        assert!(
+            add(true)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("user apply")
+        );
+        let pending = registry();
+        let rotation = pending.release_rotation.as_ref().unwrap();
+        assert_eq!(rotation.predecessor, old);
+        assert_eq!(rotation.through, None);
+        let new = pending.get("release").unwrap().nkey.clone();
+        assert_ne!(new, old);
+        assert_eq!(cred_key(&sys, &next).unwrap(), new);
+        assert_eq!(cred_key(&sys, &path).unwrap(), old);
+        assert!(!pin.exists());
+
+        // A retry or a removal must not discard the predecessor or the staged seed.
+        assert!(
+            add(true)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("user apply")
+        );
+        assert!(user_remove(&sys, "release").is_err());
+        assert_eq!(registry(), pending);
+        assert_eq!(cred_key(&sys, &next).unwrap(), new);
+        sys.serves.set(true);
+        let down = FakeHub::down();
+        assert!(user_apply(&sys, &down, None).await.is_err());
+        assert_eq!(registry(), pending);
+        assert!(!pin.exists());
+
+        // Fail the pin rename after the confirmed cutoff has been persisted.
+        std::fs::create_dir(&pin).unwrap();
+        assert!(user_apply(&sys, &hub, None).await.is_err());
+        let bounded = registry();
+        assert_eq!(
+            bounded.release_rotation.as_ref().unwrap().through,
+            Some(112)
+        );
+        assert_eq!(cred_key(&sys, &path).unwrap(), old);
+        std::fs::remove_dir(&pin).unwrap();
+
+        // Force a stop after pin publication but before credential promotion.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let expected = format!("{old} 112\n");
+        assert!(user_apply(&sys, &down, None).await.is_err());
+        assert_eq!(std::fs::read_to_string(&pin).unwrap(), expected);
+        assert_eq!(registry(), bounded);
+        std::fs::remove_dir(&path).unwrap();
+        user_apply(&sys, &down, None).await.unwrap();
+        assert!(registry().release_rotation.is_none());
+        assert_eq!(cred_key(&sys, &path).unwrap(), new);
+        assert!(!next.exists());
+
+        // Recreate a crash between credential promotion and clearing the marker.
+        bounded.save(&sys, &data).unwrap();
+        user_apply(&sys, &down, None).await.unwrap();
+        user_apply(&sys, &down, None).await.unwrap();
+        assert!(registry().release_rotation.is_none());
+        assert_eq!(cred_key(&sys, &path).unwrap(), new);
+        assert_eq!(std::fs::read_to_string(&pin).unwrap(), expected);
+        assert_eq!(down.calls.borrow().as_slice(), ["state_sequence"]);
     }
 
     #[tokio::test]
@@ -2460,7 +2598,7 @@ mod tests {
         assert_ne!(old, new);
         assert_eq!(pending(&f), ["x"]);
         f.serves.set(true);
-        user_apply(&f, None).unwrap();
+        user_apply(&f, &FakeHub::up(), None).await.unwrap();
         assert!(pending(&f).is_empty());
         assert_eq!(key_of(&f, "x"), new, "the new user stays");
         let x_cred = users::cred_path(&cdir, "x");
@@ -2483,7 +2621,7 @@ mod tests {
         );
         let new = key_of(&f, SCHEDULER_USER);
         assert_ne!(old, new);
-        user_apply(&f, None).unwrap();
+        user_apply(&f, &FakeHub::up(), None).await.unwrap();
         assert!(pending(&f).is_empty());
         assert_eq!(key_of(&f, SCHEDULER_USER), new);
         assert_eq!(
@@ -2521,7 +2659,7 @@ mod tests {
         assert_eq!(f.slept.get(), waits);
         for err in [
             user_remove(&f, "a").unwrap_err(),
-            user_apply(&f, None).unwrap_err(),
+            user_apply(&f, &FakeHub::up(), None).await.unwrap_err(),
             install(&f, &hub, &ServerOpts::default()).await.unwrap_err(),
             uninstall(&f, true).unwrap_err(),
         ] {
@@ -2674,14 +2812,14 @@ mod tests {
         let staged = key_of(&f, "staged");
         set_auth(&f, HubAuth::Token);
         assert!(user_remove(&f, "staged").unwrap());
-        user_apply(&f, None).unwrap();
+        user_apply(&f, &FakeHub::up(), None).await.unwrap();
         assert_eq!(pending(&f), ["staged"]);
         assert!(
             f.output()
                 .contains("stay pending until the hub serves hub users")
         );
         set_auth(&f, HubAuth::Users);
-        user_apply(&f, None).unwrap();
+        user_apply(&f, &FakeHub::up(), None).await.unwrap();
         assert!(pending(&f).is_empty());
         assert!(!served(&f, &staged));
     }
@@ -2718,7 +2856,7 @@ mod tests {
         }
         assert_eq!(pending(&f), ["a"]);
         assert!(cred.exists());
-        user_apply(&f, None).unwrap();
+        user_apply(&f, &FakeHub::up(), None).await.unwrap();
         assert!(!cred.exists(), "the file holding its seed is gone first");
         user_add(&f, &hub, "b", Role::Seat, Some(&a), false)
             .await
@@ -2739,7 +2877,7 @@ mod tests {
         let before = std::fs::read_to_string(&conf).unwrap();
         std::fs::remove_file(users::registry_path(&data)).unwrap();
         let errs = [
-            user_apply(&f, None).unwrap_err(),
+            user_apply(&f, &FakeHub::up(), None).await.unwrap_err(),
             user_add(&f, &hub, "x", Role::Seat, None, false)
                 .await
                 .unwrap_err(),
@@ -2862,8 +3000,10 @@ mod tests {
             );
             n.set(n.get() + 1);
             match n.get() {
-                2 => user_apply(&g, None).unwrap(),
-                3 => user_apply(&g, Some("h1")).unwrap(),
+                2 => futures::executor::block_on(user_apply(&g, &FakeHub::up(), None)).unwrap(),
+                3 => {
+                    futures::executor::block_on(user_apply(&g, &FakeHub::up(), Some("h1"))).unwrap()
+                }
                 _ => {}
             }
         }));
@@ -2993,9 +3133,11 @@ mod tests {
                         futures::executor::block_on(install(&g, &FakeHub::up(), &step("a")));
                     let err = replay.unwrap_err().to_string();
                     assert!(err.contains("still handing over (handoff a)"), "{err}");
-                    user_apply(&g, Some("b")).unwrap();
+                    futures::executor::block_on(user_apply(&g, &FakeHub::up(), Some("b"))).unwrap();
                 }
-                2 => user_apply(&g, Some("a")).unwrap(),
+                2 => {
+                    futures::executor::block_on(user_apply(&g, &FakeHub::up(), Some("a"))).unwrap()
+                }
                 _ => {}
             }
         }));
@@ -3008,7 +3150,7 @@ mod tests {
         // Reusing the ID once its install has finished is fine.
         install(&f, &hub, &step("a")).await.unwrap();
         assert_eq!(marked(&f).as_deref(), Some("a"));
-        user_apply(&f, Some("a")).unwrap();
+        user_apply(&f, &FakeHub::up(), Some("a")).await.unwrap();
         assert_eq!(marked(&f), None);
 
         // A stopped install is taken over: the new id holds, the old one no longer ends it.
@@ -3019,9 +3161,9 @@ mod tests {
         };
         install(&f, &hub, &o).await.unwrap();
         assert_eq!(marked(&f).as_deref(), Some("d"));
-        user_apply(&f, Some("c")).unwrap();
+        user_apply(&f, &FakeHub::up(), Some("c")).await.unwrap();
         assert_eq!(marked(&f).as_deref(), Some("d"));
-        user_apply(&f, Some("d")).unwrap();
+        user_apply(&f, &FakeHub::up(), Some("d")).await.unwrap();
         assert_eq!(marked(&f), None);
     }
 

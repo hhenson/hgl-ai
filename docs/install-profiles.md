@@ -663,6 +663,14 @@ with role `controller` (upgrade, settings, SDK and remote seat changes) or
    unauthenticated release warning, hub refusal of the old key and file
    unreadability from the shared account. Returning requires a new setup.
 
+Release rotation requires server issuance and refuses `--nkey`. The server
+stages the replacement privately and records the old public key with the
+registry change. If interrupted, run `hgl-ai server user apply` before
+copying either file. It finishes a pending rotation with the same replacement
+and reuses any saved cutoff. Other user changes wait for this step. If the
+registry never changed, the previous key still serves and rotation can be
+retried. Never deploy the staging file.
+
 The server pins the registry's old public key and the last `HGL_STATE`
 sequence read after confirmation. The bridge accepts that key for the
 index and notice slots only through that sequence. Earlier forgeries remain

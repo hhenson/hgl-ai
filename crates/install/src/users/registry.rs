@@ -150,6 +150,16 @@ pub struct Revoked {
     pub nkey: String,
 }
 
+/// Saved in the same registry write as the replacement user. Never store
+/// seeds or host paths here. Once observed, the cutoff is immutable on retry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseRotation {
+    pub name: String,
+    pub predecessor: String,
+    pub through: Option<u64>,
+}
+
 /// `<data_dir>/hub-users.toml`
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -160,6 +170,8 @@ pub struct Registry {
     /// and only that step ends it (hgl-ai#1624).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_rotation: Option<ReleaseRotation>,
     /// Keys removed here that the hub has not yet confirmed no longer serving: kept
     /// until a change it confirms, which finishes them (hgl-ai#1623). Each is bound to
     /// the key it revokes, so a later user of the same name is not touched.
