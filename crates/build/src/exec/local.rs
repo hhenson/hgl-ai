@@ -1027,6 +1027,13 @@ fn inherited_step(
 
 fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
     let mut cmd = Command::new("/bin/sh");
+    if ws.job.is_some() {
+        // An old service drop-in can pin a different release. Match the
+        // env -i launchers and accept only the job's explicit values.
+        cmd.env_remove("HGL_HGRAPH_SDK")
+            .env_remove("HGL_HGRAPH_DEPS")
+            .env_remove("HGL_AI_HGRAPH_TAG");
+    }
     cmd.arg("-c")
         .arg(&step.script)
         .current_dir(Path::new(&ws.src).join(&step.cwd))
@@ -2675,6 +2682,44 @@ touch "$TMPDIR/proof""#
             })
             .unwrap();
         assert_eq!(grants, [(PathBuf::from(ws.build), true), (mirrors, false)]);
+    }
+
+    #[test]
+    fn builder_steps_drop_service_sdk_defaults_and_keep_explicit_paths() {
+        let ws = Workspace {
+            src: ".".into(),
+            build: "build".into(),
+            tmp: "scratch".into(),
+            job: Some("job".into()),
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let mut step = StepSpec {
+            name: "sdk".into(),
+            cwd: ".".into(),
+            script: "true".into(),
+            env: Vec::new(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+            macos_debug: false,
+            limit_slice: false,
+            scratch: None,
+            cargo: None,
+        };
+        for key in ["HGL_HGRAPH_SDK", "HGL_HGRAPH_DEPS", "HGL_AI_HGRAPH_TAG"] {
+            let cmd = direct_step(&ws, &step);
+            assert!(
+                cmd.get_envs()
+                    .any(|(name, value)| name == key && value.is_none())
+            );
+            step.env.push((key.to_owned(), "selected".into()));
+            let explicit = direct_step(&ws, &step);
+            assert!(explicit.get_envs().any(
+                |(name, value)| name == key && value == Some(std::ffi::OsStr::new("selected"))
+            ));
+        }
     }
 
     #[test]

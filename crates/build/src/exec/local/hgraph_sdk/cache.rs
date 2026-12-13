@@ -353,7 +353,7 @@ mod tests {
         };
         assert_eq!(grants(), [c.deps.clone(), c.sdk(TAG)]);
         fs::remove_file(c.sdk(TAG).join(MARKER)).unwrap();
-        assert_eq!(grants(), [c.deps.clone()]);
+        assert_eq!(grants(), std::slice::from_ref(&c.deps));
         fs::remove_file(c.deps.join(MARKER)).unwrap();
         assert!(grants().is_empty());
     }

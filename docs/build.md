@@ -166,6 +166,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   parent and the dependency prefix. A missing prefix needs micromamba on PATH.
   At first start the builder marks whole existing installations once.
   `builder list` shows marked tags as of the latest builder heartbeat.
+  Remove `HGL_HGRAPH_SDK` and `HGL_HGRAPH_DEPS` from service drop-ins.
+  Builder steps discard inherited values before applying the recipe environment.
   - Only the active recipe authorizes provisioning. `HGL_HGRAPH_TAG_FILE`
     selects `HGRAPH_TAG` in the checkout or `compiler:HGRAPH_TAG` in the
     compiler pin. The value must be three decimal numbers separated by dots.
