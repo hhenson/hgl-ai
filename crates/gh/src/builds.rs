@@ -15,7 +15,7 @@ use hgl_ai_build::store;
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, VerdictValue, VerdictWord, new_build_id,
-    reply_seat, train_build_prefix, verdict_key, verdict_platform, verdict_prefix,
+    reply_seat, run_key, train_build_prefix, verdict_key, verdict_platform, verdict_prefix,
 };
 use hgl_ai_proto::{Seat, utc_now_stamp};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,24 @@ struct Asked {
     /// is made once (hgl-ai#1690).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sdk_retried: bool,
+    /// Why `builder` was chosen (hgl-ai#1928).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    why: String,
+}
+
+impl Asked {
+    /// The request as a gate reports it.
+    fn report(&self) -> String {
+        format!("asked {} of {}{}", self.id, self.builder, self.because())
+    }
+
+    fn because(&self) -> String {
+        if self.why.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", self.why)
+        }
+    }
 }
 
 /// Dispatch intent shared across commands. Older train slots omit the originating
@@ -931,6 +949,7 @@ async fn pending_legacy(
                         builder: builder.label.clone(),
                         asks: 1,
                         sdk_retried: false,
+                        why: String::new(),
                     },
                     sent: true,
                     exhausted: false,
@@ -976,18 +995,34 @@ pub(crate) async fn free_builders(bus: &Bus, names: &[String]) -> Result<Vec<Bui
     Ok(free)
 }
 
-/// Heartbeats cover running slots. Also count outstanding deliveries whose
-/// summaries are still queued, including jobs just sent in this pass.
+/// Those of `builders` that can start another job of `platform` now ([`committed`]).
 async fn spare_builders(
     bus: &Bus,
     builders: Vec<BuilderRecord>,
     platform: hgl_ai_proto::build::Platform,
 ) -> Result<Vec<BuilderRecord>> {
-    let mut free = Vec::new();
-    for mut builder in builders
-        .into_iter()
-        .filter(|b| b.platform == platform && b.ready())
-    {
+    let ready = builders.into_iter().filter(BuilderRecord::ready).collect();
+    let mut builders = committed(bus, ready, platform).await?;
+    builders.retain(BuilderRecord::ready);
+    Ok(builders)
+}
+
+/// The builders of `platform`, `busy` counting all each has been sent and not finished.
+/// Heartbeats cover running slots. Also count outstanding deliveries not started:
+/// those recorded as queued, including jobs just sent in this pass, and those not yet
+/// recorded.
+async fn committed(
+    bus: &Bus,
+    builders: Vec<BuilderRecord>,
+    platform: hgl_ai_proto::build::Platform,
+) -> Result<Vec<BuilderRecord>> {
+    let mut out = Vec::new();
+    for mut builder in builders.into_iter().filter(|b| b.platform == platform) {
+        // No other lane is chosen for a new job.
+        if !matches!(builder.state.as_str(), "active" | "draining") || !builder.power.awake() {
+            out.push(builder);
+            continue;
+        }
         let mut queued = std::collections::BTreeSet::new();
         let mut running = std::collections::BTreeSet::new();
         if let Some(first) = bus.oldest_inbox_note(&builder.inbox).await? {
@@ -1007,11 +1042,10 @@ async fn spare_builders(
                     if job.check(&n).is_err() {
                         continue;
                     }
-                    let Some(run) = store::run_get(bus, &job.id).await.map_err(store_err)? else {
-                        continue;
-                    };
-                    if run.host == builder.label {
-                        match run.status {
+                    // Read before the record: one written in between is not taken for none.
+                    let revision = bus.build_revision(&run_key(&job.id)).await?;
+                    match store::run_get(bus, &job.id).await.map_err(store_err)? {
+                        Some(run) if run.host == builder.label => match run.status {
                             BuildStatus::Queued => {
                                 queued.insert(job.id);
                             }
@@ -1019,7 +1053,17 @@ async fn spare_builders(
                                 running.insert(job.id);
                             }
                             _ => {}
+                        },
+                        // Never recorded: `build run --platform` leaves that to the
+                        // builder that takes the job. A trimmed record keeps a revision.
+                        None if revision == 0
+                            && request::owns_delivery(bus, &job, &builder.label, item.seq)
+                                .await
+                                .map_err(store_err)? =>
+                        {
+                            queued.insert(job.id);
                         }
+                        _ => {}
                     }
                 }
                 let Some(seq) = last else { break };
@@ -1030,11 +1074,9 @@ async fn spare_builders(
             .busy
             .max(running.len() as u32)
             .saturating_add(queued.len() as u32);
-        if builder.ready() {
-            free.push(builder);
-        }
+        out.push(builder);
     }
-    Ok(free)
+    Ok(out)
 }
 
 async fn resolve(
@@ -1311,10 +1353,7 @@ async fn resolve(
                 }
                 d.sent = true;
                 save_dispatch(bus, pair, &d, revision, lock).await?;
-                return Ok(VerdictState::Building(format!(
-                    "asked {} of {}",
-                    d.asked.id, d.asked.builder
-                )));
+                return Ok(VerdictState::Building(d.asked.report()));
             }
             if let Some(builds) = builds {
                 if revision == 0 {
@@ -1339,7 +1378,15 @@ async fn resolve(
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(w.slot(), d.asked.clone());
             }
-            return Ok(VerdictState::Building(format!("asked {id} of {label}")));
+            // Why it went there, unless the job has since moved.
+            let why = if d.asked.builder == label {
+                d.asked.because()
+            } else {
+                String::new()
+            };
+            return Ok(VerdictState::Building(format!(
+                "asked {id} of {label}{why}"
+            )));
         } else {
             return Ok(VerdictState::Building(format!("building {id} on {label}")));
         }
@@ -1370,17 +1417,16 @@ async fn resolve(
         .filter(|b| Some(b.label.as_str()) != avoid)
         .filter(|b| builds.ahead.as_ref().is_none_or(|parts| parts.is_empty()) || b.projected_bases)
         .collect();
-    let live = if train && builds.ahead.is_some() {
-        let free = Box::pin(spare_builders(bus, live, platform)).await?;
-        if free.is_empty() {
+    // A burst of requests lands between heartbeats (hgl-ai#1928).
+    let mut live = Box::pin(committed(bus, live, platform)).await?;
+    if train && builds.ahead.is_some() {
+        live.retain(BuilderRecord::ready);
+        if live.is_empty() {
             return Ok(VerdictState::Missing(Some(format!(
                 "no free {platform} builder slot"
             ))));
         }
-        free
-    } else {
-        live
-    };
+    }
     let slot = hgl_ai_proto::build::ChangeSlot::of(w.repo, w.pr, w.head);
     let id = new_build_id();
     // The keys the builder's own plan of this gate build may need (hgl-ai#1690).
@@ -1440,6 +1486,7 @@ async fn resolve(
     if let Some(capacity) = capacity {
         capacity.confirm("train build slot").await?;
     }
+    let why = request::why(&live, &builder, None, Some(&slot));
     let a = Asked {
         head: w.head.into(),
         main: w.main.into(),
@@ -1452,6 +1499,7 @@ async fn resolve(
             attempts + 1
         },
         sdk_retried,
+        why,
     };
     let mut d = Dispatch {
         asked: a.clone(),
@@ -1475,7 +1523,7 @@ async fn resolve(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(w.slot(), a.clone());
-    let msg = format!("asked {} of {}", a.id, a.builder);
+    let msg = a.report();
     Ok(VerdictState::Building(match lost {
         Some(l) => format!("{l}; {msg}"),
         None => msg,

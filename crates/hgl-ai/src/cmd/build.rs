@@ -1460,6 +1460,11 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             b.reason.as_deref().unwrap_or("no reason given")
         );
     }
+    eprintln!(
+        "hgl-ai: builder {}: {}",
+        b.label,
+        hgl_ai_build::request::why(&builders, &b, a.builder.as_deref(), change)
+    );
     let note = hgl_ai_build::request::note(sender(&cfg)?, &b, &job)?;
     job.check(&note).map_err(anyhow::Error::msg)?;
     let sent = bus.send(&note).await?;
@@ -1840,6 +1845,16 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
                     })
                     .into());
                 };
+                eprintln!(
+                    "hgl-ai: builder {}: {}",
+                    b.label,
+                    hgl_ai_build::request::why(
+                        &builders,
+                        &b,
+                        a.builder.as_deref(),
+                        (!cold).then_some(&slot),
+                    )
+                );
                 hgl_ai_build::request::send_recorded(&bus, sender.clone(), &b, &job).await?;
                 (id, b.label)
             }

@@ -65,6 +65,36 @@ pub fn choose(
     c.first().map(|b| (*b).clone())
 }
 
+/// Why `chosen` of `builders` was given a job, for the submitter to print (hgl-ai#1928).
+pub fn why(
+    builders: &[BuilderRecord],
+    chosen: &BuilderRecord,
+    label: Option<&str>,
+    change: Option<&ChangeSlot>,
+) -> String {
+    let holds = |b: &BuilderRecord| change.is_some_and(|slot| b.change_slots.contains(slot));
+    let kind = if label.is_some() {
+        "explicit choice"
+    } else if chosen.state == "draining" {
+        "queue fallback, no active builder can serve it and this one is draining"
+    } else if chosen.ready() {
+        "free capacity"
+    } else {
+        "queue fallback, no eligible builder can start now"
+    };
+    let mut why = format!("{kind}, load {}/{}", chosen.busy, chosen.slots);
+    if holds(chosen) {
+        why.push_str("; holds the change's build slot");
+    } else if label.is_none()
+        && let Some(holder) = builders.iter().find(|b| {
+            b.platform == chosen.platform && b.state == "active" && !b.ready() && holds(b)
+        })
+    {
+        why.push_str(&format!("; slot holder {} cannot start now", holder.label));
+    }
+    why
+}
+
 /// What a step says when its builder has no `[builder.sdk]` key `name`; [`missing_sdk`]
 /// reads it back.
 pub fn missing_sdk_reason(name: &str) -> String {
@@ -148,6 +178,8 @@ pub fn serves(b: &BuilderRecord, needs: &BTreeSet<String>) -> Option<bool> {
 
 /// [`choose`] among the builders that can serve `needs` (hgl-ai#1690): those advertising
 /// every key first, then those advertising the hard keys, then those that report no keys.
+/// Without a `label`, one advertising the hard keys that can start now comes before one
+/// with every key that cannot (hgl-ai#1928).
 /// `Err` refuses the job, naming the missing hard keys, when every builder [`choose`] could
 /// take advertises lacking one.
 pub fn choose_serving(
@@ -166,6 +198,18 @@ pub fn choose_serving(
         &|b| serves(b, &needs.hard) == Some(true),
         &|b| b.sdks.is_none(),
     ];
+    if label.is_none() {
+        for tier in &tiers[..2] {
+            let c: Vec<_> = builders
+                .iter()
+                .filter(|b| b.ready() && tier(b))
+                .cloned()
+                .collect();
+            if let Some(b) = choose(&c, platform, None, change) {
+                return Ok(Some(b));
+            }
+        }
+    }
     let mut draining = None;
     for tier in tiers {
         let c: Vec<_> = builders.iter().filter(|b| tier(b)).cloned().collect();
@@ -572,6 +616,61 @@ needs = ["step:smoke"]
         assert_eq!(pick(&[], &n), Ok(None));
     }
 
+    /// hgl-ai#1928: the full holder of the change's slot loses to a peer that can start
+    /// now; with every builder full the job queues on the holder; a free peer without a
+    /// needed SDK is no peer.
+    #[test]
+    fn a_builder_that_can_start_now_comes_before_the_warm_slot() {
+        let slot = ChangeSlot {
+            repo: "demo".into(),
+            change: "pr/7".into(),
+        };
+        let n = needs(&["a"], &[]);
+        let mut holder = builder("holder", 4, Some(&["a"]));
+        holder.change_slots.push(slot.clone());
+        let peer = builder("peer", 1, Some(&["a"]));
+        let lacking = builder("lacking", 0, Some(&[]));
+        let pick = |bs: &[BuilderRecord]| {
+            let b = choose_serving(bs, Platform::Macos, None, Some(&slot), &n)
+                .unwrap()
+                .unwrap();
+            let why = why(bs, &b, None, Some(&slot));
+            (b.label, why)
+        };
+        assert_eq!(
+            pick(&[holder.clone(), peer.clone()]),
+            (
+                "peer".into(),
+                "free capacity, load 1/4; slot holder holder cannot start now".into()
+            )
+        );
+        let mut full = peer;
+        full.busy = 4;
+        let queued = (
+            "holder".into(),
+            "queue fallback, no eligible builder can start now, load 4/4; \
+             holds the change's build slot"
+                .into(),
+        );
+        assert_eq!(pick(&[holder.clone(), full]), queued);
+        assert_eq!(pick(&[holder.clone(), lacking]), queued);
+        assert_eq!(
+            why(&[], &holder, Some("holder"), None),
+            "explicit choice, load 4/4"
+        );
+    }
+
+    /// hgl-ai#1928: a builder lacking only a soft key that can start now comes before a
+    /// full one with every key.
+    #[test]
+    fn a_soft_key_does_not_queue_behind_a_full_builder() {
+        let soft = needs(&[], &["hgraph-sdks"]);
+        let free = builder("mac256", 0, Some(&[]));
+        let full = builder("mac192", 4, Some(&["hgraph-sdks"]));
+        let chosen = choose_serving(&[full, free], Platform::Macos, None, None, &soft);
+        assert_eq!(chosen.unwrap().unwrap().label, "mac256");
+    }
+
     #[test]
     fn a_drain_queues_only_when_no_active_lane_can_serve_the_request() {
         let mut lane = builder("waiting", 0, Some(&["a", "b"]));
@@ -583,6 +682,10 @@ needs = ["step:smoke"]
         let both = [lane.clone(), active];
         assert_eq!(pick(&both, &needs(&["a"], &["b"])), Ok(Some("busy".into())));
         assert_eq!(pick(&both, &needs(&["b"], &[])), Ok(Some("waiting".into())));
+        assert_eq!(
+            why(&both, &both[0], None, None),
+            "queue fallback, no active builder can serve it and this one is draining, load 0/4"
+        );
         assert!(pick(&both, &needs(&["c"], &[])).is_err());
         let plain = SdkNeeds::default();
         assert_eq!(pick(&both, &plain), Ok(Some("busy".into())));
