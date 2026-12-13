@@ -983,7 +983,9 @@ impl<G: Gh> Operation<'_, G> {
                 match bus.check(builds, &key, &merged).await? {
                     Verdict::Passed => {}
                     Verdict::Pending(why) => {
-                        return Err(invalid(format!("{why}; rerun gh bump to resume")));
+                        return Err(Error::LandingStopped(format!(
+                            "{why}. Rerun gh bump to resume"
+                        )));
                     }
                     Verdict::Failed(why) => {
                         // A new invocation may retry both platforms together.

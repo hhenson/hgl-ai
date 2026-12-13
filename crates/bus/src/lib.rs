@@ -405,6 +405,7 @@ pub struct Bus {
     api_prefix: &'static str,
     uses_nkey: bool,
     cred_role: Option<String>,
+    note_sender: Option<Seat>,
     note_signer: Option<Box<nkeys::KeyPair>>,
     /// Dedicated `controller-bridge` hub connection for durable release decisions (hgl-ai#764).
     release_authority: Option<Arc<Bus>>,
@@ -530,6 +531,12 @@ impl Bus {
             opts = opts.custom_inbox_prefix(p);
         }
         let uses_nkey = matches!(cred, Some(Credential::Nkey { .. }));
+        let note_sender = match &cred {
+            Some(Credential::Nkey {
+                user: Some(user), ..
+            }) => Seat::new(user.clone()).ok(),
+            _ => None,
+        };
         let cred_role = cred.as_ref().and_then(Credential::role).map(str::to_string);
         let note_signer = match &cred {
             Some(Credential::Nkey { seed, .. }) => Some(
@@ -556,6 +563,7 @@ impl Bus {
             api_prefix: DEFAULT_API_PREFIX,
             uses_nkey,
             cred_role,
+            note_sender,
             note_signer,
             release_authority: None,
             release_signer: None,
@@ -644,6 +652,12 @@ impl Bus {
     /// The public NKey of this connection's hub credential, if connected via NKey.
     pub fn nkey_public(&self) -> Option<String> {
         self.note_signer.as_deref().map(nkeys::KeyPair::public_key)
+    }
+
+    /// Ordinary note sender for this client. This is a name, not proof of
+    /// authorship. Restricted receivers verify the signature independently.
+    pub fn note_sender(&self) -> Option<&Seat> {
+        self.note_sender.as_ref()
     }
 
     /// The configured coordinator seat accepted on `hgl.notes.build-recovery.*`.

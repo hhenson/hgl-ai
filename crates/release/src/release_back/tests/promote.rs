@@ -1547,17 +1547,30 @@ async fn live_watcher_releases_only_a_verified_closed_unmerged_reservation() {
     };
     let admin = issue("fixture-admin", Role::Admin);
     let watcher = issue("release-watch", Role::Lander);
+    let builder = issue("release-builder", Role::Builder);
     let dir = tempfile::tempdir().unwrap();
     let hub = HubOptions::conf(render_conf(
         "127.0.0.1",
         0,
         dir.path(),
-        &Auth::Users(&registry),
+        &Auth::Accounts(&registry),
     ))
     .start();
     let admin = Bus::connect_with(hub.url(), Some(admin)).await.unwrap();
     admin.provision().await.unwrap();
     let watcher = Bus::connect_with(hub.url(), Some(watcher)).await.unwrap();
+    let mut cfg = hgl_ai_config::Config::new("client");
+    cfg.hub.url = hub.url().into();
+    cfg.github.repos = vec!["alpha".into()];
+    cfg.single_user = Some(hgl_ai_config::SingleUser {
+        seat_keys: [(
+            hgl_ai_proto::Seat::new("release-watch").unwrap(),
+            watcher.nkey_public().unwrap(),
+        )]
+        .into(),
+        ..Default::default()
+    });
+    let builder = Bus::connect_configured(&cfg, Some(builder)).await.unwrap();
     let owner = BusReleaseStore::new(&admin);
     let store = BusReleaseStore::new(&watcher);
     let h = Harness::new();
@@ -1614,8 +1627,10 @@ async fn live_watcher_releases_only_a_verified_closed_unmerged_reservation() {
         Some(r.clone())
     );
     for inbox in inboxes {
-        let (notes, _) = admin.read_page(&[inbox], 1, 10).await.unwrap();
+        // Single-user intake accepts only the named lander's signature.
+        let (notes, _) = builder.read_page(&[inbox], 1, 10).await.unwrap();
         assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].note.sender.as_str(), "release-watch");
         let job: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
         job.check(&notes[0].note).unwrap();
         assert!(job.is_release());

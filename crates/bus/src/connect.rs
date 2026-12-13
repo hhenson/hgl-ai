@@ -46,6 +46,23 @@ impl Bus {
         ))
         .await?;
         bus.intake = Arc::new(intake);
+        let name = std::env::var("HGL_AI_SEAT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.host.clone());
+        let sender = Seat::new(name).ok().or(bus.note_sender.take());
+        bus.note_sender = match (&cfg.single_user, bus.nkey_public()) {
+            (Some(policy), Some(key)) => sender
+                .filter(|seat| policy.seat_keys.get(seat) == Some(&key))
+                .or_else(|| {
+                    policy
+                        .seat_keys
+                        .iter()
+                        .find(|(_, k)| **k == key)
+                        .map(|(seat, _)| seat.clone())
+                }),
+            _ => sender,
+        };
         Ok(bus)
     }
 

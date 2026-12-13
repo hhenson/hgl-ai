@@ -134,7 +134,14 @@ impl Fleet for Bus {
         repo: &'a str,
         commit: &'a str,
     ) -> BoxFuture<'a, Result<Verdict>> {
-        Box::pin(requests.check_hub(self, repo, commit))
+        Box::pin(async move {
+            // Definitive evidence errors end the attempt. Transport errors
+            // preserve the journal for a retry of the same deliveries.
+            match requests.check_hub(self, repo, commit).await {
+                Err(Error::Invalid(why)) => Ok(Verdict::Failed(why)),
+                result => result,
+            }
+        })
     }
 }
 
@@ -216,7 +223,9 @@ fn complete(recipe: &Recipe, platform: Platform, s: &Summary) -> bool {
     let Ok(plan) = recipe.plan(platform, None) else {
         return false;
     };
-    !plan.is_empty()
+    let trigger = Trigger::ReleaseTag;
+    plan.iter()
+        .any(|step| step.trigger_skip(&trigger).is_none())
         && plan.len() == s.steps.len()
         && s.total_steps == u32::try_from(plan.len()).ok()
         && plan
@@ -226,12 +235,20 @@ fn complete(recipe: &Recipe, platform: Platform, s: &Summary) -> bool {
             .all(|(i, (step, result))| {
                 result.name == step.name
                     && result.index == u32::try_from(i + 1).ok()
-                    && result.status == StepStatus::Pass
-                    && result.exit == Some(0)
                     && result.limit.is_none()
-                    && result.trigger_skip.is_none()
                     && result.changed_paths.is_none()
-                    && result.selection == step.paths.as_ref().map(|_| StepSelection::ReleaseTag)
+                    && result.trigger_skip == step.trigger_skip(&trigger)
+                    && if result.trigger_skip.is_some() {
+                        result.status == StepStatus::Skipped
+                            && result.exit.is_none()
+                            && result.selection.is_none()
+                            && result.reason.is_none()
+                    } else {
+                        result.status == StepStatus::Pass
+                            && result.exit == Some(0)
+                            && result.selection
+                                == step.paths.as_ref().map(|_| StepSelection::ReleaseTag)
+                    }
             })
 }
 
@@ -244,7 +261,9 @@ impl Request {
     async fn dispatch(&self, bus: &Bus, plan: &Requests) -> Result<Delivery> {
         let job = job(&plan.repo, &plan.commit, plan.revision, &self.id)?;
         let note = request::note_to(
-            bus.coord_seat().clone(),
+            bus.note_sender()
+                .cloned()
+                .ok_or_else(|| invalid("missing release build sender"))?,
             builder_inbox(&self.builder)?,
             &job,
         )
@@ -257,9 +276,9 @@ impl Request {
             .retained_note_on(&note.subject(), plan.from, &key)
             .await?
         {
+            // A different operator may resume the same journaled job.
             Some(sent)
-                if sent.note.sender == note.sender
-                    && sent.note.kind == note.kind
+                if sent.note.kind == note.kind
                     && job.check(&sent.note).is_ok()
                     && serde_json::from_str::<BuildJob>(&sent.note.body)
                         .ok()
@@ -283,10 +302,22 @@ impl Request {
     async fn receipt(&self, bus: &Bus, delivery: &Delivery) -> Result<Option<Summary>> {
         let to = &delivery.job.reply_to;
         let key = ReceiptGeneration::Delivery(delivery.seq).message_id(to);
+        // Read the floor first. A builder publishes before acknowledging,
+        // so a concurrent finish cannot turn a missing reply into a loss.
+        let settled = bus
+            .inbox_settled_through(&builder_inbox(&self.builder)?)
+            .await?
+            .is_some_and(|floor| floor >= delivery.seq);
         let Some(reply) = bus
             .retained_note_on(&to.builder_subject(), delivery.seq, &key)
             .await?
         else {
+            if settled || self.lost(bus, delivery).await? {
+                return Err(invalid(format!(
+                    "release build {} ended without a protected receipt",
+                    self.id
+                )));
+            }
             return Ok(None);
         };
         match bus
@@ -298,8 +329,37 @@ impl Request {
             {
                 Ok(Some(r.summary))
             }
-            _ => Err(invalid("invalid or displaced release build receipt")),
+            _ => Err(invalid(format!(
+                "invalid or displaced release build receipt for {}",
+                self.id
+            ))),
         }
+    }
+
+    // A handoff fences this journaled delivery permanently. Start a fresh
+    // pair on retry instead of accepting another builder's generation.
+    async fn lost(&self, bus: &Bus, delivery: &Delivery) -> Result<bool> {
+        if !request::owns_delivery(bus, &delivery.job, &self.builder, delivery.seq)
+            .await
+            .map_err(store_error)?
+            || store::run_get(bus, &self.id)
+                .await
+                .map_err(store_error)?
+                .as_ref()
+                .is_some_and(hgl_ai_build::orphan::is_orphan_stop)
+        {
+            return Ok(true);
+        }
+        #[derive(Deserialize)]
+        struct Loss {
+            id: String,
+            delivery: u64,
+        }
+        Ok(bus
+            .build_get(&format!("completion.loss.{}", self.builder))
+            .await?
+            .and_then(|row| serde_json::from_slice::<Loss>(&row.value).ok())
+            .is_some_and(|loss| loss.id == self.id && loss.delivery == delivery.seq))
     }
 }
 

@@ -75,6 +75,40 @@ fn pass(platform: Platform, req: &Request) -> Summary {
 }
 
 #[test]
+fn only_trigger_exclusions_may_skip_and_a_release_step_must_run() {
+    let plan = requests("demo", COMMIT);
+    for (on, reason) in [
+        ("main", TriggerSkip::MainOnly),
+        ("pull-request", TriggerSkip::TriggerMismatch),
+        ("nightly", TriggerSkip::TriggerMismatch),
+    ] {
+        let recipe = Recipe::parse(&RECIPE.replace("release", on)).unwrap();
+        let mut linux = pass(Platform::Linux, &plan.linux);
+        let valid = |s: &Summary| complete(&recipe, Platform::Linux, s);
+        assert!(!valid(&linux));
+        let mut skip = StepSummary::new("package", StepStatus::Skipped);
+        skip.index = Some(2);
+        skip.trigger_skip = Some(reason);
+        linux.steps[1] = skip;
+        assert!(valid(&linux));
+        linux.steps[1].reason = Some("missing prerequisite".into());
+        assert!(!valid(&linux));
+        linux.steps[1].trigger_skip = None;
+        assert!(!valid(&linux));
+    }
+    let recipe = Recipe::parse(&RECIPE.replace("paths =", "on = ['main']\npaths =")).unwrap();
+    let mut linux = pass(Platform::Linux, &plan.linux);
+    let mut skip = StepSummary::new("test", StepStatus::Skipped);
+    skip.index = Some(1);
+    skip.trigger_skip = Some(TriggerSkip::MainOnly);
+    linux.steps[0] = skip;
+    assert!(complete(&recipe, Platform::Linux, &linux));
+    linux.steps.truncate(1);
+    linux.total_steps = Some(1);
+    assert!(!complete(&recipe, Platform::Macos, &linux));
+}
+
+#[test]
 fn only_two_complete_matching_passes_release() {
     let plan = requests("demo", COMMIT);
     let recipe = Recipe::parse(RECIPE).unwrap();

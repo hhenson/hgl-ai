@@ -1117,19 +1117,39 @@ async fn publish_receipt_inner(
     n.issue = issue;
     let msg_id = generation.map_or_else(|| n.msg_id(), |generation| generation.message_id(to));
     if let Some(generation) = generation {
-        let retained = if route == ReceiptRoute::Protected {
-            bus.retained_note_on(&to.builder_subject(), generation.sequence(), &msg_id)
-                .await?
-        } else {
-            bus.retained_note(Some(to), generation.sequence(), &msg_id)
-                .await?
-        };
-        if retained.is_none()
-            && let Err(e) = if route == ReceiptRoute::Protected {
-                bus.send_builder_receipt(&n, &msg_id).await
+        if route == ReceiptRoute::Protected {
+            hgl_ai_bus::check_note(&n).map_err(|e| StoreError::Other(e.to_string()))?;
+            let subject = to.builder_subject();
+            let retained = || bus.retained_note_on(&subject, generation.sequence(), &msg_id);
+            let copy = match retained().await? {
+                Some(copy) => copy,
+                None => {
+                    if !bus.send_builder_receipt(&n, &msg_id).await?.duplicate {
+                        return Ok(());
+                    }
+                    // Message IDs deduplicate across subjects. Retry until
+                    // the protected copy exists or the collision expires.
+                    retained().await?.ok_or_else(|| {
+                        BusError::Nats(format!(
+                            "duplicate {msg_id} without a protected builder receipt"
+                        ))
+                    })?
+                }
+            };
+            n.created_at.clone_from(&copy.note.created_at);
+            return if copy.note == n {
+                Ok(())
             } else {
-                bus.send_with_id(&n, &msg_id).await
-            }
+                Err(StoreError::Other(format!(
+                    "conflicting protected receipt {msg_id}"
+                )))
+            };
+        }
+        if bus
+            .retained_note(Some(to), generation.sequence(), &msg_id)
+            .await?
+            .is_none()
+            && let Err(e) = bus.send_with_id(&n, &msg_id).await
         {
             // The bus reports an oversized envelope as a NATS error too.
             // A reconnect cannot repair an invalid receipt.

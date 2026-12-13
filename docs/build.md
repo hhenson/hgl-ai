@@ -74,8 +74,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   classify as pull request (`verdict`, `issue > 0`, or `base`) or `main` (otherwise).
   Remote release jobs pin the active recipe and use the release trigger before
   publication. They request every platform step, bypass pass reuse and return
-  a protected builder receipt. A skipped step blocks publication. The gate
-  requires an NKey hub with builder grants and upgraded builders. Pull request builds
+  a protected builder receipt. Each platform needs at least one release step.
+  Only steps excluded by `on` may be skipped. The gate requires an NKey hub
+  with builder grants and upgraded builders. On single-user builders, map
+  the release sender (`HGL_AI_SEAT` or the publishing host name) to its public
+  NKey in `single_user.seat_keys`. A pending `gh bump` exits 3. Rerun it to
+  resume. A lost or displaced delivery fails the attempt. Pull request builds
   skip `on = ["main", "release"]` steps as `skipped (main/release only)` even on a
   `full` gate build, and full-step gate counts exclude them unless a selected downstream
   step is skipped because its trigger-excluded prerequisite did not run (hgl-ai#1385).

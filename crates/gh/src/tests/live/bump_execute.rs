@@ -399,6 +399,107 @@ async fn owner_release_recovers_lost_replies_without_duplicate_refs_pr_tag_tap_o
     Box::pin(recover()).await;
 }
 
+// Every terminal loss must clear the journal before the next invocation.
+async fn lost_release_builds(
+    bus: &hgl_ai_bus::Bus,
+    worker: &hgl_ai_bus::Bus,
+    linux: &hgl_ai_proto::build::BuilderRecord,
+    bump: &impl AsyncFn() -> Result<bump::Outcome>,
+) {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildJob, BuildMove, BuildStatus, ReceiptGeneration, move_key};
+
+    enum Loss {
+        Term,
+        Orphan,
+        Diagnostic,
+        Moved,
+        Expired,
+        Displaced,
+    }
+    let mut inbox = worker.inbox(&linux.inbox).await.unwrap();
+    for loss in [
+        Loss::Term,
+        Loss::Orphan,
+        Loss::Diagnostic,
+        Loss::Moved,
+        Loss::Expired,
+        Loss::Displaced,
+    ] {
+        assert!(matches!(bump().await, Err(Error::LandingStopped(_))));
+        let delivery = inbox.fetch(1, Duration::MAX).await.unwrap().pop().unwrap();
+        let job: BuildJob = serde_json::from_str(&delivery.note.body).unwrap();
+        let seq = delivery.seq;
+        let mut s = request::queued(&job, linux);
+        s.ended_at = Some(s.started_at.clone());
+        match loss {
+            Loss::Term => {
+                // An ordinary note can reserve the same stream-wide message ID.
+                // The builder must retry instead of acknowledging a lost publish.
+                let key = ReceiptGeneration::Delivery(seq).message_id(&job.reply_to);
+                s.status = BuildStatus::Fail;
+                let mut ordinary = hgl_ai_proto::Note::new(
+                    linux.inbox.clone(),
+                    job.reply_to.clone(),
+                    hgl_ai_proto::Kind::Receipt,
+                    store::receipt_body(&s),
+                );
+                ordinary.repo = Some(job.repo.clone());
+                ordinary.head = Some(job.head.clone());
+                bus.send_with_id(&ordinary, &key).await.unwrap();
+                assert!(matches!(
+                    store::publish_job_receipt(worker, &linux.inbox, &job.reply_to, &s, &job, seq).await,
+                    Err(store::StoreError::Bus(hgl_ai_bus::BusError::Nats(why))) if why.contains("duplicate")
+                ));
+                delivery.term().await.unwrap();
+            }
+            Loss::Orphan => {
+                s.status = BuildStatus::Stopped;
+                s.reason = Some("owner restarted".into());
+                store::run_put(bus, &s).await.unwrap();
+            }
+            Loss::Diagnostic => {
+                let row = json!({"id":job.id, "delivery":seq});
+                bus.build_put("completion.loss.linux", row.to_string().as_bytes())
+                    .await
+                    .unwrap();
+            }
+            Loss::Moved | Loss::Expired | Loss::Displaced => {
+                if matches!(loss, Loss::Displaced) {
+                    s.status = BuildStatus::Fail;
+                    store::publish_job_receipt(worker, &linux.inbox, &job.reply_to, &s, &job, seq)
+                        .await
+                        .unwrap();
+                }
+                let movement = BuildMove {
+                    through: seq,
+                    from: Some(linux.label.clone()),
+                    to: (!matches!(loss, Loss::Expired)).then(|| "other".into()),
+                    job,
+                };
+                bus.state_put(
+                    &move_key(&movement.job.id),
+                    &serde_json::to_string(&movement).unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let error = bump().await.unwrap_err();
+        assert!(matches!(error, Error::Invalid(_)), "{error}");
+        if matches!(loss, Loss::Displaced) {
+            assert!(error.to_string().contains("displaced"), "{error}");
+        }
+        let row = bus.build_get("bump.tool").await.unwrap().unwrap();
+        let journal: Value = serde_json::from_slice(&row.value).unwrap();
+        assert!(journal["builds"].is_null());
+        assert_eq!(journal["tag_intent"], false);
+        if !matches!(loss, Loss::Term) {
+            delivery.ack().await.unwrap();
+        }
+    }
+}
+
 // The isolated hub carries real build requests and protected receipts.
 // Script only the two builders' work.
 async fn release_builds(
@@ -428,8 +529,11 @@ async fn release_builds(
         bus.builder_put(&builder).await.unwrap();
         builders.push(builder);
     }
+    Box::pin(lost_release_builds(bus, worker, &builders[0], &bump)).await;
+    let (_, tail) = bus.notes_tail().await.unwrap();
     let pending = async || {
         let error = bump().await.unwrap_err();
+        assert!(matches!(error, Error::LandingStopped(_)), "{error}");
         assert!(error.to_string().contains("waiting for"), "{error}");
         let entry = bus.build_get("bump.tool").await.unwrap().unwrap();
         let r: Value = serde_json::from_slice(&entry.value).unwrap();
@@ -439,7 +543,7 @@ async fn release_builds(
     let mut deliveries = Vec::new();
     for builder in &builders {
         let (notes, _) = bus
-            .read_page(std::slice::from_ref(&builder.inbox), 1, 10)
+            .read_page(std::slice::from_ref(&builder.inbox), tail + 1, 10)
             .await
             .unwrap();
         assert_eq!(notes.len(), 1);
@@ -482,7 +586,7 @@ async fn release_builds(
                 .is_some()
         );
         let (notes, _) = bus
-            .read_page(std::slice::from_ref(&builder.inbox), 1, 10)
+            .read_page(std::slice::from_ref(&builder.inbox), tail + 1, 10)
             .await
             .unwrap();
         assert_eq!(notes.len(), 1, "resume repeated a build request");
