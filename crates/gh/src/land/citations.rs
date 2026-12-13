@@ -37,6 +37,7 @@ pub struct AskCitations {
     pub ask: queue::LandAsk,
     pub builds: BuildsLine,
     pub ids: BTreeSet<String>,
+    pub builds_ids: BTreeSet<String>,
 }
 
 fn builds_line_value(line: &str) -> Option<&str> {
@@ -48,11 +49,15 @@ fn builds_line_value(line: &str) -> Option<&str> {
     trimmed[6..].trim_start().strip_prefix(':')
 }
 
-fn scan_citations(body: &str, strict: bool) -> Result<(BuildsLine, BTreeSet<String>)> {
+fn scan_citations(
+    body: &str,
+    strict: bool,
+) -> Result<(BuildsLine, BTreeSet<String>, BTreeSet<String>)> {
     static ID: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:[0-9]{8}-[0-9]{6}-[0-9a-f]{6}|[0-9a-f]{6})\b").unwrap()
     });
     let mut ids = BTreeSet::new();
+    let mut builds_ids = BTreeSet::new();
     let mut saw_ids = false;
     let mut saw_none = false;
     for line in body.lines() {
@@ -66,6 +71,7 @@ fn scan_citations(body: &str, strict: bool) -> Result<(BuildsLine, BTreeSet<Stri
                 ids.insert(id.to_owned());
             }
             if builds {
+                builds_ids.insert(id.to_owned());
                 line_has_ids = true;
             }
         }
@@ -94,7 +100,7 @@ fn scan_citations(body: &str, strict: bool) -> Result<(BuildsLine, BTreeSet<Stri
     } else {
         BuildsLine::Missing
     };
-    Ok((builds, ids))
+    Ok((builds, ids, builds_ids))
 }
 
 /// Short hashes in prose can be commits or note sequences. Only the
@@ -115,8 +121,13 @@ pub fn from_note(note: &Note, controller: &Seat) -> Result<Option<AskCitations>>
     }
     let ask = queue::ask(note, controller, &note.recipient)
         .ok_or_else(|| invalid("Land: expected REPO#PR head SHA matching the note target"))?;
-    let (builds, ids) = scan_citations(&ask.body, true)?;
-    Ok(Some(AskCitations { ask, builds, ids }))
+    let (builds, ids, builds_ids) = scan_citations(&ask.body, true)?;
+    Ok(Some(AskCitations {
+        ask,
+        builds,
+        ids,
+        builds_ids,
+    }))
 }
 
 /// Fast check before contacting the hub or forge: a repository whose gate
@@ -160,6 +171,7 @@ pub async fn verify_ask(
         parsed.ask.pr,
         &parsed.ask.head,
         &parsed.ids,
+        Some(&parsed.builds_ids),
         parsed.builds == BuildsLine::None,
         verdicts_needed,
     ))
@@ -290,7 +302,7 @@ pub async fn verify(
     ids: &BTreeSet<String>,
 ) -> Result<Verified> {
     Box::pin(verify_inner(
-        forge, s, bus, repo, pr, head, ids, false, None,
+        forge, s, bus, repo, pr, head, ids, None, false, None,
     ))
     .await
 }
@@ -304,6 +316,7 @@ async fn verify_inner(
     pr: u64,
     head: &str,
     ids: &BTreeSet<String>,
+    builds_ids: Option<&BTreeSet<String>>,
     builds_none: bool,
     gate_rules: Option<&crate::GateRules>,
 ) -> Result<Verified> {
@@ -341,8 +354,8 @@ async fn verify_inner(
     let mut builds = Vec::new();
     let mut errors = Vec::new();
     let mut confirmed = BTreeSet::new();
-    for id in ids {
-        let id = match resolve(id, &keys) {
+    for raw_id in ids {
+        let id = match resolve(raw_id, &keys) {
             Ok(full) => full,
             Err(e) => {
                 errors.push(e.to_string());
@@ -376,7 +389,9 @@ async fn verify_inner(
         } else {
             let verdicts = Box::pin(confirmed_verdicts(bus, run)).await?;
             if !verdicts.is_empty() {
-                confirmed.extend(verdicts);
+                if builds_ids.is_none_or(|cited| cited.contains(raw_id)) {
+                    confirmed.extend(verdicts);
+                }
                 builds.push(detail);
             } else if Box::pin(completion_confirms(bus, &record, entry.revision)).await? {
                 builds.push(detail);
@@ -456,6 +471,14 @@ mod tests {
             parsed.ids,
             BTreeSet::from([
                 ID.into(),
+                "654321".into(),
+                "02e064".into(),
+                "20261212-160000-1c9cff".into()
+            ])
+        );
+        assert_eq!(
+            parsed.builds_ids,
+            BTreeSet::from([
                 "654321".into(),
                 "02e064".into(),
                 "20261212-160000-1c9cff".into()

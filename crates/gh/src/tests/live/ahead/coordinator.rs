@@ -1012,6 +1012,24 @@ async fn land_citations_require_the_live_merge_tree_and_accept_a_projected_base(
     runs::verdict_put(bus, &other_job, &other_run, None)
         .await
         .unwrap();
+    // A full ID for the other platform in prose only (omitted from Builds:)
+    // is still verified, but does not satisfy the Builds: verdict coverage check.
+    assert!(
+        verify_ask(
+            &multi_fx,
+            bus,
+            8,
+            &t.b,
+            format!(
+                "Land: demo#8 head {}\nEvidence {}\nBuilds: {} {good}\n",
+                t.b, other_run.id, t.r.name
+            )
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains(&format!("missing gate verdict citations for: {other}"))
+    );
     assert!(
         verify_ask(
             &multi_fx,
