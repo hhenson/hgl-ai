@@ -1057,13 +1057,37 @@ impl<B: BusApi> Execution<'_, B> {
         let coord = Seat::new(&self.cfg.github.coord_seat)
             .ok()
             .filter(|coord| !coord.is_reserved() && *coord != controller_seat);
+        let mut repo_owners = std::collections::BTreeMap::new();
+        for repo in &self.cfg.github.repos {
+            repo_owners.insert(
+                hgl_ai_proto::repo_key(repo),
+                resolved_repo_owner(self.cfg, repo),
+            );
+        }
+        if let Some(f) = file.as_ref() {
+            repo_owners.insert(
+                hgl_ai_proto::repo_key(&f.repo),
+                resolved_repo_owner(self.cfg, &f.repo),
+            );
+        }
+        for (_, t) in &set_trees {
+            repo_owners.insert(
+                hgl_ai_proto::repo_key(&t.repo),
+                resolved_repo_owner(self.cfg, &t.repo),
+            );
+        }
+        let owner = file
+            .as_ref()
+            .map(|f| resolved_repo_owner(self.cfg, &f.repo))
+            .unwrap_or_else(|| self.cfg.github.owner.clone());
         let turn_send = crate::note_send::TurnContext {
             seat: name.clone(),
             task: file.clone(),
             set: set_trees.iter().map(|(_, t)| t.clone()).collect(),
             checkout: cwd.clone(),
             git: self.trees.git().clone(),
-            owner: self.cfg.github.owner.clone(),
+            owner,
+            repo_owners,
             family: r.family.to_string(),
             model: r.model.clone(),
             runtime: r.runtime.as_str().to_string(),
@@ -1597,6 +1621,7 @@ impl<B: BusApi> Execution<'_, B> {
         push_state: Result<crate::note_checks::PushState, String>,
     ) -> Option<String> {
         let recipient = self.ready_recipient(&f.repo, &turn_send.controller);
+        let repo_owner = resolved_repo_owner(self.cfg, &f.repo);
         let branch_label = f
             .branch
             .as_deref()
@@ -1606,7 +1631,7 @@ impl<B: BusApi> Execution<'_, B> {
             Ok(crate::note_checks::PushState::Pushed(head)) => head,
             Ok(crate::note_checks::PushState::NotPushed) => return None,
             Err(why) => {
-                let hints = collect_pr_hints(&f.repo, f.issue, &self.cfg.github.owner, notes, &[]);
+                let hints = collect_pr_hints(&f.repo, f.issue, &repo_owner, notes, &[]);
                 return Some(format!(
                     "Ready send unverified for {}#{} (branch {branch_label}, recipient {recipient}{}): {}",
                     f.repo,
@@ -1618,13 +1643,7 @@ impl<B: BusApi> Execution<'_, B> {
         };
         let branch = f.branch.clone().filter(|b| !b.is_empty())?;
         let confirmed_prs = turn_send.confirmed_ready_prs_for(&f.repo, &head);
-        let hints = collect_pr_hints(
-            &f.repo,
-            f.issue,
-            &self.cfg.github.owner,
-            notes,
-            &confirmed_prs,
-        );
+        let hints = collect_pr_hints(&f.repo, f.issue, &repo_owner, notes, &confirmed_prs);
         let hints_text = format_pr_hints(&f.repo, f.issue, &hints);
         // Recheck the current hold right before any forge call; skip forge under hold.
         match self.bus.state_get("hold").await {
@@ -1654,15 +1673,8 @@ impl<B: BusApi> Execution<'_, B> {
         let branch_for_lookup = branch.clone();
         let head_for_lookup = head.clone();
         let seat_name = name.as_str().to_string();
-        let hints_for_lookup = hints.clone();
         let found = tokio::task::spawn_blocking(move || {
-            lookup.posted_ready(
-                &repo,
-                &branch_for_lookup,
-                &head_for_lookup,
-                &seat_name,
-                &hints_for_lookup,
-            )
+            lookup.posted_ready(&repo, &branch_for_lookup, &head_for_lookup, &seat_name)
         })
         .await;
         let posted = match found {
@@ -1715,6 +1727,21 @@ impl<B: BusApi> Execution<'_, B> {
     fn retry_rule(&self, cause: RetryCause) -> Option<&hgl_ai_config::RetryRule> {
         self.opts.retry.iter().find(|rule| rule.cause == cause)
     }
+}
+
+/// The resolved forge owner for `repo`, matching `Settings::owner_for`: per-repository
+/// `[forge.repos.<repo>]` override, else that repository's `[forge.profiles.<id>]` owner
+/// (or `forge.default_profile`), else legacy `github.owner` (hgl-ai#1945).
+fn resolved_repo_owner(cfg: &Config, repo: &str) -> String {
+    if let Ok(resolved) = cfg.resolve_forge_repo(repo) {
+        return resolved.owner;
+    }
+    if let Some(forge) = &cfg.forge
+        && let Ok(resolved) = forge.resolve_repo(repo)
+    {
+        return resolved.owner;
+    }
+    cfg.github.owner.clone()
 }
 
 /// Bounded candidate PR hints for turn-end Ready verification, ordered from most specific
@@ -2475,5 +2502,41 @@ mod tests {
             collect_pr_hints("demo", 5, "o", &sendback, &[1950]),
             vec![1950, 1953, 1954]
         );
+    }
+
+    /// hgl-ai#1945: mixed-forge config resolves each repository's own forge owner rather
+    /// than falling back to global `github.owner`.
+    #[test]
+    fn resolved_repo_owner_prefers_repo_forge_profile_and_override() {
+        let mut cfg = Config::new("h");
+        cfg.github.owner = "global-owner".into();
+        cfg.github.repos = vec!["demo".into(), "alt".into()];
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(
+            "main".into(),
+            hgl_ai_config::ForgeProfile {
+                provider: hgl_ai_config::ForgeProvider::Forgejo,
+                owner: "profile-owner".into(),
+                web_base: "https://forge.example.test/forge".into(),
+                api_base: "https://forge.example.test/forge/api/v1".into(),
+                clone_url: "https://forge.example.test/forge/{owner}/{repo}.git".into(),
+            },
+        );
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            "demo".into(),
+            hgl_ai_config::ForgeRepoOverride {
+                profile: Some("main".into()),
+                owner: Some("actual-owner".into()),
+            },
+        );
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("main".into()),
+            profiles,
+            repos,
+            ..Default::default()
+        });
+        assert_eq!(resolved_repo_owner(&cfg, "demo"), "actual-owner");
+        assert_eq!(resolved_repo_owner(&cfg, "alt"), "profile-owner");
     }
 }

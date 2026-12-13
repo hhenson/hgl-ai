@@ -876,7 +876,6 @@ impl IssueTitle for GhTitle {
         branch: &str,
         head: &str,
         seat: &str,
-        pr_hints: &[u64],
     ) -> std::result::Result<Option<PostedReady>, String> {
         let authors = self
             .settings
@@ -884,10 +883,9 @@ impl IssueTitle for GhTitle {
             .map_err(Clone::clone)?
             .note_authors
             .clone();
-        let hints = pr_hints.to_vec();
         self.lookup(repo, async move |forge, owner| {
             Ok(
-                posted_ready(forge, owner, &authors, repo, branch, head, seat, &hints)
+                posted_ready(forge, owner, &authors, repo, branch, head, seat)
                     .await?
                     .map(|(pr, head)| PostedReady { pr, head }),
             )

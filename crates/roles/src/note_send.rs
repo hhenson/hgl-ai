@@ -39,8 +39,11 @@ pub struct TurnContext {
     /// and pushed branch the Ready check reads: `<task dir>/src`, or the inbox.
     pub checkout: PathBuf,
     pub git: Git,
-    /// Forge owner used to validate qualified `owner/repo#PR` references on Ready notes.
+    /// Fallback forge owner used when `repo_owners` has no entry for a note's stamped repo.
     pub owner: String,
+    /// Resolved forge owner per repository (`repo_key(repo) -> owner`), matching the forge
+    /// lookup's resolved owner in mixed-forge configs (hgl-ai#1945).
+    pub repo_owners: std::collections::BTreeMap<String, String>,
     pub family: String,
     pub model: String,
     pub runtime: String,
@@ -189,8 +192,12 @@ impl TurnContext {
         if hands_on(&note, &self.controller, self.coord.as_ref()) {
             self.handed_on.store(true, Ordering::Relaxed);
         }
+        let owner = note
+            .repo
+            .as_deref()
+            .map_or(self.owner.as_str(), |repo| self.owner_for(repo));
         if let Some(confirmed) =
-            confirmed_ready_from_note(&note, &self.owner, &self.controller, self.coord.as_ref())
+            confirmed_ready_from_note(&note, owner, &self.controller, self.coord.as_ref())
         {
             self.record_confirmed_ready(confirmed);
         }
@@ -206,6 +213,14 @@ impl TurnContext {
             model: self.model.clone(),
             runtime: self.runtime.clone(),
         })
+    }
+
+    fn owner_for(&self, repo: &str) -> &str {
+        let key = hgl_ai_proto::repo_key(repo);
+        self.repo_owners
+            .get(&key)
+            .map(String::as_str)
+            .unwrap_or(&self.owner)
     }
 
     fn record_confirmed_ready(&self, confirmed: ConfirmedReady) {
@@ -566,6 +581,7 @@ mod tests {
             checkout: f.seed.clone(),
             git: f.git.clone(),
             owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "gpt".into(),
             model: "gpt-6.2-sol".into(),
             runtime: "codex".into(),
@@ -694,6 +710,7 @@ mod tests {
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
             owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -742,6 +759,7 @@ mod tests {
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
             owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -784,6 +802,7 @@ mod tests {
             checkout: PathBuf::new(),
             git: Git::default(),
             owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "gpt".into(),
             model: "model".into(),
             runtime: "codex".into(),
@@ -825,6 +844,7 @@ mod tests {
             checkout: PathBuf::new(),
             git: Git::default(),
             owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "model".into(),
             runtime: "claude".into(),
@@ -865,6 +885,7 @@ mod tests {
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
             owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -944,6 +965,7 @@ mod tests {
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
             owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -996,6 +1018,7 @@ mod tests {
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
             owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -1109,6 +1132,7 @@ mod tests {
             checkout: tmp.path().to_path_buf(),
             git: Git::default(),
             owner: "o".into(),
+            repo_owners: std::collections::BTreeMap::new(),
             family: "claude".into(),
             model: "claude-opus-5-5".into(),
             runtime: "claude".into(),
@@ -1308,5 +1332,23 @@ mod tests {
         foreign_ready.body = "[codex] Ready: other#17\n".into();
         ctx_foreign.send(&f.bus, foreign_ready).await.unwrap();
         assert!(!ctx_foreign.has_confirmed_ready_for("demo", 1943, &head, &boss));
+
+        // 6. Mixed-forge config: per-repo resolved owner overrides global fallback owner.
+        let mut ctx_mixed = context(&f, Some(task_file(false, &f.branch, None, &head)));
+        ctx_mixed.owner = "global-owner".into();
+        ctx_mixed
+            .repo_owners
+            .insert("demo".into(), "actual-owner".into());
+        let mut global_ref = ready_draft();
+        global_ref.body = "[codex] Ready: global-owner/demo#1943\n".into();
+        ctx_mixed.send(&f.bus, global_ref).await.unwrap();
+        assert!(
+            !ctx_mixed.has_confirmed_ready_for("demo", 1943, &head, &boss),
+            "global owner must not qualify when repo resolved to actual-owner"
+        );
+        let mut actual_ref = ready_draft();
+        actual_ref.body = "[codex] Ready: actual-owner/demo#1943\n".into();
+        ctx_mixed.send(&f.bus, actual_ref).await.unwrap();
+        assert!(ctx_mixed.has_confirmed_ready_for("demo", 1943, &head, &boss));
     }
 }

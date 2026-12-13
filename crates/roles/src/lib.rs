@@ -58,16 +58,14 @@ pub trait IssueTitle {
     ) -> std::result::Result<Option<String>, String> {
         Ok(None)
     }
-    /// A standing fleet `Ready` comment on the open same-repository PR for `branch` at
-    /// `head`, signed by `seat` and naming that PR (hgl-ai#1945). Verifies candidate
-    /// `pr_hints` against the branch first and falls back to open-branch discovery.
+    /// A standing fleet `Ready` comment on the unique open same-repository PR for `branch`
+    /// at `head`, signed by `seat` and naming that PR (hgl-ai#1945).
     fn posted_ready(
         &self,
         _repo: &str,
         _branch: &str,
         _head: &str,
         _seat: &str,
-        _pr_hints: &[u64],
     ) -> std::result::Result<Option<PostedReady>, String> {
         Ok(None)
     }

@@ -1352,7 +1352,6 @@ async fn a_turn_that_posts_ready_on_pr_without_note_fails_naming_send() {
     #[derive(Clone, Debug)]
     struct ReadyQuery {
         head: String,
-        hints: Vec<u64>,
     }
     struct ReadyOnPr {
         reply: std::sync::Mutex<Result<Option<u64>, String>>,
@@ -1388,11 +1387,9 @@ async fn a_turn_that_posts_ready_on_pr_without_note_fails_naming_send() {
             _: &str,
             head: &str,
             _: &str,
-            pr_hints: &[u64],
         ) -> Result<Option<crate::PostedReady>, String> {
             self.asked.lock().unwrap().push(ReadyQuery {
                 head: head.to_string(),
-                hints: pr_hints.to_vec(),
             });
             match self.reply.lock().unwrap().clone()? {
                 Some(pr) => Ok(Some(crate::PostedReady {
@@ -1507,12 +1504,85 @@ read -r _reply <&3 || true'"#
             "matching {kind} to {to} must pass: {:?}",
             h.bus.failed_events()
         );
-        assert!(
-            asked.lock().unwrap()[0].hints.first() == Some(&1943),
-            "confirmed PR should be first O(1) hint: {:?}",
-            asked.lock().unwrap()
-        );
+        assert_eq!(asked.lock().unwrap().len(), 1);
         stop(tx, j).await;
+    }
+
+    // 2b. Mixed-forge config: repo's resolved forge owner overrides global `github.owner`
+    //     for confirmed Ready notes (`actual-owner/demo#1943` passes; `global-owner/demo#1943`
+    //     fails).
+    {
+        let configure_mixed = |cfg: &mut hgl_ai_config::Config| {
+            cfg.github.owner = "global-owner".into();
+            if !cfg.github.repos.iter().any(|r| r == "demo") {
+                cfg.github.repos.push("demo".into());
+            }
+            let mut profiles = std::collections::BTreeMap::new();
+            profiles.insert(
+                "alt".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Forgejo,
+                    owner: "actual-owner".into(),
+                    web_base: "https://forge.example.test/forge".into(),
+                    api_base: "https://forge.example.test/forge/api/v1".into(),
+                    clone_url: cfg.github.clone_url.clone(),
+                },
+            );
+            let mut repos = std::collections::BTreeMap::new();
+            repos.insert(
+                "demo".into(),
+                hgl_ai_config::ForgeRepoOverride {
+                    profile: Some("alt".into()),
+                    owner: None,
+                },
+            );
+            cfg.forge = Some(hgl_ai_config::Forge {
+                default_profile: Some("alt".into()),
+                profiles,
+                repos,
+                ..Default::default()
+            });
+        };
+        for (body, expect_pass) in [
+            ("[codex] Ready: actual-owner/demo#1943", true),
+            ("[codex] Ready: global-owner/demo#1943", false),
+        ] {
+            let mut h = harness();
+            configure_mixed(&mut h.cfg);
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+            let script = format!(
+                "echo done > work.txt && git add work.txt && git commit -q -m work && \
+                 git push -q origin HEAD && {} && cat '{}'",
+                send_via_endpoint("claude", "ready", body),
+                fixture("codex-ok.jsonl")
+            );
+            h.script("codex", &script);
+            let (tx, j) = h.start(&["w1"]);
+            let a = h.bus.push("w1", note(Kind::Assign, "w1", 1951, "Work"));
+            assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+            if expect_pass {
+                assert!(
+                    h.bus.failed_events().is_empty(),
+                    "resolved repo owner must confirm Ready: {:?}",
+                    h.bus.failed_events()
+                );
+            } else {
+                let whys = failed_why(&h.bus);
+                assert_eq!(
+                    whys.len(),
+                    1,
+                    "global owner must not confirm Ready: {whys:?}"
+                );
+                assert!(
+                    whys[0].contains("demo#1943")
+                        && whys[0].contains("missing or unconfirmed Ready note send to claude"),
+                    "{}",
+                    whys[0]
+                );
+            }
+            stop(tx, j).await;
+        }
     }
 
     // 3a. Detached build (`turn-pending`) + earlier Ready for head A cannot cover head B:
@@ -1737,7 +1807,10 @@ read -r _reply <&3 || true'"#
         assert!(h.bus.sent().iter().all(|n| n.kind != Kind::Ready));
         stop(tx, j).await;
     }
-    for err_msg in ["forge 503", "multiple open PRs on this branch at this head"] {
+    for err_msg in [
+        "forge 503",
+        "multiple open PRs on this branch at this head (demo#1943, demo#1944)",
+    ] {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         h.title = Arc::new(ReadyOnPr::err(err_msg, asked.clone()));
@@ -1762,6 +1835,37 @@ read -r _reply <&3 || true'"#
             whys[1]
         );
         assert!(h.bus.sent().iter().all(|n| n.kind != Kind::Ready));
+        stop(tx, j).await;
+    }
+
+    // 6b. Even when the turn sends a confirmed Ready for PR A (`demo#1943`), branch
+    //     ambiguity across two open PRs at the same `(branch, head)` still surfaces
+    //     "Ready send unverified" naming both PRs.
+    {
+        let mut h = harness();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ambig = "multiple open PRs on this branch at this head (demo#1943, demo#1944)";
+        h.title = Arc::new(ReadyOnPr::err(ambig, asked.clone()));
+        let script = format!(
+            "echo done > work.txt && git add work.txt && git commit -q -m work && \
+             git push -q origin HEAD && {} && cat '{}'",
+            send_via_endpoint("claude", "ready", "[codex] Ready: demo#1943"),
+            fixture("codex-ok.jsonl")
+        );
+        h.script("codex", &script);
+        let (tx, j) = h.start(&["w1"]);
+        let a = h.bus.push("w1", note(Kind::Assign, "w1", 1952, "Work"));
+        assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+        let pushed_head = asked.lock().unwrap()[0].head.clone();
+        let whys = failed_why(&h.bus);
+        assert_eq!(whys.len(), 1, "{whys:?}");
+        assert!(
+            whys[0].contains("Ready send unverified")
+                && whys[0].contains(ambig)
+                && whys[0].contains(&pushed_head),
+            "ambiguity must surface even with a confirmed Ready for PR A: {}",
+            whys[0]
+        );
         stop(tx, j).await;
     }
 }
