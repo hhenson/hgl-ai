@@ -1,6 +1,6 @@
 //! Real JetStream and the in-memory Forgejo transport. All periods are scripted.
 use super::*;
-use crate::coord::fleet_health::{BusHub, check_now};
+use crate::coord::fleet_health::{BusHub, KEY_FLEET_HEALTH, check_now};
 use crate::live_tests::{bus, hub};
 use crate::testutil::forgejo::Fixture;
 use hgl_ai_bus::scheduler::{BusSchedulerBackend, SchedulerEngine};
@@ -388,6 +388,78 @@ async fn nightly_recipe_drift_is_not_run_and_missed_ticks_need_no_batch() {
     assert_eq!(notes.len(), 6, "{notes:?}");
     assert!(notes[2..].iter().all(|n| n.contains("missing start")));
     assert_eq!(check(&b, &fx.s, DUE + 3 * DAY + 1).await, notes);
+}
+
+#[tokio::test]
+async fn adding_a_nightly_repo_skips_old_gaps_but_reports_its_first_missed_tick() {
+    let h = hub().unwrap();
+    let b = bus(&h).await;
+    let repo = "hgl-compiler";
+    let (mut fx, _, _) = setup_repos(&b, &[REPO, repo]).await;
+    fx.s.nightly_repos.clear();
+    fx.run(round(&b, &fx.s, DUE)).await.unwrap();
+    // The farm's queued jobs keep the original slot open. Enable the
+    // compiler at noon a day later, after another farm-only slot.
+    assert!(check(&b, &fx.s, DUE).await.is_empty());
+    fx.s.nightly_repos.insert(repo.into());
+    let noon = DUE + DAY + 10 * 3600;
+    let notes = check(&b, &fx.s, noon).await;
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes.iter().all(|n| n.contains(REPO)));
+
+    // No compiler dispatch or intervening check. Its first expected slot
+    // still goes overdue across a restart.
+    let restarted = bus(&h).await;
+    let notes = check(&restarted, &fx.s, DUE + 3 * DAY).await;
+    let compiler: Vec<_> = notes.iter().filter(|n| n.contains(repo)).collect();
+    assert_eq!(compiler.len(), 2, "{notes:?}");
+    for platform in PLATFORMS {
+        let slot = secs_to_stamp(DUE + 2 * DAY);
+        assert!(
+            compiler
+                .iter()
+                .any(|n| n.contains(&format!("{slot} {platform}: missing start")))
+        );
+    }
+    assert_eq!(check(&restarted, &fx.s, DUE + 3 * DAY + 1).await, notes);
+}
+
+#[tokio::test]
+async fn upgrading_preserves_announced_and_pending_farm_alerts() {
+    let h = hub().unwrap();
+    let b = bus(&h).await;
+    let (fx, _, _) = setup(&b).await;
+    fx.run(round(&b, &fx.s, DUE)).await.unwrap();
+    let (mut batch, revision) = Batch::load(&b, REPO, DUE).await.unwrap().unwrap();
+    for request in &mut batch.requests {
+        request.status = BuildStatus::Fail;
+    }
+    batch.save(&b, revision).await.unwrap();
+    let old = serde_json::json!({
+        "next": 2, "active": {
+            format!("nightly:{DUE}:linux:failed"): {
+                "note_id": "sent", "since": secs_to_stamp(DUE), "notified": true
+            },
+            format!("nightly:{DUE}:macos:failed"): {
+                "note_id": "pending", "since": secs_to_stamp(DUE), "notified": false
+            }
+        }
+    });
+    b.state_put(KEY_FLEET_HEALTH, &old.to_string())
+        .await
+        .unwrap();
+    let notes = check(&b, &fx.s, DUE + 1).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("macos: failed"));
+    let state = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+    let ledger: serde_json::Value = serde_json::from_str(&state.value).unwrap();
+    assert_eq!(ledger["next"], 2);
+    for (platform, id) in [("linux", "sent"), ("macos", "pending")] {
+        let fault = &ledger["active"][format!("nightly:{REPO}:{DUE}:{platform}:failed")];
+        assert_eq!(fault["note_id"], id);
+        assert_eq!(fault["notified"], true);
+    }
+    assert_eq!(check(&b, &fx.s, DUE + 2).await, notes);
 }
 
 #[tokio::test]

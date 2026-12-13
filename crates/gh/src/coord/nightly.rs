@@ -1,13 +1,14 @@
 //! Each repository in a scheduled slot owns one immutable pair of jobs. Commit the pair before
 //! dispatch, then checkpoint each publish and each observed builder result.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hgl_ai_build::{
     fleet_health::{Finding, NightlyProblem},
     request, store,
 };
-use hgl_ai_bus::{Bus, TickClock, TickSource, TickSubscriber};
+use hgl_ai_bus::{Bus, TickClock, TickSource, TickSubscriber, UtcClock};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, EXPLICIT_BUILD_VERSION, Platform, ReceiptCheck, Summary,
     Trigger, builder_inbox, new_build_id, reply_seat,
@@ -35,6 +36,29 @@ fn repositories(s: &Settings) -> impl Iterator<Item = &str> {
                 .filter(|r| *r != REPO),
         )
         .filter(|repo| s.repos.iter().any(|r| r.eq_ignore_ascii_case(repo)))
+}
+
+/// The original farm schedule dates from registration. Extra repositories
+/// can join later, even while an old farm job holds the health cursor back.
+async fn activations(bus: &Bus, s: &Settings, now: i64) -> Result<BTreeMap<String, i64>> {
+    const KEY: &str = "nightly.active";
+    let (previous, revision) = match bus.build_get(KEY).await? {
+        Some(entry) => (
+            serde_json::from_slice::<BTreeMap<String, i64>>(&entry.value)
+                .map_err(|_| invalid("invalid nightly activations"))?,
+            entry.revision,
+        ),
+        None => (BTreeMap::new(), 0),
+    };
+    let active = repositories(s)
+        .filter(|repo| *repo != REPO)
+        .map(|repo| (repo.to_owned(), previous.get(repo).copied().unwrap_or(now)))
+        .collect();
+    if active != previous {
+        let bytes = serde_json::to_vec(&active).expect("nightly activations encode");
+        bus.build_update_revision(KEY, &bytes, revision).await?;
+    }
+    Ok(active)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +361,8 @@ impl Request {
 }
 
 pub(super) async fn watch_ticks(bus: &Bus, s: &Settings) -> Result<()> {
+    // Record membership before waiting, even if the first tick never arrives.
+    activations(bus, s, UtcClock.now_secs()).await?;
     if repositories(s).next().is_none() {
         std::future::pending::<()>().await;
     }
@@ -468,6 +494,7 @@ pub(super) async fn health(
     through: i64,
     out: &mut Vec<Finding>,
 ) -> Result<i64> {
+    let active = activations(bus, s, now).await?;
     if repositories(s).next().is_none() {
         return Ok(through);
     }
@@ -489,7 +516,8 @@ pub(super) async fn health(
     {
         cursor = due;
         for repo in repositories(s) {
-            pending |= check_repo(bus, s, repo, due, now, out).await?;
+            let expected = active.get(repo).is_none_or(|since| due >= *since);
+            pending |= check_repo(bus, s, repo, due, now, expected, out).await?;
         }
         if !pending && now - due >= DAY {
             retire = due;
@@ -504,10 +532,16 @@ async fn check_repo(
     repo: &str,
     due: i64,
     now: i64,
+    expected: bool,
     out: &mut Vec<Finding>,
 ) -> Result<bool> {
     let mut pending = false;
     let mut saved = Batch::load(bus, repo, due).await?;
+    // An actual reservation remains evidence even across a disable/re-enable
+    // or a manual retry of the previous period.
+    if !expected && saved.is_none() {
+        return Ok(false);
+    }
     if let Some((batch, rev)) = &mut saved {
         // Dispatch may have stopped after the reservation, even beyond
         // the tick's freshness window. Resume only already reserved jobs.

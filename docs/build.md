@@ -1383,8 +1383,10 @@ revision, build ID, delivery sequence, start and outcome. A recipe mismatch
 or unavailable lane records `not-run`. Nightly and release jobs require a protected
 builder receipt or authenticated recovery for the delivery. They take no notify seat.
 
-Each fleet-health tick checks the schedule from registration, including
-periods with no tick. For each repository, platform and period the controller gets one
+Fleet health checks the farm from schedule registration. For additional
+repositories the coordinator records activation times in `HGL_BUILD/nightly.active`.
+Absent runs count from activation, including periods with no tick. Existing
+reservations remain visible across reactivation. For each repository, platform and period the controller gets one
 alert after 24 hours without a start or result. A failure or `not-run` gets
 its own alert, even if the run was already reported missing.
 Send missing runs and builder faults to the operator. For test failures
