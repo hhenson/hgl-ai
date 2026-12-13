@@ -2722,6 +2722,7 @@ fn faulty_trees(e: &Env) -> (Trees, PathBuf) {
         Git {
             program: wrapper,
             env,
+            script: None,
         },
     );
     (trees, marker)

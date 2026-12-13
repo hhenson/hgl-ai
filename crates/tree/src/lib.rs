@@ -2083,3 +2083,6 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod scripted;

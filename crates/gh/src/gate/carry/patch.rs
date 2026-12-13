@@ -1,9 +1,11 @@
 //! ROLE-11 trial E. A review-only fallback. No documentation or generated-file
 //! resolution is allowed anywhere between the receipt and this head.
 
-use super::{BTreeMap, BTreeSet, Path, Proof, Verdict, changed_paths, output, success};
+use super::{
+    BTreeMap, BTreeSet, HistoryRead, Path, Proof, Verdict, changed_paths, output, success,
+};
 use crate::gate::{VerdictResult, VerdictState};
-use crate::train::history::{Prediction, merge_tree};
+use crate::train::history::Prediction;
 use hgl_ai_proto::build::{VerdictValue, VerdictWord};
 
 #[derive(Debug, Clone)]
@@ -57,7 +59,7 @@ pub(crate) fn latest_verdicts<'a>(
     latest
 }
 
-async fn patch_id(git: &Path, from: &str, to: &str) -> Proof<String> {
+async fn patch_id(git: &(impl HistoryRead + ?Sized), from: &str, to: &str) -> Proof<String> {
     let diff = output(
         git,
         &[
@@ -76,15 +78,13 @@ async fn patch_id(git: &Path, from: &str, to: &str) -> Proof<String> {
         ],
     )
     .await?;
-    crate::forge::git::patch_id(git, &diff)
-        .await
-        .map_err(|e| e.to_string())
+    git.patch_id(&diff).await
 }
 
 /// Compare the full change before and after a merge, including a prospective
 /// landing on a main newer than the PR's last update.
 async fn preserves_patch(
-    git: &Path,
+    git: &(impl HistoryRead + ?Sized),
     parent: &str,
     merged: &str,
     tree: &str,
@@ -116,6 +116,16 @@ pub(crate) async fn same_patch(
     global: &[String],
     verdicts: &BTreeMap<&str, Verdict>,
 ) -> Proof<Option<SamePatch>> {
+    same_patch_in(git, head, main, global, verdicts).await
+}
+
+pub(super) async fn same_patch_in(
+    git: &(impl HistoryRead + ?Sized),
+    head: &str,
+    main: &str,
+    global: &[String],
+    verdicts: &BTreeMap<&str, Verdict>,
+) -> Proof<Option<SamePatch>> {
     for sha in [head, main] {
         hgl_ai_proto::check_head(sha).map_err(|_| "invalid commit ID".to_string())?;
     }
@@ -136,7 +146,8 @@ pub(crate) async fn same_patch(
             return Ok(None);
         };
         if merged != main {
-            let ancestor = super::run(git, &["merge-base", "--is-ancestor", merged, main], None)
+            let ancestor = git
+                .read(&["merge-base", "--is-ancestor", merged, main], None)
                 .await
                 .map_err(|e| e.to_string())?;
             if !ancestor.status.success() {
@@ -144,7 +155,8 @@ pub(crate) async fn same_patch(
             }
         }
         includes_main |= merged == main;
-        if merge_tree(git, parent, merged)
+        if git
+            .merge_tree(parent, merged)
             .await
             .map_err(|e| e.to_string())?
             != Prediction::Clean(tree.into())
@@ -165,7 +177,8 @@ pub(crate) async fn same_patch(
         return Ok(None);
     }
     // Same direction and attribute source as the builder, even if main advanced.
-    let Prediction::Clean(tree) = merge_tree(git, main, head)
+    let Prediction::Clean(tree) = git
+        .merge_tree(main, head)
         .await
         .map_err(|e| e.to_string())?
     else {

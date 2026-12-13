@@ -1833,3 +1833,55 @@ fn recovery_keeps_the_journal_until_ancestry_and_the_pin_succeed() {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn locked_head_keeps_the_journal_and_only_the_matching_merge_is_finished() {
+    let f = crate::scripted::fixture();
+    let src = f.dir.join("src");
+    let git = src.join(".git");
+    let head = "b".repeat(40);
+    let merged = "c".repeat(40);
+    let j = Journal {
+        commit: head.clone(),
+        parent: f.file.start.clone(),
+        merged: vec![merged.clone()],
+        index: None,
+    };
+    let mut rec = WorkRecord {
+        committing: Some(j.clone()),
+        ..Default::default()
+    };
+    std::fs::write(git.join("index.lock"), "busy").unwrap();
+    assert!(CheckoutLocks::take(&git).unwrap().is_none());
+    std::fs::remove_file(git.join("index.lock")).unwrap();
+    let mut locks = CheckoutLocks::take(&git).unwrap().unwrap();
+    std::fs::write(git.join("HEAD.lock"), "busy").unwrap();
+    f.script
+        .expect(&[("rev-parse --verify refs/heads/topic", 0, &head)]);
+    let rules = Rules::new(&hgl_ai_config::Config::new("test")).unwrap();
+    assert!(
+        f.trees
+            .finish_journal(
+                &f.dir, &src, &git, "topic", &j, &mut rec, &mut locks, &rules
+            )
+            .is_err()
+    );
+    assert_eq!(rec.committing.as_ref(), Some(&j));
+    let staged = git.join("prepared");
+    std::fs::write(&staged, "new index").unwrap();
+    for (other, unmerged) in [(true, false), (false, true), (false, false)] {
+        std::fs::write(git.join("MERGE_HEAD"), if other { &head } else { &merged }).unwrap();
+        f.script
+            .expect(&[("ls-files -u -z", 0, if unmerged { "conflict" } else { "" })]);
+        f.trees
+            .finish_moved(&src, &git, &j, Some(&staged), &locks, Until::Push)
+            .unwrap();
+        assert_eq!(git.join("MERGE_HEAD").exists(), other || unmerged);
+        assert_eq!(git.join("index").exists(), !other && !unmerged);
+    }
+    assert_eq!(
+        std::fs::read_to_string(git.join("index")).unwrap(),
+        "new index"
+    );
+    f.script.done();
+}
