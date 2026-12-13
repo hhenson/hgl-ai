@@ -145,6 +145,13 @@ pub struct DeregisterOwed {
     pub tries: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DeregisterKey {
+    pub key: String,
+    pub generation: Option<(String, Option<u64>)>,
+    pub fallback_end: Option<u64>,
+}
+
 impl DeregisterOwed {
     pub fn task(&self) -> TaskKey {
         TaskKey {
@@ -153,14 +160,23 @@ impl DeregisterOwed {
         }
     }
 
-    pub fn same_generation(&self, other: &Self) -> bool {
-        match (&self.record, &other.record) {
-            (Some(a), Some(b)) => {
-                (&self.key, &a.created_at, a.seq) == (&other.key, &b.created_at, b.seq)
-            }
-            (None, None) => (&self.key, self.end) == (&other.key, other.end),
-            _ => false,
+    pub fn generation_key(&self) -> DeregisterKey {
+        match &self.record {
+            Some(r) => DeregisterKey {
+                key: self.key.clone(),
+                generation: Some((r.created_at.clone(), r.seq)),
+                fallback_end: None,
+            },
+            None => DeregisterKey {
+                key: self.key.clone(),
+                generation: None,
+                fallback_end: Some(self.end),
+            },
         }
+    }
+
+    pub fn same_generation(&self, other: &Self) -> bool {
+        self.generation_key() == other.generation_key()
     }
 }
 
@@ -184,12 +200,9 @@ impl DeregisterQueue {
         self.owed.clone()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.owed.is_empty()
-    }
-
     /// Persist a tree generation's deregistration intent before local deletion begins.
-    /// Returns `true` if newly staged (not already present).
+    /// Returns `Ok(true)` if newly staged, `Ok(false)` if already present, or `Err` if
+    /// writing the journal failed (leaving in-memory state unchanged).
     pub fn stage(
         &mut self,
         task: &TaskKey,
@@ -197,7 +210,7 @@ impl DeregisterQueue {
         end: u64,
         key: String,
         record: Option<TreeRecord>,
-    ) -> bool {
+    ) -> std::io::Result<bool> {
         let entry = DeregisterOwed {
             repo: task.repo.clone(),
             issue: task.issue,
@@ -210,11 +223,42 @@ impl DeregisterQueue {
             tries: 0,
         };
         if self.owed.iter().any(|o| o.same_generation(&entry)) {
-            return false;
+            return Ok(false);
         }
         self.owed.push(entry);
-        save_logged(self.path.as_deref(), &self.owed, "the deregistrations owed");
-        true
+        if let Some(path) = self.path.as_deref()
+            && let Err(e) = save_json(path, &self.owed)
+        {
+            self.owed.pop();
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Record a post-removal deregistration whose intent could not be staged earlier (e.g.
+    /// fallback after directory removal already succeeded).
+    pub fn record_after_remove(
+        &mut self,
+        task: &TaskKey,
+        review: bool,
+        end: u64,
+        key: String,
+        record: Option<TreeRecord>,
+    ) {
+        if let Err(e) = self.stage(task, review, end, key.clone(), record.clone()) {
+            tracing::warn!("saving the deregistrations owed: {e}");
+            self.owed.push(DeregisterOwed {
+                repo: task.repo.clone(),
+                issue: task.issue,
+                review,
+                end,
+                key,
+                record,
+                deferred: false,
+                error: None,
+                tries: 0,
+            });
+        }
     }
 
     /// Remove a staged entry when local removal failed and kept the tree on disk.
@@ -368,10 +412,16 @@ mod tests {
             sequence_start: None,
         };
         let mut q = DeregisterQueue::load(p.clone());
-        assert!(q.stage(&t, false, 2, "build-1.w1.demo-7".into(), Some(rec("t1", 1))));
+        assert!(
+            q.stage(&t, false, 2, "build-1.w1.demo-7".into(), Some(rec("t1", 1)))
+                .unwrap()
+        );
         let a = q.list()[0].clone();
         q.defer(&a, "registry lock busy");
-        assert!(q.stage(&t, false, 5, "build-1.w1.demo-7".into(), Some(rec("t2", 3))));
+        assert!(
+            q.stage(&t, false, 5, "build-1.w1.demo-7".into(), Some(rec("t2", 3)))
+                .unwrap()
+        );
         let b = q.list()[1].clone();
         q.defer(&b, "registry lock busy");
         let reloaded = DeregisterQueue::load(p.clone());
@@ -381,6 +431,24 @@ mod tests {
         assert_eq!(q.list().len(), 1);
         assert_eq!(q.list()[0].record.as_ref().unwrap().seq, Some(1));
         q.settle(&a);
-        assert!(DeregisterQueue::load(p).is_empty());
+        assert!(DeregisterQueue::load(p).list().is_empty());
+    }
+
+    #[test]
+    fn stage_write_error_keeps_queue_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("cleanup/w1.deregister.json");
+        let tmp_blocker = p.with_extension("json.tmp");
+        std::fs::create_dir_all(&tmp_blocker).unwrap();
+        let t = TaskKey {
+            repo: "demo".into(),
+            issue: 9,
+        };
+        let mut q = DeregisterQueue::load(p.clone());
+        let err = q
+            .stage(&t, false, 2, "build-1.w1.demo-9".into(), None)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+        assert!(q.list().is_empty());
     }
 }

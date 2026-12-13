@@ -478,7 +478,7 @@ async fn same_tree_closed_defers_deregistration_while_report_holds_registry_lock
         .expect("cleanup receipt");
     assert!(
         receipt.body.contains("registry deregistration deferred")
-            && receipt.body.contains("releases or within"),
+            && receipt.body.contains("retried when the lock releases"),
         "{}",
         receipt.body
     );
@@ -508,7 +508,9 @@ async fn same_tree_closed_defers_deregistration_while_report_holds_registry_lock
             !h.bus.trees().contains_key(key)
                 && !h
                     .bus
-                    .sent_containing("deregistered build-1.w1.demo-42")
+                    .sent_containing(
+                        "settled deregistration of removed generation for build-1.w1.demo-42",
+                    )
                     .is_empty()
         })
         .await;
@@ -588,7 +590,9 @@ async fn owed_cleanup_defers_deregistration_and_preserves_newer_generation() {
     h.bus
         .wait_until(|| {
             !h.bus
-                .sent_containing("deregistered build-1.w1.demo-43")
+                .sent_containing(
+                    "settled deregistration of removed generation for build-1.w1.demo-43",
+                )
                 .is_empty()
         })
         .await;
@@ -606,8 +610,9 @@ async fn owed_cleanup_defers_deregistration_and_preserves_newer_generation() {
     assert_eq!(std::fs::read_to_string(dereg).unwrap().trim(), "[]");
 }
 
-/// hgl-ai#1887 (r22 P2): a bus failure after acquiring the registry mutex does not wake its
-/// own retry when the guard drops; it retries only on the hub/cleanup backoff.
+/// hgl-ai#1887 (r22 P2): a bus failure after acquiring the registry mutex keeps its backoff
+/// deadline even when a different contended key's lock releases early.
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn bus_error_during_deregistration_stays_on_backoff() {
     let mut h = harness();
@@ -620,35 +625,85 @@ async fn bus_error_during_deregistration_stays_on_backoff() {
         let bridge = bridge.clone();
         tokio::spawn(async move { bridge.run(&[seat("w1")], rx).await })
     };
-    let a = h.bus.push(
+    let a1 = h.bus.push(
         "w1",
         note(Kind::Assign, "w1", 44, "[claude] Assign: demo#44 Bus"),
     );
-    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
+    h.bus.wait_until(|| h.bus.events(a1) == [Ev::Ack]).await;
+    let a2 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 47, "[claude] Assign: demo#47 Other"),
+    );
+    h.bus.wait_until(|| h.bus.events(a2) == [Ev::Ack]).await;
     h.bus
-        .wait_until(|| !h.bus.sent_containing("work_root uses").is_empty())
+        .wait_until(|| h.bus.sent_containing("work_root uses").len() == 2)
         .await;
 
-    let key = "build-1.w1.demo-44";
+    let key_a = "build-1.w1.demo-44";
+    let key_b = "build-1.w1.demo-47";
+
+    // Hold B's registry lock while report runs on it.
+    let trees = trees_of(&h.cfg, h.git.clone());
+    let held_b = FileLock::registry(trees.layout().root(), key_b)
+        .await
+        .unwrap();
+    let reporting = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { hgl_ai_bridge::testing::report(&bridge).await })
+    };
+    hgl_ai_bridge::testing::wait_registry_lock(&bridge, key_b).await;
+
+    // A hits a transient bus failure on deregistration: it must keep a 10s backoff.
     h.bus.fail_tree_dels(1);
     let retries_before = hgl_ai_bridge::testing::cleanup_retries(&bridge);
-    let c = h.bus.push(
+    let c_a = h.bus.push(
         "w1",
         note(Kind::Closed, "w1", 44, "[claude] Closed: demo#44"),
     );
-    h.bus.wait_until(|| h.bus.events(c) == [Ev::Ack]).await;
+    h.bus.wait_until(|| h.bus.events(c_a) == [Ev::Ack]).await;
     assert_eq!(h.bus.tree_del_attempts(), 1);
     assert_eq!(
         hgl_ai_bridge::testing::cleanup_retries(&bridge),
         retries_before,
         "guard drop after bus error must not wake retry immediately"
     );
-    assert!(h.bus.trees().contains_key(key));
+    assert!(h.bus.trees().contains_key(key_a));
 
-    // Only one retry occurs after the backoff elapses, settling the tree cleanly.
+    // Close B while report holds B's mutex, then release B before A's backoff expires.
+    let c_b = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 47, "[claude] Closed: demo#47"),
+    );
+    h.bus.wait_until(|| h.bus.events(c_b) == [Ev::Ack]).await;
+    drop(held_b);
+    reporting.await.unwrap();
     hgl_ai_bridge::testing::wait_cleanup_retries(&bridge, retries_before + 1).await;
-    h.bus.wait_until(|| !h.bus.trees().contains_key(key)).await;
-    assert_eq!(h.bus.tree_del_attempts(), 2);
+    h.bus
+        .wait_until(|| !h.bus.trees().contains_key(key_b))
+        .await;
+
+    // Releasing B woke only B; A stayed on its hub_retry backoff even nearly 10s later.
+    assert!(h.bus.trees().contains_key(key_a));
+    assert_eq!(
+        h.bus.tree_del_attempts(),
+        2,
+        "releasing key B must not trigger an extra delete attempt for key A"
+    );
+    tokio::time::advance(h.opts.hub_retry - Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(h.bus.trees().contains_key(key_a));
+    assert_eq!(
+        h.bus.tree_del_attempts(),
+        2,
+        "A must stay on backoff until hub_retry elapses"
+    );
+
+    // Wait for A's backoff deadline; A retries and clears once hub_retry elapses.
+    hgl_ai_bridge::testing::wait_cleanup_retries(&bridge, retries_before + 2).await;
+    h.bus
+        .wait_until(|| !h.bus.trees().contains_key(key_a))
+        .await;
+    assert_eq!(h.bus.tree_del_attempts(), 3);
 
     tx.send(RunState::Shutdown).unwrap();
     j.await.unwrap().unwrap();
@@ -795,4 +850,73 @@ async fn staged_deregistration_recovers_after_stop_between_delete_and_ack() {
     tx.send(RunState::Shutdown).unwrap();
     j.await.unwrap().unwrap();
     assert_eq!(std::fs::read_to_string(dereg_path).unwrap().trim(), "[]");
+}
+
+/// hgl-ai#1887 (r22 round 2 P2): if persisting `w1.deregister.json` fails before local
+/// removal, cleanup propagates the write error, keeps the tree on disk, and completes once
+/// the journal becomes writable.
+#[tokio::test(start_paused = true)]
+async fn failed_deregister_journal_write_keeps_tree_until_writable() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(200);
+    h.opts.cleanup_retry = Duration::from_millis(200);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let (tx, rx) = watch::channel(RunState::Serving);
+    let j = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.run(&[seat("w1")], rx).await })
+    };
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 48, "[claude] Assign: demo#48 Journal"),
+    );
+    h.bus.wait_until(|| h.bus.events(a) == [Ev::Ack]).await;
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("work_root uses").is_empty())
+        .await;
+
+    let key = "build-1.w1.demo-48";
+    let dir = h.work().join("w1/demo-48");
+    assert!(dir.exists());
+    assert!(h.bus.trees().contains_key(key));
+
+    // Block saving `w1.deregister.json.tmp` while leaving `cleanup/w1.json` writable.
+    let dereg_tmp = h.root.join("data/bridge/cleanup/w1.deregister.json.tmp");
+    std::fs::create_dir_all(&dereg_tmp).unwrap();
+    let retries_before = hgl_ai_bridge::testing::cleanup_retries(&bridge);
+
+    let c = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 48, "[claude] Closed: demo#48"),
+    );
+    h.bus.wait_until(|| h.bus.events(c) == [Ev::Ack]).await;
+    assert!(dir.exists(), "tree must stay on disk when staging fails");
+    assert!(
+        h.bus.trees().contains_key(key),
+        "registry entry must remain while tree is kept"
+    );
+    assert!(
+        !h.bus
+            .sent_containing("saving deregistration intent")
+            .is_empty()
+    );
+
+    // Wait for at least one failed retry pass while blocked, confirming the tree is still kept.
+    hgl_ai_bridge::testing::wait_cleanup_retries(&bridge, retries_before + 1).await;
+    assert!(dir.exists());
+    assert!(h.bus.trees().contains_key(key));
+
+    // Clear the blocker and let retry_cleanup persist intent, delete the tree, and deregister.
+    std::fs::remove_dir(&dereg_tmp).unwrap();
+    h.bus
+        .wait_until(|| !dir.exists() && !h.bus.trees().contains_key(key))
+        .await;
+
+    tx.send(RunState::Shutdown).unwrap();
+    j.await.unwrap().unwrap();
+    let owed = h.root.join("data/bridge/cleanup/w1.json");
+    let dereg = h.root.join("data/bridge/cleanup/w1.deregister.json");
+    assert_eq!(std::fs::read_to_string(owed).unwrap().trim(), "[]");
+    assert_eq!(std::fs::read_to_string(dereg).unwrap().trim(), "[]");
 }

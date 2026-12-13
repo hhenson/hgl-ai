@@ -916,55 +916,61 @@ impl<B: BusApi> Bridge<B> {
                 Absent,
                 Failed(String),
             }
-            let staged = self.stage_deregister(seat, &task, review, end);
-            let (s, t) = (seat.name().clone(), task.clone());
-            let step = match self.roles.remove(s, t, review).await {
-                Ok(Ok(Some(rm))) => {
-                    if let Some(msg) = self
-                        .deregister_removed(seat, st, &task, review, end, &rm)
-                        .await
-                    {
-                        deferred_deregister.push(msg);
+            let step = match self.stage_deregister(seat, &task, review, end) {
+                Ok(staged) => {
+                    let (s, t) = (seat.name().clone(), task.clone());
+                    match self.roles.remove(s, t, review).await {
+                        Ok(Ok(Some(rm))) => {
+                            if let Some(msg) = self
+                                .deregister_removed(seat, st, &task, review, end, &rm)
+                                .await
+                            {
+                                deferred_deregister.push(msg);
+                            }
+                            removed.push(rm);
+                            RemoveStep::Removed
+                        }
+                        Ok(Ok(None)) => {
+                            if let Some((key, record, newly_staged)) = staged
+                                && let Some(msg) = self
+                                    .deregister_staged_absent(
+                                        seat,
+                                        st,
+                                        &task,
+                                        review,
+                                        end,
+                                        &key,
+                                        record.as_ref(),
+                                        newly_staged,
+                                    )
+                                    .await
+                            {
+                                deferred_deregister.push(msg);
+                            }
+                            RemoveStep::Absent
+                        }
+                        Ok(Err(e)) => {
+                            if let Some((key, record, true)) = staged {
+                                lock(&seat.deregister).unstage(&key, record.as_ref(), end);
+                            }
+                            RemoveStep::Failed(e.to_string())
+                        }
+                        Err(e) => {
+                            if let Some((key, record, true)) = staged {
+                                lock(&seat.deregister).unstage(&key, record.as_ref(), end);
+                            }
+                            RemoveStep::Failed(format!("removal panicked: {e}"))
+                        }
                     }
-                    removed.push(rm);
-                    RemoveStep::Removed
                 }
-                Ok(Ok(None)) => {
-                    if let Some((key, record, newly_staged)) = staged
-                        && let Some(msg) = self
-                            .deregister_staged_absent(
-                                seat,
-                                st,
-                                &task,
-                                review,
-                                end,
-                                &key,
-                                record.as_ref(),
-                                newly_staged,
-                            )
-                            .await
-                    {
-                        deferred_deregister.push(msg);
-                    }
-                    RemoveStep::Absent
-                }
-                Ok(Err(e)) => {
-                    if let Some((key, record, true)) = staged {
-                        lock(&seat.deregister).unstage(&key, record.as_ref(), end);
-                    }
-                    RemoveStep::Failed(e.to_string())
-                }
-                Err(e) => {
-                    if let Some((key, record, true)) = staged {
-                        lock(&seat.deregister).unstage(&key, record.as_ref(), end);
-                    }
-                    RemoveStep::Failed(format!("removal panicked: {e}"))
-                }
+                Err(e) => RemoveStep::Failed(format!("saving deregistration intent: {e}")),
             };
             match step {
                 // Owed apart from the end, which stands: tried again until it works.
                 RemoveStep::Failed(e) => {
                     lock(&seat.cleanup).owe_scoped(&task, review, end, &e, expected.as_deref());
+                    let at = Instant::now() + self.opts.cleanup_retry;
+                    st.cleanup_due = Some(st.cleanup_due.map_or(at, |cur| cur.min(at)));
                     errors.push(format!(
                         "{e} (the removal is tried again every {:?} until it works)",
                         self.opts.cleanup_retry
@@ -972,12 +978,18 @@ impl<B: BusApi> Bridge<B> {
                 }
                 RemoveStep::Removed => {
                     lock(&seat.cleanup).settle(&task, review);
+                    if lock(&seat.cleanup).is_empty() {
+                        st.cleanup_due = None;
+                    }
                     if !review {
                         self.retire_assignment(seat, st, &task, end).await;
                     }
                 }
                 RemoveStep::Absent => {
                     lock(&seat.cleanup).settle(&task, review);
+                    if lock(&seat.cleanup).is_empty() {
+                        st.cleanup_due = None;
+                    }
                     if !review {
                         self.retire_assignment(seat, st, &task, end).await;
                     }
@@ -1062,11 +1074,14 @@ impl<B: BusApi> Bridge<B> {
         task: &TaskKey,
         review: bool,
         end: u64,
-    ) -> Option<(String, Option<hgl_ai_proto::TreeRecord>, bool)> {
-        let dir = self
+    ) -> std::io::Result<Option<(String, Option<hgl_ai_proto::TreeRecord>, bool)>> {
+        let Some(dir) = self
             .roles
             .task_dir(seat.name(), task, review)
-            .filter(|p| p.exists())?;
+            .filter(|p| p.exists())
+        else {
+            return Ok(None);
+        };
         let key = hgl_ai_proto::tree_key(&self.cfg.host, seat.name(), task, review);
         let record = self
             .roles
@@ -1077,8 +1092,8 @@ impl<B: BusApi> Bridge<B> {
             .map(|f| self.roles.tree_record(&dir, &f))
             .filter(|r| r.key() == key);
         let newly_staged =
-            lock(&seat.deregister).stage(task, review, end, key.clone(), record.clone());
-        Some((key, record, newly_staged))
+            lock(&seat.deregister).stage(task, review, end, key.clone(), record.clone())?;
+        Ok(Some((key, record, newly_staged)))
     }
 
     /// Try to deregister a locally removed tree under the in-process registry mutex,
@@ -1126,18 +1141,22 @@ impl<B: BusApi> Bridge<B> {
         st: &mut SeatState<B::Delivery>,
         entry: &cleanup::DeregisterOwed,
     ) -> Option<String> {
+        let id = entry.generation_key();
         let delay = self.deregister_retry_delay();
         match self
             .try_deregister(&entry.key, entry.record.as_ref(), entry.end)
             .await
         {
             DeregisterOutcome::Done => {
-                st.deregister_wait.remove(&entry.key);
+                st.clear_deregister(&id);
                 lock(&seat.deregister).settle(entry);
                 None
             }
             DeregisterOutcome::Busy(rx) => {
                 st.deregister_wait.insert(entry.key.clone(), rx);
+                st.deregister_contended.insert(id.clone());
+                st.deregister_due
+                    .insert(id, Instant::now() + self.opts.cleanup_retry);
                 lock(&seat.deregister).defer(entry, "registry lock busy");
                 tracing::info!(
                     target: "hgl_ai_bridge",
@@ -1148,14 +1167,18 @@ impl<B: BusApi> Bridge<B> {
                     "registry lock busy; keeping deregistration owed"
                 );
                 Some(format!(
-                    "{}: registry lock busy; clears once the registry lock releases or within {delay:?}",
-                    entry.key
+                    "{}: registry lock busy; deregistration retried when the lock releases (fallback timer {:?})",
+                    entry.key, self.opts.cleanup_retry
                 ))
             }
             DeregisterOutcome::Failed(why) => {
-                st.deregister_wait.remove(&entry.key);
+                st.clear_deregister(&id);
+                st.deregister_due.insert(id, Instant::now() + delay);
                 lock(&seat.deregister).defer(entry, &why);
-                Some(format!("{}: {why}; retried within {delay:?}", entry.key))
+                Some(format!(
+                    "{}: {why}; deregistration retried every {delay:?}",
+                    entry.key
+                ))
             }
         }
     }
@@ -1181,7 +1204,13 @@ impl<B: BusApi> Bridge<B> {
             error: None,
             tries: 0,
         };
-        lock(&seat.deregister).stage(task, review, end, entry.key.clone(), entry.record.clone());
+        {
+            let mut dereg = lock(&seat.deregister);
+            if entry.record.is_some() {
+                dereg.unstage(&entry.key, None, end);
+            }
+            dereg.record_after_remove(task, review, end, entry.key.clone(), entry.record.clone());
+        }
         self.settle_or_defer_deregister(seat, st, &entry).await
     }
 
@@ -1224,8 +1253,13 @@ impl<B: BusApi> Bridge<B> {
 
     /// Try again the deferred deregistrations and failed local removals the seat owes.
     pub(super) async fn retry_cleanup(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
+        let now = Instant::now();
         let owed_dereg = lock(&seat.deregister).list();
         for d in owed_dereg {
+            let id = d.generation_key();
+            if st.deregister_due.get(&id).is_some_and(|at| *at > now) {
+                continue;
+            }
             let task = d.task();
             let still_on_disk = self
                 .roles
@@ -1246,6 +1280,7 @@ impl<B: BusApi> Bridge<B> {
                     .iter()
                     .any(|o| o.task() == task && o.review == d.review);
                 if !removal_owed {
+                    st.clear_deregister(&id);
                     lock(&seat.deregister).settle(&d);
                 }
                 continue;
@@ -1263,12 +1298,12 @@ impl<B: BusApi> Bridge<B> {
                     seat = %seat.name(),
                     %task,
                     key = %d.key,
-                    "deregistered after deferred cleanup"
+                    "settled deregistration after deferred cleanup"
                 );
                 if d.deferred {
                     let why = d.error.as_deref().unwrap_or("deferred");
                     let body = format!(
-                        "[bridge] {}/{}: Cleanup: {}#{}: deregistered {} at try {} (had been deferred: {why}).",
+                        "[bridge] {}/{}: Cleanup: {}#{}: settled deregistration of removed generation for {} at try {} (had been deferred: {why}).",
                         self.cfg.host,
                         seat.name(),
                         task.repo,
@@ -1279,6 +1314,9 @@ impl<B: BusApi> Bridge<B> {
                     self.tell(seat.name(), Kind::Done, Some(&task), body).await;
                 }
             }
+        }
+        if !st.cleanup_due.is_some_and(|at| at <= now) {
+            return;
         }
         let owed = lock(&seat.cleanup).list();
         for o in owed {
@@ -1366,8 +1404,20 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
             }
+            let staged = match self.stage_deregister(seat, &task, o.review, o.end) {
+                Ok(staged) => staged,
+                Err(e) => {
+                    tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "the owed removal could not persist deregistration intent: {e}");
+                    lock(&seat.cleanup).owe(
+                        &task,
+                        o.review,
+                        o.end,
+                        &format!("saving deregistration intent: {e}"),
+                    );
+                    continue;
+                }
+            };
             let (s, t, review) = (seat.name().clone(), task.clone(), o.review);
-            let staged = self.stage_deregister(seat, &task, review, o.end);
             match self.roles.remove(s, t, review).await {
                 Ok(Ok(rm)) => {
                     lock(&seat.cleanup).settle(&task, o.review);
@@ -1447,6 +1497,11 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         }
+        st.cleanup_due = if lock(&seat.cleanup).is_empty() {
+            None
+        } else {
+            Some(Instant::now() + self.opts.cleanup_retry)
+        };
     }
 
     /// `runtime family/model`.

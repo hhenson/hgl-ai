@@ -322,15 +322,26 @@ impl Drop for RegistryGuard {
     }
 }
 
+fn registry_entry_locked(
+    reg: &mut std::collections::BTreeMap<String, Arc<RegistryEntry>>,
+    key: &str,
+) -> Arc<RegistryEntry> {
+    reg.retain(|_, e| {
+        Arc::strong_count(e) > 1
+            || Arc::strong_count(&e.mutex) > 1
+            || e.released.receiver_count() > 0
+    });
+    reg.entry(key.to_string())
+        .or_insert_with(|| Arc::new(RegistryEntry::new()))
+        .clone()
+}
+
 impl<B: BusApi> Bridge<B> {
-    /// The registry lock of the tree `key` (hgl-ai#58). Entries no one holds or waits for are
-    /// dropped here.
+    /// The registry lock of the tree `key` (hgl-ai#58). Entries no one holds, clones, or waits
+    /// for are dropped here.
     fn registry_entry(&self, key: &str) -> Arc<RegistryEntry> {
         let mut reg = lock(&self.registry);
-        reg.retain(|_, e| Arc::strong_count(&e.mutex) > 1 || e.released.receiver_count() > 0);
-        reg.entry(key.to_string())
-            .or_insert_with(|| Arc::new(RegistryEntry::new()))
-            .clone()
+        registry_entry_locked(&mut reg, key)
     }
 
     fn build_guard(
@@ -355,11 +366,18 @@ impl<B: BusApi> Bridge<B> {
     }
 
     pub(crate) fn try_registry_lock_or_watch(&self, key: &str) -> RegistryTry {
-        let entry = self.registry_entry(key);
-        let rx = entry.released.subscribe();
+        let mut reg = lock(&self.registry);
+        let entry = registry_entry_locked(&mut reg, key);
         match entry.mutex.clone().try_lock_owned() {
-            Ok(guard) => RegistryTry::Acquired(self.build_guard(&entry, guard)),
-            Err(_) => RegistryTry::Busy(rx),
+            Ok(guard) => {
+                drop(reg);
+                RegistryTry::Acquired(self.build_guard(&entry, guard))
+            }
+            Err(_) => {
+                let rx = entry.released.subscribe();
+                drop(reg);
+                RegistryTry::Busy(rx)
+            }
         }
     }
 
@@ -444,4 +462,28 @@ pub(crate) fn cleanup_body(
     }
     s.push('.');
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn registry_entry_stays_live_from_lookup_through_lock_or_watch() {
+        let mut reg: BTreeMap<String, Arc<RegistryEntry>> = BTreeMap::new();
+        let entry = registry_entry_locked(&mut reg, "k1");
+        let _ = registry_entry_locked(&mut reg, "k2");
+        assert!(Arc::ptr_eq(&entry, &registry_entry_locked(&mut reg, "k1")));
+        let _guard = entry.mutex.clone().try_lock_owned().unwrap();
+        let again = registry_entry_locked(&mut reg, "k1");
+        assert!(again.mutex.clone().try_lock_owned().is_err());
+        drop(_guard);
+        drop(entry);
+        drop(again);
+        let _ = registry_entry_locked(&mut reg, "k2");
+        assert!(!reg.contains_key("k1"));
+    }
 }
