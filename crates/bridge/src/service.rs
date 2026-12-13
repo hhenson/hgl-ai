@@ -283,7 +283,22 @@ impl<B: BusApi> Bridge<B> {
             }
         }
     }
+}
 
+/// Guard holding an in-process registry mutex; notifies waiting seats on drop.
+pub struct RegistryGuard {
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    released: watch::Sender<u64>,
+}
+
+impl Drop for RegistryGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.released.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+impl<B: BusApi> Bridge<B> {
     /// The registry lock of the tree `key` (hgl-ai#58). Locks no one holds or waits for are
     /// dropped here.
     fn registry_mutex(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -292,12 +307,21 @@ impl<B: BusApi> Bridge<B> {
         reg.entry(key.to_string()).or_default().clone()
     }
 
-    pub async fn registry_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        self.registry_mutex(key).lock_owned().await
+    pub async fn registry_lock(&self, key: &str) -> RegistryGuard {
+        RegistryGuard {
+            guard: Some(self.registry_mutex(key).lock_owned().await),
+            released: self.registry_released.clone(),
+        }
     }
 
-    pub fn try_registry_lock(&self, key: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        self.registry_mutex(key).try_lock_owned().ok()
+    pub fn try_registry_lock(&self, key: &str) -> Option<RegistryGuard> {
+        self.registry_mutex(key)
+            .try_lock_owned()
+            .ok()
+            .map(|guard| RegistryGuard {
+                guard: Some(guard),
+                released: self.registry_released.clone(),
+            })
     }
 
     pub(crate) async fn report(&self, stopped: Option<watch::Receiver<bool>>) {

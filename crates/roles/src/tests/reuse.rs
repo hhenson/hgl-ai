@@ -648,3 +648,89 @@ async fn detached_recovery_holds_and_reports_each_unsafe_tree() {
         stop_paused(tx, j).await;
     }
 }
+
+/// hgl-ai#1895: a reassignment that starts in a retained tree records its sequence as
+/// `handoff_seq` while keeping the tree's original `seq`. If interrupted mid-turn and
+/// redelivered after restart, it is recognized as its own assignment and runs again.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_reassignment_in_a_retained_tree_runs_again() {
+    let mut h = harness();
+    let nak_delay = Duration::from_millis(50);
+    h.opts.nak_delay = nak_delay;
+    h.opts.cleanup_retry = Duration::from_secs(3600);
+    let fifo = h.calls.join("midturn.fifo");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: NUL-terminated path inside our test's temporary directory.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    h.script(
+        "codex",
+        &format!(
+            "if [ \"$n\" -eq 2 ]; then read -r _ < '{fifo}'; fi\ncat '{f}'",
+            fifo = fifo.display(),
+            f = fixture("codex-ok.jsonl")
+        ),
+    );
+    let assign = note(
+        Kind::Assign,
+        "w1",
+        895,
+        "[claude] Assign: demo#895 Retained",
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a1 = h.bus.push("w1", assign.clone());
+    paused_until("first assign acked", || h.bus.events(a1) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 1);
+
+    let dir = h.work().join("w1/demo-895");
+    let obstruction = dir.join(hgl_ai_tree::REMOVING_FILE);
+    std::fs::create_dir_all(obstruction.join("x")).unwrap();
+    let l2 = h.bus.push("w1", landed_for(&h, "w1", 895, false));
+    paused_until("landed acked with owed removal", || {
+        h.bus.events(l2) == [Ev::Ack]
+    })
+    .await;
+    assert!(dir.exists());
+    assert!(!h.bus.sent_containing("Cleanup: demo#895").is_empty());
+
+    // Clear the obstruction and assign again into the retained tree, then stop mid-turn
+    // after `handoff_seq` is recorded.
+    std::fs::remove_dir_all(&obstruction).unwrap();
+    let a3 = h.bus.push("w1", assign);
+    paused_until("reassignment started in retained tree", || {
+        h.calls("codex").len() == 2
+            && hgl_ai_tree::read_task(&dir).is_ok_and(|f| f.handoff_seq == Some(a3))
+    })
+    .await;
+    assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, Some(a1));
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq,
+        Some(a1)
+    );
+
+    stop_paused(tx, j).await;
+    assert_eq!(h.bus.events(a3), [Ev::Nak(nak_delay)]);
+
+    // Restart: the redelivered assignment must not be dropped as its own duplicate.
+    let (tx, j) = h.start(&["w1"]);
+    paused_until("interrupted reassignment completes after restart", || {
+        h.bus.events(a3) == [Ev::Nak(nak_delay), Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 3, "reassignment ran again");
+    assert!(
+        h.bus
+            .sent_containing("dropped duplicate `assign`")
+            .is_empty(),
+        "must not drop its own assignment"
+    );
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq,
+        Some(a3)
+    );
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-895"].assign_done_seq,
+        Some(a3)
+    );
+    stop_paused(tx, j).await;
+}

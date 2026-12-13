@@ -142,4 +142,6 @@ pub struct Removed {
     pub freed_bytes: u64,
     /// Patch of uncommitted changes and unpushed commits, when there were any.
     pub salvage: Option<PathBuf>,
+    /// Registry identity of the removed generation when `task.json` was readable.
+    pub record: Option<crate::TreeRecord>,
 }

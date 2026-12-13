@@ -7,14 +7,23 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use hgl_ai_proto::TaskKey;
+use hgl_ai_proto::{TaskKey, TreeRecord};
 use serde::{Deserialize, Serialize};
 
 /// Largest file read back; a larger one is ignored.
 const MAX_FILE: u64 = 16 << 20;
 
-/// One removal owed.
+/// Registry deregistration owed after local removal already succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deregister {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<TreeRecord>,
+}
+
+/// One removal (or post-removal deregistration) owed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Owed {
     pub repo: String,
@@ -25,6 +34,9 @@ pub struct Owed {
     /// Expected branch or review head for a branch-scoped landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<String>,
+    /// Removed tree waiting for registry deregistration (`HGL_TREES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deregister: Option<Deregister>,
     /// The last error, one line.
     pub error: String,
     /// Tries so far.
@@ -71,6 +83,18 @@ impl Cleanup {
         self.owed.is_empty()
     }
 
+    pub fn has_deregister(&self) -> bool {
+        self.owed.iter().any(|o| o.deregister.is_some())
+    }
+
+    pub fn next_retry_delay(&self, cleanup_retry: Duration, hub_retry: Duration) -> Duration {
+        if self.owed.iter().all(|o| o.deregister.is_some()) {
+            hub_retry.min(cleanup_retry)
+        } else {
+            cleanup_retry
+        }
+    }
+
     /// Record (or update) a failed removal of `task`'s tree.
     pub fn owe(&mut self, task: &TaskKey, review: bool, end: u64, error: &str) {
         self.owe_scoped(task, review, end, error, None);
@@ -83,6 +107,30 @@ impl Cleanup {
         end: u64,
         error: &str,
         expected: Option<&str>,
+    ) {
+        self.record_owed(task, review, end, error, expected, None);
+    }
+
+    /// Record (or update) a deferred registry deregistration after local removal succeeded.
+    pub fn owe_deregister(
+        &mut self,
+        task: &TaskKey,
+        review: bool,
+        end: u64,
+        deregister: Deregister,
+        error: &str,
+    ) {
+        self.record_owed(task, review, end, error, None, Some(deregister));
+    }
+
+    fn record_owed(
+        &mut self,
+        task: &TaskKey,
+        review: bool,
+        end: u64,
+        error: &str,
+        expected: Option<&str>,
+        deregister: Option<Deregister>,
     ) {
         let error: String = error
             .lines()
@@ -97,10 +145,13 @@ impl Cleanup {
             .find(|o| o.task() == *task && o.review == review)
         {
             Some(o) => {
-                if end > o.end || (end == o.end && expected.is_some()) {
+                if deregister.is_some() {
+                    o.expected = None;
+                } else if end > o.end || (end == o.end && expected.is_some()) {
                     o.expected = expected.map(str::to_owned);
                 }
                 o.end = o.end.max(end);
+                o.deregister = deregister;
                 o.error = error;
                 o.tries += 1;
             }
@@ -110,6 +161,7 @@ impl Cleanup {
                 review,
                 end,
                 expected: expected.map(str::to_owned),
+                deregister,
                 error,
                 tries: 1,
             }),
@@ -117,11 +169,21 @@ impl Cleanup {
         self.save_logged();
     }
 
-    /// The removal of `task`'s tree is done, or no longer owed.
+    /// The removal and deregistration of `task`'s tree are done, or no longer owed.
     pub fn settle(&mut self, task: &TaskKey, review: bool) {
+        self.settle_if(task, review, |_| true);
+    }
+
+    /// A local tree removal is done or superseded; an owed deregistration of an
+    /// already-removed generation remains owed until `tree_del_of` settles it.
+    pub fn settle_removal(&mut self, task: &TaskKey, review: bool) {
+        self.settle_if(task, review, |o| o.deregister.is_none());
+    }
+
+    fn settle_if(&mut self, task: &TaskKey, review: bool, pred: impl Fn(&Owed) -> bool) {
         let before = self.owed.len();
         self.owed
-            .retain(|o| !(o.task() == *task && o.review == review));
+            .retain(|o| !(o.task() == *task && o.review == review && pred(o)));
         if self.owed.len() != before {
             self.save_logged();
         }
@@ -188,6 +250,19 @@ mod tests {
         assert_eq!((owed[0].tries, owed[0].error.as_str()), (2, "again"));
         assert_eq!(owed[0].expected.as_deref(), Some("codex/q7-first"));
         let mut c = again;
+        c.settle(&t, false);
+        assert!(Cleanup::load(p.clone()).is_empty());
+
+        let dereg = Deregister {
+            key: "build-1.w1.demo-7".into(),
+            record: None,
+        };
+        c.owe_deregister(&t, false, 15, dereg.clone(), "registry lock busy");
+        c.settle_removal(&t, false);
+        let reloaded = Cleanup::load(p.clone());
+        assert_eq!(reloaded.list().len(), 1);
+        assert_eq!(reloaded.list()[0].deregister, Some(dereg));
+        let mut c = reloaded;
         c.settle(&t, false);
         assert!(Cleanup::load(p).is_empty());
     }

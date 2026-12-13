@@ -238,6 +238,9 @@ pub struct Bridge<B: BusApi> {
     /// deregistering, so the report never registers a tree removed after its listing
     /// (hgl-ai#58).
     registry: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Bumped whenever a [`service::RegistryGuard`] is released so seats waiting to
+    /// deregister wake immediately without polling.
+    registry_released: watch::Sender<u64>,
     /// Write the host record now: a seat's turn started or ended.
     beat_now: Arc<tokio::sync::Notify>,
 }
@@ -572,6 +575,7 @@ impl<B: BusApi> Bridge<B> {
             served: Mutex::default(),
             leases: tokio::sync::Mutex::default(),
             registry: Mutex::default(),
+            registry_released: watch::channel(0).0,
             beat_now: Arc::default(),
         })
     }
@@ -961,6 +965,7 @@ impl<B: BusApi> Bridge<B> {
         // handed over its notes (hgl-ai#872): a reassignment still in the stream proves
         // the tree is the task's again, and it must not be removed first.
         let mut cleanup_at = Instant::now();
+        let mut registry_rx = self.registry_released.subscribe();
         let every = self.opts.in_progress_every;
         let mut tick = tokio::time::interval_at(Instant::now() + every, every);
         loop {
@@ -1056,7 +1061,13 @@ impl<B: BusApi> Bridge<B> {
             } else {
                 None
             };
-            let owed = !lock(&seat.cleanup).is_empty();
+            let (owed, deregister_owed) = {
+                let cleanup = lock(&seat.cleanup);
+                (!cleanup.is_empty(), cleanup.has_deregister())
+            };
+            if !deregister_owed {
+                registry_rx.borrow_and_update();
+            }
             tokio::select! {
                 _ = control.changed(), if control_open => {}
                 _ = down(&mut lost), if !forced => {}
@@ -1112,6 +1123,10 @@ impl<B: BusApi> Bridge<B> {
                 _ = tokio::time::sleep_until(report_due.unwrap_or_else(Instant::now)), if report_due.is_some() && !stopping => {
                     self.flush_failed_reports(seat, &mut st).await;
                 }
+                _ = registry_rx.changed(), if deregister_owed && !stopping => {
+                    registry_rx.borrow_and_update();
+                    cleanup_at = Instant::now();
+                }
                 // A note newer than the end retires the removal (hgl-ai#872); one still
                 // in the stream or the channel cannot be seen before the inbox hands it
                 // over, so a pass asks for the drain first and removes nothing before it
@@ -1125,8 +1140,11 @@ impl<B: BusApi> Bridge<B> {
                         cleanup_at = Instant::now() + self.opts.fetch_wait;
                         continue;
                     }
+                    registry_rx.borrow_and_update();
                     self.retry_cleanup(seat, &mut st).await;
-                    cleanup_at = Instant::now() + self.opts.cleanup_retry;
+                    let delay = lock(&seat.cleanup)
+                        .next_retry_delay(self.opts.cleanup_retry, self.opts.hub_retry);
+                    cleanup_at = Instant::now() + delay;
                 }
             }
         }

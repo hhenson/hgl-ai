@@ -599,7 +599,8 @@ impl Trees {
                 Err(_) => continue,
             }?;
         }
-        let key = hgl_ai_proto::tree_key(&self.host, &f.seat, &f.task(), f.review);
+        let record = self.record(dir, f, 0);
+        let key = record.key();
         Ok(Clean::Removed(
             Removed {
                 key,
@@ -608,6 +609,7 @@ impl Trees {
                 local_branch,
                 freed_bytes: freed,
                 salvage: None,
+                record: Some(record),
             },
             f.clone(),
         ))

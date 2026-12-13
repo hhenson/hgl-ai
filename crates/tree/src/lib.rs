@@ -1096,6 +1096,7 @@ impl Trees {
                 local_branch = Some(b.to_string());
             }
         }
+        let record = file.as_ref().map(|f| self.record(&dir, f, 0));
         self.remove_dir(&dir)?;
         let key = hgl_ai_proto::tree_key(&self.host, seat, task, review);
         Ok(Some(Removed {
@@ -1105,6 +1106,7 @@ impl Trees {
             local_branch,
             freed_bytes,
             salvage,
+            record,
         }))
     }
 

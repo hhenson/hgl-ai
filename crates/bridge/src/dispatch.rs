@@ -550,7 +550,7 @@ impl<B: BusApi> Bridge<B> {
                     seq
                 )));
             }
-            if file.seq != Some(seq) {
+            if file.seq != Some(seq) && file.handoff_seq != Some(seq) {
                 let held = file
                     .handoff_seq
                     .max(file.seq)
@@ -577,7 +577,7 @@ impl<B: BusApi> Bridge<B> {
                     rec.host
                 )));
             }
-            if rec.seq != Some(seq) {
+            if rec.seq != Some(seq) && rec.handoff_seq != Some(seq) {
                 let held = rec
                     .handoff_seq
                     .max(rec.seq)
@@ -886,34 +886,46 @@ impl<B: BusApi> Bridge<B> {
             } else {
                 None
             };
+            enum RemoveStep {
+                Removed,
+                Absent,
+                Failed(String),
+            }
             let (s, t) = (seat.name().clone(), task.clone());
-            let failed = match self.roles.remove(s, t, review).await {
+            let step = match self.roles.remove(s, t, review).await {
                 Ok(Ok(Some(rm))) => {
-                    let _reg = self.registry_lock(&rm.key).await;
-                    if let Err(e) = self.bus.tree_del(&rm.key).await {
-                        tracing::warn!(
+                    if let Some(why) = self.deregister_or_owe(seat, &task, review, end, &rm).await {
+                        tracing::info!(
                             target: "hgl_ai_bridge",
-                            key = %rm.key, "deregistering: {e}"
+                            seat = %seat.name(),
+                            %task,
+                            key = %rm.key,
+                            "{why}; keeping deregistration owed"
                         );
                     }
                     removed.push(rm);
-                    None
+                    RemoveStep::Removed
                 }
-                Ok(Ok(None)) => None,
-                Ok(Err(e)) => Some(e.to_string()),
-                Err(e) => Some(format!("removal panicked: {e}")),
+                Ok(Ok(None)) => RemoveStep::Absent,
+                Ok(Err(e)) => RemoveStep::Failed(e.to_string()),
+                Err(e) => RemoveStep::Failed(format!("removal panicked: {e}")),
             };
-            match failed {
+            match step {
                 // Owed apart from the end, which stands: tried again until it works.
-                Some(e) => {
+                RemoveStep::Failed(e) => {
                     lock(&seat.cleanup).owe_scoped(&task, review, end, &e, expected.as_deref());
                     errors.push(format!(
                         "{e} (the removal is tried again every {:?} until it works)",
                         self.opts.cleanup_retry
                     ));
                 }
-                None => {
-                    lock(&seat.cleanup).settle(&task, review);
+                RemoveStep::Removed => {
+                    if !review {
+                        self.retire_assignment(seat, st, &task, end).await;
+                    }
+                }
+                RemoveStep::Absent => {
+                    lock(&seat.cleanup).settle_removal(&task, review);
                     if !review {
                         self.retire_assignment(seat, st, &task, end).await;
                     }
@@ -985,12 +997,89 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Try again the removals the seat owes (a failed removal on `landed` or `closed`): each
-    /// whose tree no turn uses now. Reported when it works.
+    /// Try to deregister a locally removed tree under the in-process registry mutex,
+    /// without blocking the seat loop if the mutex is held. Preserves the generation check
+    /// so a newer tree made at the same key is never deleted.
+    async fn try_deregister(
+        &self,
+        key: &str,
+        record: Option<&hgl_ai_proto::TreeRecord>,
+        end: u64,
+    ) -> std::result::Result<(), String> {
+        let Some(_reg) = self.try_registry_lock(key) else {
+            return Err("registry lock busy".into());
+        };
+        let result = match record {
+            Some(rec) => self.bus.tree_del_of(rec).await,
+            None => match self.bus.tree_record(key).await {
+                Ok(Some(rec)) if rec.handoff_seq.max(rec.seq).is_none_or(|s| s <= end) => {
+                    self.bus.tree_del_of(&rec).await
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            },
+        };
+        if let Err(e) = &result {
+            tracing::warn!(target: "hgl_ai_bridge", %key, "deregistering: {e}");
+        }
+        result.map_err(|e| e.to_string())
+    }
+
+    async fn deregister_or_owe(
+        &self,
+        seat: &SeatRt,
+        task: &TaskKey,
+        review: bool,
+        end: u64,
+        rm: &hgl_ai_proto::task_tree::Removed,
+    ) -> Option<String> {
+        match self.try_deregister(&rm.key, rm.record.as_ref(), end).await {
+            Ok(()) => {
+                lock(&seat.cleanup).settle(task, review);
+                None
+            }
+            Err(why) => {
+                let d = cleanup::Deregister {
+                    key: rm.key.clone(),
+                    record: rm.record.clone(),
+                };
+                lock(&seat.cleanup).owe_deregister(task, review, end, d, &why);
+                Some(why)
+            }
+        }
+    }
+
+    /// Try again the removals and deferred deregistrations the seat owes (a failed removal on
+    /// `landed` or `closed`, or a busy registry mutex on deregistration): each whose tree no
+    /// turn uses now. Reported when a local removal works.
     pub(super) async fn retry_cleanup(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
         let owed = lock(&seat.cleanup).list();
         for o in owed {
             let task = o.task();
+            if let Some(dereg) = o.deregister {
+                match self
+                    .try_deregister(&dereg.key, dereg.record.as_ref(), o.end)
+                    .await
+                {
+                    Ok(()) => {
+                        lock(&seat.cleanup).settle(&task, o.review);
+                        if !o.review {
+                            self.retire_assignment(seat, st, &task, o.end).await;
+                        }
+                        tracing::info!(
+                            target: "hgl_ai_bridge",
+                            seat = %seat.name(),
+                            %task,
+                            key = %dereg.key,
+                            "deregistered after deferred cleanup"
+                        );
+                    }
+                    Err(why) => {
+                        lock(&seat.cleanup).owe_deregister(&task, o.review, o.end, dereg, &why);
+                    }
+                }
+                continue;
+            }
             let target = Target::Tree {
                 task: task.clone(),
                 review: o.review,
@@ -1082,19 +1171,19 @@ impl<B: BusApi> Bridge<B> {
             let (s, t, review) = (seat.name().clone(), task.clone(), o.review);
             match self.roles.remove(s, t, review).await {
                 Ok(Ok(rm)) => {
-                    lock(&seat.cleanup).settle(&task, o.review);
+                    match &rm {
+                        Some(rm) => {
+                            let _ = self
+                                .deregister_or_owe(seat, &task, o.review, o.end, rm)
+                                .await;
+                        }
+                        None => lock(&seat.cleanup).settle(&task, o.review),
+                    }
                     if !o.review {
                         self.retire_assignment(seat, st, &task, o.end).await;
                     }
                     let what = match &rm {
                         Some(rm) => {
-                            let _reg = self.registry_lock(&rm.key).await;
-                            if let Err(e) = self.bus.tree_del(&rm.key).await {
-                                tracing::warn!(
-                                    target: "hgl_ai_bridge",
-                                    key = %rm.key, "deregistering: {e}"
-                                );
-                            }
                             let salvage = rm
                                 .salvage
                                 .as_ref()
