@@ -190,9 +190,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     dependency path, marks the installation and renames it into place. It
     sets incomplete SDKs aside and sweeps abandoned stages on startup.
   - The installer uses a private home and build-step limits. Multi-user macOS
-    uses the fetch profile with outbound HTTPS and DNS and writes confined
-    to staging, scratch and the dependency prefix during creation. Steps
-    get read grants only for verified, marked directories. Linux uses the
+    uses the fetch profile. Only dependency creation gets outbound HTTPS,
+    DNS and writes to the dependency prefix. The installer can read the
+    service account's local tools and write staging, private scratch and
+    Clang's temporary objects and ThinLTO directories in Darwin scratch.
+    Steps use the canonical SDK paths and get read grants only for verified,
+    marked directories. Linux uses the
     build account with no filesystem sandbox. The builder rechecks the
     selected tag and commit before use. The marked inventory enters the pass
     reuse key. See `build log ID provision-hgraph-sdk.log`.

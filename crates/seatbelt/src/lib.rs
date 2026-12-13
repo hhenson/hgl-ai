@@ -527,6 +527,14 @@ pub fn source_launch(run_dir: &Path, network: bool) -> io::Result<Launch> {
     )
 }
 
+/// An SDK installer compiles under the source profile. Only first creation
+/// of its dependency prefix needs HTTPS and DNS.
+pub fn sdk_launch(stage: &Path, create: bool) -> io::Result<Launch> {
+    let mut launch = source_launch(stage, create)?;
+    launch.sdk_tools(&service_home()?, &darwin_dir("DARWIN_USER_TEMP_DIR")?)?;
+    Ok(launch)
+}
+
 fn source_network(network: bool) -> Network {
     if network {
         Network::Fetch
@@ -823,16 +831,7 @@ impl Launch {
             launch.params.push((key.into(), path.into_os_string()));
         }
         if mode == Mode::SingleUser {
-            launch
-                .params
-                .push(("USER_DARWIN_TMP".into(), real_tmp.clone().into_os_string()));
-            let real = real_tmp;
-            let utf8 = real
-                .to_str()
-                .ok_or_else(|| io::Error::other("non-UTF8 Darwin temp path"))?;
-            launch
-                .params
-                .push(("USER_DARWIN_TMP_RE".into(), escape_ere(utf8).into()));
+            launch.clang_temp(&real_tmp)?;
         }
         if role == Role::Fetch {
             // The checkout's .git entries, at any depth: never read by a fetch.
@@ -872,6 +871,29 @@ impl Launch {
         launch.set_env("TMPDIR", &tmp);
         launch.set_env("CLAUDE_CODE_TMPDIR", &tmp);
         Ok(launch)
+    }
+
+    fn clang_temp(&mut self, real_tmp: &Path) -> io::Result<()> {
+        let utf8 = real_tmp
+            .to_str()
+            .ok_or_else(|| io::Error::other("non-UTF8 Darwin temp path"))?;
+        self.params.push(("USER_DARWIN_TMP".into(), utf8.into()));
+        self.params
+            .push(("USER_DARWIN_TMP_RE".into(), escape_ere(utf8).into()));
+        self.profile.push_str(part!("clang-temp"));
+        Ok(())
+    }
+
+    fn sdk_tools(&mut self, home: &Path, real_tmp: &Path) -> io::Result<()> {
+        self.clang_temp(real_tmp)?;
+        self.profile.push_str(part!("sdk-compiler"));
+        // Standalone micromamba can live on the service account's PATH.
+        // No Cargo, Rust or seat toolchain grants are needed here.
+        let bin = home.canonicalize()?.join(".local/bin");
+        if bin.is_dir() {
+            self.grant_resolved(&bin)?;
+        }
+        Ok(())
     }
 
     /// Keep this launch's scratch when it is dropped: its run directory is removed as a
@@ -1995,6 +2017,53 @@ mod tests {
             assert_eq!(text.contains(part!("net-fetch")), network);
             assert_eq!(text.contains(part!("net-none")), !network);
             assert!(!text.contains(part!("net-local")));
+            assert!(!text.contains(part!("clang-temp")));
+            assert!(!text.contains(part!("sdk-compiler")));
+        }
+    }
+
+    #[test]
+    fn sdk_compilation_adds_only_compiler_scratch_and_local_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let stage = root.join("stage");
+        let home = root.join("service");
+        let bin = home.join(".local/bin");
+        let darwin = root.join("temp.dir");
+        for dir in [&stage, &bin, &darwin] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for create in [false, true] {
+            let mut launch = Launch::prepare(
+                Role::Fetch,
+                source_network(create),
+                Mode::MultiUser,
+                &stage,
+                &stage,
+                &stage,
+                None,
+                &darwin,
+                &root,
+            )
+            .unwrap();
+            launch.sdk_tools(&home, &darwin).unwrap();
+            assert!(launch.profile.contains(part!("clang-temp")));
+            assert!(launch.profile.contains(part!("sdk-compiler")));
+            assert!(launch.profile.contains(part!("fetch-base")));
+            assert!(!launch.profile.contains(part!("common")));
+            assert_eq!(launch.final_rules.contains(part!("net-fetch")), create);
+            assert_eq!(launch.final_rules.contains(part!("net-none")), !create);
+            let mut grants = launch.params.iter().filter(|(k, _)| k.starts_with("ROOT"));
+            let (key, path) = grants.next().unwrap();
+            assert_eq!(Path::new(path), bin);
+            assert!(grants.next().is_none());
+            assert!(
+                launch
+                    .profile
+                    .contains(&format!(r#"(allow file-read* (subpath (param "{key}")))"#))
+            );
+            assert!(launch.params.iter().any(|(k, v)| k == "USER_DARWIN_TMP_RE"
+                && v == &OsString::from(escape_ere(darwin.to_str().unwrap()))));
         }
     }
 

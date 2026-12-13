@@ -1337,6 +1337,18 @@ impl Executor for Local {
     }
 
     fn sdk(&self, name: &str) -> Option<String> {
+        // A step must name the exact prefixes used for stamps and read grants,
+        // without traversing a configured alias outside its profile.
+        if matches!(name, "hgraph-sdks" | "hgraph-deps")
+            && let Some(cache) = hgraph_sdk::Cache::configured(self)
+        {
+            let path = if name == "hgraph-sdks" {
+                cache.root
+            } else {
+                cache.deps
+            };
+            return Some(path.display().to_string());
+        }
         self.sdk.get(name).map(|p| {
             hgl_ai_config::expand(p)
                 .map(|p| p.display().to_string())

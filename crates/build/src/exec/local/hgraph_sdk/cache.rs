@@ -6,7 +6,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use super::{Cancel, Local, Wait, read_file, release};
-use crate::exec::Executor;
 use crate::lock::FileLock;
 
 const MARKER: &str = ".hgl-ai-complete";
@@ -112,9 +111,10 @@ enum Dependencies {
 
 impl Cache {
     pub fn configured(local: &Local) -> Option<Self> {
+        let resolve = |name: &str| prefix(&hgl_ai_config::expand(local.sdk.get(name)?).ok()?);
         Some(Self {
-            root: prefix(Path::new(&local.sdk("hgraph-sdks")?))?,
-            deps: prefix(Path::new(&local.sdk("hgraph-deps")?))?,
+            root: resolve("hgraph-sdks")?,
+            deps: resolve("hgraph-deps")?,
         })
     }
 
@@ -377,6 +377,7 @@ fn clean(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exec::Executor;
     use std::os::unix::fs::symlink;
 
     const TAG: &str = "1.2.3";
@@ -435,6 +436,8 @@ mod tests {
         let resolved = Cache::configured(&local).unwrap();
         assert_eq!(resolved.root, c.root);
         assert_eq!(resolved.deps, c.deps);
+        assert_eq!(local.sdk("hgraph-sdks").as_deref(), c.root.to_str());
+        assert_eq!(local.sdk("hgraph-deps").as_deref(), c.deps.to_str());
         assert_eq!(local.hgraph_inventory(), Some(BTreeMap::new()));
         assert!(!c.root.exists(), "a probe created the missing root");
         let outside = parent.join("outside");

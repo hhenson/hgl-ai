@@ -1,0 +1,5 @@
+; Apple clang gives ld a temporary object directory during ThinLTO link
+; checks. The installer keeps the final link's objects inside its own stage.
+(allow file-read* file-write*
+  (regex (string-append "^" (param "USER_DARWIN_TMP_RE")
+    "/thinlto-[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9](/|$)")))

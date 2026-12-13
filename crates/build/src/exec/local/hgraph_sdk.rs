@@ -381,9 +381,15 @@ impl Provision<'_> {
         let deps = &self.cache.deps;
         let home = stage.join("home");
         fs::create_dir(&home).map_err(|e| e.to_string())?;
-        let mut env = vec![
-            ("HOME", home.into_os_string()),
-            ("TMPDIR", stage.as_os_str().to_owned()),
+        let mut env = if local.platform == Platform::Macos {
+            hgl_ai_seatbelt::fetch_env::base(stage)
+        } else {
+            vec![
+                ("HOME", home.into_os_string()),
+                ("TMPDIR", stage.as_os_str().to_owned()),
+            ]
+        };
+        env.extend([
             ("HGL_HGRAPH_SOURCE", src.join("release").into_os_string()),
             ("HGL_HGRAPH_COMMIT", commit.clone().into()),
             ("HGL_HGRAPH_DEPS", deps.as_os_str().to_owned()),
@@ -391,7 +397,7 @@ impl Provision<'_> {
             ("HGL_BUILD_JOBS", jobs.to_string().into()),
             // A nonempty launcher keeps CMake from discovering host caches.
             ("CMAKE_CXX_COMPILER_LAUNCHER", "/usr/bin/env".into()),
-        ];
+        ]);
         if local.platform == Platform::Linux {
             env.push(("CXX", "g++-15".into()));
             env.push(("LD_LIBRARY_PATH", deps.join("lib").into_os_string()));
@@ -415,7 +421,7 @@ impl Provision<'_> {
             }
             let mut cmd = recorded.tag(&cmd);
             let profile = if profiled {
-                let mut p = hgl_ai_seatbelt::source_launch(stage, true)?;
+                let mut p = hgl_ai_seatbelt::sdk_launch(stage, create)?;
                 for path in [src.join("release"), src.join("installer"), date] {
                     p.grant(&path, false)?;
                 }

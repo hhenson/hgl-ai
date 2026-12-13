@@ -1385,6 +1385,14 @@ test -f "$HGL_HGRAPH_DATE_SOURCE/CMakeLists.txt"
 test -z "${FIXTURE_AUTH-}${CARGO_HOME-}"
 test "$HOME" = "$TMPDIR/home"
 test "$CMAKE_CXX_COMPILER_LAUNCHER" = /usr/bin/env
+if [ "$(uname -s)" = Darwin ]; then
+  test "$OPENSSL_CONF" = /dev/null
+  test -s "$SSL_CERT_FILE"
+  xcrun --find clang++
+  printf '%s\n' 'int main() { return 0; }' > check.cpp
+  "$CXX" -g -flto=thin check.cpp -o check
+  ./check
+fi
 if [ ! -d "$HGL_HGRAPH_DEPS" ]; then
   mkdir -p "$HGL_HGRAPH_DEPS/bin"
   touch "$HGL_HGRAPH_DEPS/bin/cmake" "$HGL_HGRAPH_DEPS/bin/ninja"
@@ -1444,6 +1452,9 @@ printf 'tag=%s\ncommit=%s\narrow=off\ndependencies=%s\n' "$1" "$HGL_HGRAPH_COMMI
     let digest = hex::encode(Sha256::digest(fs::read(&archive).unwrap()));
     fs::rename(archive, archives.join(&digest)).unwrap();
     let sdk = root.join("sdk root");
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(root, &alias).unwrap();
+    let configured = alias.join("sdk root");
 
     let mut host_git = Git::default();
     host_git
@@ -1452,12 +1463,33 @@ printf 'tag=%s\ncommit=%s\narrow=off\ndependencies=%s\n' "$1" "$HGL_HGRAPH_COMMI
     let ex = Local::new(
         root.join("builder"),
         [
-            ("hgraph-sdks".into(), sdk.display().to_string()),
-            ("hgraph-deps".into(), sdk.join("deps").display().to_string()),
+            ("hgraph-sdks".into(), configured.display().to_string()),
+            (
+                "hgraph-deps".into(),
+                configured.join("deps").display().to_string(),
+            ),
         ]
         .into(),
         host_git,
     );
+    // On a dedicated Mac outside an inherited sandbox, seed the profiled
+    // lane's own source store as well, so the test stays offline.
+    let ex = if hgl_ai_seatbelt::needs_profile(false).unwrap()
+        && !hgl_ai_seatbelt::is_console_developer(
+            hgl_ai_config::install::InstallProfile::load()
+                .unwrap()
+                .namespaces(),
+        )
+        .unwrap()
+    {
+        let lane = ex.recorded().unwrap();
+        let date = lane.fetch_dir().unwrap().join("sources").join(&digest);
+        fs::create_dir_all(&date).unwrap();
+        fs::rename(root.join("date-3.0.4"), date.join("date-3.0.4")).unwrap();
+        lane
+    } else {
+        ex
+    };
     let mut recipe = Recipe::parse(&format!(
         r#"
 repo = "demo"
@@ -1475,7 +1507,7 @@ name = "lint"
 run = "true"
 [[step]]
 name = "sdk"
-run = 'test "$HGL_AI_HGRAPH_TAG" = "$EXPECTED" && test -f "$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$EXPECTED/hgl-sdk.txt"'
+run = 'test "$HGL_AI_HGRAPH_TAG" = "$EXPECTED" && grep -Fx "dependencies=$HGL_SDK_HGRAPH_DEPS" "$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$EXPECTED/hgl-sdk.txt"'
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 "#
     ))
