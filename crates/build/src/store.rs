@@ -6,8 +6,10 @@ use std::{collections::BTreeMap, path::Path};
 
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
-    BuildJob, BuildStatus, Summary, TRAIN_BUILD_PREFIX, VerdictValue, VerdictWord, check_repo,
-    recipe_key, run_key, train_build_prefix, verdict_prefix,
+    BUILD_COMPLETION_VERSION, BuildCompletion, BuildJob, BuildStatus, CompletionProvenance,
+    RunRecord, Summary, TRAIN_BUILD_PREFIX, VerdictValue, VerdictWord, check_repo,
+    completion_delivery_key, completion_digest, recipe_key, run_key, train_build_prefix,
+    verdict_prefix,
 };
 use hgl_ai_proto::{Kind, Note, Seat};
 
@@ -379,6 +381,109 @@ pub async fn run_put(bus: &Bus, s: &Summary) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn parse_completion_entry(
+    bytes: &[u8],
+    revision: u64,
+    host: &str,
+    job: &BuildJob,
+    seq: u64,
+) -> Result<(Summary, CompletionProvenance), StoreError> {
+    let completion: BuildCompletion = serde_json::from_slice(bytes)
+        .map_err(|e| StoreError::Other(format!("invalid completion.{seq}: {e}")))?;
+    completion.check().map_err(StoreError::Other)?;
+    if completion.delivery != seq || completion.job != *job || completion.summary.host != host {
+        return Err(StoreError::Other(format!(
+            "{} belongs to another build or delivery",
+            completion_delivery_key(seq)
+        )));
+    }
+    let proof = CompletionProvenance {
+        delivery: seq,
+        completion_rev: revision,
+        digest: completion_digest(bytes),
+    };
+    Ok((completion.summary, proof))
+}
+
+/// Recover a valid builder completion for `(host, job, seq)` while this delivery still
+/// owns the build, for redelivery after a failed local save and crash before `run.<id>`.
+pub async fn completion_result(
+    bus: &Bus,
+    host: &str,
+    job: &BuildJob,
+    seq: u64,
+) -> Result<Option<(Summary, CompletionProvenance)>, StoreError> {
+    if seq == 0 {
+        return Ok(None);
+    }
+    let key = completion_delivery_key(seq);
+    let Some(entry) = bus.build_get(&key).await? else {
+        return Ok(None);
+    };
+    let Ok((summary, proof)) = parse_completion_entry(&entry.value, entry.revision, host, job, seq)
+    else {
+        return Ok(None);
+    };
+    if !crate::request::owns_delivery(bus, job, host, seq).await? {
+        return Ok(None);
+    }
+    Ok(Some((summary, proof)))
+}
+
+/// Write builder-authenticated completion evidence to `HGL_BUILD/completion.<seq>` before
+/// publishing the winning terminal `run.<id>` CAS so non-verdict citations and recovery
+/// lookups can verify the builder's bytes without trusting mutable run rows.
+async fn completion_proof(
+    bus: &Bus,
+    summary: &Summary,
+    job: &BuildJob,
+    seq: u64,
+) -> Result<Option<(Summary, CompletionProvenance)>, StoreError> {
+    let completion = BuildCompletion {
+        v: BUILD_COMPLETION_VERSION,
+        delivery: seq,
+        job: job.clone(),
+        summary: summary.clone(),
+    };
+    completion.check().map_err(StoreError::Other)?;
+    let bytes = serde_json::to_vec(&completion)
+        .map_err(|_| StoreError::Other("encoding build completion".into()))?;
+    let digest = completion_digest(&bytes);
+    let key = completion_delivery_key(seq);
+    if !crate::request::owns_delivery(bus, job, &summary.host, seq).await? {
+        return Ok(None);
+    }
+    match bus.build_update_revision(&key, &bytes, 0).await {
+        Ok(completion_rev) => Ok(Some((
+            summary.clone(),
+            CompletionProvenance {
+                delivery: seq,
+                completion_rev,
+                digest,
+            },
+        ))),
+        Err(BusError::Conflict { .. }) => {
+            let Some(existing) = bus.build_get(&key).await? else {
+                return Err(StoreError::Other(format!(
+                    "{key} conflict without active entry"
+                )));
+            };
+            let (existing_summary, proof) = parse_completion_entry(
+                &existing.value,
+                existing.revision,
+                &summary.host,
+                job,
+                seq,
+            )?;
+            if !crate::request::owns_delivery(bus, job, &summary.host, seq).await? {
+                return Ok(None);
+            }
+            Ok(Some((existing_summary, proof)))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Write only while this delivery still owns the build. A resumed writer with an
 /// outstanding CAS cannot overwrite the summary of the replacement builder.
 pub async fn run_put_claimed(
@@ -388,8 +493,22 @@ pub async fn run_put_claimed(
     seq: u64,
 ) -> Result<bool, StoreError> {
     let key = run_key(&s.id);
-    let value = serde_json::to_vec(&bounded(s))
-        .map_err(|_| StoreError::Other("encoding build summary".into()))?;
+    let summary = bounded(s);
+    let value = if summary.status.is_final() {
+        let Some((summary, proof)) = completion_proof(bus, &summary, job, seq).await? else {
+            return Ok(false);
+        };
+        let record = RunRecord {
+            summary,
+            completion: Some(proof),
+            handoff: None,
+        };
+        serde_json::to_vec(&record)
+            .map_err(|_| StoreError::Other("encoding build run record".into()))?
+    } else {
+        serde_json::to_vec(&summary)
+            .map_err(|_| StoreError::Other("encoding build summary".into()))?
+    };
     let mut attempts_left = 16;
     loop {
         attempts_left -= 1;

@@ -6311,3 +6311,54 @@ async fn a_run_whose_delivery_aged_out_hides_no_older_job() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finished_builder_job_writes_completion_evidence_and_run_provenance() {
+    use hgl_ai_proto::build::{
+        BuildCompletion, RunRecord, completion_delivery_key, completion_digest, run_key,
+    };
+
+    let Some(r) = Rig::start().await else {
+        return;
+    };
+    let recipe = "repo='demo'\n[[step]]\nname='ok'\nrun='true'\n";
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let mut job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
+    job.base = Some(r.heads[0].clone());
+    job.issue = 2140;
+    job.verdict = None;
+    let note =
+        hgl_ai_build::request::note(Seat::new("w1").unwrap(), &r.lane.record(), &job).unwrap();
+    r.bus.send(&note).await.unwrap();
+    let receipt = r.receipt(&job.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+
+    let run_entry = r.bus.build_get(&run_key(&job.id)).await.unwrap().unwrap();
+    let record: RunRecord = serde_json::from_slice(&run_entry.value).unwrap();
+    assert_eq!(record.handoff, None);
+    let proof = record
+        .completion
+        .expect("builder writes completion provenance on terminal run");
+    assert!(
+        proof.completion_rev > 0 && proof.completion_rev < run_entry.revision,
+        "completion_rev {} must precede run revision {}",
+        proof.completion_rev,
+        run_entry.revision
+    );
+
+    let comp_entry = r
+        .bus
+        .build_get_revision(
+            &completion_delivery_key(proof.delivery),
+            proof.completion_rev,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completion_digest(&comp_entry.value), proof.digest);
+    let completion: BuildCompletion = serde_json::from_slice(&comp_entry.value).unwrap();
+    completion.check().unwrap();
+    assert_eq!(completion.job, job);
+    assert_eq!(completion.summary, record.summary);
+    r.stop().await;
+}
