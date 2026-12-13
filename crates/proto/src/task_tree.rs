@@ -68,6 +68,10 @@ pub struct TaskFile {
     /// (PROTO-21): verdicts go to the task's tree with the newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_seq: Option<u64>,
+    /// The stream sequence of the newest `assign` admitted to this tree (even if a later
+    /// `sendback` in the same or a subsequent turn advances `handoff_seq`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_seq: Option<u64>,
     /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
     /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -101,6 +105,19 @@ impl TaskFile {
             repo: self.repo.clone(),
             issue: self.issue,
         }
+    }
+
+    /// Highest stream sequence of an assignment or handoff recorded on this tree.
+    pub fn effective_seq(&self) -> Option<u64> {
+        [
+            self.seq,
+            self.assign_seq,
+            self.handoff_seq,
+            self.assign_done_seq,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
     }
 }
 

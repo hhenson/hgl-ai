@@ -103,6 +103,7 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
         class_seq: None,
         seq: Some(1),
         handoff_seq: Some(1),
+        assign_seq: None,
         assign_done_seq: None,
         sequence_start: None,
     })
