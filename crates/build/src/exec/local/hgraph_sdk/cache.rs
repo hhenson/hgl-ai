@@ -284,6 +284,17 @@ impl Cache {
         cancel: &Cancel,
         build: impl FnOnce(&Path, bool, &Wait) -> Result<String, String>,
     ) -> Result<(), String> {
+        self.install_with_cleanup(tag, cancel, build, clean, |lock| lock.rewrite(&[]))
+    }
+
+    fn install_with_cleanup(
+        &self,
+        tag: &str,
+        cancel: &Cancel,
+        build: impl FnOnce(&Path, bool, &Wait) -> Result<String, String>,
+        remove_deps: impl FnOnce(&Path) -> io::Result<()>,
+        clear_record: impl FnOnce(&FileLock) -> io::Result<()>,
+    ) -> Result<(), String> {
         self.prepare().map_err(|e| e.to_string())?;
         let wait = Wait::new(cancel);
         let _lock = wait.lock(&self.lock(tag))?;
@@ -359,14 +370,25 @@ impl Cache {
             }
             Ok(())
         })();
-        let cleanup = clean(&stage);
-        if let Some((lock, _)) = writer {
+        let stage_cleanup = clean(&stage);
+        let writer_cleanup = writer.map_or(Ok(()), |(lock, _)| {
+            // Keep the recovery record until the unmarked prefix is gone.
             if !self.deps_ready() {
-                clean(&self.deps).map_err(|e| e.to_string())?;
+                remove_deps(&self.deps).map_err(|e| ("removing SDK dependencies", e))?;
             }
-            lock.rewrite(&[]).map_err(|e| e.to_string())?;
+            clear_record(&lock).map_err(|e| ("clearing the SDK recovery record", e))
+        });
+        if matches!(&result, Err(why) if why == hgl_ai_proto::build::HOST_OOM) {
+            if let Err((action, e)) = writer_cleanup {
+                tracing::warn!(tag, "{action} after host OOM: {e}");
+            }
+            if let Err(e) = stage_cleanup {
+                tracing::warn!(tag, "removing SDK staging directory after host OOM: {e}");
+            }
+            return result;
         }
-        result.and_then(|_| cleanup.map_err(|e| e.to_string()))
+        writer_cleanup.map_err(|(_, e)| e.to_string())?;
+        result.and_then(|_| stage_cleanup.map_err(|e| e.to_string()))
     }
 }
 
@@ -636,6 +658,43 @@ mod tests {
         let mut samples = AdmissionSamples::default();
         samples.record(&run, |_| true);
         assert_eq!(samples.finish().host_oom, 1);
+    }
+
+    #[test]
+    fn installer_host_oom_survives_dependency_cleanup_and_record_errors() {
+        use hgl_ai_proto::build::HOST_OOM;
+
+        for fail_removal in [false, true] {
+            let (_tmp, cache) = fixture();
+            let mut clear_attempted = false;
+            let result = cache.install_with_cleanup(
+                TAG,
+                &Cancel::default(),
+                |_, create, _| {
+                    assert!(create);
+                    tools(&cache);
+                    Err(HOST_OOM.into())
+                },
+                |path| {
+                    if fail_removal {
+                        Err(io::Error::other("cannot remove dependencies"))
+                    } else {
+                        clean(path)
+                    }
+                },
+                |_| {
+                    clear_attempted = true;
+                    Err(io::Error::other("cannot clear recovery record"))
+                },
+            );
+            assert_eq!(clear_attempted, !fail_removal);
+            assert_eq!(cache.deps.exists(), fail_removal);
+            assert_eq!(
+                fs::read_to_string(cache.lock("deps")).unwrap(),
+                cache.deps.to_string_lossy()
+            );
+            assert_eq!(result.unwrap_err(), HOST_OOM);
+        }
     }
 
     #[test]
