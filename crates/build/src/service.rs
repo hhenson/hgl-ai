@@ -615,6 +615,7 @@ impl Lane {
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
             sdks: Some(self.exec.sdk_names().into_iter().collect()),
+            hgraph_sdk_tags: probe.hgraph_sdk_tags,
             updated_at: utc_now_stamp(),
             restarts: self.restarts.get().cloned(),
             outgoing: self

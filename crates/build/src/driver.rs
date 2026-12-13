@@ -75,8 +75,14 @@ pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<S
     recipe
         .git_dependencies
         .iter()
-        .map(|d| (d.repo.clone(), resolve(&d.repo)))
+        .map(|d| d.repo.as_str())
+        .chain(recipe.hgraph_repo())
+        .map(|repo| (repo.to_owned(), resolve(repo)))
         .collect()
+}
+
+fn needs_hgraph(step: &crate::Step) -> bool {
+    step.needs.iter().any(|n| n == "sdk:hgraph-sdks")
 }
 
 /// A summary with no steps yet.
@@ -598,6 +604,24 @@ fn drive_at_width<const WIDTH: usize>(
         }
     }
     if runs_a_step && !cancel.is_cancelled() {
+        if meta.builder_job
+            && recipe.hgraph_repo().is_some()
+            && planned
+                .iter()
+                .any(|(step, p)| !p.is_skipped() && needs_hgraph(step))
+            && let Err(why) = exec.provision_hgraph_sdk(
+                ws,
+                recipe,
+                opts,
+                mirrors.get("HGL_AI_GIT_COMPILER").map(String::as_str),
+                cancel,
+            )
+        {
+            return Driven {
+                summary: not_run(s, format!("sdk:hgraph-sdks: {why}")),
+                unreachable: false,
+            };
+        }
         match exec.fetch_dependencies(ws, opts.cargo.as_ref(), &sources, log_dir, cancel) {
             Ok(staged) => build_env.extend(staged),
             Err(why) => {

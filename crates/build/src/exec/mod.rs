@@ -196,6 +196,7 @@ pub struct StepRun {
 /// Health of an executor's host, for its builder record.
 #[derive(Debug, Clone, Default)]
 pub struct Probe {
+    pub hgraph_sdk_tags: Option<std::collections::BTreeSet<String>>,
     pub free_gb: Option<u64>,
     pub toolchains: std::collections::BTreeMap<String, String>,
     pub missing_toolchains: std::collections::BTreeSet<String>,
@@ -276,6 +277,17 @@ pub trait Executor: Send + Sync {
     /// Every SDK configured on the executor's host, by name: steps see them all
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
+    /// Provision a selected SDK on a native builder before recipe code runs.
+    fn provision_hgraph_sdk(
+        &self,
+        _ws: &Workspace,
+        _recipe: &crate::Recipe,
+        _opts: &crate::driver::Options,
+        _compiler: Option<&str>,
+        _cancel: &Cancel,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn has_tool(&self, tool: &str) -> Result<bool, HostError>;
     /// Why an installed `tool:` cannot run where steps do, such as a sandbox that denies
     /// what it writes (hgl-ai#1842). Its step is not run; the other steps still are.

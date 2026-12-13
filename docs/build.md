@@ -161,6 +161,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   *not run*, not a failure. A `tool:podman` on `PATH` whose `podman info` fails, or takes
   over 60 s, where the Linux step runs, as in a seat's turn sandbox, leaves its step *not run* with that
   error and stops no other step (hgl-ai#1842).
+- For `sdk:hgraph-sdks`, native builders read `HGRAPH_TAG` from the job or its
+  staged `git:compiler` pin. On a miss the builder locks that tag, checks again,
+  fetches the release from the recipe's `env.HGL_HGRAPH_REPO` and stages
+  the recipe's `date` archive. It runs
+  `scripts/provision-hgraph-sdk.sh TAG DIR` from the release (from the recipe's
+  pinned compiler when absent) with `hgraph-deps`, then renames the stamped SDK
+  into place. The builder account needs write access to `hgraph-sdks`. Recipe
+  steps retain their existing access. See `build log ID provision-hgraph-sdk.log`.
 - `[[git]]` names a fleet repository (`repo`) and a full commit SHA (`rev`). The
   builder fetches each selected pin through its checkout transport into a job-local
   bare repository. Steps that need it receive `HGL_AI_GIT_NAME` with the mirror path
@@ -369,7 +377,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     (hgl-ai#1928). The sender and the gate say why a builder was chosen: explicit choice,
     free capacity or queue fallback, its load, and the slot holder.
     Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
-    `builder list` shows them). The sender, `build compare` and the gate place a job only
+    `builder list` shows them and the installed SDK tags at the last probe).
+    The sender, `build compare` and the gate place a job only
     on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
     step selection, its trigger's `on` exclusions and the steps a running step needs. A
     gate build's path-filtered steps may be skipped by the change, which the sender cannot

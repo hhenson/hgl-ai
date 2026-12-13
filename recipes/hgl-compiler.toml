@@ -2,13 +2,13 @@
 # scripts/check-hgraph-sdk.sh, --test hgraph, --target hgraph, the job
 # hgraph-macos). Each step picks the name the checkout has, so one recipe
 # serves a head from before the rename as well as after it.
-# hgl-compiler (draft): the CI jobs of .github/workflows/ci.yml and the
+# The CI jobs of .github/workflows/ci.yml and the
 # macOS C++ suite of .github/workflows/release.yml (`cpp-macos`) as steps.
-# The C++ steps need hgraph's SDK, of the tag the checkout's HGRAPH_TAG names,
+# The C++ steps need the SDK named by the checkout's HGRAPH_TAG
 # and its dependency prefix on the builder:
 #   [builder.sdk]
 #   hgraph-sdks = "~/sdk"              # holds hgraph-sdk-<TAG> for each tag served,
-#                                      # each made by scripts/provision-hgraph-sdk.sh TAG DIR
+#                                      # provisioned by the builder on first use
 #   hgraph-deps = "~/sdk/hgraph-deps"  # fmt, spdlog, simdjson, CMake, Ninja
 # `hgl` takes only the SDK of its own HGRAPH_TAG, so each C++ step chooses
 # $HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG) as HGL_HGRAPH_SDK and stops,
@@ -19,7 +19,7 @@
 # Steps see the prefixes as HGL_SDK_HGRAPH_SDKS and HGL_SDK_HGRAPH_DEPS.
 # Submodules (the pinned hgl_spec and hgl_core) are checked out with the head.
 repo = "hgl-compiler"
-env = { CARGO_TERM_COLOR = "never", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
+env = { HGL_HGRAPH_REPO = "hgraph", CARGO_TERM_COLOR = "never", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_DEBUG = "0", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-cache" }
 
 # Concurrent steps (hgl-ai#1555, as #1522) use the caps below for admission.
 # The caps are rounded from twice the measured peak (hgl-ai#1654).
@@ -30,6 +30,19 @@ env = { CARGO_TERM_COLOR = "never", CARGO_INCREMENTAL = "0", CARGO_PROFILE_DEV_D
 # (the CMake trees). The macOS steps keep the default group: they reuse
 # `test`'s target. sdk-sanitize has its own native cache, as
 # macos-sdk-sanitize has.
+
+# Installer for releases without their own scripts/provision-hgraph-sdk.sh.
+# The builder fetches this pin only on a cache miss. HGRAPH_TAG comes from the job.
+[[git]]
+name = "compiler"
+repo = "hgl-compiler"
+rev = "480102a3367ea6571e01cf2f44638ab769ae3036"
+
+# Only fetched when provisioning a missing SDK.
+[[source]]
+name = "date"
+url = "https://codeload.github.com/HowardHinnant/date/tar.gz/refs/tags/v3.0.4"
+sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 
 # The runtime library's unit tests use doctest; the job downloads it at
 # configure. A macOS builder step has no network (hgl-ai#636), so it is a

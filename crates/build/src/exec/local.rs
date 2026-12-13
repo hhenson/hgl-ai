@@ -12,6 +12,8 @@ use hgl_ai_cap::{CapSpec, Method};
 use hgl_ai_proto::build::Platform;
 use hgl_ai_tree::Git;
 
+mod hgraph_sdk;
+
 use super::launch::Launcher;
 use super::{
     ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, CargoPaths, Checkout, Executor, HostError, HostOps,
@@ -746,6 +748,17 @@ impl Local {
         super::fetch::prepare_shared(&paths, &mut runs, log_dir, &mut runner)?;
         let step_home = step_cargo_home(&roots.cache, cargo);
         super::fetch::link_step_cargo_home(&step_home, &layout.cargo)?;
+        self.profiled_sources(&layout, sources, log_dir, cancel)
+    }
+
+    fn profiled_sources(
+        &self,
+        layout: &hgl_ai_seatbelt::FetchLayout,
+        sources: &[crate::recipe::Source],
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        let mut runs = super::fetch::LayoutRuns(layout);
         // Recipe sources (hgl-ai#636): each child under a fetch profile that grants
         // only its run directory, the download with network and the extraction without.
         let tools = super::source::Tools {
@@ -1291,6 +1304,17 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
 
+    fn provision_hgraph_sdk(
+        &self,
+        ws: &Workspace,
+        recipe: &crate::Recipe,
+        opts: &crate::driver::Options,
+        compiler: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        hgraph_sdk::ensure(self, ws, recipe, opts, compiler, cancel)
+    }
+
     fn has_tool(&self, tool: &str) -> Result<bool, HostError> {
         Ok(find_on_path(tool).is_some())
     }
@@ -1823,6 +1847,9 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
         let mut p = Probe {
+            hgraph_sdk_tags: self
+                .sdk("hgraph-sdks")
+                .and_then(|root| hgraph_sdk::installed(Path::new(&root))),
             free_gb: free_gb(&self.root),
             ..Probe::default()
         };

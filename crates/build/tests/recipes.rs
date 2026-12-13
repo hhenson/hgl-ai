@@ -25,6 +25,27 @@ fn hgraph() -> Recipe {
     Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
 
+#[test]
+fn sdk_consumers_pin_the_installer_and_offline_date_source() {
+    let release = hgraph();
+    let date = release.sources.iter().find(|s| s.name == "date").unwrap();
+    for text in [
+        include_str!("../../../recipes/hgl-compiler.toml"),
+        include_str!("../../../recipes/hgl_core.toml"),
+        include_str!("../../../recipes/hgl_std.toml"),
+    ] {
+        let recipe = Recipe::parse(text).unwrap();
+        assert_eq!(recipe.env["HGL_HGRAPH_REPO"], release.repo);
+        assert!(recipe.sources.contains(date));
+        assert!(
+            recipe
+                .git_dependencies
+                .iter()
+                .any(|dep| dep.name == "compiler" && dep.repo == "hgl-compiler")
+        );
+    }
+}
+
 /// hgl-ai#976: the plugin's gate is the four Gradle tasks on JDK 25. The recipe
 /// sets `JAVA_HOME` from the builder account's stable user-local install, so the
 /// builder needs no service environment or `[builder.sdk]` entry.

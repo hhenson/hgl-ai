@@ -3264,6 +3264,7 @@ mod tests {
             toolchains: Default::default(),
             missing_toolchains: Default::default(),
             sdks: None,
+            hgraph_sdk_tags: None,
             updated_at: String::new(),
             restarts: None,
             outgoing: None,

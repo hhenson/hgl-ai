@@ -648,18 +648,22 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
 /// What `builder list` says of a builder's `[builder.sdk]` keys (hgl-ai#1690): their names,
 /// never their paths; nothing for an older builder that does not report them.
 fn sdk_text(b: &hgl_ai_proto::build::BuilderRecord) -> Option<String> {
-    let keys = b.sdks.as_ref()?;
-    Some(if keys.is_empty() {
-        "sdk: none".into()
-    } else {
-        format!(
-            "sdk: {}",
-            keys.iter()
+    let list = |names: &std::collections::BTreeSet<String>| {
+        if names.is_empty() {
+            "none".into()
+        } else {
+            names
+                .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")
-        )
-    })
+        }
+    };
+    let mut text = format!("sdk: {}", list(b.sdks.as_ref()?));
+    if let Some(tags) = &b.hgraph_sdk_tags {
+        text.push_str(&format!("; hgraph-sdks tags: {}", list(tags)));
+    }
+    Some(text)
 }
 
 /// What `builder list` says of a builder's queue time: how long its recent jobs waited to start.
@@ -756,6 +760,14 @@ mod tests {
         assert_eq!(sdk_text(&b).as_deref(), Some("sdk: none"));
         b.sdks = Some(["hgraph-sdks".to_string(), "hgraph".to_string()].into());
         assert_eq!(sdk_text(&b).as_deref(), Some("sdk: hgraph, hgraph-sdks"));
+        b.hgraph_sdk_tags = Some(Default::default());
+        assert!(sdk_text(&b).unwrap().ends_with("hgraph-sdks tags: none"));
+        b.hgraph_sdk_tags = Some(["0.9.35".into(), "0.9.34".into()].into());
+        assert!(
+            sdk_text(&b)
+                .unwrap()
+                .ends_with("hgraph-sdks tags: 0.9.34, 0.9.35")
+        );
     }
 
     /// hgl-ai#1321: `builder list` says how long a host's recent jobs waited to start.

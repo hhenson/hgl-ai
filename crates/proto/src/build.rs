@@ -733,6 +733,9 @@ pub struct BuilderRecord {
     /// an older builder that does not report them, so its SDKs are unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdks: Option<BTreeSet<String>>,
+    /// Complete installations under `hgraph-sdks` at the last probe. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hgraph_sdk_tags: Option<BTreeSet<String>>,
     pub updated_at: String,
     /// Service-manager counters for the process serving this lane, where available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
