@@ -200,6 +200,9 @@ pub struct ReleaseAttempt {
     /// FORGE-9: the required jobs, stored with the attempt so a restart judges the same ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<hgl_ai_config::ReleaseCheck>,
+    /// The two release jobs, recorded before either request goes to a builder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builds: Option<crate::builds::Requests>,
 }
 
 impl ReleaseAttempt {

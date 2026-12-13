@@ -111,13 +111,19 @@ it("renders the builders table with nested running builds", () => {
           total_steps: 59,
         }],
       }],
-      queued: [],
+      queued: ["20261207-180000-aaa111", "20261207-180001-bbb222"].map((id) => ({
+        id, host: "linux192", platform: "linux", repo: "hgl-ai", status: "queued",
+        started_at: "20261207T180400Z", issue: null, pr: null, title: null,
+        head: null, base: null, requester: null, current_step: null, step_index: null, total_steps: null,
+      })),
     },
   });
   store.flush();
   const html = renderToStaticMarkup(createElement(BuildersTable, { store, timezone: "UTC" }));
   expect(html).toContain("linux192");
   expect(html).toContain("1/7");
+  expect(html).toContain("Queued builds by platform");
+  expect(html).toContain("linux 2");
   expect(html).toContain("test 9/59");
   expect(html).toContain("171823-a2aad9");
   expect(html).toContain("hgl-ai#1389 Show builder status");
@@ -125,6 +131,20 @@ it("renders the builders table with nested running builds", () => {
   expect(html).toContain("https://forge.example/hhenson/hgl-ai/commit/abcdef1234567890");
   expect(html).toContain("w20");
   expect(html).toContain(">5m 00s<");
+
+  // The watch moves one job while the snapshot still shows both at source.
+  store.put("HGL_HOSTS", "builder.peer", JSON.stringify({
+    label: "peer", platform: "linux", executor: "local", state: "active",
+    reachable: true, slots: 1, busy: 0, updated_at: "20261207T180400Z",
+  }));
+  const id = "20261207-180000-aaa111";
+  store.put("HGL_BUILD", "run." + id, JSON.stringify({
+    id, repo: "hgl-ai", host: "peer", platform: "linux", status: "queued",
+  }));
+  store.flush();
+  expect(store.rows("builders").map((b) => b.queue_depth)).toEqual([1, 1]);
+  const moved = renderToStaticMarkup(createElement(BuildersTable, { store, timezone: "UTC" }));
+  expect(moved).toContain("linux 2");
 });
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });

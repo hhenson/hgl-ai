@@ -148,7 +148,7 @@ pub async fn watch_with_refresh(
                         &known_owners,
                         &repo_pins,
                     )?;
-                    let opts = PassOpts::from_settings(settings, prepare, &holder);
+                    let opts = PassOpts::from_settings(settings, bus, prepare, &holder);
                     Box::pin(pass_with_tick(
                         &providers.fork,
                         &providers.public,

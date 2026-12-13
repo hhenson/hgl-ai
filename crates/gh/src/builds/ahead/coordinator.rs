@@ -39,6 +39,8 @@ struct Snapshot {
     skip_paths: Vec<String>,
     queue_revision: u64,
     failed: BTreeMap<u64, Failure>,
+    /// Only the builder can stop its steps and publish the terminal result.
+    stopping: BTreeSet<String>,
     /// A single initial candidate needs no ahead build. A single survivor
     /// of a replacement can need one on a different base.
     active: bool,
@@ -152,26 +154,30 @@ impl Coordinator {
             let main = forge.main_head(repo).await?;
             let list = self.candidates.read(forge, s, bus, repo, &main).await?;
             let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
+            let record = entry
+                .map(|e| serde_json::from_str::<Record>(&e.value))
+                .transpose()
+                .map_err(|_| invalid("unreadable build queue"))?;
             // H1 can commit before we checkpoint. Even a return to the old
             // list (including an empty one) must retire the intervening jobs.
             let change = if queue_revision == old.queue_revision {
                 QueueChange::Unchanged
             } else {
-                let record = entry
-                    .map(|e| serde_json::from_str::<Record>(&e.value))
-                    .transpose()
-                    .map_err(|_| invalid("unreadable build queue"))?;
-                match record {
+                match &record {
                     Some(r) if !r.coordinator => QueueChange::Manual,
                     Some(r) if !r.targets.is_empty() => QueueChange::Interrupted,
                     _ if old.active => QueueChange::Interrupted,
                     _ => QueueChange::Unchanged,
                 }
             };
+            let mut record = record.unwrap_or_default();
+            let follow_running = record.coordinator && !record.running.is_empty();
             if change != QueueChange::Interrupted
                 && list.is_empty()
                 && old.targets.is_empty()
                 && old.failed.is_empty()
+                && old.stopping.is_empty()
+                && !follow_running
             {
                 return Ok(());
             }
@@ -184,6 +190,27 @@ impl Coordinator {
                 recipe: recipe(bus, repo).await?,
                 names: s.gate_rules(repo).verdicts,
             };
+            // A queue saved before #1988 has no per-pair trees.
+            for pos in old.positions.iter().chain(&old.live_positions) {
+                for name in &old.names {
+                    if let Some(platform) = verdict_platform(name) {
+                        record.trees.insert(
+                            pos.want(repo, name, old.recipe).pair(platform),
+                            pos.tree.clone(),
+                        );
+                    }
+                }
+            }
+            let active = Box::pin(active::Active::read(
+                bus,
+                forge,
+                &lock,
+                repo,
+                request.recipe,
+                &self.candidates.open,
+                &record,
+            ))
+            .await?;
             let mut round = Round {
                 revision,
                 forge,
@@ -191,6 +218,8 @@ impl Coordinator {
                 list: &list,
                 stream: self.candidates.stream().to_owned(),
                 candidates: &mut self.candidates,
+                active,
+                follow_running,
             };
             let next = Box::pin(request.reconcile(&mut round, main, &mut old, change)).await?;
             if next != old {
@@ -211,6 +240,8 @@ struct Round<'a, F> {
     list: &'a [Candidate],
     stream: String,
     candidates: &'a mut Candidates,
+    active: active::Active,
+    follow_running: bool,
 }
 
 impl<F: Forge> Round<'_, F> {
@@ -267,6 +298,7 @@ impl Replacement<'_> {
                 .collect(),
             queue_revision: old.queue_revision,
             failed: old.failed.clone(),
+            stopping: round.active.stopping.clone(),
             bases: old.bases.clone(),
             ..Snapshot::default()
         };
@@ -359,6 +391,7 @@ impl Replacement<'_> {
                         next.live_bases.get(&pr).map(String::as_str),
                         live,
                         &next.bases,
+                        &round.active,
                         &mut retry,
                     ))
                     .await?
@@ -429,14 +462,20 @@ impl Replacement<'_> {
             // A manual queue can deliberately cancel one of our jobs.
             // Its absence must not fence the CLI's next --wait poll.
             let resume = retry && change != QueueChange::Manual;
-            if drift || ((old.active || next.active) && ((changed && !landing) || resume)) {
+            // Even an empty queue must forget completed superseded IDs.
+            let cleanup = round.follow_running && next.targets.is_empty();
+            if drift
+                || cleanup
+                || ((old.active || next.active) && ((changed && !landing) || resume))
+            {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
                 revalidate(forge, repo, &next.main, &mut report).await?;
                 if report.pin_changed {
                     return Err(Error::Locked(report.stopped.unwrap_or_default()));
                 }
                 let mut queue = Queue::default();
-                Box::pin(queue.replace(self, &next.targets, &mut report)).await?;
+                Box::pin(queue.replace(self, &next.targets, &mut report, Some(&round.active)))
+                    .await?;
                 next.queue_revision = queue.revision.expect("replaced queue");
                 for id in report.still_running {
                     tracing::info!(repo, id, "superseded ahead build still running");
@@ -468,6 +507,7 @@ impl Replacement<'_> {
         live_base: Option<&str>,
         live: Option<&Position>,
         bases: &BTreeMap<String, BaseParts>,
+        active: &active::Active,
         retry: &mut bool,
     ) -> Result<BTreeMap<String, Notice>> {
         let mut notices = BTreeMap::new();
@@ -486,7 +526,9 @@ impl Replacement<'_> {
                     found.push((raw, v));
                 }
             }
-            *retry |= missing && reuse(&found, &pos.tree).is_none();
+            let building = verdict_platform(name)
+                .is_some_and(|platform| active.matching(&want, platform, &pos.tree).is_some());
+            *retry |= missing && !building && reuse(&found, &pos.tree).is_none();
             for (raw, v) in found {
                 if v.word == VerdictWord::Fail
                     && v.head == pos.head

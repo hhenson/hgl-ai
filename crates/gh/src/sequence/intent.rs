@@ -164,6 +164,26 @@ impl Intent {
             })
     }
 
+    /// A manual binding supersedes an unresolved claim. Expiry can
+    /// remove a queued note without erasing its broker acknowledgement.
+    pub(super) fn confirmed_publication(mut self) -> Option<Self> {
+        match self.delivery {
+            Delivery::Queued { .. } => {}
+            Delivery::Ambiguous {
+                seq: Some(seq),
+                candidate: false,
+                ..
+            } => {
+                self.delivery = Delivery::Queued {
+                    seq,
+                    at: utc_stamp(Utc::now()),
+                };
+            }
+            _ => return None,
+        }
+        Some(self)
+    }
+
     pub fn queued_seq(&self) -> Option<u64> {
         match self.delivery {
             Delivery::Queued { seq, .. } | Delivery::Admitted { seq, .. } => Some(seq),

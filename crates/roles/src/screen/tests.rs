@@ -120,7 +120,12 @@ case "$input" in
   *'known build flaw'*) printf '%s\n' '{"type":"result","subtype":"success","result":"{\"rule\":\"knownblock\",\"action\":\"answer\",\"reply\":\"Record test#9 as a validation limit.\"}"}'; exit 0 ;;
   *'bad action'*) printf '%s\n' '{"type":"result","subtype":"success","result":"{\"rule\":\"progress\",\"action\":\"answer\",\"reply\":\"extra reply\"}"}'; exit 0 ;;
   *'existing report'*) printf '%s\n' '{"type":"result","subtype":"success","result":"{\"rule\":\"question\",\"action\":\"answer\",\"reply\":\"20261129T010000Z Use the existing web step for the report.\"}"}'; exit 0 ;;
-  *'near digest'*) sleep 1 ;;
+  *'near digest'*)
+    if [ -p "$0.started" ] && [ -p "$0.release" ]; then
+      printf 'started\n' > "$0.started"
+      IFS= read -r _ < "$0.release"
+    fi
+    ;;
   *'slow sample'*) touch "$0.started"; sleep 30 ;;
 esac
 printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\":\"progress\",\"action\":\"close\",\"reply\":\"\"}\n```"}'
@@ -227,6 +232,7 @@ async fn live_screen_checks_forward_cases_and_quota_without_holding_originals() 
         controller: controller.clone(),
         usage: &usage,
         cadence: CADENCE,
+        digest_due: None,
     };
     let mut intake = bus.inbox(&Seat::screen()).await.unwrap();
     let mut originals = bus.inbox(&controller).await.unwrap();
@@ -431,6 +437,7 @@ async fn live_a_follow_up_after_each_handled_action_is_fixed_list_item_7() {
         controller: controller.clone(),
         usage: &usage,
         cadence: CADENCE,
+        digest_due: None,
     };
     let mut intake = bus.inbox(&Seat::screen()).await.unwrap();
     let cases = [
@@ -533,6 +540,7 @@ async fn live_screen_resumes_each_write_and_flushes_the_timed_digest_once() {
         controller: controller.clone(),
         usage: &usage,
         cadence: CADENCE,
+        digest_due: None,
     };
     screen
         .record(&mut Digest::default(), 0, &delivery)
@@ -692,8 +700,25 @@ async fn live_screen_recovers_a_dead_lease_and_naks_on_shutdown_or_lease_loss() 
 }
 
 #[cfg(feature = "integration-tests")]
+fn make_fifo(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `cpath` is a valid NUL-terminated path for `mkfifo`.
+    assert_eq!(
+        unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) },
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_due_digest_does_not_cut_short_a_fresh_turn() {
+    use std::io::{BufRead, BufReader, Write};
+
     let hub = Broker::start().await;
     let bus = hub.bus().await;
     let controller = seat("tier-two");
@@ -704,40 +729,93 @@ async fn live_due_digest_does_not_cut_short_a_fresh_turn() {
     let mut intake = bus.shadow_inbox(&controller).await.unwrap();
     let mut originals = bus.inbox(&controller).await.unwrap();
     let bridge = scripted_bridge(hub.dir(), hub.bus().await, true);
+    let started_path = hub.dir().join("data/screen/scripted-claude.started");
+    let release_path = hub.dir().join("data/screen/scripted-claude.release");
+    make_fifo(&started_path);
+    make_fifo(&release_path);
+    // Open both FIFOs read+write so neither side blocks on open and dropping the
+    // release handle on unwind still unblocks the child process (hgl-ai#1961).
+    let started_fifo = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&started_path)
+        .unwrap();
+    let mut started_unblock = started_fifo.try_clone().unwrap();
+    let mut release_fifo = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&release_path)
+        .unwrap();
+
     let usage = UsageQueues::new();
     let (_serve, mut stop) = watch::channel(false);
+    let due = Arc::new(tokio::sync::Notify::new());
     let screen = Screen {
         bridge: &bridge,
         bus: &bus,
         controller,
         usage: &usage,
-        cadence: Duration::from_millis(500),
+        cadence: CADENCE,
+        digest_due: Some(due.clone()),
     };
     let old = bus
         .send(&note(Kind::Done, "Earlier update"))
         .await
         .unwrap()
         .seq;
+    // With `digest_due` set, `screen.step` waits directly on the broker delivery event
+    // (`Duration::MAX`) rather than returning on a short `FETCH_POLL` expiry.
     screen.step(&mut intake, &mut stop).await.unwrap();
+    assert!(bus.screen_log_get(old).await.unwrap().is_some());
     let fresh = bus
         .send(&note(Kind::Note, "near digest"))
         .await
         .unwrap()
         .seq;
-    for original in originals.fetch(2, Duration::from_secs(2)).await.unwrap() {
-        original.ack().await.unwrap();
-    }
-    let (stepped, ()) = tokio::join!(screen.step(&mut intake, &mut stop), async {
-        let digest = originals
-            .fetch(1, Duration::from_secs(3))
+    for _expected in [old, fresh] {
+        let original = originals
+            .fetch(1, Duration::MAX)
             .await
             .unwrap()
             .pop()
             .unwrap();
-        assert_eq!(digest.note.sender, Seat::screen());
-        assert!(digest.note.body.contains(&format!("seq {old} |")));
-        assert!(bus.screen_log_get(fresh).await.unwrap().is_none());
-    });
+        original.ack().await.unwrap();
+    }
+    let (stepped, ()) = tokio::join!(
+        async {
+            let res = screen.step(&mut intake, &mut stop).await;
+            if res.is_err() {
+                let _ = started_unblock.write_all(b"error\n");
+            }
+            res
+        },
+        async {
+            let line = tokio::task::spawn_blocking(move || {
+                let mut reader = BufReader::new(started_fifo);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                line
+            })
+            .await
+            .unwrap();
+            assert_eq!(line.trim(), "started");
+            // The fresh turn is actively running inside `Screen::record`; trigger the
+            // due digest flush and observe it while `fresh` is still unrecorded.
+            due.notify_one();
+            let digest = originals
+                .fetch(1, Duration::MAX)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(digest.note.sender, Seat::screen());
+            assert!(digest.note.body.contains(&format!("seq {old} |")));
+            assert!(bus.screen_log_get(fresh).await.unwrap().is_none());
+            digest.ack().await.unwrap();
+            release_fifo.write_all(b"go\n").unwrap();
+            release_fifo.flush().unwrap();
+        }
+    );
     stepped.unwrap();
     assert_eq!(
         bus.screen_log_get(fresh).await.unwrap().unwrap().action,

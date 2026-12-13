@@ -354,15 +354,20 @@ pub(crate) fn restore_failure(p: &Progress, uuid: Option<&str>, why: &mut String
 
 /// Rows 3 and 4: the merge request may be in: `sent`, and the id GitHub gave. Written as
 /// soon as GitHub accepts it, before it is polled. The id is recorded only for the
-/// intent's first request (`fresh`, not sent before): only then does that request's own
-/// failure say no request of the intent is in (row 6). After an earlier request got no
-/// answer, or one of an earlier attempt, a later id is never recorded, so its failure
-/// leaves the earlier uncertainty as it is.
-pub fn sent(p: &Progress, res: &Merge, fresh: bool, failure: Option<&mut String>) -> Change {
+/// intent's first request (`first_request`, pre-dispatch and not sent before): only then does
+/// that request's own failure say no request of the intent is in (row 6). After an earlier
+/// request got no answer, or one of an earlier attempt, a later id is never recorded, so its
+/// failure leaves the earlier uncertainty as it is.
+pub fn sent(
+    p: &Progress,
+    res: &Merge,
+    first_request: bool,
+    failure: Option<&mut String>,
+) -> Change {
     if !res.may_be_in() {
         return Change::Keep;
     }
-    let first = fresh && !p.sent;
+    let first = first_request && p.pre_dispatch && !p.sent;
     let uuid = if first {
         res.uuid().map(String::from)
     } else {
@@ -937,7 +942,20 @@ mod tests {
         assert!(
             matches!(super::refused(&unanswered, &failed, false), Change::Diagnostic(p) if !p.retired && p.uuid.is_none() && p.has_failure(Some("u-2"), "x"))
         );
-        // A recovered intent (not fresh, not sent): its id is not recorded either.
+        // A recovered pre-dispatch intent records the UUID on its first actual submission.
+        match sent(&new, &accepted, true, None) {
+            Change::Write(p) => assert_eq!((p.sent, p.uuid.as_deref()), (true, Some("u-2"))),
+            c => panic!("{c:?}"),
+        }
+        // A dispatch that may have reached the forge never records a later UUID.
+        let Change::Write(in_flight) = dispatch(&new) else {
+            panic!("dispatch clears pre_dispatch")
+        };
+        match sent(&in_flight, &accepted, true, None) {
+            Change::Write(p) => assert_eq!((p.sent, p.uuid), (true, None)),
+            c => panic!("{c:?}"),
+        }
+        // A legacy or unconfirmed recovery (first_request=false) never records its id either.
         match sent(&new, &accepted, false, None) {
             Change::Write(p) => assert_eq!((p.sent, p.uuid), (true, None)),
             c => panic!("{c:?}"),

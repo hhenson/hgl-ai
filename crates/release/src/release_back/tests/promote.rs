@@ -404,6 +404,7 @@ fn ref_of(fix: &GitFixture, full_ref: &str) -> Option<String> {
 /// A released-back repository: fork and public bare repositories at a cut-over baseline P,
 /// one fork change M that fixes a public issue taken in as forge issue 77.
 struct Harness {
+    builds: Mutex<crate::builds::Verdict>,
     fork: GitFixture,
     public: GitFixture,
     store: CrashStore,
@@ -441,6 +442,7 @@ impl Harness {
             is_issue: true,
         });
         let h = Self {
+            builds: Mutex::new(crate::builds::Verdict::Passed),
             fork_port: ScriptedPort::new([("alpha", fork.url())]),
             public_port: ScriptedPort::new([("alpha", public.url())]),
             fork,
@@ -474,6 +476,7 @@ impl Harness {
     fn pass_opts<'a>(&'a self, holder: &'a str) -> PassOpts<'a> {
         let now = *self.now.lock().unwrap();
         PassOpts {
+            builds: &self.builds,
             expected: None,
             prepare: PrepareOpts {
                 repo: "alpha",
@@ -553,6 +556,7 @@ impl Harness {
 #[tokio::test]
 async fn green_candidate_promotes_then_moves_public_and_replies_once() {
     let h = Harness::new();
+    *h.builds.lock().unwrap() = crate::builds::Verdict::Pending("macos".into());
 
     // Steps 1 to 5: the attempt is stored, R kept on the fork, the candidate pushed.
     let out = h.pass().await.unwrap();
@@ -575,6 +579,9 @@ async fn green_candidate_promotes_then_moves_public_and_replies_once() {
 
     // Steps 6 and 7.
     h.api.green(&id, &r);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    assert_eq!(h.public_main(), h.p);
+    *h.builds.lock().unwrap() = crate::builds::Verdict::Passed;
     h.advance(5);
     let out = h.pass().await.unwrap();
     assert_eq!(
@@ -733,9 +740,14 @@ async fn stopped_in_promoting_with_the_update_lost_or_arrived() {
         assert!(err.to_string().contains("scripted crash"), "{err}");
         assert_eq!(h.attempt().await.2, AttemptState::Promoting);
         assert_eq!(h.public_main(), h.p, "the update was not sent");
+        *h.builds.lock().unwrap() = crate::builds::Verdict::Pending("missing receipt".into());
         if arrived {
             // The update reached the public repository; the answer was lost.
             run_git(&h.public.bare, &["update-ref", "refs/heads/main", &r, &h.p]);
+        } else {
+            assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+            assert_eq!(h.public_main(), h.p);
+            *h.builds.lock().unwrap() = crate::builds::Verdict::Passed;
         }
         let out = h.pass().await.unwrap();
         assert!(
@@ -1514,16 +1526,17 @@ async fn a_reclosed_item_waits_a_day_from_its_latest_closure() {
     assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
 }
 
-/// Review 5956 (live NATS JetStream, integration tier: recipe step `release-back-integration`):
-/// an alert replayed under its identity after the hub's deduplication window has expired is
-/// found among the retained notes and not sent again. Real time; a missing server fails.
+/// The watcher uses its lander grant to recover the reservation and dispatch
+/// both release builds on the first pass that can push the candidate.
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_watcher_releases_only_a_verified_closed_unmerged_reservation() {
     use super::super::store::BusReleaseStore;
+    use hgl_ai_build::store::recipe_put;
     use hgl_ai_bus::{Bus, parse_credential};
     use hgl_ai_install::nats::{Auth, render_conf};
     use hgl_ai_install::users::{Registry, Role};
+    use hgl_ai_proto::build::{BuildJob, BuilderRecord};
     use hgl_ai_test_hub::HubOptions;
 
     let mut registry = Registry::default();
@@ -1534,17 +1547,38 @@ async fn live_watcher_releases_only_a_verified_closed_unmerged_reservation() {
     };
     let admin = issue("fixture-admin", Role::Admin);
     let watcher = issue("release-watch", Role::Lander);
+    let builder = issue("release-builder", Role::Builder);
     let dir = tempfile::tempdir().unwrap();
     let hub = HubOptions::conf(render_conf(
         "127.0.0.1",
         0,
         dir.path(),
-        &Auth::Users(&registry),
+        &Auth::Accounts(&registry),
     ))
     .start();
-    let admin = Bus::connect_with(hub.url(), Some(admin)).await.unwrap();
+    // Both publishers share a host but sign as distinct hub users.
+    let mut publisher = hgl_ai_config::Config::new("release-hub");
+    publisher.hub.url = hub.url().into();
+    let admin = Bus::connect_configured(&publisher, Some(admin))
+        .await
+        .unwrap();
+    assert_eq!(admin.note_sender().unwrap().as_str(), "fixture-admin");
     admin.provision().await.unwrap();
-    let watcher = Bus::connect_with(hub.url(), Some(watcher)).await.unwrap();
+    let watcher = Bus::connect_configured(&publisher, Some(watcher))
+        .await
+        .unwrap();
+    let mut cfg = hgl_ai_config::Config::new("client");
+    cfg.hub.url = hub.url().into();
+    cfg.github.repos = vec!["alpha".into()];
+    cfg.single_user = Some(hgl_ai_config::SingleUser {
+        seat_keys: [(
+            hgl_ai_proto::Seat::new("release-watch").unwrap(),
+            watcher.nkey_public().unwrap(),
+        )]
+        .into(),
+        ..Default::default()
+    });
+    let builder = Bus::connect_configured(&cfg, Some(builder)).await.unwrap();
     let owner = BusReleaseStore::new(&admin);
     let store = BusReleaseStore::new(&watcher);
     let h = Harness::new();
@@ -1558,7 +1592,21 @@ async fn live_watcher_releases_only_a_verified_closed_unmerged_reservation() {
     pending.rest.insert("base".into(), h.m.clone().into());
     pending.rest.insert("head".into(), h.p.clone().into());
     let rev = owner.save_version("alpha", &pending, 0).await.unwrap();
-    let opts = h.pass_opts("release-watch");
+    let recipe = "repo = 'alpha'\n[[step]]\nname = 'suite'\nrun = 'true'\n";
+    let (_, recipe_rev) = recipe_put(&admin, recipe, None).await.unwrap();
+    let mut inboxes = Vec::new();
+    for platform in ["linux", "macos"] {
+        let b: BuilderRecord = serde_json::from_value(serde_json::json!({
+            "label":platform, "inbox":format!("builder-{platform}"), "platform":platform,
+            "executor":"local","reachable":true,"state":"active","slots":1,"busy":0,
+            "updated_at":"20261213T080000Z"
+        }))
+        .unwrap();
+        admin.builder_put(&b).await.unwrap();
+        inboxes.push(b.inbox);
+    }
+    let mut opts = h.pass_opts("release-watch");
+    opts.builds = &watcher;
     let pass = || {
         release_pass(
             &h.fork_port,
@@ -1579,7 +1627,31 @@ async fn live_watcher_releases_only_a_verified_closed_unmerged_reservation() {
         Some((pending, rev))
     );
     let (record, _) = owner.load_record("alpha").await.unwrap().unwrap();
-    assert_eq!(record.attempt.unwrap().tag, None);
+    let attempt = record.attempt.unwrap();
+    assert_eq!(attempt.tag, None);
+    let r = attempt.release_commit.unwrap();
+    assert_eq!(
+        ref_of(&h.fork, &fork_release_ref(&attempt.id)),
+        Some(r.clone())
+    );
+    for inbox in inboxes {
+        // Single-user intake accepts only the named lander's signature.
+        let (notes, _) = builder.read_page(&[inbox], 1, 10).await.unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].note.sender.as_str(), "release-watch");
+        let job: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
+        job.check(&notes[0].note).unwrap();
+        assert!(job.is_release());
+        assert_eq!(job.head, r);
+        assert_eq!(job.recipe_rev, Some(recipe_rev));
+    }
+    h.api.green(&attempt.id, &r);
+    recipe_put(&admin, recipe, None).await.unwrap();
+    let result = pass().await.unwrap();
+    assert!(
+        matches!(result, PassOutcome::Failed { reason, .. } if reason.contains("recipe changed"))
+    );
+    assert_eq!(h.public_main(), h.p);
 }
 
 #[cfg(feature = "integration-tests")]

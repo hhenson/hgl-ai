@@ -159,6 +159,9 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             r.from, r.host, r.from
         );
     }
+    if let Some(reason) = s.placement() {
+        let _ = writeln!(o, "  {reason}");
+    }
     if let Some(q) = s.queued_ms {
         let _ = writeln!(o, "  queued {} before it started", ms(q));
     }

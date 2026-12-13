@@ -344,24 +344,25 @@ impl<F: Forge> TaskSequence<'_, F> {
     pub(super) async fn due_dispatch(
         &self,
         settings: &Settings,
-        now: DateTime<Utc>,
+        now: impl Fn() -> DateTime<Utc>,
         planned: &Seat,
         item: &Item,
         proof: &LandingProof,
         branch: Option<&str>,
     ) -> Dispatch {
-        let mut checks = Checks {
-            now,
-            reasons: vec![],
-        };
         let (mode, holds, trees, hosts, threads, policy) = tokio::join!(
             self.bus.state_get("mode"),
             self.bus.state_get(dispatch_hold::KEY),
             self.bus.trees_strict(),
-            self.bus.dispatch_hosts(now),
+            self.bus.dispatch_hosts(now()),
             self.bus.threads_strict::<Thread>(),
             self.bus.state_get(hgl_ai_proto::usage_dispatch::KEY),
         );
+        // A bridge can refresh during the predecessor or host read.
+        let mut checks = Checks {
+            now: now(),
+            reasons: vec![],
+        };
         match mode {
             Ok(mode) => checks.mode(mode.as_ref()),
             Err(_) => checks.unavailable("HGL_STATE/mode"),

@@ -46,6 +46,30 @@ impl Bus {
         ))
         .await?;
         bus.intake = Arc::new(intake);
+        let name = std::env::var("HGL_AI_SEAT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.host.clone());
+        // A service and the local seats can publish with different keys on
+        // the same host. Keep the service's hub user for signed intake.
+        let local = Seat::new(name).ok();
+        let user = bus.note_sender.take();
+        let sender = match bus.credential_role() {
+            Some(role) if role != "seat" => user.or(local),
+            _ => local.or(user),
+        };
+        bus.note_sender = match (&cfg.single_user, bus.nkey_public()) {
+            (Some(policy), Some(key)) => sender
+                .filter(|seat| policy.seat_keys.get(seat) == Some(&key))
+                .or_else(|| {
+                    policy
+                        .seat_keys
+                        .iter()
+                        .find(|(_, k)| **k == key)
+                        .map(|(seat, _)| seat.clone())
+                }),
+            _ => sender,
+        };
         Ok(bus)
     }
 
