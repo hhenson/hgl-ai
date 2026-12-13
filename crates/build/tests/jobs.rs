@@ -4925,6 +4925,39 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
                 .as_deref()
                 .is_some_and(|why| !handover || why.contains("outgoing PID"))
     };
+    let assert_queued_together = async |handover: bool| {
+        let lp = queued(&r, &leader.id).await;
+        assert!(
+            lp.as_ref()
+                .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID"))),
+            "leader not ranked first: {lp:?}"
+        );
+        let fp = queued(&r, &follower.id).await;
+        assert!(
+            fp.as_ref().is_some_and(|p| {
+                p.0 == 1 && p.1.contains(&leader.id) && (!handover || p.1.contains("outgoing PID"))
+            }),
+            "follower not attached at rank 1: {fp:?}"
+        );
+        let op = queued(&r, &other.id).await;
+        assert!(
+            op.as_ref()
+                .is_some_and(|p| p.0 == 2 && (!handover || p.1.contains("outgoing PID"))),
+            "other not ranked second: {op:?}"
+        );
+        let rp = queued(&r, &ready.id).await;
+        assert!(
+            rp.as_ref()
+                .is_some_and(|p| p.0 == 3 && (!handover || p.1.contains("outgoing PID"))),
+            "ready gate not ranked third: {rp:?}"
+        );
+        let w = waiting(&r).await;
+        assert!(
+            w.as_ref()
+                .is_some_and(|w| w.0 == 3 && (!handover || w.1.contains("outgoing PID"))),
+            "builder waiting count mismatch: {w:?}"
+        );
+    };
     let what = "the repeat took a queue place";
     leader_run
         .run(what, |s| expect_queued(s, 1, false).then_some(()))
@@ -4949,6 +4982,7 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
             .then_some(())
     })
     .await;
+    assert_queued_together(false).await;
 
     let (in_stop, _in_hup, incoming) = r.incoming(&r.cfg, None);
     let _ = r.hup.send(true);
@@ -4976,6 +5010,7 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
             .then_some(())
     })
     .await;
+    assert_queued_together(true).await;
     store::cancel_queued(&r.bus, &ready.id).await.unwrap();
     std::fs::write(&go, "").unwrap();
     for j in [&busy, &leader, &other] {
