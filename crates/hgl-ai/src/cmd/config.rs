@@ -82,6 +82,9 @@ async fn check_caps(
             .collect();
         for repo in repos {
             warn(repo, other.fleet.open_prs.get(repo).copied());
+            if other.fleet.open_prs.contains_key(repo) && !other.github.repos.contains(repo) {
+                eprintln!("WARN [fleet.open_prs] {repo} is missing from coordinator github.repos");
+            }
         }
         return;
     }
@@ -96,6 +99,11 @@ async fn check_caps(
         && let Some(snapshot) =
             capacity::Snapshot::read(&entry.value, chrono::Utc::now().timestamp())
     {
+        for repo in cfg.fleet.open_prs.keys() {
+            if !snapshot.repos.contains_key(repo) {
+                eprintln!("WARN [fleet.open_prs] {}", capacity::missing_row(repo));
+            }
+        }
         for (repo, row) in snapshot.repos {
             if cfg.fleet.open_prs.contains_key(&repo) || cfg.github.repos.contains(&repo) {
                 warn(&repo, row.cap);

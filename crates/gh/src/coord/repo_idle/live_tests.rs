@@ -260,6 +260,37 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
         .unwrap();
     assert_eq!(admitted.repos["demo"].tasks, [900]);
     assert!(work.pending.is_empty());
+
+    // Losing the tree after publication must not turn the bridge's earlier
+    // acknowledgement into an end. Only a matching end releases this slot.
+    let tree = &work.trees[0];
+    bus.tree_del(&tree.key()).await.unwrap();
+    let (held, work) = refresh(&fx, &bus, &[]).await.unwrap();
+    assert_eq!(held.repos["demo"].tasks, [900]);
+    assert_eq!(work.pending.len(), 1);
+    bus.ended_put(&tree.seat, &tree.task, delivery.seq)
+        .await
+        .unwrap();
+    let (released, work) = refresh(&fx, &bus, &[]).await.unwrap();
+    assert!(released.repos["demo"].tasks.is_empty());
+    assert!(work.pending.is_empty());
+
+    // A legacy tree may have no note sequence at all.
+    let mut legacy = tree.clone();
+    legacy.task.issue = 901;
+    legacy.seq = None;
+    bus.tree_put(&legacy).await.unwrap();
+    fx.run(history.publish(&forge, &bus, &fx.s, &round, cadence))
+        .await
+        .unwrap();
+    bus.tree_del(&legacy.key()).await.unwrap();
+    let (held, _) = refresh(&fx, &bus, &[]).await.unwrap();
+    assert_eq!(held.repos["demo"].tasks, [901]);
+    note.issue = 901;
+    note.kind = Kind::Closed;
+    bus.send(&note).await.unwrap();
+    let (closed, _) = refresh(&fx, &bus, &[]).await.unwrap();
+    assert!(closed.repos["demo"].tasks.is_empty());
 }
 
 #[tokio::test]

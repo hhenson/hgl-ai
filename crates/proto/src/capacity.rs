@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 
 pub const KEY: &str = "caps";
 
+pub fn missing_row(repo: &str) -> String {
+    format!("cap not read: {repo} (no current capacity row)")
+}
+
 /// Explain a policy disagreement the same way in dispatch and config check.
 pub fn cap_mismatch(repo: &str, local: Option<u32>, coordinator: Option<u32>) -> Option<String> {
     match (local, coordinator) {
@@ -37,6 +41,11 @@ pub struct Assignment {
     pub seat: Seat,
     pub seq: u64,
     pub class: Option<TaskClass>,
+    /// Only unadmitted inbox notes expire on settlement. Older snapshots
+    /// did not distinguish these from admitted work, so retain those until
+    /// the next coordinator round or a matching end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_flight: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]

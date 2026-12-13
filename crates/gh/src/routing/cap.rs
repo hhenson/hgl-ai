@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use hgl_ai_bus::{Bus, StreamNote, TickClock, UtcClock};
-use hgl_ai_proto::capacity::{Assignment, KEY, Pull, Row, Snapshot};
+use hgl_ai_proto::capacity::{self, Assignment, KEY, Pull, Row, Snapshot};
 use hgl_ai_proto::{
     HostRecord, Kind, Note, Role, Seat, TaskClass, TreeRecord, check_head, repo_key,
 };
@@ -177,6 +177,7 @@ fn fold(pending: &mut Vec<Assignment>, seq: u64, note: &Note) {
                 seat: note.recipient.clone(),
                 seq,
                 class: note.class,
+                in_flight: true,
             });
         }
         // Landed only ends a matching checkout. Wait for the bridge’s HGL_ENDED record.
@@ -200,15 +201,18 @@ impl Work {
         // Retained notes outlive their reservations, including assignments from
         // before HGL_ENDED. Read each inbox once, before the trees: the bridge
         // can admit work and acknowledge the note during this observation.
-        if !pending.is_empty() {
+        if pending.iter().any(|a| a.in_flight) {
             let (_, first, _) = bus.notes_window().await?;
-            pending.retain(|a| a.seq >= first && !a.seat.is_broadcast());
-            let mut settled: BTreeMap<_, _> = pending.iter().map(|a| (a.seat.clone(), 0)).collect();
+            let mut settled: BTreeMap<_, _> = pending
+                .iter()
+                .filter(|a| a.in_flight)
+                .map(|a| (a.seat.clone(), 0))
+                .collect();
             for (seat, floor) in &mut settled {
                 // A seat without an inbox receives retained unicast on first use.
                 *floor = bus.inbox_settled_through(seat).await?.unwrap_or(0);
             }
-            pending.retain(|a| a.seq > settled[&a.seat]);
+            pending.retain(|a| !a.in_flight || (a.seq >= first && a.seq > settled[&a.seat]));
         }
         let trees = bus.trees_strict().await?;
         let mut live = Vec::new();
@@ -250,7 +254,12 @@ impl Work {
             }
         }
         // Retire ended assignments from the cursor as well as this observation.
-        pending.retain(|a| !implementor(hosts, &a.seat) || queued.iter().any(|q| q.seq == a.seq));
+        pending.retain(|a| {
+            !implementor(hosts, &a.seat)
+                || queued
+                    .iter()
+                    .any(|q| q.seq == a.seq && q.seat == a.seat && q.task == a.task)
+        });
         for seat in hosts
             .iter()
             .flat_map(|h| &h.seats)
@@ -270,6 +279,7 @@ impl Work {
                     seat: seat.seat.clone(),
                     seq: turn.through.unwrap_or(0),
                     class: None,
+                    in_flight: false,
                 });
             }
         }
@@ -288,6 +298,7 @@ impl Work {
             seat: t.seat.clone(),
             class: t.class,
             seq: t.handoff_seq.max(t.seq).unwrap_or(0),
+            in_flight: false,
         }));
         all
     }
@@ -569,9 +580,10 @@ async fn observe_with_prior<F: Forge>(
         if name != repo && !work.trees.iter().any(|t| t.task.repo == *name) {
             continue;
         }
-        let capped = name == repo && s.open_pr_caps.contains_key(name);
+        let local = s.open_pr_caps.get(name).copied();
+        let capped = name == repo && (local.is_some() || row.cap.is_some());
         if capped || row.pulls.iter().any(|p| p.clean) {
-            let Ok(checked) = Box::pin(refresh_inventory(
+            if let Ok(checked) = Box::pin(refresh_inventory(
                 forge_for,
                 bus,
                 s,
@@ -580,13 +592,18 @@ async fn observe_with_prior<F: Forge>(
                 &delta.changes,
             ))
             .await
-            else {
+            {
+                for pull in checked.into_values() {
+                    releases.add_clean(name, pull);
+                }
+            } else if capped && row.cap != local {
+                // Keep the mismatch even when inventory fails. Removing this
+                // row could erase the only limit. Trust no clean PR releases.
+                row.pulls.clear();
+            } else {
                 // A failed inventory read cannot prove even an apparently empty repository free.
                 unavailable.push(name.clone());
                 continue;
-            };
-            for pull in checked.into_values() {
-                releases.add_clean(name, pull);
             }
         }
         // An absent tree alone cannot withdraw a counted task between rounds.
@@ -920,15 +937,24 @@ impl Releases {
     }
 }
 
-fn decision(snapshot: &Snapshot, repo: &str, limit: u32) -> std::result::Result<String, String> {
+pub(crate) fn check_limit(
+    s: &Settings,
+    snapshot: &Snapshot,
+    repo: &str,
+) -> std::result::Result<Option<String>, String> {
+    let local = s.open_pr_caps.get(repo).copied();
     let Some(row) = snapshot.repos.get(repo) else {
-        return Err(format!("cap not read: {repo} (no current capacity row)"));
+        return match local {
+            Some(_) => Err(capacity::missing_row(repo)),
+            None => Ok(None),
+        };
     };
-    if let Some(why) = hgl_ai_proto::capacity::cap_mismatch(repo, Some(limit), row.cap) {
+    if let Some(why) = capacity::cap_mismatch(repo, local, row.cap) {
         return Err(why);
     }
+    let Some(limit) = local else { return Ok(None) };
     if row.available() {
-        return Ok(format!("cap: {} of {limit}", row.count));
+        return Ok(Some(format!("cap: {} of {limit}", row.count)));
     }
     let reasons = row
         .pulls
@@ -952,17 +978,6 @@ fn decision(snapshot: &Snapshot, repo: &str, limit: u32) -> std::result::Result<
         row.count,
         reasons.join(", ")
     ))
-}
-
-pub(crate) fn check_limit(
-    s: &Settings,
-    snapshot: &Snapshot,
-    repo: &str,
-) -> std::result::Result<Option<String>, String> {
-    s.open_pr_caps
-        .get(repo)
-        .map(|limit| decision(snapshot, repo, *limit))
-        .transpose()
 }
 
 fn repo_refusal(
@@ -1344,7 +1359,9 @@ mod tests {
             cadence_secs: 30,
             ..Default::default()
         };
-        assert!(decision(&snapshot, "demo", 2).is_err());
+        let mut s = crate::testutil::settings();
+        s.open_pr_caps.insert("demo".into(), 2);
+        assert!(check_limit(&s, &snapshot, "demo").is_err());
         snapshot.repos.insert(
             "demo".into(),
             Row {
@@ -1356,18 +1373,26 @@ mod tests {
         assert!(Snapshot::read(&encoded, 161).is_none());
         assert!(Snapshot::read(&encoded, 99).is_none());
         assert_eq!(
-            decision(&Snapshot::read(&encoded, 160).unwrap(), "demo", 2).unwrap(),
-            "cap: 0 of 2"
+            check_limit(&s, &Snapshot::read(&encoded, 160).unwrap(), "demo").unwrap(),
+            Some("cap: 0 of 2".into())
         );
+        s.open_pr_caps.clear();
         assert_eq!(
-            decision(&snapshot, "demo", 3).unwrap_err(),
+            check_limit(&s, &snapshot, "demo").unwrap_err(),
+            "no local cap for demo (coordinator cap 2)"
+        );
+        s.open_pr_caps.insert("demo".into(), 3);
+        assert_eq!(
+            check_limit(&s, &snapshot, "demo").unwrap_err(),
             "cap mismatch for demo (coordinator cap 2, local cap 3)"
         );
         snapshot.repos.get_mut("demo").unwrap().cap = None;
         assert_eq!(
-            decision(&snapshot, "demo", 3).unwrap_err(),
+            check_limit(&s, &snapshot, "demo").unwrap_err(),
             "coordinator has no cap for demo (local cap 3)"
         );
+        s.open_pr_caps.clear();
+        assert_eq!(check_limit(&s, &snapshot, "demo").unwrap(), None);
         snapshot.repos.get_mut("demo").unwrap().tasks.push(1);
         assert!(Snapshot::read(&serde_json::to_string(&snapshot).unwrap(), 105).is_none());
     }
