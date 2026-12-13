@@ -567,10 +567,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - **On the forge.** `hgl-ai build gate REPO PR` (and `hgl-ai build gate REPO --ahead PR...`
     for queued clean pull requests on successive projected bases) reads the repository
     through its configured `[forge]` profile with no GitHub sign-in (hgl-ai#1894), asks
-    builders for every verdict named in `[github.gate.<repo>] verdicts` on current forge
-    `main` under the active recipe, and judges the resulting `HGL_VERDICTS` keys (reusing a
-    passing verdict for an identical landing merge-tree under the same recipe). `hgl-ai build
-    recipe check` verifies that the active hub recipe matches forge `main`.
+    builders for every applicable verdict named in `[github.gate.<repo>] verdicts` on
+    current forge `main` under the active recipe (skipping all verdicts when every changed
+    path matches `verdicts_skip_paths`), and judges the resulting `HGL_VERDICTS` keys
+    (reusing a passing verdict for an identical landing merge-tree under the same recipe).
+    `hgl-ai build recipe check` verifies that the active hub recipe matches forge `main`.
   - The builder refuses a verdict for another platform, a job without a pull request, a
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
     revision. It merges the head onto `base`, runs the current recipe with its path

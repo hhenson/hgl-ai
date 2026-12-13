@@ -89,10 +89,12 @@ In practice:
   ideas. The spec is not appropriate and without a conversation I do not think what has
   been written down is appropriate at all"). Before the discussion there is only a short
   design issue stating the need, what is known and what is open — no rule text, no
-  proposed chapter and no specification pull request dispatched. The venue is left to
-  the owner; if a tracked conversation is used, follow `docs/owner.md` OWN-3 and OWN-4.
-  Once the discussion's outcome is recorded on the design issue, the architect or
-  designer writes the design from what was agreed. Refinements of agreed or proposed
+  proposed chapter and no specification pull request dispatched. The controller requests
+  the live session with the owner from that short issue (the venue is left to the owner;
+  if a tracked conversation is used, follow `docs/owner.md` OWN-3 and OWN-4), records
+  the outcome on the originating design issue regardless of venue, and only then
+  dispatches the design for the architect or designer to write from what was agreed.
+  Refinements of agreed or proposed
   rules (a gap, a contradiction, a missing code) keep the existing route: write the
   design (parent issues such as hgl-compiler P-F1..P-F5, design notes in the owning
   repository) and propose each open point to the owner as a question with options and a
@@ -189,8 +191,9 @@ In practice:
   The actual head must pass ROLE-20.
   Before each hgl-ai landing, the controller runs `hgl-ai build gate REPO PR` (or
   `hgl-ai build gate REPO --ahead PR...` for queued clean pull requests) so the
-  builders judge the repository's BUILD-15 verdicts (linux and macOS for hgl-ai) on a
-  trial merge of the exact head onto current forge `main` under the current recipe.
+  builders judge the repository's applicable BUILD-15 verdicts (linux and macOS for
+  hgl-ai, unless every changed path matches `verdicts_skip_paths`) on a trial merge
+  of the exact head onto current forge `main` under the current recipe.
   The forge runs no hosted checks; these local gate verdicts are the pull request's
   checks (HPH, 2026-11-30, "The full local tests is what
   supports the remote exception of not needing a full test run. This should be documented as a
@@ -276,11 +279,12 @@ In practice:
   coordinated. When a receipt is required, the change waits for another family.
   Failover preserves access to an independent family (PROTO-17).
 - **ROLE-20 — Checks.** The forge runs no hosted checks; gate builds are the pull request's
-  checks. The gate needs the BUILD-15 verdicts that `[github.gate.<repo>] verdicts` names
-  for the exact head on current forge `main` and the current recipe, and the forge must
-  report the pull request mergeable. `hgl-ai build gate REPO PR` (or `--ahead PR...` on
-  successive projected bases), `gh land` and `gh merge-if-clean` request and judge those
-  verdicts through the repository's configured `[forge]` profile.
+  checks. The gate needs the applicable BUILD-15 verdicts that `[github.gate.<repo>] verdicts`
+  names for the exact head on current forge `main` and the current recipe (unless every
+  changed path matches `verdicts_skip_paths`), and the forge must report the pull request
+  mergeable. `hgl-ai build gate REPO PR` (or `--ahead PR...` on successive projected bases),
+  `gh land` and `gh merge-if-clean` request and judge those verdicts through the
+  repository's configured `[forge]` profile.
   GitHub's hosted checks gate a release to the public mirror, not a pull request (owner
   decision H, design.md §12.10). `[github.gate.<repo>] hosted` still says how a provider's
   check runs and statuses count; the forge reports none.
@@ -398,8 +402,10 @@ In practice:
   outside the fix's diff is a follow-up issue by rule. A fix that goes beyond the
   findings is said so in the receipt and what it added is reviewed in full. A
   reviewer new to the pull request is in round 1 whenever it is asked, and on the
-  compiler repository the final reviewer (Astra) reads from round 1 alongside the
-  first, not after it. The receipt
+  compiler repository, for paths that use an Astra final reviewer (in-flight Claude- or
+  Kimi-written pull requests; see Reviewer families — pull requests written by
+  `gpt-6.3-astra` go to Gemini Carbon instead), the final reviewer reads from round 1
+  alongside the first, not after it. The receipt
   binds the new exact head (ROLE-9); ROLE-10, ROLE-11 and ROLE-20 stay in force.
   Code carries it: every `review` request (the pool's or `hgl-ai note send --kind
   review`) is stamped at send with the round (1, or one more than the heads this
@@ -415,20 +421,25 @@ In practice:
   first round lists every finding; later rounds cover the fix diff only; the final
   reviewer (Astra on compiler) reads from round 1, alongside the first, not after
   it; after round 2 a P2 outside the fix diff becomes a follow-up issue".
-- **No sleeps or generic time-outs in tests (owner 2026-12-12, hgl-ai#1941).** Tests
-  wait on events (notifies, channels, watched files, hub messages) or run on virtual
-  time (paused Tokio clock or an injected clock, hgl-ai#305); a fixed time-out is
-  allowed only as a hang guard around an event wait, never as the tested condition.
-  The `test-sleeps` recipe step ratchets the baseline down. A new sleep, polling loop
-  or deadline assertion in a test is a P2 review finding. Flaky timing tests are
-  converted to wait on events or virtual time, never given longer time-outs.
+- **No sleeps or generic time-outs in tests (owner 2026-12-12, hgl-ai#1941; testing
+  strategy direction 2026-12-13, hgl-ai#1942).** Tests wait on events (notifies,
+  channels, watched files, hub messages) or run on virtual time (paused Tokio clock or
+  an injected clock, hgl-ai#305); a fixed time-out is allowed only as a hang guard
+  around an event wait, never as the tested condition. The `test-sleeps` recipe step
+  ratchets the baseline down. A new sleep, polling loop or deadline assertion in a test
+  is a P2 review finding. Flaky timing tests are converted to wait on events or virtual
+  time, never given longer time-outs. For hgl-ai, the owner's 2026-12-13 direction
+  supersedes the path-gated integration part of hgl-ai#305: real-time and real-process
+  tests move to a periodic integration tier outside the merge gate (migration tracked
+  under hgl-ai#1942; schedule and failure-handling decisions remain open).
 - **Reviewer families (owner 2026-12-11, updated 2026-12-13; operator notes 85882,
   85883, hgl-ai#1794).** Code reviews are by the gemini and gpt families only; Claude
   may review architecture and documents. Review rounds come before audits.
   - Code written by Gemini Neon or Hydrogen seats (including the C++ runtime, the
     compiler repository, Core and the plugin): reviewed by GPT.
-  - Complex work written by `gpt-6.3-astra`: reviewed by Gemini Carbon (replacing
-    the 2026-12-12 Sol + architect final trial path).
+  - Pull requests written by a `gpt-6.3-astra` seat: reviewed by Gemini Carbon (chosen
+    by author model regardless of task complexity; replacing the 2026-12-12 Sol +
+    architect final trial path).
   - Code written by Claude or Kimi (in-flight tasks): Terra for first rounds, Sol
     for interim rounds; on the compiler repository Astra is the final reviewer,
     reading from round 1 alongside the first, not after it (Review rounds); never a
@@ -599,15 +610,19 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
 - **ROLE-22 — Implementation and review rotation (owner 2026-12-13, operator notes
   85882, 85883, hgl-ai#1794).**
   - The HH-GGL Claude Opus and Sonnet implementors take no new task; in-flight tasks
-    finish on their holding seats, with sendbacks and review fixes. (The earlier
-    claude-H-HN exit of 2026-12-11 ~23:30 GST remains in force: no new task goes to
-    w29, w30, w31, w33, w34, w46, w67, w68, w69, w70 or w71, by routing or by hand.)
+    finish on their holding seats, with sendbacks and review fixes. The earlier
+    claude-H-HN exit (2026-12-11 ~23:30 GST) also remains in force: no new
+    implementation task goes to w29, w30, w31, w33, w34, w46, w67, w68, w69, w70 or
+    w71, by routing or by hand. Kimi implementors remain out of new task dispatch.
   - Gemini Neon and Hydrogen seats implement general work, including the C++ runtime,
     the compiler repository, Core and the plugin, reviewed by GPT.
-  - `gpt-6.3-astra` seats code complex work (carrying `model:gpt-6.3-astra`),
-    reviewed by Gemini Carbon.
+  - `gpt-6.3-astra` seats are dispatched complex work (carrying `model:gpt-6.3-astra`);
+    any pull request written by a `gpt-6.3-astra` seat is reviewed by Gemini Carbon.
+  - Active scope restrictions stay in force alongside this rotation: the C++ runtime
+    open-PR cap stays at 2 (ROLE-26) with no `gpt-6.3-astra` work on the C++ runtime,
+    and compiler repository dispatch stays held outside the #1441 body-tree chain.
   - The Implementation rows above name the preferred model for each kind of work only
-    within these active assignments.
+    within these active assignments and restrictions.
 - **ROLE-23 — Claude quota.** Claude seats run to 100% of each account's included
   weekly quota, then stop; never on paid credits. When one account stops, its busy
   seats move to the other account, keeping their tree and context.

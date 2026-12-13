@@ -69,11 +69,12 @@ hgl-ai server install --listen <tailnet-address>
 - They run as their own [configured OS user](install-profiles.md#service-identities).
 - Run it as yourself. It shows each root step and asks before running it.
   `--print-root-steps` prints them instead.
-- For a Forgejo profile, set the coordinator's token under
-  `[github.profile_tokens].<profile>` (Forgejo ignores `[github] token_file`;
-  see [Forge setup](install-profiles.md#forge-hub-host) and
-  [credentials](install.md#credentials)). For a legacy GitHub profile, the
-  installer asks for `[github] token_file`.
+- For a Forgejo profile, pass `--keep-token` to skip the installer's legacy
+  GitHub coordinator token prompt, and set `[github.profile_tokens].<profile>`
+  to the path to the coordinator's mode-0600 token file (Forgejo ignores
+  `[github] token_file`; see [Forge setup](install-profiles.md#forge-hub-host)
+  and [credentials](install.md#credentials)). For a legacy GitHub profile, omit
+  `--keep-token` and supply `[github] token_file` when prompted.
 - It prints the client command to use next.
 - Preview with `--dry-run`.
 
@@ -411,21 +412,25 @@ Follow the operator release procedure in [Cut a release](install.md#cut-a-releas
 for automatic verification, release-back publication and optional tap landing.
 
 - **Release-back repositories** (working origin on Forgejo, public release target
-  on GitHub under `[release.repos.<repo>]`): run `hgl-ai gh bump` or
-  `hgl-ai gh release publish` ([Cut a release](install.md#cut-a-release) and
-  [version publication](release-back-install.md#version-publication)). Those
-  commands land the version bump on the working forge, publish release commit `R`
-  to GitHub, and push the GitHub version tag at `R`. Do not tag and push working
-  `origin/main` by hand: on a Forgejo origin that pushes the tag to Forgejo
-  rather than GitHub and does not trigger GitHub Actions.
+  on GitHub under `[release.repos.<repo>]`): run `hgl-ai gh bump REPO` for the
+  start-to-finish release (it opens and lands the version-bump PR on the working
+  forge, publishes release commit `R` to GitHub, and pushes the GitHub version tag
+  at `R`). Use `hgl-ai gh release publish REPO` to publish or resume publication
+  after the version-bump PR has already landed on the working forge
+  ([Cut a release](install.md#cut-a-release) and
+  [version publication](release-back-install.md#version-publication)). Do not tag
+  and push working `origin/main` by hand: on a Forgejo origin that pushes the tag
+  to Forgejo rather than GitHub and does not trigger GitHub Actions.
 - **Direct-release repositories** (where `origin` is GitHub directly, not a
   Forgejo working fork): the manual tagging procedure has three steps:
   1. Open a pull request to set the [next version](design.md#8-release).
-  2. After it lands on GitHub, push the tag directly to GitHub:
+  2. After it lands on GitHub, tag the exact verified version-bump merge commit
+     and push the tag directly to GitHub (never tag `origin/main` blindly, as
+     another pull request may have landed after the bump):
 
      ```sh
      git fetch origin main
-     git tag YEAR.MONTH.COUNT origin/main && git push origin YEAR.MONTH.COUNT
+     git tag YEAR.MONTH.COUNT <version-bump-merge-sha> && git push origin YEAR.MONTH.COUNT
      ```
 
   3. GitHub, the release target, builds with GitHub Actions, publishes the

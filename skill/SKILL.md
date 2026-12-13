@@ -171,10 +171,13 @@ Use the JSON body below for `receipt`.
   Not run (a missing SDK, tool or recipe) goes to the controller as `blocked`; never work
   around it. A recipe change is a pull request to the repository's `recipes/`.
 - Tests wait on events or use scripted/virtual time; no sleeps or generic time-outs in
-  any tier (owner 2026-12-12, hgl-ai#1941). Put real-time and real-process tests in the
-  path-gated integration tier (hgl-ai#305). A new sleep, polling loop or deadline
-  assertion in a test is a P2 review finding; convert flaky timing tests instead of
-  widening time-outs (HPH, 2026-11-29, "I dislike realtime
+  any tier (owner 2026-12-12, hgl-ai#1941). For hgl-ai, the owner's 2026-12-13 direction
+  supersedes the path-gated integration part of hgl-ai#305: real-time and real-process
+  tests move to a periodic integration tier outside the merge gate (migration tracked
+  under hgl-ai#1942; schedule and failure-handling decisions remain open). Other
+  repositories keep real-time and real-process tests in their integration tier. A new
+  sleep, polling loop or deadline assertion in a test is a P2 review finding; convert
+  flaky timing tests instead of widening time-outs (HPH, 2026-11-29, "I dislike realtime
   tests in unit testing ... split these kinds of tests into an integration test
   that we can run when we explicitly touch that code", hgl-ai#342).
 - Every other build, test, probe and generated program runs under
@@ -220,25 +223,42 @@ author's; with no other family available nothing lands. The forge's `main` is
 protected and only the operator, as the lander, merges. Ask for one landing at a time
 only after every Land prerequisite in `skill/controller-runbook.md` tick step 9 holds at
 the exact head on current forge `main`:
-1. Request and judge the repository's BUILD-15 gate verdicts with `hgl-ai build gate REPO PR`
-   (or `hgl-ai build gate REPO --ahead PR...` for queued clean PRs; `docs/build.md` BUILD-15).
-2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites: open
-   non-draft PR at the exact head, clean independent review receipt (or valid ROLE-11 carry),
-   architect sign-off where `owner_bar`/`signoff_paths` applies, no open findings or
-   unresolved review threads, BUILD-15 gate verdicts with required `tier-N` label and stack
-   order, clean mergeability with current forge `main`, no blocking labels (`hold`,
-   `needs-owner`, `freeze`), open owner questions, owner-authored bypass or dispatch hold,
-   no duplicate open Land ask, and batch policy.
+1. Request and judge the repository's applicable BUILD-15 gate verdicts with
+   `hgl-ai build gate REPO PR` (or `hgl-ai build gate REPO --ahead PR...` for queued clean
+   PRs; `docs/build.md` BUILD-15; skipped when every changed path matches
+   `verdicts_skip_paths`).
+2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites:
+   (1) open non-draft PR targeting `main` at the exact head,
+   (2) clean independent review receipt (or valid ROLE-11 carry),
+   (3) architect sign-off (with no later objection) where `owner_bar`/`signoff_paths` applies,
+   (4) no open findings or unresolved review threads,
+   (5) applicable BUILD-15 gate verdicts plus required `tier-N` label and stack order,
+   (6) clean mergeability with current forge `main`,
+   (7) no blocking labels (`hold`, `freeze`, configured owner-question labels such as
+   `needs-owner`), no open owner questions across the configured owner-question scope
+   (the PR, closing issues, registered task issues and hub threads), not owner-authored,
+   hub `mode` normal or unset (not `drain`), and no dispatch hold covering the controller,
+   (8) no duplicate open Land ask, and
+   (9) batch policy (`batch_landing`).
 3. Send the operator a Land ask (a `note` to `operator` whose first line is
-   `Land: REPO#PR head SHA`, `docs/protocol.md` §4) only on `land check` exit 0.
-   If `land check` exits 3 (`missing`) or 10 (unreadable — for example on a host whose
-   configuration lacks a `[forge]` profile, hgl-ai#1894, or when a forge/hub read fails),
-   verify every missing or unreadable prerequisite directly on the forge and in hub state
-   (PR state, head, labels, review threads and mergeability on the forge; sign-off and open
-   owner questions via `hgl-ai thread list --open`; stack order against open PRs;
-   `hgl-ai land pending`) and record each blocker or manual verification with
-   `hgl-ai decision add`. Never send a Land ask from receipts and build evidence alone while
-   any other prerequisite is unverified or failing.
+   `Land: REPO#PR head SHA`, `docs/protocol.md` §4) when `land check` exits 0.
+   On exit 1 (`fails`), fix or resolve the blocker; never send an ask.
+   On exit 3 (`missing`), real blockers — a missing receipt, sign-off or gate verdict,
+   a required batch (`batch_landing = true`), an open duplicate Land ask, `drain` mode, or
+   a dispatch hold on the controller — require waiting or fixing the blocker; never
+   substitute manual evidence for a real blocker.
+   Manual verification may substitute **only** for an unavailable read (exit 10, or an
+   exit 3 whose only `missing` lines are failed/unreadable reads, e.g. on a host lacking a
+   `[forge]` profile, hgl-ai#1894), and only when every other prerequisite holds: verify
+   each unreadable check directly on the forge and in hub state — PR state, draft, `main`
+   target, head, author, labels, review threads and mergeability on the forge; head-bound
+   architect sign-off and any later objection from the architect's receipt or note records
+   (`docs/protocol.md` §4); open owner questions across the PR, closing/registered task
+   issues (where `owner_bar` applies) and `hgl-ai thread list --open`; hub `mode`
+   (`hgl-ai state get mode`) and dispatch holds (`hgl-ai hold list`); stack order against
+   open PRs; and `hgl-ai land pending` — and record each blocker or manual verification
+   with `hgl-ai decision add`. Never send a Land ask from receipts and build evidence alone
+   while any other prerequisite is unverified or failing.
 
 After the merge, reconcile it (docs/roles.md ROLE-2):
 1. Check on the forge that it merged at the asked head and that `land pending` no longer
