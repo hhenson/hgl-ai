@@ -3316,6 +3316,12 @@ fn settle_failed_gate(gate: bool, summary: &mut Summary) -> bool {
     if !gate || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
         return false;
     }
+    // A host OOM invalidates the gate even if a sibling already failed.
+    if summary.status == BuildStatus::NotRun
+        && summary.reason.as_deref() == Some(hgl_ai_proto::build::HOST_OOM)
+    {
+        return true;
+    }
     // A sibling may have lost its connection and left a partial aggregate.
     summary.status = BuildStatus::Fail;
     summary.ended_at.get_or_insert_with(utc_now_stamp);
@@ -5479,6 +5485,27 @@ mod tests {
         assert_eq!(end.status, BuildStatus::Fail);
         assert_eq!(end.steps[1].status, StepStatus::Stopped);
         assert_eq!(end.reason.as_deref(), Some("cancelled by w1"));
+    }
+
+    #[test]
+    fn host_oom_keeps_a_gate_not_run_despite_a_failed_sibling() {
+        use hgl_ai_proto::build::{HOST_OOM, VerdictValue, VerdictWord};
+
+        let mut killed = step("killed", StepStatus::NotRun, Some(137));
+        killed.reason = Some(HOST_OOM.into());
+        let mut run = summary(vec![step("failed", StepStatus::Fail, Some(1)), killed]);
+        run.head = Some("a".repeat(40));
+        run.base_sha = Some("b".repeat(40));
+        run.status = BuildStatus::NotRun;
+        run.reason = Some(HOST_OOM.into());
+        run.ended_at = Some("20261213T120000Z".into());
+
+        assert!(settle_failed_gate(true, &mut run));
+        assert_eq!(run.status, BuildStatus::NotRun);
+        assert_eq!(run.reason.as_deref(), Some(HOST_OOM));
+        let verdict = VerdictValue::of(&run).unwrap();
+        assert_eq!(verdict.word, VerdictWord::NotRun);
+        assert_eq!(verdict.reason.as_deref(), Some(HOST_OOM));
     }
 
     #[test]
