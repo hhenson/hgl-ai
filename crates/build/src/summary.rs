@@ -222,6 +222,7 @@ pub(crate) mod tests {
             builder_job: false,
             slot: None,
             worktree: false,
+            reoffered_from: None,
             queued_ms: None,
             queue_position: None,
             source_head: None,

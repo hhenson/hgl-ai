@@ -465,26 +465,112 @@ static SIGNED: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
+/// The standing `Ready` comment record at `head`, walked in creation order (tie-breaking
+/// by monotonic forge comment id) with the same clearing rules as [`ready_mark`]
+/// (hgl-ai#1945).
+pub fn standing_ready_record<'a>(
+    records: &'a [crate::forge::CommentRecord],
+    head: &str,
+) -> Option<&'a crate::forge::CommentRecord> {
+    let mut notes: Vec<(&'a crate::forge::CommentRecord, NoteState, Option<&str>)> = records
+        .iter()
+        .filter_map(|r| {
+            let first = r.comment.body.lines().next()?.trim();
+            Some((r, note_line(first)?, declared_head(first)))
+        })
+        .collect();
+    notes.sort_by(|a, b| {
+        let ta = chrono::DateTime::parse_from_rfc3339(&a.0.comment.created_at)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc));
+        let tb = chrono::DateTime::parse_from_rfc3339(&b.0.comment.created_at)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Utc));
+        let time_ord = match (ta, tb) {
+            (Some(ta), Some(tb)) => ta.cmp(&tb),
+            _ => a.0.comment.created_at.cmp(&b.0.comment.created_at),
+        };
+        time_ord.then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    let mut standing = None;
+    for (record, st, declared) in notes {
+        let at_head = declared.is_some_and(|d| names_head(d, head));
+        let keeps = match st {
+            NoteState::Ready if at_head && declared.is_some_and(|d| d.len() >= READY_HEAD_MIN) => {
+                standing = Some(record);
+                continue;
+            }
+            NoteState::Approved => declared.is_none() || at_head,
+            _ => false,
+        };
+        if !keeps {
+            standing = None;
+        }
+    }
+    standing
+}
+
+/// The pull request number a `Ready` comment's first line explicitly names for
+/// `expected_owner`/`expected_repo` (`Ready: repo#N ...`, `Ready: owner/repo#N ...`,
+/// or `Ready: #N ...`). Returns `None` when no PR is named or a different owner or
+/// repository is named (hgl-ai#1945).
+pub fn ready_pr_ref(first: &str, expected_owner: &str, expected_repo: &str) -> Option<u64> {
+    let m = NOTE_LINE.captures(first)?;
+    if !m[1].eq_ignore_ascii_case("ready") {
+        return None;
+    }
+    let rest = first[m.get(0)?.end()..].trim_start_matches(|c: char| c == ':' || c.is_whitespace());
+    let token = rest
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':'));
+    let (repo_part, num_part) = token.split_once('#')?;
+    let pr = num_part.parse::<u64>().ok().filter(|n| *n > 0)?;
+    if !repo_part.is_empty() {
+        let bare = match repo_part.split_once('/') {
+            Some((owner_part, repo_only)) => {
+                if owner_part.is_empty()
+                    || repo_only.contains('/')
+                    || !owner_part.eq_ignore_ascii_case(expected_owner)
+                {
+                    return None;
+                }
+                repo_only
+            }
+            None => repo_part,
+        };
+        if hgl_ai_proto::repo_key(bare) != hgl_ai_proto::repo_key(expected_repo) {
+            return None;
+        }
+    }
+    Some(pr)
+}
+
+/// The seat that signed a `Ready` comment as `[runtime] (seat)` or `[runtime] (worker N)`.
+pub fn ready_signer(comment: &Comment) -> Option<String> {
+    let first = comment.body.lines().next().unwrap_or("").trim();
+    if !NOTE_LINE
+        .captures(first)
+        .is_some_and(|m| m[1].eq_ignore_ascii_case("ready"))
+    {
+        return None;
+    }
+    let m = SIGNED.captures(first)?;
+    match (m.get(1), m.get(2)) {
+        (Some(n), _) => Some(format!("w{}", n.as_str())),
+        (None, Some(s)) => Some(s.as_str().to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 /// Seats that signed a `Ready` comment as `[runtime] (seat)` or `[runtime] (worker N)`.
 pub fn ready_signers(comments: &[Comment]) -> Vec<String> {
     let mut out = Vec::new();
     for c in comments {
-        let first = c.body.lines().next().unwrap_or("").trim();
-        if !NOTE_LINE
-            .captures(first)
-            .is_some_and(|m| m[1].eq_ignore_ascii_case("ready"))
+        if let Some(seat) = ready_signer(c)
+            && !out.contains(&seat)
         {
-            continue;
-        }
-        if let Some(m) = SIGNED.captures(first) {
-            let seat = match (m.get(1), m.get(2)) {
-                (Some(n), _) => format!("w{}", n.as_str()),
-                (None, Some(s)) => s.as_str().to_ascii_lowercase(),
-                _ => continue,
-            };
-            if !out.contains(&seat) {
-                out.push(seat);
-            }
+            out.push(seat);
         }
     }
     out
@@ -854,5 +940,38 @@ mod unread_tests {
             unread_stamped(&notes, HEAD, Some("2026-12-12T12:00:00Z")),
             None
         );
+    }
+
+    /// hgl-ai#1945: qualified Ready PR references validate owner and repository together.
+    #[test]
+    fn ready_pr_ref_validates_owner_and_repo_together() {
+        assert_eq!(
+            ready_pr_ref("[claude] (w35) Ready: o/r#1943 at abc", "o", "r"),
+            Some(1943)
+        );
+        assert_eq!(
+            ready_pr_ref("[claude] (w35) Ready: O/R#1943 at abc", "o", "r"),
+            Some(1943)
+        );
+        assert_eq!(
+            ready_pr_ref("[claude] (w35) Ready: r#1943 at abc", "o", "r"),
+            Some(1943)
+        );
+        assert_eq!(
+            ready_pr_ref("[claude] (w35) Ready: #1943 at abc", "o", "r"),
+            Some(1943)
+        );
+        for bad in [
+            "[claude] (w35) Ready: unrelated/r#1943 at abc",
+            "[claude] (w35) Ready: /r#1943 at abc",
+            "[claude] (w35) Ready: o/sub/r#1943 at abc",
+            "[claude] (w35) Ready: o/other#1943 at abc",
+            "[claude] (w35) Ready: other#1943 at abc",
+            "[claude] (w35) Ready: o/r#0 at abc",
+            "[claude] (w35) Ready: r#1#1943 at abc",
+            "[claude] (w35) Ready at abc",
+        ] {
+            assert_eq!(ready_pr_ref(bad, "o", "r"), None, "{bad}");
+        }
     }
 }

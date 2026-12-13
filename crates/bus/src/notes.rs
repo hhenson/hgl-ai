@@ -550,6 +550,28 @@ async fn bounded(
     }
 }
 
+/// Read the next item from a pull batch, bounding each wait only when `idle_bound` is set.
+async fn next_from_batch<S, T>(
+    batch: &mut S,
+    idle_bound: Option<Duration>,
+    seat: &Seat,
+) -> Result<Option<T>>
+where
+    S: futures::Stream<Item = T> + Unpin,
+{
+    match idle_bound {
+        Some(limit) => tokio::time::timeout(limit, batch.next())
+            .await
+            .map_err(|_| {
+                nats(
+                    &format!("reading the inbox of {seat}"),
+                    "no answer before the read's deadline",
+                )
+            }),
+        None => Ok(batch.next().await),
+    }
+}
+
 /// What a read collected: on an error, the deliveries already taken are returned and the
 /// error only logged; an error with none is the caller's.
 fn keep_partial<T>(read: Result<()>, out: Vec<T>, seat: &Seat) -> Result<Vec<T>> {
@@ -629,7 +651,12 @@ impl Inbox {
             .checked_add(wait)
             .and_then(|d| d.checked_add(FETCH_MARGIN));
         let seat = self.seat.clone();
-        let read = bounded(hard, &seat, self.fetch_into(max, wait, &mut out)).await;
+        let read = bounded(
+            hard,
+            &seat,
+            self.fetch_into(max, wait, hard.is_none(), &mut out),
+        )
+        .await;
         keep_partial(read, out, &seat)
     }
 
@@ -637,10 +664,12 @@ impl Inbox {
         &mut self,
         max: usize,
         wait: Duration,
+        unbounded: bool,
         out: &mut Vec<Delivery>,
     ) -> Result<()> {
         // `None`: no deadline.
         let deadline = Instant::now().checked_add(wait);
+        let mut waited = false;
         loop {
             let remaining = match deadline {
                 Some(d) => d.saturating_duration_since(Instant::now()),
@@ -649,6 +678,7 @@ impl Inbox {
             if remaining < MIN_PULL {
                 break;
             }
+            waited = true;
             // Hold one pull request open until a note arrives; a larger batch would
             // keep waiting for more after the first.
             let batch = self
@@ -659,14 +689,42 @@ impl Inbox {
                 .messages()
                 .await
                 .map_err(|e| nats(&format!("waiting on the inbox of {}", self.seat), e))?;
-            self.take(batch, out, false).await?;
+            self.take(batch, out, None).await?;
             if !out.is_empty() {
                 break;
             }
         }
+        // If we already waited up to `wait` and nothing arrived, stop instead of starting a
+        // trailing no-wait pull (at `max_ack_pending` with pending notes JetStream holds a
+        // no-wait pull rather than returning 404).
+        if waited && out.is_empty() {
+            return Ok(());
+        }
         // Then whatever else is pending, without waiting.
+        // Finite waits are already bounded by `hard` (`wait + FETCH_MARGIN`) in `fetch`:
+        // stopping early after a short stall would drop the pull batch and abandon unread
+        // deliveries that JetStream already marked `ack_pending` (hgl-ai#2011).
+        // Unbounded waits (`Duration::MAX`) have no outer `hard` deadline, so bound each
+        // no-wait response by `MAX_PULL` to guard against a lost hub.
+        let idle_bound = unbounded.then_some(MAX_PULL);
         while out.len() < max {
-            let remaining = max - out.len();
+            let mut remaining = max - out.len();
+            if self.consumer.cached_info().config.max_ack_pending > 0 {
+                let info = self
+                    .consumer
+                    .info()
+                    .await
+                    .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
+                let cap = info.config.max_ack_pending;
+                if cap > 0 {
+                    let ack_pending = i64::try_from(info.num_ack_pending).unwrap_or(i64::MAX);
+                    let room = usize::try_from(cap.saturating_sub(ack_pending)).unwrap_or(0);
+                    remaining = remaining.min(room);
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
             let batch = self
                 .consumer
                 .fetch()
@@ -674,7 +732,7 @@ impl Inbox {
                 .messages()
                 .await
                 .map_err(|e| nats(&format!("reading the inbox of {}", self.seat), e))?;
-            if self.take(batch, out, true).await? < remaining {
+            if self.take(batch, out, idle_bound).await? < remaining {
                 break;
             }
         }
@@ -685,21 +743,13 @@ impl Inbox {
         &mut self,
         mut batch: pull::Batch,
         out: &mut Vec<Delivery>,
-        nonblocking: bool,
+        idle_bound: Option<Duration>,
     ) -> Result<usize> {
         let mut received = 0;
         loop {
-            // A no-wait pull can otherwise wait forever for a reply from a lost hub.
-            // Bound only the next response, keeping any deliveries already accepted.
-            let next = if nonblocking {
-                match tokio::time::timeout(Duration::from_secs(1), batch.next()).await {
-                    Ok(next) => next,
-                    Err(_) => break,
-                }
-            } else {
-                batch.next().await
+            let Some(m) = next_from_batch(&mut batch, idle_bound, &self.seat).await? else {
+                break;
             };
-            let Some(m) = next else { break };
             let msg = match m {
                 Ok(msg) => msg,
                 // Keep what already arrived; the caller sees an error only when nothing did.
@@ -866,5 +916,67 @@ mod fetch_tests {
         .await;
         let e = keep_partial(read, Vec::<&str>::new(), &seat).unwrap_err();
         assert!(e.to_string().contains("no answer"), "{e}");
+    }
+
+    /// hgl-ai#2011: a stall longer than 1s inside a no-wait pull batch does not drop
+    /// already-dispatched deliveries while within the caller's finite wait (or `MAX_PULL`
+    /// for an unbounded wait), and an unbounded wait still bounds a permanently lost hub.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_batch_keeps_deliveries_past_one_second_and_bounds_a_lost_hub() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct ChannelStream<T>(tokio::sync::mpsc::UnboundedReceiver<T>);
+
+        impl<T> futures::Stream for ChannelStream<T> {
+            type Item = T;
+            fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+                self.0.poll_recv(cx)
+            }
+        }
+
+        let seat = Seat::new("builder-lab1").unwrap();
+
+        // Finite wait (60s): `idle_bound` is `None`, outer `bounded(hard)` governs.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut batch = ChannelStream(rx);
+        tx.send("first").unwrap();
+        let delayed = tokio::spawn(async move {
+            tokio::time::advance(Duration::from_millis(1500)).await;
+            tx.send("second").unwrap();
+        });
+        let start = tokio::time::Instant::now();
+        let mut out = Vec::new();
+        let read = bounded(
+            Some(start + Duration::from_secs(60) + FETCH_MARGIN),
+            &seat,
+            async {
+                while let Some(item) = next_from_batch(&mut batch, None, &seat).await? {
+                    out.push(item);
+                }
+                Ok(())
+            },
+        )
+        .await;
+        delayed.await.unwrap();
+        assert_eq!(keep_partial(read, out, &seat).unwrap(), ["first", "second"]);
+
+        // Unbounded wait (`Duration::MAX`): `idle_bound` is `Some(MAX_PULL)`.
+        // A 1.5s stall still delivers everything, while a lost hub stops at `MAX_PULL`.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut batch = ChannelStream(rx);
+        tx.send("first").unwrap();
+        let start = tokio::time::Instant::now();
+        let mut out = Vec::new();
+        let read = bounded(None, &seat, async {
+            while let Some(item) = next_from_batch(&mut batch, Some(MAX_PULL), &seat).await? {
+                out.push(item);
+            }
+            Ok(())
+        })
+        .await;
+        drop(tx);
+        assert_eq!(start.elapsed(), MAX_PULL);
+        assert_eq!(keep_partial(read, out, &seat).unwrap(), ["first"]);
     }
 }

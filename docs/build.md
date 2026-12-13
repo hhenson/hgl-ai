@@ -70,11 +70,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   of the default branch with no pull request head; `release` is the release workflow or a
   release tag (`refs/tags/*`). Local/CI `hgl-ai build run` classifies `main`,
   `pull-request`, `release`, `workflow-dispatch`, and `nightly` from `GITHUB_REF`,
-  `GITHUB_EVENT_NAME`, and `--pr-base`; remote builder jobs (`BuildJob`) do not carry an
-  external workflow event or tag trigger, so they classify as pull request (`verdict`,
-  `issue > 0`, or `base`) or `main` (otherwise). `release`, `workflow-dispatch`, and
-  `nightly`-only differentiation therefore applies to local/CI `hgl-ai build run`
-  invocations (`release.yml` calls `ci/release-package.sh` directly). Pull request builds
+  `GITHUB_EVENT_NAME`, and `--pr-base`. Remote jobs without an explicit trigger
+  classify as pull request (`verdict`, `issue > 0`, or `base`) or `main` (otherwise).
+  Remote release jobs pin the active recipe and use the release trigger before
+  publication. They request every platform step, bypass pass reuse and return
+  a protected builder receipt. Each platform needs at least one release step.
+  Only steps excluded by `on` may be skipped. The gate requires an NKey hub
+  with builder grants and upgraded builders. On single-user builders, map
+  each publishing hub user (the `user` in the admin or lander credential)
+  to its public NKey in `single_user.seat_keys`. Keep the host and seat names
+  mapped to their seat keys. A pending `gh bump` exits 3. Rerun it to
+  resume. A lost or displaced delivery fails the attempt. Pull request builds
   skip `on = ["main", "release"]` steps as `skipped (main/release only)` even on a
   `full` gate build, and full-step gate counts exclude them unless a selected downstream
   step is skipped because its trigger-excluded prerequisite did not run (hgl-ai#1385).
@@ -215,6 +221,22 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
   executable it compares one reused harness's test list with a cold build, and fails
   on a difference.
+- For hgl-ai, enable overlap on a native Linux builder by setting `hgl-ai` under
+  `[builder.parallel_revisions]` to the exact revision reported by the lander
+  after import. Check the step pool and cgroup support first. To run the first
+  four steps together allow 64 GiB and 16 cores per build. Leave macOS serial.
+  Recheck this audit before advancing the revision.
+  - `test`, `clippy`, `web` and `fmt` use distinct groups. Formatting reads
+    sources. Web installs and builds in step scratch and only compares tracked
+    dist. Scans share `checks`. The filtered role image builds in `role-image`.
+  - Integration invocations in the default group share Cargo fingerprints,
+    including forge and CLI tests. Hub steps keep their own group. Each command
+    still builds its own targets with its original features and filters. No
+    command needs an earlier step's output. Live fixtures keep private servers,
+    ports, accounts and stores. Only `build_cli` redirects both Cargo directories
+    to the ignored checkout target. The other layout uses the default group.
+  - Only the musl step writes the release directory. No other step consumes it.
+    All steps retain their individual names for `--steps`.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.
@@ -335,8 +357,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - **BUILD-6 — Elsewhere.** `--platform macos` (or `windows`) sends the build to a host of
   that platform through the bus (a `build` job); the builder service there runs it and
   returns the summary as a `receipt`. The agent's own host need not have that platform.
+  - `--platform auto` selects across platforms for iteration and pre-Ready checks
+    (hgl-ai#1657). The plan must include a runnable step, support all requested
+    names and have no known missing tool or required SDK. Ready builders
+    take priority. Within that set, prefer those advertising all possible
+    SDKs, then those covering the required keys, then older builders that
+    report no keys. Within each group the lowest fraction of slots committed
+    wins. A warm slot breaks ties. With no free slot, prefer an active queue to a
+    draining one. A named platform limits the search to that platform.
+    `--builder LABEL` pins a job. Landing still requires each configured platform.
   - Builders advertise in `HGL_HOSTS/builder.<label>` (platform, reachable, active,
-    draining or retired, busy of slots, free disk, tool versions). The sender picks a ready
+    draining or retired, busy of slots, free disk, tool versions). The gate picks a ready
     one (it can start the job now), the one holding the change's build slot first, then the
     least busy (`--builder LABEL` to choose); with none ready, the job queues: the holder
     first, and an unreachable one holds the job until it is back. If no active builder can
@@ -346,14 +377,35 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     finished against its slots, as the heartbeat's busy counts only running ones
     (hgl-ai#1928). The sender and the gate say why a builder was chosen: explicit choice,
     free capacity or queue fallback, its load, and the slot holder.
-    Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
+  - The coordinator checks queued jobs on its recovery pass (hgl-ai#1931).
+    It considers ordinary and landing jobs before at-Ready jobs, then follows
+    publication order. A free peer of the same platform must meet the recipe,
+    SDK, tool and projected-base constraints. The coordinator leaves shared
+    admission ranks together. Explicit pins, host-local snapshots and unmarked
+    older CLI requests stay on their builder.
+    The coordinator verifies the original delivery and saves the replacement
+    envelope with the source revision and sequence in `HGL_STATE/reoffer.pending`.
+    It then compares and sets the queued
+    `run.<id>`. A start or cancellation that won the revision ends the attempt.
+    A winning move fences the original delivery in that same write. Recovery
+    copies the fence to `moved.build.<id>` and publishes the verified job
+    once with the same ID, notification, reply address, original enqueue time
+    and gate context even if the source note has expired. The destination
+    checks drain at claim as usual. If it
+    fills or drains, a later pass can move the still-queued job again.
+    `reoffered_from` explains a capacity move in the summary, the build list
+    and the console. The build list, builder list, fleet health and console
+    show queue depth by platform. Each queued ID counts once, including
+    requests awaiting intake. `builder list --json` reports `platform_queued`
+    on each row. Fleet health JSON keeps its findings-only format.
+  - Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them). The sender, `build compare` and the gate place a job only
     on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
     step selection, its trigger's `on` exclusions and the steps a running step needs. A
     gate build's path-filtered steps may be skipped by the change, which the sender cannot
     compare: their keys only prefer a builder, never refuse one, and a ready builder comes
-    before that preference. A builder that reports no
-    keys (an older one) is taken only when none advertises them. With none, the request is
+    before that preference. Gate requests use an older builder that reports no
+    keys only when none advertises them. With none, the request is
     refused at submit time naming the missing key. A build that
     still does not run for a missing SDK (on any step) is asked again once, on another
     builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without
@@ -376,8 +428,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   summary says `worktree` (text `+worktree`). Worktree jobs use version 3 by default.
   Pinned worktree reviews use version 4 to carry the full trigger separately
   from the task number so older builders refuse an unsupported trigger.
-  In a bridge turn, `build run` without `--platform` runs in the turn's own
-  processes by default. The seat waits for the summary. Local builds bypass
+  In a bridge turn, a plain `build run` on a clean task checkout whose HEAD
+  matches an origin tracking ref uses `--platform auto`. Local-only options,
+  including `--dir`, keep the existing local behavior. For local edits and
+  unpushed changes the default is a foreground run in the turn. The seat
+  waits for that summary. Local builds bypass
   builder admission and need no snapshot directory. A dirty local checkout
   has no verified tested tree.
   Only the host opted into the worktree trial with `[builder] worktree = true`
@@ -501,7 +556,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     in arrival order. A cap above the pool maximum yields `not-run`. An audited
     build gets one step per four cores in its CPU share, from one to eight.
     The lane divides that CPU share among step slots for `CARGO_BUILD_JOBS`
-    and `CMAKE_BUILD_PARALLEL_LEVEL`, preserving smaller recipe settings.
+    and `CMAKE_BUILD_PARALLEL_LEVEL`, and sets `RUST_TEST_THREADS` the same way,
+    preserving smaller recipe settings. Native builders without a pool also
+    default libtest to the build's CPU share. The hgl-ai workspace runner
+    divides the smaller of available CPUs, Cargo jobs and libtest threads
+    among up to four simultaneous harnesses, at most eight threads each.
+    Doctests run separately. The web step uses the thread limit for Vitest.
     One process takes a builder's jobs: it holds a `flock` on this host and the lease
     `HGL_LOCKS/builder.<label>` (holder `<host> pid <pid> (builder) id <host-id>`, taken
     over as PROTO-6 says) before it cleans, connects or takes a job; a second `builder
@@ -571,22 +631,29 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   commit the gate read, to a ready builder of the platform the name stands for (`linux`,
   `macos` or `mac`, `windows`). The gate waits while it builds, is blocked by a `fail` or
   a `not-run`, and asks again when `main` moves or the recipe changes. Dry runs only
-  read. hgl-ai runs Linux CI on pull requests and `main`; its default gate requires a
-  macOS fleet verdict unless every changed path matches `verdicts_skip_paths`.
-  An exempt car still needs its review and hosted checks. Following cars build on
-  their proposed main. Release tags (`YEAR.MONTH.COUNT`) also run macOS lint and tests (HPH,
-  2026-11-29, "only run a full set of platform builds when we do a release, and then
-  run just linux builds for normal checkins. We can enforce full platform builds on
-  our side", hgl-ai#342). Manual CI runs also include macOS. The recipe runs on
-  Linux and macOS.
+  read. On the forge, no hosted checks run; the applicable configured `[github.gate.<repo>]
+  verdicts` (unless every changed path matches `verdicts_skip_paths`) are the pull
+  request's checks, and an exempt pull request or car still needs its review
+  (`docs/roles.md` ROLE-11) and mergeability on current forge `main` (`docs/roles.md`
+  ROLE-20). Following cars build on their proposed main. Under the legacy GitHub PR gate
+  and public release workflows, `hgl-ai` runs Linux GitHub Actions CI on pull requests
+  and `main` (while release tags `YEAR.MONTH.COUNT` and manual `workflow_dispatch` CI runs
+  also include macOS lint and tests; HPH, 2026-11-29, "only run a full set of platform
+  builds when we do a release, and then run just linux builds for normal checkins. We can
+  enforce full platform builds on our side", hgl-ai#342), and the legacy GitHub `hgl-ai`
+  gate defaults to requiring a macOS fleet verdict unless every changed path matches
+  `verdicts_skip_paths` (an exempt car under that GitHub gate still needs its review and
+  hosted checks). The recipe runs on Linux and macOS.
   - **On the forge.** `hgl-ai build gate REPO PR` (and `hgl-ai build gate REPO --ahead PR...`
     for queued clean pull requests on successive projected bases) reads the repository
     through its configured `[forge]` profile with no GitHub sign-in (hgl-ai#1894), asks
     builders for every applicable verdict named in `[github.gate.<repo>] verdicts` on
     current forge `main` under the active recipe (skipping all verdicts when every changed
     path matches `verdicts_skip_paths`), and judges the resulting `HGL_VERDICTS` keys
-    (reusing a passing verdict for an identical landing merge-tree under the same recipe).
-    `hgl-ai build recipe check` verifies that the active hub recipe matches forge `main`.
+    (reusing a passing verdict for an identical landing merge-tree under the same recipe);
+    with no hosted checks on Forgejo, those configured verdicts are the pull request's
+    checks (`docs/roles.md` ROLE-20). `hgl-ai build recipe check` verifies that the active
+    hub recipe matches forge `main`.
   - The builder refuses a verdict for another platform, a job without a pull request, a
     `base` that is not a commit, one limited to some steps, or one pinned to a recipe
     revision. It merges the head onto `base`, runs the current recipe with its path
@@ -684,8 +751,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     running ones left to finish (hgl-ai#1755).
   - **Clean queue** (hgl-ai#1848). Unless `[github.gate.<repo>] ahead = false`, the
     coordinator orders PRs passing Land items 1–4 and 6–7 by clean receipt. With two
-    or more it asks as `--ahead` does. Replacements include a lone survivor. When
-    only the first lands and the remaining trees match, existing jobs continue.
+    or more it asks as `--ahead` does. Replacements include a lone survivor.
+    The coordinator follows live queued and running jobs across builders.
+    A changed base can reuse a job for the same PR, tree, verdict and recipe.
+    Different PRs can share an exact head, base, platform and recipe. Lost or
+    expired jobs follow the ordinary gate's retry rules. Once the forge
+    confirms a PR landed or closed, the coordinator cancels its queued ahead
+    jobs and asks builders to stop its running ones. Matching followers continue.
     A failure of the current projected tree goes to the Ready author and removes
     that PR until a later clean receipt. Recompute the suffix before judging its
     failures. This neither changes the landing gate nor sends a Land ask.

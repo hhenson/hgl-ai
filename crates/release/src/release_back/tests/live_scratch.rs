@@ -213,9 +213,11 @@ async fn one_release_pass_against_the_scratch_repository() {
     let fleet = vec![s.repo.clone()];
     let pins = BTreeMap::new();
     let checks = vec![s.check.clone()];
+    let builds = std::sync::Mutex::new(crate::builds::Verdict::Passed);
     let deadline = std::time::Instant::now() + Duration::from_secs(40 * 60);
     loop {
         let opts = PassOpts {
+            builds: &builds,
             expected: None,
             prepare: PrepareOpts {
                 repo: &s.repo,

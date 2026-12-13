@@ -6,7 +6,7 @@ use hgl_ai_bus::Bus;
 use serde::Serialize;
 
 use crate::forge::{
-    self, DiffFileStat, Forge, ForgeWrite, IssueRef, LabelAction, TierPullSnapshot,
+    self, Forge, ForgeWrite, IssueRef, LabelAction, TierDiffFile, TierPullSnapshot,
 };
 use crate::lock::LandLock;
 use crate::table::PrInfo;
@@ -87,14 +87,24 @@ fn docs_or_tests(path: &str) -> bool {
     path == "README.md" || path.starts_with("docs/") || test_only(path)
 }
 
-fn classify<'a>(
+fn unknown_counts_error(paths: &[&str]) -> Error {
+    use hgl_ai_proto::redact::single_line;
+    let names: Vec<String> = paths.iter().map(|p| single_line(p, 80)).collect();
+    Error::IncompleteComparison(format!(
+        "Git's default line counts cannot be established for {} (check .gitattributes or split the large file so counts stay within the diff budget)",
+        names.join(", ")
+    ))
+}
+
+fn classify_diff<'a>(
     repo: &str,
     rules: &GateRules,
-    files: &'a [DiffFileStat],
+    files: &'a [TierDiffFile],
+    total_changes: Option<u64>,
     risk_high: bool,
     bug: bool,
-) -> (u8, BTreeSet<&'a str>) {
-    let paths = || files.iter().flat_map(DiffFileStat::paths);
+) -> Result<(u8, BTreeSet<&'a str>)> {
+    let paths = || files.iter().flat_map(TierDiffFile::paths);
     let matches_tier3 = |path: &str| {
         rules
             .tier3_paths
@@ -121,27 +131,83 @@ fn classify<'a>(
         }));
     }
     if risk_high || !high.is_empty() {
-        return (3, high);
+        return Ok((3, high));
     }
     let ordinary: BTreeSet<_> = paths()
         .filter(|path| tier_two_floor(path) || !docs_or_tests(path))
         .collect();
-    let small_fix = bug
-        && files.len() <= 3
-        && !paths().any(tier_two_floor)
-        && files
-            .iter()
-            .filter(|file| !file.paths().all(test_only))
-            .fold(0u64, |sum, file| {
-                sum.saturating_add(file.additions)
-                    .saturating_add(file.deletions)
-            })
-            <= 40;
-    if !files.is_empty() && (ordinary.is_empty() || small_fix) {
-        (1, paths().collect())
-    } else {
-        (2, ordinary)
+    if files.is_empty() {
+        return Ok((2, ordinary));
     }
+    if ordinary.is_empty() {
+        return Ok((1, paths().collect()));
+    }
+    if !bug || files.len() > 3 || paths().any(tier_two_floor) {
+        return Ok((2, ordinary));
+    }
+    let mut non_test_min = 0u64;
+    let mut unknown_non_test: Vec<&str> = Vec::new();
+    let mut test_exact = 0u64;
+    let mut test_min = 0u64;
+    let mut any_unknown_test = false;
+    for file in files {
+        if file.paths().all(test_only) {
+            match file.counts.exact_changes() {
+                Some(n) => test_exact = test_exact.saturating_add(n),
+                None => {
+                    any_unknown_test = true;
+                    test_min = test_min.saturating_add(file.counts.min_changes());
+                }
+            }
+        } else {
+            non_test_min = non_test_min.saturating_add(file.counts.min_changes());
+            if file.counts.exact_changes().is_none() {
+                unknown_non_test.push(file.path.as_str());
+            }
+        }
+    }
+    let small_fix = if non_test_min > 40 {
+        false
+    } else if unknown_non_test.is_empty() {
+        true
+    } else if let Some(total) = total_changes {
+        let Some(upper) = total
+            .checked_sub(test_exact)
+            .and_then(|rem| rem.checked_sub(test_min))
+        else {
+            return Err(Error::IncompleteComparison(
+                "per-file counts exceed the pull request's totals".into(),
+            ));
+        };
+        if upper <= 40 {
+            true
+        } else if !any_unknown_test {
+            false
+        } else {
+            return Err(unknown_counts_error(&unknown_non_test));
+        }
+    } else {
+        return Err(unknown_counts_error(&unknown_non_test));
+    };
+    if small_fix {
+        Ok((1, paths().collect()))
+    } else {
+        Ok((2, ordinary))
+    }
+}
+
+#[cfg(test)]
+fn classify<'a>(
+    repo: &str,
+    rules: &GateRules,
+    files: &'a [TierDiffFile],
+    risk_high: bool,
+    bug: bool,
+) -> (u8, BTreeSet<&'a str>) {
+    let total = files.iter().try_fold(0u64, |sum, f| {
+        Some(sum.saturating_add(f.counts.exact_changes()?))
+    });
+    classify_diff(repo, rules, files, total, risk_high, bug).expect("exact classify")
 }
 
 /// A missing label clears the risk only if the forge attributes its removal to the owner.
@@ -354,8 +420,8 @@ async fn assess_with_forge<F: Forge>(
     }
     let base = main.unwrap_or(&pr.base_sha);
     hgl_ai_proto::check_head(base)?;
-    let files = forge.pull_diff_stats(repo, number, base, head).await?;
-    if files.iter().any(|file| {
+    let diff = forge.pull_tier_diff(repo, number, base, head).await?;
+    if diff.files.iter().any(|file| {
         file.path.is_empty()
             || (file.status == "renamed" && file.previous_path.as_deref().is_none_or(str::is_empty))
     }) {
@@ -388,7 +454,14 @@ async fn assess_with_forge<F: Forge>(
     let pr_issue = IssueRef::new(&full, number);
     let risk_high = issue_risk
         || risk_high_with_forge(forge, s.owner_for(repo), &pr_issue, &current.labels).await?;
-    let (tier, paths) = classify(repo, &s.gate_rules(repo), &files, risk_high, bug);
+    let (tier, paths) = classify_diff(
+        repo,
+        &s.gate_rules(repo),
+        &diff.files,
+        diff.total_changes,
+        risk_high,
+        bug,
+    )?;
     let bump_branch = current.head_branch.starts_with("release-bump/");
     let tier = if tier < 3
         && bump_branch
@@ -673,6 +746,7 @@ pub(crate) use crate::forge::landing_read_error;
 mod tests {
     use super::*;
     use crate::exec::fake::FakeGh;
+    use crate::forge::LineCountBound;
     use crate::forge::http::{Method, Reply};
     use crate::testutil::forgejo::{Fixture, Hook};
     use crate::testutil::settings;
@@ -682,13 +756,24 @@ mod tests {
     const BASE: &str = "2222222222222222222222222222222222222222";
     const PR_PATH: &str = "pulls/7";
 
-    fn file(path: &str, changes: u64) -> DiffFileStat {
-        DiffFileStat {
+    fn file(path: &str, changes: u64) -> TierDiffFile {
+        TierDiffFile {
             path: path.into(),
             previous_path: None,
             status: "modified".into(),
-            additions: changes,
-            deletions: 0,
+            counts: LineCountBound::Exact {
+                additions: changes,
+                deletions: 0,
+            },
+        }
+    }
+
+    fn bounded_file(path: &str, min_changes: u64) -> TierDiffFile {
+        TierDiffFile {
+            path: path.into(),
+            previous_path: None,
+            status: "modified".into(),
+            counts: LineCountBound::AtLeast(min_changes),
         }
     }
 
@@ -696,7 +781,7 @@ mod tests {
     fn tier_paths_and_precedence() {
         let s = settings();
         let mut rules = s.gate_rules("hgl-ai");
-        let classify = |rules: &GateRules, files: &[DiffFileStat]| {
+        let classify = |rules: &GateRules, files: &[TierDiffFile]| {
             let (tier, paths) = super::classify("hgl-ai", rules, files, false, true);
             (tier, paths.into_iter().collect::<Vec<_>>().join(" "))
         };
@@ -931,21 +1016,115 @@ mod tests {
         let rules = settings().gate_rules("other");
         let mut fix = vec![
             file("src/lib.rs", 39),
-            file("src/parser.rs", 0),
+            TierDiffFile {
+                counts: LineCountBound::Exact {
+                    additions: 0,
+                    deletions: 1,
+                },
+                ..file("src/parser.rs", 0)
+            },
             file("tests/parser.rs", 200),
         ];
-        fix[1].deletions = 1;
-        let tier = |files: &[DiffFileStat], bug| classify("other", &rules, files, false, bug).0;
+        let tier = |files: &[TierDiffFile], bug| classify("other", &rules, files, false, bug).0;
         assert_eq!(tier(&fix, true), 1);
         assert_eq!(tier(&fix, false), 2);
-        fix[1].deletions = 2;
+        fix[1].counts = LineCountBound::Exact {
+            additions: 0,
+            deletions: 2,
+        };
         assert_eq!(tier(&fix, true), 2);
-        fix[1].deletions = 1;
+        fix[1].counts = LineCountBound::Exact {
+            additions: 0,
+            deletions: 1,
+        };
         fix.push(file("tests/resource.txt", 0));
         assert_eq!(tier(&fix, true), 2);
         assert_eq!(tier(&[file("crates/new/Cargo.toml", 1)], true), 2);
         assert_eq!(tier(&[file("Cargo.lock", 1)], true), 2);
         assert_eq!(tier(&[file("src/contests/example.rs", 60)], true), 2);
+    }
+
+    #[test]
+    fn classify_diff_handles_multiple_files_without_default_line_counts() {
+        let rules = settings().gate_rules("hgl-ai");
+        // Two non-test files with proven lower bounds > 40: Tier 2 without exact counts.
+        let big_pair = vec![bounded_file("src/a.rs", 511), bounded_file("src/b.rs", 511)];
+        assert_eq!(
+            classify_diff("other", &rules, &big_pair, Some(1196), false, true)
+                .unwrap()
+                .0,
+            2
+        );
+        // Same even when attributes prevented using PR totals (`total_changes: None`).
+        assert_eq!(
+            classify_diff("other", &rules, &big_pair, None, false, true)
+                .unwrap()
+                .0,
+            2
+        );
+        // Two test-only files without exact counts plus a small non-test bug fix: Tier 1.
+        let small_with_big_tests = vec![
+            file("src/fix.rs", 5),
+            bounded_file("tests/big1.rs", 511),
+            bounded_file("tests/big2.rs", 511),
+        ];
+        assert_eq!(
+            classify_diff("other", &rules, &small_with_big_tests, None, false, true,)
+                .unwrap()
+                .0,
+            1
+        );
+        // Over 3 files: line counts are never needed (Tier 2, or Tier 3 on sensitive path).
+        let four_unknown = vec![
+            bounded_file("src/a.rs", 0),
+            bounded_file("src/b.rs", 0),
+            bounded_file("src/c.rs", 0),
+            bounded_file("src/d.rs", 0),
+        ];
+        assert_eq!(
+            classify_diff("other", &rules, &four_unknown, None, false, true)
+                .unwrap()
+                .0,
+            2
+        );
+        let tier3_unknown = vec![
+            bounded_file("crates/gh/src/gate.rs", 0),
+            bounded_file("src/b.rs", 0),
+        ];
+        assert_eq!(
+            classify_diff("hgl-ai", &rules, &tier3_unknown, None, false, true)
+                .unwrap()
+                .0,
+            3
+        );
+        // Two unknown non-test files with exact PR totals (no test files): decided by totals.
+        let pair_zero_bound = vec![bounded_file("src/a.rs", 0), bounded_file("src/b.rs", 0)];
+        assert_eq!(
+            classify_diff("other", &rules, &pair_zero_bound, Some(12), false, true)
+                .unwrap()
+                .0,
+            1
+        );
+        assert_eq!(
+            classify_diff("other", &rules, &pair_zero_bound, Some(45), false, true)
+                .unwrap()
+                .0,
+            2
+        );
+        // Truly undecidable (unknown non-test file with bound 0, no totals, <= 3 files, bug):
+        // fails closed naming the sanitized file(s) and the way forward.
+        let undecidable = vec![
+            bounded_file("src/secret\nghp_0123456789abcdef0123456789abcdef.rs", 0),
+            bounded_file("src/b.rs", 0),
+        ];
+        let err = classify_diff("other", &rules, &undecidable, None, false, true).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::IncompleteComparison(_)), "{msg}");
+        assert!(msg.contains("src/b.rs"), "{msg}");
+        assert!(msg.contains("[redacted]"), "PC-4: {msg}");
+        assert!(msg.contains(".gitattributes"), "{msg}");
+        assert!(!msg.contains("ghp_0123456789abcdef"), "PC-4: {msg}");
+        assert!(!msg.contains('\n'), "PC-4: {msg}");
     }
 
     #[test]
@@ -1313,5 +1492,161 @@ mod tests {
             );
         })
         .await;
+    }
+
+    /// hgl-ai#1990: Forgejo tier evaluation and `for_landing` compute the tier both when
+    /// multiple large files (>4,000 kept lines, PR #1979's shape) have edits within xdiff's
+    /// exact cost and when more than one file genuinely has no default line counts (kept-line
+    /// edit > 510), while failing closed with the file names when truly undecidable.
+    #[tokio::test]
+    async fn forgejo_tier_computes_with_large_files_and_multiple_uncounted_files() {
+        let lines = |n: usize, tag: &str| (0..n).map(|i| format!("{tag}{i}\n")).collect::<String>();
+        let up = lines(300, "l");
+        let down: String = (0..300).rev().map(|i| format!("l{i}\n")).collect();
+
+        // 1. Two files genuinely without default line counts (300 reversed lines each,
+        //    kept-line edit 598 > 510): `pull_diff_stats` refuses, but `tier::evaluate` and
+        //    `for_landing` compute Tier 2 using their proven lower bounds (> 40).
+        let fx = Fixture::new(&["hgl-ai"]);
+        fx.api.set(|r| {
+            r.main = BASE.into();
+            let p = r.pull(7, HEAD);
+            p.branch = Some("codex/q41".into());
+            p.files = vec![
+                json!({"filename":"crates/build/src/a.rs","status":"changed","additions":299,"deletions":299}),
+                json!({"filename":"crates/build/src/b.rs","status":"changed","additions":299,"deletions":299}),
+            ];
+            r.file(BASE, "crates/build/src/a.rs", &up);
+            r.file(HEAD, "crates/build/src/a.rs", &down);
+            r.file(BASE, "crates/build/src/b.rs", &up);
+            r.file(HEAD, "crates/build/src/b.rs", &down);
+            r.set_labels(7, &["tier-2"]);
+            r.set_labels(41, &["bug"]);
+        });
+        let assessed = assess(&fx).await.unwrap();
+        assert_eq!(assessed.tier, 2);
+        assert_eq!(
+            assessed.paths,
+            BTreeSet::from([
+                "crates/build/src/a.rs".to_string(),
+                "crates/build/src/b.rs".to_string(),
+            ])
+        );
+        fx.run(async {
+            let pr = crate::gate::fetch_pr(&fx.gh, &fx.s, "hgl-ai", 7)
+                .await
+                .unwrap();
+            assert_eq!(
+                for_landing(&fx.gh, &fx.s, "hgl-ai", &pr, BASE, None, None)
+                    .await
+                    .unwrap(),
+                LandingTier::Labeled(2)
+            );
+            // Confirm `pull_diff_stats` itself still refuses (both files genuinely lack
+            // exact default line counts).
+            let f = forge::for_repo(&fx.gh, &fx.s, "hgl-ai").unwrap();
+            assert!(matches!(
+                f.pull_diff_stats("hgl-ai", 7, BASE, HEAD).await,
+                Err(Error::IncompleteComparison(_))
+            ));
+        })
+        .await;
+
+        // 2. Two test-only files without default line counts plus a small non-test bug fix:
+        //    computes Tier 1.
+        let fx = Fixture::new(&["hgl-ai"]);
+        fx.api.set(|r| {
+            r.main = BASE.into();
+            let p = r.pull(7, HEAD);
+            p.branch = Some("codex/q41".into());
+            p.files = vec![
+                json!({"filename":"crates/build/src/fix.rs","status":"changed","additions":2,"deletions":1}),
+                json!({"filename":"crates/build/tests/big1.rs","status":"changed","additions":299,"deletions":299}),
+                json!({"filename":"crates/build/tests/big2.rs","status":"changed","additions":299,"deletions":299}),
+            ];
+            r.file(BASE, "crates/build/src/fix.rs", "a\nb\n");
+            r.file(HEAD, "crates/build/src/fix.rs", "a\nc\nd\n");
+            r.file(BASE, "crates/build/tests/big1.rs", &up);
+            r.file(HEAD, "crates/build/tests/big1.rs", &down);
+            r.file(BASE, "crates/build/tests/big2.rs", &up);
+            r.file(HEAD, "crates/build/tests/big2.rs", &down);
+            r.set_labels(7, &["tier-1"]);
+            r.set_labels(41, &["bug"]);
+        });
+        assert_eq!(assess(&fx).await.unwrap().tier, 1);
+
+        // 3. Two large files (>4,000 kept lines each, PR #1979's shape) plus 2 smaller files:
+        //    both `pull_diff_stats` and `tier::evaluate` / `for_landing` succeed.
+        let make_large = |tag: &str| {
+            let old: Vec<String> = (0..4500).map(|i| format!("{tag}_line_{i}\n")).collect();
+            let mut new = old.clone();
+            new[10] = format!("{tag}_top\n");
+            new.insert(2250, format!("{tag}_mid\n"));
+            new[4490] = format!("{tag}_bot\n");
+            (old.concat(), new.concat())
+        };
+        let (svc_old, svc_new) = make_large("service");
+        let (jobs_old, jobs_new) = make_large("jobs");
+        let fx = Fixture::new(&["hgl-ai"]);
+        fx.api.set(|r| {
+            r.main = BASE.into();
+            let p = r.pull(7, HEAD);
+            p.branch = Some("codex/q41".into());
+            p.files = vec![
+                json!({"filename":"crates/build/src/service.rs","status":"changed","additions":3,"deletions":2}),
+                json!({"filename":"crates/build/tests/jobs.rs","status":"changed","additions":3,"deletions":2}),
+                json!({"filename":"crates/build/src/store.rs","status":"changed","additions":1,"deletions":1}),
+                json!({"filename":"crates/build/src/exec/ssh.rs","status":"changed","additions":1,"deletions":1}),
+            ];
+            r.file(BASE, "crates/build/src/service.rs", &svc_old);
+            r.file(HEAD, "crates/build/src/service.rs", &svc_new);
+            r.file(BASE, "crates/build/tests/jobs.rs", &jobs_old);
+            r.file(HEAD, "crates/build/tests/jobs.rs", &jobs_new);
+            r.file(BASE, "crates/build/src/store.rs", "old\n");
+            r.file(HEAD, "crates/build/src/store.rs", "new\n");
+            r.file(BASE, "crates/build/src/exec/ssh.rs", "old\n");
+            r.file(HEAD, "crates/build/src/exec/ssh.rs", "new\n");
+            r.set_labels(7, &["tier-2"]);
+            r.set_labels(41, &["bug"]);
+        });
+        assert_eq!(assess(&fx).await.unwrap().tier, 2);
+        fx.run(async {
+            let f = forge::for_repo(&fx.gh, &fx.s, "hgl-ai").unwrap();
+            let stats = f.pull_diff_stats("hgl-ai", 7, BASE, HEAD).await.unwrap();
+            assert_eq!(stats.len(), 4);
+            let pr = crate::gate::fetch_pr(&fx.gh, &fx.s, "hgl-ai", 7)
+                .await
+                .unwrap();
+            assert_eq!(
+                for_landing(&fx.gh, &fx.s, "hgl-ai", &pr, BASE, None, None)
+                    .await
+                    .unwrap(),
+                LandingTier::Labeled(2)
+            );
+        })
+        .await;
+
+        // 4. Undecidable case (<= 3 files, `bug`, non-test file with `diff=rust` driver in
+        //    `.gitattributes`): fails closed naming the file and the way forward.
+        let fx = Fixture::new(&["hgl-ai"]);
+        fx.api.set(|r| {
+            r.main = BASE.into();
+            let p = r.pull(7, HEAD);
+            p.branch = Some("codex/q41".into());
+            p.files = vec![
+                json!({"filename":"crates/build/src/custom.rs","status":"changed","additions":1,"deletions":1}),
+            ];
+            for rev in [BASE, HEAD] {
+                r.file(rev, ".gitattributes", "*.rs diff=rust\n");
+            }
+            r.file(BASE, "crates/build/src/custom.rs", "old\n");
+            r.file(HEAD, "crates/build/src/custom.rs", "new\n");
+            r.set_labels(41, &["bug"]);
+        });
+        let err = assess(&fx).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::IncompleteComparison(_)), "{msg}");
+        assert!(msg.contains("crates/build/src/custom.rs"), "{msg}");
+        assert!(msg.contains(".gitattributes"), "{msg}");
     }
 }

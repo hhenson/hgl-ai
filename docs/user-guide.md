@@ -405,6 +405,12 @@ new binary would reject, or one missing a deployment value its checks need,
 stops the deploy before the old binary and its configuration are broken apart;
 the check prints each problem with its fix.
 
+When the active configuration reaches the same hub and a fresh capacity
+snapshot is available, `config check` warns if `[fleet.open_prs]` differs from
+the coordinator's limits. To compare staged files offline, run
+`hgl-ai config check FILE --coordinator COORDINATOR_FILE`. Cap warnings go to
+standard error and do not stop deployment.
+
 ## Releases
 
 Versions are `YEAR.MONTH.COUNT`, for example `2026.11.1`.

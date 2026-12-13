@@ -1358,7 +1358,7 @@ file = "{d}/cred/forge.token"
 
     #[tokio::test]
     async fn the_destination_reached_through_a_bind_mounted_parent_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::sys::fake::canonical_tempdir();
         let f = forge(dir.path());
         let file = dir.path().join("cred/forge.token");
         std::fs::create_dir_all(dir.path().join("cred")).unwrap();

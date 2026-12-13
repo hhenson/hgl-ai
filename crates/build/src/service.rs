@@ -55,6 +55,56 @@ pub const LOGS_KEPT: usize = 100;
 const TAKEOVER_BACKOFF_MAX: Duration = Duration::from_secs(300);
 const MAINTENANCE_SCHEDULES: [&str; 2] = [SCHEDULE_BUILDER_SWEEP, SCHEDULE_BUILDER_PROBE];
 
+/// Clock driving lease refresh cadence and unconfirmed-refresh expiry.
+/// Production uses [`WallLeaseClock`]; tests may inject a controlled clock.
+#[doc(hidden)]
+pub trait LeaseClock: Send + Sync {
+    fn now(&self) -> Duration;
+    fn sleep_for(
+        &self,
+        d: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
+    fn timeout_refresh<'a>(
+        &'a self,
+        d: Duration,
+        fut: std::pin::Pin<
+            Box<dyn std::future::Future<Output = hgl_ai_bus::Result<()>> + Send + 'a>,
+        >,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<hgl_ai_bus::Result<()>>> + Send + 'a>,
+    >;
+}
+
+type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+type TimeoutRefreshFn = for<'a> fn(
+    Duration,
+    BoxFut<'a, hgl_ai_bus::Result<()>>,
+) -> BoxFut<'a, Option<hgl_ai_bus::Result<()>>>;
+
+struct FnLeaseClock {
+    origin: tokio::time::Instant,
+    sleep: fn(Duration) -> BoxFut<'static, ()>,
+    timeout: TimeoutRefreshFn,
+}
+
+impl LeaseClock for FnLeaseClock {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+
+    fn sleep_for(&self, d: Duration) -> BoxFut<'_, ()> {
+        (self.sleep)(d)
+    }
+
+    fn timeout_refresh<'a>(
+        &'a self,
+        d: Duration,
+        fut: BoxFut<'a, hgl_ai_bus::Result<()>>,
+    ) -> BoxFut<'a, Option<hgl_ai_bus::Result<()>>> {
+        (self.timeout)(d, fut)
+    }
+}
+
 struct TakeoverRetry {
     next: Option<tokio::time::Instant>,
     delay: Duration,
@@ -137,6 +187,7 @@ pub struct Lane {
     gate: Mutex<Gate>,
     restart_schedule: Option<hgl_ai_config::builder::RestartSchedule>,
     restart_clock: Arc<dyn TickClock>,
+    lease_clock: Option<Arc<dyn LeaseClock>>,
     probe: Mutex<Probe>,
     /// Workspaces whose cleanup waits for the remote to come back.
     stale: Mutex<Vec<Stale>>,
@@ -218,6 +269,7 @@ impl Lane {
             gate: Mutex::new(Gate::Active),
             restart_schedule: None,
             restart_clock: Arc::new(UtcClock),
+            lease_clock: None,
             probe: Mutex::new(Probe::default()),
             stale: Mutex::new(Vec::new()),
             stale_pass: tokio::sync::Mutex::new(()),
@@ -370,6 +422,12 @@ impl Lane {
     /// Supply the wall clock used for this remote's scheduled drain.
     pub fn set_restart_clock(&mut self, clock: impl TickClock + 'static) {
         self.restart_clock = Arc::new(clock);
+    }
+
+    /// Supply the clock used for this lane's lease refresh and unconfirmed-refresh deadline.
+    #[doc(hidden)]
+    pub fn set_lease_clock(&mut self, clock: Arc<dyn LeaseClock>) {
+        self.lease_clock = Some(clock);
     }
 
     fn gate(&self) -> Gate {
@@ -929,6 +987,85 @@ fn lease_refresh(heartbeat: Duration, max_age: Duration) -> (Duration, Duration)
     (every, max_age / 2)
 }
 
+trait LeaseRefresher: Send {
+    fn refresh(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = hgl_ai_bus::Result<()>> + Send + '_>>;
+}
+
+struct HubLease {
+    bus: Arc<Bus>,
+    lane: Arc<Lane>,
+    lease: hgl_ai_bus::Lease,
+}
+
+impl LeaseRefresher for HubLease {
+    fn refresh(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = hgl_ai_bus::Result<()>> + Send + '_>>
+    {
+        Box::pin(async {
+            if self
+                .lane
+                .power_event(&self.bus, PowerEvent::Heartbeat)
+                .await?
+                .awake()
+            {
+                self.lease.refresh().await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_lease_refresher<L: LeaseRefresher>(
+    clock: &dyn LeaseClock,
+    lease: &tokio::sync::Mutex<Option<L>>,
+    lost: &Mutex<Option<String>>,
+    stop_tx: &watch::Sender<bool>,
+    stop: &mut watch::Receiver<bool>,
+    label: &str,
+    every: Duration,
+    deadline: Duration,
+) {
+    let mut ok_at = clock.now();
+    loop {
+        tokio::select! {
+            _ = clock.sleep_for(every) => {}
+            _ = stop.changed() => break,
+        }
+        let mut g = lease.lock().await;
+        let Some(l) = g.as_mut() else { break };
+        let why = match clock.timeout_refresh(every, l.refresh()).await {
+            Some(Ok(())) => {
+                ok_at = clock.now();
+                continue;
+            }
+            Some(Err(e @ hgl_ai_bus::BusError::LeaseLost { .. })) => Some(e.to_string()),
+            Some(Err(e)) => {
+                let elapsed = clock.now().saturating_sub(ok_at);
+                (elapsed >= deadline).then(|| format!("was not refreshed for {elapsed:?} ({e})"))
+            }
+            None => {
+                let elapsed = clock.now().saturating_sub(ok_at);
+                (elapsed >= deadline)
+                    .then(|| format!("was not refreshed for {elapsed:?} (no answer)"))
+            }
+        };
+        if let Some(why) = why {
+            tracing::error!(builder = %label, "the lease {why}; stopping this builder");
+            // Not ours any more: nothing to release.
+            g.take();
+            *lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+            let _ = stop_tx.send(true);
+            break;
+        }
+        let elapsed = clock.now().saturating_sub(ok_at);
+        tracing::warn!(builder = %label, "refreshing the lease: no confirmation for {elapsed:?} of {deadline:?}");
+    }
+}
+
 async fn lane_loop(
     bus: Arc<Bus>,
     lane: Arc<Lane>,
@@ -1044,7 +1181,11 @@ async fn lane_loop(
         .await
         .unwrap_or(hgl_ai_bus::LOCKS_MAX_AGE);
     let (every, deadline) = lease_refresh(settings.heartbeat, max_age);
-    let lease = Arc::new(tokio::sync::Mutex::new(Some(lease)));
+    let lease = Arc::new(tokio::sync::Mutex::new(Some(HubLease {
+        bus: bus.clone(),
+        lane: lane.clone(),
+        lease,
+    })));
     let lost: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // Stops this lane taking jobs: the service's shutdown, a handover, or the lease lost.
     let (stop_tx, mut shutdown) = watch::channel(false);
@@ -1067,7 +1208,13 @@ async fn lane_loop(
         })
     };
     let refresher = {
-        let (bus, lane) = (bus.clone(), lane.clone());
+        let clock: Arc<dyn LeaseClock> = lane.lease_clock.clone().unwrap_or_else(|| {
+            Arc::new(FnLeaseClock {
+                origin: tokio::time::Instant::now(),
+                sleep: |d| Box::pin(tokio::time::sleep(d)),
+                timeout: |d, fut| Box::pin(async move { tokio::time::timeout(d, fut).await.ok() }),
+            })
+        });
         let (lease, lost, stop_tx, mut stop, label) = (
             lease.clone(),
             lost.clone(),
@@ -1076,42 +1223,17 @@ async fn lane_loop(
             lane.label.clone(),
         );
         tokio::spawn(async move {
-            let mut ok_at = std::time::Instant::now();
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep(every) => {}
-                    _ = stop.changed() => break,
-                }
-                let mut g = lease.lock().await;
-                let Some(l) = g.as_mut() else { break };
-                let confirm = async {
-                    if lane.power_event(&bus, PowerEvent::Heartbeat).await?.awake() {
-                        l.refresh().await?;
-                    }
-                    Ok(())
-                };
-                let why = match tokio::time::timeout(every, confirm).await {
-                    Ok(Ok(())) => {
-                        ok_at = std::time::Instant::now();
-                        continue;
-                    }
-                    Ok(Err(e @ hgl_ai_bus::BusError::LeaseLost { .. })) => Some(e.to_string()),
-                    Ok(Err(e)) => (ok_at.elapsed() >= deadline)
-                        .then(|| format!("was not refreshed for {:?} ({e})", ok_at.elapsed())),
-                    Err(_) => (ok_at.elapsed() >= deadline).then(|| {
-                        format!("was not refreshed for {:?} (no answer)", ok_at.elapsed())
-                    }),
-                };
-                if let Some(why) = why {
-                    tracing::error!(builder = %label, "the lease {why}; stopping this builder");
-                    // Not ours any more: nothing to release.
-                    g.take();
-                    *lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
-                    let _ = stop_tx.send(true);
-                    break;
-                }
-                tracing::warn!(builder = %label, "refreshing the lease: no confirmation for {:?} of {deadline:?}", ok_at.elapsed());
-            }
+            run_lease_refresher(
+                clock.as_ref(),
+                &lease,
+                &lost,
+                &stop_tx,
+                &mut stop,
+                &label,
+                every,
+                deadline,
+            )
+            .await;
         })
     };
     // BUILD-19: the commands former holders of this executor left, killed, and the roots
@@ -1147,7 +1269,7 @@ async fn lane_loop(
             let _ = refresher.await;
             forward.abort();
             if let Some(l) = lease.lock().await.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(10), l.release()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(10), l.lease.release()).await;
             }
             drop(flock);
             if cancel.is_cancelled() {
@@ -1615,6 +1737,35 @@ async fn lane_loop(
                 for h in held.values() {
                     let _ = tokio::time::timeout_at(by, h.d.in_progress()).await;
                 }
+                // A full or drained lane may not reach the claim check for
+                // a long time. Release retired deliveries within this same
+                // maintenance budget so they stop occupying inbox credit.
+                let mut retired = Vec::new();
+                for (&seq, h) in &mut held {
+                    if !crate::request::automatic(&h.job.id, h.d.msg_id.as_deref()) {
+                        continue;
+                    }
+                    let owner = crate::request::owns_delivery(&bus, &h.job, &lane.label, seq);
+                    match tokio::time::timeout_at(by, owner).await {
+                        Ok(Ok(false)) => {
+                            // Keep accounting for a renewed delivery until
+                            // the broker confirms it has left the inbox.
+                            if let Ok(Ok(())) = tokio::time::timeout_at(by, h.d.ack()).await {
+                                publication_ended(&lane, &h.job, seq, false);
+                                retired.push(seq);
+                            } else {
+                                // The ACK may have landed without a reply.
+                                // Settle it before counting pending credit.
+                                h.replay = true;
+                            }
+                        }
+                        Err(_) => break,
+                        _ => {}
+                    }
+                }
+                for seq in retired {
+                    held.remove(&seq);
+                }
                 kept_at = tokio::time::Instant::now();
             }
             if !accepting || (held.len() >= held_max && !older_elsewhere) {
@@ -1979,7 +2130,7 @@ async fn lane_loop(
                 tracing::warn!(builder = %lane.label, "removing the builder record: no answer")
             }
         }
-        let _ = tokio::time::timeout(bounded, l.release()).await;
+        let _ = tokio::time::timeout(bounded, l.lease.release()).await;
     }
     if handing_over {
         // The lease went first: the incoming builder takes the label with this lock.
@@ -2077,7 +2228,7 @@ async fn finish_handed_over(
 async fn reconcile_runs(
     bus: &Bus,
     lane: &Lane,
-    lease: &tokio::sync::Mutex<Option<hgl_ai_bus::Lease>>,
+    lease: &tokio::sync::Mutex<Option<HubLease>>,
     now: chrono::DateTime<chrono::Utc>,
     timeout: Option<Duration>,
 ) -> Result<(), store::StoreError> {
@@ -2155,6 +2306,7 @@ async fn reconcile_runs(
             .ok_or_else(|| hgl_ai_bus::BusError::LeaseLost {
                 name: lease_key(&lane.label),
             })?
+            .lease
             .refresh()
             .await?;
         if remote.is_some_and(|(conn, generation)| {
@@ -2450,7 +2602,7 @@ async fn run_job(
     enqueued: &str,
     submission: &mut Submission,
 ) -> JobOutcome {
-    let meta = Meta {
+    let mut meta = Meta {
         builder_job: true,
         id: job.id.clone(),
         repo: job.repo.clone(),
@@ -2465,6 +2617,7 @@ async fn run_job(
         recipe_rev: None,
         slot: None,
         worktree: job.worktree,
+        reoffered_from: None,
         queued_ms: queued_ms(enqueued, chrono::Utc::now()),
     };
     if !budget.holds(lane.await_wake(bus, cancel)).await {
@@ -2495,7 +2648,22 @@ async fn run_job(
                     );
                     return JobOutcome::Done;
                 }
+                // Keep placement through queue updates and retries. Only
+                // carry a builder label into the builder-authored result.
+                if let Some(from) = &previous.reoffered_from
+                    && hgl_ai_proto::build::builder_inbox(from).is_ok()
+                {
+                    meta.reoffered_from = Some(from.clone());
+                    s0.reoffered_from.clone_from(&meta.reoffered_from);
+                }
                 if let Some(reason) = store::recorded_refusal(previous) {
+                    if orphan::is_orphan_stop(previous) {
+                        match store::completion_result(bus, &lane.label, job, seq).await {
+                            Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
+                            Ok(None) => {}
+                            Err(_) => return JobOutcome::Retry,
+                        }
+                    }
                     // Construct the refusal from the validated job. Never publish a
                     // verdict or receipt derived from an untrusted hub run summary.
                     return JobOutcome::Publish(Box::new(driver::not_run(s0, reason)));
@@ -2510,10 +2678,15 @@ async fn run_job(
                 }
             }
             // A trimmed result still owes exactly the same recipients.
+            if replay && entry.is_none() && revision != 0 {
+                return JobOutcome::Recover;
+            }
+            match store::completion_result(bus, &lane.label, job, seq).await {
+                Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
+                Ok(None) => {}
+                Err(_) => return JobOutcome::Retry,
+            }
             if replay {
-                if entry.is_none() && revision != 0 {
-                    return JobOutcome::Recover;
-                }
                 // A non-final run needs normal admission before execution.
                 return JobOutcome::Retry;
             }
@@ -2556,6 +2729,7 @@ async fn run_job(
                         _ => crate::request::queued(job, &lane.record()),
                     };
                     queued.recipe_rev = queued.recipe_rev.or(s0.recipe_rev);
+                    queued.reoffered_from.clone_from(&s0.reoffered_from);
                     if let Err(e) = store::run_update_revision(bus, &queued, claimed).await {
                         tracing::warn!("returning build {} to the queue: {e}", job.id);
                     }
@@ -2587,6 +2761,7 @@ async fn run_job(
     {
         lane.note_queue(ms);
     }
+    let reoffered_from = meta.reoffered_from.clone();
     match Box::pin(execute_job(
         bus, lane, settings, job, cancel, budget, meta, s0, seq, run, submission,
     ))
@@ -2602,6 +2777,7 @@ async fn run_job(
             mark_requeued(&log_dir);
             if submission.share.is_some() {
                 let mut queued = crate::request::queued(job, &lane.record());
+                queued.reoffered_from = reoffered_from;
                 queued.reason = Some("waiting for readmission".into());
                 let _ = budget
                     .run(store::run_put_claimed(bus, &queued, job, seq))
@@ -2844,6 +3020,13 @@ async fn execute_job(
             }
         }
         let mut env = driver::build_env(&job.id, &ws);
+        // Native lanes without a memory pool still share CPUs between builds.
+        // Pooled lanes also divide by step width, after applying recipe settings.
+        if lane.step_pool.is_none() && lane.exec.kind() == "local" {
+            let cores = std::thread::available_parallelism().map_or(1, usize::from);
+            let threads = driver::admission::cores_per_build(cores, lane.slots);
+            env.push(("RUST_TEST_THREADS".into(), threads.to_string()));
+        }
         env.push((
             "HGL_AI_BUILD_COLD".into(),
             if job.cold { "1" } else { "0" }.into(),
@@ -2866,12 +3049,23 @@ async fn execute_job(
                 .map(|lease| CargoPaths::BuilderLease((&lease.path).into())),
             log_dir: log_dir.clone(),
         };
+        // Stopping an obsolete ahead job must not cancel publication or
+        // trigger the shutdown path that puts the job back in the queue.
+        let step_cancel = if job.at_ready {
+            Cancel::default()
+        } else {
+            cancel.clone()
+        };
+        let _shutdown = job.at_ready.then(|| {
+            let steps = step_cancel.clone();
+            cancel.hook(move || steps.cancel())
+        });
         let (ex, w, recipe, m, c) = (
             lane.exec.clone(),
             ws.clone(),
             stored.recipe.clone(),
             meta.clone(),
-            cancel.clone(),
+            step_cancel.clone(),
         );
         let check = lane.sleep_grace.map(|_| {
             (
@@ -2879,20 +3073,38 @@ async fn execute_job(
                 lane.clone(),
                 bus.clone(),
                 budget.clone(),
+                cancel.clone(),
             )
         });
-        let driven = blocking(move || {
+        let drive = blocking(move || {
             driver::drive(ex.as_ref(), &w, &recipe, &m, &opts, &c, &mut |s| {
-                if let Some((rt, lane, bus, budget)) = &check
+                if let Some((rt, lane, bus, budget, shutdown)) = &check
                     && !rt.block_on(budget.holds(lane.await_wake(bus, &c)))
+                    && !c.is_cancelled()
                 {
-                    c.cancel();
+                    shutdown.cancel();
                 }
                 let _ = tx.send(s.clone());
             })
-        })
-        .await;
+        });
+        tokio::pin!(drive);
+        let (mut driven, closed) = tokio::select! {
+            result = &mut drive => (result, false),
+            stop = Box::pin(ahead_stop(bus, job)), if job.at_ready => {
+                let closed = stop.unwrap_or_else(|e| {
+                    tracing::warn!(id = %job.id, "watching ahead queue: {e}");
+                    false
+                });
+                if closed {
+                    step_cancel.cancel();
+                }
+                (drive.await, closed)
+            }
+        };
         let _ = fwd.await;
+        if closed && driven.summary.status == BuildStatus::Stopped {
+            driven.summary.reason = Some("ahead pull request landed or closed".into());
+        }
         // Cleanup is part of done.
         if let Some(j) = &ws.job {
             lane.live
@@ -2916,6 +3128,9 @@ async fn execute_job(
                     slot: lease,
                     keep,
                 });
+        }
+        if closed && driven.unreachable {
+            return Some(stopped_after_closure(driven.summary));
         }
         if driven.unreachable {
             if retried {
@@ -2962,6 +3177,42 @@ async fn execute_job(
             return None;
         }
         return Some(driven.summary);
+    }
+}
+
+/// A dropped remote returns a partial summary. A closed PR never needs
+/// the retry checkout, even if the drop raced the stop signal.
+fn stopped_after_closure(mut s: Summary) -> Summary {
+    for step in &mut s.steps {
+        if step.status == StepStatus::Running {
+            step.status = StepStatus::Stopped;
+        }
+    }
+    s.status = BuildStatus::Stopped;
+    s.reason = Some("ahead pull request landed or closed".into());
+    s.ended_at.get_or_insert_with(utc_now_stamp);
+    s
+}
+
+/// Subscribe before reading so a closure during checkout is also observed.
+async fn ahead_stop(bus: &Bus, job: &BuildJob) -> hgl_ai_bus::Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Queue {
+        #[serde(default)]
+        stopping: BTreeSet<String>,
+    }
+    let key = format!("coord.ahead.{}", job.repo);
+    let mut changes = bus.state_watch(&[&key]).await?;
+    loop {
+        if let Some(entry) = bus.state_get(&key).await?
+            && let Ok(queue) = serde_json::from_str::<Queue>(&entry.value)
+            && queue.stopping.contains(&job.id)
+        {
+            return Ok(true);
+        }
+        if changes.next().await.transpose()?.is_none() {
+            return Ok(false);
+        }
     }
 }
 
@@ -3606,6 +3857,14 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
     if store::saved_builder_result(&dir, &job.id, Some(d.seq)).is_some() {
         return Some(true);
     }
+    match store::completion_result(bus, &lane.label, job, d.seq).await {
+        Ok(Some(_)) => return Some(true),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("checking completion for redelivered build {}: {e}", job.id);
+            return None;
+        }
+    }
     match store::run_revision(bus, &job.id).await {
         Ok(Some((s, rev))) => {
             // A restart interrupted the gate check or rollback. Restore
@@ -3620,6 +3879,7 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
             {
                 let mut queued = crate::request::queued(job, &lane.record());
                 queued.recipe_rev = s.recipe_rev;
+                queued.reoffered_from = s.reoffered_from;
                 store::run_update_revision(bus, &queued, rev).await.ok()?;
             }
             Some(s.status.is_final())
@@ -3917,7 +4177,6 @@ fn save_request(dir: &Path, job: &BuildJob) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", req.display()))
 }
 
-/// The hub may recover or the competing writer may finish before the next attempt.
 /// Transport failure on a hub read (not a permanent NATS error such as an invalid KV key
 /// or a permission violation).
 fn retryable_read(e: &store::StoreError) -> bool {
@@ -3927,6 +4186,7 @@ fn retryable_read(e: &store::StoreError) -> bool {
     )
 }
 
+/// The hub may recover or the competing writer may finish before the next attempt.
 fn transient(e: &store::StoreError) -> bool {
     matches!(
         e,
@@ -4039,15 +4299,7 @@ async fn finish(
             for seat in to {
                 let sent = match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
                     Ok(true) => {
-                        store::publish_receipt(
-                            bus,
-                            &lane.inbox,
-                            seat,
-                            s,
-                            job.issue,
-                            Some(store::ReceiptGeneration::Delivery(seq)),
-                        )
-                        .await
+                        store::publish_job_receipt(bus, &lane.inbox, seat, s, job, seq).await
                     }
                     Ok(false) => return Settlement::Ack,
                     Err(e) => Err(e),
@@ -4424,6 +4676,192 @@ mod tests {
             lease_refresh(Duration::from_millis(300), Duration::from_millis(60));
         assert_eq!(every, Duration::from_millis(50));
         assert_eq!(deadline, Duration::from_millis(30));
+    }
+
+    #[tokio::test]
+    async fn lease_refresher_fences_and_stops_before_expiry_with_injected_clock() {
+        enum Reply {
+            Ok,
+            Unreachable,
+            Hang,
+            Lost,
+        }
+        struct TestClock {
+            now: watch::Sender<Duration>,
+            sleeps: watch::Sender<u64>,
+            confirms: watch::Sender<u64>,
+        }
+        impl TestClock {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    now: watch::channel(Duration::ZERO).0,
+                    sleeps: watch::channel(0).0,
+                    confirms: watch::channel(0).0,
+                })
+            }
+            fn advance(&self, d: Duration) {
+                self.now.send_modify(|t| *t += d);
+            }
+            async fn wait_sleep(&self, count: u64) {
+                let mut rx = self.sleeps.subscribe();
+                rx.wait_for(|&n| n >= count).await.unwrap();
+            }
+            async fn wait_confirm(&self, count: u64) {
+                let mut rx = self.confirms.subscribe();
+                rx.wait_for(|&n| n >= count).await.unwrap();
+            }
+        }
+        impl LeaseClock for TestClock {
+            fn now(&self) -> Duration {
+                *self.now.borrow()
+            }
+            fn sleep_for(&self, d: Duration) -> BoxFut<'_, ()> {
+                let mut rx = self.now.subscribe();
+                let target = *rx.borrow_and_update() + d;
+                self.sleeps.send_modify(|n| *n += 1);
+                Box::pin(async move {
+                    let _ = rx.wait_for(|t| *t >= target).await;
+                })
+            }
+            fn timeout_refresh<'a>(
+                &'a self,
+                d: Duration,
+                fut: BoxFut<'a, hgl_ai_bus::Result<()>>,
+            ) -> BoxFut<'a, Option<hgl_ai_bus::Result<()>>> {
+                let mut rx = self.now.subscribe();
+                let target = *rx.borrow_and_update() + d;
+                self.confirms.send_modify(|n| *n += 1);
+                Box::pin(async move {
+                    tokio::select! {
+                        res = fut => Some(res),
+                        _ = rx.wait_for(|t| *t >= target) => None,
+                    }
+                })
+            }
+        }
+        struct ScriptedLease(
+            Arc<Mutex<std::collections::VecDeque<Reply>>>,
+            Arc<AtomicU32>,
+        );
+        impl LeaseRefresher for ScriptedLease {
+            fn refresh(
+                &mut self,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = hgl_ai_bus::Result<()>> + Send + '_>,
+            > {
+                let next = self.0.lock().unwrap().pop_front().unwrap_or(Reply::Ok);
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    match next {
+                        Reply::Ok => Ok(()),
+                        Reply::Unreachable => Err(hgl_ai_bus::BusError::Unreachable {
+                            url: "nats://hub".into(),
+                            reason: "cut".into(),
+                        }),
+                        Reply::Hang => std::future::pending().await,
+                        Reply::Lost => Err(hgl_ai_bus::BusError::LeaseLost {
+                            name: "builder.lab1".into(),
+                        }),
+                    }
+                })
+            }
+        }
+
+        let max_age = Duration::from_millis(600);
+        let (every, deadline) = lease_refresh(Duration::from_millis(300), max_age);
+        assert_eq!(
+            (every, deadline),
+            (Duration::from_millis(100), Duration::from_millis(300))
+        );
+
+        // 1. Refresh resets `ok_at`, transient failures warn before `deadline`, then
+        // an unconfirmed refresh at `deadline` (< `max_age`) stops the lane.
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            Reply::Ok,
+            Reply::Unreachable,
+            Reply::Hang,
+        ])));
+        let calls = Arc::new(AtomicU32::new(0));
+        let lease = Arc::new(tokio::sync::Mutex::new(Some(ScriptedLease(
+            replies,
+            calls.clone(),
+        ))));
+        let lost = Arc::new(Mutex::new(None));
+        let (stop_tx, mut stop) = watch::channel(false);
+        let clock = TestClock::new();
+        let h = {
+            let (clock, lease, lost, stop_tx) =
+                (clock.clone(), lease.clone(), lost.clone(), stop_tx.clone());
+            tokio::spawn(async move {
+                run_lease_refresher(
+                    clock.as_ref(),
+                    &lease,
+                    &lost,
+                    &stop_tx,
+                    &mut stop,
+                    "lab1",
+                    every,
+                    deadline,
+                )
+                .await;
+            })
+        };
+        // First refresh succeeds at 100ms and resets ok_at.
+        clock.wait_sleep(1).await;
+        clock.advance(every);
+        clock.wait_sleep(2).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(lost.lock().unwrap().is_none());
+
+        // Transient error at 200ms (100ms elapsed < 300ms deadline) warns and continues.
+        clock.advance(every);
+        clock.wait_sleep(3).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(lost.lock().unwrap().is_none());
+        assert!(!*stop_tx.borrow());
+
+        // Hanging refresh starts at 300ms; timing out at 400ms (300ms >= deadline,
+        // still < 600ms max_age) stops the lane.
+        clock.advance(every);
+        clock.wait_confirm(3).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        clock.advance(every);
+        h.await.unwrap();
+        let why = lost.lock().unwrap().clone().unwrap();
+        assert!(why.contains("was not refreshed for"), "{why}");
+        assert!(lease.lock().await.is_none(), "fenced lease is not released");
+
+        // 2. LeaseLost fences immediately without waiting for `deadline`.
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from([Reply::Lost])));
+        let lease = Arc::new(tokio::sync::Mutex::new(Some(ScriptedLease(
+            replies,
+            Arc::new(AtomicU32::new(0)),
+        ))));
+        let lost = Arc::new(Mutex::new(None));
+        let (stop_tx, mut stop) = watch::channel(false);
+        let clock = TestClock::new();
+        let h = {
+            let (clock, lease, lost, stop_tx) =
+                (clock.clone(), lease.clone(), lost.clone(), stop_tx.clone());
+            tokio::spawn(async move {
+                run_lease_refresher(
+                    clock.as_ref(),
+                    &lease,
+                    &lost,
+                    &stop_tx,
+                    &mut stop,
+                    "lab1",
+                    every,
+                    deadline,
+                )
+                .await;
+            })
+        };
+        clock.wait_sleep(1).await;
+        clock.advance(every);
+        h.await.unwrap();
+        assert!(lost.lock().unwrap().is_some());
+        assert!(lease.lock().await.is_none());
     }
 
     /// hgl-ai#1741: a landing's build starts before every build asked at Ready, whatever
@@ -4817,6 +5255,14 @@ mod tests {
         let mut s = hgl_ai_proto::build::StepSummary::new(name, status);
         s.exit = exit;
         s
+    }
+
+    #[test]
+    fn closure_settles_a_remote_drop_even_without_a_completed_step() {
+        let s = stopped_after_closure(summary(vec![step("check", StepStatus::Running, None)]));
+        assert_eq!(s.status, BuildStatus::Stopped);
+        assert_eq!(s.steps[0].status, StepStatus::Stopped);
+        assert!(s.ended_at.is_some());
     }
 
     #[test]

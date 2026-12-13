@@ -419,14 +419,20 @@ impl TurnSend {
         let task_dir = var("HGL_AI_TASK_DIR")
             .map(PathBuf::from)
             .ok_or_else(|| anyhow::anyhow!("inside a bridge turn HGL_AI_TASK_DIR is not set"))?;
-        let task = match hgl_ai_tree::read_task(&task_dir) {
-            Ok(task) => Some(task),
-            Err(hgl_ai_tree::TreeError::Io { source, .. })
-                if source.kind() == std::io::ErrorKind::NotFound =>
-            {
-                None
+        // Controller turns are always inbox turns (hgl-ai#1944): never bind to a task file.
+        let task = if var("HGL_AI_ROLE").as_deref() == Some(hgl_ai_proto::Role::Controller.as_str())
+        {
+            None
+        } else {
+            match hgl_ai_tree::read_task(&task_dir) {
+                Ok(task) => Some(task),
+                Err(hgl_ai_tree::TreeError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(e) => return Err(e).context("reading the turn's task record"),
             }
-            Err(e) => return Err(e).context("reading the turn's task record"),
         };
         Ok(Some(TurnSend {
             endpoint,

@@ -4,10 +4,18 @@
 #![cfg(all(unix, feature = "integration-tests"))]
 
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use hgl_ai_build::exec::ssh::Dialect;
+
+struct RestoreMode(PathBuf);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
 
 fn mode(p: &Path, m: u32) {
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
@@ -34,6 +42,7 @@ fn a_read_only_tree_is_removed_and_a_refusal_is_reported() {
     std::fs::create_dir(&outside).unwrap();
     std::fs::write(outside.join("kept"), "").unwrap();
     mode(&outside, 0o555);
+    let _restore_outside = RestoreMode(outside.clone());
     let jobs = fixture.path().join("jobs");
     let job = jobs.join("a job's");
     let layer = job.join("storage/overlay/layer");
@@ -45,8 +54,9 @@ fn a_read_only_tree_is_removed_and_a_refusal_is_reported() {
 
     // Its parent is not the job's: the job directory itself stays, and is named.
     mode(&jobs, 0o555);
+    let restore_jobs = RestoreMode(jobs.clone());
     let refused = remove(&job);
-    mode(&jobs, 0o755);
+    drop(restore_jobs);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
         !refused.status.success() && stderr.contains("a job"),
@@ -78,6 +88,7 @@ fn a_directory_swapped_for_a_link_changes_nothing_outside() {
     let outside = fixture.path().join("outside");
     std::fs::create_dir(&outside).unwrap();
     mode(&outside, 0o555);
+    let _restore_outside = RestoreMode(outside.clone());
     let job = fixture.path().join("job");
     let locked = job.join("locked");
     std::fs::create_dir_all(locked.join("swap")).unwrap();

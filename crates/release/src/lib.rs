@@ -2,6 +2,7 @@
 //! Release watch, release-back promotion, bump planning and execution, and Homebrew tap
 //! flows for hgl-ai (docs/design.md §8, §12.6, §13 CRATE-3).
 
+pub mod builds;
 pub mod bump;
 pub mod release;
 pub mod release_back;
