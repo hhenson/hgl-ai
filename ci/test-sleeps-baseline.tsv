@@ -26,7 +26,7 @@ timeout	crates/build/src/exec/toolchain.rs	2	present when the ratchet started (h
 timeout	crates/build/src/service.rs	1	present when the ratchet started (hgl-ai#1941)
 sleep	crates/build/tests/jobs.rs	44	present when the ratchet started (hgl-ai#1941)
 poll	crates/build/tests/jobs.rs	15	present when the ratchet started (hgl-ai#1941)
-timeout	crates/build/tests/jobs.rs	56	present when the ratchet started (hgl-ai#1941)
+timeout	crates/build/tests/jobs.rs	55	present when the ratchet started (hgl-ai#1941)
 sleep	crates/build/tests/proxy.rs	27	present when the ratchet started (hgl-ai#1941)
 poll	crates/build/tests/proxy.rs	4	present when the ratchet started (hgl-ai#1941)
 timeout	crates/build/tests/proxy.rs	15	present when the ratchet started (hgl-ai#1941)

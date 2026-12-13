@@ -157,7 +157,7 @@ pub(super) async fn fixed_build_prefix(
         );
         return Ok(cars.len());
     };
-    let trees = crate::builds::LandingTrees::new(project.url()?.into(), None);
+    let trees = crate::builds::LandingTrees::local(project.url()?.into());
     for i in (fixed..cars.len()).rev() {
         let prior = i.checked_sub(1).map_or(&main, |j| &cars[j].head);
         let projected = bases.get(i).filter(|base| *base != prior);

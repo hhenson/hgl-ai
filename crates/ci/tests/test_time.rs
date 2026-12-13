@@ -272,6 +272,133 @@ fn unit() { Command::new("unit"); }
 }
 
 #[test]
+fn unit_cfg_selection_ignores_comments_and_literals_and_braces_in_literals() {
+    let counted = "process\tcrates/demo/src/lib.rs\t1\tTODO\n";
+    let none = "\n";
+    for (name, source, expected) in [
+        (
+            "block comment",
+            r#"
+/*
+#[cfg(test)]
+*/
+fn production() { Command::new("production"); }
+"#,
+            none,
+        ),
+        (
+            "raw string literal",
+            r##"
+const FIXTURE: &str = r#"
+#[cfg(test)]
+fn fake() { Command::new("fake"); }
+"#;
+fn production() { Command::new("production"); }
+"##,
+            none,
+        ),
+        (
+            "quoted string literal",
+            r#"
+const FIXTURE: &str = "
+#[cfg(test)]
+fn fake() { Command::new(\"fake\"); }
+";
+fn production() {
+    let _ = "
+#[cfg(test)]
+";
+    Command::new("production");
+}
+"#,
+            none,
+        ),
+        (
+            "closing braces in literals",
+            r#"
+#[cfg(test)]
+mod tests {
+    fn literals() { let _ = ("}", '}'); }
+    fn unit() { Command::new("unit"); }
+}
+"#,
+            counted,
+        ),
+        (
+            "opening string brace in literal",
+            r#"
+mod outer {
+    #[cfg(test)]
+    fn unit() { let _ = "{"; }
+    fn production() { Command::new("production"); }
+}
+"#,
+            none,
+        ),
+        (
+            "opening char brace in literal",
+            r#"
+mod outer {
+    #[cfg(test)]
+    fn unit() { let _ = '{'; }
+    fn production() { Command::new("production"); }
+}
+"#,
+            none,
+        ),
+        (
+            "top-level opening brace in literal does not drop test module",
+            r#"
+#[cfg(test)]
+mod tests {
+    fn literal() { let _ = "{"; }
+    fn unit() { Command::new("unit"); }
+}
+"#,
+            counted,
+        ),
+        (
+            "platform target_os with comment and literal brace",
+            r#"
+#[cfg(/* platform */ all(test, target_os = "macos"))]
+mod macos_unit {
+    fn literal() { let _ = "}"; }
+    fn unit() { Command::new("macos"); }
+}
+"#,
+            counted,
+        ),
+        (
+            "platform target_family with literal brace",
+            r#"
+#[cfg(all(test, target_family = "unix"))]
+fn unix_unit() {
+    let _ = "}";
+    Command::new("unix");
+}
+"#,
+            counted,
+        ),
+        (
+            "cfg on block comment closing line",
+            r#"
+/*
+*/ #[cfg(test)]
+fn after_comment() { Command::new("after"); }
+"#,
+            counted,
+        ),
+    ] {
+        let repo = Fixture::new();
+        repo.init();
+        repo.write("crates/demo/src/lib.rs", source);
+        repo.stage();
+        let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+        assert_eq!(stdout, expected, "{name}");
+    }
+}
+
+#[test]
 fn named_watchdogs_are_ignored() {
     let repo = Fixture::new();
     repo.init();

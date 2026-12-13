@@ -362,30 +362,68 @@ pub(crate) struct LandingTrees {
     seen: Mutex<BTreeMap<(String, String), Option<String>>>,
 }
 
+/// Whether `url` uses HTTP(S) transport (where another forge carries its profile
+/// `Authorization` header; SSH and local URLs use their own transport credentials).
+fn is_http_url(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+/// The Git fetch credential for `repo` at `url`: a Forgejo HTTP(S) remote uses the
+/// profile's `Authorization` header (never GitHub's token); a Forgejo SSH or local URL
+/// uses its own transport credentials with no HTTP header and no `gh` helper; a GitHub
+/// repository uses its own profile token or `token` (hgl-ai#1894, hgl-ai#1898).
+pub(crate) fn remote_fetch_auth(
+    s: &crate::Settings,
+    repo: &str,
+    token: Option<&str>,
+    url: &str,
+) -> crate::Result<crate::forge::FetchAuth> {
+    if !s.github_serves(repo) && !is_http_url(url) {
+        return Ok(crate::forge::FetchAuth::Github(None));
+    }
+    crate::forge::fetch_auth(token, s, repo)
+}
+
 impl LandingTrees {
-    pub(crate) fn new(url: String, token: Option<&str>) -> LandingTrees {
-        let auth = crate::forge::FetchAuth::Github(token.map(String::from));
+    /// Read from a local repository (such as a projected merge-train base), with no remote
+    /// credential (hgl-ai#1898).
+    pub(crate) fn local(url: String) -> LandingTrees {
         LandingTrees {
             url,
-            auth: Some(auth),
+            auth: Some(crate::forge::FetchAuth::Github(None)),
             seen: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// The trees read from `repo`'s own remote with its Git read credential: another
-    /// forge's profile header, never GitHub's `token` (hgl-ai#1894).
+    /// forge's profile header for HTTP(S), transport credentials for SSH, never GitHub's
+    /// `token` (hgl-ai#1894, hgl-ai#1898).
     pub(crate) fn for_repo(s: &crate::Settings, repo: &str, token: Option<&str>) -> LandingTrees {
-        let auth = if s.github_serves(repo) {
-            Some(crate::forge::FetchAuth::Github(token.map(String::from)))
-        } else {
-            crate::forge::git_read_header(s, repo)
-                .ok()
-                .map(crate::forge::FetchAuth::Header)
-        };
+        let url = s.clone_url_for(repo);
+        let auth = remote_fetch_auth(s, repo, token, &url).ok();
         LandingTrees {
-            url: s.clone_url_for(repo),
+            url,
             auth,
             seen: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Read from `projected` when present (a local projected repository, which needs no
+    /// remote header), else from `repo`'s own remote with its Git read credential
+    /// (hgl-ai#1898).
+    pub(crate) fn for_repo_or_local(
+        s: &crate::Settings,
+        repo: &str,
+        token: Option<&str>,
+        projected: Option<&str>,
+    ) -> LandingTrees {
+        match projected {
+            Some(url) => Self::local(url.to_owned()),
+            None => Self::for_repo(s, repo, token),
         }
     }
 
@@ -1601,5 +1639,90 @@ mod tests {
         assert!(job.steps.is_none());
         assert_eq!(job.verdict.as_deref(), Some("linux"));
         assert_eq!(job.base.as_deref(), Some(main.as_str()));
+    }
+
+    /// hgl-ai#1898: a Forgejo repository's landing-tree reader carries its profile header
+    /// (never GitHub's token), refuses reads when its token cannot be read, and skips the
+    /// remote header when reading from a projected local repository.
+    #[test]
+    fn landing_trees_selects_credential_for_repo_and_local_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = crate::testutil::settings();
+        crate::testutil::on_forgejo(&mut s, "demo", dir.path());
+
+        let header = crate::forge::git_read_header(&s, "demo").unwrap();
+        let remote = LandingTrees::for_repo(&s, "demo", Some("gh-fleet-token"));
+        assert_eq!(remote.url, s.clone_url_for("demo"));
+        assert_eq!(
+            remote.auth,
+            Some(crate::forge::FetchAuth::Header(header.clone()))
+        );
+
+        let projected = LandingTrees::for_repo_or_local(
+            &s,
+            "demo",
+            Some("gh-fleet-token"),
+            Some("/local/proj"),
+        );
+        assert_eq!(projected.url, "/local/proj");
+        assert_eq!(projected.auth, Some(crate::forge::FetchAuth::Github(None)));
+
+        let fallback = LandingTrees::for_repo_or_local(&s, "demo", Some("gh-fleet-token"), None);
+        assert_eq!(fallback.url, s.clone_url_for("demo"));
+        assert_eq!(fallback.auth, Some(crate::forge::FetchAuth::Header(header)));
+
+        // Unreadable Forgejo token file: auth is None rather than falling back to GitHub's token.
+        let mut broken = s.clone();
+        broken.repo_credentials.get_mut("demo").unwrap().token_file =
+            Some(dir.path().join("missing.token"));
+        let unreadable = LandingTrees::for_repo(&broken, "demo", Some("gh-fleet-token"));
+        assert_eq!(unreadable.auth, None);
+
+        // Forgejo SSH remotes use SSH transport credentials: no HTTP header and no GitHub token.
+        for ssh_url in [
+            "ssh://git@forge.example.test/acme/demo.git",
+            "git@forge.example.test:acme/demo.git",
+        ] {
+            let mut ssh = s.clone();
+            ssh.resolved_repos.get_mut("demo").unwrap().clone_url = ssh_url.into();
+            let trees = LandingTrees::for_repo(&ssh, "demo", Some("gh-fleet-token"));
+            assert_eq!(trees.url, ssh_url);
+            assert_eq!(trees.auth, Some(crate::forge::FetchAuth::Github(None)));
+        }
+
+        // GitHub repository without its own profile credential uses the fleet token.
+        let github = LandingTrees::for_repo(&s, "hgl-ai", Some("gh-fleet-token"));
+        assert_eq!(github.url, s.clone_url_for("hgl-ai"));
+        assert_eq!(
+            github.auth,
+            Some(crate::forge::FetchAuth::Github(Some(
+                "gh-fleet-token".into()
+            )))
+        );
+
+        // GitHub repository with its own profile credential uses that token, not the fleet token.
+        let own_path = dir.path().join("hgl-ai.token");
+        std::fs::write(&own_path, "gh-profile-token\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&own_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut own = s.clone();
+        own.repo_credentials.insert(
+            "hgl-ai".into(),
+            crate::forge::RoleCredential {
+                role: Some("coordinator".into()),
+                token_file: Some(own_path),
+                landing_token_file: None,
+            },
+        );
+        let github_own = LandingTrees::for_repo(&own, "hgl-ai", Some("gh-fleet-token"));
+        assert_eq!(
+            github_own.auth,
+            Some(crate::forge::FetchAuth::Github(Some(
+                "gh-profile-token".into()
+            )))
+        );
     }
 }

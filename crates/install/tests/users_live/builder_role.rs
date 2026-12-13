@@ -436,6 +436,7 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
         let denial = store::verdict_write_denial(&builder, "lab1").await.unwrap();
         assert_eq!(denial, None);
         let lanes = service::lanes(&cfg, service::ssh_program()).unwrap();
+        let replays = interrupted_receipts(&hub, &builder, &lanes[0].record()).await;
         let (stop, rx) = tokio::sync::watch::channel(false);
         let svc = tokio::spawn(service::serve(
             Arc::new(builder),
@@ -495,6 +496,28 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
         let recorded = store::run_get(&seat_bus, id).await.unwrap().unwrap();
         assert_eq!(recorded.status, BuildStatus::Pass, "{recorded:?}");
 
+        // The younger build cannot start until all three replays settle.
+        for (job, seq, valid) in replays {
+            let to = job.notify.as_ref().unwrap();
+            let id = store::ReceiptGeneration::Delivery(seq).message_id(to);
+            let sent = admin.retained_note(Some(to), seq, &id).await.unwrap();
+            assert_eq!(sent.is_some(), valid, "accounts {accounts}, {}", job.id);
+            if let Some(sent) = sent {
+                assert_eq!(
+                    store::parse_receipt(&sent.note, &job.id).unwrap().status,
+                    BuildStatus::Fail
+                );
+            } else {
+                let loss = admin
+                    .build_get("completion.loss.lab1")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let loss: serde_json::Value = serde_json::from_slice(&loss.value).unwrap();
+                assert_eq!(loss["delivery"], seq);
+            }
+        }
+
         stop.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(60), svc)
             .await
@@ -502,6 +525,60 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
             .unwrap()
             .unwrap();
     }
+}
+
+/// A builder-signed ordinary reply, an ACL-protected one and a seat signing
+/// an otherwise identical ordinary reply as the builder (#1899).
+async fn interrupted_receipts(
+    hub: &Hub,
+    builder: &Bus,
+    lane: &hgl_ai_proto::build::BuilderRecord,
+) -> Vec<(BuildJob, u64, bool)> {
+    let sender = hub.bus("build-1").await;
+    let (_, js) = hub.js_of("lab1-builder").await;
+    let mut inbox = builder.inbox(&lane.inbox).await.unwrap();
+    let mut cases = Vec::new();
+    for (id, publisher, protected) in [
+        ("20261207-121001-aaaaaa", builder, false),
+        ("20261207-121002-bbbbbb", builder, true),
+        ("20261207-121003-cccccc", &sender, false),
+    ] {
+        let job = b2c2_job(id, "demo", Some("build-1"));
+        hgl_ai_build::request::send(&sender, seat("build-1"), lane, &job)
+            .await
+            .unwrap();
+        let mut result = hgl_ai_build::request::queued(&job, lane);
+        result.status = BuildStatus::Fail;
+        store::run_put(builder, &result).await.unwrap();
+        let delivery = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+        let msg_id = store::ReceiptGeneration::Delivery(delivery.seq).message_id(&job.reply_to);
+        let mut note = Note::new(
+            lane.inbox.clone(),
+            job.reply_to.clone(),
+            Kind::Receipt,
+            store::receipt_body(&result),
+        );
+        note.repo = Some(job.repo.clone());
+        note.issue = job.issue;
+        note.head = Some(job.head.clone());
+        note.base = job.base.clone();
+        if protected {
+            publish_js_note(&js, &job.reply_to.builder_subject(), Some(&msg_id), &note).await;
+        } else {
+            publisher.send_with_id(&note, &msg_id).await.unwrap();
+        }
+        cases.push((
+            job,
+            delivery,
+            publisher.nkey_public() == builder.nkey_public(),
+        ));
+    }
+    let mut replays = Vec::new();
+    for (job, delivery, valid) in cases {
+        delivery.nak(Duration::ZERO).await.unwrap();
+        replays.push((job, delivery.seq, valid));
+    }
+    replays
 }
 
 fn b2c2_job(id: &str, repo: &str, notify: Option<&str>) -> BuildJob {

@@ -271,7 +271,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
     assert_eq!(r.state(None, &car, &m2).await, VerdictState::Missing(None));
     let url = r._tmp.path().join("origin.git").display().to_string();
     let state = async |builds: Option<&crate::builds::GateBuilds>, main: &str| {
-        let trees = LandingTrees::new(url.clone(), None);
+        let trees = LandingTrees::local(url.clone());
         verdict_state_with(
             Some(b),
             Requests::Landing(builds),
