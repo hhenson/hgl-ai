@@ -48,6 +48,7 @@ fn io_error(path: &Path, source: io::Error) -> BusError {
 // [[seat]] role lines in config files for hub credentials.
 fn header(path: &Path, mut named: bool) -> io::Result<Option<Header>> {
     let mut header = Header::default();
+    let mut binding = Ok(());
     let invalid = |e| io::Error::new(io::ErrorKind::InvalidData, e);
     for line in BufReader::new(File::open(path)?).split(b'\n') {
         let line = line?;
@@ -73,16 +74,21 @@ fn header(path: &Path, mut named: bool) -> io::Result<Option<Header>> {
         match key {
             "user" | "seed" => named = true,
             "role" | "seat" => {
-                named = true;
+                // A top-level seat array (including seat = []) is also
+                // valid config. A binding alone cannot identify a credential.
+                named |= key == "role";
                 let value = std::str::from_utf8(&line[i + 1..])
                     .map_err(|_| invalid("invalid credential header"))?;
-                header.field(key, value).map_err(invalid)?;
+                binding = binding.and_then(|()| header.field(key, value));
             }
             _ => (),
         }
     }
-    header.validate().map_err(invalid)?;
-    Ok(named.then_some(header))
+    if !named {
+        return Ok(None);
+    }
+    binding.and_then(|()| header.validate()).map_err(invalid)?;
+    Ok(Some(header))
 }
 
 fn paths(dir: &Path) -> Result<BTreeSet<PathBuf>> {
@@ -238,6 +244,19 @@ pub fn check_bridge(cfg: &Config) -> Result<()> {
     account(cfg)?.check_bridge(cfg, &cfg.token_file()?)
 }
 
+/// The screen and precheck workers serve reserved seats without a seat row.
+pub fn check_service_seat(cfg: &Config, seat: &Seat) -> Result<()> {
+    let files = account(cfg)?;
+    files.check(cfg)?;
+    if let Some(path) = files.privileged.keys().next() {
+        return Err(BusError::Nats(format!(
+            "{} does not permit service seat {seat} in this OS account",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Check both configurations before the operator installs a credential.
 pub fn check_proposed(cfg: &Config, role: Privilege, seat: Option<&Seat>) -> Result<()> {
     let files = account(cfg)?;
@@ -338,6 +357,7 @@ mod tests {
         };
         let seat = write("hub.token", "seat");
         cfg.hub.token_file = seat.display().to_string();
+        cfg.save(&path).unwrap();
         let select = |role, override_file| select_writer(&cfg, &path, role, dir, override_file);
         use Privilege::{Controller, HostRestart};
         assert!(

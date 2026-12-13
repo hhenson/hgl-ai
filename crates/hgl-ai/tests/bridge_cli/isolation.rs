@@ -98,6 +98,16 @@ fn alternate_config_cannot_start_or_add_a_worker() {
     );
     cfg.seats.clear();
     cfg.save(&path).unwrap();
+    for special in ["screen", "precheck"] {
+        let refused = run(&["bridge", "run", "--seat", special]);
+        assert!(
+            !refused.status.success()
+                && err(&refused).contains("private.cred")
+                && err(&refused).contains(special),
+            "{}",
+            err(&refused)
+        );
+    }
     let added = add("claude", "controller");
     assert!(added.status.success(), "{}", err(&added));
     let refused = add("w1", "implementor");

@@ -142,7 +142,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
             "the installed seat profile cannot be requested for the dedicated precheck service"
         );
         let cfg = ctx.load_config()?;
-        hgl_ai_bus::privilege::check_bridge(&cfg)?;
+        hgl_ai_bus::privilege::check_service_seat(&cfg, &Seat::precheck())?;
         let path = cfg
             .precheck
             .credential_file
@@ -189,7 +189,7 @@ async fn serve_screen(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         "the screen runs as its own bridge service"
     );
     let cfg = ctx.load_config()?;
-    hgl_ai_bus::privilege::check_bridge(&cfg)?;
+    hgl_ai_bus::privilege::check_service_seat(&cfg, &Seat::screen())?;
     super::client::require_legacy_mode(&cfg)?;
     let settings = cfg
         .screen

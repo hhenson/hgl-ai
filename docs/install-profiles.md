@@ -622,8 +622,10 @@ Every credential must allow the rows in both the default config and the
 file in use. The check looks for role and seat lines in the account's config
 directory, both configs' `[hub] token_file` and `HGL_AI_HUB_CREDENTIAL`.
 Files elsewhere are invisible unless named there. Startup and local seat
-addition refuse a violation. An invalid reload leaves the serving seats
-unchanged. `doctor` also reports credentials without a role as unknown.
+addition refuse a violation. The screen and precheck services also need
+accounts without these credentials, even when there are no seat rows.
+An invalid reload leaves the serving seats unchanged. `doctor` also reports
+credentials without a role as unknown.
 
 Before installing the credential, run
 `hgl-ai config check FILE --credential-role controller --seat S` as the
