@@ -228,6 +228,8 @@ impl Build {
 #[test]
 fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
     let recipe = Recipe::parse(include_str!("../../tests/fixtures/ccache.toml")).unwrap();
+    let shared = &recipe.steps[0];
+    assert!(shared.applies(Platform::Linux) && shared.applies(Platform::Windows));
     for (trigger, cold, available) in [
         (Trigger::Full, false, true),
         (Trigger::Full, true, true),
@@ -298,6 +300,15 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
                 assert_eq!(var("CCACHE_DISABLE"), Some("1"));
                 assert_eq!(var("CXX"), Some("g++-15"));
                 assert_eq!(var("CCACHE_DIR"), None);
+                if step.name == shared.name {
+                    assert_eq!(var("CMAKE_CXX_COMPILER_LAUNCHER"), Some(""));
+                    let body = crate::exec::ssh::Dialect::PowerShell.step_body(
+                        ".",
+                        &step.env,
+                        &step.script,
+                    );
+                    assert!(body.contains("$env:CMAKE_CXX_COMPILER_LAUNCHER = ''"));
+                }
             }
             pass()
         });

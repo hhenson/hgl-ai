@@ -15,7 +15,7 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         path
     };
     let compiler = tool(
-        "driver",
+        "g++-15",
         r#"
         case "$1" in
             -print-prog-name=*) echo "$PWD/${1#*=}"; exit 0 ;;
@@ -48,19 +48,21 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         exec "$@"
     "#,
     );
-    for (key, value) in [
-        ("PROBE", "ordinary"),
-        ("PROBE", "pch"),
-        ("PROBE", "failed"),
-        ("PROBE", "structured"),
-        ("GCC_EXEC_PREFIX", "other"),
-        ("COMPILER_PATH", "other"),
+    for (host, key, value) in [
+        ("linux", "PROBE", "ordinary"),
+        ("linux", "PROBE", "pch"),
+        ("linux", "PROBE", "failed"),
+        ("linux", "PROBE", "structured"),
+        ("linux", "GCC_EXEC_PREFIX", "other"),
+        ("linux", "COMPILER_PATH", "other"),
+        ("macos", "PROBE", "ordinary"),
+        ("macos", "GCC_EXEC_PREFIX", "other"),
     ] {
         let mut run = Command::new(&launcher);
         run.current_dir(&root)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HGL_AI_CXX_HOST", "linux")
+            .env("HGL_AI_CXX_HOST", host)
             .env("CCACHE_STATSLOG", root.join(LOG))
             .env("HGL_AI_CCACHE", &ccache)
             .env("DEPENDENCIES_OUTPUT", "env.d")
@@ -83,7 +85,7 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "compile\n");
         fs::remove_file(root.join("calls")).unwrap();
         let key = root.join("key");
-        if value == "ordinary" {
+        if host == "linux" && value == "ordinary" {
             assert_eq!(
                 fs::read_to_string(&key).unwrap(),
                 format!("{0}/cc1plus:{0}/as", root.display())
@@ -93,6 +95,12 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
             assert!(!key.exists());
         }
     }
+}
+
+fn replay_shell() -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    clear_inherited(&mut cmd);
+    cmd
 }
 
 // Keep the consumer and its ordinary header byte-identical throughout. Only
@@ -108,7 +116,7 @@ int main() { puts(captured); }
 "#,
     )
     .unwrap();
-    let out = Command::new("/bin/sh")
+    let out = replay_shell()
         .current_dir(work)
         .envs(env.iter().cloned())
         .env("CCACHE_STATSLOG", work.join(LOG))
@@ -223,15 +231,19 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
             "#include \"value.h\"\nint f() { return VALUE + FLAG; }",
         )
         .unwrap();
-        let out = Command::new("/bin/sh")
+        let out = replay_shell()
             .current_dir(&work)
             .envs(env)
+            .env("tool", "ninja")
+            .env("digest", "kept")
             .env("PCH", &pch)
             .env("SUFFIX", suffix)
             .env("FLAG", flag.to_string())
             .env("SOURCE_DATE_EPOCH", (946684800 + i).to_string())
             .arg("-ec")
             .arg(format!("{}{}{}", CHECK_TOOL, if cfg!(target_os = "macos") { APPLE_COMPILER } else { "" }, r#"
+                test "$tool" = ninja
+                test "$digest" = kept
                 set -- -std=c++23 -g "-DFLAG=$FLAG"
                 "$CXX" "$@" -isystem system -x c++-header "$PCH" -o "$PCH.$SUFFIX"
                 "$CXX" "$@" -isystem system -include "$PCH" -MD -MF module.d -c module.cpp -o module.o

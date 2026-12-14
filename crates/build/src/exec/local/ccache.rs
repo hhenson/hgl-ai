@@ -71,6 +71,16 @@ fn publish(root: &Path) -> std::io::Result<PathBuf> {
 }
 
 const LOG: &str = "ccache.stats";
+// The driver sets this only for opted-in steps, even when staging fails.
+pub(super) const TOOL_ENV: &str = "HGL_AI_CCACHE";
+
+pub(super) fn clear_inherited(cmd: &mut std::process::Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.as_encoded_bytes().starts_with(b"CCACHE_") {
+            cmd.env_remove(key);
+        }
+    }
+}
 
 // Probe once inside the step profile. Never retry a failed compilation here.
 pub(crate) const CHECK_TOOL: &str = r#"
@@ -82,8 +92,13 @@ fi
 // On Apple platforms the compiler on PATH may be a dispatch stub. Include
 // the actual tool as well. Resolve and hash it once inside the step profile.
 pub(crate) const APPLE_COMPILER: &str = r#"
-if [ -z "${CCACHE_DISABLE:-}" ] && tool=$(xcrun --find clang++) && digest=$("$HGL_AI_CCACHE" --hash-file "$tool") && [ -n "$digest" ]; then
-    export CCACHE_NAMESPACE="$CCACHE_NAMESPACE:$digest"
+if [ -z "${CCACHE_DISABLE:-}" ] && CCACHE_NAMESPACE=$(
+    tool=$(/usr/bin/xcrun --find clang++) &&
+    digest=$("$HGL_AI_CCACHE" --hash-file "$tool") &&
+    [ -n "$digest" ] &&
+    printf '%s:%s' "$CCACHE_NAMESPACE" "$digest"
+); then
+    export CCACHE_NAMESPACE
 else
     export CCACHE_DISABLE=1
 fi
@@ -103,8 +118,9 @@ pub(crate) fn configure(
     };
     env.retain(|(key, _)| !key.starts_with("CCACHE_"));
     let Some(tools) = tools.filter(|_| ws.job.is_some()) else {
+        set(env, TOOL_ENV, String::new());
         set(env, "CCACHE_DISABLE", "1".into());
-        set(env, "CMAKE_CXX_COMPILER_LAUNCHER", "/usr/bin/env".into());
+        set(env, "CMAKE_CXX_COMPILER_LAUNCHER", String::new());
         return;
     };
     let launcher = tools.launcher.display().to_string();
@@ -123,7 +139,7 @@ pub(crate) fn configure(
         set(env, "CMAKE_CXX_COMPILER_LAUNCHER", launcher);
     }
     for (key, value) in [
-        ("HGL_AI_CCACHE", tools.ccache.display().to_string()),
+        (TOOL_ENV, tools.ccache.display().to_string()),
         ("HGL_AI_CXX_HOST", std::env::consts::OS.into()),
         ("CCACHE_CONFIGPATH", "/dev/null".into()),
         // The executor recreates build even in a warm slot. All selected

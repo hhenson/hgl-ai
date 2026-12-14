@@ -71,7 +71,14 @@ if [[ $HGL_AI_CXX_HOST == linux ]]; then
     }
     frontend=$(resolve cc1plus) && assembler=$(resolve as) || bypass "$@"
     export CCACHE_EXTRAFILES="$frontend:$assembler"
-elif [[ $HGL_AI_CXX_HOST != macos ]]; then
+elif [[ $HGL_AI_CXX_HOST == macos ]]; then
+    # Only Apple's system drivers dispatch to the clang++ hashed by xcrun.
+    # A PATH-selected GNU compiler would also need the GCC checks above.
+    case "$(type -P -- "$compiler")" in
+        /usr/bin/clang++|/usr/bin/c++) ;;
+        *) bypass "$@" ;;
+    esac
+else
     bypass "$@"
 fi
 

@@ -1079,14 +1079,8 @@ fn inherited_step(
 
 fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
     let mut cmd = Command::new("/bin/sh");
-    if step.env.iter().any(|(k, _)| k.starts_with("CCACHE_")) {
-        // Match the profiled launcher's env -i for all ccache settings,
-        // including future switches unknown to this builder.
-        for key in std::env::vars_os().map(|(key, _)| key) {
-            if key.as_encoded_bytes().starts_with(b"CCACHE_") {
-                cmd.env_remove(key);
-            }
-        }
+    if step.env.iter().any(|(k, _)| k == ccache::TOOL_ENV) {
+        ccache::clear_inherited(&mut cmd);
     }
     if ws.job.is_some() {
         // An old service drop-in can pin a different release. Match the
@@ -2823,6 +2817,12 @@ touch "$TMPDIR/proof""#
             ));
         }
         step.env.push(("CCACHE_MAXSIZE".into(), "32G".into()));
+        assert!(
+            !direct_step(&ws, &step)
+                .get_envs()
+                .any(|(k, v)| { k.as_encoded_bytes().starts_with(b"CCACHE_") && v.is_none() })
+        );
+        step.env.push((ccache::TOOL_ENV.into(), "ccache".into()));
         let cmd = direct_step(&ws, &step);
         for (key, _) in std::env::vars_os() {
             if key.as_encoded_bytes().starts_with(b"CCACHE_") && key != "CCACHE_MAXSIZE" {
