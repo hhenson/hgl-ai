@@ -784,6 +784,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
     says what is left. The requester can run `hgl-ai build cancel ID` on its
     own builder jobs. A controller or console hub credential can cancel any job.
+    Select it for the command with `HGL_AI_HUB_CREDENTIAL`. A controller
+    seat running with the ordinary seat credential can cancel only its own.
     A queued job becomes `not-run` atomically. If the builder claimed it first,
     the command records the request and caller on `run.<id>`. A builder advertises
     running stops on each claim and progress write with `stop_delivery`. During
@@ -942,8 +944,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `at_ready`. `HGL_STATE/coord.atready` claims the head by compare-and-set before the
     ask, so a redelivered Ready, two coordinators or a restart start one build (PC-10,
     PC-11). A Ready older than 6 h is left to the controller. Each look checks
-    the forge for each PR with a queued or running Ready dispatch. A new PR
-    head cancels the coordinator's Ready jobs for the old head. A running one
+    the forge for each PR with a queued or running Ready or coordinator
+    ahead dispatch. A new PR head cancels both kinds of job for the old
+    head without waiting for a new Ready. A running one
     ends `stopped` with reason `superseded by a Ready at <12-digit head>`.
     A stopped gate writes `not-run` with its reason. A gate that still needs
     the verdict asks again. A change to main alone leaves the job in place.
@@ -962,6 +965,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     with the summary, at once. What a landing requires does not change: the verdict is keyed by
     head, `main` and recipe revision, and a pass counts only by that key or by the same
     tree (hgl-ai#600).
+  - Each coordinator round also checks full task builds sent to a builder
+    by the current implementor. It matches the task's registered branch to
+    one open PR in the same repository and confirms the new head with the
+    forge before stopping the old build. The receipt keeps the task number.
+    `build run --measurement` keeps the build across pushes. Worktree
+    snapshots and named-step runs are left alone.
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` and
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list

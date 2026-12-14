@@ -310,6 +310,55 @@ async fn identical_trees_on_distinct_pairs_need_each_prs_verdict() {
 }
 
 #[tokio::test]
+async fn replaced_heads_stop_coordinator_ahead_jobs_without_another_ready() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    for job in &jobs[..2] {
+        let mut run = t.run(job).await;
+        assert!(job.requester.ends_with(", ahead"));
+        run.status = BuildStatus::Running;
+        assert!(runs::run_put_claimed(bus, &run, job, 1).await.unwrap());
+    }
+    let mut fx = t.queue_forge(false);
+    fx.s.gates.get_mut("demo").unwrap().at_ready = false;
+    super::super::at_ready::look_at_ready(&fx, bus, None).await;
+    assert!(!runs::cancelling(&t.run(&jobs[1]).await));
+
+    // A landing may still adopt a running ahead dispatch. Once adopted,
+    // its priority bit and original requester must not authorize a stop.
+    let landing = crate::builds::verdict_state(
+        Some(bus),
+        Some(&controller_builds()),
+        "demo",
+        7,
+        t.r.name,
+        &t.r.head,
+        &t.main,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&jobs[0].id)));
+    fx.api.set(|r| {
+        for pr in [7, 8, 9] {
+            r.pulls.get_mut(&pr).unwrap().head = MERGE.into();
+        }
+    });
+    super::super::at_ready::look_at_ready(&fx, bus, None).await;
+    assert!(!runs::cancelling(&t.run(&jobs[0]).await));
+    assert!(runs::cancelling(&t.run(&jobs[1]).await));
+    assert_eq!(t.run(&jobs[2]).await.status, BuildStatus::NotRun);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn closure_stops_ready_promoted_and_superseded_deliveries_by_id() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;
@@ -2831,6 +2880,7 @@ async fn land_accepts_a_finished_recipe_run_without_a_gate_verdict() {
         keep_going: false,
         cold: false,
         worktree: false,
+        measurement: false,
         worktree_trigger: None,
         source: None,
         verdict: None,

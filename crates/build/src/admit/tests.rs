@@ -112,6 +112,7 @@ impl Hub for Fake {
 
 pub(crate) fn job(id: &str) -> BuildJob {
     BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),

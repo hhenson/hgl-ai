@@ -517,6 +517,7 @@ impl Rig {
 
     fn job(&self, id: &str, head: &str) -> BuildJob {
         BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),

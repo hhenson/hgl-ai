@@ -182,6 +182,9 @@ struct RunArgs {
     /// Run every step, not stopping at the first failure.
     #[arg(long)]
     keep_going: bool,
+    /// Keep this task build running if a newer commit replaces its PR head.
+    #[arg(long)]
+    measurement: bool,
     /// Print the build id and return; `build status|wait ID` follow it.
     #[arg(long)]
     detach: bool,
@@ -1393,6 +1396,7 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         } else {
             WORKTREE_BUILD_VERSION
         },
+        measurement: false,
         worktree_trigger,
         at_ready: false,
         train_base: Vec::new(),
@@ -1582,6 +1586,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let mut job = BuildJob {
+        measurement: a.measurement,
         worktree_trigger: a.steps.is_some().then_some(Trigger::Manual),
         at_ready: false,
         train_base: Vec::new(),
@@ -1998,6 +2003,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
             None => {
                 let id = new_build_id();
                 let job = BuildJob {
+                    measurement: false,
                     worktree_trigger: None,
                     at_ready: false,
                     train_base: Vec::new(),
@@ -3191,6 +3197,15 @@ mod tests {
         assert!(allowed(Some("seat"), "w1"));
         assert!(allowed(Some("controller"), "chief"));
         assert!(allowed(Some("console"), "ops"));
+        let ahead = |role| {
+            may_cancel(
+                Some(role),
+                &Seat::new("controller").unwrap(),
+                Some("hub, ahead"),
+            )
+        };
+        assert!(ahead("controller") && ahead("console"));
+        assert!(!ahead("seat") && !ahead("controller-bridge"));
         for seat in ["w10", "controller", "operator", "console"] {
             assert!(!allowed(Some("seat"), seat));
             assert!(!allowed(None, seat));

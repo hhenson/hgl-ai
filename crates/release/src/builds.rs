@@ -73,6 +73,7 @@ fn job(repo: &str, commit: &str, revision: u64, id: &str) -> Result<BuildJob> {
         repo: repo.into(),
         head: commit.into(),
         recipe_rev: Some(revision),
+        measurement: false,
         worktree_trigger: Some(Trigger::ReleaseTag),
         keep_going: true,
         cold: true,

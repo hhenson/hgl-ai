@@ -14,7 +14,7 @@
 //!   again by whichever coordinator looks next, whatever the Ready cursor says. A Ready at
 //!   a head the pull request no longer has asks for nothing (PC-1).
 //! - **A build the pull request has left is cancelled by a look, not by a record.** Each
-//!   look reads the dispatch intents marked `at_ready` whose run is queued or running and reads
+//!   look reads Ready and ahead dispatches whose run is queued or running and reads
 //!   the pull request of each: a build of a head it has left (closed, or at another head) is
 //!   cancelled, though a claim may still name that head. The intent is written before the
 //!   build is sent, so a build is found whoever sent it and whenever its sender stopped. A
@@ -240,7 +240,7 @@ pub async fn look(
     clock: &dyn Clock,
 ) -> Result<()> {
     let deferred = Box::pin(ports.ahead(bus, sender)).await;
-    if s.repos.iter().all(|r| !wants(s, r)) {
+    if s.repos.iter().all(|r| !wants(s, r) && !s.gate_ahead(r)) {
         return Ok(());
     }
     // A lost compare-and-set is another coordinator's write: it has the look, and the
@@ -496,35 +496,38 @@ async fn resume<P: Ports>(
     Ok(())
 }
 
-fn ready_run(d: &Dispatch, run: &hgl_ai_proto::build::Summary) -> bool {
-    d.at_ready
-        && !d.asked_ahead
-        && !d.ahead_priority
+fn coordinator_run(d: &Dispatch, run: &hgl_ai_proto::build::Summary) -> bool {
+    // A landing clears asked_ahead on takeover but retains ahead_priority.
+    // An explicit --ahead has an ordinary requester, not the coordinator tag.
+    let owned = if d.asked_ahead {
+        run.requester
+            .as_deref()
+            .is_some_and(|r| r.ends_with(", ahead"))
+    } else {
+        d.at_ready && !d.ahead_priority
+    };
+    owned
         && run.builder_job
         && !run.worktree
         && d.repo.as_ref() == Some(&run.repo)
         && run.issue == d.pr
         && run.head.as_ref() == Some(&d.asked.head)
         && run.base.as_ref() == Some(&d.asked.main)
-        && !run
-            .requester
-            .as_deref()
-            .is_some_and(|r| r.ends_with(", ahead"))
 }
 
-/// Cancel queued and running Ready builds for a superseded head. A closure alone
-/// cancels only queued Ready builds. Found by what the hub
+/// Cancel queued and running Ready and coordinator ahead builds for a superseded
+/// head. A closure alone cancels only queued Ready builds. Found by what the hub
 /// and the forge show now, not by a record of an event, so a build is stopped whoever sent
 /// it and whenever its sender stopped (its dispatch intent is written before the send).
 ///
-/// Reads per look: one listing of `gate.build.`, one run read per at-Ready dispatch, one
+/// Reads per look: one listing of `gate.build.`, one run read per Ready or ahead dispatch, one
 /// forge read per pull request with such a build, and a dispatch read, CAS and forge recheck
 /// per cancellation. A cancellation that failed is left for the next look.
 ///
 /// A landing's job is never cancelled. A landing takes a pair over by writing the dispatch
 /// marker (`at_ready` false) before it sends, and one that finds the pair's intent unsent
 /// may adopt a queued run its sender left. Fence the dispatch without changing its send
-/// state until the forge confirms the head. For an unsent intent a second CAS then
+/// state until the forge confirms the head. For an unsent or ahead intent a second CAS then
 /// prevents adoption. A landing that already took over wins that CAS, and one that
 /// follows sees a sent Ready job and asks for its own.
 async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
@@ -538,13 +541,14 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
         let Ok(d) = serde_json::from_str::<Dispatch>(&e.value) else {
             continue;
         };
-        let (true, Some(repo), Some(pr)) = (d.at_ready, d.repo.as_deref(), d.pr) else {
+        let (true, Some(repo), Some(pr)) = (d.at_ready || d.asked_ahead, d.repo.as_deref(), d.pr)
+        else {
             continue;
         };
         if let Ok(Some(run)) = store::run_get(at.bus, &d.asked.id).await
             && matches!(run.status, BuildStatus::Queued | BuildStatus::Running)
             && !store::cancelling(&run)
-            && ready_run(&d, &run)
+            && coordinator_run(&d, &run)
         {
             let build = (dispatch_key, d.asked.head, d.asked.id, run.status);
             let list = owed.entry(key(repo, pr)).or_default();
@@ -572,10 +576,10 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
             let Some(e) = at.bus.state_get(&dispatch_key).await? else {
                 continue;
             };
-            let Ok(mut d) = serde_json::from_str::<Dispatch>(&e.value) else {
+            let Ok(d) = serde_json::from_str::<Dispatch>(&e.value) else {
                 continue;
             };
-            if !d.at_ready
+            if !(d.at_ready || moved && d.asked_ahead)
                 || d.asked.id != id
                 || d.asked.head != head
                 || d.repo.as_deref() != Some(repo)
@@ -599,20 +603,29 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 if current.open != pull.open || current.head != pull.head {
                     return Ok(());
                 }
-                if !d.sent {
-                    // A landing (including an older client) must see a sent
-                    // Ready job. If we die before the run CAS, a resumed
-                    // Ready still checks for the note and sends the same ID.
-                    d.sent = true;
-                    d.recover_send = true;
-                    save_dispatch(at.bus, &dispatch_key, &d, fence, None).await?;
+                if !d.sent || d.asked_ahead {
+                    // A landing can take over even a sent ahead job. Win
+                    // that CAS first and leave a sent Ready intent, which a
+                    // landing cannot adopt. A crash before the run CAS leaves
+                    // the job discoverable by the next look.
+                    let retiring = Dispatch {
+                        at_ready: true,
+                        asked_ahead: false,
+                        ahead_priority: false,
+                        recover_send: d.recover_send || !d.sent,
+                        sent: true,
+                        ..d.clone()
+                    };
+                    save_dispatch(at.bus, &dispatch_key, &retiring, fence, None).await?;
                 }
                 let reason =
                     moved.then(|| format!("superseded by a Ready at {}", &pull.head[..12]));
-                store::cancel(at.bus, &id, reason.as_deref(), |run| ready_run(&d, run))
-                    .await
-                    .map(drop)
-                    .map_err(super::store_err)
+                store::cancel(at.bus, &id, reason.as_deref(), |run| {
+                    coordinator_run(&d, run)
+                })
+                .await
+                .map(drop)
+                .map_err(super::store_err)
             }
             .await;
             if let Err(e) = result {

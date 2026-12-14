@@ -300,6 +300,80 @@ async fn ready_queues_the_gate_builds_once_and_a_newer_ready_stops_them() {
 }
 
 #[tokio::test]
+async fn replaced_task_head_stops_only_the_authors_unmarked_jobs_on_its_branch() {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BUILD_VERSION, new_build_id, reply_seat};
+
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let builder = parked_builder(&t.r).await;
+    let seat = Seat::new("w1").unwrap();
+    let mut jobs = Vec::new();
+    for measurement in [false, false, true, false] {
+        let id = new_build_id();
+        let job = BuildJob {
+            v: BUILD_VERSION,
+            reply_to: reply_seat(&id).unwrap(),
+            id,
+            repo: "demo".into(),
+            issue: 980,
+            head: t.r.head.clone(),
+            base: None,
+            steps: None,
+            recipe_rev: Some(t.r.rev().await),
+            requester: seat.to_string(),
+            notify: Some(seat.clone()),
+            measurement,
+            worktree_trigger: None,
+            at_ready: false,
+            train_base: Vec::new(),
+            keep_going: false,
+            cold: false,
+            worktree: false,
+            source: None,
+            verdict: None,
+            full: false,
+        };
+        if jobs.len() == 3 {
+            request::send(b, seat.clone(), &builder, &job)
+                .await
+                .unwrap();
+        } else {
+            request::send_recorded(b, seat.clone(), &builder, &job)
+                .await
+                .unwrap();
+        }
+        jobs.push(job);
+    }
+    let mut run = request::queued(&jobs[0], &builder);
+    run.status = BuildStatus::Running;
+    assert!(store::run_put_claimed(b, &run, &jobs[0], 1).await.unwrap());
+
+    let fx = Fixture::new(&["demo"]);
+    fx.api.set(|r| {
+        r.pull(7, MERGE).branch = Some("codex/980-format-patterns".into());
+    });
+    let (infos, _, _) = fx.run(crate::coord::round(&fx.gh, &fx.s)).await.unwrap();
+    assert_eq!(infos.len(), 1);
+    let sweep = || fx.run(crate::builds::superseded::tasks(&fx.gh, &fx.s, b, &infos));
+    // A head restored after the round invalidates the cancellation.
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head));
+    sweep().await.unwrap();
+    assert_eq!(store::run_get(b, &run.id).await.unwrap(), Some(run));
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+    sweep().await.unwrap();
+    let jobs = t.jobs().await;
+    assert!(store::cancelling(jobs[0].1.as_ref().unwrap()));
+    assert_eq!(jobs[1].1.as_ref().unwrap().status, BuildStatus::NotRun);
+    assert!(queued(&jobs[2].1));
+    assert_eq!(jobs[3].1.as_ref().unwrap().status, BuildStatus::NotRun);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn two_coordinators_and_a_restart_ask_once() {
     let Some(t) = Rig::start().await else { return };
     let (h1, m1) = (t.r.head.clone(), t.r.m1.clone());

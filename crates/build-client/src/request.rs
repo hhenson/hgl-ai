@@ -592,6 +592,7 @@ needs = ["sdk:linux-sdk"]
 
     fn job() -> BuildJob {
         BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),

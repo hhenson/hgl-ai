@@ -132,6 +132,7 @@ async fn a_lane_serves_only_as_a_builder_user() {
         ));
         let id = "20261206-120000-aaaaaa";
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -210,6 +211,7 @@ async fn request_send_succeeds_without_a_seat_run_write_grant() {
             .unwrap();
         let id = "20261207-120000-aaaaaa";
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -457,6 +459,7 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
             .unwrap();
         let id = "20261207-120001-bbbbbb";
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -502,26 +505,38 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
         // Exercise the operator's CAS and the builder's subscription with
         // the deployed role boundaries, including an already pending stop.
         let mut active = recorded.clone();
-        active.id = "20261207-120002-bbbbbb".into();
+        active.requester = Some("hub, ahead".into());
         active.status = BuildStatus::Running;
         active.ended_at = None;
         let owner = hub.bus("lab1-builder").await;
         let mut active_job = job.clone();
-        active_job.id.clone_from(&active.id);
-        active_job.reply_to = reply_seat(&active.id).unwrap();
-        assert!(
-            store::run_put_claimed(&owner, &active, &active_job, 1)
+        active_job.requester = "hub, ahead".into();
+        for (who, id, reason) in [
+            ("console", "20261207-120002-bbbbbb", "cancelled by ops"),
+            (
+                "hub-controller",
+                "20261207-120003-bbbbbb",
+                "cancelled by controller",
+            ),
+        ] {
+            active.id = id.into();
+            active_job.id = id.into();
+            active_job.reply_to = reply_seat(id).unwrap();
+            assert!(
+                store::run_put_claimed(&owner, &active, &active_job, 1)
+                    .await
+                    .unwrap()
+            );
+            let caller = hub.bus(who).await;
+            let requested = store::cancel(&caller, &active.id, Some(reason), |_| true)
                 .await
-                .unwrap()
-        );
-        let console = hub.bus("console").await;
-        let requested = store::cancel(&console, &active.id, Some("cancelled by ops"), |_| true)
-            .await
-            .unwrap();
-        assert_eq!(
-            owner.wait_run(&active.id, store::cancelling).await.unwrap(),
-            requested
-        );
+                .unwrap();
+            assert_eq!(store::stop_reason(&requested), Some(reason));
+            assert_eq!(
+                owner.wait_run(&active.id, store::cancelling).await.unwrap(),
+                requested
+            );
+        }
 
         // The younger build cannot start until all three replays settle.
         for (job, seq, valid) in replays {
@@ -610,6 +625,7 @@ async fn interrupted_receipts(
 
 fn b2c2_job(id: &str, repo: &str, notify: Option<&str>) -> BuildJob {
     BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),

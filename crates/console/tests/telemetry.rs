@@ -531,6 +531,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
         ),
     ] {
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             v: BUILD_VERSION,

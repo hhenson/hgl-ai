@@ -683,6 +683,9 @@ pub enum Trigger {
 /// The body of a `build` note to `builder-<label>` (BUILD-6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildJob {
+    /// Keep this task build when its pull request moves to another head.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measurement: bool,
     /// Fetchable commits used to reconstruct a projected train base, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub train_base: Vec<String>,
@@ -2120,6 +2123,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -2288,6 +2292,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -2838,6 +2843,7 @@ mod tests {
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
         BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             v: BUILD_VERSION,

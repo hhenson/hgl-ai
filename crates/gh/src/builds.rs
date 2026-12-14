@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 pub mod ahead;
 pub mod at_ready;
+pub(crate) mod superseded;
 
 use crate::{Error, Result, lock::LandLock};
 
@@ -277,6 +278,7 @@ impl GateBuilds {
 
     fn job(&self, w: &Want<'_>, id: &str) -> Result<BuildJob> {
         Ok(BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: self.at_ready,
             train_base: self.ahead.clone().unwrap_or_default(),

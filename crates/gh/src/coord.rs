@@ -653,6 +653,20 @@ where
                     HoldChange::Clear => hold = None,
                     HoldChange::Keep => {}
                 }
+                if scan_error.is_none()
+                    && let Some(b) = bus
+                    && !hold
+                        .as_deref()
+                        .is_some_and(|h| table::hold_active(h, Utc::now()))
+                    && let Err(e) =
+                        Box::pin(crate::builds::superseded::tasks(gh, s, b, &infos)).await
+                {
+                    if matches!(e, Error::RateLimited(_)) {
+                        scan_error = Some(e);
+                    } else {
+                        tracing::warn!("checking superseded task builds: {e}");
+                    }
+                }
                 if let Some(Error::RateLimited(m)) = scan_error {
                     hold = Some(
                         on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, Utc::now(), out).await,
