@@ -103,7 +103,8 @@ pub fn missing_sdk_reason(name: &str) -> String {
     format!("needs sdk:{name}: set its prefix in [builder.sdk] of this host")
 }
 
-pub(crate) fn hgraph_release(tag: &str) -> bool {
+/// Check the numeric release tag used by both checkout and retry selection.
+pub fn hgraph_release(tag: &str) -> bool {
     tag.len() <= 64
         && tag.split('.').count() == 3
         && tag
@@ -113,7 +114,8 @@ pub(crate) fn hgraph_release(tag: &str) -> bool {
 
 const MISSING_TAG: &str = "read-only SDK cache lacks tag ";
 
-pub(crate) fn missing_tag_reason(tag: &str) -> String {
+/// The cache miss reason the builder includes in its SDK refusal.
+pub fn missing_tag_reason(tag: &str) -> String {
     format!("{MISSING_TAG}{tag}")
 }
 
@@ -544,8 +546,10 @@ mod tests {
     fn checkout_tag_miss_retries_only_on_a_matching_peer_or_provisioner() {
         let mut original = builder("original", 0, Some(&["hgraph-sdks", "hgraph-deps"]));
         original.hgraph_sdk_tags = Some(keys(&["1.2.3"]));
-        let done =
-            crate::driver::sdk_not_run(queued(&job(), &original), missing_tag_reason("1.2.4"));
+        let done = crate::summary::not_run(
+            queued(&job(), &original),
+            format!("sdk:hgraph-sdks: {}", missing_tag_reason("1.2.4")),
+        );
         assert!(done.steps.is_empty());
         assert_eq!(summary_missing_sdks(&done), keys(&["hgraph-sdks"]));
         assert_eq!(
