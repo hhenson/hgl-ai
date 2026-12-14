@@ -865,6 +865,13 @@ standing Ready while it is retained.
 }
 ```
 
+  For a clean GPT review of GPT-written work, end `evidence` with a separate
+  line, `second family: needed` or `second family: not needed (reason)`.
+  Give a nonempty reason in parentheses for the latter. The receipt records
+  this recommendation. If item 2 is missing, `land check` shows the latest
+  GPT reviewer's waiver reason at that head for manual review. It does
+  not count toward landing. An absent or malformed line leaves the receipt valid.
+
   For a stack delta review, include `review_base` with the full predecessor SHA
   used for the diff. The gate counts a clean delta receipt once that SHA is
   reachable from the current `main`. Full reviews omit `review_base`.
