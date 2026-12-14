@@ -78,6 +78,25 @@ pub struct Status {
     pub review_checkpoint: Option<ReviewCheckpoint>,
 }
 
+/// A coordinator status about an unacknowledged Land ask. The notes stream's
+/// creation ID and original sequence identify the ask across coordinator restarts.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OperatorAlert {
+    #[serde(flatten)]
+    pub status: Status,
+    pub operator_silent: LandAskId,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LandAskId {
+    pub stream: String,
+    pub seq: u64,
+}
+
+impl OperatorAlert {
+    pub const REASON: &str = "operator silent";
+}
+
 /// The last landing covered by a controller's review report. Other status writers
 /// carry it forward so the next report only needs the latest status event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

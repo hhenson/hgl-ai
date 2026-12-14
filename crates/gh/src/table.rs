@@ -452,6 +452,12 @@ pub struct PrInfo {
     pub review_url: Option<String>,
 }
 
+impl PrInfo {
+    pub(crate) fn ready_or_approved(&self) -> bool {
+        self.ready_at.is_some() && matches!(self.note, Some(NoteState::Ready | NoteState::Approved))
+    }
+}
+
 /// A fleet comment that carries the stamped header for a head but is not read as Ready there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadReady {

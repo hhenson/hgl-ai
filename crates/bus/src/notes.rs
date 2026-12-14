@@ -40,6 +40,23 @@ impl InboxInfo {
 }
 
 impl Bus {
+    /// The durable inbox's contiguous acknowledgement floor and the broker's last
+    /// acknowledgement time. Reading this never opens an inbox or spends a delivery.
+    pub async fn inbox_ack(
+        &self,
+        seat: &Seat,
+    ) -> Result<(u64, Option<chrono::DateTime<chrono::Utc>>)> {
+        let (_, info) = self.inbox_consumer(seat).await?;
+        let Some(info) = info else {
+            return Ok((0, None));
+        };
+        let floor = info.ack_floor;
+        let at = floor
+            .last_active
+            .and_then(|t| chrono::DateTime::from_timestamp(t.unix_timestamp(), t.nanosecond()));
+        Ok((floor.stream_sequence, at))
+    }
+
     /// A retained note at one exact sequence, signed by a configured user key.
     pub async fn signed_note(&self, seq: u64, trusted: &[String]) -> Result<Option<Note>> {
         let stream = self
