@@ -228,7 +228,7 @@ pub struct Facts {
     pub(crate) same_patch: Option<std::result::Result<Option<carry::SamePatch>, String>>,
     /// The repository's declared generated files, read with the receipts (hgl-ai#1750).
     /// Empty: no declaration, and the carry is as it was.
-    pub(crate) declared: Vec<hgl_ai_build::recipe::Generated>,
+    pub(crate) declared: Vec<hgl_ai_build_client::recipe::Generated>,
     /// A chain that carries only over declared generated files, or why it was not checked.
     pub(crate) generated_carry:
         Option<std::result::Result<Option<generated::GeneratedCarry>, String>>,
@@ -4306,7 +4306,7 @@ mod tests {
         let head = "a".repeat(40);
         let mut f = allowed();
         f.pr.head.clone_from(&head);
-        f.declared = vec![hgl_ai_build::recipe::Generated {
+        f.declared = vec![hgl_ai_build_client::recipe::Generated {
             step: "check".into(),
             paths: vec!["map.json".into()],
         }];

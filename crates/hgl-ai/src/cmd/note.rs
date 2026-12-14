@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
-use hgl_ai_bridge::holder;
 use hgl_ai_bridge::lock::{self, FileLock};
+use hgl_ai_bus::holder;
 use hgl_ai_bus::{Bus, BusError, Delivery, InboxInfo, Lease, MAX_NOTE_BYTES, StreamNote};
 use hgl_ai_proto::{Kind, Note, NotePriority, Seat, TaskClass, TaskKey, seat_lock_key};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -1043,10 +1043,9 @@ impl SeatLease {
             .locks_max_age()
             .await
             .unwrap_or(hgl_ai_bus::LOCKS_MAX_AGE);
-        let every = LEASE_REFRESH
-            .min(max_age / 6)
-            .max(Duration::from_millis(50));
-        let task = tokio::spawn(keep_lease(lease, every, max_age / 2, stopped, lost_tx));
+        let hgl_ai_bus::LeaseTiming { every, deadline } =
+            hgl_ai_bus::LeaseTiming::of(max_age, LEASE_REFRESH);
+        let task = tokio::spawn(keep_lease(lease, every, deadline, stopped, lost_tx));
         Ok(SeatLease {
             stop: Some(stop),
             task: Some(task),

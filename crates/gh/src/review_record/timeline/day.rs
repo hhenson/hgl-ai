@@ -60,8 +60,8 @@ pub struct DayReport {
     pub unread: Vec<String>,
     pub rows: Vec<Row>,
     pub slowest: Vec<Slow>,
-    pub admission: Option<hgl_ai_build::store::AdmissionStats>,
-    pub flaky_steps: Vec<hgl_ai_build::flakes::Rate>,
+    pub admission: Option<hgl_ai_build_client::store::AdmissionStats>,
+    pub flaky_steps: Vec<hgl_ai_build_client::flakes::Rate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flake_notice: Option<&'static str>,
 }

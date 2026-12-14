@@ -31,7 +31,7 @@ fn ms(ms: u64) -> String {
 }
 
 fn size(bytes: u64) -> String {
-    hgl_ai_cap::format_size(bytes)
+    hgl_ai_output::format_size(bytes)
 }
 
 fn cut(s: &str, width: usize) -> String {

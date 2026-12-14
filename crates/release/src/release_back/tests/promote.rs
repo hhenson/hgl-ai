@@ -1575,7 +1575,7 @@ async fn a_reclosed_item_waits_a_day_from_its_latest_closure() {
 #[tokio::test]
 async fn live_watcher_releases_only_a_verified_closed_unmerged_reservation() {
     use super::super::store::BusReleaseStore;
-    use hgl_ai_build::store::recipe_put;
+    use hgl_ai_build_client::store::recipe_put;
     use hgl_ai_bus::{Bus, parse_credential};
     use hgl_ai_install::nats::{Auth, render_conf};
     use hgl_ai_install::users::{Registry, Role};

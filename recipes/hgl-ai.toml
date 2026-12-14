@@ -430,7 +430,7 @@ needs = ["tool:cargo"]
 name = "build-signal-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_term_stops_a_local_build_without_a_failure_verdict turn_term_preserves_an_earlier_failure turn_term_preserves_an_earlier_failure_under_contention turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs local_task_builds_seed_and_reuse_an_isolated_cargo_home local_task_builds_use_the_inherited_config_relative_wrapper repeated_local_builds_reuse_one_cargo_output local_checkouts_sharing_a_build_root_run_their_own_tests local_clippy_matches_cold_after_a_workspace_api_change seat_submits_a_recipe_build_under_its_profile"
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/build-client/**", "crates/cap/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
 memcap_gb = 16
 time = "10m"
@@ -460,7 +460,7 @@ cargo test -p hgl-ai-build --locked --features integration-tests --lib -- --exac
 cargo test -p hgl-ai-build --locked --features integration-tests --test local -- --exact builder_only_profile_builds_core_with_a_fresh_compiler_cache builder_provisions_only_the_selected_hgraph_tag
 """
 platforms = ["linux", "macos"]
-paths = ["crates/build/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/build/**", "crates/build-client/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "hub"
 parallel_safe = true
 memcap_gb = 16
@@ -480,7 +480,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["crates/build/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/build/**", "crates/build-client/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"
 parallel_safe = true
 memcap_gb = 4
@@ -498,7 +498,7 @@ name = "build-takeover-integration"
 # integration-tests --test takeover`, with the profiled cases (fetch-integration's note).
 run = "cargo test -p hgl-ai-build --locked --features integration-tests --test takeover"
 platforms = ["linux"]
-paths = ["crates/build/src/exec/**", "crates/build/src/service.rs", "crates/build/src/cache.rs", "crates/build/src/lock.rs", "crates/build/tests/takeover.rs", "crates/cap/**", "crates/seatbelt/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/build/src/exec/**", "crates/build/src/service.rs", "crates/build/src/service/**", "crates/build/src/cache.rs", "crates/build/src/lock.rs", "crates/build/tests/takeover.rs", "crates/cap/**", "crates/seatbelt/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"
 parallel_safe = true
 memcap_gb = 8
@@ -679,7 +679,7 @@ needs = ["tool:cargo", "tool:nats-server"]
 name = "build-handoff-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli handoff::"
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/**", "crates/build/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/build-client/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
 memcap_gb = 8
 time = "10m"
@@ -696,7 +696,7 @@ paths = [
     "crates/roles/**",
     "crates/seats/**",
     "crates/watchers/**",
-    "crates/build/**",
+    "crates/build/**", "crates/build-client/**",
     "crates/bus/**",
     "crates/cap/**",
     "crates/config/**",
@@ -769,7 +769,7 @@ name = "forge-reads-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test forge_reads_live -- --show-output"
 env = { HGL_AI_REQUIRE_TWO_UID = "1" }
 platforms = ["linux"]
-paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/test-hub/**", "crates/install/**", "crates/build/**", "crates/bus/**", "crates/proto/**", "examples/forge-landing.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/hgl-ai/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/test-hub/**", "crates/install/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/proto/**", "examples/forge-landing.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
 memcap_gb = 8
 time = "15m"
@@ -947,7 +947,7 @@ needs = ["tool:cargo", "tool:nats-server", "tool:git"]
 name = "client-relabel-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli relabel::"
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/bus/**", "crates/config/**", "crates/tree/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/config/**", "crates/tree/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
 memcap_gb = 8
 time = "10m"
@@ -996,7 +996,7 @@ name = "release-back-integration"
 # is found among the retained notes and not sent twice (hgl-ai#836). Fails without the server.
 run = "cargo test -p hgl-ai-release --locked --features integration-tests --lib -- release_back::tests::promote::live_"
 platforms = ["linux", "macos"]
-paths = ["crates/release/**", "crates/forge/src/forge/git.rs", "crates/forge/src/forge/release_back.rs", "crates/forge/src/forge/github/release_back.rs", "crates/forge/src/forge/forgejo/release_back.rs", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
+paths = ["crates/release/**", "crates/build-client/**", "crates/forge/src/forge/git.rs", "crates/forge/src/forge/release_back.rs", "crates/forge/src/forge/github/release_back.rs", "crates/forge/src/forge/forgejo/release_back.rs", "crates/forge/src/forge/http.rs", "crates/forge/src/forge/http/**", "crates/bus/**", "crates/proto/**", "crates/test-hub/**", "Cargo.*", "recipes/hgl-ai.toml"]
 parallel_safe = true
 memcap_gb = 8
 time = "10m"
@@ -1157,7 +1157,7 @@ name = "build_cli"
 # CARGO_TARGET_TMPDIR) back outside the checkout.
 run = "CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target cargo test -p hgl-ai --locked --features integration-tests --test build_cli"
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/**", "crates/build/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/hgl-ai/**", "crates/build/**", "crates/build-client/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "checkout-target"
 parallel_safe = true
 memcap_gb = 16
@@ -1176,7 +1176,7 @@ if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
 cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --test build_cli --test bus_cli
 """
 platforms = ["linux", "macos"]
-paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/install/**", "crates/owner/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/build-client/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/install/**", "crates/owner/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
 memcap_gb = 32
 time = "40m"
@@ -1234,7 +1234,7 @@ paths = [
     "crates/roles/**",
     "crates/seats/**",
     "crates/watchers/**",
-    "crates/build/**",
+    "crates/build/**", "crates/build-client/**",
     "crates/bus/**",
     "crates/cap/**",
     "crates/config/**",
