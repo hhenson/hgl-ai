@@ -360,6 +360,11 @@ async fn activate_configs<F: Forge>(
     // The release configuration remains independent of builder compatibility.
     if let ActivationMode::Landing(landing) = mode {
         let p = landing.progress;
+        // An identical recipe still needs a revision recheck that can fail after a write.
+        let recipe_count = pending
+            .iter()
+            .filter(|c| matches!(c.kind, ConfigFile::Recipe))
+            .count();
         let recipes: Vec<_> = pending.iter().filter(|c| c.needs_recipe_write()).collect();
         if let Some((key, reason)) = recipes
             .iter()
@@ -371,7 +376,7 @@ async fn activate_configs<F: Forge>(
                 )));
             }
             outcome.deferred = deferred_lines(&recipes);
-        } else if !p.recipe_writes_started && recipes.len() > 1 {
+        } else if !p.recipe_writes_started && !recipes.is_empty() && recipe_count > 1 {
             // Fence the decision before the first CAS. A crash after any write must
             // not let a new builder turn a partially applied set into a deferral.
             p.recipe_writes_started = true;

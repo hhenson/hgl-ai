@@ -721,16 +721,29 @@ async fn landing_refuses_a_recipe_written_during_its_main_read() {
 
 #[tokio::test]
 async fn landing_cannot_defer_a_partially_written_recipe_set_after_restart() {
+    check_restart_after_beta_conflict(false).await;
+    check_restart_after_beta_conflict(true).await;
+}
+
+async fn check_restart_after_beta_conflict(beta_matches: bool) {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let mut s = settings();
     s.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
     s.pins.clear();
-    b.build_put("recipe.beta", b"old-beta").await.unwrap();
     let beta = format!(
         "{}parallel_safe = true\n",
         LAND_RECIPE.replace("alpha", "beta")
     );
+    // Race both a pending CAS and the revision recheck of an identical recipe.
+    let initial = if beta_matches {
+        beta.as_str()
+    } else {
+        "old-beta"
+    };
+    b.build_put("recipe.beta", initial.as_bytes())
+        .await
+        .unwrap();
     let gh = entry_reads_gh(0, |g| {
         let mut g = g.on(
             &format!("git/commits/{MERGE}"),
