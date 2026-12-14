@@ -1092,6 +1092,49 @@ fn pooled_build(
 }
 
 #[test]
+fn only_dispatchable_waiters_can_hold_up_other_builds() {
+    for (group, busy, peer_can_start) in [
+        ("default", 0, true), // the backfill takes the waiter's group
+        ("lint", 7, true),    // the backfill takes the last slot
+        ("lint", 0, false),   // the waiter is still first in line
+    ] {
+        let host = super::admission::Host::new((12 + busy) << 30, 32, true);
+        let peer = host.build().client(|| {});
+        let mut held = peer.take(8 << 30, false);
+        let mut steps = ["a", "b", "c", "d", "e", "f", "g"]
+            .into_iter()
+            .take(busy as usize)
+            .map(|name| (name, 1, Some(name)))
+            .collect::<Vec<_>>();
+        steps.extend([("large", 8, None), ("backfill", 4, Some(group))]);
+        let build = pooled_build(&host, &steps);
+        let release = Gate::new();
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            if step.name.len() == 1 {
+                release.wait();
+            }
+            pass()
+        });
+        let mut observed = None;
+        let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+            if held.is_some() && s.steps.iter().any(|st| st.name == "backfill") {
+                // The large step now fits, but can it actually dispatch?
+                drop(held.take());
+                observed = Some(peer.take(8 << 30, false).is_some());
+                for _ in 0..busy {
+                    release.open();
+                }
+            }
+        });
+        assert_eq!(observed, Some(peer_can_start), "{group}, {busy} busy");
+        assert_eq!(
+            statuses(&result.summary),
+            vec![StepStatus::Pass; steps.len()]
+        );
+    }
+}
+
+#[test]
 fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
     use super::admission::Host;
     let host = Host::new(12 << 30, 32, true);

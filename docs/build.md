@@ -650,13 +650,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     of the reservation and live cgroup RSS until completion. Only expected
     growth above RSS reduces `MemAvailable`. Admission reads local and peer
     RSS before and after `MemAvailable` and credits the smaller observation.
-    Smaller requests may pass a
-    blocked step until it has waited `step_backfill_seconds` (default 120).
+    Smaller requests may pass a blocked step until it has waited
+    `step_backfill_seconds` (default 120). If a sibling takes its Cargo
+    group or the build's last worker slot, the step leaves the pool queue.
+    It rejoins at the tail when eligible again. Other ready steps keep
+    their positions and deadlines.
     A minimum charge above the pool maximum yields `not-run`.
     Launched steps report `start_offset_ms` from build start. For Windows
     payloads sent on stdin, both offset and duration start at the bootstrap
     acknowledgement. A missing acknowledgement leaves no offset. Pooled steps
-    also report `admission_wait_ms` from first capacity request to dispatch.
+    also report `admission_wait_ms`, summed over eligible capacity waits.
     A host OOM below the step limit stops the build as `not-run` with
     reason `host out of memory`. A recorded OOM kill needs local OOM evidence
     in the scope or step slice to count as a cap failure. A handled nested

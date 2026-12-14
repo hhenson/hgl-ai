@@ -479,6 +479,15 @@ pub(super) struct Client {
 }
 
 impl Client {
+    /// A sibling just occupied a Cargo group or the last worker slot.
+    /// Withdraw only this build's ineligible requests, including from the
+    /// handover ledger. Continuously ready steps keep their queue age.
+    pub(super) fn withdraw(&self, blocked: impl Fn(usize) -> bool) {
+        let mut state = self.host.state.lock().unwrap();
+        self.host
+            .remove_waiters(&mut state, |(id, index)| id == self.id && blocked(index));
+    }
+
     #[cfg(test)]
     pub fn admit(
         &self,
@@ -1462,6 +1471,39 @@ mod tests {
         drop(old);
         assert!(ask(&new, 10, 246).is_some());
         drop(held);
+    }
+
+    #[test]
+    fn withdrawing_a_sibling_updates_the_protected_head_for_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let outgoing = shared_pool(dir.path());
+        let incoming = shared_pool(dir.path());
+        let old = outgoing.build().client(|| {});
+        let new = incoming.build().client(|| {});
+        let busy = old.take(60, false).unwrap();
+        let ask = |client: &Client, bytes, at| {
+            client.request(
+                &mut client.host.state.lock().unwrap(),
+                bytes as usize,
+                bytes,
+                || Duration::from_secs(at),
+                true,
+                |_| (1, bytes),
+            )
+        };
+        assert!(ask(&old, 70, 1).is_none());
+        assert!(ask(&old, 80, 2).is_none());
+        assert!(ask(&new, 10, 121).is_none());
+        old.withdraw(|index| index == 70);
+        assert!(ask(&new, 10, 121).is_some());
+        // The other group still has its original deadline. Withdrawing
+        // that request too must leave the running step charged.
+        assert!(ask(&new, 10, 122).is_none());
+        old.withdraw(|_| true);
+        assert!(ask(&new, 10, 122).is_some());
+        assert!(ask(&new, 41, 122).is_none());
+        drop(busy);
+        assert!(ask(&new, 41, 123).is_some());
     }
 
     #[test]

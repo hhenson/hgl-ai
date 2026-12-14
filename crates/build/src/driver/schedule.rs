@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Mutex, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hgl_ai_proto::build::{BuildStatus, HOST_OOM, StepStatus, StepSummary, Summary};
 use hgl_ai_proto::utc_now_stamp;
@@ -26,6 +26,20 @@ struct Slot<'a> {
     summary: Option<StepSummary>,
     prepared: Option<(StepSpec, StepSummary)>,
     waiting: Option<Instant>,
+    waited: Option<Duration>,
+}
+
+impl<'a> Slot<'a> {
+    fn group(&self) -> &'a str {
+        self.step.cargo_group.as_deref().unwrap_or("default")
+    }
+
+    fn end_wait(&mut self) -> Option<u64> {
+        if let Some(start) = self.waiting.take() {
+            *self.waited.get_or_insert(Duration::ZERO) += start.elapsed();
+        }
+        self.waited.map(|d| d.as_millis() as u64)
+    }
 }
 
 struct Schedule<'a> {
@@ -63,6 +77,7 @@ impl<'a> Schedule<'a> {
                     summary: None,
                     prepared: None,
                     waiting: None,
+                    waited: None,
                 }
             })
             .collect();
@@ -162,9 +177,7 @@ impl<'a> Schedule<'a> {
                 },
             }
         }
-        st.admission_wait_ms = self.slots[index]
-            .waiting
-            .map(|start| start.elapsed().as_millis() as u64);
+        st.admission_wait_ms = self.slots[index].end_wait();
         self.slots[index].summary = Some(st);
         false
     }
@@ -173,7 +186,7 @@ impl<'a> Schedule<'a> {
         let slot = &mut self.slots[index];
         let (mut spec, mut st) = slot.prepared.take().expect("prepared step");
         if let Some(permit) = &permit {
-            st.admission_wait_ms = slot.waiting.map(|start| start.elapsed().as_millis() as u64);
+            st.admission_wait_ms = slot.end_wait();
             let cmake = super::capacity::bound_jobs(permit.jobs, &mut spec.env);
             st.jobs = Some(permit.jobs);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
@@ -186,6 +199,23 @@ impl<'a> Schedule<'a> {
             spec,
             st,
             permit,
+        }
+    }
+
+    // A request can outlive its eligibility when a sibling backfills.
+    // Keeping it in the pool would block every later build as soon as it
+    // fits (or ages out), even though choose cannot dispatch it.
+    fn withdraw_blocked(&mut self, client: &Client, index: usize, full: bool) {
+        let group = self.slots[index].group();
+        let mut withdrawn = false;
+        for slot in &mut self.slots {
+            if slot.waiting.is_some() && (full || slot.group() == group) {
+                slot.end_wait();
+                withdrawn = true;
+            }
+        }
+        if withdrawn {
+            client.withdraw(|i| self.slots[i].waiting.is_none());
         }
     }
 
@@ -211,7 +241,7 @@ impl<'a> Schedule<'a> {
             if admission.is_some() && !slot.step.parallel_safe {
                 return Err(Idle::Wait);
             }
-            groups.push(slot.step.cargo_group.as_deref().unwrap_or("default"));
+            groups.push(slot.group());
         }
         // Share this look's idle cores among distinct ready groups. Recompute
         // after each dispatch with the preceding grant already charged.
@@ -229,8 +259,8 @@ impl<'a> Schedule<'a> {
                         .is_some_and(|st| st.status == StepStatus::Pass)
                 })
             })
+            .filter(|(_, s)| !groups.contains(&s.group()))
             .map(|(_, s)| s.step)
-            .filter(|s| !groups.contains(&s.cargo_group.as_deref().unwrap_or("default")))
             .collect::<Vec<_>>();
         let initial = ready
             .iter()
@@ -253,7 +283,7 @@ impl<'a> Schedule<'a> {
                     break;
                 }
                 earlier_pending = true;
-                if groups.contains(&step.cargo_group.as_deref().unwrap_or("default")) {
+                if groups.contains(&slot.group()) {
                     continue;
                 }
             }
@@ -278,6 +308,7 @@ impl<'a> Schedule<'a> {
                 }
                 Err(HostError::Failed(reason)) => {
                     let (_, mut st) = self.slots[i].prepared.take().unwrap();
+                    st.admission_wait_ms = self.slots[i].end_wait();
                     st.log = None;
                     st.status = StepStatus::NotRun;
                     st.reason = Some(reason);
@@ -468,6 +499,9 @@ pub(super) fn run(
             else {
                 continue;
             };
+            if let Some((_, client)) = admission {
+                state.withdraw_blocked(client, index, running + 1 == width);
+            }
             if !*closing.lock().unwrap() {
                 state.publish(progress);
             }
