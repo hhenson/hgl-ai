@@ -11,8 +11,8 @@ use crate::{
     },
     rust_source::{
         Span, cfg_predicate, cfg_spans_in, mask, matching_delimiter, module_decls, module_dir,
-        path_attr, predicate_args, production_files, retain_spans, rust_construct_end, skip_space,
-        split_predicates, strip_comments,
+        path_attr, predicate_args, production_files, production_files_from, retain_spans,
+        rust_construct_end, skip_space, split_predicates, strip_comments,
     },
 };
 
@@ -69,10 +69,10 @@ fn holds(expression: &str, test: bool, features: &[&str], os: &str) -> bool {
 }
 
 /// Whether some supported platform compiles the item only for its tests.
-fn compiled_under_test(expression: &str) -> bool {
+fn compiled_under_test(expression: &str, features: &[&str]) -> bool {
     PLATFORMS
         .iter()
-        .any(|os| holds(expression, true, &[], os) && !holds(expression, false, &[], os))
+        .any(|os| holds(expression, true, features, os) && !holds(expression, false, features, os))
 }
 
 /// Whether the predicate needs `test` or a test feature, whatever its other
@@ -242,8 +242,8 @@ fn modules(path: &str, text: &str, raw: &str, binary: bool) -> Vec<String> {
         } else {
             let name = &m[1];
             candidates.extend([
-                format!("{mod_base}/{name}.rs"),
-                format!("{mod_base}/{name}/mod.rs"),
+                normalize_join(&mod_base, &format!("{name}.rs")),
+                normalize_join(&mod_base, &format!("{name}/mod.rs")),
             ]);
         }
     }
@@ -254,18 +254,45 @@ fn unit_test_files(
     root: &Path,
     files: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, (String, String)>> {
-    let production = production_files(root, files, None)?;
-    let binaries = if root.join("Cargo.toml").is_file() {
-        crate::select::unit_test_targets(root)?
+    let mut production: BTreeMap<String, Vec<Vec<&str>>> = BTreeMap::new();
+    let mut roots = BTreeSet::new();
+    let mut binaries = BTreeMap::<String, bool>::new();
+    let targets;
+    if root.join("Cargo.toml").is_file() {
+        targets = crate::select::unit_test_targets(root)?;
+        for package in &targets {
+            let flags: Vec<_> = package.features.iter().map(String::as_str).collect();
+            roots.extend(package.inline.iter().cloned());
+            for path in
+                production_files_from(root, files, None, package.inline.clone())?.into_keys()
+            {
+                production.entry(path).or_default().push(flags.clone());
+            }
+            for path in &package.binaries {
+                *binaries.entry(path.clone()).or_default() |= flags.contains(&"integration-tests");
+            }
+        }
     } else {
         // Source-only fixtures have no Cargo workspace.
-        files
-            .iter()
-            .filter(|p| test_binary(p))
-            .map(|p| (p.clone(), false))
-            .collect()
-    };
-    let mut pending: Vec<_> = production.keys().map(|p| (p.clone(), false)).collect();
+        for path in production_files(root, files, None)?.into_keys() {
+            production.insert(path, vec![vec![]]);
+        }
+        binaries.extend(
+            files
+                .iter()
+                .filter(|p| test_binary(p))
+                .map(|p| (p.clone(), false)),
+        );
+    }
+    let mut pending: Vec<_> = production
+        .iter()
+        .map(|(p, sets)| {
+            (
+                p.clone(),
+                sets.iter().any(|f| f.contains(&"integration-tests")),
+            )
+        })
+        .collect();
     pending.extend(binaries.iter().map(|(p, &enabled)| (p.clone(), enabled)));
     let mut reached = BTreeMap::new();
     let mut enabled = BTreeSet::new();
@@ -281,8 +308,16 @@ fn unit_test_files(
         let raw = read(root, &path)?;
         let (text, code) = strip_comments(&raw);
         let binary = binaries.contains_key(&path);
-        let selected = if production.contains_key(&path) && !binary {
-            retain_spans(&raw, cfg_spans_in(&code, &text, compiled_under_test))
+        let selected = if let Some(sets) = production.get(&path)
+            && !binary
+        {
+            retain_spans(
+                &raw,
+                cfg_spans_in(&code, &text, |cfg| {
+                    compiled_under_test(cfg, &[])
+                        || sets.iter().any(|flags| compiled_under_test(cfg, flags))
+                }),
+            )
         } else {
             raw.clone()
         };
@@ -295,7 +330,7 @@ fn unit_test_files(
         };
         if !test.trim().is_empty() {
             pending.extend(
-                modules(&path, &test, &raw, binary)
+                modules(&path, &test, &raw, binary || roots.contains(&path))
                     .into_iter()
                     .map(|p| (p, integration)),
             );

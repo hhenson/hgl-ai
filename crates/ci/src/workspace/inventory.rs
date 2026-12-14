@@ -45,6 +45,8 @@ struct Step {
     name: String,
     run: String,
     platforms: Vec<String>,
+    on: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
     #[serde(default)]
     needs: Vec<String>,
     #[serde(default)]
@@ -501,8 +503,17 @@ fn reconcile(expected: Cases, mut actual: Option<Cases>) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
+fn cargo_test(line: &str) -> Option<(&str, &str)> {
+    let command = re!(r"\bcargo[ \t]+test\b").find(line)?;
+    Some((&line[..command.start()], &line[command.end()..]))
+}
+
 fn rust_args(line: &str) -> Result<(&str, String)> {
-    let (prefix, args) = line.split_once("cargo test ").context("cargo test")?;
+    let (prefix, args) = cargo_test(line).context("cargo test")?;
+    ensure!(
+        args.starts_with([' ', '\t']),
+        "ambiguous cargo test invocation"
+    );
     // Match roles-fixtures-integration's shell expansion and four-thread cap.
     let threads = env::var("RUST_TEST_THREADS")
         .ok()
@@ -604,7 +615,7 @@ fn rust(step: &Step, line: &str, mode: Mode) -> Result<Vec<Row>> {
             .then(|| execute(false, false))
             .transpose()?,
     )?;
-    if mode == Mode::Inventory && args.contains(&"--ignored") {
+    if mode != Mode::Execute && args.contains(&"--ignored") {
         for r in &mut rows {
             r.outcome = "explicit".into();
         }
@@ -856,7 +867,7 @@ fn steps() -> Result<Vec<Step>> {
         .into_iter()
         .filter(|s| {
             s.platforms.iter().any(|p| p == env::consts::OS)
-                && (s.run.contains("cargo test ") || matches!(s.name.as_str(), "web" | "test"))
+                && (cargo_test(&s.run).is_some() || matches!(s.name.as_str(), "web" | "test"))
         })
         .collect::<Vec<_>>();
     ensure!(

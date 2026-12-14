@@ -240,6 +240,8 @@ struct Dependency {
 struct Target {
     kind: Vec<String>,
     src_path: PathBuf,
+    #[serde(default)]
+    test: bool,
     #[serde(default, rename = "required-features")]
     required_features: Vec<String>,
 }
@@ -278,12 +280,34 @@ fn metadata(root: &Path, resolve: bool) -> Result<Metadata> {
     serde_json::from_slice(&out.stdout).context("read cargo metadata")
 }
 
-/// Test roots enabled by the default workspace resolution, and whether
-/// integration-tests is itself enabled in each root.
-pub(crate) fn unit_test_targets(root: &Path) -> Result<BTreeMap<String, bool>> {
+pub(crate) fn package_dirs(root: &Path) -> Result<BTreeMap<String, String>> {
+    let meta = metadata(root, false)?;
+    meta.packages
+        .into_iter()
+        .map(|p| {
+            let parent = p
+                .manifest_path
+                .parent()
+                .context("missing manifest directory")?;
+            let dir =
+                relative(&meta.workspace_root, parent).context("package outside workspace")?;
+            Ok((p.name, dir))
+        })
+        .collect()
+}
+
+#[derive(Default)]
+pub(crate) struct UnitTargets {
+    pub features: BTreeSet<String>,
+    pub inline: Vec<String>,
+    pub binaries: Vec<String>,
+}
+
+/// Keep each package's resolved features with both kinds of test roots.
+pub(crate) fn unit_test_targets(root: &Path) -> Result<Vec<UnitTargets>> {
     let meta = metadata(root, true)?;
     let resolve = meta.resolve.context("missing Cargo feature resolution")?;
-    let mut roots = BTreeMap::new();
+    let mut roots = vec![];
     for p in meta
         .packages
         .iter()
@@ -294,17 +318,28 @@ pub(crate) fn unit_test_targets(root: &Path) -> Result<BTreeMap<String, bool>> {
             .iter()
             .find(|n| n.id == p.id)
             .context("unresolved workspace package")?;
+        let mut targets = UnitTargets {
+            features: node.features.clone(),
+            ..Default::default()
+        };
         for t in &p.targets {
-            if t.kind.iter().any(|k| k == "test")
-                && t.required_features
+            if !t.test
+                || !t
+                    .required_features
                     .iter()
                     .all(|f| node.features.contains(f))
             {
-                let path = relative(&meta.workspace_root, &normalize_path(&t.src_path))
-                    .context("test outside workspace")?;
-                *roots.entry(path).or_default() |= node.features.contains("integration-tests");
+                continue;
+            }
+            let path = relative(&meta.workspace_root, &normalize_path(&t.src_path))
+                .context("test outside workspace")?;
+            if t.kind.iter().any(|k| k == "test") {
+                targets.binaries.push(path);
+            } else {
+                targets.inline.push(path);
             }
         }
+        roots.push(targets);
     }
     Ok(roots)
 }

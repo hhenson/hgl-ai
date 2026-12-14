@@ -155,12 +155,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   every command. Each timing line names the package, target and elapsed seconds,
   including compilation and failed attempts.
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
-- On Rust or recipe changes, `test-schedule` lists the default and
-  `integration-tests` workspace cases on each platform. It asks Cargo for
-  a separate list when a step changes the profile or package features.
-  The release override test must appear in its release build. The audit checks the
-  recipe's Rust filters for empty selections and cases without a step or
-  manual exclusion. Run `cargo run --locked -p hgl-ai-ci -- test-schedule`
+- `test-schedule` lists the default and `integration-tests` workspace cases on
+  nightly and release builds or on request with
+  `hgl-ai build run --steps test-schedule`. It also lists each
+  recipe command separately because a package build can resolve different
+  dependency features. Test steps must run on all triggers and cover their
+  packages or the focused paths recorded in the audit. The release override
+  test must appear in its release build. Empty filters and unscheduled cases
+  fail discovery. Ignored default tests need an explicit `--ignored` selection
+  or a manual exclusion. Run `cargo run --locked -p hgl-ai-ci -- test-schedule`
   for discovery alone.
 - To audit execution in both tiers on one platform, run
   `cargo run --locked -p hgl-ai-ci -- test-inventory inventory.json` at the
@@ -332,8 +335,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   with the lander or admin hub credential can invoke the same commit-scoped activation
   directly with `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA> [--json]` (printing
   each `recipe.<target> revision <rev>` and commit SHA, or `unchanged`). Admins can import
-  explicitly with `hgl-ai build recipe import FILE`. Before activation, both paths check every
-  applicable step's `tool:` needs against every live builder's probe and name each
+  explicitly with `hgl-ai build recipe import FILE`. Activation, import and `recipe edit`
+  check the original TOML fields against every live builder's reader schema.
+  `builder list` shows the binary version. New heartbeats also report `recipe_schema`
+  so development builds sharing a version can advertise different readers. For older
+  heartbeats the version determines the schema. Unreported versions use the
+  2026.12.8 schema. The `flakes` table and step fields `parallel_safe`, `memory_per_job_mib`
+  and `job_budget_mib` first ship in 2026.12.9. Builders parse even default values and
+  steps for other platforms. Upgrade the named
+  builders first. A refused edit prints the saved draft path for correction or import.
+  `--allow-old-readers` overrides only this check and prints a warning.
+  Activation and import also check every applicable step's `tool:` needs against every live
+  builder's probe and name each
   confirmed missing tool, builder, step and platform install command (`apt`, `brew` or
   `choco`). Builders probe configured toolchains and tools required by active recipes
   for their platform. The heartbeat refreshes the probe after an activation. Tools absent
@@ -341,9 +354,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   allow activation.
   Retired, stale awake and power-expired records do not block; sleeping lanes within grace
   still count.
-  Every changed pending recipe is checked before the first write. They refuse on a gap;
-  the explicit `--allow-missing` override activates with a warning. Confirming identical active
-  bytes does not re-gate a landing retry after that override. Review imports do not activate and
+  Every changed pending recipe is checked before the first write. The `--allow-missing`
+  override accepts missing tools with a warning. Confirming identical active
+  bytes does not re-gate a landing retry after either override. Review imports do not activate and
   need no override. `builder list` and `doctor`
   report tools missing for active recipes per builder. `hgl-ai build recipe check [REPO] [--json]`
   compares active hub recipes against `recipes/<repo>.toml` pinned at `main` via the forge
@@ -927,8 +940,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list
     asks for nothing. Each PR outside the queue gets a reason and an independent
-    check on current `main`. Pin a PR as `PR@HEAD` with `--ahead`. `--wait` checks
-    every 30 s up to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
+    check on current `main`. A single open draft also checks on `main`.
+    Pin a PR as `PR@HEAD` with `--ahead`. `--wait` includes queue refreshes and
+    time waiting for an eligible builder slot. It checks every 30 s up
+    to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
     not run, 3 building, blocked or missing.
     With `[github.gate.<repo>] ahead = false`, a single request asks on `main`
     and `--ahead` projects the supplied order up to the first conflict or invalid PR,
@@ -941,12 +956,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     free builder slots in that order, even for one clean PR or an unchanged
     queue (hgl-ai#2111). Queued deliveries count against capacity before the
     next heartbeat. Trains and clean queues share a lease per platform.
+    Ready and manual requests share the queue lease. Each closes prior
+    JetStream publish positions before scanning jobs and reserves a position
+    before its final lease check. A delayed send cannot cross the next scan.
+    When the PR head or main moves without changing the landing tree, Ready
+    can join a live manual build. It checks and reports each joined verdict
+    on the build's original head and base.
     Before the queue activates, a manual gate can still request a missing or
     lost build for the first clean PR on current `main`.
     The coordinator follows live queued and running jobs across builders.
     A changed base can reuse a job for the same PR, tree, verdict and recipe.
     Different PRs can share an exact head, base, platform and recipe. Lost or
-    expired jobs follow the ordinary gate's retry rules. Once the forge
+    expired jobs follow the ordinary gate's retry rules. An ordinary refusal
+    such as a missing tool ends automatic refill for that pair. Refill counts
+    attempts across restarts, including the three-ask limit on cache misses.
+    Once the forge
     confirms a PR landed or closed, the coordinator cancels its queued ahead
     jobs and asks builders to stop its running ones. Matching followers continue.
     A failure of the current projected tree goes to the Ready author and removes

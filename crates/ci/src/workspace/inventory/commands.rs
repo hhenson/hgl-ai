@@ -106,7 +106,7 @@ fn commands(script: &str, workspace: bool) -> Result<Vec<&str>> {
                 "" | "CARGO_TERM_COLOR=always "
                     | "CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target "
                     | "GIT_CONFIG_SYSTEM=\"$system_config\" "
-            ) && re!(r"^[a-zA-Z0-9_:=., -]+$").is_match(&args),
+            ) && re!(r"^[a-zA-Z0-9_:=., \t-]+$").is_match(&args),
             "ambiguous cargo test invocation"
         );
         ensure!(
@@ -141,6 +141,16 @@ mod tests {
             assert!(commands(&format!("{setup}{test}"), false).is_err());
         }
         assert!(commands(&wrapped, false).is_err());
+    }
+
+    #[test]
+    fn tabs_do_not_hide_test_filters() {
+        let line = "cargo\ttest\t-p demo --lib -- --exact stale_name";
+        assert!(cargo_test(line).is_some());
+        let invocation = commands(line, false).unwrap()[0];
+        let (_, args) = rust_args(invocation).unwrap();
+        let args: Vec<_> = args.split_whitespace().collect();
+        assert!(check_filters("fixture", "linux", &args, &Cases::new()).is_err());
     }
 
     #[test]
