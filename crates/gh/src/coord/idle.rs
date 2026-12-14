@@ -229,9 +229,15 @@ impl Snapshot {
             after: position.after,
         });
         let revision = self.save(bus, revision).await?;
-        bus.send_with_id_after(&note, &id, &position).await?;
-        self.controller_sent();
-        self.save(bus, revision).await
+        match bus.send_with_id_after(&note, &id, &position).await {
+            Ok(_) => {
+                self.controller_sent();
+                self.save(bus, revision).await
+            }
+            // Another note took the position. Keep it for recovery and let owner reports proceed.
+            Err(BusError::Conflict { key, .. }) if key == STREAM_NOTES => Ok(revision),
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn save(&self, bus: &Bus, revision: u64) -> Result<u64> {
@@ -251,11 +257,7 @@ pub(super) async fn round(
     alerts_allowed: bool,
 ) -> Result<()> {
     match check(bus, settings, now, interval, alerts_allowed).await {
-        Err(Error::Bus(BusError::Conflict { key, .. }))
-            if key == DISPATCH_IDLE_STATE_KEY || key == STREAM_NOTES =>
-        {
-            Ok(())
-        }
+        Err(Error::Bus(BusError::Conflict { key, .. })) if key == DISPATCH_IDLE_STATE_KEY => Ok(()),
         result => result,
     }
 }
@@ -728,6 +730,58 @@ mod tests {
                     "[coord] Dispatch idle: w1 idle for at least 30 minutes. Open unassigned issues: alpha#12.\n"
                 ]
             );
+        }
+
+        #[tokio::test]
+        async fn owner_report_is_delivered_when_another_note_takes_the_controller_position() {
+            let Some(hub) = hub() else { return };
+            let script = Script::new(bus(&hub).await);
+            let bus = &script.bus;
+            bus.tree_put(&tree("w2", 1)).await.unwrap();
+            script.qualify().await;
+            bus.state_put("mode", "drain").await.unwrap();
+            for minute in [30, 35, 40, 45, 50, 55] {
+                script.scan(minute).await.unwrap();
+            }
+            bus.state_put("mode", "normal").await.unwrap();
+
+            let pause = bus.pause_write_fixture(&script.settings.controller.subject(), 0);
+            let scan = script.scan(60);
+            tokio::pin!(scan);
+            tokio::select! {
+                _ = pause.wait() => {}
+                result = &mut scan => panic!("publish did not reach the barrier: {result:?}"),
+            }
+            bus.send(&Note::new(
+                script.settings.coord_seat.clone(),
+                Seat::new("other-seat").unwrap(),
+                Kind::Note,
+                "unrelated note",
+            ))
+            .await
+            .unwrap();
+            pause.wait().await;
+            scan.await.unwrap();
+
+            assert!(script.notes().await.is_empty());
+            let reports = hgl_ai_owner::statuses(bus, DateTime::UNIX_EPOCH, 10)
+                .await
+                .unwrap();
+            assert_eq!(reports.len(), 1);
+            assert_eq!(
+                reports[0].1.body,
+                "Dispatch idle: w1 has had no task for at least 60 minutes. Open unassigned issues: alpha#12."
+            );
+            let saved = bus
+                .state_get(DISPATCH_IDLE_STATE_KEY)
+                .await
+                .unwrap()
+                .unwrap();
+            let snapshot: Snapshot = serde_json::from_str(&saved.value).unwrap();
+            assert!(snapshot.controller.unwrap().position.is_some());
+            assert!(snapshot.seats[&Seat::new("w1").unwrap()].owner_alerted);
+            script.scan(65).await.unwrap();
+            assert_eq!(script.notes().await.len(), 1);
         }
 
         #[tokio::test]
