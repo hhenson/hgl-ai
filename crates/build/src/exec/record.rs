@@ -24,6 +24,14 @@ pub enum Container {
     /// A transient scope in `slice`, whose cgroup proves it empty (Linux): any other
     /// command's.
     Scope { unit: String, slice: String },
+    /// The nonce selects the inherited profile. Also record the gate
+    /// identity for recovery before sandbox-exec installs that profile.
+    #[cfg(target_os = "macos")]
+    Profile {
+        sid: u32,
+        leader: u64,
+        cap_bytes: u64,
+    },
     /// The session the command leads; `None` until it started. `leader` is the
     /// leader's start token ([`hgl_ai_cap::procs::Process::start_token`]): while that
     /// process lives, its session is the command's.
@@ -32,6 +40,19 @@ pub enum Container {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         leader: Option<u64>,
     },
+}
+
+impl Container {
+    pub(super) fn is_profile(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self, Self::Profile { .. })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
 }
 
 /// One recorded command.
@@ -76,6 +97,14 @@ const RECORD_BYTES: u64 = 64 << 10;
 
 fn file(dir: &Path, nonce: &str, ext: &str) -> PathBuf {
     dir.join(format!("{nonce}.{ext}"))
+}
+
+// The lock stays in place while the JSON record is atomically updated.
+// Both names outlive the command and are available to its successor.
+#[cfg(target_os = "macos")]
+fn profile_tree(dir: &Path, nonce: &str) -> io::Result<hgl_ai_cap::procs::macos::StepTree> {
+    let dir = dir.canonicalize()?;
+    hgl_ai_cap::procs::macos::StepTree::new(&file(&dir, nonce, "lock"), &file(&dir, nonce, "json"))
 }
 
 /// Write `record` as `<nonce>.json`, whole: beside it, then renamed into place.
@@ -161,6 +190,47 @@ impl Records {
         Ok(dead)
     }
 
+    /// Called under the pool gate *after* accounting for all live
+    /// ledgers. A profile without its full charge fences admission until
+    /// takeover has proved it empty, even if takeover already holds its lock.
+    /// Return false while its live owner has a torn usage file. The
+    /// decimal charge still counts and the owner can repair on heartbeat.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_profiles(
+        &self,
+        charges: &std::collections::BTreeMap<String, u64>,
+        missing_details: &std::collections::BTreeSet<u32>,
+    ) -> io::Result<bool> {
+        let mut covered = true;
+        let entries = match std::fs::read_dir(&self.dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            other => other?,
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let record = match read(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            if let Container::Profile { cap_bytes, .. } = record.container
+                && (path != file(&self.dir, &record.nonce, "json")
+                    || charges.get(&record.nonce) != Some(&cap_bytes))
+            {
+                if missing_details.contains(&record.owner) {
+                    covered = false;
+                    continue;
+                }
+                return Err(io::Error::other(format!(
+                    "step profile still holds {cap_bytes} bytes, restart the builder for takeover"
+                )));
+            }
+        }
+        Ok(covered)
+    }
+
     /// How many records live processes hold now (this one's included).
     pub fn live(&self) -> io::Result<usize> {
         let entries = match std::fs::read_dir(&self.dir) {
@@ -205,6 +275,11 @@ fn remove(dir: &Path, nonce: &str, lock: FileLock) -> io::Result<()> {
 }
 
 impl Held {
+    #[cfg(target_os = "macos")]
+    pub(super) fn profile_tree(&self) -> io::Result<hgl_ai_cap::procs::macos::StepTree> {
+        profile_tree(&self.dir, &self.record.nonce)
+    }
+
     pub fn record(&self) -> &Record {
         &self.record
     }
@@ -225,6 +300,11 @@ impl Held {
 }
 
 impl Dead {
+    #[cfg(target_os = "macos")]
+    pub(super) fn profile_tree(&self) -> io::Result<hgl_ai_cap::procs::macos::StepTree> {
+        profile_tree(&self.dir, &self.nonce)
+    }
+
     /// Its command has ended and its container is empty, or its roots are replaced.
     pub fn remove(self) -> io::Result<()> {
         remove(&self.dir, &self.nonce, self.lock)

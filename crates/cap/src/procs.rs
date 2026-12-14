@@ -9,6 +9,9 @@
 //! pid version and unique id on macOS (signals go through an audit token). What it reads and the signals it sends
 //! reach that process only, never a later one that got the same pid.
 
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
@@ -299,6 +302,13 @@ mod imp {
         // with ESRCH).
         let bsd: libc::proc_bsdinfo = pidinfo(p, libc::PROC_PIDTBSDINFO, 1)?;
         (bsd.pbi_pid == pid).then(|| proc(&bsd, 0))
+    }
+
+    // A zombie has no task and may no longer answer the generation query.
+    pub(super) fn zombie_birth(pid: u32) -> Option<(u64, u64)> {
+        let b: libc::proc_bsdinfo = pidinfo(pid as c_int, libc::PROC_PIDTBSDINFO, 1)?;
+        (b.pbi_pid == pid && b.pbi_status == libc::SZOMB)
+            .then_some((b.pbi_start_tvsec, b.pbi_start_tvusec))
     }
 
     fn proc(bsd: &libc::proc_bsdinfo, rss: u64) -> Proc {
@@ -774,6 +784,29 @@ mod integration {
                 "iteration {i}: the worker {pid} lives"
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn profile_probe_can_signal_both_waiting_shells_without_ending_them() {
+        use std::io::Write as _;
+        let mut shells = [ready_child(), ready_child()];
+        let [leader, worker] = shells.each_ref().map(|p| p.id());
+        let sample = macos::Sample {
+            members: vec![
+                Process::open(leader).unwrap(),
+                Process::open(worker).unwrap(),
+            ],
+            rss: get(leader).unwrap().rss + get(worker).unwrap().rss,
+            complete: true,
+        };
+        assert!(sample.verify_pair(leader, leader).is_err());
+        sample.verify_pair(leader, worker).unwrap();
+        for shell in &mut shells {
+            shell.stdin.as_mut().unwrap().write_all(b"done\n").unwrap();
+            assert!(shell.wait().unwrap().success());
+        }
+        assert!(sample.verify_pair(leader, worker).is_err());
     }
 
     /// The pid moved to another process between the lookup and the signal: that process

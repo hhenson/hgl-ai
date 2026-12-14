@@ -163,6 +163,62 @@ fn fake_ssh() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fake-ssh")
 }
 
+/// A profile charge that lost its ledger must return the delivery to
+/// JetStream with its reason before the next heartbeat shuts the lane down.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fenced_pool_requeues_the_claim_instead_of_publishing_not_run() {
+    use hgl_ai_build::exec::record::{Container, Record, Records};
+    let Some(r) = Rig::start_with(Opts {
+        step_memory_gib: Some(1),
+        heartbeat: Some(Duration::from_secs(3600)),
+        ..Opts::default()
+    })
+    .await
+    else {
+        return;
+    };
+    store::recipe_put(
+        &r.bus,
+        "repo='demo'\n[[step]]\nname='quick'\nrun='true'\nmemcap_gb=1\n",
+        None,
+    )
+    .await
+    .unwrap();
+    // Wait for startup and takeover before introducing the lost charge.
+    let first = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
+    r.send(&first).await;
+    assert_eq!(r.receipt(&first.id).await.status, BuildStatus::Pass);
+    let records = Records::new(r.cfg.work_root().unwrap().join("builder/records"));
+    let orphan = records
+        .create(Record {
+            nonce: "0123456789abcdef0123456789abcdef".into(),
+            what: "step".into(),
+            owner: 42,
+            roots: vec![],
+            container: Container::Profile {
+                sid: 123,
+                leader: 456,
+                cap_bytes: 60,
+            },
+        })
+        .unwrap();
+    let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[1]);
+    let mut run = r.watch_run(&job.id).await;
+    r.send(&job).await;
+    run.run("fenced job did not requeue", |s| {
+        assert!(!s.status.is_final(), "{s:?}");
+        (s.status == BuildStatus::Queued
+            && s.reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("step profile still holds 60 bytes")))
+        .then_some(())
+    })
+    .await;
+    orphan.remove().unwrap();
+    r.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_lane_rejects_an_impossible_job_estimate() {
     let Some(r) = Rig::start_with(Opts {

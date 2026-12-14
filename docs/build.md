@@ -293,7 +293,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   on a difference.
 - Set `parallel_safe = true` only after checking shared outputs and declaring
   step dependencies. A selected step without this opt-in runs alone in recipe
-  order. The native Linux pool can run up to eight opted-in steps per build,
+  order. Native Linux and profiled macOS pools run up to eight opted-in steps per build,
   one per Cargo group, as their prerequisites pass. `[builder.parallel_revisions]`
   is accepted for compatibility and no longer controls overlap. Deploy updated
   recipe readers before importing the new fields.
@@ -637,7 +637,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     actual completion timestamp. The daily report marks these metrics
     incomplete since delayed publications and long runs can escape the scan.
     During handover the incoming builder takes jobs up to `concurrency` less
-    the outgoing builder's running builds (hgl-ai#1530). The pools publish
+    the outgoing builder's running builds (hgl-ai#1530). A profiled macOS
+    lane queues jobs until a fresh run registry scan shows that all outgoing
+    builds have drained. An older process could otherwise reuse a dead
+    peer's reservation without checking its profile records. The pools publish
     reserved bytes in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`).
     Matching `.usage.pool.<pid>.<n>` files let peers credit resident memory
     and count assigned jobs. Missing or inconsistent details give no credit.
@@ -652,10 +655,39 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     record first, under the gate, before it reads the others', so two torn pools recover. An
     idle pool does the same each heartbeat, so a peer is not stopped on a record its owner
     tore and left.
-    Concurrent steps require recorded Linux cgroup slices. Each slice covers
-    nested scopes and stays charged until its subtree is empty. Session lanes
-    run one step per build. macOS keeps full cap charges and its per-build
-    CPU share. Local CLI, container and SSH builds also run sequentially.
+    On Linux each recorded slice covers nested scopes and stays charged
+    until its subtree is empty. A pooled macOS daemon with `--require-seatbelt`
+    first checks that two live profiles expose distinct process trees and
+    readable RSS. Without this capability the lane stays serial. `doctor`
+    reads the running daemon's startup decision by PID and start token.
+    With an older daemon it still verifies Seatbelt and reports that
+    the serving mode is unavailable.
+    Serial sessions retain a fixed CPU share. If an estimated step's limit
+    exceeds the serial pool and one job fits, it runs alone with its limit
+    lowered to the pool size.
+
+    Each macOS step gets a metadata-only rule for its launch record's lock.
+    The watchdog checks that both files exist, verifies that the inherited
+    profile allows metadata on the lock and denies it on the JSON record,
+    samples the leader and matching workers, and signals workers by audit token.
+    This includes workers that changed session or cleared their environment.
+    The ledger holds the full step cap until the leader exits and a complete
+    sweep finds no live worker, including after cancellation or a limit.
+    Before opening the launch gate the daemon records the nonce, leader
+    identity and cap. Admission checks every such record against live
+    reservations under the pool gate. If a live peer's usage file is torn,
+    a missing profile mapping pauses admission until repair. Persistent
+    census or RSS failure stops the step, fences the lane and requeues
+    affected jobs with the reason. Restart for BUILD-19 takeover,
+    which signals the recorded gate and workers and requires a complete
+    empty sweep before it removes the record.
+    Cargo, CMake and test jobs share idle cores from Darwin host CPU tick
+    deltas across ready groups that fit in memory, bounded by the job
+    estimate and step budget. CPU grants stay charged until the sampled
+    window covers their launch.
+    Step CPU time comes from wait4 on its leader and includes the children
+    the leader waited for.
+    Local CLI, container and SSH builds also run sequentially.
     At dispatch Linux shares idle cores measured from host CPU counters
     over at least two seconds among ready groups. Only grants still starting
     or launched after the measurement window began reduce the idle count.
