@@ -659,11 +659,16 @@ async fn drain_retires_a_displaced_backup_before_acknowledging_redelivery() {
         .state_put(&service::gate_key("lab1"), "drain")
         .await
         .unwrap();
+    let deleted = r.bus.pause_write_fixture(&format!("deleted:{key}"), 0);
     former.nak(Duration::ZERO).await.unwrap();
     let (lane, stop, svc) = lane_holding(&r, 1);
     observed(&lane, |e| e.deliveries.contains(&former.seq)).await;
     lane.renew_held
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    deleted.wait().await;
+    // The purge committed, but the builder has no confirmation yet.
+    assert_eq!(r.inbox_counts().await.0, 1);
+    deleted.wait().await;
     recovery_passes(&lane).await;
     stop.send(true).unwrap();
     svc.await.unwrap().unwrap();

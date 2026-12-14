@@ -34,7 +34,7 @@ const MAX_LEASE_REFRESH: Duration = Duration::from_secs(60);
 
 /// A transfer owns the lease only after both epoch reads succeed. On a
 /// mismatch or a read error, give up this generation before returning.
-pub(super) async fn verified_transfer(
+async fn verified_transfer(
     lease: Lease,
     verify: impl Future<Output = Result<()>>,
 ) -> Result<Lease> {
