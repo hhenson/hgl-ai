@@ -186,8 +186,6 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             "{script}"
         );
         assert!(script.contains(r#"*'"25"'*|*'"25.'*)"#), "{script}");
-        #[cfg(feature = "integration-tests")]
-        assert_jdk_25_version_check(script);
     }
     assert!(probe.contains("python3 -m unittest discover -s tools/integration -p 'test_*.py'"));
 
@@ -204,6 +202,16 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             ".github/workflows/ci.yml",
         ]
     );
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn jetbrains_plugin_checks_the_jdk_banner() {
+    use hgl_ai_proto::build::Platform;
+    let r = Recipe::parse(include_str!("../../../recipes/hgl_jetbrains_plugin.toml")).unwrap();
+    for name in ["gradle", "verifier-integration"] {
+        assert_jdk_25_version_check(step_of(&r, name).run_for(Platform::Linux).unwrap());
+    }
 }
 
 #[cfg(feature = "integration-tests")]
@@ -615,24 +623,18 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         .find(|s| s.name == "macos-core-cases-sanitize")
         .unwrap();
     let cases_run = cases.run_for(Platform::Macos).unwrap();
-    assert!(cases_run.contains("cargo build --locked"), "{cases_run}");
-    assert!(cases_run.contains("--bin hgl"), "{cases_run}");
+    assert!(
+        cases_run.contains(
+            r#"cargo build --locked --config "profile.dev.package.'*'.opt-level=3" --bin hgl"#
+        ),
+        "{cases_run}"
+    );
     assert!(
         cases_run.contains(r#"check-core "${CARGO_TARGET_DIR:-target}/debug/hgl" spec/hgl_core"#),
         "{cases_run}"
     );
     assert_eq!(cases.env.get("HGL_CPP_FLAGS"), Some(&"".to_string()));
-    assert!(
-        cases_san
-            .needs()
-            .contains(&Need::Step("macos-core-cases".into())),
-        "the sanitized core cases reuse the hgl binary macos-core-cases built"
-    );
-    let san_run = cases_san.run_for(Platform::Macos).unwrap();
-    assert!(
-        !san_run.contains("cargo build"),
-        "the job does not rebuild hgl: {san_run}"
-    );
+    assert_eq!(cases_san.run_for(Platform::Macos).unwrap(), cases_run);
     assert_eq!(
         cases_san.env.get("HGL_CPP_FLAGS"),
         Some(&sanitize_flags.to_string())
@@ -1819,7 +1821,7 @@ fn hgl_core_conformance_execution_selection() {
 
 #[test]
 fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
-    use hgl_ai_proto::build::Platform;
+    use hgl_ai_proto::build::{Platform, Trigger};
     let recipe = Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
     let group = |name| {
         step_of(&recipe, name)
@@ -1828,11 +1830,43 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             .unwrap_or("default")
     };
     for platform in [Platform::Linux, Platform::Macos] {
-        for step in recipe.plan(platform, None).unwrap() {
+        assert_ne!(group("test-schedule"), group("test"));
+        assert_eq!(group("test-schedule"), group("git-fixtures-integration"));
+        assert_eq!(group("release-profile-override-integration"), "checks");
+        let plan = recipe.plan(platform, None).unwrap();
+        let pr = Trigger::PullRequest {
+            base: None,
+            full: true,
+        };
+        for (trigger, expected) in [
+            (pr, false),
+            (Trigger::Full, false),
+            (Trigger::Nightly, true),
+            (Trigger::ReleaseTag, true),
+        ] {
+            assert_eq!(
+                plan.iter()
+                    .any(|s| s.name == "test-schedule" && s.trigger_skip(&trigger).is_none()),
+                expected,
+                "test-schedule on {platform} for {trigger:?}"
+            );
+        }
+        assert!(
+            plan.iter()
+                .take_while(|s| s.parallel_safe)
+                .any(|s| s.name == "test-schedule")
+        );
+        assert!(
+            step_of(&recipe, "test-schedule")
+                .run_for(platform)
+                .unwrap()
+                .contains("hgl-ai-ci -- test-schedule")
+        );
+        for step in plan {
             let run = step.run_for(platform).unwrap();
             if run.contains("-p hgl-ai-ci")
                 && !run.contains("-- image context")
-                && step.name != "test"
+                && !matches!(step.name.as_str(), "test" | "test-schedule")
             {
                 assert_eq!(group(&step.name), "checks", "{}", step.name);
             }
@@ -1875,11 +1909,13 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
 /// hgl-ai#1698 (r25): a shared Rust input selects the workspace `test` step, which asks
 /// for its changed paths, so a change to it alone never skips the suite; the runner then
 /// widens to the full suite. Lint and format follow the toolchain too.
-#[test]
-fn hgl_ai_shared_rust_inputs_select_the_test_step() {
+fn check_shared_rust_inputs() {
     use hgl_ai_proto::build::Platform;
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-ai.toml");
-    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let mut r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    // Limit the Git comparison to the steps under test.
+    let steps = ["test", "clippy", "fmt"];
+    r.steps.retain(|s| steps.contains(&s.name.as_str()));
     let test = r.steps.iter().find(|s| s.name == "test").unwrap();
     assert_eq!(
         test.env.get("HGL_AI_TEST_SELECT").map(String::as_str),
@@ -1893,10 +1929,12 @@ fn hgl_ai_shared_rust_inputs_select_the_test_step() {
         "crates/bus/Cargo.toml",
         ".cargo/config.toml",
         "crates/config/build.rs",
+        "crates/build/tests/recipes.rs",
+        "recipes/hgl-ai.toml",
     ] {
         for platform in [Platform::Linux, Platform::Macos] {
             let picked = selected(&r, platform, &[shared]);
-            for step in ["test", "clippy", "fmt"] {
+            for step in steps {
                 assert!(
                     picked.iter().any(|s| s == step),
                     "{shared} on {platform}: {step} not in {picked:?}"
@@ -1904,6 +1942,33 @@ fn hgl_ai_shared_rust_inputs_select_the_test_step() {
             }
         }
     }
+}
+
+#[cfg(not(feature = "integration-tests"))]
+#[test]
+fn shared_rust_inputs_select_the_test_step_scripted() {
+    check_shared_rust_inputs();
+}
+
+// Only the feature-enabled version of selected() checks each decision with Git.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn hgl_ai_shared_rust_inputs_select_the_test_step() {
+    check_shared_rust_inputs();
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn hgl_ai_shared_rust_inputs_select_the_test_step_with_git_exclusions() {
+    use hgl_ai_proto::build::Platform;
+    let mut r = Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
+    r.steps.retain(|s| s.name == "test");
+    // The planner excludes both a named input and an inert path from the
+    // unnamed-file fallback. Only the input matches the step itself.
+    r.inert = Some(vec!["docs/guide.md".into()]);
+    assert_eq!(selected(&r, Platform::Linux, &["Cargo.lock"]), ["test"]);
+    assert!(selected(&r, Platform::Linux, &["docs/guide.md"]).is_empty());
+    assert_eq!(selected(&r, Platform::Linux, &["unknown"]), ["test"]);
 }
 
 /// hgl-ai#1449 (owner ruling on hgl-ai#1444): hgl-ai's own farm code is Rust, so no
@@ -2361,8 +2426,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        72,
-        "72 Linux steps in recipes/hgl-ai.toml"
+        73,
+        "73 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -2375,7 +2440,7 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     assert_eq!(
         pr_applicable.len(),
         71,
-        "71 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        "71 applicable Linux steps for PR builds (excluding musl and test-schedule)"
     );
     for name in [
         "release-back-credentials",
@@ -2497,11 +2562,9 @@ fn release_toolchain() -> String {
 }
 
 /// hgl-ai#1555: hgl-compiler and hgl_core steps can overlap on native lanes.
-/// The compiler workspace test keeps the default group. A step
-/// that names another's build-directory path needs the first step naming
-/// it, a step that runs another's `debug/hgl` needs exactly that producer in
-/// its group, and the plain and sanitized SDK runs keep separate native
-/// caches.
+/// The compiler workspace test keeps the default group. A step that names
+/// another's build-directory path needs its producer. Each Core check builds
+/// its own hgl so it can start independently (#2191).
 #[test]
 fn hgl_compiler_and_core_steps_can_overlap() {
     use hgl_ai_build::recipe::Need;
@@ -2520,7 +2583,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("sdk-sanitize", Some("sdk-sanitize")),
         ("build-tool-test", Some("core")),
         ("core-cases", Some("core")),
-        ("core-doc-examples", Some("core")),
+        ("core-doc-examples", Some("core-docs")),
         ("macos-runtime-plain", Some("cpp-plain")),
         ("macos-runtime-plain-test", Some("cpp-plain")),
         ("macos-runtime-sanitize", Some("cpp-sanitize")),
@@ -2529,7 +2592,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("macos-sdk-full", Some("sdk")),
         ("macos-core-cases", Some("core")),
         ("macos-sdk-sanitize", Some("sdk-sanitize")),
-        ("macos-core-cases-sanitize", Some("core")),
+        ("macos-core-cases-sanitize", Some("core-sanitize")),
     ];
     let core_groups = [
         "rule-heads",
@@ -2543,18 +2606,9 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         "core-run-output",
     ]
     .map(|n| (n, Some(n)));
-    // (reader, the step whose `${CARGO_TARGET_DIR:-target}/debug/hgl` it runs)
-    let compiler_producers = [
-        ("core-doc-examples", "core-cases"),
-        ("macos-core-cases-sanitize", "macos-core-cases"),
-    ];
-    for (file, groups, producers) in [
-        (
-            "hgl-compiler.toml",
-            &compiler_groups[..],
-            &compiler_producers[..],
-        ),
-        ("hgl_core.toml", &core_groups[..], &[][..]),
+    for (file, groups) in [
+        ("hgl-compiler.toml", &compiler_groups[..]),
+        ("hgl_core.toml", &core_groups[..]),
     ] {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../recipes")
@@ -2577,41 +2631,19 @@ fn hgl_compiler_and_core_steps_can_overlap() {
                 })
                 .collect()
         };
-        for &(reader, producer) in producers {
-            let (reader, producer) = (step_of(&r, reader), step_of(&r, producer));
-            assert!(
-                step_needs(reader).contains(&producer.name),
-                "{file} {}: needs {}",
-                reader.name,
-                producer.name
-            );
-            assert_eq!(
-                reader.cargo_group, producer.cargo_group,
-                "{file} {}: shares {}'s Cargo target",
-                reader.name, producer.name
-            );
+        for s in &r.steps {
+            for platform in [Platform::Linux, Platform::Macos] {
+                if let Some(run) = s.run_for(platform)
+                    && let Some((before, _)) = run.split_once("/debug/hgl\"")
+                {
+                    assert!(
+                        before.contains("cargo build --locked") && before.contains("--bin hgl"),
+                        "{file} {} must build its own hgl before running it",
+                        s.name
+                    );
+                }
+            }
         }
-        // Every step that runs a debug/hgl it does not build is a recorded reader.
-        let readers: Vec<&str> = r
-            .steps
-            .iter()
-            .filter(|s| {
-                [Platform::Linux, Platform::Macos].iter().any(|&p| {
-                    s.run_for(p).is_some_and(|run| {
-                        run.contains("/debug/hgl\"") && !run.contains("cargo build")
-                    })
-                })
-            })
-            .map(|s| s.name.as_str())
-            .collect();
-        assert_eq!(
-            readers,
-            producers
-                .iter()
-                .map(|(reader, _)| *reader)
-                .collect::<Vec<_>>(),
-            "{file}: debug/hgl readers"
-        );
         let linux = r.plan(Platform::Linux, None).unwrap();
         let paths = |s: &hgl_ai_build::Step| {
             let run = s.run_for(Platform::Linux).unwrap();
@@ -2654,6 +2686,26 @@ fn hgl_compiler_and_core_steps_can_overlap() {
             .cloned()
     };
     assert_ne!(cache("sdk-plain"), cache("sdk-sanitize"));
+    assert_ne!(cache("core-doc-examples"), cache("core-cases"));
+    let docs = step_of(&r, "core-doc-examples");
+    assert!(docs.needs().contains(&Need::Tool("g++-15".into())));
+    assert!(
+        docs.run_for(Platform::Linux)
+            .unwrap()
+            .contains(r#""${CARGO_TARGET_DIR:-target}/debug/hgl" test spec/hgl_core/hgl --target"#)
+    );
+    for name in [
+        "core-doc-examples",
+        "macos-core-cases",
+        "macos-sdk-sanitize",
+        "macos-core-cases-sanitize",
+    ] {
+        let step = step_of(&r, name);
+        assert!(
+            !step.needs().iter().any(|n| matches!(n, Need::Step(_))),
+            "{name} must be ready for admission at gate start"
+        );
+    }
     let mac = r.plan(Platform::Macos, None).unwrap();
     for s in mac {
         assert!(s.parallel_safe, "{}", s.name);

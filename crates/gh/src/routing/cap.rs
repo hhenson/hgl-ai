@@ -61,20 +61,22 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
     // ROLE-26: capacity frees only on an eligible clean review at the current head.
     let current;
     let f = if f.carry.as_ref().is_ok_and(Option::is_none)
+        && f.review_chain.as_ref().is_ok_and(Option::is_none)
         && f.same_patch.as_ref().is_ok_and(Option::is_none)
     {
         f
     } else {
         current = Facts {
             carry: Ok(None),
+            review_chain: Ok(None),
             same_patch: Ok(None),
             ..f.clone()
         };
         &current
     };
-    let lines = check::judge(f, shared);
+    let (lines, clean) = check::reviewed_decision(f, shared);
     let head = f.head().unwrap_or_default();
-    let reason = if let Some(why) = mutable_failure(f, shared, &lines) {
+    let reason = if let Some(why) = mutable_failure(f, &lines) {
         why
     } else if f
         .evidence
@@ -83,7 +85,7 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
         .any(|h| h.as_deref().is_none_or(|h| h.eq_ignore_ascii_case(head)))
     {
         "receipt not read"
-    } else if lines[1].status != Status::Holds {
+    } else if clean.is_none() {
         "no eligible clean review"
     } else if lines[5].status == Status::Fails {
         "conflict"
@@ -111,7 +113,7 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
     (true, format!("{reason} at {head}"))
 }
 
-fn mutable_failure(f: &Facts, shared: &Shared, lines: &[check::Line]) -> Option<&'static str> {
+fn mutable_failure(f: &Facts, lines: &[check::Line]) -> Option<&'static str> {
     let head = f.head().unwrap_or_default();
     Some(
         if lines[0].status != Status::Holds || check_head(head).is_err() {
@@ -123,13 +125,13 @@ fn mutable_failure(f: &Facts, shared: &Shared, lines: &[check::Line]) -> Option<
         } else if lines[4].status == Status::Fails {
             "gate failed"
         } else if f.verdicts.is_err()
+            || f.comparison.is_err()
             || f.rest.predecessor.is_err()
             || matches!(
                 &f.rest.tier,
                 Some(Err(_) | Ok(crate::tier::LandingTier::Moved))
             )
-            || (f.rest.checks.is_err()
-                && (!shared.hosted.advisory || matches!(f.verdicts, Ok(check::Verdicts::Skipped))))
+            || f.rest.checks.is_err()
         {
             "record not read"
         } else {
@@ -774,7 +776,7 @@ async fn refresh_inventory<F: Forge>(
             if facts.authors.as_ref().ok() != Some(&release.authors) {
                 Some("authors changed or unread")
             } else {
-                let failure = mutable_failure(&facts, &shared, &check::judge(&facts, &shared));
+                let failure = mutable_failure(&facts, &check::judge(&facts, &shared));
                 if failure.is_none()
                     && let Ok(pull) = facts.pull
                 {

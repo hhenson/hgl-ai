@@ -20,9 +20,9 @@ use super::queue::{self, LandAsk};
 use crate::builds::{LandingTrees, Requests, VerdictState};
 use crate::forge::{ChangedPath, CheckRun, Forge, LandPull};
 use crate::gate::signoff::{self, SignoffNeed};
-use crate::gate::{carry, owner_questions, stack};
+use crate::gate::{RECEIPT_CARRY_REPO, carry, generated, owner_questions, policy, stack};
+use crate::land::history::{self, Prediction};
 use crate::tier::{self, LandingTier};
-use crate::train::history::{self, Prediction};
 use crate::{Error, Result, Settings};
 
 /// The prerequisites, in the order of hgl-ai#1761.
@@ -395,7 +395,7 @@ pub struct Threads {
     pub other: u64,
     pub bot_at_head: u64,
     pub bot_at_parent: u64,
-    pub bot_on_patch: u64,
+    pub bot_on_chain: u64,
 }
 
 /// The rest of the landing gate at the head on `main` ([`crate::gate::decide`]), besides
@@ -408,6 +408,16 @@ pub struct Rest {
     pub predecessor: Read<Option<u64>>,
     /// The hosted checks at the head.
     pub checks: Read<Vec<CheckRun>>,
+}
+
+impl Rest {
+    fn needs_receipt(&self, configured: bool) -> bool {
+        policy::needs_receipt(
+            configured,
+            false,
+            self.tier.as_ref().and_then(|v| v.as_ref().ok()).copied(),
+        )
+    }
 }
 
 impl Default for Rest {
@@ -423,6 +433,8 @@ impl Default for Rest {
 /// The hosted check rules of `[github.gate.<repo>]`, as the gate applies them.
 #[derive(Debug, Clone, Default)]
 pub struct Hosted {
+    /// Configured platforms, including any absent from the evidence.
+    pub verdicts: Vec<String>,
     /// `hosted = "advisory"` with local verdicts required: hosted checks hold nothing.
     pub advisory: bool,
     pub required: Vec<String>,
@@ -434,12 +446,32 @@ pub struct Hosted {
 impl Hosted {
     pub fn of(rules: &crate::GateRules) -> Hosted {
         Hosted {
+            verdicts: rules.verdicts.clone(),
             advisory: rules.hosted_advisory_after_builds(),
             required: rules.required_checks.clone(),
             relax_paths: rules.relax_paths.clone(),
             relax_required: rules.relax_required.clone(),
             relax_optional: rules.relax_optional.clone(),
         }
+    }
+}
+
+/// A review can travel farther than a sign-off. Only the review walk
+/// accepts a chain of main merges or a checked regeneration.
+#[derive(Debug, Clone)]
+pub(crate) struct ReviewChain {
+    head: String,
+    main: String,
+    ancestors: Vec<String>,
+    generated: Option<(Vec<String>, Read<generated::Proof>)>,
+}
+
+impl ReviewChain {
+    fn passed(&self) -> bool {
+        matches!(
+            self.generated,
+            None | Some((_, Ok(generated::Proof::Passed(_))))
+        )
     }
 }
 
@@ -454,11 +486,14 @@ pub struct Facts {
     pub main: Read<String>,
     /// The files the head changes against its merge base with `main`.
     pub changes: Read<Vec<ChangedPath>>,
+    /// The forge comparison for path exceptions, empty when incomplete.
+    pub comparison: Read<Vec<ChangedPath>>,
     pub merges: Read<Merge>,
     pub authors: Read<Vec<Family>>,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
+    pub(crate) review_chain: Read<Option<ReviewChain>>,
     /// A review-only proof, judged together with the landing verdicts.
     pub same_patch: Read<Option<carry::SamePatch>>,
     /// The review bases of delta receipts that are on `main`.
@@ -493,6 +528,7 @@ impl Facts {
 pub struct Shared {
     pub owner: String,
     pub controller: Seat,
+    pub receipt: bool,
     pub owner_bar: bool,
     pub batch_landing: bool,
     pub signoff_paths: Vec<String>,
@@ -596,6 +632,27 @@ fn pull_line(f: &Facts) -> Line {
     }
 }
 
+fn review_evidence<'a>(
+    evidence: &'a Evidence,
+    excluded: &BTreeSet<Family>,
+    bases: &BTreeSet<String>,
+) -> policy::Reviews<'a> {
+    let mut reviews = policy::Reviews::default();
+    for (index, r) in evidence.reviews.iter().enumerate() {
+        let eligible = policy::independent(r.family, excluded)
+            && r.review_base
+                .as_ref()
+                .is_none_or(|base| bases.contains(base));
+        let verdict = if r.clean {
+            Verdict::Clean
+        } else {
+            Verdict::Findings
+        };
+        reviews.record(&r.head, r.seq, index, verdict, eligible);
+    }
+    reviews
+}
+
 /// The latest independent clean receipt whose delta base has landed.
 pub(crate) fn clean_at<'a>(
     evidence: &'a Evidence,
@@ -603,28 +660,48 @@ pub(crate) fn clean_at<'a>(
     excluded: &BTreeSet<Family>,
     bases_on_main: &BTreeSet<String>,
 ) -> Option<&'a Review> {
-    evidence
-        .reviews
-        .iter()
-        .filter(|r| r.head == head && r.clean && !excluded.contains(&r.family))
-        .filter(|r| {
-            r.review_base
-                .as_ref()
-                .is_none_or(|b| bases_on_main.contains(b))
-        })
-        .max_by_key(|r| r.seq)
+    let reviews = review_evidence(evidence, excluded, bases_on_main);
+    Some(&evidence.reviews[reviews.at(head).clean()?])
+}
+
+fn snapshot<'a>(
+    f: &'a Facts,
+    head: &'a str,
+    rules: &'a Hosted,
+    excluded: &BTreeSet<Family>,
+) -> policy::Snapshot<'a> {
+    policy::Snapshot {
+        repo: &f.repo,
+        pr: f.pr,
+        head,
+        main: f.main.as_deref().ok(),
+        reviews: review_evidence(&f.evidence, excluded, &f.bases_on_main),
+        required: &rules.verdicts,
+        states: match &f.verdicts {
+            Ok(Verdicts::States(states)) => Some(states),
+            _ => None,
+        },
+        skipped: matches!(f.verdicts, Ok(Verdicts::Skipped)),
+        comparison: f.comparison.as_deref().unwrap_or_default(),
+        checks: f.rest.checks.as_deref().ok(),
+    }
 }
 
 /// Item 2 and the clean receipt it found.
-fn receipt_line<'a>(f: &'a Facts, head: &str, signers: &[&Signed]) -> (Line, Option<&'a Review>) {
-    let authors = match &f.authors {
+fn receipt_line<'a>(
+    f: &'a Facts,
+    snapshot: &policy::Snapshot<'_>,
+    excluded: &BTreeSet<Family>,
+) -> (Line, Option<&'a Review>) {
+    let head = snapshot.head;
+    match &f.authors {
         Ok(a) if a.is_empty() => {
             return (
                 Line::new(2, Status::Missing, "no author family known"),
                 None,
             );
         }
-        Ok(a) => a,
+        Ok(_) => {}
         Err(e) => {
             return (
                 Line::new(2, Status::Missing, format!("author families not read: {e}")),
@@ -632,49 +709,52 @@ fn receipt_line<'a>(f: &'a Facts, head: &str, signers: &[&Signed]) -> (Line, Opt
             );
         }
     };
-    let mut excluded: BTreeSet<Family> = authors.iter().copied().collect();
-    excluded.extend(signers.iter().map(|s| s.family));
-    let clean = |at: &str| clean_at(&f.evidence, at, &excluded, &f.bases_on_main);
-    let ordinary = clean(head).or_else(|| {
-        let parent = &f.main_merge()?.parent;
-        let r = clean(parent)?;
-        // A receipt from the parent cannot answer findings on the new head.
-        if f.evidence
+    let clean = |at: &str| {
+        snapshot
             .reviews
+            .at(at)
+            .clean()
+            .map(|i| &f.evidence.reviews[i])
+    };
+    let chain = f
+        .review_chain
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .filter(|c| c.head == head && Some(c.main.as_str()) == snapshot.main);
+    let patch = f.same_patch.as_ref().ok().and_then(Option::as_ref);
+    let carried = || {
+        if !snapshot.reviews.can_carry(head) {
+            return None;
+        }
+        let (ancestors, source) = if let Some(chain) = chain.filter(|c| c.passed()) {
+            let from = chain.ancestors.last()?;
+            let source = match &chain.generated {
+                Some((files, _)) => format!(
+                    "carried from {from} over generated files {}; ",
+                    files.join(",")
+                ),
+                None => format!("carried from {from} over verified merges of main; "),
+            };
+            (chain.ancestors.as_slice(), source)
+        } else if let Some(m) = f.main_merge().filter(|m| clean(&m.parent).is_some()) {
+            (std::slice::from_ref(&m.parent), provenance(&m.parent, head))
+        } else {
+            let proof = patch.filter(|p| snapshot.patch_passed(p))?;
+            (proof.ancestors.as_slice(), format!("{}; ", proof.line()))
+        };
+        let r = clean(ancestors.last()?)?;
+        // The gate's walk stops on review verdicts. An architect's
+        // objection belongs to the sign-off at that commit.
+        if ancestors
             .iter()
-            .any(|n| !n.clean && n.head == head)
-            || !open_findings(&f.evidence, parent, Some(r)).0.is_empty()
+            .any(|at| snapshot.reviews.at(at).verdict() == Some(Verdict::Findings))
         {
             return None;
         }
-        Some(r)
-    });
-    let patch = f.same_patch.as_ref().ok().and_then(Option::as_ref);
-    let receipt = ordinary.or_else(|| {
-        let proof = patch?;
-        let Verdicts::States(states) = f.verdicts.as_ref().ok()? else {
-            return None;
-        };
-        if !proof.passed(head, f.main.as_deref().ok()?, states) {
-            return None;
-        }
-        let r = clean(proof.reviewed())?;
-        for at in std::iter::once(head).chain(proof.ancestors.iter().map(String::as_str)) {
-            if !open_findings(&f.evidence, at, (at == r.head).then_some(r))
-                .0
-                .is_empty()
-            {
-                return None;
-            }
-        }
-        Some(r)
-    });
-    if let Some(r) = receipt {
-        let source = if ordinary.is_none() {
-            format!("{}; ", patch.expect("selected patch proof").line())
-        } else {
-            provenance(&r.head, head)
-        };
+        Some((r, source))
+    };
+    if let Some((r, source)) = clean(head).map(|r| (r, String::new())).or_else(carried) {
         let line = Line::new(
             2,
             Status::Holds,
@@ -710,6 +790,19 @@ fn receipt_line<'a>(f: &'a Facts, head: &str, signers: &[&Signed]) -> (Line, Opt
             "no clean receipt at the head from a family other than {}",
             names(excluded.iter().copied())
         )
+    };
+    let record = match &f.review_chain {
+        Err(e) => format!("{record}; review carry not verified: {e}"),
+        Ok(Some(c)) => match &c.generated {
+            Some((
+                _,
+                Err(why) | Ok(generated::Proof::Refused(why) | generated::Proof::Waiting(why)),
+            )) => {
+                format!("{record}; generated files: {why}")
+            }
+            _ => record,
+        },
+        _ => record,
     };
     let record = match &f.same_patch {
         Err(e) => format!("{record}; same patch not verified: {e}"),
@@ -778,12 +871,20 @@ fn signoff_line(
     }
 }
 
-fn open_findings(ev: &Evidence, head: &str, clean: Option<&Review>) -> (Vec<String>, usize) {
-    let after_clean = |seq: u64| clean.is_none_or(|c| seq > c.seq);
+fn open_findings(
+    ev: &Evidence,
+    head: &str,
+    review: policy::Review,
+    needs_receipt: bool,
+) -> (Vec<String>, usize) {
     let mut open = Vec::new();
     let mut answered = 0;
-    for r in ev.reviews.iter().filter(|r| r.head == head && !r.clean) {
-        if after_clean(r.seq) {
+    for r in ev
+        .reviews
+        .iter()
+        .filter(|r| needs_receipt && r.head == head && !r.clean)
+    {
+        if review.open(r.seq) {
             open.push(format!("{} seq {}", r.reviewer, r.seq));
         } else {
             answered += 1;
@@ -795,7 +896,7 @@ fn open_findings(ev: &Evidence, head: &str, clean: Option<&Review>) -> (Vec<Stri
             .signoffs
             .iter()
             .any(|s| s.head == head && s.seat == o.seat && s.seq > o.seq);
-        if after_clean(o.seq) && !withdrawn {
+        if review.open(o.seq) && !withdrawn {
             open.push(format!("{} seq {}", o.seat, o.seq));
         } else {
             answered += 1;
@@ -804,28 +905,32 @@ fn open_findings(ev: &Evidence, head: &str, clean: Option<&Review>) -> (Vec<Stri
     (open, answered)
 }
 
-fn findings_line(f: &Facts, head: &str, clean: Option<&Review>, signed: Option<&Signed>) -> Line {
-    let (open, answered) = open_findings(&f.evidence, head, clean.filter(|r| r.head == head));
+fn findings_line(
+    f: &Facts,
+    snapshot: &policy::Snapshot<'_>,
+    clean: Option<&Review>,
+    signed: Option<&Signed>,
+    needs_receipt: bool,
+) -> Line {
+    let head = snapshot.head;
+    let review = if clean.is_some_and(|c| c.head == head) {
+        snapshot.at_head()
+    } else {
+        policy::Review::default()
+    };
+    let (open, answered) = open_findings(&f.evidence, head, review, needs_receipt);
     let carried = clean.is_some_and(|r| r.head != head) || signed.is_some_and(|s| s.head != head);
     // The forge's review threads, as the gate counts them (ROLE-11).
     let mut fails = Vec::new();
     let mut unread = None;
     match &f.threads {
         Err(e) => unread = Some(format!("review threads not read: {e}")),
-        Ok(t)
-            if t.bot_on_patch > 0
-                && clean.is_some_and(|r| {
-                    r.head != head
-                        && f.same_patch
-                            .as_ref()
-                            .is_ok_and(|p| p.as_ref().is_some_and(|p| p.reviewed() == r.head))
-                }) =>
-        {
-            fails.push(format!(
-                "unresolved bot P0/P1 threads on same-patch chain: {}",
-                t.bot_on_patch
-            ))
-        }
+        // The gate checks the candidate's threads before waiting for its build.
+        Ok(t) if t.bot_on_chain > 0 && needs_receipt && snapshot.reviews.can_carry(head) => fails
+            .push(format!(
+                "unresolved bot P0/P1 threads on review chain: {}",
+                t.bot_on_chain
+            )),
         Ok(t) if carried && t.bot_at_parent > 0 => fails.push(format!(
             "unresolved bot P0/P1 threads at carried commit: {}",
             t.bot_at_parent
@@ -891,9 +996,12 @@ impl Found {
     }
 }
 
-fn verdicts_found(f: &Facts, main: &str, out: &mut Found) {
+fn verdicts_found(f: &Facts, main: &str, snapshot: &policy::Snapshot<'_>, out: &mut Found) {
     let states = match &f.verdicts {
         Err(e) => return out.missing.push(format!("verdicts not read: {e}")),
+        Ok(Verdicts::NoneRequired) if !snapshot.required.is_empty() => {
+            return out.missing.push("no verdict read".into());
+        }
         Ok(Verdicts::NoneRequired) => {
             return out.held.push("no local build verdict is required".into());
         }
@@ -907,19 +1015,31 @@ fn verdicts_found(f: &Facts, main: &str, out: &mut Found) {
     if states.is_empty() {
         return out.missing.push("no verdict read".into());
     }
-    let mut passed = Vec::new();
-    for (name, state) in states {
-        match state {
-            VerdictState::Pass(v) => passed.push(format!("{name} pass {v}")),
-            VerdictState::Fail(v) => out.fails.push(format!("{name} fail {v}")),
-            VerdictState::Building(d) => out.missing.push(format!("{name} building: {d}")),
-            VerdictState::NotRun(d) => out.missing.push(format!("{name} not run: {d}")),
-            VerdictState::Missing(d) => out.missing.push(format!(
-                "{name} none for the head on main {main}{}",
-                d.as_ref().map(|d| format!(": {d}")).unwrap_or_default()
-            )),
-        }
+    let builds = snapshot.builds();
+    for name in builds.absent {
+        out.missing
+            .push(format!("{name} none for the head on main {main}"));
     }
+    for (name, detail) in builds.failed {
+        out.fails.push(format!("{name} fail {detail}"));
+    }
+    for (name, detail) in builds.not_run {
+        out.fails.push(format!("{name} not run: {detail}"));
+    }
+    for (name, detail) in builds.building {
+        out.missing.push(format!("{name} building: {detail}"));
+    }
+    for (name, detail) in builds.missing {
+        out.missing.push(format!(
+            "{name} none for the head on main {main}{}",
+            detail.map(|d| format!(": {d}")).unwrap_or_default()
+        ));
+    }
+    let passed = builds
+        .passes
+        .into_iter()
+        .map(|(name, v)| format!("{name} pass {v}"))
+        .collect::<Vec<_>>();
     out.held
         .push(format!("on main {main}: {}", passed.join("; ")));
 }
@@ -949,78 +1069,57 @@ fn tier_and_stack_found(f: &Facts, out: &mut Found) {
 }
 
 /// The hosted checks at the head, as [`crate::gate::decide`] judges them for a merge.
-fn checks_found(f: &Facts, rules: &Hosted, out: &mut Found) {
-    let skipped = matches!(f.verdicts, Ok(Verdicts::Skipped));
-    // The gate drops the local verdicts it skips, and hosted checks hold again.
-    if rules.advisory && !skipped {
-        return out
-            .held
-            .push("hosted checks advisory after the local verdicts".into());
-    }
+fn checks_found(f: &Facts, rules: &Hosted, snapshot: &policy::Snapshot<'_>, out: &mut Found) {
+    let result = snapshot.hosted(policy::CheckRules {
+        advisory: rules.advisory,
+        required: &rules.required,
+        relax_paths: &rules.relax_paths,
+        relax_required: &rules.relax_required,
+        relax_optional: &rules.relax_optional,
+    });
     let checks = match &f.rest.checks {
         Ok(c) => c,
         Err(e) => return out.missing.push(format!("hosted checks not read: {e}")),
     };
-    let failed: Vec<&str> = checks
-        .iter()
-        .filter(|c| c.failed())
-        .map(|c| c.name.as_str())
-        .collect();
+    if result.advisory {
+        return out
+            .held
+            .push("hosted checks advisory after the local verdicts".into());
+    }
+    let failed = result.failed;
     if !failed.is_empty() {
         out.fails
             .push(format!("hosted checks failed: {}", failed.join(",")));
     }
-    let mut required: Vec<&str> = rules.required.iter().map(String::as_str).collect();
-    if skipped {
-        required.extend(rules.relax_required.iter().map(String::as_str));
-    }
-    let absent: Vec<&str> = required
-        .into_iter()
-        .filter(|n| !checks.iter().any(|c| c.name == *n))
-        .collect();
+    let absent = result.absent;
     if !absent.is_empty() {
         out.missing
             .push(format!("required checks missing: {}", absent.join(",")));
     }
-    // Only relaxed paths changed and every `relax_required` check passed: the
-    // `relax_optional` checks are not waited for. An unread file list relaxes nothing.
-    let relaxed = !rules.relax_paths.is_empty()
-        && f.changes.as_ref().is_ok_and(|files| {
-            !files.is_empty()
-                && files
-                    .iter()
-                    .all(|c| rules.relax_paths.iter().any(|r| r.is_match(&c.path)))
-        })
-        && rules
-            .relax_required
-            .iter()
-            .all(|n| checks.iter().any(|c| c.name == *n && c.passed()));
-    let optional = |n: &str| relaxed && rules.relax_optional.iter().any(|r| r.is_match(n));
-    let open: Vec<&str> = checks
-        .iter()
-        .filter(|c| !c.passed() && !c.failed() && !optional(&c.name))
-        .map(|c| c.name.as_str())
-        .collect();
+    let open = result.open;
     if !open.is_empty() {
         out.missing
             .push(format!("checks not done: {}", open.join(",")));
     }
     out.held.push(format!(
         "hosted checks {}/{} passed",
-        checks.iter().filter(|c| c.passed()).count(),
+        result.passed,
         checks.len()
     ));
 }
 
-fn gate_line(f: &Facts, shared: &Shared) -> Line {
+fn gate_line(f: &Facts, shared: &Shared, snapshot: &policy::Snapshot<'_>) -> Line {
     let main = match &f.main {
         Ok(m) => m,
         Err(e) => return Line::new(5, Status::Missing, format!("main not read: {e}")),
     };
     let mut found = Found::default();
-    verdicts_found(f, main, &mut found);
+    if let Err(e) = &f.comparison {
+        found.missing.push(format!("path comparison not read: {e}"));
+    }
+    verdicts_found(f, main, snapshot, &mut found);
     tier_and_stack_found(f, &mut found);
-    checks_found(f, &shared.hosted, &mut found);
+    checks_found(f, &shared.hosted, snapshot, &mut found);
     found.line(5)
 }
 
@@ -1165,11 +1264,16 @@ fn ask_line(f: &Facts, head: &str, shared: &Shared) -> Line {
 
 /// Prerequisites 1 to 8 of one pull request.
 pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
-    decision(f, shared).0
+    decision(f, shared, f.rest.needs_receipt(shared.receipt)).0
+}
+
+/// Capacity and ahead admission require an eligible review even for exempt landings.
+pub(crate) fn reviewed_decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
+    decision(f, shared, true)
 }
 
 /// The sequence belongs to the receipt item 2 actually selected, including carry.
-fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
+fn decision(f: &Facts, shared: &Shared, needs_receipt: bool) -> (Vec<Line>, Option<u64>) {
     let first = pull_line(f);
     let Some(head) = f.head().map(str::to_owned) else {
         let mut lines = vec![first];
@@ -1185,7 +1289,22 @@ fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
         Vec::new()
     };
     let signed = signers.last().copied();
-    let (mut receipt, clean) = receipt_line(f, &head, &signers);
+    let mut excluded: BTreeSet<_> = f.authors.iter().flatten().copied().collect();
+    excluded.extend(signers.iter().map(|s| s.family));
+    let snapshot = snapshot(f, &head, &shared.hosted, &excluded);
+    let (mut receipt, clean) = if needs_receipt {
+        receipt_line(f, &snapshot, &excluded)
+    } else {
+        (
+            Line::new(2, Status::Holds, "review receipt not required"),
+            // An independent clean can still answer an architect's objection.
+            snapshot
+                .at_head()
+                .clean()
+                .filter(|_| f.authors.as_ref().is_ok_and(|a| !a.is_empty()))
+                .map(|i| &f.evidence.reviews[i]),
+        )
+    };
     // Report the latest GPT recommendation for manual review only. A later
     // finding or a clean receipt without a reason supersedes an earlier one.
     if receipt.status == Status::Missing
@@ -1212,8 +1331,8 @@ fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
             first,
             receipt,
             signoff_line(f, &head, &need, shared, signed),
-            findings_line(f, &head, clean, signed),
-            gate_line(f, shared),
+            findings_line(f, &snapshot, clean, signed, needs_receipt),
+            gate_line(f, shared, &snapshot),
             merges_line(f),
             holds_line(f, shared),
             ask_line(f, &head, shared),
@@ -1230,7 +1349,7 @@ fn ready_items(lines: &[Line], gate: bool) -> bool {
 }
 
 fn ahead_sequence(f: &Facts, shared: &Shared) -> Option<u64> {
-    let (lines, seq) = decision(f, shared);
+    let (lines, seq) = reviewed_decision(f, shared);
     seq.filter(|_| ready_items(&lines, false))
 }
 
@@ -1386,10 +1505,7 @@ pub(crate) async fn bases_on_main(
 }
 
 async fn ancestor(dir: &std::path::Path, base: &str, main: &str) -> bool {
-    check_head(base).is_ok()
-        && history::run(dir, &["merge-base", "--is-ancestor", base, main], None)
-            .await
-            .is_ok_and(|o| o.status.success())
+    check_head(base).is_ok() && history::is_ancestor(dir, base, main).await.unwrap_or(false)
 }
 
 /// Read the controller's notes (and the coordinator's) once, as the gate reads receipts.
@@ -1435,11 +1551,6 @@ fn gate_pr(p: &LandPull) -> crate::gate::Pr {
         draft: p.draft,
         ..Default::default()
     }
-}
-
-/// As [`crate::gate::decide`]: `hgl-ai` and release bumps carry a tier label.
-fn tiered(repo: &str, branch: &str) -> bool {
-    repo.eq_ignore_ascii_case(tier::LANDING_REPO) || branch.starts_with("release-bump/")
 }
 
 #[derive(Clone, Copy)]
@@ -1510,11 +1621,23 @@ impl<F: Forge> Gather<'_, F> {
                 BTreeSet::new(),
             ),
         };
+        let rest = if scope.include_gate() {
+            Box::pin(self.rest(pr, head.as_deref(), &pull)).await
+        } else {
+            Rest::default()
+        };
+        let exempt = matches!(scope, FactsScope::Land) && !rest.needs_receipt(self.rules.receipt);
+        let needs_cutoff = head.as_ref().is_some_and(|head| {
+            evidence.objections.iter().any(|o| o.head == *head)
+                && evidence.reviews.iter().any(|r| r.head == *head && r.clean)
+        });
         let authors = match &pull {
+            _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
             Ok(p) => {
                 match crate::authors::authors_or_branch_tasks(self.bus, repo, pr, &p.branch).await {
                     Ok(families) => Ok(families),
+                    Err(e) if exempt => Err(reason(&e)),
                     Err(Error::Invalid(e)) => Err(e),
                     Err(e) => return Err(e),
                 }
@@ -1524,10 +1647,12 @@ impl<F: Forge> Gather<'_, F> {
         let carry = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
                 if scope.include_carry()
-                    && (evidence.reviews.iter().any(|r| r.clean && r.head != head)
+                    && ((repo != RECEIPT_CARRY_REPO
+                        && evidence.reviews.iter().any(|r| r.clean && r.head != head))
                         || evidence.signoffs.iter().any(|s| s.typed && s.head != head)) =>
             {
-                Box::pin(carry::main_merge(
+                Box::pin(carry::landing_merge(
+                    self.forge,
                     dir,
                     repo,
                     head,
@@ -1544,78 +1669,118 @@ impl<F: Forge> Gather<'_, F> {
             .ok()
             .and_then(|m| m.as_ref())
             .map(|m| m.parent.as_str());
-        let same_patch = match (&self.git, &self.main, head.as_deref(), &authors) {
-            (Ok(dir), Ok(main), Some(head), Ok(authors))
-                if scope.include_carry()
-                    && self.rules.carry_same_patch
-                    && !self.rules.verdicts.is_empty()
-                    && !authors.is_empty()
-                    && evidence.reviews.iter().any(|r| r.clean && r.head != head) =>
-            {
-                let mut excluded: BTreeSet<_> = authors.iter().copied().collect();
-                if signoff::needed(
-                    self.rules.owner_bar,
-                    &self.rules.signoff_paths,
-                    changes.as_deref().map_err(String::as_str),
+        let mut excluded: BTreeSet<_> = authors.iter().flatten().copied().collect();
+        if signoff::needed(
+            self.rules.owner_bar,
+            &self.rules.signoff_paths,
+            changes.as_deref().map_err(String::as_str),
+        )
+        .required()
+        {
+            excluded.extend(
+                applicable_signers(
+                    &evidence,
+                    head.as_deref().unwrap_or_default(),
+                    carry.as_ref().ok().and_then(Option::as_ref),
                 )
-                .required()
-                {
-                    excluded.extend(
-                        applicable_signers(
-                            &evidence,
-                            head,
-                            carry.as_ref().ok().and_then(Option::as_ref),
-                        )
-                        .iter()
-                        .map(|s| s.family),
-                    );
-                }
-                let mut reviews: Vec<_> = evidence.reviews.iter().collect();
-                reviews.sort_by_key(|r| r.seq);
-                let candidates = carry::latest_verdicts(reviews.into_iter().filter_map(|r| {
-                    let at = r.head.as_str();
-                    if !r.clean {
-                        Some((at, Verdict::Findings))
-                    } else if !excluded.contains(&r.family)
-                        && r.review_base
-                            .as_ref()
-                            .is_none_or(|b| bases_on_main.contains(b))
-                    {
-                        Some((at, Verdict::Clean))
-                    } else {
-                        None
-                    }
-                }));
-                if parent.is_some_and(|p| candidates.get(p) == Some(&Verdict::Clean)) {
-                    Ok(None)
-                } else {
-                    Box::pin(carry::same_patch(
-                        dir,
-                        head,
-                        main,
-                        &self.rules.global_paths,
-                        &candidates,
-                    ))
-                    .await
-                }
+                .iter()
+                .map(|s| s.family),
+            );
+        }
+        let reviews = review_evidence(&evidence, &excluded, &bases_on_main);
+        let candidate = match (&self.git, &self.main, head.as_deref()) {
+            (Ok(dir), Ok(main), Some(head))
+                if scope.include_carry()
+                    && authors.as_ref().is_ok_and(|a| !a.is_empty())
+                    && reviews.can_carry(head)
+                    && !parent.is_some_and(|p| reviews.at(p).verdict() == Some(Verdict::Clean)) =>
+            {
+                Some((*dir, head, main.as_str()))
             }
-            _ => Ok(None),
+            _ => None,
         };
-        let patch = same_patch.as_ref().ok().and_then(Option::as_ref);
-        let threads = self.threads(pr, head.as_deref(), parent, patch).await;
-        let owner_question = Box::pin(self.owner_question(&pull)).await;
-        // The ahead queue skips item 5, but trial E needs landing-tree passes
-        // to establish the carried review in item 2.
-        let verdicts = if scope.include_gate() || patch.is_some() {
-            self.verdicts(pr, head.as_deref(), &changes).await
+        let declared = if candidate.is_some() {
+            generated::declared(Some(self.bus), repo).await
+        } else {
+            Vec::new()
+        };
+        let comparison = match (&self.main, head.as_deref()) {
+            (Ok(main), Some(head))
+                if scope.include_gate()
+                    && policy::needs_comparison(&self.rules, rest.checks.as_deref().ok()) =>
+            {
+                Box::pin(crate::gate::comparison(self.forge, repo, main, head))
+                    .await
+                    .map_err(|e| reason(&e))
+            }
+            // Ahead compares scratch commits. The shared path rule counts
+            // both changed names even if Git paired them as a rename.
+            _ if matches!(scope, FactsScope::Ahead)
+                && !self.rules.verdicts_skip_paths.is_empty() =>
+            {
+                changes.clone()
+            }
+            _ => Ok(Vec::new()),
+        };
+        // Ahead skips item 5 but also needs landing-tree builds for review proofs.
+        let try_patch = self.rules.carry_same_patch && !self.rules.verdicts.is_empty();
+        let verdicts = if scope.include_gate()
+            || (candidate.is_some() && (try_patch || !declared.is_empty()))
+        {
+            self.verdicts(pr, head.as_deref(), &comparison).await
         } else {
             Err("gate not requested".into())
         };
-        let rest = if scope.include_gate() {
-            Box::pin(self.rest(pr, head.as_deref(), &pull)).await
+        let (review_chain, same_patch) = if let Some((dir, head, main)) = candidate {
+            let candidates = reviews.verdicts();
+            let chain =
+                Box::pin(self.review_chain(dir, head, main, &candidates, &declared, &verdicts))
+                    .await;
+            let fallback = matches!(
+                &chain,
+                Ok(None)
+                    | Ok(Some(ReviewChain {
+                        generated: Some((_, Ok(generated::Proof::Refused(_)))),
+                        ..
+                    }))
+            );
+            let patch = if try_patch && fallback {
+                Box::pin(carry::same_patch(
+                    dir,
+                    head,
+                    main,
+                    &self.rules.global_paths,
+                    &candidates,
+                ))
+                .await
+            } else {
+                Ok(None)
+            };
+            (chain, patch)
         } else {
-            Rest::default()
+            (Ok(None), Ok(None))
         };
+        let ancestors = same_patch
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|p| &p.ancestors)
+            .or_else(|| {
+                review_chain
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map(|c| &c.ancestors)
+            });
+        let threads = self
+            .threads(
+                pr,
+                head.as_deref(),
+                parent,
+                ancestors.map(Vec::as_slice).unwrap_or_default(),
+            )
+            .await;
+        let owner_question = Box::pin(self.owner_question(&pull)).await;
         Ok(Facts {
             repo: repo.to_owned(),
             pr,
@@ -1623,10 +1788,12 @@ impl<F: Forge> Gather<'_, F> {
             pull,
             main: self.main.clone(),
             changes,
+            comparison,
             merges,
             authors,
             evidence,
             carry,
+            review_chain,
             same_patch,
             bases_on_main,
             verdicts,
@@ -1636,13 +1803,73 @@ impl<F: Forge> Gather<'_, F> {
         })
     }
 
+    async fn review_chain(
+        &self,
+        dir: &std::path::Path,
+        head: &str,
+        main: &str,
+        candidates: &BTreeMap<&str, Verdict>,
+        declared: &[hgl_ai_build_client::recipe::Generated],
+        verdicts: &Read<Verdicts>,
+    ) -> Read<Option<ReviewChain>> {
+        let globals = &self.rules.global_paths;
+        if self.repo == RECEIPT_CARRY_REPO
+            && let Some(chain) = carry::review_in(dir, head, main, candidates, globals, &[]).await?
+        {
+            return Ok(Some(ReviewChain {
+                head: head.into(),
+                main: main.into(),
+                ancestors: chain.ancestors,
+                generated: None,
+            }));
+        }
+        if declared.is_empty() {
+            return Ok(None);
+        }
+        let paths = generated::paths(declared);
+        let Some(g) = carry::review_in(dir, head, main, candidates, globals, &paths)
+            .await?
+            .and_then(|chain| chain.generated(declared))
+        else {
+            return Ok(None);
+        };
+        // The history is proven even if the build or its summary cannot be read.
+        // Item 4 still checks every ancestor for unresolved threads.
+        let proof = match verdicts {
+            Err(e) => Err(e.clone()),
+            Ok(v) => {
+                let states = match v {
+                    Verdicts::States(states) => states.as_slice(),
+                    _ => &[],
+                };
+                Box::pin(generated::verify(
+                    &g,
+                    &self.trees,
+                    Some(self.bus),
+                    self.repo,
+                    head,
+                    main,
+                    states,
+                ))
+                .await
+                .map_err(|e| reason(&e))
+            }
+        };
+        Ok(Some(ReviewChain {
+            head: head.into(),
+            main: main.into(),
+            ancestors: g.ancestors,
+            generated: Some((g.files, proof)),
+        }))
+    }
+
     /// The review threads that hold the head, as the gate counts them.
     async fn threads(
         &self,
         pr: u64,
         head: Option<&str>,
         parent: Option<&str>,
-        patch: Option<&carry::SamePatch>,
+        chain: &[String],
     ) -> Read<Threads> {
         let head = head.ok_or("no head")?;
         let list = self
@@ -1655,7 +1882,7 @@ impl<F: Forge> Gather<'_, F> {
             other: t.other,
             bot_at_head: t.bot_at(head),
             bot_at_parent: parent.map_or(0, |p| t.bot_at(p)),
-            bot_on_patch: patch.map_or(0, |p| p.ancestors.iter().map(|at| t.bot_at(at)).sum()),
+            bot_on_chain: chain.iter().map(|at| t.bot_at(at)).sum(),
         })
     }
 
@@ -1701,7 +1928,7 @@ impl<F: Forge> Gather<'_, F> {
                 .map_err(|e| reason(&e)),
         };
         let tier = match (pull, &at) {
-            (Ok(p), _) if !tiered(self.repo, &p.branch) => None,
+            (Ok(p), _) if !policy::tiered(self.repo, &p.branch) => None,
             (Err(e), _) | (_, Err(e)) => Some(Err(e.clone())),
             (Ok(p), Ok((main, _))) => Some(
                 Box::pin(tier::for_landing_with_forge(
@@ -1728,7 +1955,7 @@ impl<F: Forge> Gather<'_, F> {
         &self,
         pr: u64,
         head: Option<&str>,
-        changes: &Read<Vec<ChangedPath>>,
+        comparison: &Read<Vec<ChangedPath>>,
     ) -> Read<Verdicts> {
         if self.rules.verdicts.is_empty() {
             return Ok(Verdicts::NoneRequired);
@@ -1738,7 +1965,7 @@ impl<F: Forge> Gather<'_, F> {
             .as_deref()
             .map_err(|e| format!("main not read: {e}"))?;
         let head = head.ok_or("no head")?;
-        if let Ok(changes) = changes
+        if let Ok(changes) = comparison
             && crate::gate::every_path_matches(changes, &self.rules.verdicts_skip_paths)
         {
             return Ok(Verdicts::Skipped);
@@ -1807,6 +2034,7 @@ fn capacity_rules(s: &Settings, repo: &str, rules: &crate::GateRules) -> Shared 
     Shared {
         owner: s.owner.clone(),
         controller: s.controller.clone(),
+        receipt: rules.receipt,
         owner_bar: rules.owner_bar,
         batch_landing: s.batch_landing(repo),
         signoff_paths: rules.signoff_paths.clone(),
@@ -1930,6 +2158,7 @@ async fn shared_facts(
     Ok(Shared {
         owner: s.owner.clone(),
         controller: s.controller.clone(),
+        receipt: rules.receipt,
         owner_bar: rules.owner_bar,
         batch_landing: s.batch_landing(repo),
         signoff_paths: rules.signoff_paths.clone(),

@@ -367,11 +367,16 @@ struct Launched {
 
 pub(crate) trait TreeLocks: Sync {
     async fn registry_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()>;
+    async fn stop_tree_runs(&self, seat: &Seat, dir: &Path) -> Result<(), String>;
 }
 
 impl<B: BusApi> TreeLocks for Bridge<B> {
     async fn registry_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
         Bridge::registry_lock(self, key).await
+    }
+
+    async fn stop_tree_runs(&self, seat: &Seat, dir: &Path) -> Result<(), String> {
+        crate::cleanup::stop_tree_runs(self, seat, dir).await
     }
 }
 
@@ -522,7 +527,9 @@ async fn clear_review<B: hgl_ai_bus::Registry>(
     trees: &Arc<hgl_ai_tree::Trees>,
     seat: &Seat,
     task: &TaskKey,
+    dir: &Path,
 ) -> Result<(), String> {
+    host.stop_tree_runs(seat, dir).await?;
     let (trees, s, t) = (trees.clone(), seat.clone(), task.clone());
     match tokio::task::spawn_blocking(move || trees.remove(&s, &t, true)).await {
         Ok(Ok(Some(rm))) => {
@@ -572,7 +579,12 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
         let mut made = Vec::with_capacity(job.set_trees.len());
         for ((seq, task, create), dir) in job.set_trees.iter().zip(&dirs) {
             if dir.join(TASK_FILE).exists() {
-                clear_review(self.host, self.bus, self.trees, seat, task)
+                clear_review(self.host, self.bus, self.trees, seat, task, dir)
+                    .await
+                    .map_err(Outcome::PrepFailed)?;
+            } else if dir.exists() {
+                self.host
+                    .stop_tree_runs(seat, dir)
                     .await
                     .map_err(Outcome::PrepFailed)?;
             }
@@ -632,7 +644,12 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     && dir.join(TASK_FILE).exists()
                 {
                     // Each review starts from a fresh tree and session.
-                    clear_review(self.host, self.bus, self.trees, &name, task)
+                    clear_review(self.host, self.bus, self.trees, &name, task, &dir)
+                        .await
+                        .map_err(Outcome::PrepFailed)?;
+                } else if held.is_some() && job.create.is_some() && !dir.join(TASK_FILE).exists() {
+                    self.host
+                        .stop_tree_runs(&name, &dir)
                         .await
                         .map_err(Outcome::PrepFailed)?;
                 }
@@ -1636,7 +1653,11 @@ impl<B: CompletionBus, H: TreeLocks> Execution<'_, B, H> {
         } else {
             None
         };
-        if !run.reaped {
+        if run.reaped {
+            if let Err(error) = self.host.stop_tree_runs(&name, &dir).await {
+                tracing::warn!(seat = %name, %error, "reconciling turn builds");
+            }
+        } else {
             tracing::error!(seat = %name, "a process of the turn survived; the turn lock stays held by it");
         }
         drop(held);

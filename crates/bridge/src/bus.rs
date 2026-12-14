@@ -191,9 +191,9 @@ pub trait EventBus: Send + Sync {
 }
 
 pub trait NoteBus: StateRead + EventBus {
-    /// Dispatch uses this bridge's connection for the lease and publication.
+    /// This bridge's connection for operations that need JetStream directly.
     /// In-memory test buses have no hub.
-    fn assignment_hub(&self) -> Option<&hgl_ai_bus::Bus> {
+    fn jetstream_hub(&self) -> Option<&hgl_ai_bus::Bus> {
         None
     }
     fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
@@ -565,7 +565,7 @@ impl EventBus for hgl_ai_bus::Bus {
 }
 
 impl NoteBus for hgl_ai_bus::Bus {
-    fn assignment_hub(&self) -> Option<&hgl_ai_bus::Bus> {
+    fn jetstream_hub(&self) -> Option<&hgl_ai_bus::Bus> {
         Some(self)
     }
     async fn send(&self, note: &Note) -> Result<()> {

@@ -531,8 +531,21 @@ pub fn compare_files(v: &Value) -> Result<FileList> {
             .filter(|n| !n.is_empty())
             .ok_or_else(|| bad("a file with no filename"))?;
         files.push(name.to_string());
+        match f.get("previous_filename") {
+            Some(Value::String(old)) if !old.is_empty() => files.push(old.clone()),
+            None | Some(Value::Null)
+                if !matches!(
+                    f.get("status").and_then(Value::as_str),
+                    Some("renamed" | "copied")
+                ) => {}
+            _ => {
+                return Err(Error::IncompleteComparison(
+                    "comparison lacks a valid previous filename".into(),
+                ));
+            }
+        }
     }
-    let whole = files.len() < COMPARE_FILE_LIMIT;
+    let whole = list.len() < COMPARE_FILE_LIMIT;
     files.sort();
     files.dedup();
     Ok(FileList { files, whole })

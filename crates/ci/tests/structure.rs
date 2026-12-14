@@ -334,6 +334,28 @@ fn imported_recipe_handles_python_era_worktrees_and_missing_rust_manifests() {
 }
 
 #[test]
+fn imported_schedule_needs_a_verified_pre_adoption_base() {
+    let repo = Fixture::new();
+    repo.init();
+    let recipe = "recipes/hgl-ai.toml";
+    let old = "repo = 'demo'\n";
+    let module = "crates/ci/src/workspace/inventory/schedule.rs";
+    repo.write(recipe, old);
+    branch(&repo);
+    let run = |base| recipe_step(&repo, "test-schedule", base);
+    assert_output(run(None), 0, &["skipped:"]);
+    assert_output(run(Some("missing")), 1, &[]);
+    repo.write(recipe, RECIPE);
+    assert_output(run(None), 1, &["missing test-schedule"]);
+    repo.write(module, "");
+    repo.commit();
+    fs::remove_file(repo.root().join(module)).unwrap();
+    repo.write(recipe, old);
+    repo.commit();
+    assert_output(run(Some("HEAD~1")), 1, &["missing test-schedule"]);
+}
+
+#[test]
 fn structure_refuses_loss_of_both_migration_markers_after_a_rust_base() {
     let repo = Fixture::new();
     repo.init();

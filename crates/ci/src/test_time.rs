@@ -7,13 +7,12 @@ use anyhow::Result;
 
 use crate::{
     common::{
-        CountCheck, Counts, line_of, normalize_join, parent, preceding_line, prefix, read,
-        rust_files,
+        CountCheck, Counts, line_of, normalize_join, parent, preceding_line, prefix, read, tracked,
     },
     rust_source::{
         Span, cfg_predicate, cfg_spans_in, mask, matching_delimiter, module_decls, module_dir,
-        path_attr, predicate_args, production_files, retain_spans, rust_construct_end, skip_space,
-        split_predicates, strip_comments,
+        path_attr, predicate_args, production_files, production_files_from, retain_spans,
+        rust_construct_end, skip_space, split_predicates, strip_comments,
     },
 };
 
@@ -70,10 +69,10 @@ fn holds(expression: &str, test: bool, features: &[&str], os: &str) -> bool {
 }
 
 /// Whether some supported platform compiles the item only for its tests.
-fn compiled_under_test(expression: &str) -> bool {
+fn compiled_under_test(expression: &str, features: &[&str]) -> bool {
     PLATFORMS
         .iter()
-        .any(|os| holds(expression, true, &[], os) && !holds(expression, false, &[], os))
+        .any(|os| holds(expression, true, features, os) && !holds(expression, false, features, os))
 }
 
 /// Whether the predicate needs `test` or a test feature, whatever its other
@@ -210,7 +209,11 @@ fn test_binary(path: &str) -> bool {
 }
 
 pub(crate) fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
-    let base = if test_binary(path) {
+    modules(path, text, raw, test_binary(path))
+}
+
+fn modules(path: &str, text: &str, raw: &str, binary: bool) -> Vec<String> {
+    let base = if binary {
         parent(path)
     } else {
         module_dir(path)
@@ -239,8 +242,8 @@ pub(crate) fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
         } else {
             let name = &m[1];
             candidates.extend([
-                format!("{mod_base}/{name}.rs"),
-                format!("{mod_base}/{name}/mod.rs"),
+                normalize_join(&mod_base, &format!("{name}.rs")),
+                normalize_join(&mod_base, &format!("{name}/mod.rs")),
             ]);
         }
     }
@@ -251,34 +254,91 @@ fn unit_test_files(
     root: &Path,
     files: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, (String, String)>> {
-    let production = production_files(root, files, None)?;
-    let mut texts = BTreeMap::new();
-    let mut pending = Vec::new();
-    for path in files {
-        let raw = read(root, path)?;
+    let mut production: BTreeMap<String, Vec<Vec<&str>>> = BTreeMap::new();
+    let mut roots = BTreeSet::new();
+    let mut binaries = BTreeMap::<String, bool>::new();
+    let targets;
+    if root.join("Cargo.toml").is_file() {
+        targets = crate::select::unit_test_targets(root)?;
+        for package in &targets {
+            let flags: Vec<_> = package.features.iter().map(String::as_str).collect();
+            roots.extend(package.inline.iter().cloned());
+            for path in
+                production_files_from(root, files, None, package.inline.clone())?.into_keys()
+            {
+                production.entry(path).or_default().push(flags.clone());
+            }
+            for path in &package.binaries {
+                *binaries.entry(path.clone()).or_default() |= flags.contains(&"integration-tests");
+            }
+        }
+    } else {
+        // Source-only fixtures have no Cargo workspace.
+        for path in production_files(root, files, None)?.into_keys() {
+            production.insert(path, vec![vec![]]);
+        }
+        binaries.extend(
+            files
+                .iter()
+                .filter(|p| test_binary(p))
+                .map(|p| (p.clone(), false)),
+        );
+    }
+    let mut pending: Vec<_> = production
+        .iter()
+        .map(|(p, sets)| {
+            (
+                p.clone(),
+                sets.iter().any(|f| f.contains(&"integration-tests")),
+            )
+        })
+        .collect();
+    pending.extend(binaries.iter().map(|(p, &enabled)| (p.clone(), enabled)));
+    let mut reached = BTreeMap::new();
+    let mut enabled = BTreeSet::new();
+    while let Some((path, integration)) = pending.pop() {
+        // A shared module can be reached by two packages with different
+        // defaults. The enabled visit covers both, regardless of order.
+        if !files.contains(&path)
+            || (integration && !enabled.insert(path.clone()))
+            || (!integration && reached.contains_key(&path))
+        {
+            continue;
+        }
+        let raw = read(root, &path)?;
         let (text, code) = strip_comments(&raw);
-        let selected = if production.contains_key(path) {
-            retain_spans(&raw, cfg_spans_in(&code, &text, compiled_under_test))
+        let binary = binaries.contains_key(&path);
+        let selected = if let Some(sets) = production.get(&path)
+            && !binary
+        {
+            retain_spans(
+                &raw,
+                cfg_spans_in(&code, &text, |cfg| {
+                    compiled_under_test(cfg, &[])
+                        || sets.iter().any(|flags| compiled_under_test(cfg, flags))
+                }),
+            )
         } else {
             raw.clone()
         };
         // Spans from the original: selecting test code can blank an integration
         // attribute stacked above it.
-        let test = mask(&selected, &integration_spans(&code, &text));
-        if (production.contains_key(path) && !test.trim().is_empty()) || test_binary(path) {
-            pending.push(path.clone());
+        let mut test = if integration {
+            selected
+        } else {
+            mask(&selected, &integration_spans(&code, &text))
+        };
+        if !test.trim().is_empty() {
+            pending.extend(
+                modules(&path, &test, &raw, binary || roots.contains(&path))
+                    .into_iter()
+                    .map(|p| (p, integration)),
+            );
         }
-        texts.insert(path.clone(), (test, raw));
-    }
-    let mut reached = BTreeMap::new();
-    while let Some(path) = pending.pop() {
-        if let Some((mut test, raw)) = texts.remove(&path) {
-            pending.extend(test_modules(&path, &test, &raw));
-            if path == "crates/roles/src/tests.rs" {
-                test = without_watchdogs(&test);
-            }
-            reached.insert(path, (test, raw));
+        if path == "crates/roles/src/tests.rs" {
+            test = without_watchdogs(&test);
         }
+        reached.insert(path, (test, raw));
     }
     Ok(reached)
 }
@@ -299,7 +359,10 @@ fn instant_is_wall(offset: usize, full_text: &str, counted: &str) -> bool {
 
 fn scan(root: &Path) -> Result<Counts> {
     let mut found = Counts::new();
-    for (path, (text, full)) in unit_test_files(root, &rust_files(root)?)? {
+    for (path, (text, full)) in unit_test_files(root, &tracked(root, &["*.rs"])?)? {
+        if text.trim().is_empty() {
+            continue;
+        }
         let (_, code) = strip_comments(&text);
         let paused = paused_spans(&code);
         let sleep =

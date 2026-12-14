@@ -21,7 +21,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "**/*.rs", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
 # An iteration build gives the runner its changed paths; it runs the harnesses of the
 # changed packages and their dependents. A gate build always runs all (hgl-ai#1698).
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
@@ -31,6 +31,40 @@ memcap_gb = 40
 time = "40m"
 parser = "cargo"
 needs = ["tool:cargo"]
+
+[[step]]
+name = "test-schedule"
+on = ["nightly", "release"]
+# Start with the independent groups and warm the default group for the
+# fixture and release-profile commands. Skip only on a verified older base.
+run = """
+module=crates/ci/src/workspace/inventory/schedule.rs
+if [ -f "$module" ] && grep -Fq 'test-schedule' recipes/hgl-ai.toml; then
+  cargo run --locked -p hgl-ai-ci -- test-schedule
+else
+  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+    base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE") || exit 1
+  else
+    base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main) || exit 1
+  fi
+  prior=$(git show "$base:recipes/hgl-ai.toml") || exit 1
+  entry=$(git ls-tree "$base" -- "$module") || exit 1
+  if [ ! -f "$module" ] && [ -s recipes/hgl-ai.toml ] && ! grep -Fq 'test-schedule' recipes/hgl-ai.toml &&
+     [ -n "$prior" ] && [ -z "$entry" ] && ! printf '%s' "$prior" | grep -Fq 'test-schedule'; then
+    echo 'skipped: no schedule audit here or at the merge base'
+  else
+    echo 'missing test-schedule module or recipe entry' >&2
+    exit 1
+  fi
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "**/*.rs", "recipes/**", "ci/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml"]
+parallel_safe = true
+memcap_gb = 40
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
 
 [[step]]
 name = "clippy"
@@ -163,7 +197,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["crates/**", "ci/**", "recipes/**", "Cargo.*", ".cargo/**"]
+paths = ["crates/**", "**/*.rs", "ci/**", "recipes/**", "Cargo.*", ".cargo/**"]
 cargo_group = "checks"
 parallel_safe = true
 memcap_gb = 4
@@ -334,11 +368,13 @@ cargo test --locked -p hgl-ai-cap --features integration-tests --test cap -- \
 cargo test --locked -p hgl-ai-bridge --features integration-tests,test-util --lib -- holder::tests::dead_holders note_send::tests::assignment_finishes &&
 cargo test --locked -p hgl-ai-console --features integration-tests --test tls &&
 cargo test --locked -p hgl-ai-build --features integration-tests --lib -- \
+  driver::admission::tests::stalled_usage_ledger_does_not_block_supervising_a_running_step \
   orphan::tests::a_concurrent_run_update_wins \
   exec::ssh::tests::a_direct_connection exec::ssh::tests::a_stalled_artifact \
   exec::local::tests::a_cleanup_prunes exec::local::tests::confined_steps_drop &&
 cargo test --locked -p hgl-ai-build --features integration-tests --test remove &&
 cargo test --locked -p hgl-ai-build --features integration-tests --test recipes --test local -- \
+  hgl_ai_shared_rust_inputs_select_the_test_step jetbrains_plugin_checks_the_jdk_banner \
   unnamed_files_are_listed a_clone_whose_core a_plain_directory_inside a_recipe_is_not_run \
   a_step_reads_the_sources concurrent_checkouts_share every_configured_sdk local_merge_uses_builder &&
 cargo test --locked -p hgl-ai-install --features integration-tests --lib -- \

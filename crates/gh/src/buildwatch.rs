@@ -5,7 +5,6 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use chrono::Utc;
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{BuildStatus, NotRunCause, Summary, check_build_id, check_repo};
 use hgl_ai_proto::{Kind, Note, Seat, check_head};
@@ -14,9 +13,9 @@ use serde_json::Value;
 
 use crate::bot::{Comment, is_note_author, ready_mark};
 use crate::exec::{self, Gh};
+use crate::forge::parse_time;
 use crate::lock::{self, LandLock};
-use crate::table::{hold_active, parse_time};
-use crate::{Error, Result, Settings, invalid, state};
+use crate::{Error, Result, Settings, invalid};
 
 const KEY: &str = "buildwatch";
 const API_BYTES: usize = 8 << 20;
@@ -217,10 +216,7 @@ async fn scan(
         ),
         None => (Cursor::default(), 0),
     };
-    let hold = bus
-        .state_get(state::KEY_HOLD)
-        .await?
-        .is_some_and(|e| hold_active(&e.value, Utc::now()));
+    let hold = crate::guard::hold_now(bus).await?.is_some();
     let recovering = !cursor.pending.is_empty();
     if recovering {
         // A crash after the publish must not send again, even outside the

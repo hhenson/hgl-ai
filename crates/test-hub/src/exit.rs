@@ -1,6 +1,6 @@
 //! Exit notifications for scripted children and their descendants.
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 #[cfg(target_os = "linux")]
 fn exit_event(pid: u32) -> io::Result<OwnedFd> {
@@ -39,6 +39,13 @@ fn exit_event(pid: u32) -> io::Result<OwnedFd> {
 
 /// Register before releasing a child that may exit immediately.
 pub struct Exit(OwnedFd);
+
+// Let a test wait for output and early exit together, without reaping the child.
+impl AsFd for Exit {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 
 impl Exit {
     pub fn listen(pid: u32) -> io::Result<Self> {

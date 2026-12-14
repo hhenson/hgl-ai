@@ -365,3 +365,115 @@ mod tests {
         ],
     );
 }
+
+#[test]
+fn schedule_lists_package_dependencies_and_credits_explicit_ignores() {
+    let repo = Fixture::new();
+    repo.write(
+        "Cargo.toml",
+        r#"
+[workspace]
+members = ["helper"]
+resolver = "3"
+[package]
+name = "hgl-ai-config"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+helper = { path = "helper" }
+[features]
+integration-tests = []
+test-profile = []
+"#,
+    );
+    repo.write(
+        "helper/Cargo.toml",
+        r#"
+[package]
+name = "helper"
+version = "0.1.0"
+edition = "2024"
+[features]
+integration-tests = ["extra"]
+extra = []
+"#,
+    );
+    repo.write(
+        "helper/src/lib.rs",
+        r#"
+#[cfg(feature = "extra")]
+#[macro_export]
+macro_rules! cases { () => { #[test] fn from_dependency() {} } }
+#[cfg(not(feature = "extra"))]
+#[macro_export]
+macro_rules! cases { () => {} }
+"#,
+    );
+    repo.write(
+        "src/lib.rs",
+        r#"
+helper::cases!();
+#[ignore]
+#[test]
+fn explicit() {}
+#[cfg(not(feature = "integration-tests"))]
+#[ignore]
+#[test]
+fn default_only() {}
+mod install {
+    mod tests {
+        #[test]
+        fn test_profile_override_is_compiled_only_into_dev_builds() {}
+    }
+}
+"#,
+    );
+    let recipe = r#"
+[[step]]
+name = "test"
+platforms = ["linux", "macos"]
+run = "cargo run --locked -p hgl-ai-ci -- test-workspace --message-format=json --verify-test-list"
+[[step]]
+name = "web"
+platforms = ["linux", "macos"]
+run = "npm test"
+[[step]]
+name = "release-profile-override-integration"
+platforms = ["linux", "macos"]
+run = "cargo test --locked -p hgl-ai-config --release --all-features --lib test_profile"
+[[step]]
+name = "explicit"
+platforms = ["linux", "macos"]
+run = "cargo test --locked -p hgl-ai-config --features integration-tests --lib explicit -- --ignored && cargo test --locked -p hgl-ai-config --lib default_only -- --ignored"
+[[step]]
+name = "dependency"
+platforms = ["linux", "macos"]
+run = "cargo test\t--locked -p hgl-ai-config -p helper --features integration-tests --lib -- --exact from_dependency"
+"#;
+    let mut cargo = Command::new("cargo");
+    assert_output(
+        cargo
+            .current_dir(repo.root())
+            .args(["generate-lockfile", "--offline"])
+            .output()
+            .unwrap(),
+        0,
+        &[],
+    );
+    let check = |recipe: &str| {
+        repo.write("recipes/hgl-ai.toml", recipe);
+        repo.command()
+            .env("CARGO_TARGET_DIR", repo.root().join("target"))
+            .env("CARGO_BUILD_BUILD_DIR", repo.root().join("intermediates"))
+            .arg("test-schedule")
+            .output()
+            .unwrap()
+    };
+    assert_output(check(recipe), 0, &["checked recipe selections"]);
+    // The app's own features stay the same. Only the dependency loses extra.
+    assert_output(
+        check(&recipe.replace(" -p helper", "")),
+        1,
+        &["dependency:", "empty test selection"],
+    );
+}
