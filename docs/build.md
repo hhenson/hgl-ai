@@ -321,8 +321,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   with the lander or admin hub credential can invoke the same commit-scoped activation
   directly with `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA> [--json]` (printing
   each `recipe.<target> revision <rev>` and commit SHA, or `unchanged`). Admins can import
-  explicitly with `hgl-ai build recipe import FILE`. Before activation, both paths check every
-  applicable step's `tool:` needs against every live builder's probe and name each
+  explicitly with `hgl-ai build recipe import FILE`. Activation, import and `recipe edit`
+  check the original TOML fields against every live builder's reader schema.
+  `builder list` shows the binary version. New heartbeats also report `recipe_schema`
+  so development builds sharing a version can advertise different readers. For older
+  heartbeats the version determines the schema. Unreported versions use the
+  2026.12.8 schema. The `flakes` table and step fields `parallel_safe`, `memory_per_job_mib`
+  and `job_budget_mib` first ship in 2026.12.9. Builders parse even default values and
+  steps for other platforms. Upgrade the named
+  builders first. A refused edit prints the saved draft path for correction or import.
+  `--allow-old-readers` overrides only this check and prints a warning.
+  Activation and import also check every applicable step's `tool:` needs against every live
+  builder's probe and name each
   confirmed missing tool, builder, step and platform install command (`apt`, `brew` or
   `choco`). Builders probe configured toolchains and tools required by active recipes
   for their platform. The heartbeat refreshes the probe after an activation. Tools absent
@@ -330,9 +340,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   allow activation.
   Retired, stale awake and power-expired records do not block; sleeping lanes within grace
   still count.
-  Every changed pending recipe is checked before the first write. They refuse on a gap;
-  the explicit `--allow-missing` override activates with a warning. Confirming identical active
-  bytes does not re-gate a landing retry after that override. Review imports do not activate and
+  Every changed pending recipe is checked before the first write. The `--allow-missing`
+  override accepts missing tools with a warning. Confirming identical active
+  bytes does not re-gate a landing retry after either override. Review imports do not activate and
   need no override. `builder list` and `doctor`
   report tools missing for active recipes per builder. `hgl-ai build recipe check [REPO] [--json]`
   compares active hub recipes against `recipes/<repo>.toml` pinned at `main` via the forge
