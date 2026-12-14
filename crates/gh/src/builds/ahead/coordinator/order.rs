@@ -205,7 +205,8 @@ impl Replacement<'_> {
             if let Some(f) = next.failed.get(&c.pr)
                 && !f.readmitted
             {
-                if (f.head == c.head && f.stream == round.stream && c.seq <= f.through)
+                // A merge or same-patch push can carry the pre-failure receipt.
+                if (f.stream == round.stream && c.seq <= f.through)
                     || !self.passed_alone(round.candidates, c, &next.main).await?
                 {
                     if f.pending.is_empty()

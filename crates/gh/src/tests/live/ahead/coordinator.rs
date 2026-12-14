@@ -849,6 +849,52 @@ async fn ejected_pr_needs_its_current_tree_even_after_a_push() {
 }
 
 #[tokio::test]
+async fn a_carried_receipt_cannot_readmit_an_ejected_merge_only_head() {
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let old = t.snapshot().await;
+    t.finish(
+        &t.jobs().await[1],
+        &old["positions"][1]["tree"],
+        BuildStatus::Fail,
+    )
+    .await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let survivors = t.snapshot().await;
+    assert_eq!(
+        survivors["targets"],
+        json!([old["targets"][0], {"pr":9,"expected":t.c}])
+    );
+
+    // Merging main carries #8's original review, even with a new standalone pass.
+    git(&t.r.seed, &["checkout", "b"]);
+    git(&t.r.seed, &["merge", "--no-edit", "main"]);
+    git(&t.r.seed, &["push", "origin", "b"]);
+    t.b = git(&t.r.seed, &["rev-parse", "HEAD"]);
+    assert_ne!(old["targets"][1]["expected"], t.b);
+    let tree = git(&t.r.seed, &["rev-parse", "HEAD^{tree}"]);
+    t.pass(8, t.r.name, &t.b, &t.main, &tree).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(t.snapshot().await["targets"], survivors["targets"]);
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let returned = t.snapshot().await;
+    assert_eq!(returned["targets"][2]["expected"], t.b);
+    assert_eq!(
+        &returned["positions"].as_array().unwrap()[..2],
+        survivors["positions"].as_array().unwrap()
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn waiting_for_an_open_ancestor_protects_the_independent_prefix() {
     let mut t = Rig::start(false).await;
     t.r.head = commit_on(&t.r.seed, "feature", &t.b, "child", "dependent");
@@ -877,6 +923,27 @@ async fn waiting_for_an_open_ancestor_protects_the_independent_prefix() {
             {"pr":8,"expected":t.b}, {"pr":7,"expected":t.r.head}
         ])
     );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_later_review_of_the_winning_sibling_keeps_the_independent_base() {
+    let mut t = Rig::start(false).await;
+    let parent = t.b.clone();
+    t.r.head = commit_on(&t.r.seed, "feature", &parent, "left", "left");
+    t.b = commit_on(&t.r.seed, "b", &parent, "right", "right");
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.review(9, &t.c, Verdict::Clean).await;
+    let mut coord = Coordinator::default();
+    t.reconcile(&mut coord, false).await.unwrap();
+    let before = t.snapshot().await;
+    assert_eq!(before["targets"], json!([{"pr":9,"expected":t.c}]));
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let after = t.snapshot().await;
+    assert_eq!(after["positions"][0], before["positions"][0]);
+    assert_eq!(after["targets"][1]["pr"], 7);
+    assert_eq!(after["targets"][2]["pr"], 8);
     t.r.stop().await;
 }
 
