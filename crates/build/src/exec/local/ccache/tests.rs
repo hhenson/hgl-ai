@@ -161,6 +161,12 @@ fn cross_job_objects_follow_compiler_inputs() {
         ("sdk-sanitize", "gch")
     };
     let step = recipe.steps.iter().find(|s| s.name == step).unwrap();
+    // A PATH alias would bypass the launcher's Apple driver allowlist.
+    let cxx = if cfg!(target_os = "macos") {
+        "/usr/bin/clang++"
+    } else {
+        &step.env["CXX"]
+    };
     let mut config = step.cxx_cache.clone().unwrap();
     let source = recipe
         .sources
@@ -199,7 +205,7 @@ fn cross_job_objects_follow_compiler_inputs() {
             .ccache_tools(&ws, source, &job, &Cancel::default())
             .unwrap();
         config.mode = mode.into();
-        let mut env = vec![("CXX".into(), step.env["CXX"].clone())];
+        let mut env = vec![("CXX".into(), cxx.into())];
         configure(&config, Some(&tools), &ws, &recipe.repo, &path, &mut env);
         if i > 1 {
             fs::remove_file(job.join(LOG)).unwrap();
