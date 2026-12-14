@@ -391,8 +391,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   concurrently in the writable checkout. Unchanged artifacts from the first
   attempt stay with that attempt. A recovered step passes as `flaky`. The verdict names
   up to two flaky and two other retried steps and counts the rest. The summary
-  keeps the failure in `first_attempt`, combines resource use and counts
-  diagnostics and tests from the final attempt. Read the earlier log with
+  keeps the failure in `first_attempt`, combines resource use, reports the first
+  attempt's `cache` and counts diagnostics and tests from the final attempt. Read the earlier log with
   `hgl-ai build log ID STEP@first` and the final one with `STEP`.
   A local run compares the checkout's `origin` repository with the repository the
   build is for and the one its recipe names. A checkout of another repository is

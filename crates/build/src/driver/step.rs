@@ -320,6 +320,9 @@ impl StepContext<'_> {
         result.peak_bytes = result.peak_bytes.max(failed.peak_bytes);
         // The step's place on the build timeline is its first launch.
         result.start_offset_ms = failed.start_offset_ms.or(result.start_offset_ms);
+        // The first attempt warms the target for the retry: report the cache the
+        // step started from, so a cold build stays a miss.
+        result.cache = failed.cache.or(result.cache.take());
         done
     }
 
