@@ -84,6 +84,9 @@ pub struct Progress {
     /// The active revisions imported before the notifications were prepared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_revisions: Vec<(String, u64)>,
+    /// Recipe refusals saved with CONFIG, before the first notification is prepared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_recipes: Vec<String>,
     /// Bounded report of advisory hosted checks from the gate at merge time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted_advisory: Option<String>,
@@ -115,6 +118,7 @@ impl Progress {
             notes_at: None,
             landed_body: None,
             config_revisions: Vec::new(),
+            deferred_recipes: Vec::new(),
             hosted_advisory: None,
             same_patch: false,
             task: None,

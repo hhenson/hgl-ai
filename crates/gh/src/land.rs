@@ -1234,19 +1234,25 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
         ));
     }
     if !p.has(progress::CONFIG) {
-        let revisions = repo_config::activate(forge, s, bus, lock, repo, m).await?;
+        let (recipes, release) = repo_config::activate(forge, s, bus, lock, repo, m).await?;
         #[cfg(test)]
         progress::fault(bus, "config-imported").await?;
-        p.config_revisions = revisions;
+        match recipes {
+            repo_config::LandingRecipes::Activated(revisions) => p.config_revisions = revisions,
+            repo_config::LandingRecipes::Unchanged => {}
+            repo_config::LandingRecipes::Deferred(lines) => p.deferred_recipes = lines,
+        }
+        p.config_revisions.extend(release);
         p.mark(progress::CONFIG);
         intent::step(bus, lock, repo, number, p).await?;
     }
-    let imports: Vec<_> = p
+    let config_lines: Vec<_> = p
         .config_revisions
         .iter()
         .map(|(key, revision)| format!("Imported {key} revision {revision}."))
+        .chain(p.deferred_recipes.iter().cloned())
         .collect();
-    after.extend(imports.iter().cloned());
+    after.extend(config_lines.iter().cloned());
     // Steps this landing does not take are done as far as its record goes: the record says
     // what is left, and a record with nothing left may be retired.
     if (!o.notify && !p.has(progress::NOTES)) || (!o.comment && !p.has(progress::COMMENT)) {
@@ -1288,7 +1294,7 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
                 &what,
                 closed_task,
             );
-            for line in &imports {
+            for line in &config_lines {
                 b.push_str(line);
                 b.push('\n');
             }
