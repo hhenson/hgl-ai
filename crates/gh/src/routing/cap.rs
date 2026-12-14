@@ -74,7 +74,7 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
         };
         &current
     };
-    let (lines, clean) = check::decision(f, shared);
+    let (lines, clean) = check::reviewed_decision(f, shared);
     let head = f.head().unwrap_or_default();
     let reason = if let Some(why) = mutable_failure(f, &lines) {
         why

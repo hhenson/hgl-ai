@@ -84,7 +84,7 @@ impl Candidates {
             let facts =
                 Box::pin(gather.facts(*pr, Some(head.clone()), Ok(pull), FactsScope::Ahead))
                     .await?;
-            let (items, receipt) = decision(&facts, &shared);
+            let (items, receipt) = reviewed_decision(&facts, &shared);
             let reason = if items
                 .iter()
                 .any(|l| l.item == 7 && l.status != Status::Holds)

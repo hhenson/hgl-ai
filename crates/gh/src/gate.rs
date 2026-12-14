@@ -166,6 +166,11 @@ pub(crate) fn every_path_matches(
     };
     !patterns.is_empty()
         && !files.is_empty()
+        // Git with --no-renames and Forgejo report a deletion and an
+        // addition. Count both changed names when GitHub or -M pairs them.
+        && crate::land::history::below_compare_limit(
+            files.len() + files.iter().filter(|f| f.status == "renamed").count(),
+        )
         && files.iter().all(|f| {
             matches(Some(&f.path))
                 && match f.status.as_str() {
@@ -1247,7 +1252,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 true,
             );
         }
-        if rules.relax_configured() {
+        if hosted.needs_paths {
             need!(f.comparison, Need::Comparison);
         }
         let open = &hosted.open;

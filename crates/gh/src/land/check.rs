@@ -744,13 +744,13 @@ fn receipt_line<'a>(
             (proof.ancestors.as_slice(), format!("{}; ", proof.line()))
         };
         let r = clean(ancestors.last()?)?;
-        for at in ancestors {
-            if !open_findings(&f.evidence, at, snapshot.reviews.at(at))
-                .0
-                .is_empty()
-            {
-                return None;
-            }
+        // The gate's walk stops on review verdicts. An architect's
+        // objection belongs to the sign-off at that commit.
+        if ancestors
+            .iter()
+            .any(|at| snapshot.reviews.at(at).verdict() == Some(Verdict::Findings))
+        {
+            return None;
         }
         Some((r, source))
     };
@@ -868,10 +868,19 @@ fn signoff_line(
     }
 }
 
-fn open_findings(ev: &Evidence, head: &str, review: policy::Review) -> (Vec<String>, usize) {
+fn open_findings(
+    ev: &Evidence,
+    head: &str,
+    review: policy::Review,
+    needs_receipt: bool,
+) -> (Vec<String>, usize) {
     let mut open = Vec::new();
     let mut answered = 0;
-    for r in ev.reviews.iter().filter(|r| r.head == head && !r.clean) {
+    for r in ev
+        .reviews
+        .iter()
+        .filter(|r| needs_receipt && r.head == head && !r.clean)
+    {
         if review.open(r.seq) {
             open.push(format!("{} seq {}", r.reviewer, r.seq));
         } else {
@@ -898,6 +907,7 @@ fn findings_line(
     snapshot: &policy::Snapshot<'_>,
     clean: Option<&Review>,
     signed: Option<&Signed>,
+    needs_receipt: bool,
 ) -> Line {
     let head = snapshot.head;
     let review = if clean.is_some_and(|c| c.head == head) {
@@ -905,19 +915,19 @@ fn findings_line(
     } else {
         policy::Review::default()
     };
-    let (open, answered) = open_findings(&f.evidence, head, review);
+    let (open, answered) = open_findings(&f.evidence, head, review, needs_receipt);
     let carried = clean.is_some_and(|r| r.head != head) || signed.is_some_and(|s| s.head != head);
     // The forge's review threads, as the gate counts them (ROLE-11).
     let mut fails = Vec::new();
     let mut unread = None;
     match &f.threads {
         Err(e) => unread = Some(format!("review threads not read: {e}")),
-        Ok(t) if t.bot_on_chain > 0 && clean.is_some_and(|r| r.head != head) => {
-            fails.push(format!(
+        // The gate checks the candidate's threads before waiting for its build.
+        Ok(t) if t.bot_on_chain > 0 && needs_receipt && snapshot.reviews.can_carry(head) => fails
+            .push(format!(
                 "unresolved bot P0/P1 threads on review chain: {}",
                 t.bot_on_chain
-            ))
-        }
+            )),
         Ok(t) if carried && t.bot_at_parent > 0 => fails.push(format!(
             "unresolved bot P0/P1 threads at carried commit: {}",
             t.bot_at_parent
@@ -1251,11 +1261,16 @@ fn ask_line(f: &Facts, head: &str, shared: &Shared) -> Line {
 
 /// Prerequisites 1 to 8 of one pull request.
 pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
-    decision(f, shared).0
+    decision(f, shared, f.rest.needs_receipt(shared.receipt)).0
+}
+
+/// Capacity and ahead admission require an eligible review even for exempt landings.
+pub(crate) fn reviewed_decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
+    decision(f, shared, true)
 }
 
 /// The sequence belongs to the receipt item 2 actually selected, including carry.
-pub(crate) fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
+fn decision(f: &Facts, shared: &Shared, needs_receipt: bool) -> (Vec<Line>, Option<u64>) {
     let first = pull_line(f);
     let Some(head) = f.head().map(str::to_owned) else {
         let mut lines = vec![first];
@@ -1274,11 +1289,14 @@ pub(crate) fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
     let mut excluded: BTreeSet<_> = f.authors.iter().flatten().copied().collect();
     excluded.extend(signers.iter().map(|s| s.family));
     let snapshot = snapshot(f, &head, &shared.hosted, &excluded);
-    // A landing exemption does not supply a sequence for capacity or the ahead queue.
-    let (mut receipt, clean) = receipt_line(f, &snapshot, &excluded);
-    if !f.rest.needs_receipt(shared.receipt) {
-        receipt = Line::new(2, Status::Holds, "review receipt not required");
-    }
+    let (mut receipt, clean) = if needs_receipt {
+        receipt_line(f, &snapshot, &excluded)
+    } else {
+        (
+            Line::new(2, Status::Holds, "review receipt not required"),
+            None,
+        )
+    };
     // Report the latest GPT recommendation for manual review only. A later
     // finding or a clean receipt without a reason supersedes an earlier one.
     if receipt.status == Status::Missing
@@ -1305,7 +1323,7 @@ pub(crate) fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
             first,
             receipt,
             signoff_line(f, &head, &need, shared, signed),
-            findings_line(f, &snapshot, clean, signed),
+            findings_line(f, &snapshot, clean, signed, needs_receipt),
             gate_line(f, shared, &snapshot),
             merges_line(f),
             holds_line(f, shared),
@@ -1323,7 +1341,7 @@ fn ready_items(lines: &[Line], gate: bool) -> bool {
 }
 
 fn ahead_sequence(f: &Facts, shared: &Shared) -> Option<u64> {
-    let (lines, seq) = decision(f, shared);
+    let (lines, seq) = reviewed_decision(f, shared);
     seq.filter(|_| ready_items(&lines, false))
 }
 
@@ -1679,25 +1697,18 @@ impl<F: Forge> Gather<'_, F> {
         let comparison = match (&self.main, head.as_deref()) {
             (Ok(main), Some(head))
                 if scope.include_gate()
-                    && (self.rules.relax_configured()
-                        || !self.rules.verdicts_skip_paths.is_empty()) =>
+                    && policy::needs_comparison(&self.rules, rest.checks.as_deref().ok()) =>
             {
                 Box::pin(crate::gate::comparison(self.forge, repo, main, head))
                     .await
                     .map_err(|e| reason(&e))
             }
-            // Ahead uses scratch commits. Keep candidate selection within
-            // the same file limit as the projected build.
+            // Ahead compares scratch commits. The shared path rule counts
+            // both changed names even if Git paired them as a rename.
             _ if matches!(scope, FactsScope::Ahead)
                 && !self.rules.verdicts_skip_paths.is_empty() =>
             {
-                changes.clone().map(|paths| {
-                    if history::below_compare_limit(paths.len()) {
-                        paths
-                    } else {
-                        Vec::new()
-                    }
-                })
+                changes.clone()
             }
             _ => Ok(Vec::new()),
         };

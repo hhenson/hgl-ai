@@ -49,42 +49,72 @@ impl<'a> Snapshot<'a> {
     }
 
     pub fn hosted<'b>(&'b self, rules: CheckRules<'b>) -> Checks<'b> {
+        rules.judge(self.checks, self.skipped, self.comparison)
+    }
+}
+
+/// A build skip can restore mandatory hosted checks. Otherwise a path
+/// comparison only matters if relaxation could clear every outstanding job.
+pub(crate) fn needs_comparison(rules: &GateRules, checks: Option<&[CheckRun]>) -> bool {
+    (!rules.verdicts.is_empty() && !rules.verdicts_skip_paths.is_empty())
+        || CheckRules::from(rules)
+            .judge(checks, rules.verdicts_skipped, &[])
+            .needs_paths
+}
+
+impl<'a> CheckRules<'a> {
+    fn judge(
+        self,
+        checks: Option<&'a [CheckRun]>,
+        skipped: bool,
+        comparison: &[crate::forge::ChangedPath],
+    ) -> Checks<'a> {
         let mut result = Checks {
-            advisory: rules.advisory && !self.skipped,
-            unread: self.checks.is_none(),
+            advisory: self.advisory && !skipped,
+            unread: checks.is_none(),
             ..Checks::default()
         };
         if result.advisory {
             return result;
         }
-        let Some(checks) = self.checks else {
+        let Some(checks) = checks else {
             return result;
         };
-        for name in rules
+        for name in self
             .required
             .iter()
-            .chain(rules.relax_required.iter().filter(|_| self.skipped))
+            .chain(self.relax_required.iter().filter(|_| skipped))
         {
             if !checks.iter().any(|c| c.name == *name) && !result.absent.contains(&name.as_str()) {
                 result.absent.push(name);
             }
         }
-        result.relaxed = super::every_path_matches(self.comparison, rules.relax_paths)
-            && rules
+        let prerequisites = !self.relax_paths.is_empty()
+            && self
                 .relax_required
                 .iter()
                 .all(|n| checks.iter().any(|c| c.name == *n && c.passed()));
+        let optional = |name: &str| {
+            !self.required.iter().any(|n| n == name)
+                && self.relax_optional.iter().any(|r| r.is_match(name))
+        };
         for check in checks {
             if check.failed() {
                 result.failed.push(&check.name);
             } else if check.passed() {
                 result.passed += 1;
-            } else if rules.required.contains(&check.name)
-                || !result.relaxed
-                || !rules.relax_optional.iter().any(|r| r.is_match(&check.name))
-            {
+            } else {
                 result.open.push(&check.name);
             }
+        }
+        result.needs_paths = prerequisites
+            && result.absent.is_empty()
+            && result.failed.is_empty()
+            && !result.open.is_empty()
+            && result.open.iter().all(|name| optional(name));
+        if prerequisites && super::every_path_matches(comparison, self.relax_paths) {
+            result.relaxed = true;
+            result.open.retain(|name| !optional(name));
         }
         result
     }
@@ -248,6 +278,7 @@ pub(crate) struct Checks<'a> {
     pub failed: Vec<&'a str>,
     pub absent: Vec<&'a str>,
     pub open: Vec<&'a str>,
+    pub needs_paths: bool,
     pub relaxed: bool,
     pub passed: usize,
 }

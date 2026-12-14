@@ -796,7 +796,35 @@ async fn ejected_pr_needs_its_current_tree_even_after_a_push() {
     .await;
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
-    t.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec!["^notes$".into()];
+    // 298 additions plus a rename reach 300 changed paths. Admission
+    // must demand the same standalone build as the projected gate.
+    t.s.gates.get_mut("demo").unwrap().verdicts_skip_paths =
+        vec!["^notes".into(), r"^main\.txt$".into()];
+    let seed = &t.r.seed;
+    git(seed, &["checkout", "-qb", "at-limit", &t.main]);
+    git(seed, &["mv", "main.txt", "notes-renamed"]);
+    for i in 0..298 {
+        std::fs::write(seed.join(format!("notes-{i}")), "docs").unwrap();
+    }
+    git(seed, &["add", "-A"]);
+    git(seed, &["commit", "-qm", "docs and rename"]);
+    git(seed, &["push", "-q", "origin", "at-limit"]);
+    t.r.head = git(seed, &["rev-parse", "HEAD"]);
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    let rules = t.s.gate_rules("demo");
+    assert!(
+        !crate::land::history::skips_paths(
+            seed.to_str().unwrap(),
+            &t.main,
+            &t.r.head,
+            &rules.verdicts_skip_paths
+        )
+        .await
+        .unwrap()
+    );
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
+
     t.r.head = commit_on(&t.r.seed, "feature", &t.main, "notes", "docs");
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
