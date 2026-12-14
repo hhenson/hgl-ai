@@ -224,6 +224,23 @@ async fn publish(
     queue.drain(b, s).await
 }
 
+/// Record operator inbox progress and page for silent Land asks (#2110).
+async fn operator_round<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: Option<&Bus>,
+    prs: Option<&[PrInfo]>,
+    history: &mut crate::land::queue::History,
+) -> Result<()> {
+    let Some(b) = bus else {
+        return Ok(());
+    };
+    Box::pin(operator::check(b, s, prs, history, |repo| {
+        forge::for_repo(gh, s, repo).map_err(Box::new)
+    }))
+    .await
+}
+
 async fn retry_alerts(bus: Option<&Bus>, s: &Settings) -> Result<()> {
     if let Some(b) = bus {
         alerts::Queue::load(b).await?.drain(b, s).await?;
@@ -496,6 +513,13 @@ where
                 }
                 tracing::warn!("retrying coordinator alerts: {e}");
             }
+            // A hold still records operator inbox progress; it never pages.
+            if let Err(e) = operator_round(gh, s, bus, None, &mut land_asks).await {
+                if o.once {
+                    return Err(e);
+                }
+                tracing::warn!("checking operator Land asks: {e}");
+            }
             if o.once {
                 return Ok(());
             }
@@ -525,12 +549,22 @@ where
         {
             tracing::warn!("retrying coordinator alerts: {e}");
         }
+        // A failed scan still records operator inbox progress.
+        if read.is_err()
+            && let Err(e) = operator_round(gh, s, bus, None, &mut land_asks).await
+        {
+            if o.once {
+                return Err(e);
+            }
+            tracing::warn!("checking operator Land asks: {e}");
+        }
         let mut capacity_round = None;
         match read {
             Ok((round, infos, rate, missing)) => {
-                if let Some(b) = bus
-                    && let Err(e) = Box::pin(operator::check(b, s, &infos, &mut land_asks)).await
-                {
+                if let Err(e) = operator_round(gh, s, bus, Some(&infos), &mut land_asks).await {
+                    if o.once {
+                        return Err(e);
+                    }
                     tracing::warn!("checking operator Land asks: {e}");
                 }
                 for m in &missing {

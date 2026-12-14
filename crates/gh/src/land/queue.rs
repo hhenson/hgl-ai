@@ -256,12 +256,16 @@ pub(crate) struct History {
     open: BTreeMap<(String, u64), LandAsk>,
 }
 
+/// One refreshed view of the open asks. `first` is the stream's first retained
+/// sequence: an ask identity below it can only survive through a duplicate.
+pub(crate) struct Refreshed {
+    pub stream: String,
+    pub first: u64,
+    pub asks: Vec<LandAsk>,
+}
+
 impl History {
-    pub(crate) async fn refresh(
-        &mut self,
-        bus: &Bus,
-        settings: &Settings,
-    ) -> Result<(String, Vec<LandAsk>)> {
+    pub(crate) async fn refresh(&mut self, bus: &Bus, settings: &Settings) -> Result<Refreshed> {
         let (stream, first, last) = bus.notes_window().await?;
         if self.stream != stream || self.open.values().any(|ask| ask.seq < first) {
             self.open.clear();
@@ -275,7 +279,11 @@ impl History {
             self.open = open;
             self.through = last;
         }
-        Ok((stream, sorted(self.open.clone())))
+        Ok(Refreshed {
+            stream,
+            first,
+            asks: sorted(self.open.clone()),
+        })
     }
 }
 

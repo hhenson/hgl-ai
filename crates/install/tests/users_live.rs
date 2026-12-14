@@ -1508,6 +1508,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "d.a.b.c",
                 "authors.seed",
                 hgl_ai_proto::capacity::KEY,
+                hgl_ai_proto::KEY_COORD_OPERATOR,
                 "idle-intake.seed",
                 "idle-intake-ack.seed",
                 "controller.runbook",
