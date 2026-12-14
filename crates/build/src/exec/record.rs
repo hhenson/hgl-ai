@@ -275,6 +275,15 @@ fn remove(dir: &Path, nonce: &str, lock: FileLock) -> io::Result<()> {
 }
 
 impl Held {
+    /// After a watchdog abort, include the gate even if it never exec'd.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn drain_profile(&self) -> io::Result<bool> {
+        let Container::Profile { sid, leader, .. } = self.record.container else {
+            return Err(io::Error::other("missing step profile"));
+        };
+        self.profile_tree()?.drain_once((sid, leader))
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn profile_tree(&self) -> io::Result<hgl_ai_cap::procs::macos::StepTree> {
         profile_tree(&self.dir, &self.record.nonce)

@@ -278,11 +278,25 @@ impl Lane {
     }
 
     #[cfg(target_os = "macos")]
+    const SERIAL_STEPS: &str = "serial steps (cannot distinguish process trees)";
+
+    #[cfg(target_os = "macos")]
     pub fn step_mode(&self) -> &'static str {
         match self.step_pool.as_deref() {
             None => "serial steps (no memory pool)",
-            Some(pool) if pool.profiles => "distinct step trees verified",
-            Some(_) => "serial steps (cannot distinguish process trees)",
+            Some(pool) if pool.profiling() => "distinct step trees verified",
+            Some(_) => Self::SERIAL_STEPS,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn report_step_mode(&self, report: impl Fn(&str) + Send + Sync + 'static) {
+        // Installed at startup before any build can reach the watchdog.
+        report(self.step_mode());
+        if let Some(pool) = &self.step_pool {
+            let _ = pool
+                .on_serial
+                .set(Arc::new(move || report(Self::SERIAL_STEPS)));
         }
     }
 
@@ -2149,8 +2163,8 @@ async fn execute_job(
             return Some(stopped_after_closure(driven.summary));
         }
         if driven.unreachable {
-            // Local profile failures require takeover. A local lane always
-            // looks reachable to the SSH retry loop, so requeue directly.
+            // A census abort uses the fresh retry checkout in serial mode.
+            // Only a hard fence requires takeover before another attempt.
             if fenced {
                 return None;
             }
@@ -4343,13 +4357,25 @@ time = "2m"
         assert!(lane.step_pause().unwrap().contains("outgoing PID"));
         drop(held);
         assert!(lane.step_pause().is_none());
+        #[cfg(target_os = "macos")]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            lane.report_step_mode(move |mode| tx.send(mode.to_owned()).unwrap());
+            let pool = lane.step_pool.as_ref().unwrap();
+            pool.fall_back();
+            pool.fall_back();
+            assert_eq!(rx.try_recv().unwrap(), "distinct step trees verified");
+            assert_eq!(rx.try_recv().unwrap(), Lane::SERIAL_STEPS);
+            assert!(rx.try_recv().is_err());
+            assert!(lane.step_pause().is_none());
+        }
         lane.step_pool
             .as_ref()
             .unwrap()
             .fence
-            .set("census failed".into())
+            .set("profile did not drain".into())
             .unwrap();
-        assert_eq!(lane.step_pause().as_deref(), Some("census failed"));
+        assert_eq!(lane.step_pause().as_deref(), Some("profile did not drain"));
     }
 
     #[test]

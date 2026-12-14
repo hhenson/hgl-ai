@@ -798,7 +798,7 @@ mod integration {
                 Process::open(worker).unwrap(),
             ],
             rss: get(leader).unwrap().rss + get(worker).unwrap().rss,
-            complete: true,
+            gap: None,
         };
         assert!(sample.verify_pair(leader, leader).is_err());
         sample.verify_pair(leader, worker).unwrap();

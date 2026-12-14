@@ -1039,7 +1039,7 @@ impl CapChild {
         };
         let mut term = None;
         let mut kill = None;
-        let mut incomplete = 0;
+        let mut census = procs::macos::IncompleteCensus::default();
         let mut next = Instant::now();
         loop {
             let exited = exited_unreaped(pid)?;
@@ -1056,22 +1056,18 @@ impl CapChild {
             }
             let mut sample = tree.sample(pid);
             if !exited {
-                sample.add_rss(procs::get(pid).map(|p| p.rss));
+                sample.add_rss(procs::get(pid).map(|p| p.rss), procs::macos::Gap::LeaderRss);
             }
             if sample.rss > 0 {
                 out.peak_bytes = out.peak_bytes.max(Some(sample.rss));
             }
-            if sample.complete {
-                incomplete = 0;
+            census.observe(&sample)?;
+            if sample.complete() {
                 next = now + SAMPLE;
             } else {
                 // Retry a fork/exit race on the next poll. Never keep
                 // running indefinitely on a lower bound.
                 next = now;
-                incomplete += 1;
-                if incomplete >= procs::macos::MAX_INCOMPLETE {
-                    return Err(io::Error::other("incomplete step process or RSS census"));
-                }
             }
             let now = Instant::now();
             if !out.memory_limit && !out.stopped && !out.time_limit {
@@ -1084,7 +1080,7 @@ impl CapChild {
                     out.oom_kills = sample.members.len() as u64 + u64::from(!exited);
                 }
             }
-            if exited && sample.complete && sample.members.is_empty() {
+            if exited && sample.complete() && sample.members.is_empty() {
                 break;
             }
             if exited || out.stopped || out.time_limit || out.memory_limit {
@@ -1095,6 +1091,9 @@ impl CapChild {
                 {
                     let start = *kill.get_or_insert(now);
                     if now.duration_since(start) >= Duration::from_secs(5) {
+                        if !sample.complete() {
+                            return Err(io::Error::other(census));
+                        }
                         return Err(io::Error::other("step profile did not drain after KILL"));
                     }
                     out.killed = out.stopped || out.time_limit;

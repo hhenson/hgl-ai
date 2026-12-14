@@ -30,11 +30,41 @@ pub struct StepTree {
 
 pub(crate) const MAX_INCOMPLETE: usize = 8;
 
-#[derive(Default)]
+/// The watchdog lost visibility. The caller must still prove the profile
+/// empty before releasing its charge. Never include process data here.
+#[derive(Debug, Default, thiserror::Error)]
+#[error("incomplete step process or RSS census ({0:?})")]
+pub struct IncompleteCensus(Vec<Gap>);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Gap {
+    EnumerationOrFiles,
+    NewProcess,
+    Unpinned,
+    ProfileQuery,
+    IdentityChanged,
+    WorkerRss,
+    LeaderRss,
+}
+
+impl IncompleteCensus {
+    pub(crate) fn observe(&mut self, sample: &Sample) -> io::Result<()> {
+        if let Some(gap) = sample.gap {
+            self.0.push(gap);
+            if self.0.len() >= MAX_INCOMPLETE {
+                return Err(io::Error::other(std::mem::take(self)));
+            }
+        } else {
+            self.0.clear();
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Sample {
     pub members: Vec<Process>,
     pub rss: u64,
-    pub complete: bool,
+    pub(super) gap: Option<Gap>,
 }
 
 impl StepTree {
@@ -73,19 +103,19 @@ impl StepTree {
         self.check_files()?;
         let mut pinned = BTreeMap::new();
         let mut zombies = BTreeMap::new();
+        let mut unpinned = std::collections::BTreeSet::new();
         for pid in user_pids()? {
             if pid != leader {
                 if let Some(birth) = super::imp::zombie_birth(pid) {
                     zombies.insert(pid, birth);
                 } else if let Ok(process) = Process::open(pid) {
                     pinned.insert(pid, process);
+                } else {
+                    unpinned.insert(pid);
                 }
             }
         }
-        let mut sample = Sample {
-            complete: true,
-            ..Sample::default()
-        };
+        let mut sample = Sample::new();
         for pid in user_pids()? {
             if pid == leader {
                 continue;
@@ -104,19 +134,25 @@ impl StepTree {
                     _ => self.contains(pid),
                 };
                 let rss = matches!(matched, Ok(true)).then(|| get(pid)).flatten();
-                if matched.is_err() || p.handle.still(pid).is_err() {
-                    sample.complete = false;
+                if matched.is_err() {
+                    sample.gap = Some(Gap::ProfileQuery);
+                } else if p.handle.still(pid).is_err() {
+                    sample.gap = Some(Gap::IdentityChanged);
                 } else if matches!(matched, Ok(true)) {
                     sample.members.push(p);
                     // get's BSD-only fallback has no task memory. Keep the
                     // pinned signal target even when we cannot measure it.
-                    sample.add_rss(rss.map(|info| info.rss));
+                    sample.add_rss(rss.map(|info| info.rss), Gap::WorkerRss);
                 }
             } else if !zombies
                 .get(&pid)
                 .is_some_and(|birth| super::imp::zombie_birth(pid) == Some(*birth))
             {
-                sample.complete = false;
+                sample.gap = Some(if unpinned.contains(&pid) || zombies.contains_key(&pid) {
+                    Gap::Unpinned
+                } else {
+                    Gap::NewProcess
+                });
             }
         }
         // Missing inputs could hide a worker or misclassify the supervisor.
@@ -126,7 +162,17 @@ impl StepTree {
     }
 
     pub(crate) fn sample(&self, leader: u32) -> Sample {
-        self.sweep(leader, None).unwrap_or_default()
+        self.sweep(leader, None).unwrap_or_else(|_| Sample {
+            gap: Some(Gap::EnumerationOrFiles),
+            ..Sample::new()
+        })
+    }
+
+    /// One recovery pass for a charged profile, including the recorded gate.
+    pub fn drain_once(&self, gate: (u32, u64)) -> io::Result<bool> {
+        let sample = self.sweep(0, Some(gate))?;
+        sample.signal(libc::SIGKILL);
+        Ok(sample.complete() && sample.members.is_empty())
     }
 
     /// Verify the exact leader and worker of each of two concurrent
@@ -172,7 +218,7 @@ impl StepTree {
         let start = Instant::now();
         loop {
             let sample = self.sweep(0, gate)?;
-            if sample.complete && sample.members.is_empty() {
+            if sample.complete() && sample.members.is_empty() {
                 return Ok(count);
             }
             count = count.max(sample.members.len());
@@ -206,7 +252,7 @@ fn allows(pid: u32, path: &CStr) -> io::Result<bool> {
 fn verification_sample(mut sweep: impl FnMut() -> io::Result<Sample>) -> io::Result<Sample> {
     for _ in 0..MAX_INCOMPLETE {
         let sample = sweep()?;
-        if sample.complete {
+        if sample.complete() {
             return Ok(sample);
         }
     }
@@ -214,8 +260,20 @@ fn verification_sample(mut sweep: impl FnMut() -> io::Result<Sample>) -> io::Res
 }
 
 impl Sample {
+    fn new() -> Self {
+        Self {
+            members: Vec::new(),
+            rss: 0,
+            gap: None,
+        }
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        self.gap.is_none()
+    }
+
     pub(super) fn verify_pair(&self, leader: u32, worker: u32) -> io::Result<()> {
-        if !self.complete
+        if !self.complete()
             || self.members.len() != 2
             || leader == worker
             || ![leader, worker]
@@ -239,11 +297,11 @@ impl Sample {
         Ok(())
     }
 
-    pub(crate) fn add_rss(&mut self, rss: Option<u64>) {
+    pub(crate) fn add_rss(&mut self, rss: Option<u64>, gap: Gap) {
         if let Some(bytes) = rss.filter(|n| *n > 0) {
             self.rss = self.rss.saturating_add(bytes);
         } else {
-            self.complete = false;
+            self.gap = Some(gap);
         }
     }
 
@@ -310,7 +368,7 @@ mod tests {
         assert!(!tree.contains(pid).unwrap());
         for path in [&marker, &control] {
             std::fs::remove_file(path).unwrap();
-            assert!(!tree.sample(0).complete);
+            assert!(!tree.sample(0).complete());
             assert!(tree.recover(None).is_err());
             std::fs::write(path, []).unwrap();
         }
@@ -322,19 +380,22 @@ mod tests {
         let sample = verification_sample(|| {
             attempts += 1;
             Ok(Sample {
-                complete: attempts == 2,
-                ..Sample::default()
+                gap: (attempts != 2).then_some(Gap::Unpinned),
+                ..Sample::new()
             })
         })
         .unwrap();
-        assert!(sample.complete);
+        assert!(sample.complete());
         assert_eq!(attempts, 2);
 
         let mut attempts = 0;
         assert!(
             verification_sample(|| {
                 attempts += 1;
-                Ok(Sample::default())
+                Ok(Sample {
+                    gap: Some(Gap::Unpinned),
+                    ..Sample::new()
+                })
             })
             .is_err()
         );
@@ -342,15 +403,34 @@ mod tests {
     }
 
     #[test]
+    fn only_consecutive_gaps_abort_a_running_profile() {
+        let mut census = IncompleteCensus::default();
+        let missing = Sample {
+            gap: Some(Gap::Unpinned),
+            ..Sample::new()
+        };
+        for _ in 1..MAX_INCOMPLETE {
+            census.observe(&missing).unwrap();
+        }
+        census.observe(&Sample::new()).unwrap();
+        for _ in 1..MAX_INCOMPLETE {
+            census.observe(&missing).unwrap();
+        }
+        let mut leader = Sample::new();
+        leader.add_rss(None, Gap::LeaderRss);
+        let error = census.observe(&leader).unwrap_err();
+        assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
+        assert!(error.to_string().contains("Unpinned"));
+        assert!(error.to_string().contains("LeaderRss"));
+    }
+
+    #[test]
     fn missing_task_data_is_not_a_zero_byte_process() {
         for rss in [None, Some(0)] {
-            let mut sample = Sample {
-                complete: true,
-                ..Sample::default()
-            };
-            sample.add_rss(Some(100));
-            sample.add_rss(rss);
-            assert!(!sample.complete);
+            let mut sample = Sample::new();
+            sample.add_rss(Some(100), Gap::WorkerRss);
+            sample.add_rss(rss, Gap::WorkerRss);
+            assert!(!sample.complete());
             assert_eq!(sample.rss, 100);
         }
     }

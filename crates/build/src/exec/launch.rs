@@ -505,13 +505,12 @@ impl Launch {
                     r.error = Some(o.report(&spec).join("; "));
                 }
             }
+            #[cfg(target_os = "macos")]
             Err(e) if profiled => {
-                // No proof. Leave the durable charge for takeover and
-                // stop this build as an infrastructure failure.
-                self.recorded.take();
+                let (held, _) = self.recorded.take().expect("profile record");
+                let registration = self.registration.as_ref().expect("profile reservation");
                 r.unreachable = true;
-                r.error = Some(format!("builder step profile fenced: {e}"));
-                tracing::error!("builder step profile fenced: {e}");
+                r.error = Some(registration.profile_failure(&e, held, Held::drain_profile));
             }
             Err(e) => r.error = Some(format!("waiting for the step: {e}")),
         }
