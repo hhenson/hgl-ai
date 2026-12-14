@@ -25,6 +25,7 @@ timeout = "110m"
 name = "assets"
 kind = "github-release"
 assets = ["hgl-ai-{version}-{target}.tar.gz"]
+companions = ["sigstore.json"]
 targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin"]
 checksums = "sha256"
 
