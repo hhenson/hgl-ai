@@ -1378,7 +1378,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "480102a3367ea6571e01cf2f44638ab769ae3036",
+                "f8bd3281cfa6e2bfc71ce6a030d3091132708e5f",
                 true
             ),
             (
