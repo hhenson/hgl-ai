@@ -623,8 +623,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     exceeds the serial pool and one job fits, it runs alone with its limit
     lowered to the pool size.
 
-    Each macOS step gets a unique metadata-only rule on a nonexistent name.
-    The watchdog checks the inherited profile against that name and a control,
+    Each macOS step gets a metadata-only rule for its launch record's lock.
+    The watchdog checks that both files exist, verifies that the inherited
+    profile allows metadata on the lock and denies it on the JSON record,
     samples the leader and matching workers, and signals workers by audit token.
     This includes workers that changed session or cleared their environment.
     The ledger holds the full step cap until the leader exits and a complete

@@ -99,6 +99,14 @@ fn file(dir: &Path, nonce: &str, ext: &str) -> PathBuf {
     dir.join(format!("{nonce}.{ext}"))
 }
 
+// The lock stays in place while the JSON record is atomically updated.
+// Both names outlive the command and are available to its successor.
+#[cfg(target_os = "macos")]
+fn profile_tree(dir: &Path, nonce: &str) -> io::Result<hgl_ai_cap::procs::macos::StepTree> {
+    let dir = dir.canonicalize()?;
+    hgl_ai_cap::procs::macos::StepTree::new(&file(&dir, nonce, "lock"), &file(&dir, nonce, "json"))
+}
+
 /// Write `record` as `<nonce>.json`, whole: beside it, then renamed into place.
 fn publish(dir: &Path, record: &Record) -> io::Result<()> {
     let part = file(dir, &record.nonce, "part");
@@ -267,6 +275,11 @@ fn remove(dir: &Path, nonce: &str, lock: FileLock) -> io::Result<()> {
 }
 
 impl Held {
+    #[cfg(target_os = "macos")]
+    pub(super) fn profile_tree(&self) -> io::Result<hgl_ai_cap::procs::macos::StepTree> {
+        profile_tree(&self.dir, &self.record.nonce)
+    }
+
     pub fn record(&self) -> &Record {
         &self.record
     }
@@ -287,6 +300,11 @@ impl Held {
 }
 
 impl Dead {
+    #[cfg(target_os = "macos")]
+    pub(super) fn profile_tree(&self) -> io::Result<hgl_ai_cap::procs::macos::StepTree> {
+        profile_tree(&self.dir, &self.nonce)
+    }
+
     /// Its command has ended and its container is empty, or its roots are replaced.
     pub fn remove(self) -> io::Result<()> {
         remove(&self.dir, &self.nonce, self.lock)

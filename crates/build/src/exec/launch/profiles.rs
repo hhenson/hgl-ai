@@ -19,6 +19,8 @@ impl Probe {
     }
 
     fn spawn(port: u16, cap: u64, action: &str) -> io::Result<Self> {
+        #[cfg(all(test, feature = "integration-tests"))]
+        tests::environment();
         let home = hgl_ai_seatbelt::service_home()?;
         let dir = tempfile::tempdir_in(&home)?;
         let root = dir.path();
@@ -41,7 +43,7 @@ impl Probe {
         let launcher = Launcher::recorded(root.join("records"), Method::Rlimit);
         let mut launch = launcher.start("step", &[&work])?;
         launch.track_profile(&mut run)?;
-        let tree = procs::macos::StepTree::new(launch.nonce().unwrap())?;
+        let tree = launch.tree.take().unwrap();
         let mut cmd = run.command("/usr/bin/env")?;
         // Orphan the worker and clear its environment. Either an error or
         // closing stdin releases both readers, even if membership is broken.
@@ -69,7 +71,11 @@ impl Probe {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        child.track_step(launch.tree.take().unwrap());
+        // In the takeover fixture only the successor owns the sweep. It
+        // removes the files before the test parent reaps the exited leader.
+        if action != "takeover" {
+            child.track_step(tree.clone());
+        }
         let mut output = io::BufReader::new(child.take_stdout().unwrap());
         let mut lines = [String::new(), String::new()];
         for line in &mut lines {
@@ -80,6 +86,12 @@ impl Probe {
         if lines[1].trim() != "ready" {
             return Err(io::Error::other("step worker did not start"));
         }
+        #[cfg(all(test, feature = "integration-tests"))]
+        eprintln!(
+            "probe action={action} cap={cap} method={:?}\n{}",
+            child.method(),
+            tree.diagnostics(child.id(), worker)
+        );
         Ok(Self {
             child,
             worker,
@@ -113,6 +125,20 @@ pub fn probe(port: u16) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    pub(super) fn environment() {
+        // Print only values the probe depends on, before setup or assertions.
+        // SAFETY: these process identity queries have no preconditions.
+        let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
+        eprintln!(
+            "probe uid={uid} euid={euid} confined={:?} cwd={:?} HOME={:?} TMPDIR={:?} parent={:?}",
+            hgl_ai_seatbelt::probe::is_confined(),
+            std::env::current_dir(),
+            std::env::var_os("HOME"),
+            std::env::var_os("TMPDIR"),
+            procs::get(std::os::unix::process::parent_id())
+        );
+    }
+
     fn pair() -> (Probe, Probe) {
         let a = Probe::start(3128, 1 << 30).unwrap();
         let b = Probe::start(3128, 1).unwrap();
@@ -121,35 +147,41 @@ mod tests {
         (a, b)
     }
 
+    fn wait(p: Probe) -> hgl_ai_cap::CapOutcome {
+        let result = p.child.wait();
+        eprintln!("wait={result:?} worker={:?}", procs::get(p.worker));
+        let outcome = result.unwrap();
+        assert!(procs::get(p.worker).is_none_or(|p| p.zombie));
+        outcome
+    }
+
     #[test]
     #[ignore = "needs the unconfined macOS builder account"]
     fn limit_kills_only_the_over_budget_tree() {
         probe(3128).unwrap();
         let (mut peer, large) = pair();
-        let outcome = large.child.wait().unwrap();
+        let outcome = wait(large);
         assert!(outcome.memory_limit && outcome.peak_bytes.unwrap() > 1);
         assert_eq!(outcome.oom_kills, 2);
-        assert!(procs::get(large.worker).is_none_or(|p| p.zombie));
         peer.verify().unwrap();
         drop(peer.child.take_stdin());
-        assert_eq!(peer.child.wait().unwrap().status, 0);
+        assert_eq!(wait(peer).status, 0);
     }
 
     #[test]
     #[ignore = "needs the unconfined macOS builder account"]
     fn sibling_failure_stops_and_drains_the_other_tree() {
         let (busy, failed) = pair();
-        assert!(failed.child.wait().unwrap().memory_limit);
+        assert!(wait(failed).memory_limit);
         busy.child.stopper().stop();
-        let outcome = busy.child.wait().unwrap();
+        let outcome = wait(busy);
         assert!(outcome.stopped && !outcome.memory_limit);
-        assert!(procs::get(busy.worker).is_none_or(|p| p.zombie));
     }
 
     // The leader exits successfully while its orphan is still holding the
     // read end. WNOWAIT lets the watchdog reap it after the final sweep.
-    fn orphan(cap: u64) -> Probe {
-        let probe = Probe::spawn(3128, cap, "exit").unwrap();
+    fn orphan(cap: u64, action: &str) -> Probe {
+        let probe = Probe::spawn(3128, cap, action).unwrap();
         // SAFETY: valid output buffer for waitid on our unreaped child.
         unsafe {
             let mut info: libc::siginfo_t = std::mem::zeroed();
@@ -163,6 +195,10 @@ mod tests {
                 0
             );
         }
+        eprintln!(
+            "after exit: {}",
+            probe.tree.diagnostics(probe.child.id(), probe.worker)
+        );
         assert!(procs::get(probe.worker).is_some_and(|p| !p.zombie));
         probe
     }
@@ -170,23 +206,25 @@ mod tests {
     #[test]
     #[ignore = "needs the unconfined macOS builder account"]
     fn cleanup_observes_stop_deadline_and_worker_rss() {
-        let p = orphan(1 << 30);
+        let p = orphan(1 << 30, "exit");
         p.child.stopper().stop();
-        let out = p.child.wait().unwrap();
+        let out = wait(p);
         assert_eq!(out.command_status, 0);
         assert!(out.stopped);
-        assert!(procs::get(p.worker).is_none_or(|p| p.zombie));
-        let timed = orphan(1 << 30);
-        assert!(timed.child.wait_with_deadline(|_| true).unwrap().time_limit);
-        let large = orphan(1);
-        let out = large.child.wait().unwrap();
+        let timed = orphan(1 << 30, "exit");
+        let result = timed.child.wait_with_deadline(|_| true);
+        eprintln!("deadline={result:?} worker={:?}", procs::get(timed.worker));
+        assert!(result.unwrap().time_limit);
+        assert!(procs::get(timed.worker).is_none_or(|p| p.zombie));
+        let large = orphan(1, "exit");
+        let out = wait(large);
         assert!(out.memory_limit && out.peak_bytes.unwrap() > 1);
     }
 
     #[test]
     #[ignore = "needs the unconfined macOS builder account"]
     fn takeover_recovers_the_profile_after_its_leader_exited() {
-        let mut p = orphan(1 << 30);
+        let mut p = orphan(1 << 30, "takeover");
         let launcher = Launcher::recorded(p._dir.path().join("records"), Method::Rlimit);
         let (mut held, _) = p._launch.recorded.take().unwrap();
         held.set_container(Container::Profile {
@@ -197,7 +235,9 @@ mod tests {
         .unwrap();
         drop(held);
         let takeover = launcher.take_over().unwrap();
+        eprintln!("takeover={takeover:?} worker={:?}", procs::get(p.worker));
         assert_eq!(takeover.proven, 1);
+        assert_eq!(takeover.killed, 1);
         assert!(procs::get(p.worker).is_none_or(|p| p.zombie));
         assert!(launcher.records().unwrap().dead().unwrap().is_empty());
         assert_eq!(p.child.wait().unwrap().status, 0);

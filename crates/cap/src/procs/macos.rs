@@ -1,12 +1,15 @@
 //! One kernel-inherited Seatbelt profile per builder step. Parent links,
 //! process groups, sessions and environment variables can all disappear.
-//! Query a pair of metadata decisions instead. No file is ever created.
-//! A normal builder-step profile denies both names, an unconfined process
-//! allows both. Only this step allows the first and denies the second.
+//! Query two existing files. sandbox_check can report a denial for a
+//! missing path even under an allowed directory. A normal builder-step
+//! profile denies both files, an unconfined process allows both. Only
+//! this step allows metadata on its lock and denies it on its record.
 use super::{Process, get};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 #[link(name = "sandbox")]
@@ -19,8 +22,10 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
+#[derive(Clone)]
 pub struct StepTree {
     marker: CString,
+    control: CString,
 }
 
 pub(crate) const MAX_INCOMPLETE: usize = 8;
@@ -33,36 +38,31 @@ pub(crate) struct Sample {
 }
 
 impl StepTree {
-    pub fn new(nonce: &str) -> io::Result<Self> {
-        if !crate::container::valid_nonce(nonce) {
-            return Err(io::Error::other("invalid step nonce"));
-        }
-        Ok(Self {
-            marker: CString::new(format!("/.hgl-ai-step-{nonce}"))?,
-        })
+    pub fn new(marker: &Path, control: &Path) -> io::Result<Self> {
+        let tree = Self {
+            marker: CString::new(marker.as_os_str().as_bytes())?,
+            control: CString::new(control.as_os_str().as_bytes())?,
+        };
+        tree.check_files()?;
+        Ok(tree)
     }
 
-    pub fn marker(&self) -> &str {
-        self.marker.to_str().unwrap()
+    pub fn marker(&self) -> &Path {
+        Path::new(std::ffi::OsStr::from_bytes(self.marker.to_bytes()))
+    }
+
+    fn check_files(&self) -> io::Result<()> {
+        for name in [&self.marker, &self.control] {
+            let path = Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            if !path.symlink_metadata()?.is_file() || !allows(std::process::id(), name)? {
+                return Err(io::Error::other("builder cannot query step profile files"));
+            }
+        }
+        Ok(())
     }
 
     fn contains(&self, pid: u32) -> io::Result<bool> {
-        let allows = |path: &CStr| {
-            // SAFETY: F_PATH | NO_REPORT takes a single live NUL-terminated string.
-            match unsafe {
-                sandbox_check(
-                    pid as i32,
-                    c"file-read-metadata".as_ptr(),
-                    0x40000001,
-                    path.as_ptr(),
-                )
-            } {
-                0 => Ok(true),
-                1 => Ok(false),
-                _ => Err(io::Error::last_os_error()),
-            }
-        };
-        Ok(allows(&self.marker)? && !allows(c"/.hgl-ai-step-control")?)
+        Ok(allows(pid, &self.marker)? && !allows(pid, &self.control)?)
     }
 
     /// Pin identities *before* the census used as evidence. A PID first
@@ -70,6 +70,7 @@ impl StepTree {
     /// invalidates it. Only a process already dead before the census can
     /// be skipped without checking its profile (it can no longer fork).
     fn sweep(&self, leader: u32, gate: Option<(u32, u64)>) -> io::Result<Sample> {
+        self.check_files()?;
         let mut pinned = BTreeMap::new();
         let mut zombies = BTreeMap::new();
         for pid in user_pids()? {
@@ -118,6 +119,9 @@ impl StepTree {
                 sample.complete = false;
             }
         }
+        // Missing inputs could hide a worker or misclassify the supervisor.
+        // Reject that census before using either its signals or its emptiness.
+        self.check_files()?;
         Ok(sample)
     }
 
@@ -128,21 +132,54 @@ impl StepTree {
     /// Verify the exact leader and worker of each of two concurrent
     /// builder-step profiles, including RSS and permission to signal.
     pub fn verify(&self, leader: u32, worker: u32) -> io::Result<()> {
-        let sample = verification_sample(|| self.sweep(0, None))?;
+        let sample = verification_sample(|| self.sweep(0, None))
+            .map_err(|e| io::Error::other(format!("{e}: {}", self.diagnostics(leader, worker))))?;
         if sample.members.len() != 2
             || leader == worker
             || ![leader, worker]
                 .iter()
                 .all(|id| sample.members.iter().any(|p| p.pid() == *id))
         {
-            return Err(io::Error::other(
-                "cannot distinguish and measure builder step trees",
-            ));
+            return Err(io::Error::other(format!(
+                "cannot distinguish and measure builder step trees ({} matches, {} bytes): {}",
+                sample.members.len(),
+                sample.rss,
+                self.diagnostics(leader, worker)
+            )));
         }
         for p in sample.members {
             p.signal(0)?;
         }
         Ok(())
+    }
+
+    /// Only the probe's own processes. Never print argv, environment or nonces.
+    pub fn diagnostics(&self, leader: u32, worker: u32) -> String {
+        let pids = user_pids();
+        let mut report = format!(
+            "uid census={:?} files={:?}",
+            pids.as_ref().map(Vec::len),
+            self.check_files()
+        );
+        for (role, pid) in [
+            ("supervisor", std::process::id()),
+            ("leader", leader),
+            ("worker", worker),
+        ] {
+            use std::fmt::Write as _;
+            let listed = pids.as_ref().map(|list| list.contains(&pid));
+            let proc = get(pid);
+            let signal = Process::open(pid).and_then(|p| p.signal(0));
+            // SAFETY: a null operation with no filter queries confinement.
+            let sandbox = unsafe { sandbox_check(pid as i32, std::ptr::null(), 0) };
+            let marker = allows(pid, &self.marker);
+            let control = allows(pid, &self.control);
+            let _ = write!(
+                report,
+                "\n{role} pid={pid} listed={listed:?} process={proc:?} signal0={signal:?} sandbox={sandbox} marker={marker:?} control={control:?}"
+            );
+        }
+        report
     }
 
     /// The caller keeps the durable charge unless this returns success.
@@ -161,6 +198,22 @@ impl StepTree {
             }
             std::thread::sleep(crate::POLL);
         }
+    }
+}
+
+fn allows(pid: u32, path: &CStr) -> io::Result<bool> {
+    // SAFETY: F_PATH | NO_REPORT takes a single live NUL-terminated string.
+    match unsafe {
+        sandbox_check(
+            pid as i32,
+            c"file-read-metadata".as_ptr(),
+            0x40000001,
+            path.as_ptr(),
+        )
+    } {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -228,6 +281,31 @@ fn user_pids() -> io::Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn missing_profile_files_never_prove_an_empty_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let marker = root.join("step.lock");
+        let control = root.join("step.json");
+        assert!(StepTree::new(&marker, &control).is_err());
+        std::fs::write(&marker, []).unwrap();
+        std::fs::write(&control, []).unwrap();
+        let tree = StepTree::new(&marker, &control).unwrap();
+        // The supervisor sees both files and must never match its own step.
+        let pid = std::process::id();
+        assert!(user_pids().unwrap().contains(&pid));
+        assert!(allows(pid, &tree.marker).unwrap());
+        assert!(allows(pid, &tree.control).unwrap());
+        assert!(!tree.contains(pid).unwrap());
+        for path in [&marker, &control] {
+            std::fs::remove_file(path).unwrap();
+            assert!(!tree.sample(0).complete);
+            assert!(tree.recover(None).is_err());
+            std::fs::write(path, []).unwrap();
+        }
+    }
 
     #[test]
     fn probe_retries_incomplete_censuses_only_up_to_the_limit() {

@@ -184,7 +184,7 @@ impl Launcher {
                 }
                 #[cfg(target_os = "macos")]
                 Container::Profile { sid, leader, .. } => {
-                    let tree = hgl_ai_cap::procs::macos::StepTree::new(&record.nonce)?;
+                    let tree = dead.profile_tree()?;
                     s.killed += tree.recover(Some((*sid, *leader)))?;
                     s.proven += 1;
                     dead.remove()?;
@@ -263,9 +263,9 @@ impl Launch {
         let Some((held, Method::Rlimit)) = &self.recorded else {
             return Err(io::Error::other("step profile requires a recorded session"));
         };
-        let tree = hgl_ai_cap::procs::macos::StepTree::new(&held.record().nonce)?;
-        // A literal metadata-only rule, like the log, on a nonexistent name.
-        run.stdio_file(Path::new(tree.marker()))?;
+        let tree = held.profile_tree()?;
+        // Only metadata on this launch's lock. Never grant the JSON record.
+        run.stdio_file(tree.marker())?;
         self.tree = Some(tree);
         Ok(())
     }
