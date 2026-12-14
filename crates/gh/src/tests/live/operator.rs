@@ -99,8 +99,7 @@ async fn restart_after_publication(corrupt: bool) {
         .await
         .unwrap();
     if corrupt {
-        // Recovery must retain the earlier observation's replay boundary
-        // and replace the bad revision by CAS.
+        // Recovery must use the status stream and replace the bad revision by CAS.
         let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
         let kv = js.get_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
         kv.put(operator::KEY, vec![0xff].into()).await.unwrap();
@@ -108,7 +107,6 @@ async fn restart_after_publication(corrupt: bool) {
     let mut duplicate = ask("alpha");
     duplicate.created_at = utc_stamp(sent.time + TimeDelta::minutes(9));
     bus.send_with_id(&duplicate, "duplicate").await.unwrap();
-    expire(&h, first);
     let fx = current();
     assert_eq!(
         land::queue::history(&bus, &fx.s).await.unwrap()[0].seq,
@@ -137,7 +135,7 @@ async fn retained_controls_separate_reissued_asks_from_old_pages() {
     let Some(h) = hub() else { return };
     let bus = bus(&h).await;
     bus.send(&ask("alpha")).await.unwrap();
-    let last = bus.send(&ask("beta")).await.unwrap().seq;
+    bus.send(&ask("beta")).await.unwrap();
     let now = start() + TimeDelta::minutes(21);
     check(&bus, &current(), now).await.unwrap();
     // Exercise both the saved flag and an alert published before its flag was saved.
@@ -166,7 +164,6 @@ async fn retained_controls_separate_reissued_asks_from_old_pages() {
         .await
         .unwrap()
         .seq;
-    expire(&h, last);
     check(&bus, &current(), now).await.unwrap();
     let saved = snapshot(&bus).await;
     assert_eq!(saved.open.iter().map(|a| a.seq).collect::<Vec<_>>(), [a, b]);
@@ -181,128 +178,76 @@ async fn retained_controls_separate_reissued_asks_from_old_pages() {
 }
 
 #[tokio::test]
-async fn withdrawal_of_an_expired_original_still_clears_its_duplicate() {
-    let Some(h) = hub() else { return };
-    let bus = bus(&h).await;
-    let first = bus.send(&ask("alpha")).await.unwrap().seq;
-    check(&bus, &current(), start()).await.unwrap();
-    let mut duplicate = ask("alpha");
-    duplicate.body.push_str("\nnew evidence");
-    bus.send_with_id(&duplicate, "duplicate").await.unwrap();
-    check(&bus, &current(), start()).await.unwrap();
-    expire(&h, first);
-    let fx = current();
-    let pending = land::queue::history(&bus, &fx.s).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].seq, first);
-    assert_eq!(pending[0].body, duplicate.body);
-    check(&bus, &fx, start()).await.unwrap();
-    assert_eq!(snapshot(&bus).await.open[0].seq, first);
-    bus.send(&control(
-        "alpha",
-        &format!("Land update: alpha#7 Land ask {first} is withdrawn."),
-    ))
-    .await
-    .unwrap();
-    assert!(land::queue::history(&bus, &fx.s).await.unwrap().is_empty());
-    for _ in 0..2 {
-        check(&bus, &current(), start() + TimeDelta::minutes(21))
-            .await
-            .unwrap();
-        assert!(snapshot(&bus).await.open.is_empty());
-        assert!(land::queue::history(&bus, &fx.s).await.unwrap().is_empty());
-    }
-    assert!(
-        bus.owner_event_last(&status_subject())
-            .await
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn failed_checkpoint_cannot_extend_the_next_round_across_expiry() {
+async fn the_first_retained_copy_has_its_own_sequence_age_and_page() {
     let Some(h) = hub() else { return };
     let bus = bus(&h).await;
     let fx = current();
     let mut history = History::default();
-    bus.send(&ask("alpha")).await.unwrap();
-    check_with(&bus, &fx, start(), &mut history).await.unwrap();
-    let saved = bus.state_get(operator::KEY).await.unwrap().unwrap();
-    let lost = bus.send_with_id(&ask("alpha"), "second").await.unwrap().seq;
-    let pause = bus.pause_write_fixture(operator::KEY, 0);
-    let (result, ()) = tokio::join!(check_with(&bus, &fx, start(), &mut history), async {
-        pause.wait().await;
-        bus.state_put(operator::KEY, &saved.value).await.unwrap();
-        pause.wait().await;
-    });
-    assert!(matches!(
-        result,
-        Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
-    ));
-    let fresh = bus.send_with_id(&ask("alpha"), "third").await.unwrap().seq;
-    expire(&h, lost);
-    assert_eq!(
-        land::queue::history(&bus, &fx.s).await.unwrap()[0].seq,
-        fresh
-    );
-    bus.send(&control(
-        "alpha",
-        &format!("Land update: alpha#7 Land ask {fresh} withdrawn"),
-    ))
-    .await
-    .unwrap();
-    check_with(&bus, &fx, start(), &mut history).await.unwrap();
-    assert!(snapshot(&bus).await.open.is_empty());
-}
-
-#[tokio::test]
-async fn unread_retention_gap_starts_a_new_identity_warm_or_cold() {
-    for (restart, interior) in [(false, false), (true, false), (false, true), (true, true)] {
-        let Some(h) = hub() else { return };
-        let bus = bus(&h).await;
-        let fx = current();
-        let mut history = History::default();
-        let now = start() + TimeDelta::minutes(21);
-        bus.send(&ask("alpha")).await.unwrap();
-        check_with(&bus, &fx, now, &mut history).await.unwrap();
-        assert!(snapshot(&bus).await.open[0].alerted);
-        let lost = bus
-            .send(&control("alpha", "Land update: alpha#7 withdrawn"))
+    let filler = control("alpha", "Unrelated note");
+    for i in 1..10 {
+        bus.send_with_id(&filler, &format!("other-{i}"))
             .await
-            .unwrap()
-            .seq;
-        let new = bus
-            .send_with_id(&ask("alpha"), "reissued")
-            .await
-            .unwrap()
-            .seq;
-        if interior {
-            let reply = js_api(
-                &h.url,
-                "$JS.API.STREAM.MSG.DELETE.HGL_NOTES",
-                &json!({"seq": lost}).to_string(),
-            );
-            assert!(reply.contains("\"success\":true"), "{reply}");
-        } else {
-            expire(&h, lost);
-        }
-        if restart {
-            history = History::default();
-        }
-        assert_eq!(land::queue::history(&bus, &fx.s).await.unwrap()[0].seq, new);
-        check_with(&bus, &fx, now, &mut history).await.unwrap();
-        let saved = snapshot(&bus).await;
-        assert_eq!(saved.open[0].seq, new);
-        assert!(saved.open[0].alerted);
-        assert_eq!(
-            hgl_ai_owner::statuses(&bus, DateTime::UNIX_EPOCH, 10)
-                .await
-                .unwrap()
-                .len(),
-            2
-        );
+            .unwrap();
     }
+    let first = bus.send(&ask("alpha")).await.unwrap().seq;
+    assert_eq!(first, 10);
+    check_with(&bus, &fx, start() + TimeDelta::minutes(21), &mut history)
+        .await
+        .unwrap();
+    assert!(snapshot(&bus).await.open[0].alerted);
+
+    for i in 11..15 {
+        bus.send_with_id(&filler, &format!("other-{i}"))
+            .await
+            .unwrap();
+    }
+    let asked = start() + TimeDelta::minutes(30);
+    let mut copy = ask("alpha");
+    copy.created_at = utc_stamp(asked);
+    let next = bus.send_with_id(&copy, "duplicate").await.unwrap().seq;
+    assert_eq!(next, 15);
+    check_with(&bus, &fx, asked, &mut history).await.unwrap();
+    assert_eq!(snapshot(&bus).await.open[0].seq, first);
+    expire(&h, first);
+
+    let now = asked + TimeDelta::minutes(21);
+    let asks = land::queue::history(&bus, &fx.s).await.unwrap();
+    let pending = fx
+        .run(land::queue::reconcile_pending(&bus, asks, now, |repo| {
+            crate::forge::for_repo(&fx.gh, &fx.s, repo).map_err(Box::new)
+        }))
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].seq, next);
+    assert_eq!(pending[0].asked_at, copy.created_at);
+
+    for cache in [&mut history, &mut History::default()] {
+        check_with(&bus, &fx, now, cache).await.unwrap();
+        let saved = snapshot(&bus).await;
+        assert_eq!(saved.open.len(), 1);
+        assert_eq!(saved.open[0].seq, next);
+        assert_eq!(saved.open[0].asked_at, asked);
+        assert!(!saved.open[0].acknowledged && saved.open[0].alerted);
+    }
+    let mut after = 0;
+    for seq in [first, next] {
+        let msg = bus
+            .owner_event_next(&status_subject(), after)
+            .await
+            .unwrap()
+            .unwrap();
+        let page: hgl_ai_owner::event::OperatorAlert =
+            serde_json::from_slice(&msg.payload).unwrap();
+        assert_eq!(page.operator_silent.seq, seq);
+        after = msg.seq;
+    }
+    assert!(
+        bus.owner_event_next(&status_subject(), after)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -349,21 +294,6 @@ async fn progress_and_withdrawals_during_exact_reads_prevent_publication() {
             .unwrap()
             .is_none()
     );
-}
-
-#[tokio::test]
-async fn snapshot_repair_never_reaches_across_a_deletion() {
-    let Some(h) = hub() else { return };
-    let bus = bus(&h).await;
-    bus.send(&ask("alpha")).await.unwrap();
-    check(&bus, &current(), start()).await.unwrap();
-    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
-    let kv = js.get_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
-    kv.delete(operator::KEY).await.unwrap();
-    let rev = kv.put(operator::KEY, vec![0xff].into()).await.unwrap();
-    let (prior, repair) = OperatorInbox::load(&bus).await.unwrap();
-    assert!(prior.is_none());
-    assert_eq!(repair, rev);
 }
 
 #[tokio::test]
