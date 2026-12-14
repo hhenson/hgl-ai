@@ -308,7 +308,13 @@ impl Replacement<'_> {
         // H1 records its order before dispatch. Recover that order if the
         // lease expired before we could checkpoint the completed projection.
         let mut order = order::Order::new(&old.targets, &old.positions, round.interrupted);
-        order.recover(&mut next.failed, &old.targets, round.queue_revision);
+        order.recover(
+            &mut next.failed,
+            &old.targets,
+            round.queue_revision,
+            round.list,
+            &round.stream,
+        );
         Box::pin(self.admit(round, &mut next, &mut order)).await?;
         let policy_changed = old.recipe != next.recipe
             || old.names != next.names
@@ -322,14 +328,41 @@ impl Replacement<'_> {
         // temporarily reinsert a failed member solely to recheck its tree.
         loop {
             order.arrange(&mut next.targets, round.list);
+            let mut refill = Refill {
+                active: round.active,
+                missing: BTreeMap::new(),
+                readmitting: false,
+            };
+            // Recheck a previously rejected car before fetching Git. The
+            // prefix may have several such followers or a retained dispatch
+            // from before a landing. Only the live projection matters here.
+            if let Some(p) = old.rejected_follower(&next) {
+                let f = &next.failed[&p.pr];
+                let notices =
+                    Box::pin(self.inspect(p, None, None, &next.bases, &mut refill)).await?;
+                if !notices.is_empty()
+                    && notices.keys().all(|id| f.seen.contains(id))
+                    && (f.pending.is_empty()
+                        || round
+                            .list
+                            .iter()
+                            .find(|c| c.pr == p.pr)
+                            .expect("target from list")
+                            .author(self.bus, repo)
+                            .await?
+                            .is_none())
+                {
+                    next.targets.remove(old.targets.len());
+                    continue;
+                }
+                refill.missing.clear();
+            }
             let changed = policy_changed || old.main != next.main || old.targets != next.targets;
             let mut report = if !changed {
                 Report {
                     positions: old.positions.clone(),
                     ..Report::default()
                 }
-            } else if !policy_changed && let Some(report) = old.rejected_tail(&next) {
-                report
             } else {
                 project(forge, round.s, repo, &next.main, &next.targets).await?
             };
@@ -371,10 +404,6 @@ impl Replacement<'_> {
             }
             record_bases(&mut next.bases, &report.positions);
             record_bases(&mut next.bases, &next.live_positions);
-            let mut refill = Refill {
-                active: round.active,
-                missing: BTreeMap::new(),
-            };
             let mut evict = None;
             for target in &next.targets {
                 let pr = target.pr;
@@ -484,9 +513,14 @@ impl Replacement<'_> {
                 || (old.active && next.targets.iter().any(|t| old.targets.contains(t)));
             // Even an empty queue must forget completed superseded IDs.
             let cleanup = round.recorded && next.targets.is_empty();
+            refill.readmitting = next
+                .targets
+                .iter()
+                .any(|t| next.failed.get(&t.pr).is_some_and(|f| !f.readmitted));
             if drift
                 || cleanup
                 || available
+                || refill.readmitting
                 || ((round.recorded || next.active) && changed && !landing)
             {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;

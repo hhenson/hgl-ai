@@ -40,16 +40,31 @@ impl<'a> Order<'a> {
         }
     }
 
-    /// Legacy queues kept failure IDs after admission. The pre-eviction
-    /// checkpoint always has an unsent notice, unlike a completed return.
+    /// Legacy queues kept failure IDs and sometimes an undelivered notice
+    /// after admission. Use the old receipt cutoff for those pinned cars.
     /// For new checkpoints only a *later* H1 write can prove readmission.
-    pub fn recover(&self, failed: &mut BTreeMap<u64, Failure>, old: &[Target], revision: u64) {
+    pub fn recover(
+        &self,
+        failed: &mut BTreeMap<u64, Failure>,
+        old: &[Target],
+        revision: u64,
+        list: &[Candidate],
+        stream: &str,
+    ) {
         for (&pr, f) in failed {
             if f.readmitted {
                 continue;
             }
             f.readmitted = match f.ejected_at {
-                None => f.pending.is_empty() && old.iter().any(|t| t.pr == pr),
+                None => old.iter().any(|t| {
+                    t.pr == pr
+                        && (f.pending.is_empty()
+                            || list.iter().any(|c| {
+                                c.pr == pr
+                                    && t.expected.as_ref() == Some(&c.head)
+                                    && (f.stream != stream || c.seq > f.through)
+                            }))
+                }),
                 Some(at) => self.recovering && revision > at && self.places.contains_key(&pr),
             };
             f.ejected_at.get_or_insert(revision);
@@ -78,7 +93,7 @@ impl<'a> Order<'a> {
             {
                 return false;
             }
-            prefix.insert(t.pr);
+            prefix.insert(c.head.clone());
             true
         });
         prefix.clear();
@@ -97,7 +112,7 @@ impl<'a> Order<'a> {
                 break;
             };
             rest[..=next].rotate_right(1);
-            prefix.insert(rest[0].pr);
+            prefix.insert(rest[0].expected.clone().expect("pinned target"));
         }
     }
 
@@ -123,34 +138,27 @@ impl<'a> Order<'a> {
 }
 
 impl Snapshot {
-    /// Only reuse a projection with identical main, prefix and head. The
-    /// caller checks policy and still inspects current builder verdicts.
-    pub(super) fn rejected_tail(&self, next: &Snapshot) -> Option<Report> {
-        let (last, rest) = next.targets.split_last()?;
-        if self.main != next.main
-            || self.targets != rest
-            || self.positions.len() != rest.len()
-            || !self.live_positions.is_empty()
-        {
-            return None;
-        }
-        let p = self.failed.get(&last.pr)?.rejected.as_ref()?;
-        if last.expected.as_ref() != Some(&p.head)
+    /// Only reuse a rejection on identical main, prefix and head. A policy
+    /// change clears the rejection before this check.
+    pub(super) fn rejected_follower<'a>(&self, next: &'a Snapshot) -> Option<&'a Position> {
+        let t = next
+            .targets
+            .strip_prefix(self.targets.as_slice())?
+            .first()?;
+        let f = next.failed.get(&t.pr)?;
+        let p = f.rejected.as_ref()?;
+        if f.readmitted
+            || t.expected.as_ref() != Some(&p.head)
             || p.base_main.as_ref().unwrap_or(&p.base) != &next.main
             || !p
                 .ahead
                 .iter()
                 .map(|a| (a.pr, Some(&a.head)))
-                .eq(rest.iter().map(|t| (t.pr, t.expected.as_ref())))
+                .eq(self.targets.iter().map(|t| (t.pr, t.expected.as_ref())))
         {
             return None;
         }
-        let mut positions = self.positions.clone();
-        positions.push(p.clone());
-        Some(Report {
-            positions,
-            ..Report::default()
-        })
+        Some(p)
     }
 }
 
@@ -243,6 +251,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejected_returns_match_the_live_prefix_after_landing() {
+        let mut old: Snapshot = serde_json::from_str(
+            r#"{"main":"m","targets":[{"pr":7,"expected":"a"}],
+            "live_positions":[{"pr":7,"head":"a","base":"m","tree":"t","parts":[],"skip":false}]}"#,
+        )
+        .unwrap();
+        for (pr, head) in [(8, "b"), (9, "c")] {
+            let mut p = old.live_positions[0].clone();
+            p.pr = pr;
+            p.head = head.into();
+            p.base_main = Some(old.main.clone());
+            p.ahead = vec![Part {
+                pr: 7,
+                head: "a".into(),
+            }];
+            old.failed.entry(pr).or_default().rejected = Some(p);
+        }
+        let mut next = old.clone();
+        next.targets
+            .extend([(8, "b"), (9, "c")].map(|(pr, head)| Target {
+                pr,
+                expected: Some(head.into()),
+            }));
+        assert_eq!(old.rejected_follower(&next).unwrap().pr, 8);
+        next.targets.remove(1);
+        assert_eq!(old.rejected_follower(&next).unwrap().pr, 9);
+        next.main = "new".into();
+        assert!(old.rejected_follower(&next).is_none());
+    }
+
+    #[test]
     fn recovery_distinguishes_legacy_returns_and_interrupted_ejections() {
         let old = [7.into(), 8.into(), 9.into()];
         let mut failed: BTreeMap<u64, Failure> = serde_json::from_str(
@@ -258,18 +297,18 @@ mod tests {
             ..Record::default()
         };
         let order = Order::new(&old, &[], Some(&record));
-        order.recover(&mut failed, &old, 42);
+        order.recover(&mut failed, &old, 42, &[], "");
         assert!(failed[&7].readmitted);
         assert!(!failed[&8].readmitted);
         assert!(!failed[&9].readmitted);
-        Order::new(&old, &[], None).recover(&mut failed, &old, 43);
+        Order::new(&old, &[], None).recover(&mut failed, &old, 43, &[], "");
         assert!(!failed[&9].readmitted);
         // Only a replacement after the ejection can give #9 a new place.
         let later = Record {
             targets: vec![7.into(), 10.into(), 9.into()],
             ..Record::default()
         };
-        Order::new(&old, &[], Some(&later)).recover(&mut failed, &old, 43);
+        Order::new(&old, &[], Some(&later)).recover(&mut failed, &old, 43, &[], "");
         assert!(!failed[&8].readmitted);
         assert!(failed[&9].readmitted);
     }
