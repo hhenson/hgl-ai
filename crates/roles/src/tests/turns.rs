@@ -1586,6 +1586,9 @@ read -r _reply <&3 || true'"#
         };
         for expect_pass in [true, false] {
             let mut h = harness();
+            // No local pool. Even a draft naming this configured address must
+            // reach the controller and confirm there, never broadcast.
+            h.cfg.github.coord_seat = "all".into();
             let tok = h.work().join("forgejo-alt.tok");
             let legacy_owner = configure_mixed(&mut h.cfg, &tok);
             let body = if expect_pass {
@@ -1598,13 +1601,20 @@ read -r _reply <&3 || true'"#
             let script = format!(
                 "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
                  git push -q origin HEAD && {} && cat '{}'",
-                send_via_endpoint("claude", "ready", &body),
+                send_via_endpoint("all", "ready", &body),
                 fixture("codex-ok.jsonl")
             );
             h.script("codex", &script);
             let (tx, j) = h.start(&["w1"]);
             let a = h.bus.push("w1", note(Kind::Assign, "w1", 1951, "Work"));
             assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+            let sent = h
+                .bus
+                .sent()
+                .into_iter()
+                .find(|n| n.kind == Kind::Ready)
+                .unwrap();
+            assert_eq!(sent.recipient.as_str(), "claude");
             if expect_pass {
                 assert!(
                     h.bus.failed_events().is_empty(),

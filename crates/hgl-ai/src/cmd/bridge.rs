@@ -297,7 +297,12 @@ fn build_bridge(
             trees,
             deps,
             importer,
-            Some(super::note::bridge_assignment),
+            Some(hgl_ai_roles::NotePublishers {
+                assign: super::note::bridge_assignment,
+                route_review: |g, note| {
+                    hgl_ai_gh::routing::redirect(g, note, &[]).map_err(|e| e.to_string())
+                },
+            }),
             Some(Arc::new(super::land::LandGuard(cfg.clone()))),
         ),
         Arc::new(Statvfs),

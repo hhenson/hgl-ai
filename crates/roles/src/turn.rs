@@ -417,7 +417,7 @@ pub(crate) struct Execution<'a, B, H> {
     pub trees: &'a Arc<hgl_ai_tree::Trees>,
     pub deps: &'a Deps,
     pub review_importer: Option<&'a dyn crate::ReviewImporter>,
-    pub assignments: Option<crate::AssignmentPublisher>,
+    pub publishers: Option<crate::NotePublishers>,
     pub land_check: Option<std::sync::Arc<dyn crate::LandCheck>>,
 }
 
@@ -1233,7 +1233,7 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
                 .review_destination(&task.repo, &controller_seat)
                 .map_err(|e| e.to_string())
         });
-        let coord = self.cfg.github.coordinator(true).ok();
+        let coord = self.cfg.github.coordinator(false).ok();
         let mut repo_owners = std::collections::BTreeMap::new();
         for repo in &self.cfg.github.repos {
             repo_owners.insert(
@@ -1406,7 +1406,7 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
             let (send_stop, send_stopped) = watch::channel(false);
             let handler = crate::note_send::TurnHandler {
                 context: &turn_send,
-                assignments: self.assignments.map(|publish| (self.cfg, publish)),
+                publishers: self.publishers.map(|publish| (self.cfg, publish)),
                 bus: self.bus,
                 review: self.review_importer.zip(file.as_ref().filter(|file| {
                     sandbox.is_some()

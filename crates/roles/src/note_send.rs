@@ -49,7 +49,7 @@ pub struct TurnContext {
     pub controller: Seat,
     /// Checked once for the task. A bad typed route still permits forge text to the controller.
     pub ready_destination: Option<Result<Seat, String>>,
-    /// Separate coordinator inbox, including drafts explicitly addressed to it.
+    /// Configured address for matching drafts, even if reserved and unfit for delivery.
     pub coord: Option<Seat>,
     /// Whether the turn's seat is triage (high-priority assignments).
     pub triage: bool,
@@ -71,6 +71,13 @@ pub type AssignmentPublisher =
         &'a Draft,
     ) -> futures::future::BoxFuture<'a, Result<hgl_ai_bus::SendReceipt, String>>;
 
+/// Application policies for drafts submitted to the turn endpoint.
+#[derive(Clone, Copy)]
+pub struct NotePublishers {
+    pub assign: AssignmentPublisher,
+    pub route_review: fn(&hgl_ai_config::Github, &mut Note) -> Result<(), String>,
+}
+
 impl TurnContext {
     /// Stamp `draft` and publish it; the error is the refusal shown to the turn.
     #[cfg(test)]
@@ -82,9 +89,9 @@ impl TurnContext {
         &self,
         bus: &B,
         draft: Draft,
-        assignments: Option<(&hgl_ai_config::Config, AssignmentPublisher)>,
+        publishers: Option<(&hgl_ai_config::Config, NotePublishers)>,
     ) -> Result<Sent, String> {
-        self.publish_for_task(bus, None, draft, assignments).await
+        self.publish_for_task(bus, None, draft, publishers).await
     }
 
     pub(crate) async fn publish_for_task<B: NoteBus>(
@@ -92,7 +99,7 @@ impl TurnContext {
         bus: &B,
         task_override: Option<&TaskFile>,
         draft: Draft,
-        assignments: Option<(&hgl_ai_config::Config, AssignmentPublisher)>,
+        publishers: Option<(&hgl_ai_config::Config, NotePublishers)>,
     ) -> Result<Sent, String> {
         let mut note = Note::new(
             self.seat.clone(),
@@ -167,6 +174,12 @@ impl TurnContext {
                 note.recipient = seat.clone();
                 hgl_ai_bus::check_note(&note).map_err(refusal)?;
             }
+        } else if matches!(note.kind, Kind::Receipt | Kind::Ready)
+            && let Some((cfg, policy)) = publishers
+        {
+            // Direct drafts and older CLIs may skip routing. Validate receipts
+            // and inbox Readys against the final stamped envelope.
+            (policy.route_review)(&cfg.github, &mut note).map_err(refusal)?;
         }
         if note.priority == NotePriority::High
             && (note.sender == note.recipient
@@ -197,8 +210,8 @@ impl TurnContext {
         let receipt = if note.kind == Kind::Assign
             && let Some(hub) = bus.assignment_hub()
         {
-            let (cfg, publish) = assignments.ok_or("assignment dispatch unavailable")?;
-            publish(cfg, hub, &note, &draft).await?
+            let (cfg, policy) = publishers.ok_or("assignment dispatch unavailable")?;
+            (policy.assign)(cfg, hub, &note, &draft).await?
         } else {
             bus.send_receipt(&note)
                 .boxed()
@@ -353,7 +366,7 @@ impl TurnContext {
 /// `ready` and `receipt` notes). Forge handoffs are of kind `note` and name themselves on
 /// the first line. Any other note only informs.
 fn hands_on(note: &Note, controller: &Seat, coord: Option<&Seat>) -> bool {
-    let to_coord = coord.is_some_and(|c| note.recipient == *c);
+    let to_coord = coord.is_some_and(|c| !c.is_reserved() && note.recipient == *c);
     match note.kind {
         Kind::Assign | Kind::Review | Kind::Sendback | Kind::Approved => true,
         Kind::Ready | Kind::Receipt => note.recipient == *controller || to_coord,
@@ -479,7 +492,7 @@ fn set_member<'a>(body: &str, set: &'a [TaskFile]) -> Option<&'a TaskFile> {
 /// `TurnContext` plus the bridge's bus, as the endpoint's handler.
 pub struct TurnHandler<'a, B: NoteBus> {
     pub context: &'a TurnContext,
-    pub assignments: Option<(&'a hgl_ai_config::Config, AssignmentPublisher)>,
+    pub publishers: Option<(&'a hgl_ai_config::Config, NotePublishers)>,
     pub bus: &'a B,
     pub review: Option<(&'a dyn ReviewImporter, &'a TaskFile)>,
 }
@@ -498,11 +511,7 @@ impl<B: NoteBus> Handler for TurnHandler<'_, B> {
         &'a self,
         draft: Draft,
     ) -> Pin<Box<dyn Future<Output = Result<Sent, String>> + Send + 'a>> {
-        Box::pin(async move {
-            self.context
-                .publish(self.bus, draft, self.assignments)
-                .await
-        })
+        Box::pin(async move { self.context.publish(self.bus, draft, self.publishers).await })
     }
 
     fn import_review(
@@ -635,7 +644,7 @@ mod tests {
             model: "test".into(),
             runtime: "codex".into(),
             controller: controller.clone(),
-            coord: g.coordinator(true).ok(),
+            coord: g.coordinator(false).ok(),
             ready_destination: Some(
                 g.review_destination("demo", &controller)
                     .map_err(|e| e.to_string()),
@@ -684,6 +693,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn the_endpoint_checks_direct_receipts_and_inbox_readys_before_publication() {
+        let cfg = hgl_ai_config::Config::new("test");
+        let policy = NotePublishers {
+            assign: |_, _, _, _| unreachable!(),
+            route_review: |_, note| {
+                assert_eq!(note.repo.as_deref(), Some("demo"));
+                assert_eq!(note.issue, 1);
+                Err("route refused".into())
+            },
+        };
+        let mut ctx = task_ready_context(&cfg.github, &"a".repeat(40));
+        let bus = FakeBus::default();
+        let publishers = Some((&cfg, policy));
+        let receipt = Draft {
+            kind: Kind::Receipt,
+            ..ready_draft()
+        };
+        assert_eq!(
+            ctx.publish(&bus, receipt, publishers).await.unwrap_err(),
+            "route refused"
+        );
+        assert!(bus.sent().is_empty());
+        // The task Ready already has its checked destination.
+        ctx.publish(&bus, ready_draft(), publishers).await.unwrap();
+        ctx.task = None;
+        ctx.ready_destination = None;
+        let inbox = Draft {
+            repo: Some("demo".into()),
+            issue: Some(1),
+            ..ready_draft()
+        };
+        assert_eq!(
+            ctx.publish(&bus, inbox, publishers).await.unwrap_err(),
+            "route refused"
+        );
+        assert_eq!(bus.sent().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn task_ready_send_and_completion_share_the_checked_route() {
         let head = "a".repeat(40);
         let posted = crate::PostedReady {
@@ -702,10 +750,10 @@ mod tests {
                     },
                 );
             }
-            for coord in ["coord", "controller", "owner", "bad seat"] {
+            for coord in ["coord", "controller", "owner", "all", "bad seat"] {
                 g.coord_seat = coord.into();
                 let mut drafts = vec![(Kind::Ready, "controller"), (Kind::Note, "controller")];
-                if coord == "coord" {
+                if matches!(coord, "coord" | "all") {
                     drafts.push((Kind::Ready, coord));
                 }
                 for (kind, recipient) in drafts {
@@ -788,6 +836,13 @@ mod tests {
             );
         }
         let coord = seat("coord");
+        for kind in [Kind::Ready, Kind::Receipt] {
+            assert!(!hands_on(
+                &note("all", kind, "x"),
+                &boss,
+                Some(&Seat::broadcast())
+            ));
+        }
         assert!(hands_on(
             &note("coord", Kind::Ready, "x"),
             &boss,

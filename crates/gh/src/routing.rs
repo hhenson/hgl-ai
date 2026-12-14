@@ -88,21 +88,23 @@ pub fn redirect(g: &Github, note: &mut Note, review_tasks: &[TaskKey]) -> Result
         routed.repo = Some(receipt.repo);
         routed.issue = receipt.pr;
     } else if routed.kind != Kind::Ready {
-        return Ok(());
-    } else if !to_controller {
-        // Check the configured coordinator even when explicitly addressed.
-        // A reserved name such as "all" must not bypass automatic routing.
-        routed.recipient = Seat::new(&g.controller)?;
-    }
-    if routed.recipient.as_str() == g.controller {
-        let seat = g.review_destination(
-            routed.repo.as_deref().unwrap_or_default(),
-            &routed.recipient,
-        )?;
-        if seat != routed.recipient {
-            check_note(&routed)?; // The coordinator may need to forward it to the controller.
-            routed.recipient = seat;
+        // Batch receipts keep their draft envelope and chosen inbox. A reserved
+        // address cannot serve as that inbox, even on a manual sender.
+        if routed.kind == Kind::Receipt && !to_controller {
+            g.coordinator(true)?;
         }
+        return Ok(());
+    }
+    // Both addresses take the same route after receipt normalization. Check the
+    // controller envelope even when the draft already named the coordinator.
+    routed.recipient = Seat::new(&g.controller)?;
+    let seat = g.review_destination(
+        routed.repo.as_deref().unwrap_or_default(),
+        &routed.recipient,
+    )?;
+    if seat != routed.recipient {
+        check_note(&routed)?;
+        routed.recipient = seat;
     }
     check_note(&routed)?;
     *note = routed;
@@ -4271,7 +4273,7 @@ mod tests {
         }
     }
     #[test]
-    fn invalid_review_seats_block_both_ready_addresses_but_not_forge_reads() {
+    fn invalid_review_seats_block_ready_and_receipts_to_both_addresses_but_not_forge_reads() {
         let mut cfg = hgl_ai_config::Config::new("test");
         let controller = cfg.controller().unwrap();
         let repo = "hgl-compiler";
@@ -4304,9 +4306,12 @@ mod tests {
             text.head = Some("a".repeat(40));
             redirect(&cfg.github, &mut text, &[]).unwrap();
             assert_eq!(text.recipient, controller);
+            let mut receipt =
+                state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+            receipt.repo = repo.into();
             for recipient in [controller.clone(), Seat::new(coord).unwrap()] {
                 let mut ready = Note {
-                    recipient,
+                    recipient: recipient.clone(),
                     kind: Kind::Ready,
                     ..text.clone()
                 };
@@ -4314,6 +4319,18 @@ mod tests {
                 let refusal = redirect(&cfg.github, &mut ready, &[]).unwrap_err();
                 assert_eq!(refusal.to_string(), error);
                 assert_eq!(ready, original);
+                // The body supplies the routing key after receipt normalization.
+                let mut note = Note::new(
+                    receipt.reviewer.clone(),
+                    recipient,
+                    Kind::Receipt,
+                    serde_json::to_string(&receipt).unwrap(),
+                );
+                note.head = Some(receipt.head.clone());
+                let original = note.clone();
+                let refusal = redirect(&cfg.github, &mut note, &[]).unwrap_err();
+                assert_eq!(refusal.to_string(), error);
+                assert_eq!(note, original);
             }
         }
     }
@@ -4391,6 +4408,67 @@ mod tests {
     }
 
     #[test]
+    fn only_ordinary_receipts_follow_the_checked_review_route() {
+        let mut g = Github::default();
+        let controller = Seat::new(&g.controller).unwrap();
+        let coord = Seat::new(&g.coord_seat).unwrap();
+        let mut receipt = state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        g.repos.push(receipt.repo.clone());
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            coord.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        note.head = Some(receipt.head.clone());
+        redirect(&g, &mut note, &[]).unwrap();
+        assert_eq!(note.recipient, controller);
+        assert_eq!(note.repo.as_ref(), Some(&receipt.repo));
+        assert_eq!(note.issue, receipt.pr);
+
+        g.review_pools.insert(
+            receipt.repo.clone(),
+            ReviewPool {
+                seats: vec![receipt.reviewer.clone()],
+                ..Default::default()
+            },
+        );
+        redirect(&g, &mut note, &[]).unwrap();
+        assert_eq!(note.recipient, coord);
+        let routed = note.clone();
+        redirect(&g, &mut note, &[]).unwrap();
+        assert_eq!(note, routed);
+
+        receipt.kind = hgl_ai_proto::ReceiptKind::Signoff;
+        note.body = serde_json::to_string(&receipt).unwrap();
+        assert!(
+            redirect(&g, &mut note, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("sign-off")
+        );
+        note.recipient = controller.clone();
+        redirect(&g, &mut note, &[]).unwrap();
+        assert_eq!(note.recipient, controller);
+
+        note.body = serde_json::json!({
+            "repo": receipt.repo, "batch": 1, "tip": receipt.head, "main": receipt.main,
+            "reviewer": receipt.reviewer, "family": receipt.family, "model": receipt.model,
+            "members": [{"pr": 8, "head": "a".repeat(40), "verdict": "clean", "evidence": "ok"}]
+        })
+        .to_string();
+        for recipient in [controller, coord] {
+            note.recipient = recipient;
+            let draft = note.clone();
+            redirect(&g, &mut note, &[]).unwrap();
+            assert_eq!(note, draft);
+        }
+        g.coord_seat = "all".into();
+        note.recipient = Seat::broadcast();
+        assert!(redirect(&g, &mut note, &[]).is_err());
+    }
+
+    #[test]
     fn redirect_restores_missing_receipt_metadata_and_checks_encoded_size() {
         let mut g = Github {
             coord_seat: "longer-than-controller".into(),
@@ -4440,7 +4518,7 @@ mod tests {
         }
 
         let mut ready = Note::new(reviewer, Seat::new("controller").unwrap(), Kind::Ready, "x");
-        ready.repo = Some(receipt.repo);
+        ready.repo = Some(receipt.repo.clone());
         ready.issue = receipt.pr;
         ready.head = Some(head);
         let available = hgl_ai_bus::MAX_NOTE_BYTES - serde_json::to_vec(&ready).unwrap().len();
@@ -4453,6 +4531,23 @@ mod tests {
         std::mem::swap(&mut g.controller, &mut g.coord_seat);
         assert!(redirect(&g, &mut ready, &[]).is_err());
         assert_eq!(ready.recipient.as_str(), g.coord_seat);
+
+        let mut explicit = Note::new(
+            receipt.reviewer.clone(),
+            Seat::new(&g.coord_seat).unwrap(),
+            Kind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        explicit.repo = Some(receipt.repo);
+        explicit.issue = receipt.pr;
+        explicit.head = Some(receipt.head);
+        let space = hgl_ai_bus::MAX_NOTE_BYTES - serde_json::to_vec(&explicit).unwrap().len();
+        explicit.body.push_str(&" ".repeat(space));
+        check_note(&explicit).unwrap();
+        let original = explicit.clone();
+        let err = redirect(&g, &mut explicit, &[]).unwrap_err();
+        assert!(err.to_string().contains("bytes encoded"), "{err}");
+        assert_eq!(explicit, original);
     }
 
     #[test]
