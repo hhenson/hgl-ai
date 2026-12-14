@@ -816,8 +816,7 @@ fn drive_at_width<const WIDTH: usize>(
         cargo_root,
         scratch_root,
     };
-    let width = opts.admission.as_ref().map_or(WIDTH, |a| a.width);
-    schedule::run(&context, planned, s, started, cancel, progress, width)
+    schedule::run(&context, planned, s, started, cancel, progress, WIDTH)
 }
 
 #[cfg(test)]
