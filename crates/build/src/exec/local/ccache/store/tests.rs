@@ -59,9 +59,9 @@ fn promotions_follow_main_and_eviction_respects_readers_across_reopens() {
     let older = format!("{} {a}", "1".repeat(40));
     let newer = format!("{} {b}\n{older}", "2".repeat(40));
     // A crash after a move but before the index write leaves no candidate.
-    fs::create_dir_all(open().entry(1).join("cache")).unwrap();
+    fs::create_dir_all(open().entry("1").join("cache")).unwrap();
     assert!(open().select(&older).unwrap().is_none());
-    assert!(!open().entry(1).exists());
+    assert!(!open().entry("1").exists());
     add(&a);
     assert!(
         CxxStore::new(root, "other", 1 << 20)
@@ -92,20 +92,29 @@ fn promotions_follow_main_and_eviction_respects_readers_across_reopens() {
         fs::read_to_string(reader.path.join("objects/value")).unwrap(),
         a
     );
-    assert!(!open().entry(3).exists());
+    let trees = || {
+        open()
+            .index()
+            .unwrap()
+            .records
+            .into_iter()
+            .map(|r| r.tree)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(trees(), [a.as_str(), b.as_str()]);
+    let first = reader.path.clone();
     drop(reader);
     add(&c);
-    assert!(!open().entry(1).exists());
-    assert!(open().entry(2).exists());
-    assert!(open().entry(3).exists());
+    assert!(!first.exists());
+    assert_eq!(trees(), [b.as_str(), c.as_str()]);
     discard(&open().root).unwrap();
 }
 
 #[test]
-fn incompatible_index_recovers_while_the_old_reader_is_live() {
+fn incompatible_index_defers_collection_until_the_last_reader_leaves() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let open = || CxxStore::new(root, "demo", 8192);
     let tree = "a".repeat(40);
     let history = format!("{} {tree}", "b".repeat(40));
     let publish = |value: &str| {
@@ -120,13 +129,78 @@ fn incompatible_index_recovers_while_the_old_reader_is_live() {
     assert!(open().select(&history).unwrap().is_none());
     fs::write(&index, "[").unwrap();
     publish("new");
-    let new = open().select(&history).unwrap().unwrap();
-    assert_eq!(fs::read_to_string(new.path.join("object")).unwrap(), "new");
+    assert!(open().select(&history).unwrap().is_none());
+    assert!(root.join("job/build/ccache/object").exists());
     assert_eq!(fs::read_to_string(old.path.join("object")).unwrap(), "old");
     drop(old);
-    assert!(open().select(&history).unwrap().is_some());
-    assert!(!open().entry(1).exists());
+    publish("new");
+    let new = open().select(&history).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(new.path.join("object")).unwrap(), "new");
     drop(new);
+    discard(&open().root).unwrap();
+}
+
+#[test]
+fn a_path_granted_before_an_index_reset_never_reaches_a_new_candidate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    open().publish(&workspace(root), &tree).unwrap();
+    // A descendant may keep this grant after the reader lock is gone.
+    let granted = open().select(&history).unwrap().unwrap().path;
+    fs::remove_file(open().root.join("index")).unwrap();
+    open().publish(&workspace(root), &tree).unwrap();
+    assert!(!granted.exists());
+    let replacement = open().select(&history).unwrap().unwrap().path;
+    assert_ne!(replacement, granted);
+    discard(&open().root).unwrap();
+}
+
+#[test]
+fn rejected_and_abandoned_unreadable_caches_do_not_block_the_lane() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    let ws = workspace(root);
+    let hidden = Path::new(&ws.build).join("ccache/hidden");
+    fs::create_dir(&hidden).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    // A privileged process can still open mode-000 directories.
+    if File::open(&hidden).is_ok() {
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    assert!(open().publish(&ws, &tree).is_err());
+    assert!(fs::read_dir(open().root).unwrap().all(|e| {
+        !e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("entry-")
+    }));
+    // Also cover a crash before the rejected entry could be returned.
+    let orphan = open().entry("1").join("cache/hidden");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::set_permissions(&orphan, fs::Permissions::from_mode(0o000)).unwrap();
+    let fresh = workspace(root);
+    fs::write(Path::new(&fresh.build).join("ccache/object"), "ok").unwrap();
+    open().publish(&fresh, &tree).unwrap();
+    let seed = open().select(&history).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(seed.path.join("object")).unwrap(), "ok");
+    drop(seed);
+    for item in fs::read_dir(&ws.build).unwrap() {
+        let hidden = item.unwrap().path().join("cache/hidden");
+        if hidden.exists() {
+            fs::set_permissions(hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+    if orphan.exists() {
+        fs::set_permissions(orphan, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    discard(&root.join("job")).unwrap();
     discard(&open().root).unwrap();
 }
 
@@ -154,7 +228,8 @@ fn profiled_step_reads_only_its_seed() {
         .select(&format!("{} {}", "1".repeat(40), "a".repeat(40)))
         .unwrap()
         .unwrap();
-    let other = open().entry(2).join("cache/object");
+    let other_id = open().index().unwrap().records[1].id.clone();
+    let other = open().entry(&other_id).join("cache/object");
     assert_eq!(fs::read_to_string(&other).unwrap(), "second");
     let ws = workspace(&root);
     fs::create_dir_all(&ws.src).unwrap();
@@ -225,7 +300,7 @@ fn links_special_files_and_redirected_build_roots_never_enter_the_index() {
             }
         }
         assert!(store().publish(&ws, &"a".repeat(40)).is_err());
-        assert!(store().index().unwrap().1.is_empty());
+        assert!(store().index().unwrap().records.is_empty());
         assert!(!fs::metadata(&external).unwrap().permissions().readonly());
         assert_eq!(fs::read_to_string(&external).unwrap(), "unchanged");
     }

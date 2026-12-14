@@ -1,5 +1,6 @@
 //! Lane-local C++ candidates. Only the supervisor owns the index, even
 //! while a step has read access to the contents of a seed.
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -33,11 +34,17 @@ pub(crate) struct Seed {
 // Keep mutable metadata and the reader lock outside the payload.
 #[derive(Serialize, Deserialize)]
 struct Record {
-    id: u64,
+    id: String,
     repo: String,
     tree: String,
     bytes: u64,
     main: Option<String>,
+}
+
+struct Index {
+    _guard: FileLock,
+    records: Vec<Record>,
+    pinned_orphan: bool,
 }
 
 impl Local {
@@ -123,17 +130,17 @@ impl CxxStore {
         }
     }
 
-    fn entry(&self, id: u64) -> PathBuf {
+    fn entry(&self, id: &str) -> PathBuf {
         self.root.join(format!("entry-{id}"))
     }
 
-    fn index(&self) -> io::Result<(FileLock, Vec<Record>, u64)> {
+    fn index(&self) -> io::Result<Index> {
         fs::create_dir_all(&self.root)?;
         if !self.root.symlink_metadata()?.is_dir() {
             return Err(io::Error::other("invalid C++ cache root"));
         }
         let guard = FileLock::lock(&self.root.join("store.lock"))?;
-        let records: Vec<Record> = match File::options()
+        let mut records: Vec<Record> = match File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(self.root.join("index"))
@@ -148,7 +155,8 @@ impl CxxStore {
                 if meta.len() > INDEX_LIMIT {
                     Vec::new()
                 } else {
-                    match serde_json::from_reader(io::BufReader::new(file.take(INDEX_LIMIT))) {
+                    let input = io::BufReader::new(file.take(INDEX_LIMIT));
+                    match serde_json::from_reader(input) {
                         Ok(records) => records,
                         Err(e) if e.is_io() => return Err(e.into()),
                         Err(_) => Vec::new(),
@@ -158,27 +166,43 @@ impl CxxStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e),
         };
-        // Recover interrupted moves and evictions. An old supervisor may
-        // still pin an entry absent from our index. Reserve its number too.
-        let mut last = records.last().map_or(0, |r| r.id);
+        // Only accept generated names before using an id as a path component.
+        if records
+            .iter()
+            .any(|r| !hgl_ai_cap::container::valid_nonce(&r.id))
+        {
+            records.clear();
+        }
+        // Recover interrupted moves and evictions, including numeric names
+        // from older versions. An incompatible index loses the sizes of
+        // pinned entries, so defer collection until we can reclaim them.
+        let live: HashSet<_> = records.iter().map(|r| r.id.as_str()).collect();
+        let mut pinned_orphan = false;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             if let Some(id) = entry
                 .file_name()
                 .to_str()
                 .and_then(|n| n.strip_prefix("entry-"))
-                .and_then(|n| n.parse::<u64>().ok())
                 && entry.file_type()?.is_dir()
-                && records.binary_search_by_key(&id, |r| r.id).is_err()
+                && !live.contains(id)
             {
                 if let Some(_exclusive) = FileLock::try_lock(&entry.path().join("reader"))? {
-                    discard(&entry.path())?;
+                    // A crash may have left a rejected, unreadable subtree.
+                    // It is never indexed or reused. Retry on the next sweep.
+                    if let Err(error) = discard(&entry.path()) {
+                        tracing::warn!(%error, "could not remove abandoned C++ cache");
+                    }
                 } else {
-                    last = last.max(id);
+                    pinned_orphan = true;
                 }
             }
         }
-        Ok((guard, records, last))
+        Ok(Index {
+            _guard: guard,
+            records,
+            pinned_orphan,
+        })
     }
 
     fn save(&self, records: &mut Vec<Record>) -> io::Result<()> {
@@ -186,7 +210,7 @@ impl CxxStore {
         // budget cannot fit the seeds either, drop only idle ones.
         let mut evicted = Vec::new();
         records.retain(|r| {
-            self.entry(r.id)
+            self.entry(&r.id)
                 .join("cache")
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_dir())
@@ -197,7 +221,7 @@ impl CxxStore {
                 if bytes <= u128::from(self.limit) {
                     break;
                 }
-                let path = self.entry(record.id);
+                let path = self.entry(&record.id);
                 if let Some(exclusive) = FileLock::try_lock(&path.join("reader"))? {
                     evicted.push((path, exclusive));
                     bytes -= u128::from(record.bytes);
@@ -219,7 +243,11 @@ impl CxxStore {
     }
 
     pub(crate) fn select(&self, history: &str) -> io::Result<Option<Seed>> {
-        let (_guard, mut records, _) = self.index()?;
+        let Index {
+            _guard,
+            mut records,
+            ..
+        } = self.index()?;
         // A concurrent fetch may already have advanced the seed past this
         // snapshot. Never roll back, even if its commit is absent here.
         let current = records
@@ -264,13 +292,13 @@ impl CxxStore {
         }
         let selected = chosen.map(|(i, commit)| {
             records[i].main = Some(commit.into());
-            records[i].id
+            records[i].id.clone()
         });
         self.save(&mut records)?;
-        let Some(record) = records.iter().find(|r| Some(r.id) == selected) else {
+        let Some(record) = selected.and_then(|id| records.iter().find(|r| r.id == id)) else {
             return Ok(None);
         };
-        let path = self.entry(record.id);
+        let path = self.entry(&record.id);
         let cache = path.join("cache");
         if !cache.symlink_metadata()?.permissions().readonly() {
             return Ok(None);
@@ -285,11 +313,14 @@ impl CxxStore {
     pub(crate) fn publish(mut self, ws: &Workspace, tree: &str) -> io::Result<()> {
         self.seed.take();
         let build = artifact_directory(ws, Path::new(&ws.build))?;
-        let (_guard, mut records, last) = self.index()?;
-        let id = last
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("invalid C++ cache id"))?;
-        let path = self.entry(id);
+        let mut index = self.index()?;
+        if index.pinned_orphan {
+            return Ok(());
+        }
+        // A surviving macOS descendant can retain a pathname grant after
+        // the reader lock is gone. Never derive a new path from index state.
+        let id = crate::exec::launch::new_nonce()?;
+        let path = self.entry(&id);
         fs::create_dir(&path)?;
         let moved = || -> io::Result<u64> {
             let dir = File::open(&path)?;
@@ -305,18 +336,23 @@ impl CxxStore {
         let bytes = match moved() {
             Ok(bytes) if bytes <= self.limit => bytes,
             other => {
-                discard(&path)?;
+                if let Err(error) = discard(&path) {
+                    // In particular, macOS cannot remove a mode-000 subtree.
+                    // Return the remainder to the job, outside the store.
+                    tracing::warn!(%error, "returning rejected C++ cache to job");
+                    renameat(rustix::fs::CWD, &path, &build, format!("rejected-{id}"))?;
+                }
                 return other.map(|_| ());
             }
         };
-        records.push(Record {
+        index.records.push(Record {
             id,
             repo: self.repo.clone(),
             tree: tree.into(),
             bytes,
             main: None,
         });
-        self.save(&mut records)
+        self.save(&mut index.records)
     }
 }
 

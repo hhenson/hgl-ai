@@ -297,15 +297,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 
   Before steps start, the supervisor fetches forge `main` through the lane's
   checkout transport. A matching tree on its first-parent history advances
-  the seed only to a newer commit. The step summary names that commit.
+  the seed only to a newer commit. The step summary names the selected
+  seed even if all compiler calls bypass ccache.
   ccache reads this seed through its read-only file backend and stores hits
   in the fresh cache too. A failed lookup leaves ordinary compilation available.
   Eviction starts with the oldest candidates and skips all active readers.
 
   The supervisor keeps `builder/cxx-store` across lane takeovers. An
-  incompatible index starts empty, with existing readers protected until
-  they finish. A profiled macOS step gets read-only access to its selected
-  seed's `cache` directory alone, outside its work and cache grants.
+  incompatible index starts empty. Collection waits until the last reader
+  of an unaccounted entry releases it. A profiled macOS step gets read-only
+  access to its selected seed's `cache` directory alone, outside its work
+  and cache grants. Each publication uses a fresh random directory name so
+  a surviving process's grant cannot reach a later cache.
   On native Linux, steps run as the store owner, so another change's step
   can write the store as it can the SDK prefix (hgl-ai#2175).
 

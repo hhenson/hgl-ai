@@ -228,7 +228,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
                 let _ = write!(line, " {} uncacheable", c.uncacheable);
             }
             if let Some(commit) = &c.seed {
-                let _ = write!(line, " seed {commit}");
+                let _ = write!(line, " selected seed {commit}");
             }
         }
         if let Some(e) = st.exit.filter(|e| *e != 0) {

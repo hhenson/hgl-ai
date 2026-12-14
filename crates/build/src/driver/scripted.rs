@@ -367,11 +367,7 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
             std::fs::write(cache.join("object"), "data").unwrap();
             let scratch = step.scratch.as_deref().unwrap();
             std::fs::create_dir_all(scratch).unwrap();
-            std::fs::write(
-                Path::new(scratch).join("ccache.stats"),
-                "# file\ndirect_cache_hit\n",
-            )
-            .unwrap();
+            std::fs::write(Path::new(scratch).join("ccache.stats"), "# bypassed\n").unwrap();
             if fails && step.name == "sdk-sanitize" {
                 return StepRun {
                     exit: Some(2),
@@ -384,7 +380,10 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
         assert_eq!(s.status == BuildStatus::Fail, fails);
         assert_eq!(cache.exists(), !active || fails);
         assert_eq!(
-            crate::summary::render(&s).contains(&format!(" seed {}", "b".repeat(40))),
+            crate::summary::render(&s).contains(&format!(
+                "ccache 0/0 1 uncacheable selected seed {}",
+                "b".repeat(40)
+            )),
             seeded
         );
     }

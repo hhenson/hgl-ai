@@ -217,7 +217,7 @@ impl TriggerSkip {
 /// Per-step ccache outcomes, independent of Cargo freshness.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CxxStats {
-    /// First-parent main commit supplying the read-only backend.
+    /// First-parent main commit selected for the step, even if all calls bypass ccache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<String>,
     pub hits: u32,
