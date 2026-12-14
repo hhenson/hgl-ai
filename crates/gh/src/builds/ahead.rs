@@ -269,6 +269,11 @@ struct Refill<'a> {
     missing: BTreeMap<(u64, Platform), Position>,
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    pub(crate) static RELEASE_AFTER_LEADER: std::cell::Cell<Option<hgl_ai_bus::Lease>>;
+}
+
 impl Queue {
     pub async fn poll(
         &mut self,
@@ -404,9 +409,13 @@ impl Queue {
                 .await?
             },
         );
+        let mut deferred = BTreeSet::new();
         for pos in report.positions.iter_mut().filter(|p| !p.skip) {
             for name in names {
                 let platform = verdict_platform(name);
+                if platform.is_some_and(|p| deferred.contains(&p)) {
+                    continue;
+                }
                 let key = platform.map(|platform| (pos.pr, platform, pos.tree.clone()));
                 if let Some(id) = key.as_ref().and_then(|k| building.get(k)) {
                     pos.states
@@ -426,13 +435,21 @@ impl Queue {
                 scoped.at_ready = true;
                 scoped.asked = builds.asked.clone();
                 let trees = position.trees();
-                let state = Box::pin(verdict_for(
+                let state = Box::pin(super::try_verdict_for(
                     bus,
                     Requests::Ahead(&scoped, lock),
                     Some(&trees),
                     &position.want(repo, name, recipe),
                 ))
                 .await?;
+                #[cfg(all(test, feature = "integration-tests"))]
+                if let Ok(Some(lease)) = RELEASE_AFTER_LEADER.try_with(std::cell::Cell::take) {
+                    assert!(lease.release().await.unwrap());
+                }
+                let Some(state) = state else {
+                    deferred.insert(platform.expect("platform lease"));
+                    continue;
+                };
                 if refill.is_some()
                     && let Some(key) = key
                     && let super::VerdictState::Building(id) = &state

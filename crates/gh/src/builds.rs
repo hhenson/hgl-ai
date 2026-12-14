@@ -888,23 +888,38 @@ async fn verdict_for(
     trees: Option<&LandingTrees>,
     w: &Want<'_>,
 ) -> Result<VerdictState> {
+    Ok(try_verdict_for(bus, requests, trees, w)
+        .await?
+        .unwrap_or_else(|| {
+            VerdictState::Missing(Some("another queue is scheduling builds".into()))
+        }))
+}
+
+/// None means another queue held the platform lease. A refill must defer
+/// the rest of that platform even if the lease is released mid-pass.
+async fn try_verdict_for(
+    bus: &Bus,
+    requests: Requests<'_>,
+    trees: Option<&LandingTrees>,
+    w: &Want<'_>,
+) -> Result<Option<VerdictState>> {
     // Losing the compare-and-set means another requester chose the build first.
     // Re-read its intent, including the original PR whose builder verdict we need.
     for _ in 0..16 {
         let (raw, value) = read(bus, &w.key(), w).await?;
         if let Some(j) = judged(&raw, &value, w) {
-            return Ok(j);
+            return Ok(Some(j));
         }
         if let Some(trees) = trees
             && let Some(reused) = same_tree(bus, trees, w).await?
         {
-            return Ok(reused);
+            return Ok(Some(reused));
         }
         let Some(platform) = verdict_platform(w.name) else {
-            return Ok(VerdictState::Missing(Some(format!(
+            return Ok(Some(VerdictState::Missing(Some(format!(
                 "{} is not a builder platform",
                 w.name
-            ))));
+            )))));
         };
         let pair = w.pair(platform);
         // Trains and clean queues can compete for the same last slot
@@ -922,11 +937,7 @@ async fn verdict_for(
             .await
             {
                 Ok(lease) => Some(lease),
-                Err(Error::Locked(_)) => {
-                    return Ok(VerdictState::Missing(Some(
-                        "another queue is scheduling builds".into(),
-                    )));
-                }
+                Err(Error::Locked(_)) => return Ok(None),
                 Err(error) => return Err(error),
             }
         } else {
@@ -946,7 +957,7 @@ async fn verdict_for(
         }
         match result {
             Err(Error::Bus(BusError::Conflict { .. })) => continue,
-            result => return result,
+            result => return result.map(Some),
         }
     }
     Err(Error::Invalid("gate build request kept changing".into()))

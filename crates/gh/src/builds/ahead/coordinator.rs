@@ -43,7 +43,7 @@ struct Snapshot {
     failed: BTreeMap<u64, Failure>,
     /// Only the builder can stop its steps and publish the terminal result.
     stopping: BTreeSet<String>,
-    /// A lone candidate joins when it needs a build and capacity is available.
+    /// A lone candidate joins when the coordinator claims its first build.
     /// Once active the queue owns all survivors until it empties.
     active: bool,
 }
@@ -158,13 +158,15 @@ impl Coordinator {
             let mut record = record.unwrap_or_default();
             let drift =
                 queue_revision != old.queue_revision && (old.active || !record.targets.is_empty());
-            let follow_running = record.coordinator && !record.running.is_empty();
+            // A failed first dispatch can leave a recorded queue inactive.
+            let recorded =
+                record.coordinator && (!record.targets.is_empty() || !record.running.is_empty());
             if !drift
                 && list.is_empty()
                 && old.targets.is_empty()
                 && old.failed.is_empty()
                 && old.stopping.is_empty()
-                && !follow_running
+                && !recorded
             {
                 return Ok(());
             }
@@ -205,7 +207,7 @@ impl Coordinator {
                 stream: self.candidates.stream().to_owned(),
                 candidates: &mut self.candidates,
                 active: &active,
-                follow_running,
+                recorded,
             };
             let next = Box::pin(request.reconcile(&mut round, main, &mut old, drift)).await?;
             if next != old {
@@ -227,7 +229,7 @@ struct Round<'a, F> {
     stream: String,
     candidates: &'a mut Candidates,
     active: &'a active::Active,
-    follow_running: bool,
+    recorded: bool,
 }
 
 impl<F: Forge> Round<'_, F> {
@@ -456,12 +458,14 @@ impl Replacement<'_> {
                             *platform == b.platform && (p.parts.is_empty() || b.projected_bases)
                         })
                     });
-            next.active = available
-                || next.targets.len() >= 2
-                || ((old.active || drift) && !next.targets.is_empty());
+            next.active = next.targets.len() >= 2
+                || (old.active && next.targets.iter().any(|t| old.targets.contains(t)));
             // Even an empty queue must forget completed superseded IDs.
-            let cleanup = round.follow_running && next.targets.is_empty();
-            if drift || cleanup || available || ((old.active || next.active) && changed && !landing)
+            let cleanup = round.recorded && next.targets.is_empty();
+            if drift
+                || cleanup
+                || available
+                || ((round.recorded || next.active) && changed && !landing)
             {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
                 revalidate(forge, repo, &next.main, &mut report).await?;
@@ -471,6 +475,14 @@ impl Replacement<'_> {
                 let mut queue = Queue::default();
                 Box::pin(queue.replace(self, &next.targets, &mut report, Some(&refill))).await?;
                 next.queue_revision = queue.revision.expect("replaced queue");
+                // A free slot can still lose the lease or lack the SDK.
+                // The queue record precedes dispatch, so even after a crash
+                // only an actual ahead claim can take over a lone manual gate.
+                if !next.active
+                    && let [pos] = report.positions.as_slice()
+                {
+                    next.active = self.claimed(pos).await?;
+                }
                 for id in report.still_running {
                     tracing::info!(repo, id, "superseded ahead build still running");
                 }
@@ -493,6 +505,25 @@ impl Replacement<'_> {
         }
     }
 
+    async fn claimed(&self, pos: &Position) -> Result<bool> {
+        for (name, state) in &pos.states {
+            if let VerdictState::Building(_) = state
+                && let Some(platform) = verdict_platform(name)
+                && let Some(entry) = self
+                    .bus
+                    .state_get(&pos.want(self.repo, name, self.recipe).pair(platform))
+                    .await?
+            {
+                let dispatch: Dispatch = serde_json::from_str(&entry.value)
+                    .map_err(|_| invalid("unreadable gate build request"))?;
+                if dispatch.asked_ahead && dispatch.pr == Some(pos.pr) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Read the same exact pair (including legacy and shared dispatches)
     /// as the gate. Also consider earlier projections of this very tree.
     async fn inspect(
@@ -508,11 +539,15 @@ impl Replacement<'_> {
             let want = pos.want(self.repo, name, self.recipe);
             let mut found = tree_verdicts(self.bus, &want, true).await?;
             let mut missing = true;
+            let mut lost_original = false;
             for base in std::iter::once(want.main).chain(live_base.filter(|b| *b != want.main)) {
                 let pair = Want { main: base, ..want };
                 let exact =
                     Box::pin(verdict_for(self.bus, Requests::InspectAhead, None, &pair)).await?;
                 missing &= matches!(exact, VerdictState::Missing(_));
+                if base == want.main {
+                    lost_original = matches!(exact, VerdictState::Missing(Some(_)));
+                }
                 if let VerdictState::Fail(raw) = exact
                     && let Some(v) = VerdictValue::parse(&raw)
                 {
@@ -524,11 +559,11 @@ impl Replacement<'_> {
                 && refill.active.matching(&want, platform, &pos.tree).is_none()
                 && reuse(&found, &pos.tree).is_none()
             {
-                // A landing can turn a synthetic base into real main while
-                // the builder is full. Start unasked work on the live base,
-                // but recover any prior intent with its original pair and ID.
+                // A lost attempt leaves its dispatch behind. A new attempt
+                // can use the same tree on real main without replay support.
+                // InspectAhead reports a recoverable unsent ID as Missing(None).
                 let position = if let Some(live) = live
-                    && self.bus.state_get(&want.pair(platform)).await?.is_none()
+                    && (lost_original || self.bus.state_get(&want.pair(platform)).await?.is_none())
                 {
                     live
                 } else {

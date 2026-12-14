@@ -100,7 +100,6 @@ impl Rig {
 
 #[tokio::test]
 async fn full_first_builder_keeps_queued_and_running_trees_on_the_second_tick() {
-    use hgl_ai_proto::build::Platform;
     let mut t = Rig::start(false).await;
     let bus = &t.r.b;
     let mut first = Rig::idle_builder(&t.r).await;
@@ -122,20 +121,8 @@ async fn full_first_builder_keeps_queued_and_running_trees_on_the_second_tick() 
     spare.label = "spare".into();
     spare.inbox = builder_inbox("spare").unwrap();
     bus.builder_put(&spare).await.unwrap();
-    let mut other = spare.clone();
-    other.label = "other".into();
-    other.inbox = builder_inbox("other").unwrap();
-    other.platform = if first.platform == Platform::Linux {
-        Platform::Macos
-    } else {
-        Platform::Linux
-    };
+    let other = second_platform(&mut t.s, spare.clone());
     bus.builder_put(&other).await.unwrap();
-    t.s.gates
-        .get_mut("demo")
-        .unwrap()
-        .verdicts
-        .push(other.platform.to_string());
 
     // Both exact keys change without changing either tree. The queued
     // leader has no checkout yet, so only the projection knows its tree.
@@ -690,9 +677,7 @@ async fn retry_incomplete_projections_and_reconcile_an_interrupted_replacement()
     t.r.stop().await;
 }
 
-#[tokio::test]
-async fn restart_finishes_an_unsent_follower_with_the_same_online_builder_and_id() {
-    let t = Rig::start(false).await;
+async fn unsent_follower(t: &Rig) -> (Value, &'static str) {
     let bus = &t.r.b;
     let mut builder = Rig::idle_builder(&t.r).await;
     builder.projected_bases = false;
@@ -733,6 +718,13 @@ async fn restart_finishes_an_unsent_follower_with_the_same_online_builder_and_id
     bus.state_put(missing[0], &intent.to_string())
         .await
         .unwrap();
+    (checkpoint, id)
+}
+
+#[tokio::test]
+async fn restart_finishes_an_unsent_follower_with_the_same_online_builder_and_id() {
+    let t = Rig::start(false).await;
+    let (checkpoint, id) = unsent_follower(&t).await;
     for _ in 0..2 {
         t.reconcile(&mut Coordinator::default(), false)
             .await
@@ -1055,12 +1047,125 @@ async fn a_clean_reply_after_a_failure_notice_survives_interrupted_eviction() {
 }
 
 #[tokio::test]
-async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
-    use hgl_ai_proto::build::{Platform, verdict_key};
+async fn refill_lost_projection_on_real_main_when_the_spare_cannot_replay_it() {
     let mut t = Rig::start(false).await;
     let mut coord = Coordinator::default();
     let bus = &t.r.b;
-    let mut other = Rig::idle_builder(&t.r).await;
+    let (_, id) = unsent_follower(&t).await;
+    let old_main = t.main.clone();
+    t.main = t.land(&t.main, &t.r.head);
+    t.reconcile(&mut coord, true).await.unwrap();
+    // A landing alone must finish the original intent on its original base.
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    let follower = &jobs[1];
+    assert_eq!(follower.id, id);
+    assert_eq!(follower.train_base, [old_main, t.r.head.clone()]);
+    let mut spare = Rig::idle_builder(&t.r).await;
+    bus.builder_del(&spare.label).await.unwrap();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    spare.projected_bases = false;
+    bus.builder_put(&spare).await.unwrap();
+    t.reconcile(&mut coord, true).await.unwrap();
+    assert_eq!(t.run(follower).await.reason.as_deref(), Some(runs::LOST));
+    t.reconcile(&mut Coordinator::default(), true)
+        .await
+        .unwrap();
+    let (notes, _) = bus.read_page(&[spare.inbox], 1, 10).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    let retry: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
+    assert_eq!(retry.issue, 8);
+    assert_eq!(retry.base.as_ref(), Some(&t.main));
+    assert!(retry.train_base.is_empty());
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn refill_without_a_matching_sdk_leaves_a_lone_gate_manual() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let recipe = "repo = 'demo'\n[[step]]\nname = 'check'\nrun = 'true'\nneeds = ['sdk:tools']\n";
+    runs::recipe_put(bus, recipe, None).await.unwrap();
+    let mut busy = super::super::train::parked_builder(&t.r).await;
+    busy.sdks = Some(["tools".into()].into());
+    bus.builder_put(&busy).await.unwrap();
+    let mut idle = busy.clone();
+    idle.label = "idle".into();
+    idle.inbox = builder_inbox("idle").unwrap();
+    idle.busy = 0;
+    idle.sdks = Some(Default::default());
+    bus.builder_put(&idle).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert!(bus.state_keys("gate.build.").await.unwrap().is_empty());
+    assert_eq!(t.snapshot().await["active"], false);
+    // Restart with only the queue record durable, before checkpointing.
+    bus.state_del("coord.ahead.demo").await.unwrap();
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(t.snapshot().await["active"], false);
+    let report = t.ask("7").await;
+    assert_eq!(report.stopped, None);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].issue, 7);
+    assert!(!jobs[0].at_ready);
+    // Retire the tentative queue without cancelling the manual job.
+    t.review(7, &t.r.head, Verdict::Findings).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let record = bus.state_get("gate.ahead.demo").await.unwrap().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&record.value).unwrap()["targets"],
+        json!([])
+    );
+    assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::Queued);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn refill_defers_the_platform_if_the_leader_loses_the_lease() {
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    let bus = &t.r.b;
+    let mut builder = Rig::idle_builder(&t.r).await;
+    builder.slots = 1;
+    bus.builder_put(&builder).await.unwrap();
+    let other = second_platform(&mut t.s, builder.clone());
+    bus.builder_put(&other).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    let key = format!("lock.build.ahead.{}", builder.platform);
+    let lease = bus.lock_acquire(&key, "other").await.unwrap();
+    crate::builds::ahead::RELEASE_AFTER_LEADER
+        .scope(
+            std::cell::Cell::new(Some(lease)),
+            t.reconcile(&mut coord, false),
+        )
+        .await
+        .unwrap();
+    assert!(bus.lock_get(&key).await.unwrap().is_none());
+    assert!(t.jobs().await.is_empty());
+    let (notes, _) = bus.read_page(&[other.inbox], 1, 10).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].note.issue, 7);
+    t.reconcile(&mut coord, false).await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].issue, 7);
+    t.r.stop().await;
+}
+
+fn second_platform(
+    s: &mut crate::Settings,
+    mut other: hgl_ai_proto::build::BuilderRecord,
+) -> hgl_ai_proto::build::BuilderRecord {
+    use hgl_ai_proto::build::Platform;
     other.label = "other".into();
     other.inbox = builder_inbox("other").unwrap();
     other.platform = if other.platform == Platform::Linux {
@@ -1068,12 +1173,22 @@ async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
     } else {
         Platform::Linux
     };
-    other.projected_bases = false;
-    t.s.gates
+    s.gates
         .get_mut("demo")
         .unwrap()
         .verdicts
         .push(other.platform.to_string());
+    other
+}
+
+#[tokio::test]
+async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
+    use hgl_ai_proto::build::verdict_key;
+    let mut t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    let bus = &t.r.b;
+    let mut other = second_platform(&mut t.s, Rig::idle_builder(&t.r).await);
+    other.projected_bases = false;
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.review(8, &t.b, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
