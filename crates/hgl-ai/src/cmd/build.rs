@@ -2212,11 +2212,14 @@ async fn gate(
             }
             states.extend(row);
         }
-        if awaiting_refill {
-            lines.push_str("waiting for the coordinator to refill missing builds\n");
-        }
         if let Some(reason) = &stopped {
-            lines.push_str(&format!("blocked: {reason}\n"));
+            if !awaiting_refill {
+                lines.push_str("blocked: ");
+            }
+            lines.push_str(reason);
+            lines.push('\n');
+        } else if awaiting_refill {
+            lines.push_str("waiting for the coordinator to refill missing builds\n");
         }
         if lines != shown {
             print!("{lines}");
@@ -3445,6 +3448,15 @@ mod tests {
         let result =
             |state, blocked, wait| gate_result(&[("gate".into(), state)], blocked, false, wait);
         let missing = [("gate".into(), Missing(None))];
+        assert_eq!(gate_result(&[], true, true, true), None);
+        assert_eq!(
+            gate_result(&[], true, true, false),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(
+            gate_result(&[], true, false, true),
+            Some(super::super::EXIT_NOT_READY)
+        );
         assert_eq!(gate_result(&missing, false, true, true), None);
         assert_eq!(
             gate_result(&missing, false, true, false),

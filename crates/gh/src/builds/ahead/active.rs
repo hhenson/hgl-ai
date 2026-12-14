@@ -277,6 +277,28 @@ impl Active {
         }
     }
 
+    /// Avoid fetching Git on an ordinary Ready without a previous manual job.
+    pub async fn other_base(&self, want: &Want<'_>, trees: &LandingTrees) -> Option<&str> {
+        let platform = verdict_platform(want.name)?;
+        let pair = want.pair(platform);
+        let mut candidates = self
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.pr == want.pr
+                    && job.name == want.name
+                    && job.platform == platform
+                    && job.pair != pair
+                    && job.tree.is_some()
+            })
+            .peekable();
+        candidates.peek()?;
+        let tree = trees.of(want.head, want.main).await?;
+        candidates
+            .find(|job| job.tree.as_ref() == Some(&tree))
+            .map(|job| job.id.as_str())
+    }
+
     /// Exact dispatches can be shared across PRs. Tree verdicts live
     /// under a single PR and verdict name, so only that gate can reuse one.
     pub fn matching(
