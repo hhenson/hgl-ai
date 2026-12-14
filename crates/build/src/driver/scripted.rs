@@ -223,6 +223,7 @@ impl Build {
 #[test]
 fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
     let mut recipe = super::compiler_recipe();
+    recipe.repo = "demo".into();
     recipe
         .steps
         .retain(|s| matches!(s.name.as_str(), "runtime-plain" | "sdk-sanitize"));
@@ -278,12 +279,12 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
                 let log = Path::new(var("CCACHE_STATSLOG").unwrap());
                 std::fs::create_dir(log.parent().unwrap()).unwrap();
                 if step.name == "sdk-sanitize" {
-                    assert_eq!(var("CCACHE_NAMESPACE"), Some("hgl-compiler:sanitize"));
+                    assert_eq!(var("CCACHE_NAMESPACE"), Some("demo:sanitize"));
                     assert_eq!(var("CXX"), root.join("launcher").to_str());
                     assert_eq!(var("HGL_AI_REAL_CXX"), Some("g++-15"));
                     std::fs::write(log, "# a\ndirect_cache_hit\n# b\npreprocessed_cache_hit\n# c\ncache_miss\ndirect_cache_miss\n# d\nunsupported_code_directive\n").unwrap();
                 } else {
-                    assert_eq!(var("CCACHE_NAMESPACE"), Some("hgl-compiler:plain"));
+                    assert_eq!(var("CCACHE_NAMESPACE"), Some("demo:plain"));
                     assert_eq!(
                         var("CMAKE_CXX_COMPILER_LAUNCHER"),
                         root.join("launcher").to_str()
