@@ -1088,66 +1088,89 @@ pub(crate) mod ps {
     }
 }
 
-/// Bind mounts can give the same inode different mount IDs.
+/// The device and inode in this record belong to the same open file
+/// description as the flock. A bind mount can have a different mount ID.
 #[cfg(any(target_os = "linux", test))]
-fn fdinfo_ino(info: &str) -> Option<u64> {
-    info.lines()
-        .find_map(|line| line.strip_prefix("ino:"))?
-        .trim()
-        .parse()
-        .ok()
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn has_turn_flock(info: &str, ino: u64) -> bool {
-    if fdinfo_ino(info) != Some(ino) {
-        return false;
-    }
+fn exclusive_flock(info: &str) -> Option<&str> {
     info.lines()
         .filter_map(|line| line.strip_prefix("lock:"))
-        .any(|lock| {
+        .find_map(|lock| {
             let mut fields = lock.split_ascii_whitespace();
-            fields.nth(1) == Some("FLOCK")
+            if fields.nth(1) == Some("FLOCK")
                 && fields.next() == Some("ADVISORY")
                 && fields.next() == Some("WRITE")
+            {
+                fields.nth(1) // skip the original locker's pid
+            } else {
+                None
+            }
         })
 }
 
-/// The device in a flock record can differ from stat on OverlayFS, and
-/// different layers can reuse inode numbers. Check stat's device and inode
-/// on both sides of the read in case the process reused the descriptor.
 #[cfg(any(target_os = "linux", test))]
 fn verified_turn_flock(
     lock: (u64, u64),
-    ino: u64,
+    expected: &str,
     stat: impl Fn() -> Option<(u64, u64)>,
     read: impl FnOnce() -> std::io::Result<String>,
+    pin: impl FnOnce() -> Option<((u64, u64), String)>,
 ) -> bool {
-    stat() == Some(lock)
-        && read().is_ok_and(|info| has_turn_flock(&info, ino))
-        && stat() == Some(lock)
+    if stat() != Some(lock) {
+        return false;
+    }
+    let Ok(info) = read() else { return false };
+    let Some(record) = exclusive_flock(&info) else {
+        return false;
+    };
+    if stat() != Some(lock) {
+        return false;
+    }
+    // OverlayFS can report a layer device in stat and the superblock
+    // device in fdinfo. Two stat calls alone cannot exclude an fd swapped
+    // away and back. Require both checks on a single pinned description.
+    record == expected
+        || pin().is_some_and(|(id, local)| id == lock && exclusive_flock(&local) == Some(record))
 }
 
 #[test]
 fn only_an_exclusive_flock_on_the_expected_file_counts() {
-    let bridge = "mnt_id:\t17\nino:\t42\n";
-    let ino = fdinfo_ino(bridge).unwrap();
-    let info = "mnt_id:\t18\nino:\t42\nlock:\t1: FLOCK  ADVISORY  WRITE 123 00:ab:42 0 EOF\n";
     let lock = (7, 42);
     let fd = std::cell::Cell::new(lock);
     let stat = || Some(fd.get());
-    assert!(verified_turn_flock(lock, ino, stat, || Ok(info.into())));
-    assert!(!has_turn_flock(info, 43));
-    assert!(!has_turn_flock(bridge, ino));
-    assert!(!has_turn_flock(&info.replace("FLOCK", "POSIX"), ino));
-    assert!(!has_turn_flock(&info.replace("WRITE", "READ"), ino));
-    assert!(!verified_turn_flock(lock, ino, stat, || {
-        fd.set((8, 42)); // Same inode number, different layer.
-        Ok(info.into())
-    }));
-    assert!(!verified_turn_flock(lock, ino, stat, || panic!(
-        "wrong file"
-    )));
+    let info = "mnt_id:\t18\nino:\t42\nlock:\t1: FLOCK  ADVISORY  WRITE 123 00:07:42 0 EOF\n";
+    let check =
+        |s: &str, pinned| verified_turn_flock(lock, "00:07:42", stat, || Ok(s.into()), || pinned);
+    assert!(check(info, None));
+    assert!(!check("ino:\t42\n", None));
+    assert!(!check(&info.replace("FLOCK", "POSIX"), None));
+    assert!(!check(&info.replace("WRITE", "READ"), None));
+    assert!(!check(&info.replace("07:42", "07:43"), None));
+
+    // Both remote stats see the unlocked original. The intervening read
+    // sees a flock on a different layer with the same inode number.
+    let overlay = info.replace("00:07", "00:ab");
+    assert!(!check(&overlay, None));
+    assert!(!check(&overlay, Some(((8, 42), overlay.clone()))));
+    assert!(!check(&overlay, Some((lock, "ino:\t42\n".into()))));
+    assert!(!check(&overlay, Some((lock, info.into()))));
+    assert!(check(&overlay, Some((lock, overlay.clone()))));
+    assert!(!verified_turn_flock(
+        lock,
+        "00:07:42",
+        stat,
+        || {
+            fd.set((8, 42));
+            Ok(info.into())
+        },
+        || None
+    ));
+    assert!(!verified_turn_flock(
+        lock,
+        "00:07:42",
+        stat,
+        || panic!("wrong file"),
+        || None
+    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -1155,7 +1178,7 @@ mod imp {
     use super::{MARKER, TreeId, cgroup_procs, signal_group};
     use std::collections::BTreeSet;
     use std::io::Read as _;
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::fs::MetadataExt;
 
     pub fn members(t: &TreeId) -> Vec<i32> {
@@ -1163,10 +1186,9 @@ mod imp {
             return Vec::new();
         }
         let me = std::process::id() as i32;
-        let lock_id = t.lock_id().and_then(|id| {
-            let fd = t.lock.as_ref()?.as_raw_fd();
-            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
-            Some((id, super::fdinfo_ino(&info)?))
+        let lock_id = t.lock_id().map(|(dev, ino)| {
+            let expected = format!("{:02x}:{:02x}:{ino}", libc::major(dev), libc::minor(dev));
+            ((dev, ino), expected)
         });
         let my_exe = std::fs::read_link("/proc/self/exe").ok();
         let mut out = BTreeSet::new();
@@ -1197,7 +1219,9 @@ mod imp {
                     continue;
                 }
                 if t.pgid.is_some_and(|g| g == pgrp)
-                    || lock_id.is_some_and(|(lock, ino)| holds(pid, lock, ino))
+                    || lock_id
+                        .as_ref()
+                        .is_some_and(|(lock, expected)| holds(pid, *lock, expected))
                     || marker.as_ref().is_some_and(|m| has_env(pid, m))
                 {
                     out.insert(pid);
@@ -1223,20 +1247,43 @@ mod imp {
         Some((state, ppid, pgrp))
     }
 
-    fn holds(pid: i32, lock: (u64, u64), ino: u64) -> bool {
+    /// A private duplicate keeps stat and fdinfo on one description even
+    /// if the other process reuses its fd. A denied copy proves nothing.
+    fn pinned_flock(pid: i32, fd: i32) -> Option<((u64, u64), String)> {
+        // SAFETY: pidfd_open takes a numeric pid and flags.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: the successful call returned a new owned pidfd.
+        let process = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        // SAFETY: process is live here and the remaining arguments are integers.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), fd, 0) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: pidfd_getfd returned a new owned duplicate.
+        let file = unsafe { std::fs::File::from_raw_fd(raw as i32) };
+        let meta = file.metadata().ok()?;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{raw}")).ok()?;
+        Some(((meta.dev(), meta.ino()), info))
+    }
+
+    fn holds(pid: i32, lock: (u64, u64), expected: &str) -> bool {
         let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
             return false;
         };
         rd.flatten().any(|e| {
             super::verified_turn_flock(
                 lock,
-                ino,
+                expected,
                 || std::fs::metadata(e.path()).ok().map(|m| (m.dev(), m.ino())),
                 || {
                     let path =
                         std::path::PathBuf::from(format!("/proc/{pid}/fdinfo")).join(e.file_name());
                     std::fs::read_to_string(path)
                 },
+                || pinned_flock(pid, e.file_name().to_str()?.parse().ok()?),
             )
         })
     }
