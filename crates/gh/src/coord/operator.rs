@@ -142,9 +142,14 @@ impl OperatorInbox {
         let last = bus.owner_event_last(&subject).await?;
         let mut after = last.as_ref().map_or(0, |m| m.seq);
         let checkpoint = last.and_then(|m| Status::checkpoint(&m.payload));
-        bus.owner_window(vec![subject.clone()], since, DateTime::MAX_UTC, |m| {
-            self.recover(sender, &m.payload);
-        })
+        bus.owner_window(
+            vec![subject.clone()],
+            since,
+            DateTime::<Utc>::MAX_UTC,
+            |m| {
+                self.recover(sender, &m.payload);
+            },
+        )
         .await?;
         // Recovery can span a long outage. Recheck progress before paging the owner.
         let (floor, at) = bus.inbox_ack(&Seat::new("operator")?).await?;
