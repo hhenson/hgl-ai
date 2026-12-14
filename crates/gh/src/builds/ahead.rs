@@ -91,7 +91,7 @@ pub struct Report {
     pub messages: Vec<String>,
     pub positions: Vec<Position>,
     pub stopped: Option<String>,
-    /// An active coordinator owns missing work and can refill it on a later look.
+    /// The coordinator can refresh stale pins or refill work on a later look.
     pub awaiting_refill: bool,
     pin_changed: bool,
     /// Obsolete builds that already started and will finish (hgl-ai#1755).
@@ -312,15 +312,7 @@ impl Queue {
         .await?;
         let result = async {
             let main = forge.main_head(repo).await?;
-            let recipe = recipe(bus, repo).await?;
-            let request = Replacement {
-                bus,
-                repo,
-                builds,
-                lock: &lock,
-                names,
-                recipe,
-            };
+            let request = Replacement::new(bus, repo, builds, &lock, names).await?;
             if s.gate_ahead(repo) {
                 return Box::pin(request.join(forge, s, &main, targets)).await;
             }
@@ -477,7 +469,7 @@ impl Queue {
     }
 }
 
-struct Replacement<'a> {
+pub(super) struct Replacement<'a> {
     bus: &'a Bus,
     repo: &'a str,
     builds: &'a GateBuilds,
@@ -486,12 +478,73 @@ struct Replacement<'a> {
     recipe: u64,
 }
 
-async fn recipe(bus: &Bus, repo: &str) -> Result<u64> {
-    Ok(store::recipe_get(bus, repo, None)
-        .await
-        .map_err(store_err)?
-        .ok_or_else(|| invalid(format!("no recipe for {repo} on the hub")))?
-        .revision)
+impl<'a> Replacement<'a> {
+    pub(super) async fn new(
+        bus: &'a Bus,
+        repo: &'a str,
+        builds: &'a GateBuilds,
+        lock: &'a LandLock,
+        names: Vec<String>,
+    ) -> Result<Self> {
+        let recipe = store::recipe_get(bus, repo, None)
+            .await
+            .map_err(store_err)?
+            .ok_or_else(|| invalid(format!("no recipe for {repo} on the hub")))?
+            .revision;
+        Ok(Self {
+            bus,
+            repo,
+            builds,
+            lock,
+            names,
+            recipe,
+        })
+    }
+
+    /// A manual request may already have sent this tree on a previous main.
+    /// Keep Ready on actual main and leave exact-pair recovery to the gate.
+    pub(super) async fn ready(
+        &self,
+        forge: &impl Forge,
+        trees: &LandingTrees,
+        pr: u64,
+        head: &str,
+        main: &str,
+    ) -> Result<Vec<VerdictResult>> {
+        let (bus, repo, recipe) = (self.bus, self.repo, self.recipe);
+        let requests = Requests::Ready(self.builds, self.lock);
+        let active = Box::pin(active::Active::read(
+            bus,
+            forge,
+            None,
+            repo,
+            recipe,
+            &Record::default(),
+        ))
+        .await?;
+        let mut states = Vec::new();
+        for name in &self.names {
+            let want = Want {
+                repo,
+                pr,
+                name,
+                head,
+                main,
+                recipe,
+            };
+            let state = if let Some(id) = active.other_base(&want, trees).await {
+                match Box::pin(verdict_for(bus, Requests::InspectAhead, Some(trees), &want)).await?
+                {
+                    super::VerdictState::Missing(_) => super::VerdictState::Building(id.into()),
+                    state => state,
+                }
+            } else {
+                Box::pin(verdict_for(bus, requests, Some(trees), &want)).await?
+            };
+            states.push((name.clone(), state));
+        }
+        Ok(states)
+    }
 }
 
 mod active;

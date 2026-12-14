@@ -46,6 +46,13 @@ pub enum VerdictState {
 /// and again for a build that was lost).
 pub const MAX_ASKS: u32 = 3;
 
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    pub(crate) static READY_INTENT: std::cell::Cell<Option<(
+        tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>,
+    )>>;
+}
+
 /// The last request for one verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Asked {
@@ -139,6 +146,7 @@ pub(crate) async fn requested_bases_on_hold(
 #[derive(Clone, Copy)]
 pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
+    Ready(&'a GateBuilds, &'a LandLock),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
     Ahead(&'a GateBuilds, &'a LandLock),
     /// Main-only request outside the active queue. Never take over an ahead job.
@@ -237,6 +245,10 @@ impl GateBuilds {
         builds
     }
 
+    fn supports_base(&self, builder: &BuilderRecord) -> bool {
+        self.ahead.as_ref().is_none_or(Vec::is_empty) || builder.projected_bases
+    }
+
     /// The build asked for `w`'s exact head, `main` and recipe, if any.
     fn asked(&self, w: &Want<'_>) -> Option<Asked> {
         self.asked
@@ -307,8 +319,7 @@ impl GateBuilds {
         }
         if recovering
             && self.ahead.is_some()
-            && (self.ahead.as_ref().is_some_and(|parts| !parts.is_empty())
-                && !builder.projected_bases
+            && (!self.supports_base(builder)
                 || self.spare_only
                     && Box::pin(spare_builders(bus, vec![builder.clone()], builder.platform))
                         .await?
@@ -366,6 +377,13 @@ fn keeps_queue(builders: &[BuilderRecord], label: &str) -> bool {
             && b.power.awake()
             && (b.state == "draining" || (b.state == "active" && b.reachable))
     })
+}
+
+/// Could the coordinator publish here once the current work finishes?
+fn eligible_after_work(builder: &BuilderRecord) -> bool {
+    let mut idle = builder.clone();
+    idle.busy = 0;
+    idle.ready()
 }
 
 /// The trees that would land, read from the repository's remote once per (head, base)
@@ -1130,7 +1148,8 @@ async fn resolve(
 ) -> Result<VerdictState> {
     let (builds, lock) = match requests {
         Requests::Landing(builds) => (builds, None),
-        Requests::Train(Some((builds, lock)))
+        Requests::Ready(builds, lock)
+        | Requests::Train(Some((builds, lock)))
         | Requests::Ahead(builds, lock)
         | Requests::Manual(builds, lock, _) => (Some(builds), Some(lock)),
         Requests::Train(None) | Requests::InspectAhead | Requests::RefillStatus(_) => (None, None),
@@ -1373,8 +1392,19 @@ async fn resolve(
                         .as_ref()
                         .is_some_and(|s| s.status == BuildStatus::Queued);
             if unsent && !moved && inspect {
-                // Recover by the same ID even if the builder is still live.
-                // dispatch() checks whether the publish actually made it.
+                // A queued summary precedes publication. Recovery must send
+                // to this particular builder, even if another has room.
+                if let Requests::RefillStatus(plan) = requests {
+                    let builder = builders
+                        .iter()
+                        .find(|b| b.label == label)
+                        .expect("live builder");
+                    if !plan.supports_base(builder) || !eligible_after_work(builder) {
+                        return Ok(VerdictState::Missing(Some(format!(
+                            "{label} cannot accept the unpublished build {id}"
+                        ))));
+                    }
+                }
                 return Ok(VerdictState::Missing(None));
             }
             if unsent
@@ -1476,7 +1506,10 @@ async fn resolve(
             return Ok(VerdictState::NotRun(reason.into()));
         }
     }
-    if attempts >= MAX_ASKS && (train || memory.is_some()) {
+    // A fresh coordinator shares the last dispatch's budget. In particular,
+    // alternating cache misses must not start a new budget on every look.
+    let count_attempts = train || refill || memory.is_some();
+    if attempts >= MAX_ASKS && count_attempts {
         if lock.is_some()
             && let Some(d) = &mut dispatch
         {
@@ -1496,14 +1529,11 @@ async fn resolve(
     let mut live: Vec<_> = builders
         .into_iter()
         .filter(|b| Some(b.label.as_str()) != avoid)
-        .filter(|b| builds.ahead.as_ref().is_none_or(|parts| parts.is_empty()) || b.projected_bases)
+        .filter(|b| builds.supports_base(b))
         .collect();
     if matches!(requests, Requests::RefillStatus(_)) {
         // Would any builder be eligible once its current work finishes?
-        live.retain_mut(|b| {
-            b.busy = 0;
-            b.ready()
-        });
+        live.retain(eligible_after_work);
     } else {
         // A burst of requests lands between heartbeats (hgl-ai#1928).
         live = Box::pin(committed(bus, live, platform)).await?;
@@ -1585,11 +1615,7 @@ async fn resolve(
         recipe: w.recipe,
         id,
         builder: builder.label.clone(),
-        asks: if !train && memory.is_none() {
-            1
-        } else {
-            attempts + 1
-        },
+        asks: if count_attempts { attempts + 1 } else { 1 },
         sdk_retried,
         why,
     };
@@ -1610,6 +1636,13 @@ async fn resolve(
         repo: Some(w.repo.into()),
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;
+    #[cfg(all(test, feature = "integration-tests"))]
+    if d.at_ready
+        && let Ok(Some((saved, resume))) = READY_INTENT.try_with(std::cell::Cell::take)
+    {
+        saved.send(()).unwrap();
+        resume.await.unwrap();
+    }
     builds
         .dispatch(bus, w, lock, &builder, &a.id, false, builds.at_ready)
         .await?;
@@ -1664,42 +1697,70 @@ pub async fn gate<G: crate::exec::Gh>(
             "{repo} names no local build verdicts ([github.gate.{repo}] verdicts)"
         )));
     }
-    let p = crate::gate::fetch_pr(gh, s, repo, pr).await?;
-    if p.merged || p.state != "open" {
-        return Err(Error::Invalid(format!("{repo} #{pr} is not open")));
-    }
-    if let Some(head) = expect
-        && p.head != head
-    {
-        return Err(Error::Invalid(format!(
-            "{repo} #{pr} is at {}, not {}",
-            crate::short(&p.head),
-            crate::short(head)
-        )));
-    }
-    let main = crate::gate::main_head(gh, s, repo).await?;
-    let mut out = Vec::new();
-    if crate::gate::skip_local_verdicts(gh, s, repo, &main, &p.head, &rules.verdicts_skip_paths)
-        .await?
-    {
-        return Ok((p.head, main, out));
-    }
-    let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
-    for name in rules.verdicts {
-        let st = verdict_state_with(
-            Some(bus),
-            Requests::Landing(Some(builds)),
-            Some(&trees),
-            repo,
-            pr,
-            &name,
-            &p.head,
-            &main,
+    // Manual and Ready publishers share admission from reading the pins
+    // through delivery. A lost lease prevents an old intent from sending.
+    let lock = if builds.at_ready && s.gate_ahead(repo) {
+        Some(
+            LandLock::acquire_named(
+                bus,
+                &format!("lock.gate.ahead.{repo}"),
+                builds.sender.as_str(),
+                std::time::Duration::ZERO,
+            )
+            .await?,
         )
-        .await?;
-        out.push((name, st));
+    } else {
+        None
+    };
+    let result = async {
+        let p = crate::gate::fetch_pr(gh, s, repo, pr).await?;
+        if p.merged || p.state != "open" {
+            return Err(Error::Invalid(format!("{repo} #{pr} is not open")));
+        }
+        if let Some(head) = expect
+            && p.head != head
+        {
+            return Err(Error::Invalid(format!(
+                "{repo} #{pr} is at {}, not {}",
+                crate::short(&p.head),
+                crate::short(head)
+            )));
+        }
+        let main = crate::gate::main_head(gh, s, repo).await?;
+        let mut out = Vec::new();
+        if crate::gate::skip_local_verdicts(gh, s, repo, &main, &p.head, &rules.verdicts_skip_paths)
+            .await?
+        {
+            return Ok((p.head, main, out));
+        }
+        let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
+        if let Some(lock) = &lock {
+            let forge = crate::forge::for_repo(gh, s, repo)?;
+            let request = ahead::Replacement::new(bus, repo, builds, lock, rules.verdicts).await?;
+            let states = Box::pin(request.ready(&forge, &trees, pr, &p.head, &main)).await?;
+            return Ok((p.head, main, states));
+        }
+        for name in rules.verdicts {
+            let st = verdict_state_with(
+                Some(bus),
+                Requests::Landing(Some(builds)),
+                Some(&trees),
+                repo,
+                pr,
+                &name,
+                &p.head,
+                &main,
+            )
+            .await?;
+            out.push((name, st));
+        }
+        Ok((p.head, main, out))
     }
-    Ok((p.head, main, out))
+    .await;
+    if let Some(lock) = lock {
+        lock.release().await;
+    }
+    result
 }
 
 #[cfg(test)]

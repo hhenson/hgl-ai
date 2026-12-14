@@ -2,6 +2,14 @@
 //! outside the active queue may ask for work independently on actual main.
 use super::*;
 
+impl Report {
+    fn wait_for_refresh(mut self) -> Self {
+        self.stopped = Some("waiting for the coordinator to refresh its queue".into());
+        self.awaiting_refill = true;
+        self
+    }
+}
+
 impl Snapshot {
     fn order(&self, targets: &[Target], report: &mut Report) -> bool {
         let order: Vec<_> = self.targets.iter().map(|t| format!("#{}", t.pr)).collect();
@@ -107,8 +115,7 @@ impl Replacement<'_> {
         // Replacement records the queue before it publishes jobs and only
         // then checkpoints the snapshot. Even the first snapshot can be absent.
         if record.coordinator && !record.targets.is_empty() && saved.queue_revision != revision {
-            report.stopped = Some("waiting for the coordinator to refresh its queue".into());
-            return Ok(report);
+            return Ok(report.wait_for_refresh());
         }
         let mut outside = Vec::new();
         let mut prefix = 0;
@@ -171,8 +178,7 @@ impl Replacement<'_> {
                 || saved.skip_paths != paths
                 || saved.queue_revision != revision
             {
-                report.stopped = Some("waiting for the coordinator to refresh its queue".into());
-                return Ok(report);
+                return Ok(report.wait_for_refresh());
             }
             // A request for just a follower still depends on every predecessor.
             if let Some(reason) = saved.changed(forge, repo, prefix).await? {
@@ -245,11 +251,14 @@ impl Replacement<'_> {
             return Ok(report);
         }
         for (pr, head) in &outside {
-            if let Head::Blocked(reason) = current_head(forge, repo, *pr, Some(head), draft).await?
-            {
-                report.stopped = Some(reason);
-                return Ok(report);
-            }
+            report.stopped = match current_head(forge, repo, *pr, Some(head), draft).await? {
+                Head::Blocked(reason) => Some(reason),
+                Head::Current { draft: now, .. } if now != draft => {
+                    Some(format!("{repo} #{pr}: draft status changed"))
+                }
+                Head::Current { .. } => continue,
+            };
+            return Ok(report);
         }
         confirm_main(forge, repo, main).await?;
         positions.sort_by_key(|pos| targets.iter().position(|t| t.pr == pos.pr));

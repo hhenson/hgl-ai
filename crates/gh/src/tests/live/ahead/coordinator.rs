@@ -556,6 +556,9 @@ async fn clean_receipts_drive_replacements_and_a_landing_preserves_running_work(
     run.status = BuildStatus::Running;
     runs::run_put(&t.r.b, &run).await.unwrap();
     t.main = t.land(&t.main, &t.r.head);
+    let stale = t.ask("8").await;
+    assert!(stale.awaiting_refill && stale.positions.is_empty());
+    assert!(stale.stopped.unwrap().contains("refresh"));
     t.reconcile(&mut coord, true).await.unwrap();
     assert_eq!(t.jobs().await.len(), 3);
     assert_eq!(t.run(&jobs[2]).await.status, BuildStatus::Queued);
@@ -736,6 +739,23 @@ async fn unsent_follower(t: &Rig) -> (Value, &'static str) {
 async fn restart_finishes_an_unsent_follower_with_the_same_online_builder_and_id() {
     let t = Rig::start(false).await;
     let (checkpoint, id) = unsent_follower(&t).await;
+    // The queued summary is durable, the build note is not.
+    let mut pending = t.run(&t.jobs().await[0]).await;
+    pending.id = id.into();
+    pending.issue = Some(8);
+    pending.head = Some(t.b.clone());
+    pending.base = Some(checkpoint["positions"][1]["base"].as_str().unwrap().into());
+    runs::run_put(&t.r.b, &pending).await.unwrap();
+    let mut builder = super::super::train::parked_builder(&t.r).await;
+    assert!(t.ask("8").await.awaiting_refill);
+    builder.state = "draining".into();
+    t.r.b.builder_put(&builder).await.unwrap();
+    let blocked = t.ask("8").await;
+    assert!(!blocked.awaiting_refill);
+    assert!(
+        matches!(&blocked.positions[0].states[0].1, VerdictState::Missing(Some(why)) if why.contains("parked"))
+    );
+    Rig::idle_builder(&t.r).await;
     for _ in 0..2 {
         t.reconcile(&mut Coordinator::default(), false)
             .await
@@ -782,23 +802,39 @@ async fn a_manual_gate_reuses_a_pass_but_rechecks_a_changed_tree() {
     let job = &t.jobs().await[0];
     // An outsider's Ready job has neither a queue projection nor a checkout.
     let ready = crate::builds::GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
-    crate::builds::verdict_state(
-        Some(&t.r.b),
-        Some(&ready),
-        "demo",
-        8,
-        t.r.name,
-        &t.b,
-        &t.main,
-    )
-    .await
-    .unwrap();
+    let fx = t.queue_forge(false);
+    let (saved, paused) = tokio::sync::oneshot::channel();
+    let (resume, resumed) = tokio::sync::oneshot::channel();
+    let publish = crate::builds::READY_INTENT.scope(
+        std::cell::Cell::new(Some((saved, resumed))),
+        fx.run(crate::builds::gate(
+            &fx.gh,
+            &fx.s,
+            &t.r.b,
+            &ready,
+            "demo",
+            8,
+            Some(&t.b),
+        )),
+    );
+    let advance = async {
+        paused.await.unwrap();
+        assert_eq!(t.jobs().await.len(), 1);
+        git(&t.r.seed, &["checkout", "main"]);
+        git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
+        git(&t.r.seed, &["push", "origin", "main"]);
+        // The manual publisher cannot enter between intent and delivery.
+        assert!(matches!(
+            t.r.b.lock_acquire("lock.gate.ahead.demo", "manual").await,
+            Err(hgl_ai_bus::BusError::Held { .. })
+        ));
+        resume.send(()).unwrap();
+    };
+    let (published, ()) = tokio::join!(Box::pin(publish), advance);
+    published.unwrap();
     let pending = &t.jobs().await[1];
     assert!(pending.at_ready && t.run(pending).await.tree.is_none());
     let tree = json!(report.positions[0].tree);
-    git(&t.r.seed, &["checkout", "main"]);
-    git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
-    git(&t.r.seed, &["push", "origin", "main"]);
     t.main = git(&t.r.seed, &["rev-parse", "HEAD"]);
     let queued = t.ask("9 8").await;
     assert!(
@@ -807,6 +843,21 @@ async fn a_manual_gate_reuses_a_pass_but_rechecks_a_changed_tree() {
     assert!(
         matches!(&queued.positions[0].states[0].1, VerdictState::Building(id) if id == &job.id)
     );
+    // Reverse the order. Ready must also see the manual job across bases.
+    let fx = t.queue_forge(false);
+    let (_, _, states) = fx
+        .run(crate::builds::gate(
+            &fx.gh,
+            &fx.s,
+            &t.r.b,
+            &ready,
+            "demo",
+            9,
+            Some(&t.c),
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(&states[0].1, VerdictState::Building(id) if id.contains(&job.id)));
     t.finish(job, &tree, BuildStatus::Pass).await;
     let joined = t.ask("9").await;
     assert!(
@@ -994,6 +1045,7 @@ async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
     let snapshot = t.snapshot().await;
     bus.state_del("coord.ahead.demo").await.unwrap();
     let interrupted = t.ask("8").await;
+    assert!(interrupted.awaiting_refill);
     assert!(interrupted.stopped.unwrap().contains("refresh"));
     assert!(interrupted.positions.is_empty());
     assert_eq!(t.jobs().await.len(), 2);
@@ -1001,6 +1053,7 @@ async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
         .await
         .unwrap();
     let reversed = t.ask("9 8 7").await;
+    assert!(!reversed.awaiting_refill);
     assert!(reversed.messages[0].contains("#7 #8"));
     assert!(reversed.stopped.unwrap().contains("order differs"));
     let pushed = t.queue_forge(false);
@@ -1015,6 +1068,15 @@ async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
     let follower = t.poll(&mut Queue::default(), &late, "8").await.unwrap();
     assert!(follower.stopped.unwrap().contains("#7: draft"));
     assert!(follower.positions.is_empty());
+    let promoted = t.queue_forge(false);
+    promoted
+        .api
+        .set(|r| r.pulls.get_mut(&8).unwrap().draft = true);
+    promoted
+        .api
+        .change_on_read("pulls/8", 3, |r| r.pulls.get_mut(&8).unwrap().draft = false);
+    let changed = t.poll(&mut Queue::default(), &promoted, "8").await.unwrap();
+    assert!(changed.stopped.is_some() && changed.positions.is_empty());
     let stale = t.ask(&format!("8@{}", t.c)).await;
     assert!(stale.stopped.unwrap().contains("head changed"));
     assert_eq!(t.jobs().await.len(), 2);
@@ -1260,6 +1322,36 @@ async fn refill_defers_the_platform_if_the_leader_loses_the_lease() {
         VerdictState::NotRun(_)
     ));
     assert!(!refused.awaiting_refill);
+    // Two lanes both missing the cache must not alternate forever across looks.
+    let mut spare = builder.clone();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    bus.builder_put(&spare).await.unwrap();
+    let miss = async |job: &BuildJob| {
+        let mut run = t.run(job).await;
+        run.status = BuildStatus::NotRun;
+        run.reason = Some(runs::CARGO_CACHE_MISS.into());
+        runs::run_put(bus, &run).await.unwrap();
+        t.reconcile(&mut Coordinator::default(), false)
+            .await
+            .unwrap();
+    };
+    miss(&refilled[1]).await;
+    let inbox = [spare.inbox];
+    let (notes, _) = bus.read_page(&inbox, 1, 10).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    let retry: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
+    assert_eq!(retry.issue, 8);
+    miss(&retry).await;
+    let third = &t.jobs().await[2];
+    assert_eq!(third.issue, 8);
+    miss(third).await;
+    assert_eq!(bus.read_page(&inbox, 1, 10).await.unwrap().0.len(), 1);
+    let exhausted = t.ask("8").await;
+    assert!(matches!(
+        exhausted.positions[0].states[0].1,
+        VerdictState::NotRun(_)
+    ));
     t.r.stop().await;
 }
 

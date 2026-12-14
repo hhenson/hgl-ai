@@ -171,14 +171,8 @@ impl Coordinator {
                 return Ok(());
             }
             let builds = GateBuilds::at_ready(sender.clone(), format!("{sender}, ahead"));
-            let request = Replacement {
-                bus,
-                repo,
-                lock: &lock,
-                builds: &builds,
-                recipe: recipe(bus, repo).await?,
-                names: s.gate_rules(repo).verdicts,
-            };
+            let request =
+                Replacement::new(bus, repo, &builds, &lock, s.gate_rules(repo).verdicts).await?;
             // A queue saved before #1988 has no per-pair trees.
             for pos in old.positions.iter().chain(&old.live_positions) {
                 for name in &old.names {

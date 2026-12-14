@@ -207,6 +207,7 @@ fn transient(e: &Error) -> bool {
     matches!(
         e,
         Error::Bus(_)
+            | Error::Locked(_)
             | Error::RateLimited(_)
             | Error::Held { .. }
             | Error::LeaseLost(_)
