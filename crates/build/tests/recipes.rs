@@ -413,12 +413,17 @@ fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
                 .output()
                 .unwrap();
             assert_eq!(result.status.success(), expected, "{step}: {result:?}");
+            if status != 0 {
+                assert_eq!(result.status.code(), Some(status), "{step}: {result:?}");
+                assert_eq!(result.stdout, output.as_bytes(), "{step}: {result:?}");
+            }
         };
         let gate = tests.join("hgraph/gate.txt");
         let passed = "test nested::two ... ok\ntest one ... ok\n";
         fs::write(&gate, "one\nnested::two").unwrap();
         check(passed, 0, true);
         check(passed, 1, false);
+        check("test one ... ok\n", 137, false);
         check("test one ... ok\n", 0, false);
         check("test one ... ok\ntest other ... ok\n", 0, false);
         check("running 0 tests\n", 0, false);

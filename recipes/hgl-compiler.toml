@@ -300,8 +300,16 @@ if [ -f "$gate" ]; then
         set -- "$@" "$name"
     done < "$gate"
 fi
-cargo test --locked -p hgl_cli --test "$target" --message-format=json -- --ignored --test-threads="$cases" --format=pretty --color=never "$@" > "$results/log" || { cat "$results/log"; exit 1; }
-cat "$results/log"
+# POSIX sh reports only tee's status. Preserve Cargo's, including 137.
+tee_status=0
+{
+    status=0
+    cargo test --locked -p hgl_cli --test "$target" --message-format=json -- --ignored --test-threads="$cases" --format=pretty --color=never "$@" || status=$?
+    echo "$status" > "$results/status"
+} | tee "$results/log" || tee_status=$?
+read -r status < "$results/status"
+[ "$status" -eq 0 ] || exit "$status"
+[ "$tee_status" -eq 0 ] || exit "$tee_status"
 sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$results/log" > "$results/passed"
 [ -s "$results/passed" ] || { echo "no SDK cases passed" >&2; exit 1; }
 if [ -f "$results/expected" ]; then
@@ -616,8 +624,16 @@ if [ -f "$gate" ]; then
         set -- "$@" "$name"
     done < "$gate"
 fi
-cargo test --locked -p hgl_cli --test "$target" --config "profile.dev.package.'*'.opt-level=3" --message-format=json -- --ignored --test-threads="$cases" --format=pretty --color=never "$@" > "$results/log" || { cat "$results/log"; exit 1; }
-cat "$results/log"
+# POSIX sh reports only tee's status. Preserve Cargo's, including 137.
+tee_status=0
+{
+    status=0
+    cargo test --locked -p hgl_cli --test "$target" --config "profile.dev.package.'*'.opt-level=3" --message-format=json -- --ignored --test-threads="$cases" --format=pretty --color=never "$@" || status=$?
+    echo "$status" > "$results/status"
+} | tee "$results/log" || tee_status=$?
+read -r status < "$results/status"
+[ "$status" -eq 0 ] || exit "$status"
+[ "$tee_status" -eq 0 ] || exit "$tee_status"
 sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$results/log" > "$results/passed"
 [ -s "$results/passed" ] || { echo "no SDK cases passed" >&2; exit 1; }
 if [ -f "$results/expected" ]; then
