@@ -968,6 +968,161 @@ fn a_recipe_is_not_run_in_another_repositorys_checkout() {
     assert!(reason.contains("hgl-compiler"), "{reason}");
 }
 
+/// hgl-ai#2219: a review clone's origin is another local checkout whose basename names
+/// the clone, not the repository. Resolve through that checkout's own origin: a clone of
+/// hgl-ai may run the hgl-ai recipe.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_clone_runs_its_repositorys_recipe() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("hgl-ai");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "--quiet", "-b", "main"]);
+    git(
+        &source,
+        &["commit", "--quiet", "--allow-empty", "-m", "seed"],
+    );
+    git(
+        &source,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge.example.test/owner/hgl-ai.git",
+        ],
+    );
+    let review = tmp.path().join("pr2212-d211810-r22");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            review.to_str().unwrap(),
+        ],
+    );
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let ws = Workspace {
+        src: review.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"hgl-ai\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let meta = Meta {
+        repo: "hgl-ai".into(),
+        ..Meta::default()
+    };
+    let opts = Options {
+        log_dir: tmp.path().join("logs"),
+        ..Options::default()
+    };
+    let d = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    assert_eq!(
+        d.summary.status,
+        BuildStatus::Pass,
+        "{:?}",
+        d.summary.reason
+    );
+    assert_eq!(d.summary.steps.len(), 1, "{:?}", d.summary.steps);
+}
+
+/// hgl-ai#2219: resolving through a local origin still refuses a genuine
+/// cross-repository checkout before any recipe step.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_clone_of_another_repository_is_not_run() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("hgl_core");
+    std::fs::create_dir_all(&source).unwrap();
+    git(&source, &["init", "--quiet", "-b", "main"]);
+    git(
+        &source,
+        &["commit", "--quiet", "--allow-empty", "-m", "seed"],
+    );
+    git(
+        &source,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge.example.test/owner/hgl_core.git",
+        ],
+    );
+    let review = tmp.path().join("pr2212-d211810-r22");
+    git(
+        tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            source.to_str().unwrap(),
+            review.to_str().unwrap(),
+        ],
+    );
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let ws = Workspace {
+        src: review.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+        slot: false,
+    };
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"hgl-ai\"\n[[step]]\nname = \"it\"\nrun = \"true\"\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let meta = Meta {
+        repo: "hgl-ai".into(),
+        ..Meta::default()
+    };
+    let opts = Options {
+        log_dir: tmp.path().join("logs"),
+        ..Options::default()
+    };
+    let d = driver::drive(
+        &ex,
+        &ws,
+        &recipe,
+        &meta,
+        &opts,
+        &Cancel::default(),
+        &mut |_| {},
+    );
+    let s = d.summary;
+    assert_eq!(
+        s.status,
+        BuildStatus::NotRun,
+        "{}",
+        s.reason.as_deref().unwrap_or_default()
+    );
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+    let reason = s.reason.unwrap_or_default();
+    assert!(reason.contains("hgl_core"), "{reason}");
+    assert!(reason.contains("hgl-ai"), "{reason}");
+}
+
 /// hgl-ai#1196: a plain directory is no repository's checkout, even inside another
 /// repository's tree (a test fixture under a target dir in a checkout, as on GitHub CI).
 /// The enclosing repository's origin names another repository, and the recipe still runs.

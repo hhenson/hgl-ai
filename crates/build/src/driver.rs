@@ -2,7 +2,7 @@
 //! needs checked, run by an executor into `<log_dir>/<step>.log`, parsed, and gathered
 //! into a [`Summary`]. It stops at the first failing step unless told to keep going.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -251,22 +251,78 @@ fn read_log(p: &Path) -> Vec<u8> {
     b
 }
 
-/// The repository a checkout belongs to, from its `origin` remote's URL (the last path
-/// segment, without `.git`). `None` when the checkout is not a repository's top level,
-/// has no origin, or its origin does not name a repository: a plain directory, a
-/// fixture, or a remote Git cannot read. A plain directory inside another repository's
-/// tree is not that repository's checkout (hgl-ai#1196).
+/// How many local-path origins a checkout's identity may be followed through.
+const MAX_LOCAL_ORIGIN_HOPS: usize = 8;
+
+/// The repository a checkout belongs to, from its `origin` remote. A local-path origin
+/// is another checkout: resolve through that checkout's own origin (hgl-ai#2219). A
+/// remote URL names its repository by the last path segment, without `.git`. `None` when
+/// the checkout is not a repository's top level, has no origin, or its origin does not
+/// name a repository: a plain directory, a fixture, or a remote Git cannot read. A plain
+/// directory inside another repository's tree is not that repository's checkout
+/// (hgl-ai#1196).
 fn checkout_repo(exec: &dyn Executor, ws: &Workspace) -> Option<String> {
     // An empty prefix is the top level. Git reports it relative to `ws.src`, so no path
     // spelling (a symlinked temp dir, a remote host's) has to match.
     exec.git(&ws.src, &["rev-parse", "--show-prefix"])
         .ok()
         .filter(|o| o.ok && o.stdout.trim().is_empty())?;
-    let out = exec
-        .git(&ws.src, &["remote", "get-url", "origin"])
-        .ok()
-        .filter(|o| o.ok)?;
-    repo_from_url(out.stdout.trim())
+    resolve_origin(&ws.src, |dir| {
+        exec.git(dir, &["remote", "get-url", "origin"])
+            .ok()
+            .filter(|o| o.ok)
+            .map(|o| o.stdout.trim().to_owned())
+    })
+}
+
+/// Follow `origin` through local checkouts until a remote URL names the repository.
+fn resolve_origin(start: &str, origin: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut dir = start.to_owned();
+    let mut seen = BTreeSet::new();
+    let mut fallback = None;
+    loop {
+        if !seen.insert(dir.clone()) || seen.len() > MAX_LOCAL_ORIGIN_HOPS {
+            return fallback;
+        }
+        let Some(url) = origin(&dir) else {
+            return fallback;
+        };
+        match local_origin_path(&url, &dir) {
+            Some(next) => {
+                fallback = repo_from_url(&url);
+                dir = next;
+            }
+            None => return repo_from_url(&url),
+        }
+    }
+}
+
+/// The path of a local-path origin URL, resolved against the checkout's directory.
+/// Remote URLs, including scp-like `host:path`, are not local paths.
+fn local_origin_path(url: &str, cwd: &str) -> Option<String> {
+    if url.lines().count() != 1 {
+        return None;
+    }
+    let url = url.trim();
+    if let Some(rest) = url.strip_prefix("file://") {
+        let path = if rest.starts_with('/') {
+            rest
+        } else if let Some(path) = rest.strip_prefix("localhost")
+            && path.starts_with('/')
+        {
+            path
+        } else {
+            return None;
+        };
+        return Some(path.to_owned());
+    }
+    if url.starts_with('/') || std::path::Path::new(url).is_absolute() {
+        return Some(url.to_owned());
+    }
+    if matches!(url, "." | "..") || url.starts_with("./") || url.starts_with("../") {
+        return Some(Path::new(cwd).join(url).display().to_string());
+    }
+    None
 }
 
 /// A known origin name can be checked before exporting a worktree.
@@ -783,7 +839,10 @@ fn compiler_recipe() -> Recipe {
 
 #[cfg(test)]
 mod tests {
-    use super::{checkout_ids, repo_from_url, repository_mismatch, step_rejection_reason};
+    use super::{
+        checkout_ids, local_origin_path, repo_from_url, repository_mismatch, resolve_origin,
+        step_rejection_reason,
+    };
     use crate::recipe::Recipe;
     use hgl_ai_proto::build::Platform;
 
@@ -819,6 +878,63 @@ mod tests {
         ] {
             assert_eq!(repo_from_url(url).as_deref(), want, "{url}");
         }
+    }
+
+    /// hgl-ai#2219: a local-path origin names another checkout, whose own origin names
+    /// the repository; remote and scp-like URLs are not local paths.
+    #[test]
+    fn a_local_origin_resolves_through_its_checkout() {
+        let mut origins = std::collections::BTreeMap::new();
+        origins.insert(
+            "/work/hgl-ai",
+            "https://forge.example.test/owner/hgl-ai.git",
+        );
+        origins.insert("/work/hgl_core", "file:///work/hgl_core.git");
+        origins.insert(
+            "/work/self-hosted",
+            "https://forge.example.test/owner/hgl-ai.git",
+        );
+        origins.insert("/work/review", "/work/hgl-ai");
+        origins.insert("/work/file", "file:///work/self-hosted");
+        origins.insert("/work/core-review", "/work/hgl_core");
+        origins.insert("/work/plain", "/work/no-origin");
+        origins.insert("/work/plain-relative", "../no-origin");
+        let resolve = |dir: &str| origins.get(dir).map(|url| (*url).to_owned());
+        assert_eq!(
+            resolve_origin("/work/review", resolve).as_deref(),
+            Some("hgl-ai")
+        );
+        assert_eq!(
+            resolve_origin("/work/file", resolve).as_deref(),
+            Some("hgl-ai")
+        );
+        assert_eq!(
+            resolve_origin("/work/core-review", resolve).as_deref(),
+            Some("hgl_core")
+        );
+        assert_eq!(
+            resolve_origin("/work/plain", resolve).as_deref(),
+            Some("no-origin")
+        );
+        assert_eq!(
+            resolve_origin("/work/plain-relative", resolve).as_deref(),
+            Some("no-origin")
+        );
+        assert_eq!(
+            resolve_origin("/work/remote", |_| Some(
+                "git@forge.example.test:owner/hgl-ai.git".into()
+            ))
+            .as_deref(),
+            Some("hgl-ai")
+        );
+        assert_eq!(
+            local_origin_path("../hgl-ai", "/work/seat/review").as_deref(),
+            Some("/work/seat/review/../hgl-ai")
+        );
+        assert_eq!(
+            local_origin_path("git@forge.example.test:owner/hgl-ai.git", "/work"),
+            None
+        );
     }
 
     /// hgl-ai#887: a mismatch names both repositories; agreement is no diagnosis.

@@ -376,7 +376,8 @@ cargo test --locked -p hgl-ai-build --features integration-tests --test remove &
 cargo test --locked -p hgl-ai-build --features integration-tests --test recipes --test local -- \
   hgl_ai_shared_rust_inputs_select_the_test_step jetbrains_plugin_checks_the_jdk_banner \
   unnamed_files_are_listed a_clone_whose_core a_plain_directory_inside a_recipe_is_not_run \
-  a_step_reads_the_sources concurrent_checkouts_share every_configured_sdk local_merge_uses_builder &&
+  a_local_origin_clone a_step_reads_the_sources concurrent_checkouts_share \
+  every_configured_sdk local_merge_uses_builder &&
 cargo test --locked -p hgl-ai-install --features integration-tests --lib -- \
   system::tests::a_planted_symlink system::tests::a_separate_client_user \
   system::tests::the_printed_token_step system::tests::the_secret_writer \
