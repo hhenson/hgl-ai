@@ -432,7 +432,12 @@ pub fn reroute(
     if summary_missing_sdks(done).is_empty() {
         return None;
     }
-    let needs = retry_needs(needs, &summary_sdk_needs(recipe, done));
+    let mut selected = summary_sdk_needs(recipe, done);
+    // Preparation can fail before the builder records its path selection.
+    if done.steps.is_empty() {
+        selected.extend(needs.all());
+    }
+    let needs = retry_needs(needs, &selected);
     let tag = done.reason.as_deref().and_then(missing_hgraph_tag);
     let c: Vec<_> = builders
         .iter()
@@ -569,6 +574,19 @@ mod tests {
         assert_eq!(retry(peer.clone()), None);
         peer.hgraph_sdk_tags = Some(keys(&["1.2.4"]));
         assert_eq!(retry(peer.clone()).as_deref(), Some("other"));
+        let mut complete = peer.clone();
+        complete.label = "complete".into();
+        complete.busy = complete.slots;
+        complete.sdks.as_mut().unwrap().insert("runtime".into());
+        let selected = reroute(
+            &[peer.clone(), complete],
+            &recipe(),
+            &done,
+            Platform::Macos,
+            None,
+            &needs(&["hgraph-sdks"], &["hgraph-deps", "runtime"]),
+        );
+        assert_eq!(selected.unwrap().label, "complete");
         peer.hgraph_sdk_tags = Some(keys(&[]));
         peer.provisions = keys(&["hgraph-sdks", "hgraph-deps"]);
         assert_eq!(retry(peer).as_deref(), Some("other"));

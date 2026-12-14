@@ -2106,6 +2106,8 @@ pub(crate) mod tests {
             "lib/cmake/hgraph/hgraphConfig.cmake",
             "lib/cmake/hgraph/hgraphTargets.cmake",
             "lib/cmake/hgraph/hgraphTargets-release.cmake",
+            "lib/cmake/hgraph/HgraphNativeDependencies.cmake",
+            "lib/cmake/hgraph/HgraphFetchDependencies.cmake",
         ] {
             let path = sdk.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();

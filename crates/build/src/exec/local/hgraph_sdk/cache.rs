@@ -56,6 +56,9 @@ fn installed(dir: &Path) -> bool {
         && ["Config", "Targets", "Targets-release"]
             .iter()
             .all(|file| readable(&format!("lib/cmake/{PACKAGE}/{PACKAGE}{file}.cmake")))
+        && ["HgraphNativeDependencies", "HgraphFetchDependencies"]
+            .iter()
+            .all(|file| readable(&format!("lib/cmake/{PACKAGE}/{file}.cmake")))
 }
 
 // Resolve OS aliases in the existing ancestors, preserving missing components
@@ -687,6 +690,8 @@ mod tests {
             )),
             sdk.join("include/hgraph/version.h"),
             sdk.join("lib/cmake/hgraph/hgraphTargets.cmake"),
+            sdk.join("lib/cmake/hgraph/HgraphNativeDependencies.cmake"),
+            sdk.join("lib/cmake/hgraph/HgraphFetchDependencies.cmake"),
         ] {
             fs::remove_file(file).unwrap();
             assert!(local.hgraph_inventory().is_none());

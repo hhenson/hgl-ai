@@ -338,14 +338,39 @@ impl GateBuilds {
         let mut job = self.job(w, id)?;
         job.at_ready = at_ready;
         let note = request::note(self.sender.clone(), builder, &job).map_err(store_err)?;
-        let run = hgl_ai_build::store::run_get(bus, id)
-            .await
-            .map_err(store_err)?;
+        let run = store::run_revision(bus, id).await.map_err(store_err)?;
         if run
             .as_ref()
-            .is_some_and(|s| s.status != BuildStatus::Queued)
+            .is_some_and(|(s, _)| s.status != BuildStatus::Queued)
         {
             return Ok(true);
+        }
+        if recovering && let Some(tag) = &asked.sdk_tag {
+            let recipe = store::recipe_get(bus, w.repo, Some(w.recipe))
+                .await
+                .map_err(store_err)?;
+            if !request::serves_hgraph_tag(builder, tag)
+                || !recipe.is_some_and(|stored| {
+                    let keys = request::sdk_needs(&stored.recipe, builder.platform, &job).all();
+                    request::serves(builder, &keys) == Some(true)
+                })
+            {
+                // No retained delivery and no start. Fence even a delayed sender
+                // at the run revision, then re-read the intent for placement.
+                let (summary, revision) = run.unwrap_or_else(|| {
+                    let mut summary = request::queued(&job, builder);
+                    summary.recipe_rev = Some(w.recipe);
+                    (summary, 0)
+                });
+                confirm_dispatch(bus, lock).await?;
+                store::cancel_queued_revision(bus, summary, revision)
+                    .await
+                    .map_err(store_err)?;
+                return Err(Error::Bus(BusError::Conflict {
+                    key: hgl_ai_proto::build::run_key(id),
+                    expected: revision,
+                }));
+            }
         }
         if recovering
             && self.ahead.is_some()
@@ -363,7 +388,8 @@ impl GateBuilds {
             summary.recipe_rev = Some(w.recipe);
             match store::run_update(bus, &summary, 0).await {
                 Ok(()) => {}
-                Err(store::StoreError::Bus(BusError::Conflict { .. })) => {}
+                Err(store::StoreError::Bus(BusError::Conflict { .. }))
+                    if asked.sdk_tag.is_none() => {}
                 Err(e) => return Err(store_err(e)),
             }
         }
@@ -1334,6 +1360,12 @@ async fn resolve(
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
+                store::CANCELLED
+                    if sdk_tag.is_some() && dispatch.as_ref().is_some_and(|d| !d.sent) =>
+                {
+                    // An unpublished tag retry did not consume an attempt.
+                    attempts = attempts.saturating_sub(1);
+                }
                 reason if reason == store::ABANDONED || store::cancelled(reason) => {}
                 _ if moved || train || refill || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
@@ -1604,7 +1636,7 @@ async fn resolve(
         // build selected (r22): its builder compared the paths. Without its final
         // summary, every key the job may need: a builder that serves any selection.
         match (&recipe, &lacked_run) {
-            (Some(stored), Some(done)) => {
+            (Some(stored), Some(done)) if !done.steps.is_empty() => {
                 lacked.extend(request::summary_sdk_needs(&stored.recipe, done));
             }
             _ => lacked.extend(needs.all()),
