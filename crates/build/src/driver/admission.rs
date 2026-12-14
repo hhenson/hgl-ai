@@ -644,14 +644,6 @@ impl Client {
         } else {
             expected.unwrap_or_else(|| step.memcap_bytes())
         };
-        if minimum > self.host.total {
-            self.host
-                .remove_waiters(&mut state, |k| k == (self.id, index));
-            return Err(HostError::Failed(format!(
-                "requests {minimum} bytes, host step budget is {} bytes",
-                self.host.total
-            )));
-        }
         // Once queued, retries already include time spent taking the lock.
         let key = (self.id, index);
         if !state.queue.iter().any(|w| w.key == key) {
@@ -659,6 +651,13 @@ impl Client {
             wait.before_queue = wait
                 .before_queue
                 .saturating_add(self.host.now(monotonic).saturating_sub(attempted));
+        }
+        if minimum > self.host.total {
+            self.host.remove_waiters(&mut state, |k| k == key);
+            return Err(HostError::Failed(format!(
+                "requests {minimum} bytes, host step budget is {} bytes",
+                self.host.total
+            )));
         }
         let permit = self.request(&mut state, index, minimum, monotonic, true, |free| {
             let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
@@ -1047,8 +1046,10 @@ fn waiter(path: &std::path::Path) -> std::path::PathBuf {
     ))
 }
 
-// Older builders read exactly one pair from the waiter file. Only a
-// returning request can require extra pairs, kept under the same gate.
+// Older builders write a compact JSON pair and accept leading whitespace.
+// A leading newline means this writer also requires the supplemental file.
+const WITH_DEADLINES: &[u8] = b"\n";
+
 fn deadlines(path: &std::path::Path) -> std::path::PathBuf {
     path.with_file_name(format!(
         ".deadlines{}",
@@ -1115,11 +1116,17 @@ impl Ledger {
         }
         let path = waiter(&self.path);
         if let Some(protection) = state.protection(bound) {
-            std::fs::write(path, serde_json::to_vec(&protection.head)?)?;
             if protection.earlier.is_empty() {
+                std::fs::write(path, serde_json::to_vec(&protection.head)?)?;
                 remove_if_present(deadlines(&self.path))?;
             } else {
+                // Invalidate the old pair first. Until the final ']' both
+                // generations of reader fail closed, including on a retry.
+                use std::io::Write;
+                let mut head = std::fs::File::create(path)?;
+                head.write_all(WITH_DEADLINES)?;
                 std::fs::write(deadlines(&self.path), serde_json::to_vec(&protection)?)?;
+                head.write_all(&serde_json::to_vec(&protection.head)?)?;
             }
         } else {
             remove_if_present(path)?;
@@ -1215,16 +1222,18 @@ impl Ledger {
                             && since.is_none_or(|ours| (start, &path) < (ours, &self.path))
                     };
                     peers.blocked |= blocks(head);
-                    match std::fs::read(deadlines(&path)) {
-                        Ok(data) => {
-                            let extra: Protection = serde_json::from_slice(&data)?;
-                            // An older writer may reuse a dead process's path.
-                            if extra.head == head {
-                                peers.blocked |= extra.earlier.into_iter().any(blocks);
-                            }
+                    // A legacy owner reusing the path leaves any torn
+                    // supplement behind. Only a marked head claims it.
+                    if data.starts_with(WITH_DEADLINES) {
+                        let extra: Protection =
+                            serde_json::from_slice(&std::fs::read(deadlines(&path))?)?;
+                        if extra.head != head {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "waiter and supplemental deadlines disagree",
+                            ));
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
+                        peers.blocked |= extra.earlier.into_iter().any(blocks);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1738,22 +1747,43 @@ mod tests {
         assert!(head.take(80, true).is_none());
         peer_time(901);
         assert!(peer.take(20, true).is_none());
+        // Fail the supplemental write after the writer has started
+        // updating the head, then leave the supplemental path absent.
+        let path = &outgoing.ledger.as_ref().unwrap().path;
+        std::fs::create_dir(deadlines(path)).unwrap();
         time(902);
         assert!(returning.take(70, true).is_none());
+        std::fs::remove_dir(deadlines(path)).unwrap();
         drop(release);
+        peer_time(912);
+        // A third pool has no local queue to mask lost protection.
+        let mut third = shared_pool(dir.path());
+        third.script_clock()(912);
+        let fresh = third.build().client(|| {});
+        assert!(fresh.take(20, false).is_none());
+        outgoing.retry_waiter();
 
         // A previous-generation reader still sees the head's own pair.
-        let path = &outgoing.ledger.as_ref().unwrap().path;
         let legacy: Deadline =
             serde_json::from_slice(&std::fs::read(waiter(path)).unwrap()).unwrap();
         assert_eq!(
             legacy,
             (Duration::from_secs(900), Duration::from_secs(1020))
         );
+        // A marked head cannot stand alone or use a different head's data.
+        let extra = std::fs::read(deadlines(path)).unwrap();
+        std::fs::remove_file(deadlines(path)).unwrap();
+        assert!(fresh.take(20, false).is_none());
+        let other = Protection {
+            head: (Duration::ZERO, legacy.1),
+            earlier: vec![(Duration::from_secs(903), Duration::from_secs(920))],
+        };
+        std::fs::write(deadlines(path), serde_json::to_vec(&other).unwrap()).unwrap();
+        assert!(fresh.take(20, false).is_none());
+        std::fs::write(deadlines(path), extra).unwrap();
 
         // Only the 902 request is protected. The 901 request precedes
         // it, but a fresh request must still wait.
-        peer_time(912);
         assert!(peer.take(20, true).is_some());
         assert!(peer.take(20, false).is_none());
         time(913);
@@ -1761,6 +1791,28 @@ mod tests {
         peer_time(913);
         assert!(peer.take(20, false).is_some());
         peer_time(1020);
+        assert!(peer.take(20, false).is_none());
+    }
+
+    #[test]
+    fn a_legacy_writer_reusing_a_path_does_not_own_torn_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut incoming = shared_pool(dir.path());
+        let time = incoming.script_clock();
+        let peer = incoming.build().client(|| {});
+        let path = dir.path().join(format!("{LEDGER_PREFIX}1.0"));
+        // The previous process died during the supplemental write.
+        std::fs::write(waiter(&path), b"\n").unwrap();
+        std::fs::write(deadlines(&path), b"{").unwrap();
+        // A legacy pool takes over the path and replaces only the head.
+        let legacy = crate::lock::FileLock::lock(&path).unwrap();
+        legacy.rewrite(&record(0)).unwrap();
+        std::fs::remove_file(waiter(&path)).unwrap();
+        let pair = (Duration::from_secs(900), Duration::from_secs(1020));
+        std::fs::write(waiter(&path), serde_json::to_vec(&pair).unwrap()).unwrap();
+        time(912);
+        assert!(peer.take(20, false).is_some());
+        time(1020);
         assert!(peer.take(20, false).is_none());
     }
 
@@ -1846,6 +1898,14 @@ mod tests {
         // The retry's mutex wait already falls inside the queued interval.
         drop(held);
         assert_eq!(ask(1).unwrap().waited, Duration::from_secs(20));
+
+        let mut impossible = step("");
+        impossible.memcap_gb = Some(41);
+        assert!(matches!(
+            client.admit(2, "demo", &impossible, 1),
+            Err(HostError::Failed(_))
+        ));
+        assert_eq!(client.end_wait(2), Some(10_000));
     }
 
     #[test]

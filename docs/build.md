@@ -687,7 +687,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     delay supervision. Each pool publishes its head's join time and backfill
     deadline in `.wait.pool.<pid>.<n>` on the host monotonic clock. Later
     requests with earlier deadlines publish their own pairs alongside it
-    in `.deadlines.pool.<pid>.<n>`. Older builders read only the head pair.
+    in `.deadlines.pool.<pid>.<n>`. A leading newline in the head file marks
+    this requirement. The writer truncates the head and writes the marker,
+    then the supplemental file, then the head pair. Readers wait on a partial
+    head. Older builders read only the pair and write it without the marker,
+    so a reused path cannot claim a previous writer's supplemental file.
     While outgoing steps drain, the ledger wake retries failed queue updates.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
