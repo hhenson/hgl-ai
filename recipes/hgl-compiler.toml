@@ -266,6 +266,8 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 # The SDK script ignores the gate list when sanitizer flags are set.
 # Pass exact names to libtest on PRs. Older checkouts have no list and
 # still run all ignored cases. Keep the script's per-case job split.
+# Libtest succeeds on unmatched names. Check the actual passing names
+# in both samples and require at least one pass even without a list.
 [[step]]
 name = "sdk-sanitize"
 on = ["pull-request"]
@@ -287,14 +289,25 @@ export CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))
 target=hgraph
 [ -f crates/hgl_cli/tests/$target.rs ] || target=cpp
 gate=crates/hgl_cli/tests/$target/gate.txt
+results=$(mktemp -d "${TMPDIR:?}/sdk.XXXXXXXX")
+trap 'rm -rf "$results"' EXIT
 set --
 if [ -f "$gate" ]; then
-    set -- --exact
+    [ -s "$gate" ] || { echo "empty SDK gate list" >&2; exit 1; }
+    LC_ALL=C sort "$gate" > "$results/expected"
+    set -- --exact --
     while IFS= read -r name || [ -n "$name" ]; do
         set -- "$@" "$name"
     done < "$gate"
 fi
-cargo test --locked -p hgl_cli --test "$target" --message-format=json -- --ignored --test-threads="$cases" "$@"
+cargo test --locked -p hgl_cli --test "$target" --message-format=json -- --ignored --test-threads="$cases" --format=pretty --color=never "$@" > "$results/log" || { cat "$results/log"; exit 1; }
+cat "$results/log"
+sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$results/log" > "$results/passed"
+[ -s "$results/passed" ] || { echo "no SDK cases passed" >&2; exit 1; }
+if [ -f "$results/expected" ]; then
+    LC_ALL=C sort "$results/passed" > "$results/actual"
+    diff -u "$results/expected" "$results/actual"
+fi
 '''
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
@@ -592,14 +605,25 @@ export CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))
 target=hgraph
 [ -f crates/hgl_cli/tests/$target.rs ] || target=cpp
 gate=crates/hgl_cli/tests/$target/gate.txt
+results=$(mktemp -d "${TMPDIR:?}/sdk.XXXXXXXX")
+trap 'rm -rf "$results"' EXIT
 set --
 if [ -f "$gate" ]; then
-    set -- --exact
+    [ -s "$gate" ] || { echo "empty SDK gate list" >&2; exit 1; }
+    LC_ALL=C sort "$gate" > "$results/expected"
+    set -- --exact --
     while IFS= read -r name || [ -n "$name" ]; do
         set -- "$@" "$name"
     done < "$gate"
 fi
-cargo test --locked -p hgl_cli --test "$target" --config "profile.dev.package.'*'.opt-level=3" --message-format=json -- --ignored --test-threads="$cases" "$@"
+cargo test --locked -p hgl_cli --test "$target" --config "profile.dev.package.'*'.opt-level=3" --message-format=json -- --ignored --test-threads="$cases" --format=pretty --color=never "$@" > "$results/log" || { cat "$results/log"; exit 1; }
+cat "$results/log"
+sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$results/log" > "$results/passed"
+[ -s "$results/passed" ] || { echo "no SDK cases passed" >&2; exit 1; }
+if [ -f "$results/expected" ]; then
+    LC_ALL=C sort "$results/passed" > "$results/actual"
+    diff -u "$results/expected" "$results/actual"
+fi
 '''
 platforms = ["macos"]
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-sanitize" }
@@ -643,7 +667,6 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 # and the sanitized SDK can run together on a pooled Mac (#2191).
 [[step]]
 name = "macos-core-cases-sanitize"
-on = ["pull-request", "nightly", "release"]
 # Native emission, its inputs and the pinned Core suites. SDK test edits
 # alone exercise the SDK sanitizer without rebuilding all of Core.
 paths = [
@@ -653,8 +676,10 @@ paths = [
     "crates/hgl_hgraph*/src/**", "crates/hgl_cpp*/src/**", "crates/hgl_targets/src/**",
     "crates/hgl_hgraph/ci/**", "crates/hgl_cpp/ci/**",
     "crates/hgl_driver/src/**", "crates/hgl_cli/src/**",
-    "crates/hgl_analyser/src/**", "crates/hgl_lower/src/**",
-    "crates/hgl_build_tool/src/core_gate*", "crates/hgl_build_tool/src/core_gate/**",
+    "crates/hgl_source/src/**", "crates/hgl_lexer/src/**", "crates/hgl_parser/src/**",
+    "crates/hgl_analyser/src/**", "crates/hgl_lower/src/**", "crates/hgl_runner/src/**",
+    "crates/hgl_build_tool/src/main.rs", "crates/hgl_build_tool/src/core_gate*",
+    "crates/hgl_build_tool/src/core_gate/**",
 ]
 run = '''
 set -e

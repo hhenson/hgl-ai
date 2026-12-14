@@ -794,9 +794,14 @@ paths = ["docs/**"]
             let core = "macos-core-cases-sanitize";
             let runtime =
                 ["runtime-sanitize", "runtime-sanitize-test"].map(|name| format!("{prefix}{name}"));
-            let parser = "crates/hgl_parser/src/lib.rs";
             for (path, native, core_input) in [
-                (parser, false, false),
+                ("crates/hgl_source/src/lib.rs", false, true),
+                ("crates/hgl_lexer/src/lib.rs", false, true),
+                ("crates/hgl_parser/src/lib.rs", false, true),
+                ("crates/hgl_runner/src/lib.rs", false, true),
+                ("crates/hgl_build_tool/src/main.rs", false, true),
+                ("crates/hgl_build_tool/src/core_gate.rs", false, true),
+                ("crates/hgl_parser/tests/parse.rs", false, false),
                 ("README.md", false, false),
                 ("runtime/hgraph/src/a.cpp", true, true),
                 ("crates/hgl_hgraph_driver/src/hgraph.rs", true, true),
@@ -837,7 +842,11 @@ paths = ["docs/**"]
             assert!(run.contains(r#"if [ -f "$gate" ]; then"#));
             assert!(run.contains("set -- --exact"));
             assert!(run.contains(r#"set -- "$@" "$name""#));
-            assert!(run.contains(r#"-- --ignored --test-threads="$cases" "$@""#));
+            assert!(run.contains(
+                r#"-- --ignored --test-threads="$cases" --format=pretty --color=never "$@""#
+            ));
+            assert!(run.contains(r#"[ -s "$results/passed" ]"#));
+            assert!(run.contains(r#"diff -u "$results/expected" "$results/actual""#));
             assert!(run.contains("CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))"));
             let step = |name: &str| steps.iter().find(|s| s.name == name).unwrap();
             let gate_step = step(&sample);
@@ -845,8 +854,12 @@ paths = ["docs/**"]
             assert_eq!(gate_step.env, full_step.env);
             assert!(gate_step.env["HGL_CPP_FLAGS"].contains("-fsanitize=address,undefined"));
             assert_eq!(full_step.address_limit, Some(false));
+            for trigger in [Trigger::Full, Trigger::WorkflowDispatch] {
+                let all = selected(&trigger, "README.md");
+                assert_eq!(all.contains_key(core), platform == Platform::Macos);
+            }
             for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
-                let all = selected(&trigger, parser);
+                let all = selected(&trigger, "README.md");
                 assert!(all["test-full"].contains("--features nightly"));
                 let sdk = all[full.as_str()];
                 assert!(sdk.contains("set -- --full"));

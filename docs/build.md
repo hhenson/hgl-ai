@@ -1615,9 +1615,10 @@ already run the full suite without the new flags. On PRs touching native
 inputs, the runtime sanitizer build and ctest run alongside the SDK
 sanitizer sample from `gate.txt`. Nightly and release builds replace that
 sample with `sdk-sanitize-full` (`macos-sdk-sanitize-full` on macOS).
-Sanitized macOS Core runs on changes to native generation or Core inputs
-and on every nightly and release. Check a runtime change, a gate list
-edit and a parser-only change against the PR base when verifying rollout.
+Sanitized macOS Core runs on PR changes to native generation or Core inputs,
+including parser sources, and on all other triggers. Check a runtime change,
+a gate list edit and a parser-only change against the PR base when verifying
+rollout.
 
 ### Earlier builder timer proposal (hgl-ai#766, superseded)
 

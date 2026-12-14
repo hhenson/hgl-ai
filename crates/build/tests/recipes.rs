@@ -370,6 +370,66 @@ fn hgraph_windows_wheel_enters_the_msvc_environment() {
     assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
 }
 
+/// Libtest exits successfully even when an exact filter matches no test.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
+    use hgl_ai_proto::build::Platform;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tests = root.join("crates/hgl_cli/tests");
+    fs::create_dir_all(tests.join("hgraph")).unwrap();
+    fs::write(tests.join("hgraph.rs"), "").unwrap();
+    fs::create_dir(root.join("hgraph-sdk-stub")).unwrap();
+    fs::write(root.join("hgraph-sdk-stub/hgl-sdk.txt"), "").unwrap();
+    fs::create_dir(root.join("bin")).unwrap();
+    let cargo = root.join("bin/cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\nprintf '%s' \"$OUTPUT\"\nexit \"$STATUS\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (platform, step) in [
+        (Platform::Linux, "sdk-sanitize"),
+        (Platform::Macos, "macos-sdk-sanitize"),
+    ] {
+        let run = step_of(&recipe, step).run_for(platform).unwrap();
+        let check = |output: &str, status: i32, expected: bool| {
+            let result = Command::new("sh")
+                .args(["-c", run])
+                .current_dir(root)
+                .env("HGL_SDK_HGRAPH_SDKS", root)
+                .env("HGL_AI_HGRAPH_TAG", "stub")
+                .env("HGL_SDK_HGRAPH_DEPS", root)
+                .env("CMAKE_BUILD_PARALLEL_LEVEL", "8")
+                .env("TMPDIR", root)
+                .env("OUTPUT", output)
+                .env("STATUS", status.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(result.status.success(), expected, "{step}: {result:?}");
+        };
+        let gate = tests.join("hgraph/gate.txt");
+        let passed = "test nested::two ... ok\ntest one ... ok\n";
+        fs::write(&gate, "one\nnested::two").unwrap();
+        check(passed, 0, true);
+        check(passed, 1, false);
+        check("test one ... ok\n", 0, false);
+        check("test one ... ok\ntest other ... ok\n", 0, false);
+        check("running 0 tests\n", 0, false);
+        fs::write(&gate, "").unwrap();
+        check(passed, 0, false);
+        fs::remove_file(&gate).unwrap();
+        check("running 0 tests\n", 0, false);
+        check(passed, 0, true);
+    }
+}
+
 /// hgl-ai#1104: the macOS C++ suite of hgl-compiler's release (`cpp-macos`), one
 /// recipe step per step of the job, split like the Linux `cpp` section so that
 /// each step keeps one parser. Linux and Windows keep ci.yml's steps.
