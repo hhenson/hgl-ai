@@ -2815,71 +2815,11 @@ mod tests {
     }
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
-        BuildJob {
-            worktree_trigger: None,
-            at_ready: false,
-            v: BUILD_VERSION,
-            id: id.into(),
-            repo: "hgl-ai".into(),
-            head: "a".repeat(40),
-            base: Some("main".into()),
-            train_base: Vec::new(),
-            issue: 1383,
-            steps: None,
-            recipe_rev: Some(1),
-            keep_going: false,
-            cold: false,
-            worktree: false,
-            source: None,
-            verdict: None,
-            full: false,
-            reply_to: reply_seat(id).unwrap(),
-            notify: notify.map(|s| Seat::new(s).unwrap()),
-            requester: "w18".into(),
-        }
+        crate::build_fixture::job(id, "hgl-ai", "w18", notify)
     }
 
     fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
-        Summary {
-            reused: None,
-            builder_job: true,
-            slot: None,
-            worktree: job.worktree,
-            reoffered_from: None,
-            queued_ms: None,
-            queue_position: None,
-            source_head: None,
-            checkout_sha: None,
-            tree: None,
-            v: BUILD_VERSION,
-            id: job.id.clone(),
-            repo: job.repo.clone(),
-            head: Some(job.head.clone()),
-            base: job.base.clone(),
-            base_sha: None,
-            dirty: false,
-            host: host.into(),
-            platform: Platform::Linux,
-            executor: "local".into(),
-            proxy: None,
-            requester: Some(job.requester.clone()),
-            issue: None,
-            status,
-            reason: None,
-            not_run_cause: None,
-            recipe_rev: job.recipe_rev,
-            started_at: "20261207T120000Z".into(),
-            ended_at: Some("20261207T120100Z".into()),
-            wall_ms: 60_000,
-            log_dir: "logs".into(),
-            steps: vec![],
-            total_steps: None,
-            errors: vec![],
-            errors_total: 0,
-            tests: Tests::default(),
-            warnings_total: 0,
-            warnings: BTreeMap::new(),
-        }
+        crate::build_fixture::summary(job, host, status, 60_000)
     }
 
     /// hgl-ai#1712: a running build's elapsed time counts on from its start between the

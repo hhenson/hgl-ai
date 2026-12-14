@@ -24,7 +24,7 @@ use hgl_ai_config::ForgeInstall;
 use hgl_ai_forge::http::{Boxed, Method, Reply, Request, Transport};
 use hgl_ai_install::doctor::{self, Level};
 use hgl_ai_install::forge::api::{Client, Req};
-use hgl_ai_install::forge::{backup, product_cmd, provision, reconcile, render, staging};
+use hgl_ai_install::forge::{backup, provision, reconcile, staging};
 use hgl_ai_install::{Env, RealSystem, System, nats};
 use hgl_ai_proto::routing::RoutingEvent;
 use hgl_ai_proto::{
@@ -32,7 +32,7 @@ use hgl_ai_proto::{
     Seat, TaskKey, TreeRecord, Verdict,
 };
 
-use hgl_ai_test_hub::{HubOptions, TestHub, on_path};
+use hgl_ai_test_hub::{HubOptions, on_path};
 
 const FORGEJO_START_TIMEOUT: Duration = Duration::from_secs(90);
 const FORGEJO_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -304,33 +304,9 @@ async fn start_forgejo(
     guard
 }
 
-fn start_nats_hub(root: &Path, conf_path: &Path, store_dir: &Path) -> TestHub {
-    std::fs::create_dir_all(store_dir).unwrap();
-    let _ = std::fs::remove_file(nats::pid_path(store_dir));
-    let conf = nats::render_conf("127.0.0.1", 0, store_dir, &nats::Auth::Token("drilltok"));
-    HubOptions::conf(conf)
-        .dir(root)
-        .conf_path(conf_path)
-        .start()
-}
-
-fn restart_nats_hub(hub: &mut TestHub, store_dir: &Path) {
-    let _ = std::fs::remove_file(nats::pid_path(store_dir));
-    hub.start_same_port();
-}
-
-async fn connect_bus(port: u16) -> Bus {
-    let url = format!("nats://127.0.0.1:{port}");
-    for _ in 0..50 {
-        if let Ok(b) = Bus::connect_url(&url, Some("drilltok".into())).await {
-            return b;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Bus::connect_url(&url, Some("drilltok".into()))
-        .await
-        .unwrap()
-}
+#[path = "support/forge_drill.rs"]
+mod forge_drill;
+use forge_drill::{connect_bus, restart_nats_hub, start_nats_hub};
 
 fn make_commit(work: &Path, branch: &str, file: &str, content: &str, msg: &str) -> String {
     git(work, None, &["checkout", "-B", branch]);
@@ -477,67 +453,7 @@ max_dump_age_secs = 7200
         .unwrap(),
     );
 
-    for d in ["data", "repos", "tokens", "custom/conf", "log", "backup"] {
-        std::fs::create_dir_all(data.join(d)).unwrap();
-    }
-    let secret = |kind: &str| {
-        let out = sys
-            .run(&product_cmd(&f, s, &["generate", "secret", kind]))
-            .unwrap();
-        assert!(out.ok(), "generate secret {kind}: {}", out.detail());
-        out.stdout.trim().to_string()
-    };
-    let secrets = render::Secrets {
-        secret_key: secret("SECRET_KEY"),
-        internal_token: secret("INTERNAL_TOKEN"),
-        jwt_secret: secret("JWT_SECRET"),
-        lfs_jwt_secret: secret("LFS_JWT_SECRET"),
-    };
-    let ini = render::app_ini(&f, s, &secrets).unwrap();
-    let ini_path = render::ini_path(s);
-    std::fs::write(&ini_path, &ini).unwrap();
-    assert!(sys.run(&product_cmd(&f, s, &["migrate"])).unwrap().ok());
-    assert!(
-        sys.run(&product_cmd(
-            &f,
-            s,
-            &[
-                "admin",
-                "user",
-                "create",
-                "--admin",
-                "--username",
-                "fleet",
-                "--email",
-                "fleet@users.invalid",
-                "--random-password",
-                "--must-change-password=false",
-            ],
-        ))
-        .unwrap()
-        .ok()
-    );
-    let admin = sys
-        .run(&product_cmd(
-            &f,
-            s,
-            &[
-                "admin",
-                "user",
-                "generate-access-token",
-                "--username",
-                "fleet",
-                "--token-name",
-                "admin",
-                "--scopes",
-                "all",
-                "--raw",
-            ],
-        ))
-        .unwrap()
-        .stdout
-        .trim()
-        .to_string();
+    let (ini_path, admin) = forge_drill::initialize_forge(&sys, &f, &data);
     std::fs::write(&s.admin_token_file, format!("{admin}\n")).unwrap();
     sys.chmod(Path::new(&s.admin_token_file), 0o600).unwrap();
 

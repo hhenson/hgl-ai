@@ -360,6 +360,8 @@ async fn clear_review<B: BusApi>(
 }
 
 pub(crate) struct Execution<'a, B: BusApi> {
+    #[cfg(test)]
+    pub launcher: Option<&'a crate::tests::Launcher>,
     pub host: &'a Bridge<B>,
     pub cfg: &'a Config,
     pub opts: &'a Options,
@@ -1220,6 +1222,13 @@ impl<B: BusApi> Execution<'_, B> {
                     live: &live,
                 },
             );
+            #[cfg(test)]
+            let run = async {
+                match self.launcher {
+                    Some(launch) => launch(&turn.spec, r.runtime, draft.capture),
+                    None => run.await,
+                }
+            };
             // The soft limit counts from the same start as the hard one (hgl-ai#1572).
             let soft = self.opts.turn_soft_timeout;
             let control = soft_limit::Control {

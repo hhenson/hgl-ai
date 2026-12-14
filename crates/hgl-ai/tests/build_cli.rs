@@ -200,6 +200,25 @@ impl Hub {
         self.cmd(args).output().unwrap()
     }
 
+    fn connection(&self) -> (tokio::runtime::Runtime, hgl_ai_bus::Bus) {
+        let cfg = hgl_ai_config::Config::load(&self.config).unwrap();
+        // Use only this fixture's credential, even in a seat with an override.
+        let fixture = hgl_ai_bus::read_credential(Path::new(&cfg.hub.token_file)).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let bus = runtime.block_on(hgl_ai_bus::Bus::connect_configured(&cfg, fixture)).unwrap();
+        (runtime, bus)
+    }
+
+    fn listed_builder(&self) -> BuilderRecord {
+        let o = self.run(&["--json", "builder", "list"]);
+        assert!(o.status.success(), "{}", text(&o));
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(|l| serde_json::from_str::<BuilderRecord>(l).unwrap())
+            .find(|b| b.label == "lab1")
+            .unwrap_or_else(|| panic!("{}", text(&o)))
+    }
+
     /// JetStream API requests the hub has answered so far.
     fn api_requests(&self) -> u64 {
         let cfg = hgl_ai_config::Config::load(&self.config).unwrap();
@@ -240,8 +259,7 @@ fn stop_stale_requires_local_proof_and_can_be_retried() {
     let init = hub.run(&["init"]);
     assert!(init.status.success(), "{}", text(&init));
     let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let (runtime, bus) = hub.connection();
     let id = "20991207-180001-aaaaaa";
     let run: Summary = serde_json::from_value(serde_json::json!({
         "v": 1, "id": id, "repo": "demo", "host": cfg.host, "platform": platform(),
@@ -323,14 +341,7 @@ fn nightly_cold_comparison_reports_a_difference() {
     };
     let o = hub.run(&["init"]);
     assert!(o.status.success(), "{}", text(&o));
-    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
-    let token = std::fs::read_to_string(cfg.hub.token_file).unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let bus = runtime.block_on(hgl_ai_bus::Bus::connect_url(
-        &cfg.hub.url,
-        Some(token.trim().to_string()),
-    ));
-    let bus = bus.unwrap();
+    let (runtime, bus) = hub.connection();
     runtime
         .block_on(hgl_ai_build::store::recipe_put(
             &bus,
@@ -491,11 +502,7 @@ fn recipe_import_checks_fixture_builders_and_reports_active_gaps() {
     let o = hub.run(&["init"]);
     assert!(o.status.success(), "{}", text(&o));
     let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let fixture = hgl_ai_bus::read_credential(Path::new(&cfg.hub.token_file)).unwrap();
-    let bus = runtime
-        .block_on(hgl_ai_bus::Bus::connect_configured(&cfg, fixture))
-        .unwrap();
+    let (runtime, bus) = hub.connection();
     let builder = |label: &str, platform: Platform, tools: &[&str]| {
         serde_json::from_value::<BuilderRecord>(serde_json::json!({
             "label": label,
@@ -804,33 +811,20 @@ fn builder_runs_a_remote_build_through_the_hub() {
             .spawn()
             .unwrap(),
     );
-    // The record as written, field by field, whatever the platform and the line format.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let o = hub.run(&["--json", "builder", "list"]);
-        let l = String::from_utf8_lossy(&o.stdout).into_owned();
-        let found = l
-            .lines()
-            .filter_map(|r| serde_json::from_str::<BuilderRecord>(r).ok())
-            .find(|b| b.label == "lab1");
-        if let Some(b) = found.filter(|b| b.reachable && b.state == "active") {
-            assert_eq!(b.platform.as_str(), platform(), "{b:?}");
-            assert_eq!(
-                (b.executor.as_str(), b.slots, b.busy),
-                ("local", 1, 0),
-                "{b:?}"
-            );
-            assert_eq!(b.inbox.as_str(), "builder-lab1");
-            assert!(b.toolchains["git"].starts_with("git version"), "{b:?}");
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no builder record: {l}\n{}",
-            std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap_or_default()
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let (runtime, bus) = hub.connection();
+    runtime
+        .block_on(bus.wait_builder("lab1", BuilderRecord::ready))
+        .unwrap();
+    let b = hub.listed_builder();
+    assert!(b.ready(), "{b:?}");
+    assert_eq!(b.platform.as_str(), platform(), "{b:?}");
+    assert_eq!(
+        (b.executor.as_str(), b.slots, b.busy),
+        ("local", 1, 0),
+        "{b:?}"
+    );
+    assert_eq!(b.inbox.as_str(), "builder-lab1");
+    assert!(b.toolchains["git"].starts_with("git version"), "{b:?}");
     let o = hub.run(&["hosts"]);
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
@@ -893,33 +887,19 @@ fn builder_runs_a_remote_build_through_the_hub() {
     // builder's next heartbeat carries it (the values are not asserted: real time).
     assert!(s["queued_ms"].is_u64(), "{s}");
     assert!(s.get("worktree").is_none(), "{s}");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let o = hub.run(&["--json", "builder", "list"]);
-        let json = String::from_utf8_lossy(&o.stdout).into_owned();
-        let queue = json
+    runtime
+        .block_on(bus.wait_builder("lab1", |b| b.queue.is_some()))
+        .unwrap();
+    let q = hub.listed_builder().queue.unwrap();
+    assert!(q.jobs >= 1 && q.max_ms >= q.mean_ms, "{q:?}");
+    let o = hub.run(&["builder", "list"]);
+    let human = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        human
             .lines()
-            .filter_map(|r| serde_json::from_str::<BuilderRecord>(r).ok())
-            .find(|b| b.label == "lab1")
-            .and_then(|b| b.queue);
-        if let Some(q) = queue {
-            assert!(q.jobs >= 1 && q.max_ms >= q.mean_ms, "{q:?}");
-            let o = hub.run(&["builder", "list"]);
-            let human = String::from_utf8_lossy(&o.stdout).into_owned();
-            assert!(
-                human
-                    .lines()
-                    .any(|l| l.starts_with("lab1 ") && l.contains(" queue last ")),
-                "{human}"
-            );
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no queue time on the record: {json}"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+            .any(|l| l.starts_with("lab1 ") && l.contains(" queue last ")),
+        "{human}"
+    );
 
     let o = hub.run(&["--json", "build", "list", "--flaky", "--repo", "demo"]);
     assert!(o.status.success(), "{}", text(&o));
@@ -1023,13 +1003,6 @@ fn builder_runs_a_remote_build_through_the_hub() {
     cfg.paths.data_dir = requester.join("data").display().to_string();
     let requester_config = requester.join("config.toml");
     cfg.save(&requester_config).unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let bus = runtime.block_on(async {
-        let token = std::fs::read_to_string(&cfg.hub.token_file).unwrap();
-        hgl_ai_bus::Bus::connect_url(&cfg.hub.url, Some(token.trim().to_string()))
-            .await
-            .unwrap()
-    });
     let mut remote_summary = s.clone();
     remote_summary["log_dir"] = requester.join("missing").display().to_string().into();
     for step in remote_summary["steps"].as_array_mut().unwrap() {
@@ -1428,20 +1401,12 @@ fn builder_runs_a_remote_build_through_the_hub() {
     // Shutdown removes the record.
     // SAFETY: plain kill(2) of our child.
     unsafe { libc::kill(builder.0.id() as i32, libc::SIGTERM) };
-    let deadline = Instant::now() + Duration::from_secs(30);
     let mut builder = builder;
-    loop {
-        if let Some(st) = builder.0.try_wait().unwrap() {
-            assert!(
-                st.success(),
-                "{}",
-                std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap()
-            );
-            break;
-        }
-        assert!(Instant::now() < deadline, "the builder did not stop");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    assert!(
+        builder.0.wait().unwrap().success(),
+        "{}",
+        std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap_or_default()
+    );
     let o = hub.run(&["builder", "list"]);
     assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{}", text(&o));
 }
@@ -1551,19 +1516,11 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let o = hub.run(&["--json", "builder", "list"]);
-        let ready = String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<BuilderRecord>(line).ok())
-            .any(|b| b.label == "lab1" && b.ready());
-        if ready {
-            break;
-        }
-        assert!(Instant::now() < deadline, "builder not ready");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let (runtime, bus) = hub.connection();
+    runtime
+        .block_on(bus.wait_builder("lab1", BuilderRecord::ready))
+        .unwrap();
+    assert!(hub.listed_builder().ready());
 
     let task = hub.dir.0.join("work/w1/demo-7");
     std::fs::create_dir_all(&task).unwrap();
@@ -1604,16 +1561,8 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
 
     // Subscribe to w1's durable inbox before submitting so all four session receipts
     // are awaited event-driven and correlated by build id (hgl-ai#1973).
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let token = std::fs::read_to_string(&cfg.hub.token_file).unwrap();
     let w1 = hgl_ai_proto::Seat::new("w1").unwrap();
-    let (bus, mut inbox) = runtime.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect_url(&cfg.hub.url, Some(token.trim().to_string()))
-            .await
-            .unwrap();
-        let inbox = bus.inbox(&w1).await.unwrap();
-        (bus, inbox)
-    });
+    let mut inbox = runtime.block_on(bus.inbox(&w1)).unwrap();
 
     let o = hub
         .cmd(&[
@@ -2690,8 +2639,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 
 /// Carbon's second review of #12, finding 7: a `build shell` checkout is not a job's,
 /// so a builder starting meanwhile (its cleanup of leftover jobs) leaves it alone.
-#[test]
-fn a_shell_checkout_survives_a_builder_starting() {
+#[tokio::test]
+async fn a_shell_checkout_survives_a_builder_starting() {
+    use hgl_ai_test_hub::signal::{Gate, Signal};
     let dir = Scratch::new("shell");
     let remotes = dir.0.join("remotes");
     std::fs::create_dir_all(&remotes).unwrap();
@@ -2721,11 +2671,13 @@ fn a_shell_checkout_survives_a_builder_starting() {
     let config = dir.0.join("config.toml");
     cfg.save(&config).unwrap();
     let (ready, go, result) = (dir.0.join("ready"), dir.0.join("go"), dir.0.join("result"));
+    let started = Signal::new(&ready);
+    let resume = Gate::new(&go);
     let sh = dir.0.join("shell.sh");
     std::fs::write(
         &sh,
         format!(
-            "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nif [ -f f.txt ]; then echo kept; else echo gone; fi > '{}'\n",
+            "#!/bin/sh\necho ready > '{}'\nread -r token < '{}'\nif [ -f f.txt ]; then echo kept; else echo gone; fi > '{}'\n",
             ready.display(),
             go.display(),
             result.display()
@@ -2751,11 +2703,7 @@ fn a_shell_checkout_survives_a_builder_starting() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !ready.exists() {
-        assert!(Instant::now() < deadline, "the shell did not start");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert_eq!(started.next().await, "ready");
     // A builder starts on this host: it removes leftover job directories.
     use hgl_ai_build::exec::Executor;
     hgl_ai_build::exec::local::Local::new(
@@ -2765,13 +2713,9 @@ fn a_shell_checkout_survives_a_builder_starting() {
     )
     .clean_all(&Default::default())
     .unwrap();
-    std::fs::write(&go, "").unwrap();
+    resume.release();
     let mut child = child;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while child.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "the shell did not end");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    assert!(child.0.wait().unwrap().success());
     assert_eq!(std::fs::read_to_string(&result).unwrap(), "kept\n");
 }
 
@@ -4629,15 +4573,7 @@ cat "$dir/$reply"
 
         // The CLI refuses before activation, then its explicit override imports only beta
         // and leaves the alpha override untouched.
-        let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
-        let token = std::fs::read_to_string(cfg.hub.token_file).unwrap();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let bus = runtime
-            .block_on(hgl_ai_bus::Bus::connect_url(
-                &cfg.hub.url,
-                Some(token.trim().to_string()),
-            ))
-            .unwrap();
+        let (runtime, bus) = hub.connection();
         let record: BuilderRecord = serde_json::from_value(serde_json::json!({
             "label": "linux-a",
             "inbox": "builder-linux-a",

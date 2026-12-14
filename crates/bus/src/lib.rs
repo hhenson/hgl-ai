@@ -103,6 +103,9 @@ use kv_read::keys;
 use reader::READER_IDLE;
 
 mod build;
+#[cfg(test)]
+#[path = "../../proto/tests/support/build.rs"]
+mod build_fixture;
 pub use build::{
     BUILD_HISTORY, BuildActivity, current_legacy_receipt, validate_build_recovery_completion_ref,
     validate_build_recovery_expired, validate_legacy_ordinary_receipt,

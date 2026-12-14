@@ -2,83 +2,27 @@
 //! cross-path & cross-restart deduplication, invalid delivery termination, and immediate
 //! controller wake on builder refusal alerts.
 
-use std::collections::BTreeMap;
-
 use hgl_ai_proto::build::{
-    BUILD_COMPLETION_VERSION, BUILD_RECOVERY_VERSION, BUILD_VERSION, BuildCompletion, BuildJob,
-    BuildMove, BuildRecovery, BuildStatus, CompletionProvenance, Platform, ReceiptGeneration,
-    RunRecord, Summary, Tests, builder_inbox, completion_delivery_key, completion_digest,
-    reply_seat, run_key,
+    BUILD_COMPLETION_VERSION, BUILD_RECOVERY_VERSION, BuildCompletion, BuildJob, BuildMove,
+    BuildRecovery, BuildStatus, CompletionProvenance, ReceiptGeneration, RunRecord, Summary,
+    builder_inbox, completion_delivery_key, completion_digest, run_key,
 };
 
 use super::*;
 
+#[path = "../../../proto/tests/support/build.rs"]
+mod build_fixture;
+
 fn sample_job(id: &str, notify: &str) -> BuildJob {
-    BuildJob {
-        worktree_trigger: None,
-        at_ready: false,
-        v: BUILD_VERSION,
-        id: id.into(),
-        repo: "demo".into(),
-        head: "a".repeat(40),
-        base: Some("main".into()),
-        train_base: Vec::new(),
-        issue: 1383,
-        steps: None,
-        recipe_rev: Some(1),
-        keep_going: false,
-        cold: false,
-        worktree: false,
-        source: None,
-        verdict: None,
-        full: false,
-        reply_to: reply_seat(id).unwrap(),
-        notify: Some(seat(notify)),
-        requester: notify.into(),
-    }
+    build_fixture::job(id, "demo", notify, Some(notify))
 }
 
 fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
-    Summary {
-        reused: None,
-        builder_job: true,
-        slot: None,
-        worktree: job.worktree,
-        reoffered_from: None,
-        queued_ms: None,
-        queue_position: None,
-        source_head: None,
-        checkout_sha: None,
-        tree: None,
-        v: BUILD_VERSION,
-        id: job.id.clone(),
-        repo: job.repo.clone(),
-        head: Some(job.head.clone()),
-        base: job.base.clone(),
-        base_sha: None,
-        dirty: false,
-        host: host.into(),
-        platform: Platform::Linux,
-        executor: "local".into(),
-        proxy: None,
-        requester: Some(job.requester.clone()),
-        issue: None,
-        status,
-        reason: (status == BuildStatus::NotRun).then(|| "builder slept past grace".into()),
-        not_run_cause: None,
-        recipe_rev: job.recipe_rev,
-        started_at: "20261207T120000Z".into(),
-        ended_at: Some("20261207T120100Z".into()),
-        wall_ms: 1200,
-        log_dir: "logs".into(),
-        steps: vec![],
-        total_steps: None,
-        errors: vec![],
-        errors_total: 0,
-        tests: Tests::default(),
-        warnings_total: 0,
-        warnings: BTreeMap::new(),
+    let mut summary = build_fixture::summary(job, host, status, 1200);
+    if status == BuildStatus::NotRun {
+        summary.reason = Some("builder slept past grace".into());
     }
+    summary
 }
 
 /// Legacy ordinary receipts, protected builder receipts, coordinator expiry `NotRun`,
