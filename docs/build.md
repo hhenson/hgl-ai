@@ -276,7 +276,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   A digest mismatch, a refused archive or a failed download returns `not-run`.
   An older hgl-ai cannot parse a recipe with `[[source]]`. Deploy before importing.
 - A step can opt into `cxx_cache = { source = "ccache-linux", mode = "plain" }`.
-  Upgrade recipe readers and native builders before importing. The named source
+  Upgrade recipe readers before activation. The activation check requires
+  recipe schema 6 or later on every live builder, including those for other
+  platforms. Review-only runs need compatible readers on the selected builders.
+  The named source
   pins a ccache distribution with one top-level directory. If staging fails the
   step uses its ordinary compiler. Foreground, remote, nightly, release and
   explicit `--cold` runs bypass this cache. A new Cargo slot can still reuse C++.

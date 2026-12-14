@@ -15,7 +15,8 @@ const SOURCES: u32 = 2;
 const WORKSPACE: u32 = 3;
 const PARALLEL: u32 = 4;
 const FLAKES: u32 = 5;
-pub const RECIPE_SCHEMA: u32 = FLAKES;
+const CXX_CACHE: u32 = 6;
+pub const RECIPE_SCHEMA: u32 = CXX_CACHE;
 
 fn schema(builder: &BuilderRecord) -> u32 {
     let Some(version) = hgl_ai_config::parse_version(&builder.running_version) else {
@@ -74,6 +75,10 @@ fn first_reader(path: &str) -> Option<u32> {
         | "step.macos_debug" => WORKSPACE,
         "step.parallel_safe" | "step.memory_per_job_mib" | "step.job_budget_mib" => PARALLEL,
         "flakes" | "flakes.percent" | "flakes.min_runs" => FLAKES,
+        "step.cxx_cache"
+        | "step.cxx_cache.source"
+        | "step.cxx_cache.mode"
+        | "step.cxx_cache.direct" => CXX_CACHE,
         _ => return None,
     })
 }
