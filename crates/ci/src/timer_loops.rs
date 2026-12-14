@@ -394,6 +394,16 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/cap/src/lib.rs",
+        "supervise_profile",
+        "macOS step profile supervision and drain poll",
+    ),
+    (
+        "crates/cap/src/procs/macos.rs",
+        "recover",
+        "macOS step profile takeover drain poll",
+    ),
+    (
+        "crates/cap/src/lib.rs",
         "drain_session",
         "cap session process drain poll",
     ),

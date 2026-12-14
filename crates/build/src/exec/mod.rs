@@ -262,6 +262,8 @@ pub enum Prep {
 pub struct StepSpec {
     /// Apply the kill limit to the recorded step slice and its nested scopes.
     pub limit_slice: bool,
+    /// Verify and drain the per-step macOS profile before releasing the permit.
+    pub track_profile: bool,
     /// The native executor publishes the slice name here for live RSS accounting.
     pub slice: Option<crate::driver::SliceRegistration>,
     /// A supervisor-prepared directory on the execution host. Internal preflight
@@ -302,7 +304,7 @@ pub struct StepRun {
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
     pub stopped: bool,
-    /// The connection dropped during the step: not a build failure.
+    /// The connection dropped or step supervision failed. The lane must recover.
     pub unreachable: bool,
     /// It could not start.
     pub error: Option<String>,

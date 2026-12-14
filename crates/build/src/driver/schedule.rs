@@ -175,6 +175,7 @@ impl<'a> Schedule<'a> {
         if let Some(permit) = &permit {
             st.admission_wait_ms = slot.waiting.map(|start| start.elapsed().as_millis() as u64);
             super::capacity::bound_jobs(permit.jobs, &mut spec.env);
+            spec.mem_bytes = permit.session_limit(spec.mem_bytes);
             spec.slice = Some(permit.registration());
         }
         slot.summary = Some(st.clone());
@@ -212,15 +213,26 @@ impl<'a> Schedule<'a> {
         }
         // Share this look's idle cores among distinct ready groups. Recompute
         // after each dispatch with the preceding grant already charged.
-        let initial = self
+        let ready = self
             .slots
             .iter()
             .enumerate()
             .filter(|(_, s)| s.summary.is_none() && !s.plan.is_skipped())
             .take_while(|(_, s)| s.step.parallel_safe)
-            .filter(|(i, _)| self.ready(*i, false))
-            .map(|(_, s)| s.step.cargo_group.as_deref().unwrap_or("default"))
-            .filter(|g| !groups.contains(g))
+            .filter(|(_, s)| {
+                s.deps.iter().all(|&dep| {
+                    self.slots[dep]
+                        .summary
+                        .as_ref()
+                        .is_some_and(|st| st.status == StepStatus::Pass)
+                })
+            })
+            .map(|(_, s)| s.step)
+            .filter(|s| !groups.contains(&s.cargo_group.as_deref().unwrap_or("default")))
+            .collect::<Vec<_>>();
+        let initial = ready
+            .iter()
+            .map(|s| s.cargo_group.as_deref().unwrap_or("default"))
             .collect::<std::collections::HashSet<_>>();
         let starting = initial.len().min(width - running).max(1);
         let mut blocked = false;
@@ -249,21 +261,24 @@ impl<'a> Schedule<'a> {
             if !self.prepare(i, ctx, external, child) {
                 return Err(Idle::Retry);
             }
-            let Some((policy, client)) = admission else {
+            let Some((_, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
             self.slots[i].waiting.get_or_insert_with(Instant::now);
-            match client.admit(i, &ctx.recipe.repo, step, starting) {
+            match client.admit_ready(i, &ctx.recipe.repo, step, starting, &ready) {
                 Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
                 Ok(None) => blocked = true,
-                Err(bytes) => {
+                Err(HostError::Unreachable(reason)) => {
+                    self.summary.reason = Some(reason);
+                    self.unreachable = true;
+                    child.cancel();
+                    return Err(Idle::Retry);
+                }
+                Err(HostError::Failed(reason)) => {
                     let (_, mut st) = self.slots[i].prepared.take().unwrap();
                     st.log = None;
                     st.status = StepStatus::NotRun;
-                    st.reason = Some(format!(
-                        "requests {} bytes, host step budget is {} bytes",
-                        bytes, policy.host.total
-                    ));
+                    st.reason = Some(reason);
                     self.slots[i].summary = Some(st);
                     if !ctx.opts.keep_going || ctx.opts.gate {
                         self.stop_after(format!("{} did not run", step.name), child);
@@ -308,7 +323,12 @@ impl<'a> Schedule<'a> {
         }
         let stop = done.stop_reason(opts);
         let mut st = done.summary;
-        if done.unreachable {
+        if let Some(reason) = opts.admission.as_ref().and_then(|a| a.host.fence.get()) {
+            // A fence can race dispatch, including the pre-launch registration.
+            self.summary.reason = Some(reason.clone());
+            self.unreachable = true;
+            cancel.cancel();
+        } else if done.unreachable {
             self.unreachable = true;
             cancel.cancel();
         } else if let Some(reason) = stop {

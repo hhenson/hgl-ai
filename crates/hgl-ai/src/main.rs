@@ -107,6 +107,8 @@ enum Command {
     SeatbeltProbe {
         role: String,
         console_uid: u32,
+        #[arg(long)]
+        builder_pid: Option<u32>,
         /// The PATH builder steps and the fetch get; doctor passes the loaded builder job's.
         #[arg(long)]
         step_path: Option<std::ffi::OsString>,
@@ -358,6 +360,7 @@ fn dispatch(
         Command::SeatbeltProbe {
             role,
             console_uid,
+            builder_pid,
             step_path,
         } => Box::pin(async move {
             use hgl_ai_seatbelt::Role;
@@ -387,6 +390,13 @@ fn dispatch(
             println!("Seatbelt {} verified", role.name());
             if let Some(node) = probed.node {
                 println!("{}", node.line());
+            }
+            if role == Role::BuilderStep {
+                let dir = cfg.data_dir()?;
+                let status = builder_pid
+                    .and_then(|pid| cmd::builder::serving_mode(&dir, pid))
+                    .unwrap_or_else(|| "serving step mode unavailable".to_owned());
+                println!("{status}");
             }
             for line in probed.skipped {
                 println!("{line}");

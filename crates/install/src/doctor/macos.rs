@@ -265,7 +265,11 @@ fn role_check(
     if !args.into_iter().any(|l| l == "--require-seatbelt") {
         return Check::fail(
             name,
-            "running daemon lacks the required Seatbelt startup check",
+            if role == "builder-step" {
+                "serial steps, running daemon lacks the required Seatbelt startup check"
+            } else {
+                "running daemon lacks the required Seatbelt startup check"
+            },
             fix,
         );
     }
@@ -285,6 +289,15 @@ fn role_check(
         cmd = cmd.args(["--config", &path]);
     }
     cmd = cmd.args(["seatbelt-probe", role, &console.to_string()]);
+    let mut legacy = None;
+    if role == "builder-step"
+        && let Some(pid) = job
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("pid = ")?.parse::<u32>().ok())
+    {
+        legacy = Some(cmd.clone());
+        cmd = cmd.args(["--builder-pid", &pid.to_string()]);
+    }
     // Steps get the running job's effective PATH, which only `launchctl print` of the
     // loaded job shows: its `environment`, else launchd's `default environment`. Not
     // the plist on disk, which may differ, nor sudo's or doctor's own PATH. Filter
@@ -311,14 +324,43 @@ fn role_check(
         PROBE
     };
     let expected = format!("Seatbelt {role} verified");
-    let (out, failed) = match sys.query(&cmd.timeout(limit)) {
+    let mut result = sys.query(&cmd.timeout(limit));
+    // During an upgrade launchd may still name an older executable.
+    // Only retry an argument rejection, never a failed confinement canary.
+    let mut old_binary = false;
+    if let Some(old) = legacy
+        && let Ok(output) = &result
+        && output.code == Some(2)
+        && output
+            .stderr
+            .contains("unexpected argument '--builder-pid'")
+    {
+        old_binary = true;
+        result = sys.query(
+            &old.args(["--step-path", step_path.as_deref().unwrap_or("")])
+                .timeout(limit),
+        );
+    }
+    let (out, failed) = match result {
         Ok(o) if o.ok() => (o.stdout, None),
         Ok(o) => (String::new(), failed_canary(&o.stderr)),
         Err(_) => (String::new(), None),
     };
-    let lines: Vec<_> = out.lines().map(str::trim).collect();
+    let mut lines: Vec<_> = out.lines().map(str::trim).collect();
+    let trees = match (role, lines.last().copied()) {
+        (
+            "builder-step",
+            Some(
+                "distinct step trees verified"
+                | "serving step mode unavailable"
+                | "serial steps (no memory pool)"
+                | "serial steps (cannot distinguish process trees)",
+            ),
+        ) => lines.pop(),
+        _ => None,
+    };
     let node = |c: NodeCanary| c.line();
-    match (role, lines.as_slice()) {
+    let mut check = match (role, lines.as_slice()) {
         ("seat", [v]) if *v == expected => Check::ok(name, expected),
         ("fetch", [v]) if *v == expected && step_path.is_some() => Check::ok(name, expected),
         // An empty PATH finds no tool: none of the job's was checked.
@@ -374,7 +416,24 @@ fn role_check(
                 fix,
             ),
         },
+    };
+    let trees = if old_binary {
+        Some("serving step mode unavailable")
+    } else {
+        trees
+    };
+    if let Some(detail) = trees {
+        check.detail.push_str(&format!("; {detail}"));
+        if detail != "distinct step trees verified" && check.level == Level::Ok {
+            check.level = Level::Warn;
+            check.fix = Some(if detail == "serving step mode unavailable" {
+                "verify the loaded builder version and restart it after the upgrade".into()
+            } else {
+                "check builder.step_memory_gib and the builder account's process visibility".into()
+            });
+        }
     }
+    check
 }
 
 /// The canary a failed probe names on stderr (`... Seatbelt probe failed: NAME`, then
@@ -773,15 +832,72 @@ mod tests {
     }
 
     #[test]
+    fn legacy_builder_keeps_the_seatbelt_canary_and_has_no_serving_mode() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let job = "pid = 42\nprogram = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\nenvironment = {\nPATH => /usr/bin\n}";
+        for (error, level) in [
+            (
+                "error: unexpected argument '--builder-pid' found",
+                Level::Warn,
+            ),
+            ("Seatbelt probe failed: isolation", Level::Fail),
+        ] {
+            f.on(move |c| {
+                let args = c.args.iter().map(String::as_str).collect::<Vec<_>>();
+                match args.as_slice() {
+                    [
+                        ..,
+                        "builder-step",
+                        "501",
+                        "--builder-pid",
+                        "42",
+                        "--step-path",
+                        "/usr/bin",
+                    ] => Output::failure(2, error),
+                    [.., "builder-step", "501", "--step-path", "/usr/bin"] => {
+                        Output::success("Seatbelt builder-step verified\nnode canary passed")
+                    }
+                    _ => Output::failure(1, "unexpected"),
+                }
+            });
+            let check = profile_check(&f, Service::Builder, job, Some("owner"), "agents", 501);
+            assert_eq!(check.level, level, "{check:?}");
+            if level == Level::Warn {
+                assert!(check.detail.contains("node canary passed"));
+                assert!(check.detail.contains("serving step mode unavailable"));
+            }
+        }
+    }
+
+    #[test]
     fn builder_probe_uses_the_loaded_job_path_and_reports_missing_node() {
         let d = tempfile::tempdir().unwrap();
         let f = Fake::new(d.path(), Os::MacOs);
-        let job = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
+        let job = "pid = 42\nprogram = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
                    default environment = {\nPATH => /usr/bin:/bin\n}\n\
                    environment = {\nPATHEXT => x\nPATH => /opt/homebrew/bin:/usr/bin\n}";
         let verified = "Seatbelt builder-step verified";
         for (out, level) in [
             (format!("{verified}\nnode canary passed"), Level::Ok),
+            (
+                format!("{verified}\nnode canary passed\ndistinct step trees verified"),
+                Level::Ok,
+            ),
+            (
+                format!(
+                    "{verified}\nnode canary passed\nserial steps (cannot distinguish process trees)"
+                ),
+                Level::Warn,
+            ),
+            (
+                format!("{verified}\nnode canary passed\nserving step mode unavailable"),
+                Level::Warn,
+            ),
+            (
+                format!("{verified}\nnode canary passed\nunknown"),
+                Level::Fail,
+            ),
             (
                 format!("{verified}\nnode not found on the builder step PATH"),
                 Level::Warn,
@@ -802,6 +918,8 @@ mod tests {
                         "seatbelt-probe",
                         "builder-step",
                         "501",
+                        "--builder-pid",
+                        "42",
                         "--step-path",
                         "/opt/homebrew/bin:/usr/bin",
                     ] => Output::success(out.clone()),
@@ -1344,7 +1462,7 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                             ("seat", []) | ("fetch", ["--step-path", "/usr/bin"]) => {
                                 format!("Seatbelt {role} verified")
                             }
-                            ("builder-step", ["--step-path", "/usr/bin"]) => {
+                            ("builder-step", ["--builder-pid", "41", "--step-path", "/usr/bin"]) => {
                                 format!("Seatbelt {role} verified\nnode canary passed")
                             }
                             _ => String::new(),
