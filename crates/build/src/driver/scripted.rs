@@ -336,6 +336,7 @@ async fn deps_only_steps_recheck_the_selected_sdk() {
         build_stop: &Cancel::default(),
         tree: None,
         selected_sdk: Some(("1.2.3".into(), "a".repeat(40))),
+        builder_job: false,
         exec: &ex,
         ws: &Workspace {
             src: String::new(),
@@ -912,6 +913,33 @@ fn missing_need_interrupts_sibling_even_before_its_hook_registers() {
         result.summary.steps[2].reason.as_deref(),
         Some("missing did not run")
     );
+}
+
+/// hgl-ai#2146: the driver emits the local-run wording for a missing SDK unless it is
+/// a builder job, and `missing_sdk()` reads only the builder-job wording.
+#[test]
+fn a_missing_sdk_reason_follows_the_job() {
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
+    let local = Build::new(&[("missing", &["sdk:absent"])]);
+    let summary = local.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::NotRun);
+    let reason = summary.steps[0].reason.as_deref().unwrap();
+    assert_eq!(
+        reason,
+        "needs sdk:absent: send the build to a builder (`--platform PLATFORM` or `hgl-ai build gate`)"
+    );
+    assert_eq!(crate::request::missing_sdk(reason), None);
+
+    let mut job = Build::new(&[("missing", &["sdk:absent"])]);
+    job.opts.sdk_authority = super::SdkAuthority::Current;
+    let summary = job.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::NotRun);
+    let reason = summary.steps[0].reason.as_deref().unwrap();
+    assert_eq!(
+        reason,
+        "needs sdk:absent: set its prefix in [builder.sdk] of this host"
+    );
+    assert_eq!(crate::request::missing_sdk(reason), Some("absent"));
 }
 
 thread_local! {
