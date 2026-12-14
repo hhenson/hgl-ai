@@ -2,7 +2,7 @@
 //! compared on `observed_at`; each record that wins its key also goes to `hgl.usage.<key>`
 //! on `HGL_USAGE_LOG`, the history, with an E2 sidecar on `HGL_EVENTS`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use async_nats::jetstream::context::{Publish, PublishErrorKind};
 use async_nats::jetstream::kv;
@@ -16,15 +16,16 @@ use serde::{Deserialize, Serialize};
 
 /// Quota events link back to the last observation on the same subject, or 0 if none.
 const OBSERVATION_SEQUENCE: &str = "Hgl-Usage-Observation-Sequence";
-/// Profile-to-account identity keys in `HGL_USAGE`: `profile.<name>`.
+/// Profile-to-account identity keys in `HGL_USAGE`: `profile.<host>.<name>`.
 const PROFILE_PREFIX: &str = "profile.";
 
-/// The account a profile most recently reported, ordered by its observation time.
-#[derive(Serialize, Deserialize)]
-struct UsageProfile {
-    runtime: Runtime,
-    account: String,
-    observed_at: String,
+/// The account a profile most recently reported on a host, ordered by its observation
+/// time. Its `observed_at` is the report whose account observation must be readable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageProfile {
+    pub runtime: Runtime,
+    pub account: String,
+    pub observed_at: String,
 }
 
 use crate::{
@@ -69,14 +70,15 @@ impl Bus {
         Ok(Some(record))
     }
 
-    /// Keep the account a profile most recently reported, ordered by observation time and
-    /// separately from account observations (hgl-ai#2188): a login change replaces the
-    /// profile's current account instead of keeping every account it ever used.
+    /// Keep the account a host's profile most recently reported, ordered by observation
+    /// time and separately from account observations (hgl-ai#2188): a login change replaces
+    /// the profile's current account on that host, and two hosts binding the same profile
+    /// name keep their own identities.
     async fn remember_profile(&self, store: &kv::Store, rec: &UsageRecord) -> Result<()> {
         let Some(profile) = &rec.profile else {
             return Ok(());
         };
-        let key = format!("{PROFILE_PREFIX}{profile}");
+        let key = format!("{PROFILE_PREFIX}{}.{profile}", rec.host);
         let new_at = parse_stamp(&rec.observed_at);
         let identity = UsageProfile {
             runtime: rec.runtime,
@@ -685,23 +687,25 @@ impl Bus {
         }
     }
 
-    /// The current account of each profile, by profile name, from the identity keys
-    /// written with every collected profile observation. Independent of which observation
-    /// currently wins `HGL_USAGE/<runtime>.<account>`.
-    pub async fn usage_profile_accounts(
-        &self,
-    ) -> Result<BTreeMap<String, BTreeSet<(Runtime, String)>>> {
+    /// The current account of each `(host, profile)` identity written with collected
+    /// profile observations. Independent of which observation currently wins
+    /// `HGL_USAGE/<runtime>.<account>`.
+    pub async fn usage_profile_accounts(&self) -> Result<BTreeMap<(String, String), UsageProfile>> {
         let store = self.store(&self.usage, KV_USAGE).await?;
         let names = keys(self, store, |k| k.starts_with(PROFILE_PREFIX)).await?;
-        let mut out: BTreeMap<String, BTreeSet<(Runtime, String)>> = BTreeMap::new();
+        let mut out = BTreeMap::new();
         for key in names {
             let Some(entry) = live_entry(store, &key).await? else {
                 continue;
             };
-            let Some(profile) = key.strip_prefix(PROFILE_PREFIX) else {
+            let Some(rest) = key.strip_prefix(PROFILE_PREFIX) else {
                 continue;
             };
-            if profile.is_empty() || profile.contains('.') {
+            let Some((host, profile)) = rest.split_once('.') else {
+                continue;
+            };
+            if host.is_empty() || profile.is_empty() || host.contains('.') || profile.contains('.')
+            {
                 continue;
             }
             let Ok(identity) = serde_json::from_slice::<UsageProfile>(&entry.value) else {
@@ -711,9 +715,7 @@ impl Bus {
             if check_account(&identity.account).is_err() {
                 continue;
             }
-            out.entry(profile.to_string())
-                .or_default()
-                .insert((identity.runtime, identity.account));
+            out.insert((host.to_string(), profile.to_string()), identity);
         }
         Ok(out)
     }

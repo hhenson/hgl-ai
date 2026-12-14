@@ -4317,7 +4317,12 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
     cfg.github.owner = "owner".into();
     cfg.github.repos = vec!["demo".into()];
-    cfg.github.implementor_pool.seats = vec![Seat::new("w1").unwrap(), Seat::new("w2").unwrap()];
+    cfg.github.implementor_pool.seats = vec![
+        Seat::new("w1").unwrap(),
+        Seat::new("w2").unwrap(),
+        Seat::new("w3").unwrap(),
+        Seat::new("w4").unwrap(),
+    ];
     cfg.github.implementor_pool.max_active = 2;
     cfg.profile.insert(
         "claude-e-hn".into(),
@@ -4330,6 +4335,23 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
             rotation_limit: Some(85),
         },
     );
+    cfg.seats.push(hgl_ai_config::SeatConfig {
+        name: Seat::new("w4").unwrap(),
+        role: Role::Implementor,
+        binding: hgl_ai_config::Binding {
+            runtime: Runtime::Claude,
+            profile: Some("claude-e-hn".into()),
+            family: None,
+            tier: None,
+            model: Some("claude-opus-5-5".into()),
+            effort: None,
+        },
+        cost: None,
+        qualities: Vec::new(),
+        fallback: Vec::new(),
+        memcap_gb: None,
+        headless: false,
+    });
     cfg.save(&hub.config).unwrap();
     let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
     let now = chrono::Utc::now();
@@ -4338,7 +4360,7 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
         runtime: Runtime::Claude,
         account: account_fingerprint("claude-e-hn"),
         label: None,
-        host: "linux192".into(),
+        host: "host-a".into(),
         plan: None,
         observed_at: observed.clone(),
         collected_at: observed,
@@ -4365,7 +4387,7 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
     bus.host_put(&HostRecord {
         policy: Default::default(),
         power: Default::default(),
-        host: "linux192".into(),
+        host: "host-a".into(),
         bridge: None,
         seats: vec![
             SeatRecord {
@@ -4387,6 +4409,18 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
                 runtime: Runtime::Codex,
                 family: Family::Gpt,
                 model: "gpt-6.2-sol".into(),
+                effort: None,
+                turn: None,
+                held: None,
+                activity: None,
+            },
+            SeatRecord {
+                profile: None,
+                seat: Seat::new("w4").unwrap(),
+                role: Role::Implementor,
+                runtime: Runtime::Claude,
+                family: Family::Claude,
+                model: "claude-opus-5-5".into(),
                 effort: None,
                 turn: None,
                 held: None,
@@ -4535,19 +4569,74 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
     let rec = pick(468).await;
     assert_eq!(rec.seat, Some(Seat::new("w2").unwrap()), "{rec:?}");
 
-    let mut old_account = record(10.0, utc_stamp(now));
+    let mut old_account = record(10.0, utc_stamp(now - chrono::TimeDelta::seconds(3)));
     old_account.profile = None;
     bus.usage_put(&old_account).await.unwrap();
     let rec = pick(468).await;
     assert_eq!(rec.seat, Some(Seat::new("w2").unwrap()), "{rec:?}");
 
     // A fresh below-limit observation of the new login returns the seat to rotation.
-    let mut moved_healthy = record(20.0, utc_stamp(now));
+    let mut moved_healthy = record(20.0, utc_stamp(now - chrono::TimeDelta::seconds(1)));
     moved_healthy.profile = Some("claude-e-hn".into());
     moved_healthy.account = account_fingerprint("claude-e-hn-2");
     bus.usage_put(&moved_healthy).await.unwrap();
     let rec = pick(468).await;
     assert_eq!(rec.seat, Some(Seat::new("w1").unwrap()), "{rec:?}");
+
+    // The identity is per serving host and profile: another host's same profile name on
+    // another account is over the limit without blocking this host's healthy login.
+    bus.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
+        host: "host-b".into(),
+        bridge: None,
+        seats: vec![SeatRecord {
+            profile: Some("claude-e-hn".into()),
+            seat: Seat::new("w3").unwrap(),
+            role: Role::Implementor,
+            runtime: Runtime::Codex,
+            family: Family::Gpt,
+            model: "gpt-6.2-sol".into(),
+            effort: None,
+            turn: None,
+            held: None,
+            activity: None,
+        }],
+        memcap_gb: 32,
+        work_root_free_gb: 500,
+        min_free_gb: None,
+        free_measured: true,
+        updated_at: utc_now_stamp(),
+        accounts_capable: true,
+        seat_builds: None,
+    })
+    .await
+    .unwrap();
+    let mut moved_other_host = record(95.0, utc_stamp(now));
+    moved_other_host.host = "host-b".into();
+    moved_other_host.account = account_fingerprint("claude-e-hn-3");
+    bus.usage_put(&moved_other_host).await.unwrap();
+    let rec = pick(469).await;
+    assert_eq!(rec.seat, Some(Seat::new("w1").unwrap()), "{rec:?}");
+    let refused = send_assign("w3", 469);
+    assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+    assert!(err(&refused).contains("95% used"), "{}", err(&refused));
+
+    // A live native binding (profile=None) does not fall back to its configured primary
+    // profile, in pick or assign, even while that primary is over the limit.
+    let mut moved_over = record(95.0, utc_stamp(now));
+    moved_over.profile = Some("claude-e-hn".into());
+    moved_over.account = account_fingerprint("claude-e-hn-2");
+    bus.usage_put(&moved_over).await.unwrap();
+    let rec = pick(469).await;
+    assert_eq!(rec.seat, Some(Seat::new("w2").unwrap()), "{rec:?}");
+    let w4 = rec
+        .candidates
+        .iter()
+        .find(|c| c.seat == Seat::new("w4").unwrap())
+        .unwrap();
+    assert_eq!(w4.excluded_by, None, "{w4:?}");
+    ok(&send_assign("w4", 469));
 }
 
 #[cfg(feature = "integration-tests")]
