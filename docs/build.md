@@ -939,7 +939,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     recorded places. A changed head keeps its place only for the same projected
     tree. Holds remove a PR. New and returning PRs join at the back, breaking
     simultaneous ties by PR number. A PR waits outside until its open
-    predecessors can join, including siblings that win a shared-history tie.
+    predecessors can join, including siblings that win a shared-history tie
+    and a lower-numbered pull request at the same commit.
     A newly discovered predecessor missing from a queued car's prefix ejects
     that dependent car. For shared unlanded history, projection and landing
     break cycles by fewest open tips contained,

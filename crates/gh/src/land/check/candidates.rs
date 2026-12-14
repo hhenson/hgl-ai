@@ -298,13 +298,12 @@ impl Checkout {
             );
         }
         for c in list {
-            // Strict ancestors always rank first. A duplicate of a tip
-            // satisfies the same dependency and cannot require itself.
+            // At the same commit, the lower PR number ranks first.
+            // A descendant needs only one copy of that commit in its prefix.
             c.predecessors = open
                 .iter()
                 .filter(|p| {
-                    p.head != c.head
-                        && ranks[&p.number] < ranks[&c.pr]
+                    ranks[&p.number] < ranks[&c.pr]
                         && !self.histories[&c.head].is_disjoint(&self.histories[&p.head])
                 })
                 .map(|p| p.head.clone())
