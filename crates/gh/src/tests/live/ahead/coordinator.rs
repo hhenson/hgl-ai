@@ -1047,6 +1047,84 @@ async fn a_clean_reply_after_a_failure_notice_survives_interrupted_eviction() {
 }
 
 #[tokio::test]
+async fn refill_expired_projection_on_real_main_despite_the_old_intent() {
+    let mut t = Rig::start(false).await;
+    let (_, id) = unsent_follower(&t).await;
+    let mut builder = Rig::idle_builder(&t.r).await;
+    builder.projected_bases = false;
+    t.r.b.builder_put(&builder).await.unwrap();
+    t.main = t.land(&t.main, &t.r.head);
+    // Age out every prior delivery while retaining the shared dispatch keys.
+    crate::builds::DISPATCH_CUTOFF
+        .scope(i64::MAX, t.reconcile(&mut Coordinator::default(), true))
+        .await
+        .unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].issue, 8);
+    assert_ne!(jobs[1].id, id);
+    assert_eq!(jobs[1].base.as_ref(), Some(&t.main));
+    assert!(jobs[1].train_base.is_empty());
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn refill_sdk_refusal_after_landing_keeps_the_projected_retry_budget() {
+    use hgl_ai_proto::build::{StepStatus, StepSummary};
+
+    let mut t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let recipe = "repo = 'demo'\n[[step]]\nname = 'check'\nrun = 'true'\nneeds = ['sdk:tools']\n";
+    runs::recipe_put(bus, recipe, None).await.unwrap();
+    let mut builder = Rig::idle_builder(&t.r).await;
+    builder.sdks = Some(["tools".into()].into());
+    bus.builder_put(&builder).await.unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    let mut coord = Coordinator::default();
+    t.reconcile(&mut coord, false).await.unwrap();
+    let follower = &t.jobs().await[1];
+    t.main = t.land(&t.main, &t.r.head);
+    t.reconcile(&mut coord, true).await.unwrap();
+    let refuse = async |job: &BuildJob| {
+        let mut run = t.run(job).await;
+        run.status = BuildStatus::NotRun;
+        let mut step = StepSummary::new("check", StepStatus::NotRun);
+        step.reason = Some(hgl_ai_build::request::missing_sdk_reason("tools"));
+        run.steps = vec![step];
+        runs::verdict_put(bus, job, &run, None).await.unwrap();
+        runs::run_put(bus, &run).await.unwrap();
+    };
+    refuse(follower).await;
+    // The refusing builder still advertises tools. The spare must also
+    // explicitly advertise the SDK before it can take the single retry.
+    let mut spare = builder.clone();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    spare.sdks = None;
+    bus.builder_put(&spare).await.unwrap();
+    t.reconcile(&mut coord, true).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 2);
+    let inbox = [spare.inbox.clone()];
+    assert!(bus.read_page(&inbox, 1, 10).await.unwrap().0.is_empty());
+    spare.sdks = builder.sdks;
+    bus.builder_put(&spare).await.unwrap();
+    t.reconcile(&mut coord, true).await.unwrap();
+    let (notes, _) = bus.read_page(&inbox, 1, 10).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    let retry: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
+    assert_eq!(retry.issue, 8);
+    assert_eq!(retry.base, follower.base);
+    refuse(&retry).await;
+    t.reconcile(&mut Coordinator::default(), true)
+        .await
+        .unwrap();
+    assert_eq!(t.jobs().await.len(), 2);
+    assert_eq!(bus.read_page(&inbox, 1, 10).await.unwrap().0.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn refill_lost_projection_on_real_main_when_the_spare_cannot_replay_it() {
     let mut t = Rig::start(false).await;
     let mut coord = Coordinator::default();

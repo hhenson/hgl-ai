@@ -446,7 +446,7 @@ impl Queue {
                 if let Ok(Some(lease)) = RELEASE_AFTER_LEADER.try_with(std::cell::Cell::take) {
                     assert!(lease.release().await.unwrap());
                 }
-                let Some(state) = state else {
+                let Some((state, _)) = state else {
                     deferred.insert(platform.expect("platform lease"));
                     continue;
                 };

@@ -175,7 +175,19 @@ struct Want<'a> {
     recipe: u64,
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    pub(crate) static DISPATCH_CUTOFF: i64;
+}
+
 impl Want<'_> {
+    fn current_dispatch(&self, d: &Dispatch, created: i64) -> bool {
+        let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+        #[cfg(all(test, feature = "integration-tests"))]
+        let cutoff = DISPATCH_CUTOFF.try_with(|c| *c).unwrap_or(cutoff);
+        self.matches(&d.asked) && (d.exhausted || created > cutoff)
+    }
+
     /// This command's slot for the verdict, whatever head and `main`.
     fn slot(&self) -> String {
         format!("{}{}", verdict_prefix(self.repo, self.pr), self.name)
@@ -665,11 +677,10 @@ pub(crate) async fn observe(
         recipe,
     };
     // The dispatch intent as `resolve` takes it: of this pair, and not aged out.
-    let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
     let dispatch = bus.state_get(&w.pair(platform)).await?.and_then(|e| {
         serde_json::from_str::<Dispatch>(&e.value)
             .ok()
-            .filter(|d| w.matches(&d.asked) && (d.exhausted || e.created > cutoff))
+            .filter(|d| w.current_dispatch(d, e.created))
     });
     // Another pull request's request for the same pair: its key holds the verdict.
     let origin = Want {
@@ -890,9 +901,17 @@ async fn verdict_for(
 ) -> Result<VerdictState> {
     Ok(try_verdict_for(bus, requests, trees, w)
         .await?
+        .map(|(state, _)| state)
         .unwrap_or_else(|| {
             VerdictState::Missing(Some("another queue is scheduling builds".into()))
         }))
+}
+
+/// Whether a missing build can start afresh on an equivalent landing tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryBase {
+    Original,
+    Live,
 }
 
 /// None means another queue held the platform lease. A refill must defer
@@ -902,24 +921,24 @@ async fn try_verdict_for(
     requests: Requests<'_>,
     trees: Option<&LandingTrees>,
     w: &Want<'_>,
-) -> Result<Option<VerdictState>> {
+) -> Result<Option<(VerdictState, RetryBase)>> {
     // Losing the compare-and-set means another requester chose the build first.
     // Re-read its intent, including the original PR whose builder verdict we need.
     for _ in 0..16 {
         let (raw, value) = read(bus, &w.key(), w).await?;
         if let Some(j) = judged(&raw, &value, w) {
-            return Ok(Some(j));
+            return Ok(Some((j, RetryBase::Original)));
         }
         if let Some(trees) = trees
             && let Some(reused) = same_tree(bus, trees, w).await?
         {
-            return Ok(Some(reused));
+            return Ok(Some((reused, RetryBase::Original)));
         }
         let Some(platform) = verdict_platform(w.name) else {
-            return Ok(Some(VerdictState::Missing(Some(format!(
-                "{} is not a builder platform",
-                w.name
-            )))));
+            return Ok(Some((
+                VerdictState::Missing(Some(format!("{} is not a builder platform", w.name))),
+                RetryBase::Original,
+            )));
         };
         let pair = w.pair(platform);
         // Trains and clean queues can compete for the same last slot
@@ -943,6 +962,7 @@ async fn try_verdict_for(
         } else {
             None
         };
+        let mut retry = RetryBase::Original;
         let result = Box::pin(resolve(
             bus,
             requests,
@@ -950,6 +970,7 @@ async fn try_verdict_for(
             &pair,
             value.filter(|v| v.is_for(w.head, w.main)),
             capacity.as_ref(),
+            &mut retry,
         ))
         .await;
         if let Some(lease) = capacity {
@@ -957,7 +978,7 @@ async fn try_verdict_for(
         }
         match result {
             Err(Error::Bus(BusError::Conflict { .. })) => continue,
-            result => return result.map(Some),
+            result => return result.map(|state| Some((state, retry))),
         }
     }
     Err(Error::Invalid("gate build request kept changing".into()))
@@ -1124,6 +1145,7 @@ async fn resolve(
     pair: &str,
     mut value: Option<VerdictValue>,
     capacity: Option<&LandLock>,
+    retry: &mut RetryBase,
 ) -> Result<VerdictState> {
     let (builds, lock) = match requests {
         Requests::Landing(builds) => (builds, None),
@@ -1146,8 +1168,7 @@ async fn resolve(
     if let Some(e) = source {
         let d: Dispatch = serde_json::from_str(&e.value)
             .map_err(|_| Error::Invalid("unreadable gate build request".into()))?;
-        let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
-        if w.matches(&d.asked) && (d.exhausted || e.created > cutoff) {
+        if w.current_dispatch(&d, e.created) {
             dispatch = Some(d);
         }
     }
@@ -1207,6 +1228,7 @@ async fn resolve(
     let now = utc_now_stamp();
     let mut avoid = None;
     let mut lost = None;
+    let mut fresh = dispatch.is_none() && value.is_none();
     let mut attempts = a.map_or(0, |a| a.asks);
     let mut sdk_retried = a.is_some_and(|a| a.sdk_retried);
     // The keys of the steps a build that lacked an SDK selected, for its one retry.
@@ -1252,7 +1274,7 @@ async fn resolve(
             match reason.as_str() {
                 // A requested stop loses one attempt, regardless of any
                 // SDK information left by that attempt or a prior one.
-                why if store::requested_stop(why) => {}
+                why if store::requested_stop(why) => fresh = true,
                 // A spent retry without its final summary cannot show it lacked no SDK,
                 // whatever its first reason, a cache miss included (r22).
                 _ if sdk_retried && done.is_none() => {
@@ -1272,7 +1294,7 @@ async fn resolve(
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
-                reason if reason == store::ABANDONED || store::cancelled(reason) => {}
+                reason if reason == store::ABANDONED || store::cancelled(reason) => fresh = true,
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
                 }
@@ -1289,6 +1311,7 @@ async fn resolve(
         {
             return Ok(VerdictState::Building(format!("paused {id} on {label}")));
         } else if ours.is_some_and(|v| v.expired(&now)) {
+            fresh = true;
             lost = Some(format!("{id} on {label} ran past its bound"));
         } else if run.as_ref().is_some_and(|s| s.status.is_final()) {
             // A final verdict is published before the summary. Re-read across the race.
@@ -1296,6 +1319,7 @@ async fn resolve(
             if let Some(state) = judged(&raw, &v, &origin) {
                 return Ok(state);
             }
+            fresh = true;
             lost = Some(format!("{id} on {label} ended without its verdict"));
         } else if moved && builds.is_none() {
             // A durable handoff precedes its replacement's first heartbeat.
@@ -1308,6 +1332,7 @@ async fn resolve(
                 "building {id} on {label}{why}"
             )));
         } else if !alive(&builders, label) {
+            fresh = true;
             avoid = Some(label);
             lost = Some(format!("builder {label} of {id} is gone"));
         } else if run
@@ -1315,6 +1340,7 @@ async fn resolve(
             .is_some_and(|s| s.status == BuildStatus::Queued)
             && !keeps_queue(&builders, label)
         {
+            fresh = true;
             avoid = Some(label);
             lost = Some(format!(
                 "{id} is queued again with builder {label}, which takes no jobs"
@@ -1482,6 +1508,11 @@ async fn resolve(
         )));
     }
     let Some(builds) = builds else {
+        // Only an absent/expired intent or an ordinary loss can change
+        // pairs. Recovery and constrained retries need the original history.
+        if fresh && !sdk_retried {
+            *retry = RetryBase::Live;
+        }
         return Ok(VerdictState::Missing(lost));
     };
     let platform = verdict_platform(w.name).expect("validated platform");

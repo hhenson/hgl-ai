@@ -8,7 +8,7 @@ use hgl_ai_proto::{
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::builds::{VerdictState, at_ready, reuse, tree_verdicts};
+use crate::builds::{RetryBase, VerdictState, at_ready, reuse, tree_verdicts, try_verdict_for};
 use crate::land::check::{Candidate, Candidates};
 
 mod manual;
@@ -539,14 +539,20 @@ impl Replacement<'_> {
             let want = pos.want(self.repo, name, self.recipe);
             let mut found = tree_verdicts(self.bus, &want, true).await?;
             let mut missing = true;
-            let mut lost_original = false;
+            let mut retry = RetryBase::Original;
             for base in std::iter::once(want.main).chain(live_base.filter(|b| *b != want.main)) {
                 let pair = Want { main: base, ..want };
-                let exact =
-                    Box::pin(verdict_for(self.bus, Requests::InspectAhead, None, &pair)).await?;
+                let (exact, base_retry) = Box::pin(try_verdict_for(
+                    self.bus,
+                    Requests::InspectAhead,
+                    None,
+                    &pair,
+                ))
+                .await?
+                .expect("inspection takes no platform lease");
                 missing &= matches!(exact, VerdictState::Missing(_));
                 if base == want.main {
-                    lost_original = matches!(exact, VerdictState::Missing(Some(_)));
+                    retry = base_retry;
                 }
                 if let VerdictState::Fail(raw) = exact
                     && let Some(v) = VerdictValue::parse(&raw)
@@ -559,16 +565,7 @@ impl Replacement<'_> {
                 && refill.active.matching(&want, platform, &pos.tree).is_none()
                 && reuse(&found, &pos.tree).is_none()
             {
-                // A lost attempt leaves its dispatch behind. A new attempt
-                // can use the same tree on real main without replay support.
-                // InspectAhead reports a recoverable unsent ID as Missing(None).
-                let position = if let Some(live) = live
-                    && (lost_original || self.bus.state_get(&want.pair(platform)).await?.is_none())
-                {
-                    live
-                } else {
-                    pos
-                };
+                let position = live.filter(|_| retry == RetryBase::Live).unwrap_or(pos);
                 refill.missing.insert((pos.pr, platform), position.clone());
             }
             for (raw, v) in found {
