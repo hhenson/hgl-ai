@@ -105,16 +105,7 @@ pub(super) async fn check<F: Forge>(
         return Ok(Signoff::Missing);
     }
     if repo != super::RECEIPT_CARRY_REPO {
-        let to_list = |res: Result<Vec<String>>| match res {
-            Ok(files) => Ok(super::FileList { files, whole: true }),
-            Err(crate::Error::IncompleteComparison(_)) => Ok(super::FileList {
-                files: Vec::new(),
-                whole: false,
-            }),
-            Err(e) => Err(e),
-        };
-        let mine = to_list(forge.compare_files(repo, main, signed).await)?;
-        let theirs = to_list(forge.compare_files(repo, signed, main).await)?;
+        let (mine, theirs) = super::update_files(forge, repo, signed, main).await?;
         if moved_in(&mine, &theirs, &rules.global_paths).is_some() {
             return Ok(Signoff::Missing);
         }
@@ -191,9 +182,9 @@ pub(crate) async fn read_changes(
     url: &str,
     main: &str,
     head: &str,
-    auth: crate::train::history::GitRead<'_>,
+    auth: crate::land::history::GitRead<'_>,
 ) -> Result<Vec<crate::forge::ChangedPath>> {
-    let scratch = crate::train::history::fetch_commits_as(url, &[main, head], auth).await?;
+    let scratch = crate::land::history::fetch_commits_as(url, &[main, head], auth).await?;
     changes_in(scratch.path(), main, head).await
 }
 
@@ -203,7 +194,7 @@ pub(crate) async fn changes_in(
     main: &str,
     head: &str,
 ) -> Result<Vec<crate::forge::ChangedPath>> {
-    use crate::train::history::run;
+    use crate::land::history::run;
     let invalid = |what: &str| crate::Error::Invalid(what.into());
     let base = run(git, &["merge-base", main, head], Some(head)).await?;
     if !base.status.success() {

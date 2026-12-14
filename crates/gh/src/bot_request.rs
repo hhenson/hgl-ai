@@ -226,11 +226,7 @@ pub async fn check<G: Gh>(
 
 /// Do not use GitHub while the coordinator's rate-limit hold is active.
 async fn check_hold(bus: &Bus) -> Result<()> {
-    if bus
-        .state_get(crate::state::KEY_HOLD)
-        .await?
-        .is_some_and(|h| crate::table::hold_active(&h.value, chrono::Utc::now()))
-    {
+    if crate::guard::hold_now(bus).await?.is_some() {
         return Err(crate::Error::Locked(
             "GitHub hold is active; bot requests deferred".into(),
         ));

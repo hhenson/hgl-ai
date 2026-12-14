@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use super::queue;
 use crate::forge::{self, Forge};
-use crate::train::history::{self, Prediction};
+use crate::land::history::{self, Prediction};
 use crate::{Result, Settings, invalid};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

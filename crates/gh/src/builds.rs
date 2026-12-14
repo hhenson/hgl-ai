@@ -374,7 +374,7 @@ async fn confirm_dispatch(bus: &Bus, lock: Option<&LandLock>) -> Result<()> {
     let Some(lock) = lock else {
         return Ok(());
     };
-    if crate::train::hold_now(bus).await?.is_some() {
+    if crate::guard::hold_now(bus).await?.is_some() {
         return Err(Error::Locked(
             "train deferred while GitHub is on hold".into(),
         ));
@@ -510,7 +510,7 @@ impl LandingTrees {
         }
         let tree = match &self.auth {
             Some(auth) => {
-                crate::train::history::merged_tree_as(&self.url, head, base, auth.git_read())
+                crate::land::history::merged_tree_as(&self.url, head, base, auth.git_read())
                     .await
                     .ok()
                     .flatten()
