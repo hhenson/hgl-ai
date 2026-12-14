@@ -33,6 +33,7 @@ pub(crate) mod fleet_health;
 mod harvest;
 mod idle;
 pub(crate) mod nightly;
+pub mod operator;
 mod repo_idle;
 mod tiers;
 mod unread_ready;
@@ -193,25 +194,14 @@ async fn publish(
             let info = infos
                 .iter()
                 .find(|info| info.row.repo == *repo && info.row.number == number);
-            let current = car.zip(info).is_some_and(|(car, info)| {
-                car.head == info.row.head
-                    && info.ready_at.is_some()
-                    && matches!(
-                        info.note,
-                        Some(crate::bot::NoteState::Ready | crate::bot::NoteState::Approved)
-                    )
-            });
+            let current = car
+                .zip(info)
+                .is_some_and(|(car, info)| car.head == info.row.head && info.ready_or_approved());
             let status = if car.is_some_and(|car| car.asked.is_some()) {
                 "conflict"
             } else if current {
                 "ready"
-            } else if info.is_some_and(|info| {
-                info.ready_at.is_some()
-                    && matches!(
-                        info.note,
-                        Some(crate::bot::NoteState::Ready | crate::bot::NoteState::Approved)
-                    )
-            }) {
+            } else if info.is_some_and(PrInfo::ready_or_approved) {
                 "waiting-review"
             } else {
                 "author-working"
@@ -232,6 +222,20 @@ async fn publish(
     }
     b.state_update(state::KEY_PRS, &rendered, revision).await?;
     queue.drain(b, s).await
+}
+
+/// Record operator inbox progress and page for silent Land asks (#2110).
+async fn operator_round<F: forge::Forge>(
+    s: &Settings,
+    bus: Option<&Bus>,
+    prs: Option<&[PrInfo]>,
+    history: &mut crate::land::queue::History,
+    forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
+) -> Result<()> {
+    let Some(b) = bus else {
+        return Ok(());
+    };
+    Box::pin(operator::check(b, s, prs, history, forge_for)).await
 }
 
 async fn retry_alerts(bus: Option<&Bus>, s: &Settings) -> Result<()> {
@@ -465,6 +469,7 @@ where
         );
     }
     let mut conflict_cache = conflicts::Cache::default();
+    let mut land_asks = crate::land::queue::History::default();
     let mut capacity = crate::cap::History::default();
     let mut last_rate: Option<RateLimit> = None;
     let mut last_backlog: Option<Instant> = None;
@@ -473,6 +478,9 @@ where
         // A round finishes before a stop for a replaced binary (hgl-ai#1136).
         let unit = hgl_ai_bus::upgrade::work().unit().await;
         let now = Utc::now();
+        // A one-shot run reports an operator-check failure only after the rest of its
+        // round (table publication, alerts) has run.
+        let mut operator_error = None;
         let mut hold = match bus {
             Some(b) => match b.state_get(state::KEY_HOLD).await {
                 Ok(e) => e.map(|e| e.value),
@@ -505,8 +513,17 @@ where
                 }
                 tracing::warn!("retrying coordinator alerts: {e}");
             }
+            // A hold still records operator inbox progress; it never pages.
+            if let Err(e) = operator_round(s, bus, None, &mut land_asks, |repo| {
+                forge::for_repo(gh, s, repo).map_err(Box::new)
+            })
+            .await
+            {
+                tracing::warn!("checking operator Land asks: {e}");
+                operator_error.get_or_insert(e);
+            }
             if o.once {
-                return Ok(());
+                return operator_error.map_or(Ok(()), Err);
             }
             let until = table::parse_time(h.split_whitespace().next().unwrap_or(""))
                 .and_then(|t| (t - now).to_std().ok())
@@ -534,9 +551,27 @@ where
         {
             tracing::warn!("retrying coordinator alerts: {e}");
         }
+        // A failed scan still records operator inbox progress.
+        if read.is_err()
+            && let Err(e) = operator_round(s, bus, None, &mut land_asks, |repo| {
+                forge::for_repo(gh, s, repo).map_err(Box::new)
+            })
+            .await
+        {
+            tracing::warn!("checking operator Land asks: {e}");
+            operator_error.get_or_insert(e);
+        }
         let mut capacity_round = None;
         match read {
             Ok((round, infos, rate, missing)) => {
+                if let Err(e) = operator_round(s, bus, Some(&infos), &mut land_asks, |repo| {
+                    forge::for_repo(gh, s, repo).map_err(Box::new)
+                })
+                .await
+                {
+                    tracing::warn!("checking operator Land asks: {e}");
+                    operator_error.get_or_insert(e);
+                }
                 for m in &missing {
                     tracing::warn!("{}: no answer for this repository", s.full(m));
                 }
@@ -792,7 +827,7 @@ where
         }
         meter::log_report(12);
         if o.once {
-            return Ok(());
+            return operator_error.map_or(Ok(()), Err);
         }
         drop(unit);
         tokio::time::sleep(o.interval).await;

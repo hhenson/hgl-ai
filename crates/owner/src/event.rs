@@ -78,6 +78,33 @@ pub struct Status {
     pub review_checkpoint: Option<ReviewCheckpoint>,
 }
 
+/// A coordinator status about an unacknowledged Land ask. The notes stream's
+/// creation ID and original sequence identify the ask across coordinator restarts.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OperatorAlert {
+    #[serde(flatten)]
+    pub status: Status,
+    pub operator_silent: LandAskId,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LandAskId {
+    pub stream: String,
+    pub seq: u64,
+    /// The ask's PR and head. A retained same-head duplicate of an ask that
+    /// retention removed matches by these, not by its own sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+}
+
+impl OperatorAlert {
+    pub const REASON: &str = "operator silent";
+}
+
 /// The last landing covered by a controller's review report. Other status writers
 /// carry it forward so the next report only needs the latest status event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

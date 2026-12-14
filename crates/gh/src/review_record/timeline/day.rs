@@ -61,6 +61,9 @@ pub struct DayReport {
     pub rows: Vec<Row>,
     pub slowest: Vec<Slow>,
     pub admission: Option<hgl_ai_build::store::AdmissionStats>,
+    pub flaky_steps: Vec<hgl_ai_build::flakes::Rate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flake_notice: Option<&'static str>,
 }
 
 fn at(timeline: &Timeline, stage: Stage) -> Option<DateTime<Utc>> {
@@ -147,6 +150,8 @@ pub(super) fn report(
         rows,
         slowest,
         admission: None,
+        flaky_steps: Vec::new(),
+        flake_notice: None,
     }
 }
 
@@ -180,6 +185,24 @@ impl DayReport {
             write!(out, "\nObserved {} runs with “host out of memory”. Median step admission wait in the sample was {wait}.", stats.host_oom).expect("a string");
         } else {
             out.push_str("\nBuilder admission metrics unavailable.");
+        }
+        if let Some(notice) = self.flake_notice {
+            write!(out, "\n\n{notice}").expect("a string");
+        } else if !self.flaky_steps.is_empty() {
+            out.push_str("\n\nStep flake rates over seven days\n");
+            for r in &self.flaky_steps {
+                writeln!(
+                    out,
+                    "- {} {} `{}` {}/{} ({:.2}%) — move to the integration tier",
+                    r.repo,
+                    r.platform,
+                    r.step,
+                    r.flakes,
+                    r.runs,
+                    r.percent()
+                )
+                .expect("a string");
+            }
         }
         if self.small + self.rest == 0 {
             out.push('\n');

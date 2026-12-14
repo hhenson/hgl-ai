@@ -47,6 +47,11 @@ pub(super) fn rows() -> Vec<Row> {
             keys(KV_STATE, hgl_ai_proto::capacity::KEY),
             [R, RW, R, R, No, R, No, No, No],
         ),
+        // The operator inbox snapshot suppresses owner pages (hgl-ai#2110).
+        row(
+            keys(KV_STATE, hgl_ai_proto::KEY_COORD_OPERATOR),
+            [R, RW, R, R, No, R, No, No, No],
+        ),
         row(
             keys(KV_STATE, "idle-intake.>"),
             [R, RW, R, R, No, R, No, No, No],

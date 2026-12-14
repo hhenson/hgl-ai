@@ -6,6 +6,7 @@ pub mod admit;
 mod cache;
 pub mod driver;
 pub mod exec;
+pub mod flakes;
 pub mod fleet_health;
 pub mod live;
 pub mod lock;

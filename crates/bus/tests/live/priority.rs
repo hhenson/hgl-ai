@@ -1,6 +1,6 @@
 //! Live JetStream regressions for priority dispatch after a seat restart.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hgl_ai_bus::{Bus, Delivery, Inbox, InboxOptions};
 use hgl_ai_proto::{Kind, Note, Seat};
@@ -28,14 +28,22 @@ impl Hub {
     }
 }
 
+// Only the local barrier uses virtual time. Keep all server I/O on live time.
+async fn expire_barrier(inbox: &Inbox) {
+    tokio::time::pause();
+    let last = Duration::from_millis(1);
+    tokio::time::advance(inbox.startup_time_left() - last).await;
+    assert_eq!(inbox.startup_pending(), 1);
+    tokio::time::advance(last).await;
+    assert_eq!(inbox.startup_pending(), 0);
+    tokio::time::resume();
+}
+
 async fn collect_deliveries(inbox: &mut Inbox, count: usize) -> Vec<Delivery> {
-    let deadline = Instant::now() + Duration::from_secs(5);
     let mut deliveries = Vec::new();
-    while deliveries.len() < count {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "timed out collecting deliveries");
+    for _ in 0..count {
         // A single delivery per pull also exercises partial batches deterministically.
-        let batch = inbox.fetch(1, remaining).await.unwrap();
+        let batch = inbox.fetch(1, Duration::from_secs(5)).await.unwrap();
         assert!(!batch.is_empty(), "timed out collecting deliveries");
         deliveries.extend(batch);
     }
@@ -107,7 +115,7 @@ async fn startup_waits_a_bounded_time_after_prior_holder_ack() {
     bus.provision().await.unwrap();
     let seat = Seat::new("r1").unwrap();
     let opts = InboxOptions {
-        ack_wait: Duration::from_secs(1),
+        ack_wait: Duration::from_secs(30),
         ..Default::default()
     };
     let mut old_inbox = bus.inbox_with(&seat, opts).await.unwrap();
@@ -141,7 +149,7 @@ async fn startup_waits_a_bounded_time_after_prior_holder_ack() {
         1,
         "an old ack is not mistaken for a redelivery"
     );
-    tokio::time::sleep(Duration::from_millis(1350)).await;
+    expire_barrier(&inbox).await;
     assert_eq!(
         inbox.startup_pending(),
         0,
@@ -159,7 +167,7 @@ async fn startup_barrier_times_out_after_out_of_order_old_ack() {
     bus.provision().await.unwrap();
     let seat = Seat::new("r1").unwrap();
     let opts = InboxOptions {
-        ack_wait: Duration::from_secs(2),
+        ack_wait: Duration::from_secs(30),
         ..Default::default()
     };
     let mut old_inbox = bus.inbox_with(&seat, opts).await.unwrap();
@@ -178,7 +186,6 @@ async fn startup_barrier_times_out_after_out_of_order_old_ack() {
     old_ids.sort_unstable();
     old_ids.dedup();
     assert_eq!(old_ids.len(), 3, "original deliveries must be distinct");
-    let opened_at = Instant::now();
     let mut inbox = bus.inbox_with(&seat, opts).await.unwrap();
     old[0].nak(Duration::ZERO).await.unwrap();
     old[1].nak(Duration::ZERO).await.unwrap();
@@ -190,9 +197,8 @@ async fn startup_barrier_times_out_after_out_of_order_old_ack() {
     assert_eq!(held_ids, expected_ids, "expected the two NAKed deliveries");
     old[2].ack().await.unwrap();
     assert_eq!(inbox.startup_pending(), 1);
-    tokio::time::sleep(Duration::from_millis(2400)).await;
+    expire_barrier(&inbox).await;
     assert_eq!(inbox.startup_pending(), 0, "the barrier must not wedge");
-    assert!(opened_at.elapsed() >= opts.ack_wait);
     for delivery in held {
         delivery.ack().await.unwrap();
     }
@@ -207,7 +213,7 @@ async fn late_old_priority_delivery_is_received_before_the_bound() {
     bus.provision().await.unwrap();
     let seat = Seat::new("r1").unwrap();
     let opts = InboxOptions {
-        ack_wait: Duration::from_secs(3),
+        ack_wait: Duration::from_secs(30),
         ..Default::default()
     };
     let mut previous = bus.inbox_with(&seat, opts).await.unwrap();
@@ -240,7 +246,6 @@ async fn late_old_priority_delivery_is_received_before_the_bound() {
         .unwrap()
         .pop()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(current.startup_pending(), 1);
     old.nak(Duration::ZERO).await.unwrap();
     let late = current

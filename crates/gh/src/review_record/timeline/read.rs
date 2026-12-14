@@ -220,6 +220,18 @@ pub async fn day<F: Forge>(
     report.admission = hgl_ai_build::store::admission_stats(bus, |at| zone.date(at) == day)
         .await
         .ok();
+    let window = hgl_ai_build::flakes::Window::ThroughDay(day, zone);
+    if !window.covered(Utc::now()) {
+        report.flake_notice = Some("Step flake rates incomplete for this seven-day window.");
+    } else {
+        let included = |name: &str| s.repos.iter().any(|repo| repo_key(repo) == repo_key(name));
+        match hgl_ai_build::flakes::rates_where(bus, window, included).await {
+            Ok(rows) => {
+                report.flaky_steps = rows.into_iter().filter(|r| r.move_to_integration).collect()
+            }
+            Err(_) => report.flake_notice = Some("Step flake rates unavailable."),
+        }
+    }
     Ok(report)
 }
 

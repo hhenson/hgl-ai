@@ -41,6 +41,12 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     #[cfg(feature = "test-util")]
     fn seat_lease_stop(&self, _seat: &Seat, _finished: bool) {}
 
+    #[cfg(feature = "test-util")]
+    fn delivery_queued(&self, _seq: u64) {}
+
+    #[cfg(feature = "test-util")]
+    fn soft_limit_applied(&self, _warning: &str) {}
+
     fn inbox(&self, seat: &Seat) -> impl Future<Output = Result<Self::Inbox>> + Send;
     fn routing_last(
         &self,

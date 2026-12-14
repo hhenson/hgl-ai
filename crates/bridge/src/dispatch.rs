@@ -340,6 +340,10 @@ impl<B: BusApi> Bridge<B> {
             }
             st.pending.push(d);
         }
+        #[cfg(feature = "test-util")]
+        if st.pending.last().is_some_and(|d| d.seq() == seq) {
+            self.bus.delivery_queued(seq);
+        }
     }
 
     /// Apply a soft-limit answer only through the exact running turn it names. A marked

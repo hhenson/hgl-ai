@@ -69,18 +69,20 @@ pub fn on_new_question(app: &App, t: &Thread) -> Option<Notification> {
     }
 }
 
-/// What to tell the owner about a status report: the coordinator's `low` and `critical`
-/// disk reports (hgl-ai#538) go to the notification channels (`#hgl-alerts`) at once.
+/// Send the coordinator's marked disk and operator alerts to the owner at once.
 pub fn on_status(app: &App, payload: &[u8]) -> Option<Notification> {
-    let level = owner::disk_alert(payload)?;
     let s: owner::Status = serde_json::from_slice(payload).ok()?;
-    if s.sender.as_str() != app.cfg.github.coord_seat {
+    if s.v != owner::EVENT_VERSION || s.sender.as_str() != app.cfg.github.coord_seat {
         return None;
     }
-    let priority = match level {
-        owner::DiskAlert::Critical => NPriority::Urgent,
-        owner::DiskAlert::Low => NPriority::High,
-        owner::DiskAlert::Clear => return None,
+    let priority = match owner::disk_alert(payload) {
+        Some(owner::DiskAlert::Critical) => NPriority::Urgent,
+        Some(owner::DiskAlert::Low) => NPriority::High,
+        Some(owner::DiskAlert::Clear) => return None,
+        None => {
+            serde_json::from_slice::<owner::event::OperatorAlert>(payload).ok()?;
+            NPriority::Urgent
+        }
     };
     // The title stops at the first sentence: bounded, one line.
     let first = s.body.split(". ").next().unwrap_or_default();
@@ -406,7 +408,7 @@ pub async fn fold_batch(
                 if let Err(e) = tell_status(app, m.seq, &m.payload, bus).await {
                     tracing::warn!(
                         seq = m.seq,
-                        "recording a disk notification failed, retrying: {e}"
+                        "recording a status notification failed, retrying: {e}"
                     );
                     m.nak(FOLD_RETRY).await?;
                     for rest in &msgs[i + 1..] {
@@ -1554,6 +1556,24 @@ pub(crate) mod tests {
         on_new_question(&up, &q("q-00000003", Priority::P2));
         assert!(p2_round(&up, None).await);
         assert!(p2_batch(&up).is_none());
+    }
+
+    #[test]
+    fn only_marked_operator_alerts_from_the_coordinator_are_urgent() {
+        let d = tempfile::tempdir().unwrap();
+        let a = app(d.path());
+        let body = "operator silent - Land ask alpha#7 unacknowledged for over 20 minutes";
+        let mut report = serde_json::json!({
+            "v": 1, "sender": a.cfg.github.coord_seat, "at": "20261206T002001Z", "body": body
+        });
+        let notice = |r: &serde_json::Value| on_status(&a, &serde_json::to_vec(r).unwrap());
+        assert!(notice(&report).is_none());
+        report["operator_silent"] = serde_json::json!({"stream": "stream1", "seq": 10});
+        let n = notice(&report).unwrap();
+        assert_eq!(n.title, body);
+        assert!(matches!(n.priority, NPriority::Urgent));
+        report["sender"] = serde_json::json!(a.controller);
+        assert!(notice(&report).is_none());
     }
 
     #[test]

@@ -98,6 +98,42 @@ pub enum Dialect {
 }
 
 impl Dialect {
+    /// Check the real index, then compare on-disk files using an index freshly
+    /// populated from the verified tree. No stat cache, assume-unchanged or
+    /// skip-worktree bits from the recipe's index can hide edits.
+    pub(crate) fn verify_tree(self, tree: &str) -> String {
+        let tree = self.quote(tree);
+        let git = "git --no-replace-objects -c core.fsmonitor=false -c core.sparseCheckout=false -c core.ignoreStat=false";
+        let diff = "--quiet --no-ext-diff --no-textconv --ignore-submodules=untracked";
+        match self {
+            Self::Posix => format!(
+                r#"set -e
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+{git} diff --cached {diff} {tree} --
+d=$(mktemp -d "$TMPDIR/verify.XXXXXXXX")
+trap 'rm -f "$d/index" "$d/index.lock"; rmdir "$d"' EXIT
+export GIT_INDEX_FILE="$d/index"
+{git} read-tree {tree}
+{git} diff {diff} {tree} --"#
+            ),
+            Self::PowerShell => format!(
+                r#"$ErrorActionPreference = 'Stop'
+$env:GIT_DIR = $env:GIT_WORK_TREE = $env:GIT_INDEX_FILE = $env:GIT_COMMON_DIR = $null
+{git} diff --cached {diff} {tree} --
+if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}
+$env:GIT_INDEX_FILE = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+try {{
+    {git} read-tree {tree}
+    if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}
+    {git} diff {diff} {tree} --
+    exit $LASTEXITCODE
+}} finally {{
+    Remove-Item -LiteralPath $env:GIT_INDEX_FILE -Force -ErrorAction SilentlyContinue
+}}"#
+            ),
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Dialect> {
         match s {
             "powershell" => Some(Dialect::PowerShell),
@@ -387,18 +423,20 @@ rm -rf {p}\n}}",
         }
     }
 
-    /// Prints `SIZE PATH` for each file in `dir` matching the one-segment `pattern`.
+    /// File size, source version and full path, separated by spaces.
     pub fn list(self, dir: &str, pattern: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
-                "Get-ChildItem -LiteralPath {} -File -Filter {} -ErrorAction SilentlyContinue | ForEach-Object {{ \"$($_.Length) $($_.FullName)\" }}",
+                "Get-ChildItem -LiteralPath {} -File -Filter {} -ErrorAction SilentlyContinue | ForEach-Object {{ \"$($_.Length) $($_.LastWriteTimeUtc.Ticks) $($_.FullName)\" }}",
                 self.quote(dir),
                 self.quote(pattern)
             ),
             // The pattern is left unquoted for the shell to expand; recipes refuse quotes
             // and separators in artifacts.
             Dialect::Posix => format!(
-                "cd {} 2>/dev/null && for f in {pattern}; do [ -f \"$f\" ] && printf '%s %s/%s\\n' \"$(wc -c < \"$f\" | tr -d ' ')\" \"$(pwd)\" \"$f\"; done; true",
+                "cd {} 2>/dev/null && for f in {pattern}; do [ -f \"$f\" ] || continue; \
+                 v=$(stat -c '%i:%y' \"./$f\" 2>/dev/null || stat -f '%i:%Fm' \"./$f\") || continue; \
+                 printf '%s %s %s/%s\\n' \"$(wc -c < \"$f\" | tr -d ' ')\" \"$(echo \"$v\" | tr ' ' _)\" \"$(pwd)\" \"$f\"; done; true",
                 self.quote(dir)
             ),
         }
@@ -2661,6 +2699,10 @@ impl Executor for Ssh {
         Ok(ws.tmp.clone())
     }
 
+    fn step_dialect(&self) -> Dialect {
+        self.dialect
+    }
+
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         if let Err(e) = supported(self.platform) {
             return StepRun {
@@ -2870,6 +2912,9 @@ impl Executor for Ssh {
                 && waiting_for_bootstrap(ack.as_deref())
             {
                 startup_timed_out = true;
+                if !stop.load(Ordering::SeqCst) && now >= deadline {
+                    r.limit = Some("time");
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -2985,8 +3030,12 @@ impl Executor for Ssh {
         let startup_missing = r.launched.is_none();
         if startup_missing {
             r.stopped = stop.load(Ordering::SeqCst);
-            if startup_timed_out {
-                r.exit = Some(if r.stopped { 143 } else { 124 });
+            if r.stopped {
+                // Only the transport started. No recipe exit means the
+                // driver restores the original failure log on a retry.
+                r.exit = None;
+            } else if startup_timed_out {
+                r.exit = Some(124);
             }
             let why = if r.stopped {
                 "stopped before Windows PowerShell acknowledged its script".into()
@@ -3036,9 +3085,10 @@ impl Executor for Ssh {
         cwd: &str,
         patterns: &[String],
         env: &[(String, String)],
-        dest: &Path,
+        target: super::ArtifactTarget<'_>,
         cancel: &Cancel,
     ) -> Vec<PathBuf> {
+        let dest = target.dir;
         let mut out = Vec::new();
         let mut total = 0u64;
         for p in patterns {
@@ -3055,7 +3105,7 @@ impl Executor for Ssh {
                 continue;
             };
             for line in o.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                if out.len() >= ARTIFACT_FILES || total >= self.artifact_limit {
+                if cancel.is_cancelled() {
                     return out;
                 }
                 let Some((size, f)) = line
@@ -3064,6 +3114,15 @@ impl Executor for Ssh {
                 else {
                     continue;
                 };
+                let Some((version, f)) = f.split_once(' ') else {
+                    continue;
+                };
+                if !target.seen.insert((f.into(), format!("{size}:{version}"))) {
+                    continue;
+                }
+                if out.len() >= ARTIFACT_FILES || total >= self.artifact_limit {
+                    continue;
+                }
                 let budget = self.artifact_limit - total;
                 if size > budget || std::fs::create_dir_all(dest).is_err() {
                     tracing::warn!("skipped artifact exceeding budget or unavailable destination");

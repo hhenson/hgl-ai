@@ -506,6 +506,7 @@ async fn eventually(what: &str, f: impl Fn() -> bool) {
 /// yields and sleeps briefly so child processes (Git, the scripted CLIs) make real
 /// progress. A hung condition fails at the virtual limit instead of hanging: that bound
 /// is the outer watchdog, not a wall-clock assertion.
+#[cfg(feature = "integration-tests")]
 async fn paused_until(what: &str, f: impl Fn() -> bool) -> Duration {
     const STEP: Duration = Duration::from_millis(10);
     const LIMIT: Duration = Duration::from_secs(30);
@@ -524,6 +525,7 @@ async fn paused_until(what: &str, f: impl Fn() -> bool) -> Duration {
 /// replacement for a fixed wall-clock sleep that asserted absence of behavior. The clock
 /// advances in small steps with a yield between each, so the bridge can run its whole
 /// chain of ready awaits (a single advance would only fire the timers).
+#[cfg(feature = "integration-tests")]
 async fn settle(d: Duration) {
     let mut left = d;
     while left > Duration::ZERO {
@@ -555,6 +557,7 @@ async fn join_paused(what: &str, h: tokio::task::JoinHandle<hgl_ai_bridge::Resul
 
 /// `stop` under paused Tokio time: the shutdown grace and kill timers fire as the clock
 /// advances, while the child processes still take real time to die.
+#[cfg(feature = "integration-tests")]
 async fn stop_paused(
     tx: watch::Sender<RunState>,
     h: tokio::task::JoinHandle<hgl_ai_bridge::Result<()>>,
@@ -568,6 +571,18 @@ async fn stop_paused(
         tokio::task::yield_now().await;
         std::thread::sleep(Duration::from_millis(2));
     }
+    h.await.unwrap().unwrap();
+}
+
+/// Let the outstanding pull finish after shutdown. A second seat's running
+/// child can keep Tokio's blocking pool busy and inhibit automatic advancement.
+async fn stop_after_fetch(
+    tx: watch::Sender<RunState>,
+    h: tokio::task::JoinHandle<hgl_ai_bridge::Result<()>>,
+) {
+    tx.send(RunState::Shutdown).unwrap();
+    tokio::task::yield_now().await;
+    tokio::time::advance(hgl_ai_bridge::FETCH_POLL).await;
     h.await.unwrap().unwrap();
 }
 
@@ -706,21 +721,23 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire(n: usize)
     h.cfg.validate().unwrap();
     let only: Vec<&str> = names.iter().map(String::as_str).collect();
     let (tx, j) = h.start(&only);
-    paused_until("every seat served", || {
-        h.bus.last_host().is_some_and(|r| r.seats.len() == n)
-            && names
-                .iter()
-                .all(|s| h.bus.lease_holder(&format!("seat.{s}")).is_some())
-    })
-    .await;
+    h.bus
+        .until("every seat served", || {
+            h.bus.last_host().is_some_and(|r| r.seats.len() == n)
+                && names
+                    .iter()
+                    .all(|s| h.bus.lease_holder(&format!("seat.{s}")).is_some())
+        })
+        .await;
     let confirmed = h.bus.refresh_hangs(true);
-    paused_until("every seat stopped", || {
-        let told = h.bus.sent_containing("was not refreshed for");
-        names
-            .iter()
-            .all(|s| told.iter().any(|t| t.sender.as_str() == s))
-    })
-    .await;
+    h.bus
+        .until("every seat stopped", || {
+            let told = h.bus.sent_containing("was not refreshed for");
+            names
+                .iter()
+                .all(|s| told.iter().any(|t| t.sender.as_str() == s))
+        })
+        .await;
     let stops = h.bus.lease_stops();
     for name in &names {
         let last = confirmed[&format!("seat.{name}")];
@@ -737,7 +754,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire(n: usize)
         );
     }
     h.bus.refresh_hangs(false);
-    stop_paused(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 // The mixed suites feature-gate cases that depend on agent processes.

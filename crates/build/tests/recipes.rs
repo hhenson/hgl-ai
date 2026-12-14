@@ -2322,6 +2322,30 @@ fn hgl_ai_test_step_paths_cover_every_included_file_outside_crates() {
     }
 }
 
+#[test]
+fn only_the_linux_two_uid_check_needs_podman_for_hub_users() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let r =
+        Recipe::parse(&std::fs::read_to_string(dir.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
+    let isolation = step_of(&r, "credential-isolation-integration");
+    let podman = Need::Tool("podman".into());
+    assert_eq!(isolation.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert!(isolation.needs().contains(&podman));
+    assert!(
+        isolation
+            .run_for(Platform::Linux)
+            .unwrap()
+            .contains("--test credential_isolation")
+    );
+    assert!(
+        !step_of(&r, "install-hub-integration")
+            .needs()
+            .contains(&podman)
+    );
+}
+
 /// hgl-ai#1109: the recipe builds the x86_64 Linux package the release publishes,
 /// through the script `release.yml`'s `build` job calls, with the release's target,
 /// C toolchain and pinned Rust toolchain, and keeps the archive and its sidecar.
@@ -2337,8 +2361,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        71,
-        "71 Linux steps in recipes/hgl-ai.toml"
+        72,
+        "72 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -2350,8 +2374,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        70,
-        "70 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        71,
+        "71 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
     for name in [
         "release-back-credentials",
