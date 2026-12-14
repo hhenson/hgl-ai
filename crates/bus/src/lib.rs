@@ -1669,7 +1669,7 @@ fn check_state_key(key: &str) -> Result<()> {
 }
 
 /// NATS KV key rules: `[-/_=.a-zA-Z0-9]`, no empty dot-separated token.
-fn check_kv_key(key: &str) -> Result<()> {
+pub fn check_kv_key(key: &str) -> Result<()> {
     let chars_ok = key
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "-/_=.".contains(c));

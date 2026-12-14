@@ -809,6 +809,32 @@ fn note_send_requires_proto19_review_receipts() {
         .output()
         .unwrap()
     };
+    let result = hub
+        .cmd(&[
+            "note",
+            "send",
+            "--from",
+            "r1",
+            "--to",
+            "controller",
+            "--kind",
+            "receipt",
+            "--head",
+            &head,
+            "--body",
+            &body.replace("alpha", "alpha..test"),
+        ])
+        .env("HGL_AI_TASK_DIR", &task_dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        err(&result).contains("bare repository name"),
+        "{}",
+        err(&result)
+    );
+
     for bad in [
         "[kimi] Receipt: alpha#7 clean".to_owned(),
         r#"{"repo":"alpha","pr":7"#.to_owned(),

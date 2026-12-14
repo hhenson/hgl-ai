@@ -140,10 +140,19 @@ async fn invalid_coordinator_keeps_ordinary_intake_connected(layout: Layout) {
     let mut ready = note("worker", controller.as_str(), "Ready: demo#1");
     ready.repo = Some("demo".into());
     ready.issue = 1;
+    let id = ready.msg_id();
     let seq = sender.send(&ready).await.unwrap().seq;
     let delivery = inbox.fetch(1, Duration::MAX).await.unwrap().pop().unwrap();
     assert_eq!((delivery.seq, &delivery.note), (seq, &ready));
     delivery.ack().await.unwrap();
+    assert_eq!(
+        bus.retained_note_on(&controller.subject(), seq, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .seq,
+        seq
+    );
 }
 
 async fn refused_or_absent_hub_is_unreachable(layout: Layout) {

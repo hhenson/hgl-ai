@@ -1,12 +1,12 @@
 //! Removals a seat still owes (PROTO-14): a tree whose removal on `landed` or `closed`
 //! failed (a salvage patch that could not be written, a directory that would not go). The
 //! end stays recorded in `HGL_ENDED`, so the task's older notes stay moot; the removal is
-//! kept here, apart from it, and tried again. Invalid repository names are discarded
-//! with one report per task.
+//! kept here, apart from it, and tried again. Invalid repository names are kept only
+//! until their discard report is published.
 //!
 //! Kept in `<data_dir>/bridge/cleanup/<seat>.json`, so a restarted bridge goes on trying.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -73,21 +73,18 @@ impl Cleanup {
         self.owed.is_empty()
     }
 
-    /// Retire invalid legacy entries together, including both tree types for a task.
-    pub fn discard_invalid(&mut self) -> BTreeMap<TaskKey, u64> {
-        let mut discarded = BTreeMap::<TaskKey, u64>::new();
-        self.owed.retain(|o| {
-            if check_task_repo(&o.repo).is_ok() {
-                return true;
-            }
-            let end = discarded.entry(o.task()).or_default();
-            *end = (*end).max(o.end);
-            false
-        });
-        if !discarded.is_empty() {
-            self.save_logged();
-        }
-        discarded
+    /// Invalid removals owe only a report. Both tree types for an ending note share one.
+    pub fn invalid_reports(&self) -> BTreeSet<(TaskKey, u64)> {
+        self.owed
+            .iter()
+            .filter(|o| check_task_repo(&o.repo).is_err())
+            .map(|o| (o.task(), o.end))
+            .collect()
+    }
+
+    pub fn settle_invalid_report(&mut self, task: &TaskKey, end: u64) {
+        self.owed.retain(|o| !(o.end == end && o.task() == *task));
+        self.save_logged();
     }
 
     /// Record (or update) a failed removal of `task`'s tree.

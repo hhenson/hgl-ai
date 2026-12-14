@@ -659,7 +659,7 @@ mod tests {
             review: None,
         };
         let mut draft = ready_draft();
-        draft.repo = Some("demo".into());
+        draft.repo = Some("Demo".into());
         draft.issue = Some(7);
         let head = draft.head.clone().unwrap();
         let error = handler.send(draft.clone()).await.unwrap_err();
