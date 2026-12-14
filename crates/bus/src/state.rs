@@ -46,6 +46,28 @@ impl Bus {
         (deleted, release)
     }
 
+    /// Return an error for one successful build CAS after JetStream commits it.
+    pub fn lose_build_ack_fixture(&self, key: &str) {
+        *self.pause.lock().unwrap() = Some(WritePause {
+            target: format!("updated:{key}"),
+            skip: 0,
+            wait: Box::pin(async {}),
+        });
+    }
+
+    pub(super) fn lose_build_ack(&self, key: &str) -> bool {
+        let mut pause = self.pause.lock().unwrap();
+        if pause
+            .as_ref()
+            .is_some_and(|p| p.target == format!("updated:{key}"))
+        {
+            pause.take();
+            true
+        } else {
+            false
+        }
+    }
+
     pub(super) async fn before_write(&self, target: &str) {
         let wait = {
             let mut pending = self.pause.lock().unwrap();

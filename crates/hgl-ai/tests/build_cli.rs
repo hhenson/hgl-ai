@@ -647,6 +647,48 @@ env = {{ HGL_TEST_RELEASE = {} }}
         "the duplicate cannot write progress or a final row"
     );
 
+    // Kill a second duplicate as soon as it learns it lost, while its step
+    // still waits for the same FIFO. Its marker must be harmless on reaping.
+    let mut losing = hub.cmd(&[
+        "build",
+        "run",
+        "demo",
+        "--id",
+        id,
+        "--recipe",
+        recipe.to_str().unwrap(),
+        "--dir",
+        other.to_str().unwrap(),
+        "--log-dir",
+        other.join("custom-logs").to_str().unwrap(),
+    ]);
+    losing
+        .env("HGL_AI_TASK_DIR", &other)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "duplicate")
+        .stderr(Stdio::piped());
+    let mut losing = {
+        let _runtime = runtime.enter();
+        tokio::process::Command::from(losing)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    runtime.block_on(async {
+        use tokio::io::AsyncBufReadExt as _;
+        let stderr = losing.stderr.take().unwrap();
+        let mut lines = tokio::io::BufReader::new(stderr).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.contains("this invocation cannot publish build") {
+                return;
+            }
+        }
+        panic!("the duplicate exited without reporting its rejection");
+    });
+    let loser_marker = other.join("build-logs/.live").join(id);
+    assert_eq!(std::fs::read(loser_marker).unwrap(), b"");
+    runtime.block_on(losing.kill()).unwrap();
+
     // Closing the writer releases the step after reaping its supervisor.
     runtime.block_on(child.kill()).unwrap();
     drop(release);

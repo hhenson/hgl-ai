@@ -48,6 +48,11 @@ impl ForegroundRun {
         self.lock.rewrite(run.started_at.as_bytes())
     }
 
+    /// Discard evidence of a definitively rejected invocation and keep its file locked.
+    pub fn clear_start(&self) -> io::Result<()> {
+        self.lock.rewrite(b"")
+    }
+
     pub fn forget(&self) {
         if self.lock.is_at(&self.path) {
             let _ = std::fs::remove_file(&self.path);

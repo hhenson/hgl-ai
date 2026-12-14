@@ -330,6 +330,80 @@ pub async fn run_update_revision(bus: &Bus, s: &Summary, revision: u64) -> Resul
         .await?)
 }
 
+/// A foreground invocation owns only the hub row bearing its random identity.
+pub struct ForegroundPublication {
+    invocation: String,
+    revision: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ForegroundRow {
+    #[serde(flatten)]
+    summary: Summary,
+    #[serde(default)]
+    foreground_invocation: Option<String>,
+}
+
+impl ForegroundPublication {
+    pub fn new() -> Result<Self, StoreError> {
+        use std::io::Read as _;
+        let mut entropy = [0; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut entropy))
+            .map_err(|e| StoreError::Other(format!("creating foreground invocation: {e}")))?;
+        Ok(Self {
+            invocation: hex::encode(entropy),
+            revision: 0,
+        })
+    }
+
+    /// False means publication belongs to another invocation or already ended.
+    pub async fn write(&mut self, bus: &Bus, summary: &Summary) -> Result<bool, StoreError> {
+        let summary = bounded(summary);
+        let key = run_key(&summary.id);
+        let value = serde_json::to_vec(&ForegroundRow {
+            summary: summary.clone(),
+            foreground_invocation: Some(self.invocation.clone()),
+        })
+        .map_err(|e| StoreError::Other(e.to_string()))?;
+
+        for retry in [true, false] {
+            let error = match bus.build_update_revision(&key, &value, self.revision).await {
+                Ok(revision) => {
+                    self.revision = revision;
+                    return Ok(true);
+                }
+                Err(error) => error,
+            };
+            let Some(entry) = bus.build_get(&key).await? else {
+                return Err(error.into());
+            };
+            let row: ForegroundRow = serde_json::from_slice(&entry.value)
+                .map_err(|e| StoreError::Other(format!("{key}: {e}")))?;
+            if row.foreground_invocation.as_deref() != Some(self.invocation.as_str())
+                || row.summary.id != summary.id
+            {
+                return Ok(false);
+            }
+            self.revision = entry.revision;
+            // A write can be durable even when we did not receive its acknowledgement.
+            if row.summary == summary {
+                return Ok(true);
+            }
+            if row.summary.status.is_final()
+                || cancelling(&row.summary)
+                || row.summary.reason.as_deref() == Some(FINISHING)
+            {
+                return Ok(false);
+            }
+            if !retry {
+                return Err(error.into());
+            }
+        }
+        unreachable!("foreground CAS has two attempts")
+    }
+}
+
 // Advertise support on the exact running revision. A registry entry may
 // already name a new builder while the outgoing one still owns the job.
 #[derive(serde::Serialize, serde::Deserialize)]
