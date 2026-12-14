@@ -173,14 +173,8 @@ impl Coordinator {
                 return Ok(());
             }
             let builds = GateBuilds::at_ready(sender.clone(), format!("{sender}, ahead"));
-            let request = Replacement {
-                bus,
-                repo,
-                lock: &lock,
-                builds: &builds,
-                recipe: recipe(bus, repo).await?,
-                names: s.gate_rules(repo).verdicts,
-            };
+            let request =
+                Replacement::new(bus, repo, &builds, &lock, s.gate_rules(repo).verdicts).await?;
             // A queue saved before #1988 has no per-pair trees.
             for pos in old.positions.iter().chain(&old.live_positions) {
                 for name in &old.names {
@@ -208,12 +202,12 @@ impl Coordinator {
                 list: &list,
                 stream: self.candidates.stream().to_owned(),
                 candidates: &mut self.candidates,
-                active: &active,
                 recorded,
                 queue_revision,
                 interrupted: (drift && record.coordinator).then_some(&record),
             };
-            let next = Box::pin(request.reconcile(&mut round, main, &mut old, drift)).await?;
+            let next =
+                Box::pin(request.reconcile(&mut round, main, &mut old, drift, active)).await?;
             if next != old {
                 request.save(&next, &mut round.revision).await?;
             }
@@ -232,7 +226,6 @@ struct Round<'a, F> {
     list: &'a [Candidate],
     stream: String,
     candidates: &'a mut Candidates,
-    active: &'a active::Active,
     recorded: bool,
     queue_revision: u64,
     interrupted: Option<&'a Record>,
@@ -275,6 +268,7 @@ impl Replacement<'_> {
         main: String,
         old: &mut Snapshot,
         drift: bool,
+        mut active: active::Active,
     ) -> Result<Snapshot> {
         let repo = self.repo;
         let forge = round.forge;
@@ -291,7 +285,7 @@ impl Replacement<'_> {
                 .collect(),
             queue_revision: old.queue_revision,
             failed: old.failed.clone(),
-            stopping: round.active.stopping.clone(),
+            stopping: std::mem::take(&mut active.stopping),
             bases: old.bases.clone(),
             ..Snapshot::default()
         };
@@ -323,11 +317,6 @@ impl Replacement<'_> {
         // temporarily reinsert a failed member solely to recheck its tree.
         loop {
             order.arrange(&mut next.targets, round.list);
-            let mut refill = Refill {
-                active: round.active,
-                missing: BTreeMap::new(),
-                readmitting: false,
-            };
             // Inspect even a cached rejection in prefix order. Any earlier
             // failure invalidates this tree and all other rejected followers.
             let cached = if !drift && old.main == next.main {
@@ -385,6 +374,15 @@ impl Replacement<'_> {
             }
             record_bases(&mut next.bases, &report.positions);
             record_bases(&mut next.bases, &next.live_positions);
+            let trees = LandingTrees::for_repo(round.s, repo, forge.git_read_token());
+            active
+                .recover_ready(&report.positions, round.candidates.checkout(repo), &trees)
+                .await;
+            let mut refill = Refill {
+                active: &active,
+                missing: BTreeMap::new(),
+                readmitting: false,
+            };
             let mut evict = None;
             let limit = cached
                 .as_ref()
