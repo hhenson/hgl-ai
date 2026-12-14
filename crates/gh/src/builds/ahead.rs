@@ -509,7 +509,7 @@ impl<'a> Replacement<'a> {
         active::Active::read(self.bus, forge, None, self.repo, self.recipe, record).await
     }
 
-    /// A manual request may already have sent this tree on a previous main.
+    /// A manual request may already have sent this tree for a different pair.
     /// Keep Ready on actual main and leave exact-pair recovery to the gate.
     pub(super) async fn ready(
         &self,
@@ -532,15 +532,15 @@ impl<'a> Replacement<'a> {
                 main,
                 recipe,
             };
-            let state = if let Some((id, base)) = active.other_base(&want, trees).await {
+            let state = if let Some((id, source)) = active.other_pair(&want, trees).await {
                 match Box::pin(verdict_for(bus, Requests::InspectAhead, Some(trees), &want)).await?
                 {
                     super::VerdictState::Missing(_) => {
                         self.builds
-                            .reused_bases
+                            .reused
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(name.clone(), base.into());
+                            .insert(name.clone(), source.clone());
                         super::VerdictState::Building(id.into())
                     }
                     state => state,

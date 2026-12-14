@@ -935,8 +935,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Ready and manual requests share the queue lease. Each closes prior
     JetStream publish positions before scanning jobs and reserves a position
     before its final lease check. A delayed send cannot cross the next scan.
-    When Ready joins a build on the same head and tree across a main advance,
-    it checks that verdict on the build's original base and reports failures there.
+    When the PR head or main moves without changing the landing tree, Ready
+    can join a live manual build. It checks and reports each joined verdict
+    on the build's original head and base.
     Before the queue activates, a manual gate can still request a missing or
     lost build for the first clean PR on current `main`.
     The coordinator follows live queued and running jobs across builders.

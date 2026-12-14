@@ -164,6 +164,13 @@ impl<'a> Requests<'a> {
     }
 }
 
+/// The commit pair under which a joined job writes its verdict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct VerdictSource {
+    head: String,
+    base: String,
+}
+
 /// The gate builds one `gh land`, `gh merge-if-clean` or `build gate` has asked for. While
 /// the build it asked for may still come, it waits for that one and asks nothing more; it
 /// asks again only when that build is lost (at most [`MAX_ASKS`] in all).
@@ -174,8 +181,8 @@ pub struct GateBuilds {
     /// Who asked, in the summaries.
     pub requester: String,
     asked: Arc<Mutex<BTreeMap<String, Asked>>>,
-    /// A Ready claim can join different live bases for different verdicts.
-    reused_bases: Mutex<BTreeMap<String, String>>,
+    /// Each verdict in one Ready claim can join a different live job.
+    reused: Mutex<BTreeMap<String, VerdictSource>>,
     ahead: Option<Vec<String>>,
     /// Automatic projections share the last free slot across repositories.
     spare_only: bool,
@@ -231,7 +238,7 @@ impl GateBuilds {
             sender,
             requester: requester.into(),
             asked: Arc::default(),
-            reused_bases: Mutex::default(),
+            reused: Mutex::default(),
             ahead: None,
             spare_only: false,
             at_ready: false,

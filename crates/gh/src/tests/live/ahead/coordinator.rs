@@ -877,6 +877,23 @@ async fn manual_and_ready_share_jobs_across_lease_takeover_and_main_changes() {
     let fx = t.queue_forge(false);
     look_at_ready(&fx, bus, Some((9, &t.c))).await;
     assert_eq!(t.jobs().await.len(), 3);
+    // A new Ready supersedes the claim, but the manual job survives.
+    // Both commit IDs have now moved without changing the landing tree.
+    git(&t.r.seed, &["checkout", "c"]);
+    git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance PR"]);
+    git(&t.r.seed, &["push", "origin", "c"]);
+    t.c = git(&t.r.seed, &["rev-parse", "HEAD"]);
+    assert_ne!(t.c, job.head);
+    let fx = t.queue_forge(false);
+    look_at_ready(&fx, bus, Some((9, &t.c))).await;
+    assert_eq!(t.jobs().await.iter().filter(|j| j.issue == 9).count(), 1);
+    let ledger = bus
+        .state_get(crate::builds::at_ready::KEY)
+        .await
+        .unwrap()
+        .unwrap();
+    let ledger: Value = serde_json::from_str(&ledger.value).unwrap();
+    assert_eq!(ledger["prs"]["demo#9"]["head"], t.c);
     t.finish(job, &json!(report.positions[0].tree), BuildStatus::Fail)
         .await;
     look_at_ready(&fx, bus, None).await;
@@ -887,6 +904,7 @@ async fn manual_and_ready_share_jobs_across_lease_takeover_and_main_changes() {
         .unwrap()
         .0;
     assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].note.head.as_ref(), Some(&job.head));
     assert!(notes[0].note.body.contains(&job.id));
     let on = crate::short(job.base.as_ref().unwrap());
     assert!(notes[0].note.body.contains(&format!("on {on})")));

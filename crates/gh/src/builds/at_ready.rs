@@ -38,7 +38,7 @@ use hgl_ai_proto::build::{BuildStatus, VerdictValue};
 use hgl_ai_proto::{Kind, Note, Seat, parse_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 
-use super::{Dispatch, GateBuilds, VerdictState, save_dispatch, verdict_state};
+use super::{Dispatch, GateBuilds, VerdictSource, VerdictState, save_dispatch, verdict_state};
 use crate::{Error, Result, Settings, invalid, short};
 
 /// `HGL_STATE` key of the cursor and of what each pull request was asked at.
@@ -133,9 +133,9 @@ struct Entry {
     /// `main` the verdicts were asked on.
     #[serde(default)]
     main: String,
-    /// A live build joined across a main advance writes its original key.
+    /// Joined builds write verdicts under their original head and base.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    reused_bases: BTreeMap<String, String>,
+    reused: BTreeMap<String, VerdictSource>,
     /// The verdict names asked for.
     #[serde(default)]
     names: Vec<String>,
@@ -401,7 +401,7 @@ async fn handle<P: Ports>(
         at: now.clone(),
         asked: false,
         main: String::new(),
-        reused_bases: BTreeMap::new(),
+        reused: BTreeMap::new(),
         names: Vec::new(),
         settled: Vec::new(),
     };
@@ -452,15 +452,15 @@ async fn ask<P: Ports>(
         }
     };
     let names: Vec<String> = states.into_iter().map(|(n, _)| n).collect();
-    let reused_bases = builds
-        .reused_bases
+    let reused = builds
+        .reused
         .into_inner()
         .unwrap_or_else(|e| e.into_inner());
     commit(at.bus, ledger, revision, |l| {
         if let Some(e) = l.prs.get_mut(name).filter(|e| e.head == claim.head) {
             e.asked = true;
             e.main.clone_from(&main);
-            e.reused_bases.clone_from(&reused_bases);
+            e.reused.clone_from(&reused);
             e.names.clone_from(&names);
         }
     })
@@ -653,9 +653,13 @@ async fn check(
             if entry.settled.contains(verdict) {
                 continue;
             }
-            let base = entry.reused_bases.get(verdict).unwrap_or(&entry.main);
-            let state =
-                verdict_state(Some(bus), None, repo, pr, verdict, &entry.head, base).await?;
+            let (head, base) = entry
+                .reused
+                .get(verdict)
+                .map_or((&entry.head, &entry.main), |source| {
+                    (&source.head, &source.base)
+                });
+            let state = verdict_state(Some(bus), None, repo, pr, verdict, head, base).await?;
             match state {
                 VerdictState::Pass(_) => next.settled.push(verdict.clone()),
                 VerdictState::Fail(raw) => {
@@ -671,7 +675,7 @@ async fn check(
                             verdict,
                             &Failure {
                                 author: &Seat::new(&entry.author)?,
-                                head: &entry.head,
+                                head,
                                 main: base,
                                 base_parts: None,
                             },
@@ -867,7 +871,13 @@ mod tests {
                 at: "20261211T110000Z".into(),
                 asked: true,
                 main: "2".repeat(40),
-                reused_bases: BTreeMap::from([("linux".into(), "3".repeat(40))]),
+                reused: BTreeMap::from([(
+                    "linux".into(),
+                    VerdictSource {
+                        head: "3".repeat(40),
+                        base: "4".repeat(40),
+                    },
+                )]),
                 names: vec!["linux".into()],
                 settled: Vec::new(),
             },
