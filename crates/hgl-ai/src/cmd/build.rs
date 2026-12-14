@@ -274,6 +274,9 @@ enum RecipeCmd {
         /// Activate even when a live builder does not report a tool a step needs.
         #[arg(long, conflicts_with = "review")]
         allow_missing: bool,
+        /// Activate even when a live builder cannot read the recipe fields.
+        #[arg(long, conflicts_with = "review")]
+        allow_old_readers: bool,
         #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
         /// Stage pull request N's `recipes/<repo>.toml` from the forge instead of FILE: a
@@ -310,6 +313,9 @@ enum RecipeCmd {
         /// Activate even when a live builder does not report a tool a step needs.
         #[arg(long)]
         allow_missing: bool,
+        /// Activate even when a live builder cannot read the recipe fields.
+        #[arg(long)]
+        allow_old_readers: bool,
     },
     /// Check active hub recipes against `recipes/<repo>.toml` on `main`; with `--tracked`,
     /// list the files of a checkout that no step's `paths` and no `inert` pattern names.
@@ -2729,6 +2735,15 @@ fn recipe_unnamed(ctx: &Ctx, dir: &Path, file: &Path, strict: bool) -> anyhow::R
     Ok(if ok { EXIT_OK } else { EXIT_FAIL })
 }
 
+fn warn_old_readers(readers: &[preflight::OldReader]) {
+    if !readers.is_empty() {
+        eprintln!(
+            "hgl-ai: warning: activated with --allow-old-readers despite:\n{}",
+            preflight::reader_diagnostics(readers)
+        );
+    }
+}
+
 async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
     if let RecipeCmd::Check {
         tracked: Some(dir),
@@ -2791,6 +2806,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             repo,
             review,
             allow_missing,
+            allow_old_readers,
             pr,
             source_repo,
             head,
@@ -2823,15 +2839,21 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 println!("review-recipe.{repo} revision {rev}");
                 return Ok(EXIT_OK);
             }
-            let missing = if review {
-                Vec::new()
+            let (missing, old_readers) = if review {
+                (Vec::new(), Vec::new())
             } else {
                 let proposed = Recipe::parse(&text)?;
-                let missing = preflight::missing_tools(
-                    &proposed,
-                    &bus.builders().await?,
-                    chrono::Utc::now().timestamp(),
-                );
+                let builders = bus.builders().await?;
+                let now = chrono::Utc::now().timestamp();
+                let old_readers = preflight::check_readers(
+                    &proposed.repo,
+                    &text,
+                    &builders,
+                    now,
+                    allow_old_readers,
+                )
+                .map_err(anyhow::Error::msg)?;
+                let missing = preflight::missing_tools(&proposed, &builders, now);
                 if !missing.is_empty() && !allow_missing {
                     bail!(
                         "recipe {} was not activated; missing builder tools:\n{}\ninstall the missing tools or rerun with --allow-missing",
@@ -2839,7 +2861,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                         preflight::diagnostics(&missing)
                     );
                 }
-                missing
+                (missing, old_readers)
             };
             // The host name is no substitute: seats share a host (hgl-ai#866).
             let importer = if review {
@@ -2849,6 +2871,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             };
             let (repo, rev) =
                 store::recipe_import(&bus, &text, repo.as_deref(), importer.as_ref()).await?;
+            warn_old_readers(&old_readers);
             if !missing.is_empty() {
                 eprintln!(
                     "hgl-ai: warning: activated with --allow-missing despite:\n{}",
@@ -2913,6 +2936,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             source_repo,
             merge_sha,
             allow_missing,
+            allow_old_readers,
         } => {
             let source_cfg = super::doctor::recipe_source_config()?;
             let source_cfg = source_cfg.as_ref().unwrap_or(&cfg);
@@ -2929,10 +2953,14 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 &bus,
                 &source_repo,
                 &merge_sha,
-                allow_missing,
+                hgl_ai_gh::repo_config::RecipeOverrides {
+                    allow_missing,
+                    allow_old_readers,
+                },
             )
             .await
             .map_err(super::gh::lift)?;
+            warn_old_readers(&report.old_readers);
             if !report.missing_tools.is_empty() {
                 eprintln!(
                     "hgl-ai: warning: activated with --allow-missing despite:\n{}",

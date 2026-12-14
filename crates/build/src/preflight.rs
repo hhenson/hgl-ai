@@ -1,4 +1,7 @@
-//! Recipe tool prerequisites checked against builders' reported capabilities.
+//! Recipe compatibility with live builders.
+
+mod readers;
+pub use readers::{OldReader, check_readers, reader_diagnostics, reader_version};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -224,6 +227,52 @@ mod tests {
     }
 
     #[test]
+    fn readers_check_wire_fields_before_platform_selection() {
+        let mut mac = builder("mac-a", Platform::Macos, &[]);
+        let mut other = builder("linux-a", Platform::Linux, &[]);
+        other.running_version = "2026.12.10".into();
+        let legacy = "repo='demo'\nenv.parallel_safe='false'\n[[step]]\nname='one'\nrun='echo memory_per_job_mib'\n";
+        assert!(
+            check_readers("demo", legacy, std::slice::from_ref(&mac), now(), false)
+                .unwrap()
+                .is_empty()
+        );
+        let text = format!(
+            "{legacy}[[step]]\nname='two'\nrun.linux='true'\n'parallel_safe'=false\nmemory_per_job_mib=1\njob_budget_mib=2\n"
+        );
+        Recipe::parse(&text).unwrap();
+        for version in ["", "unknown", "2026.12.8"] {
+            mac.running_version = version.into();
+            let gaps =
+                check_readers("demo", &text, &[mac.clone(), other.clone()], now(), true).unwrap();
+            assert_eq!(gaps.len(), 1);
+            assert_eq!(gaps[0].builder, "mac-a");
+            assert_eq!(
+                gaps[0].fields,
+                ["job_budget_mib", "memory_per_job_mib", "parallel_safe"]
+            );
+        }
+        mac.running_version = "2026.12.9".into();
+        assert!(
+            check_readers("demo", &text, &[mac, other], now(), false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn readers_check_top_level_fields_by_release() {
+        let mut reader = builder("old", Platform::Linux, &[]);
+        reader.running_version = "2026.12.6".into();
+        let text = "repo='demo'\ninert=[]\nflakes={}\n[[step]]\nname='one'\nrun='true'\n";
+        let gaps = check_readers("demo", text, std::slice::from_ref(&reader), now(), true).unwrap();
+        assert_eq!(gaps[0].fields, ["flakes", "inert"]);
+        reader.running_version = "2026.12.8".into();
+        let gaps = check_readers("demo", text, &[reader], now(), true).unwrap();
+        assert_eq!(gaps[0].fields, ["flakes"]);
+    }
+
+    #[test]
     fn every_applicable_step_is_checked_per_builder_with_platform_hints() {
         let recipe = Recipe::parse(
             r#"
@@ -319,7 +368,16 @@ needs = ["tool:node"]
             grace_until: now() + 60,
         };
 
-        let gaps = missing_tools(&recipe, &[fresh, stale, retired, expired, sleeping], now());
+        let builders = [fresh, stale, retired, expired, sleeping];
+        let gaps = missing_tools(&recipe, &builders, now());
+        assert_eq!(
+            gaps.iter()
+                .map(|gap| gap.builder.as_str())
+                .collect::<Vec<_>>(),
+            ["linux-fresh", "linux-sleeping"]
+        );
+        let text = "repo='demo'\n[[step]]\nname='test'\nrun='true'\nparallel_safe=true\n";
+        let gaps = check_readers("demo", text, &builders, now(), true).unwrap();
         assert_eq!(
             gaps.iter()
                 .map(|gap| gap.builder.as_str())

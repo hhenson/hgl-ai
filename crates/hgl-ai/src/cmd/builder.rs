@@ -664,13 +664,14 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     )
                 };
                 println!(
-                    "{} {} {}{via} {}{power} {health} busy {}/{}{waiting}{free}{queue}{handover}{restart}{boot}{}{missing}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{waiting}{free}{queue}{handover}{restart}{boot}; hgl-ai {}{}{missing}",
                     b.label,
                     b.platform,
                     b.executor,
                     b.state,
                     b.busy,
                     b.slots,
+                    preflight::reader_version(&b),
                     if tools.is_empty() {
                         String::new()
                     } else {
