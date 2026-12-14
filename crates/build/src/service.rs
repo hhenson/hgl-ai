@@ -244,6 +244,15 @@ pub struct Lane {
 }
 
 impl Lane {
+    #[cfg(target_os = "macos")]
+    pub fn step_mode(&self) -> &'static str {
+        match self.step_pool.as_deref() {
+            None => "serial steps (no memory pool)",
+            Some(pool) if pool.profiles => "distinct step trees verified",
+            Some(_) => "serial steps (cannot distinguish process trees)",
+        }
+    }
+
     pub fn new(
         label: String,
         inbox: Seat,
@@ -476,6 +485,32 @@ impl Lane {
             tracing::info!(builder = %self.label, "the outgoing builder finished its builds");
         }
         *g = seen;
+    }
+
+    fn step_fence(&self) -> Option<&str> {
+        self.step_pool.as_ref()?.fence.get().map(String::as_str)
+    }
+
+    /// Called by the inbox owner under the label lock. An older outgoing
+    /// daemon can reclaim a dead peer's decimal ledger without checking
+    /// profile records. Verify that it has no builds left before starting
+    /// any profiled work. It cannot take new jobs after yielding the lock.
+    fn step_pause(&self) -> Option<String> {
+        if let Some(reason) = self.step_fence() {
+            return Some(reason.to_owned());
+        }
+        if !self.step_pool.as_ref()?.profiles {
+            return None;
+        }
+        // The cached outgoing count can be empty after a failed first scan.
+        match self.runs.others() {
+            Ok(others) => others.outgoing().map(|(pid, jobs)| {
+                format!(
+                    "waiting for {jobs} builds by outgoing PID {pid} before starting profiled steps"
+                )
+            }),
+            Err(e) => Some(format!("cannot verify outgoing builder drain: {e}")),
+        }
     }
 
     /// Builds running for this lane on this host: this process's and the outgoing one's.
@@ -1325,6 +1360,7 @@ async fn lane_loop(
     let (sweep_snapshots, mut snapshot_sweeps) = mpsc::channel(1);
     // Heartbeat: gate, takeover (remote), probe, record.
     let hb = {
+        let fence = stop_tx.clone();
         let (bus, lane, settings, mut stop, lost, lease) = (
             bus.clone(),
             lane.clone(),
@@ -1352,11 +1388,18 @@ async fn lane_loop(
                 // A step pool whose last ledger write failed rewrites its record even
                 // while idle, so a peer is not stopped on it (hgl-ai#1530 r23).
                 if let Some(pool) = lane.step_pool.clone() {
-                    match blocking(move || pool.repair()).await {
+                    let checking = pool.clone();
+                    match blocking(move || checking.repair()).await {
                         Ok(()) => {}
                         Err(e) => {
                             tracing::warn!(builder = %lane.label, "repairing the step pool ledger: {e}")
                         }
+                    }
+                    if let Some(reason) = pool.fence.get() {
+                        tracing::error!(builder = %lane.label, "step admission fenced: {reason}");
+                        *lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
+                        let _ = fence.send(true);
+                        break;
                     }
                 }
                 let reachable = lane.reachable();
@@ -1664,15 +1707,17 @@ async fn lane_loop(
         }
         lane.refresh_outgoing(false);
         // With the outgoing builder's running builds: `concurrency` for both processes. The
-        // incoming one never waits for them to end: their steps count in its step pool
-        // through the pools' ledger (hgl-ai#1530).
+        // pools count peers through the ledger (hgl-ai#1530). Profiled
+        // lanes also wait for the outgoing builder to drain.
         // Drain pauses starts, but still records deliveries in the bounded queue.
         // Retirement, sleep and process handover give the deliveries back.
         let accepting = lane.gate() != Gate::Retired && lane.power_awake.load(Ordering::SeqCst);
         if !accepting {
             release(&mut held).await;
         }
-        let mut waiting = lane.waiting_for();
+        let step_pause = lane.step_pause();
+        let paused_for_steps = step_pause.is_some();
+        let mut waiting = step_pause.or_else(|| lane.waiting_for());
         // A final delivery may already be acknowledged. Settle it through
         // the normal claim path before using the pending count for new work.
         let replay = held.iter().find_map(|(&seq, h)| h.replay.then_some(seq));
@@ -1725,7 +1770,7 @@ async fn lane_loop(
                 next_handover_check = tokio::time::Instant::now() + Duration::from_millis(500);
             }
         }
-        let paused = lane.gate() != Gate::Active;
+        let paused = paused_for_steps || lane.gate() != Gate::Active;
         let order = held_order(&held);
         let places = places(&held, &order, paused);
         lane.set_waiting(
@@ -2394,7 +2439,7 @@ async fn can_start(bus: &Bus, lane: &Lane) -> bool {
         *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
         return false;
     }
-    lane.gate() == Gate::Active
+    lane.gate() == Gate::Active && lane.step_fence().is_none()
 }
 
 async fn read_gate(bus: &Bus, label: &str) -> Gate {
@@ -2875,10 +2920,16 @@ async fn run_job(
             // stop it as `owner restarted`. Under the run's guard, which the caller
             // holds until the delivery is settled.
             mark_requeued(&log_dir);
-            if submission.share.is_some() {
+            if let Some(reason) = lane.step_fence().or_else(|| {
+                submission
+                    .share
+                    .is_some()
+                    .then_some("waiting for readmission")
+            }) {
                 let mut queued = crate::request::queued(job, &lane.record());
                 queued.reoffered_from = reoffered_from;
-                queued.reason = Some("waiting for readmission".into());
+                queued.recipe_rev = s0.recipe_rev;
+                queued.reason = Some(reason.to_owned());
                 let _ = budget
                     .run(store::run_put_claimed(bus, &queued, job, seq))
                     .await;
@@ -3257,9 +3308,10 @@ async fn execute_job(
                     keep,
                 });
         }
-        // Fail-fast interrupts siblings too. A simultaneous shutdown
-        // must not return this established gate failure to the inbox.
-        if settle_failed_gate(job.verdict.is_some(), &mut driven.summary)
+        // Fail-fast interrupts siblings too. An ordinary shutdown preserves
+        // the failure, but a sibling that lost local supervision needs takeover.
+        let fenced = driven.unreachable && lane.step_fence().is_some();
+        if settle_failed_gate(job.verdict.is_some(), fenced, &mut driven.summary)
             || (cancel.is_cancelled() && !shutdown.is_cancelled())
         {
             return Some(driven.summary);
@@ -3268,6 +3320,11 @@ async fn execute_job(
             return Some(stopped_after_closure(driven.summary));
         }
         if driven.unreachable {
+            // Local profile failures require takeover. A local lane always
+            // looks reachable to the SSH retry loop, so requeue directly.
+            if fenced {
+                return None;
+            }
             if retried {
                 return Some(driver::not_run(
                     driven.summary,
@@ -3315,8 +3372,8 @@ async fn execute_job(
     }
 }
 
-fn settle_failed_gate(gate: bool, summary: &mut Summary) -> bool {
-    if !gate || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
+fn settle_failed_gate(gate: bool, fenced: bool, summary: &mut Summary) -> bool {
+    if !gate || fenced || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
         return false;
     }
     // A host OOM invalidates the gate even if a sibling already failed.
@@ -4720,9 +4777,28 @@ where
         .with_snapshots(cfg.snapshot_dir().map_err(|e| err(&e))?)
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         if let Some(gib) = cfg.builder.step_memory_gib {
-            let pool =
-                driver::admission::Host::native(gib, &cfg.builder, lane.runs.dir(), &lane.logs)
-                    .map_err(|e| err(&e))?;
+            #[cfg(target_os = "macos")]
+            let profiles = require_seatbelt
+                && cfg.builder.image_digest.is_none()
+                && match crate::exec::launch::profiles::probe(cfg.egress.proxy_port.get()) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!("serial build steps: cannot verify process isolation: {e}");
+                        false
+                    }
+                };
+            #[cfg(not(target_os = "macos"))]
+            let profiles = false;
+            let pool = driver::admission::Host::native(
+                profiles,
+                #[cfg(target_os = "macos")]
+                crate::exec::record::Records::new(root.join("records")),
+                gib,
+                &cfg.builder,
+                lane.runs.dir(),
+                &lane.logs,
+            )
+            .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));
@@ -5503,7 +5579,7 @@ mod tests {
         run.reason = Some(HOST_OOM.into());
         run.ended_at = Some("20261213T120000Z".into());
 
-        assert!(settle_failed_gate(true, &mut run));
+        assert!(settle_failed_gate(true, false, &mut run));
         assert_eq!(run.status, BuildStatus::NotRun);
         assert_eq!(run.reason.as_deref(), Some(HOST_OOM));
         let verdict = VerdictValue::of(&run).unwrap();
@@ -5517,8 +5593,9 @@ mod tests {
             step("failed", StepStatus::Fail, Some(1)),
             step("interrupted", StepStatus::Stopped, None),
         ]);
-        assert!(!settle_failed_gate(false, &mut run));
-        assert!(settle_failed_gate(true, &mut run));
+        assert!(!settle_failed_gate(false, false, &mut run));
+        assert!(!settle_failed_gate(true, true, &mut run));
+        assert!(settle_failed_gate(true, false, &mut run));
         assert_eq!(run.status, BuildStatus::Fail);
         assert!(run.ended_at.is_some());
     }
@@ -5618,6 +5695,43 @@ mod tests {
         let again = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
         assert_eq!(again.path, path, "kept for the change's next build");
         assert!(again.warm());
+    }
+
+    #[test]
+    fn a_profiled_lane_waits_for_all_legacy_runs_even_with_spare_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let outgoing = Live::new(&logs);
+        let held = outgoing.register("20261212-100000-aaaaaa", 1).unwrap();
+        let ex = crate::exec::local::Local::new(
+            dir.path().join("builder"),
+            Default::default(),
+            Default::default(),
+        );
+        let mut lane = Lane::new(
+            "lab1".into(),
+            hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
+            Arc::new(ex),
+            4,
+            logs,
+        );
+        let mut pool = driver::admission::Host::new(100, 4, false);
+        lane.step_pool = Some(pool.clone());
+        assert!(lane.step_pause().is_none());
+        lane.step_pool = None;
+        Arc::get_mut(&mut pool).unwrap().profiles = true;
+        lane.step_pool = Some(pool);
+        assert!(lane.outgoing().is_none());
+        assert!(lane.step_pause().unwrap().contains("outgoing PID"));
+        drop(held);
+        assert!(lane.step_pause().is_none());
+        lane.step_pool
+            .as_ref()
+            .unwrap()
+            .fence
+            .set("census failed".into())
+            .unwrap();
+        assert_eq!(lane.step_pause().as_deref(), Some("census failed"));
     }
 
     #[test]

@@ -129,6 +129,7 @@ fn job(local: &Local, id: &str) -> Workspace {
 fn step(script: &str) -> StepSpec {
     StepSpec {
         limit_slice: false,
+        track_profile: false,
         slice: Default::default(),
         scratch: None,
         cargo: None,

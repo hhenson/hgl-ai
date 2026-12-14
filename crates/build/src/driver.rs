@@ -16,6 +16,8 @@ use crate::selection;
 pub(crate) mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
+#[cfg(target_os = "macos")]
+mod mac_cpu;
 mod peaks;
 mod schedule;
 mod step;
@@ -215,7 +217,7 @@ pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
 /// How [`drive`] ended.
 pub struct Driven {
     pub summary: Summary,
-    /// The remote dropped during a step; the summary is partial and the build is to be
+    /// The executor lost contact or supervision. The partial build is to be
     /// retried, not reported as failed.
     pub unreachable: bool,
 }
