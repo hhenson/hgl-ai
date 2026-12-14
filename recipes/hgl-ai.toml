@@ -356,7 +356,7 @@ fixture cargo test --locked -p hgl-ai-release --features integration-tests,test-
   --skip virtual_lease_clock --skip release_back::tests::live_scratch:: --skip release_back::tests::promote::live_
 """
 platforms = ["linux", "macos"]
-paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "**/*.rs", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
 parallel_safe = true
 memcap_gb = 32
@@ -404,7 +404,7 @@ fixture cargo test --locked -p hgl-ai --features integration-tests --bin hgl-ai 
 fixture cargo test --locked -p hgl-ai --features integration-tests --test non_utf8_args --test server_install_args
 """
 platforms = ["linux", "macos"]
-paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "**/*.rs", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
 parallel_safe = true
 memcap_gb = 32

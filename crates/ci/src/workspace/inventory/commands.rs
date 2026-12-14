@@ -2,6 +2,12 @@
 //! only supported branches are fixed setup and the legacy checkout guards.
 use super::*;
 
+const FIXTURES: &str = r#"if [ ! -f ci/fixtures.sh ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'ci/fixtures.sh' recipes/hgl-ai.toml; then
+  fixture() { "$@"; }
+else
+  . ./ci/fixtures.sh || exit 1
+fi
+"#;
 const OOM: &str = r#"if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi"#;
 const THREADS: &str = r#"threads="${RUST_TEST_THREADS:-4}"
 if [ "$threads" -gt 4 ]; then threads=4; fi"#;
@@ -32,6 +38,12 @@ fn commands(script: &str, workspace: bool) -> Result<Vec<&str>> {
         body = body
             .split_once('\n')
             .map_or("", |(_, rest)| rest.trim_start());
+    }
+    // Both the legacy fallback and the current gate forward every Cargo argument.
+    let fixtures = body.strip_prefix(FIXTURES);
+    if let Some(rest) = fixtures {
+        ensure!(!workspace, "unexpected workspace fixture setup");
+        body = rest;
     }
     for setup in [OOM, THREADS, BASE, CGROUP, JOBS] {
         if let Some(rest) = body.strip_prefix(setup).and_then(|s| s.strip_prefix('\n')) {
@@ -77,7 +89,13 @@ fn commands(script: &str, workspace: bool) -> Result<Vec<&str>> {
     }
 
     let mut tests = vec![];
-    for command in body.split("&&").map(str::trim) {
+    for mut command in body.split("&&").map(str::trim) {
+        if fixtures.is_some() {
+            command = command
+                .strip_prefix("fixture ")
+                .filter(|s| re!(r"^cargo test --locked -p [a-zA-Z0-9_-]+ --features ").is_match(s))
+                .context("unexpected fixture command")?;
+        }
         if re!(r"^cargo run --locked -p hgl-ai-ci -- [a-z -]+$").is_match(command) {
             continue;
         }
@@ -110,6 +128,20 @@ impl Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_commands_require_the_forwarding_setup() {
+        let test = "cargo test --locked -p demo --features integration-tests --lib -- works";
+        let wrapped = format!("fixture {test}");
+        for setup in [FIXTURES.to_owned(), format!("{FIXTURES}{OOM}\n")] {
+            let script = format!("{setup}{wrapped} &&\n{wrapped}");
+            assert_eq!(commands(&script, false).unwrap(), [test, test]);
+            assert!(commands(&script.replace("\"$@\"", "true"), false).is_err());
+            assert!(commands(&format!("{setup}echo {wrapped}"), false).is_err());
+            assert!(commands(&format!("{setup}{test}"), false).is_err());
+        }
+        assert!(commands(&wrapped, false).is_err());
+    }
 
     #[test]
     fn shell_control_flow_and_comments_cannot_credit_a_case() {
