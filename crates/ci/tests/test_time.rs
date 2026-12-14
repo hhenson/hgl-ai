@@ -10,6 +10,183 @@ const BASE: &str = "ci/test-time-baseline.tsv";
 const COMMAND: &str = "test-time";
 
 #[test]
+fn cargo_required_features_gate_roots_but_not_modules_shared_with_unit_tests() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("Cargo.toml", "[workspace]\nmembers = ['crates/demo']\n");
+    repo.write(
+        "crates/demo/Cargo.toml",
+        r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[features]
+integration-tests = []
+[[test]]
+name = "live"
+required-features = ["integration-tests"]
+[[test]]
+name = "unit"
+path = "tests/custom/root.rs"
+"#,
+    );
+    repo.write("crates/demo/src/lib.rs", "");
+    repo.write(
+        "crates/demo/tests/live.rs",
+        "mod private;\nmod shared;\nfn live() { Command::new(\"live\"); }",
+    );
+    repo.write(
+        "crates/demo/tests/custom/root.rs",
+        "#[path = \"../shared/mod.rs\"]\nmod shared;\n",
+    );
+    for dir in ["private", "shared"] {
+        repo.write(
+            &format!("crates/demo/tests/{dir}/mod.rs"),
+            "fn run() { Command::new(\"helper\"); }",
+        );
+    }
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(
+        stdout,
+        "process\tcrates/demo/tests/shared/mod.rs\t1\tTODO\n"
+    );
+}
+
+#[test]
+fn default_features_enable_an_external_target_and_its_modules_only() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("Cargo.toml", "[workspace]\nmembers = ['crates/demo']\n");
+    repo.write(
+        "crates/demo/Cargo.toml",
+        r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[features]
+default = ["fixtures"]
+fixtures = ["integration-tests"]
+integration-tests = []
+other = []
+[[test]]
+name = "external"
+path = "../../fixtures/check.rs"
+required-features = ["integration-tests"]
+[[test]]
+name = "disabled"
+required-features = ["other"]
+"#,
+    );
+    repo.write("crates/demo/src/lib.rs", "");
+    repo.write(
+        "crates/demo/tests/disabled.rs",
+        "fn disabled() { Command::new(\"unused\"); }",
+    );
+    repo.write("fixtures/check.rs", "#![cfg(feature = \"integration-tests\")]\nmod helper;\nfn test() { Command::new(\"test\"); }");
+    repo.write(
+        "fixtures/helper.rs",
+        "fn helper() { Command::new(\"helper\"); }",
+    );
+    repo.write(
+        "fixtures/unrelated.rs",
+        "fn other() { Command::new(\"other\"); }",
+    );
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(
+        stdout,
+        "process\tfixtures/check.rs\t1\tTODO\nprocess\tfixtures/helper.rs\t1\tTODO\n"
+    );
+}
+
+#[test]
+fn default_feature_does_not_hide_tests_in_a_shared_module() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(
+        "Cargo.toml",
+        r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[features]
+default = ["fixtures"]
+fixtures = []
+"#,
+    );
+    repo.write(
+        "src/lib.rs",
+        r#"
+#[cfg(any(test, feature = "fixtures"))]
+mod tests {
+    #[test]
+    fn inline() { std::process::Command::new("demo").status().unwrap(); }
+}
+"#,
+    );
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(stdout, "process\tsrc/lib.rs\t1\tTODO\n");
+}
+
+#[test]
+fn resolved_features_reach_inline_tests_and_repository_root_modules() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("Cargo.toml", "[workspace]\nmembers = ['crates/demo']\n");
+    repo.write(
+        "crates/demo/Cargo.toml",
+        r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[features]
+default = ["integration-tests", "fixtures"]
+integration-tests = []
+fixtures = []
+[[test]]
+name = "external"
+path = "../../check.rs"
+"#,
+    );
+    repo.write(
+        "crates/demo/src/lib.rs",
+        r#"
+mod detail;
+#[cfg(all(test, feature = "integration-tests"))]
+mod tests {
+    #[test]
+    fn inline() { Command::new("inline"); }
+}
+"#,
+    );
+    repo.write(
+        "crates/demo/src/detail.rs",
+        r#"
+#[cfg(all(test, feature = "fixtures"))]
+#[test]
+fn submodule() { Command::new("nested"); }
+"#,
+    );
+    repo.write("check.rs", "mod helper;\nmod nested;\n");
+    for path in ["helper.rs", "nested/mod.rs"] {
+        repo.write(path, "fn run() { Command::new(\"helper\"); }");
+    }
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(
+        stdout,
+        concat!(
+            "process\tcrates/demo/src/detail.rs\t1\tTODO\n",
+            "process\tcrates/demo/src/lib.rs\t1\tTODO\n",
+            "process\thelper.rs\t1\tTODO\n",
+            "process\tnested/mod.rs\t1\tTODO\n",
+        )
+    );
+}
+
+#[test]
 fn counts_unit_calls_and_holds_the_baseline_exactly() {
     let repo = Fixture::new();
     repo.init();

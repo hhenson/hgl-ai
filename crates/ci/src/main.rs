@@ -48,6 +48,8 @@ enum Check {
     TestTime(ScanArgs),
     TimerLoops(ScanArgs),
     TestWorkspace(workspace::Options),
+    /// Check Rust recipe filters against both workspace test lists.
+    TestSchedule,
     /// List and verify full recipe test selections on this platform.
     TestInventory(workspace::inventory::Options),
     /// Compare two `cargo test -- --list` outputs. Exit 1 if any test was lost.
@@ -104,6 +106,7 @@ fn main() -> ExitCode {
             timer_loops::run(&root(scan.root), scan.print),
         ),
         Check::TestWorkspace(options) => ("", 1, workspace::run(&options)),
+        Check::TestSchedule => ("test-schedule: ", 1, workspace::inventory::schedule::run()),
         Check::TestInventory(options) => {
             ("test-inventory: ", 1, workspace::inventory::run(options))
         }
