@@ -1,6 +1,6 @@
 use super::*;
 use hgl_ai_bridge::lock::{FileLock, TURN_LOCK};
-use hgl_ai_bus::{Bus, HOSTS_TTL, power::PowerEvent};
+use hgl_ai_bus::{HOSTS_TTL, power::PowerEvent};
 use hgl_ai_proto::{HostRecord, TreeRecord, build::builder_key, utc_now_stamp};
 
 #[test]
@@ -61,7 +61,7 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
         .enable_all()
         .build()
         .unwrap();
-    let bus = rt.block_on(Bus::connect(&cfg)).unwrap();
+    let bus = rt.block_on(hub.bus());
     let instance = HostRecord {
         host: cfg.host.clone(),
         policy: Default::default(),
@@ -289,9 +289,7 @@ fn relabel_retires_main_node_clients_and_preserves_the_coordinator() {
         .enable_all()
         .build()
         .unwrap();
-    let bus = rt
-        .block_on(Bus::connect(&Config::load(&path).unwrap()))
-        .unwrap();
+    let bus = rt.block_on(hub.bus());
 
     let now = 1_000;
     for (old, keep_coordinator) in [("client-main", false), ("shared-main", true)] {

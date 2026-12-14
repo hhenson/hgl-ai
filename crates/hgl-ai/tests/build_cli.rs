@@ -205,7 +205,9 @@ impl Hub {
         // Use only this fixture's credential, even in a seat with an override.
         let fixture = hgl_ai_bus::read_credential(Path::new(&cfg.hub.token_file)).unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let bus = runtime.block_on(hgl_ai_bus::Bus::connect_configured(&cfg, fixture)).unwrap();
+        let bus = runtime
+            .block_on(hgl_ai_bus::Bus::connect_configured(&cfg, fixture))
+            .unwrap();
         (runtime, bus)
     }
 

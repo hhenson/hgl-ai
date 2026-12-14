@@ -149,9 +149,7 @@ fn killed_in_the_push_finishes_once(hold: &str, expected: &[&str]) {
 fn release_unacked(hub: &Hub, seat: &str) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
-            .await
-            .unwrap();
+        let bus = hub.bus().await;
         let mut inbox = bus
             .inbox_with(
                 &Seat::new(seat).unwrap(),
