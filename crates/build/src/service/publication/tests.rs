@@ -27,6 +27,7 @@ struct DeliveryStore {
     records: RefCell<Records>,
     writes: RefCell<Vec<&'static str>>,
     interrupt: Option<&'static str>,
+    invalid_reply: bool,
 }
 
 impl DeliveryStore {
@@ -44,15 +45,20 @@ impl DeliveryStore {
             &out,
             &StopBudget::new(&cancel),
             &cancel,
-            async |_| {},
+            async |status| {
+                if let Settlement::Lost(why) = status {
+                    assert_eq!(why, &format!("receipt for {} failed", self.job.reply_to));
+                    self.writes.borrow_mut().push("loss");
+                }
+            },
             || self.writes.borrow_mut().push("forget"),
             |lost| async move {
-                assert!(!lost, "terminated a recoverable delivery");
+                assert_eq!(lost, self.invalid_reply);
                 if self.interrupt == Some("forget") {
                     std::future::pending::<()>().await;
                 }
                 assert!(std::mem::take(&mut self.records.borrow_mut().pending));
-                self.written("ack").await;
+                self.written(if lost { "term" } else { "ack" }).await;
                 true
             },
             || async { panic!("unexpected NAK") },
@@ -125,6 +131,9 @@ impl Publisher for DeliveryStore {
         Ok(self.records.borrow().backup.clone())
     }
     async fn retained(&self, to: &Seat) -> Result<Option<Summary>, StoreError> {
+        if self.invalid_reply && *to == self.job.reply_to {
+            return Err(StoreError::Other("not this builder's signature".into()));
+        }
         Ok(self
             .records
             .borrow()
@@ -220,7 +229,9 @@ async fn replay_after_each_publication_and_ack_boundary() {
             .iter()
             .enumerate()
             .map(|(i, &step)| (step, &order[..=i]))
-            .chain((decision == "admission").then_some(("admission-error", failed.as_slice())));
+            .chain((decision == "admission").then_some(("admission-error", failed.as_slice())))
+            // Crash after the reply, then restart under a different signing key.
+            .chain([("invalid-reply", &order[..6])]);
         for (step, prefix) in cuts {
             let mut hub = Fake::new();
             let mut job = job("a");
@@ -249,7 +260,12 @@ async fn replay_after_each_publication_and_ack_boundary() {
                     receipts: BTreeMap::new(),
                 }),
                 writes: RefCell::default(),
-                interrupt: Some(step),
+                interrupt: Some(if step == "invalid-reply" {
+                    "reply"
+                } else {
+                    step
+                }),
+                invalid_reply: false,
             };
             let out = JobOutcome::Publish(Box::new(result));
             assert!(store.attempt(out).now_or_never().is_none(), "{step}");
@@ -259,6 +275,7 @@ async fn replay_after_each_publication_and_ack_boundary() {
                 records: RefCell::new(serde_json::from_slice(&bytes).unwrap()),
                 writes: RefCell::default(),
                 interrupt: None,
+                invalid_reply: step == "invalid-reply",
                 ..store
             };
             let expected = crate::summary::bounded(&summary("a", "lab1", BuildStatus::Pass, now));
@@ -269,6 +286,16 @@ async fn replay_after_each_publication_and_ack_boundary() {
                     .await
                     .expect("must not execute again");
                 assert!(fresh.attempt(out).await, "{step}");
+                if fresh.invalid_reply {
+                    // Use the verified completion for the notification. Never
+                    // relay the rejected reply or suppress the loss diagnostic.
+                    assert_eq!(
+                        *fresh.writes.borrow(),
+                        ["notify", "retire", "loss", "forget", "term"]
+                    );
+                    fresh.check(&expected, &order);
+                    continue;
+                }
                 // Once the run committed, only missing receipts and
                 // settlement may replay. A receipt authorizes a relay only.
                 let sends: &[&str] = match step {

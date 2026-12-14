@@ -11,6 +11,14 @@ pub(super) enum Settlement {
 }
 
 impl Settlement {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Retry, _) | (_, Self::Retry) => Self::Retry,
+            (Self::Lost(a), Self::Lost(b)) => Self::Lost(format!("{a}, {b}")),
+            (Self::Ack, status) | (status, Self::Ack) => status,
+        }
+    }
+
     // A handover or a full queue can cause any number of deliveries before
     // the first send. Only a definitive failure can establish a loss.
     fn receipt_error(seq: u64, to: &Seat, e: StoreError) -> Self {
@@ -96,17 +104,21 @@ pub(super) async fn retained(
 pub(super) async fn recover(publisher: &impl super::publication::Publisher) -> Settlement {
     let job = publisher.job();
     let seq = publisher.sequence();
+    let mut status = Settlement::Ack;
     let mut source = None;
     let mut missing = Vec::new();
     for to in std::iter::once(&job.reply_to).chain(&job.notify) {
         match publisher.retained(to).await {
             Ok(Some(s)) => source = Some(s),
             Ok(None) => missing.push(to),
-            Err(e) => return Settlement::receipt_error(seq, to, e),
+            Err(e) if transient(&e) => return Settlement::Retry,
+            // A rejected copy cannot authorize a relay. Keep its loss and
+            // still inspect the other recipient for a missing receipt.
+            Err(e) => status = status.combine(Settlement::receipt_error(seq, to, e)),
         }
     }
     if missing.is_empty() {
-        return Settlement::Ack;
+        return status;
     }
     // A crash between the final run CAS and the first receipt leaves only
     // the builder's delivery-bound completion as authority for both sends.
@@ -115,18 +127,21 @@ pub(super) async fn recover(publisher: &impl super::publication::Publisher) -> S
         Some(s) => s,
         None => match publisher.completion().await {
             Ok(Some(s)) => s,
-            Ok(None) => return Settlement::Lost("no saved result or matching receipt".into()),
-            Err(e) => return Settlement::receipt_error(seq, missing[0], e),
+            Ok(None) => {
+                return status.combine(Settlement::Lost(
+                    "no saved result or matching receipt".into(),
+                ));
+            }
+            Err(e) => return status.combine(Settlement::receipt_error(seq, missing[0], e)),
         },
     };
-    let mut status = Settlement::Ack;
     for to in missing {
         match publisher.send(to, &s, relay).await {
             Ok(true) => {}
-            Ok(false) => return Settlement::Ack,
+            Ok(false) => return status,
             Err(e) if transient(&e) => return Settlement::Retry,
             Err(e) => {
-                status = Settlement::receipt_error(seq, to, e);
+                status = status.combine(Settlement::receipt_error(seq, to, e));
                 continue;
             }
         }
@@ -134,9 +149,13 @@ pub(super) async fn recover(publisher: &impl super::publication::Publisher) -> S
         // receipt. The broker deduplicates IDs across the entire stream.
         match publisher.retained(to).await {
             Ok(Some(copy)) if copy == s => {}
-            Ok(_) => status = Settlement::Lost(format!("missing or conflicting receipt for {to}")),
+            Ok(_) => {
+                status = status.combine(Settlement::Lost(format!(
+                    "missing or conflicting receipt for {to}"
+                )))
+            }
             Err(e) if transient(&e) => return Settlement::Retry,
-            Err(e) => status = Settlement::receipt_error(seq, to, e),
+            Err(e) => status = status.combine(Settlement::receipt_error(seq, to, e)),
         }
     }
     status

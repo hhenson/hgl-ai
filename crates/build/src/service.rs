@@ -2352,8 +2352,8 @@ enum Admitted {
 }
 
 /// Admit a claimed non-gate job (BUILD-26, hgl-ai#1662): lead its identity's record
-/// (naming it in the job's log directory, for [`finish`]), follow the identical build
-/// running, or answer from its recent pass.
+/// (naming it in the job's log directory for [`publication::complete`]), follow the
+/// identical build running, or answer from its recent pass.
 #[allow(clippy::too_many_arguments)]
 async fn admit(
     bus: &Bus,
@@ -2500,17 +2500,20 @@ fn check_verdict(lane: &Lane, job: &BuildJob) -> Result<(), String> {
 /// The request a log directory belongs to: the job as it came.
 const REQUEST_FILE: &str = "request.json";
 
-pub(crate) fn has_request(dir: &Path, run: &Summary) -> bool {
+pub(crate) fn saved_request(dir: &Path) -> Option<BuildJob> {
     std::fs::read(dir.join(REQUEST_FILE))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<BuildJob>(&bytes).ok())
-        .is_some_and(|job| {
-            job.id == run.id
-                && job.repo == run.repo
-                && Some(&job.head) == run.head.as_ref()
-                && job.base == run.base
-                && Some(&job.requester) == run.requester.as_ref()
-        })
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+pub(crate) fn has_request(dir: &Path, run: &Summary) -> bool {
+    saved_request(dir).is_some_and(|job| {
+        job.id == run.id
+            && job.repo == run.repo
+            && Some(&job.head) == run.head.as_ref()
+            && job.base == run.base
+            && Some(&job.requester) == run.requester.as_ref()
+    })
 }
 
 /// What to do with a checked job.
@@ -3067,10 +3070,11 @@ fn accounted(live: &Live, own: impl IntoIterator<Item = u64>, first: u64) -> std
 
 /// Why the hub's count of deliveries handed out (`pending`, read first) keeps the oldest
 /// held job waiting, given what `ours` accounts for (sampled after, hgl-ai#1530 r23). A
-/// delivery stops being counted as ours before it stops being pending ([`settle`]), and a
-/// lane adds to its own only between these reads, so every delivery sampled as ours was
-/// pending when the hub answered. A job that ends in between leaves too many unaccounted
-/// (the lane waits a pass), never too few (a newer job starting before an older one).
+/// delivery stops being counted as ours before it stops being pending
+/// ([`publication::settle`]). A lane adds to its own only between these reads,
+/// so every delivery sampled as ours was pending when the hub answered.
+/// A job that ends in between leaves too many unaccounted (the lane waits a pass),
+/// never too few (a newer job starting before an older one).
 fn unaccounted(
     pending: u64,
     ours: impl FnOnce() -> std::io::Result<Ours>,

@@ -183,9 +183,22 @@ impl Builder<'_> {
         let dir = self.logs.join(&run.id);
         if let Some((_, delivery)) = store::saved_builder_generation(&dir, &run.id)
             && movement
+                .as_ref()
                 .is_none_or(|m| delivery.is_some_and(|seq| m.owns_generation(self.label, seq)))
         {
             // A redelivery can still publish its saved result.
+            return Ok(None);
+        }
+        // A crash can leave only the hub backup, before the wake check
+        // and seal. Keep the run active until redelivery applies any stop.
+        if store::staged_for_run(
+            bus,
+            run,
+            crate::service::saved_request(&dir).as_ref(),
+            movement.as_ref(),
+        )
+        .await?
+        {
             return Ok(None);
         }
         Ok(Some(guard))

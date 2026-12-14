@@ -620,13 +620,61 @@ async fn restart_after_failed_save(pending: bool) {
     let other = take_as_former(&r, &adjacent.id).await;
     let mut result = hgl_ai_build::request::queued(&adjacent, &r.lane.record());
     result.status = BuildStatus::Running;
-    store::run_put(&r.bus, &result).await.unwrap();
-    result.status = BuildStatus::Fail;
-    result.reason = Some("original failure".into());
+    if pending {
+        assert!(
+            store::run_put_claimed(&r.bus, &result, &adjacent, other.seq)
+                .await
+                .unwrap()
+        );
+    } else {
+        // Older running rows lack stop_delivery.
+        store::run_put(&r.bus, &result).await.unwrap();
+    }
+    let claimed = store::run_revision(&r.bus, &adjacent.id).await.unwrap();
+    let logs = r.lane.logs.join(&adjacent.id);
+    std::fs::create_dir_all(logs.join("summary.json.tmp")).unwrap();
+    std::fs::write(
+        logs.join("request.json"),
+        serde_json::to_vec(&adjacent).unwrap(),
+    )
+    .unwrap();
+    if pending {
+        result.status = BuildStatus::Pass;
+    } else {
+        result.status = BuildStatus::Fail;
+        result.reason = Some("original failure".into());
+    }
     store::stage_candidate(&r.bus, &adjacent, other.seq, &result)
         .await
         .unwrap();
+    // A later handoff back to the same lane still fences this delivery.
+    let moved = hgl_ai_build::request::BuildMove {
+        through: other.seq,
+        job: adjacent.clone(),
+        from: Some("lab2".into()),
+        to: Some(r.lane.label.clone()),
+    };
+    let running = &claimed.as_ref().unwrap().0;
+    assert!(
+        store::staged_for_run(&r.bus, running, None, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store::staged_for_run(&r.bus, running, None, Some(&moved))
+            .await
+            .unwrap()
+    );
     if !pending {
+        assert!(
+            hgl_ai_build::orphan::stop_stale(&r.bus, &r.cfg, &adjacent.id, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store::run_revision(&r.bus, &adjacent.id).await.unwrap(),
+            claimed
+        );
         store::begin_publication(&r.bus, &adjacent, other.seq, &result, true)
             .await
             .unwrap();
@@ -644,12 +692,29 @@ async fn restart_after_failed_save(pending: bool) {
     // Exercise redelivery through a restarted builder lane.
     r.send(&younger).await;
     d.nak(Duration::ZERO).await.unwrap();
-    other.nak(Duration::ZERO).await.unwrap();
     let (stop, svc) = r.second();
     r.stop = stop;
     r.svc = Some(svc);
 
+    // Completion of the first replay proves startup reconciliation ran.
+    // Keep the adjacent delivery out of the inbox until both orphan checks finish.
     assert_eq!(r.receipt(&job.id).await, saved);
+    if pending {
+        assert_eq!(
+            store::run_revision(&r.bus, &adjacent.id).await.unwrap(),
+            claimed
+        );
+        assert!(
+            hgl_ai_build::orphan::stop_stale(&r.bus, &r.cfg, &adjacent.id, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store::run_revision(&r.bus, &adjacent.id).await.unwrap(),
+            claimed
+        );
+    }
+    other.nak(Duration::ZERO).await.unwrap();
     assert_eq!(r.receipt(&adjacent.id).await, result);
     assert_eq!(r.receipt(&younger.id).await.status, BuildStatus::Pass);
     r.halt().await;
@@ -659,6 +724,16 @@ async fn restart_after_failed_save(pending: bool) {
         store::run_get(&r.bus, &adjacent.id).await.unwrap(),
         Some(result.clone())
     );
+    let finals: Vec<_> = r
+        .bus
+        .build_history(&run_key(&adjacent.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| serde_json::from_slice::<Summary>(&entry.value).unwrap())
+        .filter(|s| s.status.is_final())
+        .collect();
+    assert_eq!(finals, [result.clone()]);
     let pending_key = format!("completion.pending.{}", other.seq);
     assert!(r.bus.build_get(&pending_key).await.unwrap().is_none());
     let msg_id = store::ReceiptGeneration::Delivery(other.seq).message_id(&notify);

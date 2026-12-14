@@ -375,8 +375,10 @@ pub fn finishing(s: &Summary) -> bool {
 // If the local save failed, put a bounded candidate in the builder-only
 // namespace before fencing the run. Like a saved local summary it is
 // subject to any stop that won the fence. It is never a completion proof.
+const CANDIDATE_PREFIX: &str = "completion.pending.";
+
 fn candidate_key(seq: u64) -> String {
-    format!("completion.pending.{seq}")
+    format!("{CANDIDATE_PREFIX}{seq}")
 }
 
 /// A delivery-bound backup only. A later stop still applies to these steps.
@@ -421,6 +423,57 @@ pub async fn saved_candidate(
     Ok(crate::request::owns_delivery(bus, job, host, seq)
         .await?
         .then_some(s))
+}
+
+/// Check under the idle guard, before an orphan stop. The running claim
+/// names the delivery even if no local summary or publication marker survived.
+pub async fn staged_for_run(
+    bus: &Bus,
+    run: &Summary,
+    request: Option<&BuildJob>,
+    movement: Option<&hgl_ai_proto::build::BuildMove>,
+) -> Result<bool, StoreError> {
+    let Some((live, revision)) = live_revision(bus, &run.id).await? else {
+        return Ok(false);
+    };
+    if live.summary != *run {
+        // The orphan CAS is already obsolete.
+        return Ok(false);
+    }
+    let keys = match live.stop_delivery {
+        Some(seq) => vec![candidate_key(seq)],
+        // A legacy running row may lack the delivery number. Only a
+        // backup newer than that claim can belong to it.
+        None => bus.build_keys(CANDIDATE_PREFIX).await?,
+    };
+    for key in keys {
+        let Some(entry) = bus.build_get(&key).await? else {
+            continue;
+        };
+        if live.stop_delivery.is_none() && entry.revision <= revision {
+            continue;
+        }
+        let Ok(candidate) = serde_json::from_slice::<BuildCompletion>(&entry.value) else {
+            continue;
+        };
+        let job = &candidate.job;
+        if candidate_key(candidate.delivery) == key
+            && candidate.check().is_ok()
+            && candidate.summary.host == run.host
+            && job.id == run.id
+            && job.repo == run.repo
+            && Some(&job.head) == run.head.as_ref()
+            && job.base == run.base
+            && job.worktree == run.worktree
+            && job.issue == run.issue.unwrap_or_default()
+            && Some(&job.requester) == run.requester.as_ref()
+            && request.is_none_or(|local| local == job)
+            && movement.is_none_or(|m| m.owns_delivery(job, &run.host, candidate.delivery))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Serialize a stop with the start of final publication. No verdict, admission

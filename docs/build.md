@@ -587,8 +587,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   A matching builder receipt can supply the missing copy. On an NKey hub it
   must be builder-protected or signed by this builder. Shared-token hubs retain
   ordinary receipt compatibility. This relay writes no run, verdict or event.
-  A refused reply does not prevent sending the notification. Transport
-  failures remain retryable regardless of earlier handovers or queue returns.
+  A refused reply does not prevent sending the notification. If a retained
+  receipt fails verification, the builder records that loss and can still send
+  the other receipt from a verified completion. Transport failures remain
+  retryable regardless of earlier handovers or queue returns.
   Without a usable copy or on permanent refusal, the builder logs the loss,
   records the latest one in `HGL_BUILD/completion.loss.<label>` when available
   and terminates the delivery so younger jobs can start. The builder releases
@@ -761,8 +763,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     waits for that builder lane to resume. Only the builder can settle its steps.
     The builder saves the result locally or, if that fails, stages it in
     `completion.pending.<delivery>`. A sleep-capable builder makes that backup
-    before checking for wake. Redelivery can recover that backup even if startup
-    marked the unsealed run orphaned. Replay applies any accepted stop to the saved steps.
+    before checking for wake. A matching backup for the current delivery keeps
+    the run active through startup, sweeps and stale stops until redelivery.
+    Replay applies any accepted stop to the saved steps.
     The builder removes the temporary copy before acknowledging the delivery,
     including on replay. Once publication wins the run revision, later stops are refused.
     Use `build wait ID` for the result.
