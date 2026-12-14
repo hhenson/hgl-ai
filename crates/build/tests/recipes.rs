@@ -1827,7 +1827,7 @@ fn hgl_core_conformance_execution_selection() {
 
 #[test]
 fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
-    use hgl_ai_proto::build::Platform;
+    use hgl_ai_proto::build::{Platform, Trigger};
     let recipe = Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
     let group = |name| {
         step_of(&recipe, name)
@@ -1838,15 +1838,27 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
     for platform in [Platform::Linux, Platform::Macos] {
         assert_ne!(group("test-schedule"), group("test"));
         assert_eq!(group("test-schedule"), group("git-fixtures-integration"));
-        assert_eq!(
-            group("test-schedule"),
-            group("release-profile-override-integration")
-        );
+        assert_eq!(group("release-profile-override-integration"), "checks");
+        let plan = recipe.plan(platform, None).unwrap();
+        let pr = Trigger::PullRequest {
+            base: None,
+            full: true,
+        };
+        for (trigger, expected) in [
+            (pr, false),
+            (Trigger::Full, false),
+            (Trigger::Nightly, true),
+            (Trigger::ReleaseTag, true),
+        ] {
+            assert_eq!(
+                plan.iter()
+                    .any(|s| s.name == "test-schedule" && s.trigger_skip(&trigger).is_none()),
+                expected,
+                "test-schedule on {platform} for {trigger:?}"
+            );
+        }
         assert!(
-            recipe
-                .plan(platform, None)
-                .unwrap()
-                .iter()
+            plan.iter()
                 .take_while(|s| s.parallel_safe)
                 .any(|s| s.name == "test-schedule")
         );
@@ -1856,7 +1868,7 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
                 .unwrap()
                 .contains("hgl-ai-ci -- test-schedule")
         );
-        for step in recipe.plan(platform, None).unwrap() {
+        for step in plan {
             let run = step.run_for(platform).unwrap();
             if run.contains("-p hgl-ai-ci")
                 && !run.contains("-- image context")
@@ -1908,7 +1920,7 @@ fn check_shared_rust_inputs() {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-ai.toml");
     let mut r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
     // Limit the Git comparison to the steps under test.
-    let steps = ["test", "test-schedule", "clippy", "fmt"];
+    let steps = ["test", "clippy", "fmt"];
     r.steps.retain(|s| steps.contains(&s.name.as_str()));
     let test = r.steps.iter().find(|s| s.name == "test").unwrap();
     assert_eq!(
@@ -2433,11 +2445,10 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        72,
-        "72 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        71,
+        "71 applicable Linux steps for PR builds (excluding musl and test-schedule)"
     );
     for name in [
-        "test-schedule",
         "release-back-credentials",
         "git-fixtures-integration",
         "process-fixtures-integration",

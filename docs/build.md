@@ -151,8 +151,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
   defaults to `HGL_AI_CHANGED_PATHS` there).
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
-- On Rust or recipe changes, `test-schedule` lists the default and
-  `integration-tests` workspace cases on each platform. It also lists each
+- `test-schedule` lists the default and `integration-tests` workspace cases on
+  nightly and release builds or on request with
+  `hgl-ai build run --steps test-schedule`. It also lists each
   recipe command separately because a package build can resolve different
   dependency features. Test steps must run on all triggers and cover their
   packages or the focused paths recorded in the audit. The release override

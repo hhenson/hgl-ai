@@ -34,6 +34,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "test-schedule"
+on = ["nightly", "release"]
 # Start with the independent groups and warm the default group for the
 # fixture and release-profile commands. Skip only on a verified older base.
 run = """
@@ -661,6 +662,7 @@ fi
 """
 platforms = ["linux", "macos"]
 paths = ["crates/config/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "recipes/hgl-ai.toml"]
+cargo_group = "checks"
 parallel_safe = true
 memcap_gb = 8
 time = "10m"
