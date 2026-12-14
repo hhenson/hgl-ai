@@ -550,7 +550,11 @@ impl Lane {
         if let Some(reason) = self.step_fence() {
             return Some(reason.to_owned());
         }
-        if !self.step_pool.as_ref()?.profiles {
+        let pool = self.step_pool.as_ref()?;
+        if let Some(reason) = pool.cleanup_pending() {
+            return Some(reason);
+        }
+        if !pool.profiles {
             return None;
         }
         // The cached outgoing count can be empty after a failed first scan.
@@ -652,10 +656,15 @@ impl Lane {
     pub fn record(&self) -> BuilderRecord {
         let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let pending = self
-            .takeover_failure
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .step_pool
+            .as_ref()
+            .and_then(|pool| pool.cleanup_pending())
+            .or_else(|| {
+                self.takeover_failure
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            });
         let (connected, transport_reason, remote_boot) = self
             .conn
             .as_ref()
@@ -4362,8 +4371,16 @@ time = "2m"
             let (tx, rx) = std::sync::mpsc::channel();
             lane.report_step_mode(move |mode| tx.send(mode.to_owned()).unwrap());
             let pool = lane.step_pool.as_ref().unwrap();
+            let wait = crate::exec::ResourceWait::new(&Cancel::default());
+            let (permit, _, _) = pool.build().provision(60, &wait).unwrap();
+            permit.registration().census_lost(&Default::default());
+            let pending = lane.record();
+            assert!(!pending.reachable);
+            assert_eq!(pending.reason, lane.step_pause());
+            assert!(pending.reason.unwrap().contains("launch records"));
             pool.fall_back();
-            pool.fall_back();
+            drop(permit);
+            assert!(lane.record().reachable);
             assert_eq!(rx.try_recv().unwrap(), "distinct step trees verified");
             assert_eq!(rx.try_recv().unwrap(), Lane::SERIAL_STEPS);
             assert!(rx.try_recv().is_err());

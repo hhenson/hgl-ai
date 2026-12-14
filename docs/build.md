@@ -715,11 +715,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     invalidate it. Eight consecutive incomplete process or RSS samples
     stop the step and switch the lane to serial dispatch until restart.
     The affected build retries in a fresh checkout. Other builds finish
-    their admitted steps under the original watchdogs. A profile still
-    awaiting proof of cleanup keeps its record and full charge. Each
-    heartbeat signals remaining members and releases the charge only
-    after a complete empty sweep. An uncovered record or a hard wait
-    failure still requires BUILD-19 takeover.
+    their admitted steps under the original watchdogs. Until cleanup
+    finishes, the lane reserves the rest of the pool against new grants,
+    including from its successor. The step worker keeps signalling and
+    checking the profile through handover. After a complete empty sweep
+    it reaps the leader and retries record removal before releasing the
+    reservation. The lane reports pending cleanup as unreachable. If
+    that persists, restore access to the original launch records so
+    the worker can retry. An uncovered record, a known survivor past
+    the KILL grace or a hard wait failure requires BUILD-19 takeover.
     Cargo, CMake and test jobs share idle cores from Darwin host CPU tick
     deltas across ready groups that fit in memory, bounded by the job
     estimate and step budget.

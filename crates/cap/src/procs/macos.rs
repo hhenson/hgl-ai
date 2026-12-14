@@ -38,7 +38,7 @@ pub struct IncompleteCensus(Vec<Gap>);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Gap {
-    EnumerationOrFiles,
+    EnumerationOrFiles(io::ErrorKind),
     NewProcess,
     Unpinned,
     ProfileQuery,
@@ -48,16 +48,32 @@ pub(crate) enum Gap {
 }
 
 impl IncompleteCensus {
-    pub(crate) fn observe(&mut self, sample: &Sample) -> io::Result<()> {
+    pub(crate) fn sweep_error(&self) -> Option<io::ErrorKind> {
+        self.0.iter().rev().find_map(|gap| match gap {
+            Gap::EnumerationOrFiles(kind) => Some(*kind),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        sample: &Sample,
+        kill_overdue: bool,
+        leader_live: bool,
+    ) -> io::Result<Option<Self>> {
+        // A lower bound can prove a survivor even when it cannot prove emptiness.
+        if kill_overdue && (leader_live || !sample.members.is_empty()) {
+            return Err(io::Error::other("step profile did not drain after KILL"));
+        }
         if let Some(gap) = sample.gap {
             self.0.push(gap);
             if self.0.len() >= MAX_INCOMPLETE {
-                return Err(io::Error::other(std::mem::take(self)));
+                return Ok(Some(std::mem::take(self)));
             }
         } else {
             self.0.clear();
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -162,17 +178,10 @@ impl StepTree {
     }
 
     pub(crate) fn sample(&self, leader: u32) -> Sample {
-        self.sweep(leader, None).unwrap_or_else(|_| Sample {
-            gap: Some(Gap::EnumerationOrFiles),
+        self.sweep(leader, None).unwrap_or_else(|e| Sample {
+            gap: Some(Gap::EnumerationOrFiles(e.kind())),
             ..Sample::new()
         })
-    }
-
-    /// One recovery pass for a charged profile, including the recorded gate.
-    pub fn drain_once(&self, gate: (u32, u64)) -> io::Result<bool> {
-        let sample = self.sweep(0, Some(gate))?;
-        sample.signal(libc::SIGKILL);
-        Ok(sample.complete() && sample.members.is_empty())
     }
 
     /// Verify the exact leader and worker of each of two concurrent
@@ -374,6 +383,64 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn lost_marker_keeps_the_waiter_until_reap_and_successful_retirement() {
+        use crate::{CapCommand, CapSpec};
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let marker = root.join("step.lock");
+        let control = root.join("step.json");
+        std::fs::write(&marker, []).unwrap();
+        std::fs::write(&control, []).unwrap();
+        let tree = StepTree::new(&marker, &control).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        let mut child = CapCommand::new(
+            CapSpec::new(1 << 30).with_address_limit(false),
+            &Command::new("cat"),
+        )
+        .container_session()
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+        child.track_step(tree);
+        let leader = child.id();
+        let paused = std::cell::Cell::new(false);
+        let mut attempts = 0;
+        let error = child
+            .supervise_profile(
+                |_| false,
+                |tree, pid| {
+                    // Script the complete census after recovery, independent of
+                    // other same-UID processes forking on the test machine.
+                    if paused.get() {
+                        Sample::new()
+                    } else {
+                        tree.sample(pid)
+                    }
+                },
+                Some(&mut |gap| {
+                    assert_eq!(gap.sweep_error(), Some(io::ErrorKind::NotFound));
+                    assert!(!crate::exited_unreaped(leader).unwrap());
+                    paused.set(true);
+                }),
+                || {
+                    assert!(paused.get());
+                    assert_eq!(
+                        crate::exited_unreaped(leader).unwrap_err().raw_os_error(),
+                        Some(libc::ECHILD)
+                    );
+                    attempts += 1;
+                    attempts == 2
+                },
+            )
+            .unwrap_err();
+        assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
+        assert_eq!(attempts, 2);
+    }
+
     #[test]
     fn probe_retries_incomplete_censuses_only_up_to_the_limit() {
         let mut attempts = 0;
@@ -410,18 +477,45 @@ mod tests {
             ..Sample::new()
         };
         for _ in 1..MAX_INCOMPLETE {
-            census.observe(&missing).unwrap();
+            assert!(census.observe(&missing, false, true).unwrap().is_none());
         }
-        census.observe(&Sample::new()).unwrap();
+        assert!(
+            census
+                .observe(&Sample::new(), false, true)
+                .unwrap()
+                .is_none()
+        );
         for _ in 1..MAX_INCOMPLETE {
-            census.observe(&missing).unwrap();
+            assert!(census.observe(&missing, false, true).unwrap().is_none());
         }
         let mut leader = Sample::new();
         leader.add_rss(None, Gap::LeaderRss);
-        let error = census.observe(&leader).unwrap_err();
-        assert!(error.get_ref().unwrap().is::<IncompleteCensus>());
+        let error = census.observe(&leader, false, true).unwrap().unwrap();
         assert!(error.to_string().contains("Unpinned"));
         assert!(error.to_string().contains("LeaderRss"));
+    }
+
+    #[test]
+    fn a_known_survivor_outlasts_kill_even_during_a_census_gap() {
+        let missing = Sample {
+            gap: Some(Gap::EnumerationOrFiles(io::ErrorKind::NotFound)),
+            ..Sample::new()
+        };
+        let mut census = IncompleteCensus::default();
+        assert!(
+            census
+                .observe(&missing, true, true)
+                .unwrap_err()
+                .to_string()
+                .contains("after KILL")
+        );
+        for _ in 1..MAX_INCOMPLETE {
+            assert!(census.observe(&missing, true, false).unwrap().is_none());
+        }
+        let hard = census.observe(&missing, true, true).unwrap_err();
+        assert!(hard.to_string().contains("after KILL"));
+        let lost = census.observe(&missing, true, false).unwrap().unwrap();
+        assert_eq!(lost.sweep_error(), Some(io::ErrorKind::NotFound));
     }
 
     #[test]

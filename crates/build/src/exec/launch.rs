@@ -475,10 +475,19 @@ impl Launch {
         }
         #[cfg(target_os = "macos")]
         let waited = if profiled {
-            child.wait_profile().map(|(o, cpu)| {
-                r.cpu = Some(cpu);
-                o
-            })
+            // Keep ownership with the worker through handover. Its heartbeat
+            // may already be gone when the watchdog loses visibility.
+            let (held, _) = self.recorded.take().expect("profile record");
+            let registration = self.registration.as_ref().expect("profile reservation");
+            child
+                .wait_profile(
+                    |gap| registration.census_lost(gap),
+                    || registration.retire_profile(held.try_remove()),
+                )
+                .map(|(o, cpu)| {
+                    r.cpu = Some(cpu);
+                    o
+                })
         } else {
             child.wait()
         };
@@ -507,10 +516,9 @@ impl Launch {
             }
             #[cfg(target_os = "macos")]
             Err(e) if profiled => {
-                let (held, _) = self.recorded.take().expect("profile record");
                 let registration = self.registration.as_ref().expect("profile reservation");
                 r.unreachable = true;
-                r.error = Some(registration.profile_failure(&e, held, Held::drain_profile));
+                r.error = Some(registration.profile_failure(&e));
             }
             Err(e) => r.error = Some(format!("waiting for the step: {e}")),
         }

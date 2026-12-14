@@ -213,6 +213,17 @@ impl Records {
             }
             let record = match read(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                // The live watchdog reports inaccessible markers and retries.
+                // Keep grants closed while its record cannot be checked.
+                Err(_)
+                    if path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|nonce| charges.contains_key(nonce)) =>
+                {
+                    covered = false;
+                    continue;
+                }
                 other => other?,
             };
             if let Container::Profile { cap_bytes, .. } = record.container
@@ -263,25 +274,22 @@ fn read(path: &Path) -> io::Result<Record> {
 }
 
 /// Remove a record, its lock last: a reader never takes a lock whose record is going.
-fn remove(dir: &Path, nonce: &str, lock: FileLock) -> io::Result<()> {
+fn remove(dir: &Path, nonce: &str, _lock: &FileLock) -> io::Result<()> {
     match std::fs::remove_file(file(dir, nonce, "json")) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    std::fs::remove_file(file(dir, nonce, "lock"))?;
-    drop(lock);
-    Ok(())
+    match std::fs::remove_file(file(dir, nonce, "lock")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 impl Held {
-    /// After a watchdog abort, include the gate even if it never exec'd.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn drain_profile(&self) -> io::Result<bool> {
-        let Container::Profile { sid, leader, .. } = self.record.container else {
-            return Err(io::Error::other("missing step profile"));
-        };
-        self.profile_tree()?.drain_once((sid, leader))
+    /// Keep the lock across retries, including when JSON unlink fails.
+    pub(crate) fn try_remove(&self) -> io::Result<()> {
+        remove(&self.dir, &self.record.nonce, &self.lock)
     }
 
     #[cfg(target_os = "macos")]
@@ -304,7 +312,7 @@ impl Held {
 
     /// The command has ended and its container is empty.
     pub fn remove(self) -> io::Result<()> {
-        remove(&self.dir, &self.record.nonce, self.lock)
+        self.try_remove()
     }
 }
 
@@ -316,7 +324,7 @@ impl Dead {
 
     /// Its command has ended and its container is empty, or its roots are replaced.
     pub fn remove(self) -> io::Result<()> {
-        remove(&self.dir, &self.nonce, self.lock)
+        remove(&self.dir, &self.nonce, &self.lock)
     }
 }
 
