@@ -1236,6 +1236,10 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         tokio::spawn(async move {
             let mut warned = false;
             let mut recorded = false;
+            // Only this invocation's acknowledged writes advance its revision.
+            // Re-reading another invocation's row could let a duplicate steal it.
+            let mut revision = Some(0);
+            let mut retire_marker = false;
             while let Some(s) = rx.recv().await {
                 let _ = store::write_status(&dir, &s);
                 if !recorded && let Some(run) = &foreground {
@@ -1247,14 +1251,28 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
                         }
                     }
                 }
-                if let Some(b) = &bus
-                    && let Err(e) = store::run_put_foreground_progress(b, &s).await
-                    && !warned
-                {
-                    eprintln!("hgl-ai: keeping the run on the hub: {e}");
-                    warned = true;
+                if let (Some(b), Some(expected)) = (&bus, revision) {
+                    match store::run_update_revision(b, &s, expected).await {
+                        Ok(next) => revision = Some(next),
+                        Err(e) => {
+                            if matches!(
+                                &e,
+                                store::StoreError::Bus(hgl_ai_bus::BusError::Conflict { .. })
+                            ) {
+                                revision = None;
+                                // Without an earlier error, a rejected initial write
+                                // proves this invocation never published a running row.
+                                retire_marker = expected == 0 && !warned;
+                            }
+                            if !warned {
+                                eprintln!("hgl-ai: keeping the run on the hub: {e}");
+                                warned = true;
+                            }
+                        }
+                    }
                 }
             }
+            (revision, retire_marker)
         })
     };
     let c2 = cancel.clone();
@@ -1273,28 +1291,36 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     })
     .await
     .context("the build stopped")?;
-    let _ = fwd.await;
+    let (revision, retire_marker) = fwd.await.unwrap_or((None, false));
     let mut s = driven.summary;
     if in_turn {
         let state = signal_state.lock().unwrap_or_else(|e| e.into_inner());
         mark_turn_interruption(&mut s, &state);
     }
     store::write_final(&run_dir, &s)?;
-    if let Some(b) = &bus {
-        match store::run_put(b, &s).await {
-            Ok(()) => {
+    if retire_marker && let Some(run) = &foreground {
+        run.forget();
+    }
+    if let (Some(b), Some(revision)) = (&bus, revision) {
+        match store::run_update_revision(b, &s, revision).await {
+            Ok(_) => {
                 if let Some(run) = &foreground {
                     run.forget();
                 }
+                if s.status.is_final()
+                    && let Err(e) = store::trim(b, store::RUN_RETENTION).await
+                {
+                    eprintln!("hgl-ai: trimming runs on the hub: {e}");
+                }
+                if let (Some(to), Some(c)) = (&a.notify, &cfg) {
+                    let from = hgl_ai_proto::build::builder_inbox(&c.host)
+                        .or_else(|_| Seat::new(c.host.clone()))?;
+                    if let Err(e) = store::send_receipt(b, &from, to, &s, a.issue).await {
+                        eprintln!("hgl-ai: {e}");
+                    }
+                }
             }
             Err(e) => eprintln!("hgl-ai: keeping the run on the hub: {e}"),
-        }
-        if let (Some(to), Some(c)) = (&a.notify, &cfg) {
-            let from = hgl_ai_proto::build::builder_inbox(&c.host)
-                .or_else(|_| Seat::new(c.host.clone()))?;
-            if let Err(e) = store::send_receipt(b, &from, to, &s, a.issue).await {
-                eprintln!("hgl-ai: {e}");
-            }
         }
     }
     print_summary(ctx, &s);

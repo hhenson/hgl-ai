@@ -676,17 +676,6 @@ async fn progress_revision(bus: &Bus, id: &str) -> Result<Option<u64>, StoreErro
     }
 }
 
-/// A foreground update sent before its supervisor died must not reopen an orphan stop.
-pub async fn run_put_foreground_progress(bus: &Bus, s: &Summary) -> Result<(), StoreError> {
-    if let Some(revision) = progress_revision(bus, &s.id).await? {
-        match run_update_revision(bus, s, revision).await {
-            Ok(_) | Err(StoreError::Bus(BusError::Conflict { .. })) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
 /// Put `run.<id>` (the bounded copy); a final one also trims to [`RUN_RETENTION`].
 pub async fn run_put(bus: &Bus, s: &Summary) -> Result<(), StoreError> {
     let b = bounded(s);

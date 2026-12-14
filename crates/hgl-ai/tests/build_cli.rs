@@ -474,6 +474,18 @@ fn tree_remove_reconciles_only_its_seats_local_records_before_removing_logs() {
     assert!(other_log.join("status.json").is_file());
     offline.paths.data_dir.clone_from(&cfg.paths.data_dir);
     offline.save(&unavailable.config).unwrap();
+    // A stale stop can hold this empty marker while trying to publish its update.
+    let busy = hgl_ai_build::orphan::ForegroundRun::register(&cfg, &run.id).unwrap();
+    let refused = unavailable.run(&["tree", "remove", "w2", "demo", "42"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("marker is held"),
+        "{}",
+        text(&refused)
+    );
+    assert!(other_log.join("pid").is_file());
+    assert!(other_log.join("status.json").is_file());
+    drop(busy);
     let removed = unavailable.run(&["tree", "remove", "w2", "demo", "42"]);
     assert!(removed.status.success(), "{}", text(&removed));
     assert!(text(&removed).contains("local build reconciliation deferred"));
@@ -584,9 +596,58 @@ env = {{ HGL_TEST_RELEASE = {} }}
     let refused = hub.run(&["build", "stop", "--stale", id]);
     assert!(!refused.status.success(), "{}", text(&refused));
 
-    // Opening the writer synchronizes with the step. Closing it releases the
-    // step after the foreground supervisor has been killed and reaped.
+    // Opening the writer synchronizes with the step, keeping the original
+    // invocation active while a different task tries the same build ID.
     let release = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    let other = cfg.work_root().unwrap().join("w1/demo-43");
+    std::fs::create_dir_all(&other).unwrap();
+    let other_recipe = other.join("recipe.toml");
+    std::fs::write(
+        &other_recipe,
+        "repo = 'demo'\n[[step]]\nname = 'finish'\nrun = 'true'\n",
+    )
+    .unwrap();
+    let row = || {
+        runtime
+            .block_on(hgl_ai_build::store::run_revision(&bus, id))
+            .unwrap()
+            .unwrap()
+    };
+    let duplicate = || {
+        let output = hub
+            .cmd(&[
+                "build",
+                "run",
+                "demo",
+                "--id",
+                id,
+                "--dir",
+                other.to_str().unwrap(),
+                "--recipe",
+                other_recipe.to_str().unwrap(),
+                "--build-dir",
+                other.to_str().unwrap(),
+            ])
+            .env("HGL_AI_TASK_DIR", &other)
+            .env("HGL_AI_SEAT", "w1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        assert!(
+            !other.join("build-logs/.live").join(id).exists(),
+            "{}",
+            text(&output)
+        );
+    };
+    let active = row();
+    duplicate();
+    assert_eq!(
+        row(),
+        active,
+        "the duplicate cannot write progress or a final row"
+    );
+
+    // Closing the writer releases the step after reaping its supervisor.
     runtime.block_on(child.kill()).unwrap();
     drop(release);
     runtime
@@ -603,6 +664,13 @@ env = {{ HGL_TEST_RELEASE = {} }}
         .unwrap();
     assert_eq!(stopped.status, BuildStatus::Stopped);
     assert!(tree.exists());
+    let finished = row();
+    duplicate();
+    assert_eq!(
+        row(),
+        finished,
+        "the duplicate cannot replace a terminal row"
+    );
 
     // If even the recovery registry is unavailable, the final summary and
     // explicit notification still reach the hub.

@@ -506,12 +506,6 @@ pub fn retain_tree_runs(config: &Config, seat: &Seat, tree: &Path) -> Result<(),
         retain_marker(&root, &host, &id)?;
     }
     for id in local_ids(&logs).map_err(io_error)? {
-        let Some(guard) = ForegroundRun::try_idle(&host, &id).map_err(io_error)? else {
-            continue;
-        };
-        if !guard.lock.read(1).map_err(io_error)?.is_empty() {
-            continue;
-        }
         if let Some((saved, pid)) = crate::log::retained_foreground(&logs, Path::new(&id))
             && saved.id == id
             && owner.owns(&saved)
@@ -519,11 +513,29 @@ pub fn retain_tree_runs(config: &Config, seat: &Seat, tree: &Path) -> Result<(),
             && parse_stamp(&saved.started_at).is_some()
             && process_gone(pid)
         {
-            let evidence = serde_json::to_vec(&crate::summary::bounded(&saved))
-                .map_err(|e| StoreError::Other(e.to_string()))?;
-            guard.lock.rewrite(&evidence).map_err(io_error)?;
-        } else {
-            guard.forget();
+            let guard = ForegroundRun::try_idle(&host, &id)
+                .map_err(io_error)?
+                .ok_or_else(|| {
+                    StoreError::Other(format!(
+                        "cannot retain legacy evidence for build {id}: marker is held"
+                    ))
+                })?;
+            let previous = guard
+                .lock
+                .read(crate::log::MAX_STATUS + 1)
+                .map_err(io_error)?;
+            if previous.is_empty() {
+                let evidence = serde_json::to_vec(&crate::summary::bounded(&saved))
+                    .map_err(|e| StoreError::Other(e.to_string()))?;
+                guard.lock.rewrite(&evidence).map_err(io_error)?;
+            } else if previous != saved.started_at
+                && !serde_json::from_str::<Summary>(&previous)
+                    .is_ok_and(|record| crate::log::same_foreground(&record, &saved))
+            {
+                return Err(StoreError::Other(format!(
+                    "different recorded invocation for build {id}"
+                )));
+            }
         }
     }
     Ok(())
@@ -710,9 +722,10 @@ mod tests {
         let saved = store::run_get(&bus, &run.id).await.unwrap().unwrap();
         assert!(is_orphan_stop(&saved));
         assert_eq!(saved.wall_ms, 21);
-        store::run_put_foreground_progress(&bus, &run)
-            .await
-            .unwrap();
+        assert!(matches!(
+            store::run_update_revision(&bus, &run, 0).await,
+            Err(StoreError::Bus(BusError::Conflict { .. }))
+        ));
         assert_eq!(store::run_get(&bus, &run.id).await.unwrap(), Some(saved));
     }
 
@@ -741,9 +754,7 @@ mod tests {
         assert!(!tree_registry(&tree).join(empty).exists());
         assert!(tree_registry(&tree).join(&run.id).is_file());
 
-        store::run_put_foreground_progress(&bus, &run)
-            .await
-            .unwrap();
+        store::run_update_revision(&bus, &run, 0).await.unwrap();
         stop_tree_runs(&bus, &cfg, &seat, &tree).await.unwrap();
         assert!(!tree_registry(&tree).join(&run.id).exists());
         assert!(is_orphan_stop(
