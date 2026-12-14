@@ -38,8 +38,9 @@ pub const NOTE_TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 pub trait TurnLock: Sync {
     /// Write the prompt and return an input descriptor that keeps the lock held.
     fn input(&self, input: &[u8]) -> std::io::Result<std::fs::File>;
-    /// Retain the open descriptor even if the turn task is cancelled.
-    fn descriptor(&self) -> Arc<std::fs::File>;
+    /// An independent open of the same file for holder listings after cancellation.
+    /// Keeping this descriptor must not keep the flock held.
+    fn listing_file(&self) -> Option<Arc<std::fs::File>>;
     /// The lock path for diagnostics and systems that find holders by name.
     fn path(&self) -> &std::path::Path;
 }
@@ -215,7 +216,7 @@ pub struct Limits {
 pub struct TreeId {
     /// The cap's cgroup directory: the turn's slice, or its scope when there is no slice.
     pub cgroup: Option<PathBuf>,
-    /// Keep the lock open across the listing, including a reap after a panic.
+    /// An open file for identity checks during the listing, including after a panic.
     pub lock: Option<Arc<std::fs::File>>,
     /// The turn lock's path, for systems that find its holders by name (`lsof`).
     pub lock_path: Option<PathBuf>,
@@ -612,7 +613,7 @@ async fn run_with_env(
     }
     let mut tree = TreeId {
         cgroup: None,
-        lock: lock.map(TurnLock::descriptor),
+        lock: lock.and_then(TurnLock::listing_file),
         lock_path: lock.map(|l| l.path().to_path_buf()),
         marker: Some(marker.to_string()),
         pgid: None,

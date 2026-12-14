@@ -35,7 +35,7 @@ pub(crate) async fn removal_lock(
 ) -> Result<FileLock, String> {
     match FileLock::turn(root, dir, Purpose::Reap(grace)).await {
         Ok(TurnLock::Taken(guard)) => Ok(guard),
-        Ok(TurnLock::Busy(why)) => Err(format!("turn lock held: {why}")),
+        Ok(TurnLock::Busy(why)) => Err(format!("turn lock: {why}")),
         Err(e) => Err(format!("checking the turn lock: {e}")),
     }
 }

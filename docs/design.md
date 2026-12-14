@@ -498,14 +498,16 @@ must match before and after the holder listing. Cleanup proceeds only once it
 has acquired the lock, even when no holders are visible.
 
 The digest covers `<seat>/<task directory name>`, including review trees and `_inbox`.
-The bridge creates `clones/.locks` with mode 0700 and refuses a link, another
-owner, or write access for group or others. Seatbelt denies the directory even under a
-broader grant. The agent inherits the lock while it reads its prompt from a pipe.
+The first clone, registry or turn lock user sets an owned `clones/.locks` directory
+to mode 0700 in place. The bridge checks this at startup. A link or another owner
+is an error. Seatbelt denies the directory even under a broader grant.
+The agent inherits the lock while it reads its prompt from a pipe.
 Removal clears the prompt and keeps the lock file for the next tree at that name.
 
 During the transition a held regular `turn.lock` in the tree also blocks work.
 The bridge checks it read-only after taking the new lock. It never follows links
-or looks up processes by the old file. Drain turns before rolling back.
+or looks up processes by the old file. The installer counts open turns at both
+locations during handover. Drain turns before rolling back.
 
 A pushed or local `<branch_prefix>q<issue>-*` branch is resumed whatever its slug. Only a
 new branch asks GitHub for the issue's title, every word kept in `<slug>`; when `gh` fails

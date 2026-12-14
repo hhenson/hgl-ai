@@ -1,6 +1,31 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_for_an_absent_tree_neither_reaps_nor_creates_locks() {
+    let h = harness();
+    let dir = h.work().join("w1/demo-77");
+    let path = FileLock::try_turn(&h.work(), &dir)
+        .unwrap()
+        .unwrap()
+        .path()
+        .to_owned();
+    let mut other = unrelated_holder(&path);
+    let (tx, j) = h.start(&["w1"]);
+    let end = h.bus.push("w1", note(Kind::Closed, "w1", 77, "closed"));
+    assert_eq!(h.bus.wait_settled(end).await, [Ev::Ack]);
+    stop(tx, j).await;
+    assert!(other.wait().unwrap().success());
+    assert!(owed(&h, 77).is_none());
+    assert!(!dir.exists());
+    let turns = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .filter(|e| hgl_ai_config::work_locks::is_turn_lock(&e.file_name().to_string_lossy()))
+        .count();
+    assert_eq!(turns, 1, "no review lock was created");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cleanup_keeps_an_unlisted_holder_and_ignores_a_legacy_link_on_retry() {
     let mut h = harness();
     h.opts.cleanup_retry = Duration::from_millis(300);

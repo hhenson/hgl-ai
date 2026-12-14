@@ -18,6 +18,36 @@ async fn start(root: &std::path::Path) -> FileLock {
     }
 }
 
+#[tokio::test]
+async fn the_published_slot_does_not_hold_a_finished_turn_lock() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("w1/demo-1");
+    let lock = start(d.path()).await;
+    let slot = crate::proc::TreeSlot::default();
+    let run = run(
+        &sh("cat", d.path()),
+        limits(10_000, Method::Rlimit),
+        no_stop(),
+        Some(&lock),
+        &marker("published-lock"),
+        Some(&slot),
+        |_| {},
+        None,
+        None,
+    )
+    .await;
+    assert!(run.ended.success());
+    drop(lock);
+    let next = FileLock::try_turn(d.path(), &dir)
+        .unwrap()
+        .expect("immediately free");
+    let published = slot.lock().unwrap();
+    let file = published.as_ref().unwrap().lock.as_ref().unwrap();
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata().unwrap();
+    assert_eq!(next.id(), Some((meta.dev(), meta.ino())));
+}
+
 /// A child keeps the old descriptor open while the name is reused. A second
 /// child holds only the file named by a legacy link.
 #[tokio::test]
@@ -37,25 +67,8 @@ async fn replacing_the_checkout_does_not_replace_its_lock_or_its_holder() {
     let mut unrelated = child(std::fs::File::create(&outside).unwrap());
     let lock = start(d.path()).await;
     let id = lock.id();
-    let slot = crate::proc::TreeSlot::default();
-    let run = run(
-        &sh("cat", d.path()),
-        limits(10_000, Method::Rlimit),
-        no_stop(),
-        Some(&lock),
-        &marker("published-lock"),
-        Some(&slot),
-        |_| {},
-        None,
-        None,
-    )
-    .await;
-    assert!(run.ended.success());
+    let mut stray = child(lock.share().unwrap());
     drop(lock);
-    // After cancellation, the published identity keeps the descriptor alive.
-    assert!(FileLock::try_turn(d.path(), &dir).unwrap().is_none());
-    let published = slot.lock().unwrap().take().unwrap();
-    let mut stray = child(published.lock.unwrap().try_clone().unwrap());
     std::fs::remove_dir(&dir).unwrap();
     std::fs::create_dir(&dir).unwrap();
     std::os::unix::fs::symlink(outside, dir.join("turn.lock")).unwrap();

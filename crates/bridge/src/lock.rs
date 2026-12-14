@@ -38,8 +38,9 @@ pub enum Purpose {
 #[derive(Debug)]
 pub struct FileLock {
     file: Arc<File>,
-    /// Only the bridge has the writable handle when a child inherits the lock.
-    writer: Option<File>,
+    /// A separate open, never flocked. The bridge can keep this for a panic
+    /// reap without extending the lifetime of the child's read lock descriptor.
+    writer: Option<Arc<File>>,
     path: PathBuf,
     /// Explicitly unlock unless a child inherits the lock for a turn.
     unlock: bool,
@@ -148,7 +149,7 @@ impl FileLock {
             if (other.dev(), other.ino()) != (meta.dev(), meta.ino()) {
                 return Err(std::io::Error::other("turn lock descriptors disagree"));
             }
-            (reader, Some(file))
+            (reader, Some(Arc::new(file)))
         } else {
             (file, None)
         };
@@ -193,7 +194,7 @@ impl FileLock {
             tracing::warn!(lock = %lock.path.display(), ?holders, "killing the holders of a turn lock");
             proc::reap(&tree, grace, Duration::from_secs(10)).await;
             if !patient_turn(&lock.file).await? {
-                return Ok(TurnLock::Busy("a process still holds the turn lock".into()));
+                return Ok(TurnLock::Busy("a process survived the reap".into()));
             }
         }
         lock.acquired(dir, purpose)
@@ -227,7 +228,7 @@ impl FileLock {
     pub fn input(&self, input: &[u8]) -> std::io::Result<File> {
         let mut writer = self
             .writer
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| std::io::Error::other("no turn input writer"))?;
         writer.set_len(0)?;
         writer.rewind()?;
@@ -299,8 +300,8 @@ impl crate::seats::proc::TurnLock for FileLock {
         FileLock::input(self, input)
     }
 
-    fn descriptor(&self) -> Arc<File> {
-        self.file.clone()
+    fn listing_file(&self) -> Option<Arc<File>> {
+        self.writer.clone()
     }
 
     fn path(&self) -> &Path {

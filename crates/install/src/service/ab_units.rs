@@ -343,6 +343,31 @@ fn open_turns(_work_root: &Path) -> usize {
 
 #[cfg(unix)]
 fn open_turns(work_root: &Path) -> usize {
+    stable_open_turns(work_root) + legacy_open_turns(work_root)
+}
+
+/// During the first handover the outgoing bridge still uses in-tree locks.
+#[cfg(unix)]
+fn legacy_open_turns(work_root: &Path) -> usize {
+    let dir = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir());
+    let mut count = 0;
+    if let Ok(seats) = std::fs::read_dir(work_root) {
+        for seat in seats.flatten().filter(dir) {
+            let Ok(tasks) = std::fs::read_dir(seat.path()) else {
+                continue;
+            };
+            for task in tasks.flatten().filter(dir) {
+                if held(&task.path().join("turn.lock")) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+#[cfg(unix)]
+fn stable_open_turns(work_root: &Path) -> usize {
     let dir = hgl_ai_config::work_locks::path(work_root);
     if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return 0;
@@ -375,7 +400,8 @@ fn held(path: &Path) -> bool {
     else {
         return false;
     };
-    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    f.metadata().is_ok_and(|m| m.is_file())
+        && matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 /// [`recover`], and the selection in force afterwards: a dry run persists nothing, so
@@ -1610,6 +1636,16 @@ mod tests {
         held_file.try_lock().unwrap();
         assert!(held(&locked), "our own lock");
         assert_eq!(open_turns(work), 1, "the held lock only");
+        let task = work.join("w1/demo-7");
+        std::fs::create_dir_all(&task).unwrap();
+        std::os::unix::fs::symlink(&task, work.join("w1/alias")).unwrap();
+        let old = std::fs::File::create(task.join("turn.lock")).unwrap();
+        old.try_lock().unwrap();
+        assert_eq!(open_turns(work), 2, "old and new turns during handover");
+        drop(held_file);
+        assert_eq!(open_turns(work), 1, "only the old bridge is running");
+        drop(old);
+        assert_eq!(open_turns(work), 0);
     }
 
     #[test]

@@ -177,18 +177,17 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
         issue: a.issue,
     };
     let dir = trees.layout().task_dir(&a.seat, &task, a.review)?;
-    let held = inspect_lock(trees.layout().root(), &dir).await?;
-    let present = match std::fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() => true,
+    let held = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => Some(inspect_lock(trees.layout().root(), &dir).await?),
         Ok(_) => bail!("{} is not a task directory", dir.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
     let key = hgl_ai_proto::tree_key(&cfg.host, &a.seat, &task, a.review);
     let _registry = FileLock::registry(trees.layout().root(), &key).await?;
     // Local salvage is available even when the hub cannot be reached.
     let hub = Bus::connect(&cfg).await;
-    let removed = if present {
+    let removed = if let Some(held) = held {
         let defer = match &hub {
             Ok(bus) => match hgl_ai_build::orphan::stop_tree_runs(bus, &cfg, &a.seat, &dir).await {
                 Ok(()) => false,
@@ -343,8 +342,8 @@ async fn set_branch(ctx: &Ctx, a: SetBranchArgs) -> anyhow::Result<i32> {
     }
     let trees = Arc::new(Trees::new(&cfg, Git::default())?);
     let dir = trees.layout().task_dir(&rec.seat, &rec.task, rec.review)?;
-    let _held = inspect_lock(trees.layout().root(), &dir).await?;
     ensure!(dir.is_dir(), "tree directory is missing");
+    let _held = inspect_lock(trees.layout().root(), &dir).await?;
     let _registry = FileLock::registry(trees.layout().root(), &a.tree).await?;
     let expected = a.tree.clone();
     let (t2, d2, branch) = (trees.clone(), dir.clone(), a.branch.clone());

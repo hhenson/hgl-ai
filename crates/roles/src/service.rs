@@ -137,15 +137,18 @@ impl<B: BusApi> RoleService<B> for Service {
                 .layout()
                 .task_dir(&seat, &task, review)
                 .map_err(|e| e.to_string())?;
+            // An end can name a tree this seat never had. Without a tree the
+            // dispatch checks have identified no stray for this name.
+            if !dir.try_exists().map_err(|e| e.to_string())? {
+                return Ok(None);
+            }
             let guard = crate::cleanup::removal_lock(
                 self.trees.layout().root(),
                 &dir,
                 host.options().kill_grace,
             )
             .await?;
-            if dir.try_exists().map_err(|e| e.to_string())? {
-                crate::cleanup::stop_tree_runs(host, &seat, &dir).await?;
-            }
+            crate::cleanup::stop_tree_runs(host, &seat, &dir).await?;
             let trees = self.trees.clone();
             tokio::task::spawn_blocking(move || {
                 let removed = trees

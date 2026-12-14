@@ -608,9 +608,16 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
     let lock = hgl_ai_bridge::lock::FileLock::try_turn(trees.layout().root(), &tree.dir)
         .unwrap()
         .unwrap();
+    let prompt = lock.path().to_owned();
+    std::fs::write(&prompt, "previous prompt").unwrap();
     let o = refused(&[key.as_str(), moved]);
     assert!(err(&o).contains("a turn is running"), "{}", err(&o));
     drop(lock);
+    let legacy = std::fs::File::create(tree.dir.join("turn.lock")).unwrap();
+    legacy.try_lock().unwrap();
+    let o = refused(&[key.as_str(), moved]);
+    assert!(err(&o).contains("before the lock moved"), "{}", err(&o));
+    drop(legacy);
     assert_eq!(registered(), before);
 
     // The stale tree: the checkout moves to its own pushed branch (record B, checkout C),
@@ -642,6 +649,7 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
         r.branch = Some(moved.into());
     }
     assert_eq!(registered(), expected);
+    assert_eq!(std::fs::read_to_string(prompt).unwrap(), "previous prompt");
 
     // A detached checkout may only restore its registered branch. Exercise the
     // operator command against the same durable record and its real turn lock.
