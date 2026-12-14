@@ -181,11 +181,17 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
     };
     let key = hgl_ai_proto::tree_key(&cfg.host, &a.seat, &task, a.review);
     let _registry = FileLock::registry(trees.layout().root(), &key).await?;
-    let bus = Bus::connect(&cfg).await?;
-    hgl_ai_build::orphan::stop_seat_runs(&bus, &cfg, std::slice::from_ref(&a.seat)).await?;
+    // Local salvage is available even when the hub cannot be reached.
+    let hub = Bus::connect(&cfg).await;
+    if let Ok(bus) = &hub
+        && dir.exists()
+    {
+        hgl_ai_build::orphan::stop_seat_runs(bus, &cfg, std::slice::from_ref(&a.seat)).await?;
+    }
     let (t2, seat, review, task2) = (trees.clone(), a.seat.clone(), a.review, task.clone());
     let removed = tokio::task::spawn_blocking(move || t2.remove(&seat, &task2, review)).await??;
     let Some(rm) = removed else {
+        let bus = hub?;
         let Some(entry) = bus.tree_entry(&key).await? else {
             eprintln!("no tree at {} and no registration {key}", dir.display());
             return Ok(EXIT_FAIL);
@@ -215,7 +221,10 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
         }
         return Ok(EXIT_OK);
     };
-    let deregistered = bus.tree_del(&rm.key).await;
+    let deregistered = match hub {
+        Ok(bus) => bus.tree_del(&rm.key).await.map_err(anyhow::Error::from),
+        Err(e) => Err(anyhow::Error::from(e).context("local build reconciliation deferred")),
+    };
     if let Err(e) = &deregistered {
         eprintln!(
             "hgl-ai: removed, but {} is still registered in HGL_TREES: {e:#}",
