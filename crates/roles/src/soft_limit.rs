@@ -99,6 +99,8 @@ pub(crate) async fn beside<B: BusApi, T>(
                         if deadline.is_some_and(|deadline| deadline > now && deadline < control.hard_at) {
                             soft = Some(Duration::from_secs(after_secs));
                             next = deadline;
+                            #[cfg(test)]
+                            bus.soft_limit_applied(&answer.warning);
                             answered = Some(answer.warning);
                             // This warning was answered. Do not let an old unconfirmed
                             // publication hold back the next warning's fresh identity.
@@ -110,6 +112,8 @@ pub(crate) async fn beside<B: BusApi, T>(
                         next = None;
                         publishing = None;
                         control.stop.send_replace(Stop::SoftLimitEnd(answer.reason));
+                        #[cfg(test)]
+                        bus.soft_limit_applied(answered.as_deref().unwrap());
                     }
                 }
             },
@@ -206,7 +210,7 @@ fn describe(action: &TurnAction) -> String {
 mod tests {
     use super::*;
     use crate::fake::FakeBus;
-    use tokio::time::{Instant, sleep};
+    use tokio::time::{Instant, advance};
 
     const SOFT: Duration = Duration::from_secs(90 * 60);
     const HARD: Duration = Duration::from_secs(2 * 3600);
@@ -234,26 +238,61 @@ mod tests {
         )
     }
 
-    /// A turn of `length`, watched by the soft limit.
-    async fn turn(bus: &FakeBus, soft: Option<Duration>, length: Duration) -> Duration {
-        let start = Instant::now();
+    /// The test owns turn completion independently of the soft-limit timer.
+    /// Poll the watcher first at every checkpoint, including the finish tie.
+    async fn exercise<T>(
+        control: Control,
+        bus: &FakeBus,
+        soft: Option<Duration>,
+        length: Duration,
+        scenario: impl Future<Output = T>,
+    ) -> T {
+        let finish = control.started + length;
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let run = beside(
+            finished,
+            bus,
+            soft,
+            RETRY,
+            control,
+            |warning, current_soft| {
+                event(
+                    &Seat::new("w1").unwrap(),
+                    "turn-1",
+                    warning,
+                    None,
+                    None,
+                    format!("soft {current_soft:?}"),
+                )
+            },
+        );
+        tokio::pin!(run);
+        let result = tokio::select! {
+            biased;
+            _ = &mut run => panic!("turn finished before release"),
+            result = scenario => result,
+        };
+        advance(finish - Instant::now()).await;
+        done.send(()).unwrap();
+        run.await.unwrap();
+        result
+    }
+
+    async fn turn(bus: &FakeBus, scenario: impl Future<Output = ()>) {
         let (control, _answers) = control();
-        beside(sleep(length), bus, soft, RETRY, control, |_, _| sample()).await;
-        start.elapsed()
+        exercise(control, bus, Some(SOFT), HARD, scenario).await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn one_event_when_the_threshold_is_crossed_and_the_turn_goes_on() {
         let bus = FakeBus::default();
-        let seen = async {
-            sleep(SOFT - MARGIN).await;
-            let before = bus.events_published().len();
-            sleep(MARGIN * 2).await;
-            (before, bus.events_published().len())
-        };
-        let (ran, seen) = tokio::join!(turn(&bus, Some(SOFT), HARD), seen);
-        assert_eq!(seen, (0, 1));
-        assert_eq!(ran, HARD, "the event does not end the turn");
+        turn(&bus, async {
+            advance(SOFT - MARGIN).await;
+            assert!(bus.events_published().is_empty());
+            advance(MARGIN).await;
+            assert_eq!(bus.events_published().len(), 1);
+        })
+        .await;
         assert_eq!(bus.events_published().len(), 1);
     }
 
@@ -265,9 +304,10 @@ mod tests {
             (Some(SOFT), SOFT),
             (None, HARD),
         ] {
-            assert_eq!(turn(&bus, soft, length).await, length);
+            let (control, _answers) = control();
+            exercise(control, &bus, soft, length, async {}).await;
         }
-        sleep(HARD).await;
+        advance(HARD).await;
         assert!(bus.events_published().is_empty());
     }
 
@@ -275,11 +315,20 @@ mod tests {
     async fn an_unconfirmed_publication_is_repeated_as_the_same_event() {
         let bus = FakeBus::default();
         bus.fail_event_publishes(2);
-        turn(&bus, Some(SOFT), HARD).await;
+        turn(&bus, async {
+            advance(SOFT).await;
+            advance(RETRY).await;
+            advance(RETRY).await;
+        })
+        .await;
         assert_eq!(bus.events_published().len(), 1);
         let lost = FakeBus::default();
         lost.lose_event_publish_replies(1);
-        turn(&lost, Some(SOFT), HARD).await;
+        turn(&lost, async {
+            advance(SOFT).await;
+            advance(RETRY).await;
+        })
+        .await;
         assert_eq!(lost.events_published().len(), 1);
     }
 
@@ -287,26 +336,27 @@ mod tests {
     async fn a_publication_never_answered_is_repeated_while_the_turn_runs() {
         let bus = FakeBus::default();
         bus.hang_event_publishes(1);
-        let seen = async {
-            sleep(SOFT + PUBLISH_ATTEMPT + RETRY - MARGIN).await;
-            let before = bus.events_published().len();
-            sleep(MARGIN * 2).await;
-            (before, bus.events_published())
-        };
-        let (ran, (before, after)) = tokio::join!(turn(&bus, Some(SOFT), HARD), seen);
-        assert_eq!((before, after.len()), (0, 1));
-        assert_eq!(after[0].id, sample().id);
-        assert_eq!(ran, HARD);
+        turn(&bus, async {
+            advance(SOFT).await;
+            advance(PUBLISH_ATTEMPT).await;
+            advance(RETRY - MARGIN).await;
+            assert!(bus.events_published().is_empty());
+            advance(MARGIN).await;
+            let after = bus.events_published();
+            assert_eq!(after.len(), 1);
+            assert_eq!(after[0].id, sample().id);
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_delayed_or_unavailable_hub_does_not_hold_the_turn() {
         let down = FakeBus::default();
         down.fail_event_publishes(usize::MAX);
-        assert_eq!(turn(&down, Some(SOFT), HARD).await, HARD);
+        turn(&down, advance(SOFT)).await;
         let stalled = FakeBus::default();
         stalled.hang_event_publishes(usize::MAX);
-        assert_eq!(turn(&stalled, Some(SOFT), HARD).await, HARD);
+        turn(&stalled, advance(SOFT)).await;
         assert!(down.events_published().is_empty());
         assert!(stalled.events_published().is_empty());
     }
@@ -361,7 +411,7 @@ mod tests {
         let (control, answers) = control();
         let extension = Duration::from_secs(120);
         let actor = async {
-            sleep(SOFT + MARGIN).await;
+            advance(SOFT + MARGIN).await;
             let first = bus.events_published()[0].clone();
             answers
                 .send(answer(
@@ -396,9 +446,10 @@ mod tests {
                     SoftLimitDecision::GoOn { after_secs: 30 },
                 ))
                 .unwrap();
-            sleep(extension - MARGIN).await;
+            tokio::task::yield_now().await;
+            advance(extension - MARGIN).await;
             assert_eq!(bus.events_published().len(), 1);
-            sleep(MARGIN * 2).await;
+            advance(MARGIN * 2).await;
             let events = bus.events_published();
             assert_eq!(events.len(), 2);
             assert_ne!(events[0].id, events[1].id);
@@ -409,32 +460,8 @@ mod tests {
                 .send(answer("turn-1", &first, SoftLimitDecision::End {}))
                 .unwrap();
         };
-        let (ran, ()) = tokio::join!(turn_with(control, &bus, HARD), actor);
-        assert_eq!(ran, HARD, "the original hard deadline is unchanged");
+        exercise(control, &bus, Some(SOFT), HARD, actor).await;
         assert_eq!(bus.events_published().len(), 2);
-    }
-
-    async fn turn_with(control: Control, bus: &FakeBus, length: Duration) -> Duration {
-        let start = Instant::now();
-        beside(
-            sleep(length),
-            bus,
-            Some(SOFT),
-            RETRY,
-            control,
-            |warning, current_soft| {
-                event(
-                    &Seat::new("w1").unwrap(),
-                    "turn-1",
-                    warning,
-                    None,
-                    None,
-                    format!("soft {current_soft:?}"),
-                )
-            },
-        )
-        .await;
-        start.elapsed()
     }
 
     #[tokio::test(start_paused = true)]
@@ -453,7 +480,7 @@ mod tests {
         let (control, answers) = control();
         let hard_at = control.hard_at;
         let actor = async {
-            sleep(received_at).await;
+            advance(received_at).await;
             let candidate = HARD - received_at + overrun;
             assert_eq!(Instant::now() + candidate, hard_at + overrun);
             let warning = bus.events_published()[0].clone();
@@ -468,9 +495,10 @@ mod tests {
                     ))
                     .unwrap();
             }
-            sleep(RETRY - MARGIN).await;
+            tokio::task::yield_now().await;
+            advance(RETRY - MARGIN).await;
             assert_eq!(bus.events_published().len(), 1);
-            sleep(MARGIN * 2).await;
+            advance(MARGIN * 2).await;
             let warnings = bus.events_published();
             assert_eq!(
                 warnings.len(),
@@ -480,8 +508,7 @@ mod tests {
             assert_ne!(warning.id, warnings[1].id);
             assert_eq!(warnings[1].progress.as_deref(), Some("soft 15s"));
         };
-        let (ran, ()) = tokio::join!(turn_with(control, &bus, HARD), actor);
-        assert_eq!(ran, HARD);
+        exercise(control, &bus, Some(SOFT), HARD, actor).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -490,7 +517,8 @@ mod tests {
         let (control, answers) = control();
         let stop = control.stop.subscribe();
         let actor = async {
-            sleep(HARD).await;
+            advance(SOFT).await;
+            advance(HARD - SOFT).await;
             answers
                 .send(answer(
                     "turn-1",
@@ -500,7 +528,7 @@ mod tests {
                 .unwrap();
         };
         // The cap has reached its limit but its waiter has yet to return.
-        tokio::join!(turn_with(control, &bus, HARD + RETRY), actor);
+        exercise(control, &bus, Some(SOFT), HARD + RETRY, actor).await;
         assert_eq!(*stop.borrow(), Stop::None);
     }
 
@@ -520,7 +548,7 @@ mod tests {
             }
         };
         let actor = async {
-            sleep(SOFT + MARGIN).await;
+            advance(SOFT + MARGIN).await;
             let warning = bus.events_published()[0].clone();
             let mut ending = answer("turn-1", &warning, SoftLimitDecision::End {});
             ending.reason = "no longer useful".into();
@@ -528,7 +556,7 @@ mod tests {
             answers.send(ending).unwrap();
         };
         let run = beside(running, &bus, Some(SOFT), RETRY, control, |_, _| sample());
-        let (reason, ()) = tokio::join!(run, actor);
+        let (reason, ()) = tokio::join!(biased; run, actor);
         assert_eq!(reason, "no longer useful");
         assert_eq!(bus.events_published().len(), 1);
     }

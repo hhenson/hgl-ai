@@ -246,6 +246,10 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             if role != Role::Coord {
                 deny.push(format!("$KV.{KV_STATE}.authors.>"));
                 deny.push(format!("$KV.{KV_STATE}.{}", hgl_ai_proto::capacity::KEY));
+                deny.push(format!(
+                    "$KV.{KV_STATE}.{}",
+                    hgl_ai_proto::KEY_COORD_OPERATOR
+                ));
                 deny.push(format!("$KV.{KV_STATE}.idle-intake.>"));
             }
             // FORGE-5's finding records: only the controller, the lander and the coordinator

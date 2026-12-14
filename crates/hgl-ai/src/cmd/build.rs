@@ -74,6 +74,9 @@ enum Cmd {
         /// Only failed and not-run builds.
         #[arg(long)]
         failed: bool,
+        /// Show seven-day flake rates for each repository, platform and step.
+        #[arg(long, conflicts_with_all = ["failed", "limit"])]
+        flaky: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -87,7 +90,7 @@ enum Cmd {
     /// or of a report the summary names (`artifacts/<step>/<file>`).
     Log {
         id: String,
-        /// A step, or a report's path in the run's directory as the summary gives it.
+        /// A step (STEP@first before a retry), or a report path from the summary.
         step: Option<String>,
         /// A byte range of the log, START-END, as the summary gives it.
         #[arg(long, value_name = "START-END")]
@@ -106,15 +109,15 @@ enum Cmd {
     /// Compare the cold and warm verdicts of an exact change, asking for missing builds.
     /// Run nightly to detect a stale warm cache. Exit 0 match, 1 difference.
     Compare(CompareArgs),
-    /// The local build verdicts a pull request needs for its head on the present main,
-    /// asking builders for those not judged (BUILD-15), as `gh land` does. Exit 0 all
+    /// Show local verdicts in the coordinator's landing order. Ask on main for
+    /// pull requests outside the queue (BUILD-15). Exit 0 all
     /// pass, 1 one failed or did not run, 3 still building or missing.
     Gate {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
         #[arg(required_unless_present = "ahead", conflicts_with = "ahead")]
         pr: Option<u64>,
-        /// Ask for each PR on the clean merges before it, in landing order.
+        /// Follow these PRs in queue order. With ahead disabled, project this order.
         #[arg(long, value_name = "PR[@HEAD]", num_args = 1..)]
         ahead: Vec<ahead::Target>,
         /// Wait until every verdict is judged or did not run.
@@ -373,8 +376,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::List {
             repo,
             failed,
+            flaky,
             limit,
-        } => list(ctx, repo, failed, limit).await,
+        } => {
+            if flaky {
+                list_flakes(ctx, repo.as_deref()).await
+            } else {
+                list(ctx, repo, failed, limit).await
+            }
+        }
         Cmd::Watch { after } => {
             if let Some(id) = &after {
                 check_build_id(id)?;
@@ -2124,12 +2134,13 @@ async fn gate(
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
     let mut queue = ahead::Queue::default();
+    let single = pr.map(ahead::Target::from);
     let subject = pr.map_or_else(|| format!("{repo} --ahead"), |n| format!("{repo} #{n}"));
     loop {
         let mut lines = String::new();
         let mut states = Vec::new();
         let mut stopped = None;
-        let rows = if let Some(pr) = pr {
+        let rows = if let Some(pr) = pr.filter(|_| !s.gate_ahead(repo)) {
             let (head, main, states) =
                 hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
                     .await
@@ -2140,22 +2151,28 @@ async fn gate(
             )]
         } else {
             let forge = hgl_ai_gh::forge::for_repo(&gh, &s, repo).map_err(super::gh::lift)?;
-            let report = Box::pin(queue.poll(&forge, &s, &bus, &builds, repo, ahead))
+            let targets = single.as_ref().map_or(ahead, std::slice::from_ref);
+            let report = Box::pin(queue.poll(&forge, &s, &bus, &builds, repo, targets))
                 .await
                 .map_err(super::gh::lift)?;
             stopped = report.stopped;
+            for message in report.messages {
+                lines.push_str(&message);
+                lines.push('\n');
+            }
             for id in report.still_running {
                 lines.push_str(&format!(
                     "{repo} superseded build {id} is running and will finish\n"
                 ));
             }
+            let base = if s.gate_ahead(repo) { "base" } else { "main" };
             report
                 .positions
                 .into_iter()
                 .map(|p| {
                     (
                         format!(
-                            "{repo} #{} head {} on main {} tree {}",
+                            "{repo} #{} head {} on {base} {} tree {}",
                             p.pr, p.head, p.base, p.tree
                         ),
                         p.states,
@@ -2455,6 +2472,38 @@ pub(super) fn queue_line(depth: &std::collections::BTreeMap<Platform, u32>) -> S
         .map(|(p, n)| format!("{p} {n}"))
         .collect::<Vec<_>>();
     format!("Queued builds by platform  {}", counts.join(", "))
+}
+
+async fn list_flakes(ctx: &Ctx, repo: Option<&str>) -> anyhow::Result<i32> {
+    use hgl_ai_build::flakes::{Window, rates};
+    let (_, bus) = connect(ctx).await?;
+    let rows = rates(&bus, repo, Window::LastWeek(chrono::Utc::now())).await?;
+    if !ctx.json {
+        println!("repository platform step flakes/runs rate (7 days)");
+    }
+    for rate in rows {
+        if ctx.json {
+            let mut row = serde_json::to_value(&rate)?;
+            row["percent"] = serde_json::json!(rate.percent());
+            println!("{row}");
+        } else {
+            println!(
+                "{} {} {} {}/{} {:.2}%{}",
+                rate.repo,
+                rate.platform,
+                rate.step,
+                rate.flakes,
+                rate.runs,
+                rate.percent(),
+                if rate.move_to_integration {
+                    " move to the integration tier"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    Ok(EXIT_OK)
 }
 
 async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> anyhow::Result<i32> {

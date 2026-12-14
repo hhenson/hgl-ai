@@ -21,6 +21,7 @@ impl Bus {
 
     /// Apply the same intake policy when a service supplies its own credential.
     pub async fn connect_configured(cfg: &Config, cred: Option<Credential>) -> Result<Bus> {
+        crate::privilege::check_selected(cfg, cred.as_ref())?;
         if cfg.single_user.is_some()
             && !matches!(&cred, Some(Credential::Nkey { role: Some(role), .. }) if matches!(role.as_str(), "seat" | "builder" | "screen"))
         {

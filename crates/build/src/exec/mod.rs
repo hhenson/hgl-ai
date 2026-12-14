@@ -262,6 +262,8 @@ pub enum Prep {
 pub struct StepSpec {
     /// Apply the kill limit to the recorded step slice and its nested scopes.
     pub limit_slice: bool,
+    /// Verify and drain the per-step macOS profile before releasing the permit.
+    pub track_profile: bool,
     /// The native executor publishes the slice name here for live RSS accounting.
     pub slice: Option<crate::driver::SliceRegistration>,
     /// A supervisor-prepared directory on the execution host. Internal preflight
@@ -302,7 +304,7 @@ pub struct StepRun {
     /// `memory` or `time`.
     pub limit: Option<&'static str>,
     pub stopped: bool,
-    /// The connection dropped during the step: not a build failure.
+    /// The connection dropped or step supervision failed. The lane must recover.
     pub unreachable: bool,
     /// It could not start.
     pub error: Option<String>,
@@ -378,6 +380,13 @@ impl From<HostError> for Prep {
             HostError::Failed(r) => Prep::NotRun(r),
         }
     }
+}
+
+/// Keep the source versions across attempts, while saving each attempt's
+/// copies separately. Never unlink a recipe's files in the checkout.
+pub struct ArtifactTarget<'a> {
+    pub dir: &'a Path,
+    pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
 }
 
 pub trait Executor: Send + Sync {
@@ -466,6 +475,9 @@ pub trait Executor: Send + Sync {
     fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {
         Ok(ws.tmp.clone())
     }
+    fn step_dialect(&self) -> ssh::Dialect {
+        ssh::Dialect::Posix
+    }
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
     /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from
@@ -476,7 +488,7 @@ pub trait Executor: Send + Sync {
         cwd: &str,
         patterns: &[String],
         env: &[(String, String)],
-        dest: &Path,
+        target: ArtifactTarget<'_>,
         cancel: &Cancel,
     ) -> Vec<PathBuf>;
     /// Remove the job directory and its worktree. Always called after `prepare` succeeded.

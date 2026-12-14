@@ -69,11 +69,15 @@ enum UserCmd {
         /// seat, host, host-restart, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-adaptor, forge-backup, review-recipe or admin.
         #[arg(long, value_parser = |s: &str| s.parse::<install::users::Role>())]
         role: install::users::Role,
+        /// The only seat allowed in the controller credential's account (default none).
+        #[arg(long, conflicts_with = "nkey")]
+        seat: Option<hgl_ai_proto::Seat>,
         /// Register this public NKey (U...) instead of making a credential: the
         /// user's seed stays on its own host. Required for screen-rules and precheck-rules.
         #[arg(long, value_name = "PUBKEY")]
         nkey: Option<String>,
-        /// Give an existing user a new key; its old credential stops working.
+        /// Give an existing user a new key. For controller-bridge, omit --nkey
+        /// so the server issues the replacement and its verification pin together.
         #[arg(long)]
         rotate: bool,
         #[arg(long)]
@@ -87,8 +91,7 @@ enum UserCmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Make the hub serve the registry and finish removals it has not confirmed; changes
-    /// no user.
+    /// Make the hub serve the registry and finish pending removals and release rotations.
     Apply {
         /// A system installer's handoff id: this run ends that install's handoff.
         #[arg(long, hide = true)]
@@ -427,13 +430,22 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             UserCmd::Add {
                 name,
                 role,
+                seat,
                 nkey,
                 rotate,
                 dry_run,
             } => {
-                server::user_add(pick(dry_run), &BusHub, &name, role, nkey.as_deref(), rotate)
-                    .await
-                    .map_err(lift)?;
+                server::user_add_for_seat(
+                    pick(dry_run),
+                    &BusHub,
+                    &name,
+                    role,
+                    nkey.as_deref(),
+                    rotate,
+                    seat.as_ref(),
+                )
+                .await
+                .map_err(lift)?;
             }
             UserCmd::List => {
                 let users = server::user_list(&real).map_err(lift)?;
@@ -450,7 +462,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 }
             }
             UserCmd::Apply { handoff, dry_run } => {
-                server::user_apply(pick(dry_run), handoff.as_deref()).map_err(lift)?;
+                server::user_apply(pick(dry_run), &BusHub, handoff.as_deref())
+                    .await
+                    .map_err(lift)?;
             }
             UserCmd::Remove { name, dry_run } => {
                 if !server::user_remove(pick(dry_run), &name).map_err(lift)? {

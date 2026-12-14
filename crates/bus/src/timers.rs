@@ -25,7 +25,8 @@
 //! - `Nats-Msg-Id: <next_msg_id>`
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use async_nats::jetstream::{kv, stream};
 use hgl_ai_proto::timer::{
@@ -542,6 +543,14 @@ impl TimerStore {
         wait: Duration,
         poll: Duration,
     ) -> Result<Self> {
+        Self::retry_held(wait, poll, || Self::try_acquire(bus, holder)).await
+    }
+
+    async fn retry_held<T, F: Future<Output = Result<T>>>(
+        wait: Duration,
+        poll: Duration,
+        mut attempt: impl FnMut() -> F,
+    ) -> Result<T> {
         let poll = if poll.is_zero() {
             Duration::from_millis(50)
         } else {
@@ -549,7 +558,7 @@ impl TimerStore {
         };
         let start = Instant::now();
         loop {
-            match Self::try_acquire(bus, holder).await {
+            match attempt().await {
                 Ok(store) => return Ok(store),
                 Err(e @ BusError::Held { .. }) => {
                     let elapsed = start.elapsed();
@@ -817,6 +826,38 @@ impl TimerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn contention_retries_at_the_interval_and_at_the_remaining_budget() {
+        let attempts = std::cell::Cell::new(0);
+        let held = || {
+            attempts.set(attempts.get() + 1);
+            std::future::ready(Err::<(), _>(BusError::Held {
+                name: TIMER_GENERATOR_LEASE.into(),
+                holder: "first".into(),
+                since: "start".into(),
+            }))
+        };
+        let tick = Duration::from_millis(1);
+        let acquire = TimerStore::retry_held(15 * tick, 10 * tick, held);
+        tokio::pin!(acquire);
+        assert!(futures::poll!(&mut acquire).is_pending());
+        tokio::time::advance(9 * tick).await;
+        assert!(futures::poll!(&mut acquire).is_pending());
+        assert_eq!(attempts.get(), 1);
+        tokio::time::advance(tick).await;
+        assert!(futures::poll!(&mut acquire).is_pending());
+        assert_eq!(attempts.get(), 2);
+        tokio::time::advance(4 * tick).await;
+        assert!(futures::poll!(&mut acquire).is_pending());
+        assert_eq!(attempts.get(), 2);
+        tokio::time::advance(tick).await;
+        assert!(matches!(
+            futures::poll!(&mut acquire),
+            std::task::Poll::Ready(Err(BusError::Held { .. }))
+        ));
+        assert_eq!(attempts.get(), 3);
+    }
 
     #[test]
     fn bucket_config_matches_section_10_3() {

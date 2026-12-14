@@ -16,6 +16,8 @@ use crate::selection;
 pub(crate) mod admission;
 pub use admission::{BuildAdmission, SliceRegistration};
 mod capacity;
+#[cfg(target_os = "macos")]
+mod mac_cpu;
 mod peaks;
 mod schedule;
 mod step;
@@ -104,7 +106,8 @@ pub(crate) const SDK_BUILD: std::time::Duration = std::time::Duration::from_secs
 pub(crate) const SDK_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
 
 pub(crate) fn plan_budget(plan: &[&crate::Step]) -> std::time::Duration {
-    let mut limit = plan.iter().map(|s| s.time_limit()).sum();
+    // Both attempts of every step (a failed step is retried once).
+    let mut limit = plan.iter().map(|s| s.budget()).sum();
     if plan.iter().any(|s| needs_hgraph(s)) {
         limit += SDK_WAIT + SDK_BUILD;
     }
@@ -215,7 +218,7 @@ pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
 /// How [`drive`] ended.
 pub struct Driven {
     pub summary: Summary,
-    /// The remote dropped during a step; the summary is partial and the build is to be
+    /// The executor lost contact or supervision. The partial build is to be
     /// retried, not reported as failed.
     pub unreachable: bool,
 }
@@ -776,6 +779,7 @@ fn drive_at_width<const WIDTH: usize>(
         selected_sdk,
         exec,
         ws,
+        tree: s.tree.clone(),
         build_stop: cancel,
         recipe,
         opts,

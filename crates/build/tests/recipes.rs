@@ -542,6 +542,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             run.contains("ctest --test-dir \"$HGL_AI_BUILD_DIR/"),
             "{run}"
         );
+        assert!(run.contains(r#"--parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-1}""#));
         assert_eq!(s.parser, ParserKind::Ctest);
         assert!(
             s.needs()
@@ -567,8 +568,19 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
     let sdk_full = step_of(&r, "macos-sdk-full");
     for (s, sanitized) in [(sdk_plain, false), (sdk_full, false), (sdk_san, true)] {
         let run = s.run_for(Platform::Macos).unwrap();
+        assert!(
+            run.contains("jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}"),
+            "{run}"
+        );
+        assert!(run.contains("cases=$((jobs < 8 ? jobs : 8))"), "{run}");
         if sanitized {
-            assert!(run.contains("-- --ignored --test-threads=4"), "{run}");
+            assert!(
+                run.contains(
+                    "--test $([ -f crates/hgl_cli/tests/hgraph.rs ] && echo hgraph || echo cpp) \
+                     --message-format=json -- --ignored --test-threads=\"$cases\""
+                ),
+                "{run}"
+            );
         } else {
             assert!(run.contains("scripts/check-hgraph-sdk.sh"), "{run}");
             assert!(run.contains(r#""$script" "$jobs" "$cases""#), "{run}");
@@ -627,7 +639,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
     );
     assert_eq!(
         cases_san.env.get("HGL_NATIVE_CACHE"),
-        Some(&"$HGL_AI_BUILD_DIR/native-sanitize".to_string())
+        Some(&"$HGL_AI_BUILD_DIR/native-core-sanitize".to_string())
     );
     assert_eq!(cases_san.address_limit, Some(false));
     assert_eq!(cases_san.parser, ParserKind::Lines);
@@ -2310,6 +2322,30 @@ fn hgl_ai_test_step_paths_cover_every_included_file_outside_crates() {
     }
 }
 
+#[test]
+fn only_the_linux_two_uid_check_needs_podman_for_hub_users() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let r =
+        Recipe::parse(&std::fs::read_to_string(dir.join("recipes/hgl-ai.toml")).unwrap()).unwrap();
+    let isolation = step_of(&r, "credential-isolation-integration");
+    let podman = Need::Tool("podman".into());
+    assert_eq!(isolation.platforms.as_deref(), Some(&[Platform::Linux][..]));
+    assert!(isolation.needs().contains(&podman));
+    assert!(
+        isolation
+            .run_for(Platform::Linux)
+            .unwrap()
+            .contains("--test credential_isolation")
+    );
+    assert!(
+        !step_of(&r, "install-hub-integration")
+            .needs()
+            .contains(&podman)
+    );
+}
+
 /// hgl-ai#1109: the recipe builds the x86_64 Linux package the release publishes,
 /// through the script `release.yml`'s `build` job calls, with the release's target,
 /// C toolchain and pinned Rust toolchain, and keeps the archive and its sidecar.
@@ -2325,8 +2361,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        71,
-        "71 Linux steps in recipes/hgl-ai.toml"
+        72,
+        "72 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -2338,8 +2374,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        70,
-        "70 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        71,
+        "71 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
     for name in [
         "release-back-credentials",
@@ -2460,11 +2496,8 @@ fn release_toolchain() -> String {
         .expect("release.yml names RUST_TOOLCHAIN")
 }
 
-/// hgl-ai#1555: hgl-compiler and hgl_core steps can overlap on the Linux lane
-/// that runs them concurrently (#1522's treatment). Every step, on every
-/// platform, has exactly its intended Cargo group: hgl-compiler's `test` and
-/// macOS steps stay in the default group, and each Core step has a group of
-/// its own. A step
+/// hgl-ai#1555: hgl-compiler and hgl_core steps can overlap on native lanes.
+/// The compiler workspace test keeps the default group. A step
 /// that names another's build-directory path needs the first step naming
 /// it, a step that runs another's `debug/hgl` needs exactly that producer in
 /// its group, and the plain and sanitized SDK runs keep separate native
@@ -2488,15 +2521,15 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("build-tool-test", Some("core")),
         ("core-cases", Some("core")),
         ("core-doc-examples", Some("core")),
-        ("macos-runtime-plain", None),
-        ("macos-runtime-plain-test", None),
-        ("macos-runtime-sanitize", None),
-        ("macos-runtime-sanitize-test", None),
-        ("macos-sdk-plain", None),
-        ("macos-sdk-full", None),
-        ("macos-core-cases", None),
-        ("macos-sdk-sanitize", None),
-        ("macos-core-cases-sanitize", None),
+        ("macos-runtime-plain", Some("cpp-plain")),
+        ("macos-runtime-plain-test", Some("cpp-plain")),
+        ("macos-runtime-sanitize", Some("cpp-sanitize")),
+        ("macos-runtime-sanitize-test", Some("cpp-sanitize")),
+        ("macos-sdk-plain", Some("sdk")),
+        ("macos-sdk-full", Some("sdk")),
+        ("macos-core-cases", Some("core")),
+        ("macos-sdk-sanitize", Some("sdk-sanitize")),
+        ("macos-core-cases-sanitize", Some("core")),
     ];
     let core_groups = [
         "rule-heads",
@@ -2621,6 +2654,37 @@ fn hgl_compiler_and_core_steps_can_overlap() {
             .cloned()
     };
     assert_ne!(cache("sdk-plain"), cache("sdk-sanitize"));
+    let mac = r.plan(Platform::Macos, None).unwrap();
+    for s in mac {
+        assert!(s.parallel_safe, "{}", s.name);
+        assert!(s.memory_per_job_mib.is_some(), "{}", s.name);
+        for key in [
+            "CARGO_BUILD_JOBS",
+            "CMAKE_BUILD_PARALLEL_LEVEL",
+            "RUST_TEST_THREADS",
+        ] {
+            assert!(!s.env.contains_key(key), "{} pins {key}", s.name);
+        }
+        if s.name == "macos-sdk-sanitize" {
+            let script = s.run_for(Platform::Macos).unwrap();
+            assert!(script.contains("CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))"));
+        }
+    }
+    let caches = [
+        "test",
+        "macos-sdk-plain",
+        "macos-sdk-sanitize",
+        "macos-core-cases",
+        "macos-core-cases-sanitize",
+    ]
+    .map(cache);
+    assert_eq!(
+        caches
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        5
+    );
 }
 
 #[path = "support/pathspec.rs"]

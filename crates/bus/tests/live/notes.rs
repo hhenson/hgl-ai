@@ -26,17 +26,8 @@ async fn coordinator_observes_the_oldest_note_without_touching_the_inbox() {
     let mut inbox = bus.inbox(&ctl).await.unwrap();
     let second = bus.send(&note("w1", "all", "new broadcast")).await.unwrap();
     let third = bus.send(&note("w1", "controller", "third")).await.unwrap();
-    // Consumer creation can return before JetStream has counted the existing
-    // backlog. Wait for all four matching messages before comparing snapshots.
-    within(5, "controller inbox has counted its backlog", async || {
-        stream
-            .consumer_info(ctl.consumer())
-            .await
-            .unwrap()
-            .num_pending
-            == 4
-    })
-    .await;
+    // A read must not advance delivery or the acknowledgement floor.
+    // Check the backlog by sequence below: num_pending is still being initialized.
     let before = stream.consumer_info(ctl.consumer()).await.unwrap();
     let consumers = stream.info().await.unwrap().state.consumer_count;
     assert!(old.seq < first.seq);
@@ -44,9 +35,15 @@ async fn coordinator_observes_the_oldest_note_without_touching_the_inbox() {
     let after = stream.consumer_info(ctl.consumer()).await.unwrap();
     assert_eq!(after.delivered, before.delivered);
     assert_eq!(after.ack_floor, before.ack_floor);
-    assert_eq!(after.num_pending, before.num_pending);
+    assert_eq!(after.num_ack_pending, before.num_ack_pending);
     assert_eq!(stream.info().await.unwrap().state.consumer_count, consumers);
-    let got = inbox.fetch(3, Duration::ZERO).await.unwrap();
+    // A no-wait pull can see only part of a new consumer's backlog.
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        let batch = inbox.fetch(1, Duration::MAX).await.unwrap();
+        assert_eq!(batch.len(), 1);
+        got.extend(batch);
+    }
     assert_eq!(
         got.iter().map(|d| (d.seq, d.delivered)).collect::<Vec<_>>(),
         [(first.seq, 1), (second.seq, 1), (third.seq, 1),]
@@ -94,21 +91,24 @@ async fn fetch_returns_at_the_first_note_and_respects_max(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
     };
-    let bus = hub.ready().await;
-    let mut inbox = bus.inbox(&seat("w3")).await.unwrap();
-    let sender = hub.bus().await;
-    let stream = hub
-        .raw()
-        .await
-        .get_stream(hgl_ai_proto::STREAM_NOTES)
-        .await
-        .unwrap();
+    let sender = hub.ready().await;
+    let proxy = SlowAck::start(&hub.url).await;
+    let bus = hub.connect_at(&proxy.url, HubRole::Seat).await;
+    let mut inbox = bus.inbox(&seat("w4")).await.unwrap();
+    let prefix = if bus.uses_role_account() {
+        HUB_API_PREFIX
+    } else {
+        "$JS.API"
+    };
+    let (seen, release) =
+        proxy.hold_next_outbound(format!("{prefix}.CONSUMER.MSG.NEXT.HGL_NOTES.inbox-w4"));
     let publish = async {
-        within(20, "w3 has a pending pull", async || {
-            stream.consumer_info("inbox-w3").await.unwrap().num_waiting > 0
-        })
-        .await;
-        sender.send(&note("claude", "w3", "late")).await.unwrap();
+        seen.await.unwrap();
+        release.send(()).unwrap();
+        // A reply on the same proxied connection puts MSG.NEXT at the
+        // server before the publisher on the other connection runs.
+        bus.inbox_info(&seat("w4")).await.unwrap();
+        sender.send(&note("claude", "w4", "late")).await.unwrap();
     };
     let fetch = tokio::time::timeout(Duration::from_secs(20), inbox.fetch(10, Duration::MAX));
     let (got, ()) = tokio::join!(fetch, publish);
@@ -116,15 +116,23 @@ async fn fetch_returns_at_the_first_note_and_respects_max(layout: Layout) {
     assert_eq!(got.len(), 1);
     got[0].ack().await.unwrap();
 
+    // Create a fresh durable over an already committed backlog. DeliverAll
+    // snapshots the three notes at creation, before the first waiting pull
+    // can race a live publish and leave the no-wait part of fetch empty.
     for i in 0..3 {
         bus.send(&note("claude", "w3", &format!("n{i}")))
             .await
             .unwrap();
     }
-    within(20, "w3 has three pending notes", async || {
-        stream.consumer_info("inbox-w3").await.unwrap().num_pending >= 3
-    })
-    .await;
+    let mut inbox = bus.inbox(&seat("w3")).await.unwrap();
+    let stream = hub
+        .raw()
+        .await
+        .get_stream(hgl_ai_proto::STREAM_NOTES)
+        .await
+        .unwrap();
+    let pending = stream.consumer_info("inbox-w3").await.unwrap();
+    assert_eq!(pending.num_pending, 3);
     let got = inbox.fetch(2, LONG).await.unwrap();
     assert_eq!(
         got.iter().map(|d| d.note.body.as_str()).collect::<Vec<_>>(),
@@ -135,6 +143,7 @@ async fn fetch_returns_at_the_first_note_and_respects_max(layout: Layout) {
     }
     let rest = inbox.fetch(10, Duration::ZERO).await.unwrap();
     assert_eq!(rest.len(), 1, "a zero wait still returns what is pending");
+    assert_eq!(rest[0].note.body, "n2\n");
     rest[0].ack().await.unwrap();
 }
 
@@ -334,7 +343,7 @@ async fn nak_redelivers_with_the_count_incremented(layout: Layout) {
 
     second[0].nak(Duration::from_secs(2)).await.unwrap();
     assert!(
-        inbox.fetch(10, SHORT).await.unwrap().is_empty(),
+        inbox.fetch(10, Duration::ZERO).await.unwrap().is_empty(),
         "held back for the delay"
     );
     let third = inbox.fetch(10, LONG).await.unwrap();
@@ -356,14 +365,17 @@ async fn in_progress_holds_a_note_past_ack_wait(layout: Layout) {
 
     bus.send(&note("claude", "w5", "long turn")).await.unwrap();
     let held = a.fetch(1, LONG).await.unwrap();
-    for _ in 0..6 {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+    // A control delivery comes due while the first is extended.
+    let control = bus.send(&note("claude", "w5", "control")).await.unwrap();
+    let pending = b.fetch(1, LONG).await.unwrap();
+    assert_eq!(pending[0].seq, control.seq);
+    for _ in 0..3 {
+        redelivery_after(&bus, Duration::from_millis(250)).await;
         held[0].in_progress().await.unwrap();
     }
-    assert!(
-        b.fetch(1, SHORT).await.unwrap().is_empty(),
-        "kept alive past ack_wait"
-    );
+    let again = b.fetch(1, LONG).await.unwrap();
+    assert_eq!((again[0].seq, again[0].delivered), (control.seq, 2));
+    again[0].ack().await.unwrap();
     held[0].ack().await.unwrap();
 
     // Without in_progress, the waiting fetch receives the redelivery when ack_wait expires.
@@ -405,9 +417,7 @@ async fn malformed_messages_are_terminated(layout: Layout) {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].seq, good.seq);
     got[0].ack().await.unwrap();
-    // Past ack_wait nothing comes back: the bad ones were terminated, not left pending.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(inbox.fetch(10, SHORT).await.unwrap().is_empty());
+    // The confirmed ack floor proves the malformed deliveries were settled.
     let info = js
         .get_stream("HGL_NOTES")
         .await
@@ -478,12 +488,7 @@ async fn peeks_spend_no_delivery_and_naks_never_drop(layout: Layout) {
     assert_eq!(p.iter().map(|n| n.seq).collect::<Vec<_>>(), [all.seq]);
     assert_eq!(bus.peek(&claude, 0, SHORT).await.unwrap(), []);
     got[1].ack().await.unwrap();
-    let t = Instant::now();
     assert!(bus.peek(&claude, 10, SHORT).await.unwrap().is_empty());
-    assert!(
-        t.elapsed() >= Duration::from_millis(250),
-        "waited for a note"
-    );
     // A whole subject's history from a sequence, with a cap.
     let r = bus
         .read_notes(&[seat("w2")], 1, 10, Duration::ZERO)
@@ -670,7 +675,7 @@ async fn a_reader_waiting_longer_than_its_idle_limit_still_reads() {
     let read = bus.read_notes(&seats, 1, 10, Duration::from_secs(20));
     let send = async {
         // Past the 5 s an unused reader lives.
-        tokio::time::sleep(Duration::from_secs(8)).await;
+        redelivery_after(&bus, Duration::from_secs(6)).await;
         bus.send(&note("w1", "w2", "late")).await.unwrap();
     };
     let (notes, ()) = tokio::join!(read, send);

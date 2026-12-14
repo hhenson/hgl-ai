@@ -19,8 +19,17 @@ it("marks telemetry disconnected when session validation stops the hub", async (
     closed: () => new Promise(() => {}),
   });
   const store = new Store();
+  const connected = new Promise<void>((resolve) => {
+    const unsubscribe = store.onMeta(() => {
+      if (store.meta.connection === "connected") {
+        unsubscribe();
+        resolve();
+      }
+    });
+  });
   const stop = start({ user: "viewer", seed: "seed", path: "/nats" }, store);
-  await vi.waitFor(() => expect(store.meta.connection).toBe("connected"));
+  await connected;
+  expect(store.meta.connection).toBe("connected");
   await stop();
   expect(close).toHaveBeenCalledOnce();
   expect(store.meta.connection).toBe("disconnected");

@@ -264,6 +264,7 @@ async fn the_hub_takes_the_consoles_pages_and_the_viewer_credential_works() {
     let (mut b, _key) = signed_in(&base).await;
     let v: Value = b.get("/api/viewer").await.json().await.unwrap();
     let cred = hgl_ai_bus::Credential::Nkey {
+        seat: None,
         seed: v["seed"].as_str().unwrap().to_string(),
         user: None,
         // The viewer's role gives the bus its inbox prefix, its only subscriptions.

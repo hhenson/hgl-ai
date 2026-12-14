@@ -50,9 +50,17 @@ pub struct LiveProgress {
 
 /// A running turn's [`LiveProgress`], shared with a reader beside it.
 #[derive(Debug, Default)]
-pub struct LiveCapture(Mutex<LiveProgress>);
+pub struct LiveCapture(
+    Mutex<LiveProgress>,
+    #[cfg(feature = "test-util")] Option<std::sync::Arc<tokio::sync::Notify>>,
+);
 
 impl LiveCapture {
+    #[cfg(feature = "test-util")]
+    pub fn observed(commands: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        Self(Default::default(), Some(commands))
+    }
+
     pub fn so_far(&self) -> LiveProgress {
         self.0
             .lock()
@@ -97,10 +105,16 @@ impl Capture {
 
     /// Copy what is new since the last call.
     pub fn share(&self, live: &LiveCapture) {
+        #[cfg(feature = "test-util")]
+        let changed = &live.1;
         let mut live = live.0.lock().unwrap_or_else(PoisonError::into_inner);
         if live.commands != self.commands {
             live.latest.clone_from(&self.latest);
             live.commands = self.commands;
+            #[cfg(feature = "test-util")]
+            if let Some(notify) = changed {
+                notify.notify_one();
+            }
         }
         if live.summary != self.captured.summary {
             live.summary.clone_from(&self.captured.summary);

@@ -114,6 +114,7 @@ pub use forge::{
     checks_with_inventory as forge_checks_with_inventory, watch as watch_forge_fixes,
 };
 mod host;
+mod isolation;
 mod macos;
 mod note_authors;
 mod podman;
@@ -254,6 +255,7 @@ async fn run_inner(
                 ),
             ));
             out.push(Check::ok("owner timezone", c.owner.timezone.name()));
+            out.extend(isolation::checks(env, &c));
             if c.node_policy().main_node && c.power.portable {
                 out.push(Check::warn(
                     "main node power",

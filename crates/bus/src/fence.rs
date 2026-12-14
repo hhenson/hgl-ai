@@ -19,7 +19,8 @@
 //!   installs at commit time even if the bucket is deleted and recreated at an equal
 //!   sequence number.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use async_nats::jetstream::context::{PublishErrorKind, RequestErrorKind};
 use async_nats::jetstream::kv;

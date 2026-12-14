@@ -12,6 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Kind, Note, STREAM_NOTES, Seat, TreeRecord};
+use tokio::sync::Notify;
 
 use crate::{state, store};
 
@@ -146,12 +147,12 @@ pub fn render(idx: &NotesIndex, trees: &[TreeRecord]) -> String {
 }
 
 /// Keep `tasks` current, every [`TASKS_EVERY`], until the process ends.
-pub async fn run(bus: &Bus) {
+pub async fn run(bus: &Bus, notes_read: &Notify) {
     let mut idx = NotesIndex::default();
     let mut written: Option<String> = None;
     loop {
         let unit = hgl_ai_bus::upgrade::work().unit().await;
-        if let Err(e) = keep(bus, &mut idx, &mut written).await {
+        if let Err(e) = keep(bus, &mut idx, &mut written, notes_read).await {
             tracing::warn!("{}: {e}", state::KEY_TASKS);
         }
         drop(unit);
@@ -185,8 +186,12 @@ pub(crate) async fn keep(
     bus: &Bus,
     idx: &mut NotesIndex,
     written: &mut Option<String>,
+    notes_read: &Notify,
 ) -> crate::Result<()> {
     idx.refresh(bus).await?;
+    // The sole Ready watcher may still be waiting for its read to fail.
+    // Keep one recovery permit even if several refreshes finish first.
+    notes_read.notify_one();
     let text = render(idx, &bus.trees().await?);
     if written.as_deref() == Some(text.as_str()) {
         return Ok(());

@@ -2,7 +2,6 @@
 # stands at this base commit. A count may fall (with this file updated in the same
 # pull request), never rise; a new counted file needs a new entry. The named outer
 # watchdogs (hgl-ai#309) and code behind the integration-tests feature are not counted.
-sleep	crates/roles/src/fake.rs	3	the fake bus models redelivery delays with tokio sleeps
 process	crates/build/src/exec/launch.rs	3	tests build commands to read back their arguments and environment; none is started
 process	crates/build/src/exec/local.rs	1	reads arguments and environment without starting the command
 clock	crates/cap/src/lib.rs	1	a signal test measures elapsed wall time

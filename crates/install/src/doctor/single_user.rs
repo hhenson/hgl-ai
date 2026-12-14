@@ -9,6 +9,7 @@ pub(super) async fn checks(sys: &dyn System, hub: &impl Hub, cfg: &Config) -> Ve
         "attended, single-person host",
         "use separate service accounts on shared or unattended hosts",
     )];
+    checks.extend(isolation::checks(env, cfg));
     if cfg.main_node()
         || sys.exists(&service::system_unit_path(sys, Service::Hub))
         || sys.exists(&service::unit_path(sys, Service::Hub))

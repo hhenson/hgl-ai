@@ -583,6 +583,28 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
             .ends_with(".cancel.part")
     }));
 
+    // Cancel only after the SSH stand-in starts, before it reads the payload.
+    let event = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    std::fs::write(
+        w.state.join("no-ack"),
+        event.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    let cancel = Cancel::default();
+    let stopped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            event.accept().unwrap();
+            cancel.cancel();
+        });
+        ex.run_step(
+            &ws,
+            &step("unit", "exit 0", Duration::from_secs(90)),
+            &w.root.join("before-payload.log"),
+            &cancel,
+        )
+    });
+    assert!(stopped.stopped && stopped.exit.is_none(), "{stopped:?}");
+
     std::fs::write(w.state.join("no-ack"), "").unwrap();
     let result = ex.run_step(
         &ws,
@@ -592,6 +614,7 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
     );
     assert_eq!(result.launched, None);
     assert_eq!(result.wall, Duration::ZERO);
+    assert_eq!(result.limit, Some("time"), "{result:?}");
     assert!(
         matches!(&result.error, Some(why)
         if why.contains("starting remote step") && why.contains("startup deadline")),
@@ -621,6 +644,7 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
 fn step(name: &str, script: &str, time: Duration) -> StepSpec {
     StepSpec {
         limit_slice: false,
+        track_profile: false,
         slice: Default::default(),
         scratch: None,
         cargo: None,
@@ -769,15 +793,33 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
             .exit,
         Some(0)
     );
+    let mut seen = Default::default();
     let got = ex.collect(
         &ws,
         ".",
         &["$HGL_AI_BUILD_DIR/*.xml".to_string()],
         &env,
-        &logs.join("artifacts"),
+        hgl_ai_build::exec::ArtifactTarget {
+            dir: &logs.join("artifacts"),
+            seen: &mut seen,
+        },
         &Cancel::default(),
     );
     assert_eq!(got.len(), 1);
+    assert!(
+        ex.collect(
+            &ws,
+            ".",
+            &["$HGL_AI_BUILD_DIR/*.xml".to_string()],
+            &env,
+            hgl_ai_build::exec::ArtifactTarget {
+                dir: &logs.join("retry"),
+                seen: &mut seen
+            },
+            &Cancel::default()
+        )
+        .is_empty()
+    );
     assert!(
         std::fs::read_to_string(&got[0])
             .unwrap()
@@ -799,7 +841,10 @@ fn ssh_executor_checks_out_runs_streams_kills_and_cleans_up() {
         ".",
         &["$HGL_AI_BUILD_DIR/*.bin".to_string()],
         &env,
-        &logs.join("bins"),
+        hgl_ai_build::exec::ArtifactTarget {
+            dir: &logs.join("bins"),
+            seen: &mut Default::default(),
+        },
         &Cancel::default(),
     );
     assert_eq!(got, [logs.join("bins/small.bin")]);

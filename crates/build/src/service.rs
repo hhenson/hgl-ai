@@ -44,6 +44,11 @@ use receipts::Settlement;
 
 /// Added to a gate build's step time limits to bound its `running` verdict.
 const RUNNING_MARGIN: Duration = Duration::from_secs(15 * 60);
+
+fn running_budget(plan: &[&crate::recipe::Step]) -> Duration {
+    driver::plan_budget(plan) + RUNNING_MARGIN
+}
+
 /// Verdict keys the hub wrote longer ago than this are swept (the notes' history and a
 /// day).
 const VERDICT_KEEP_DAYS: i64 = 15;
@@ -175,6 +180,8 @@ pub struct Lane {
     /// First job given a slot, before its worker can race another worker.
     #[cfg(feature = "integration-tests")]
     pub first_dispatch: std::sync::OnceLock<String>,
+    #[cfg(feature = "integration-tests")]
+    pub observed: watch::Sender<LaneEvents>,
     /// The cleanup of leftover job directories and cache slots ran once; no job is taken
     /// before. One that failed is retried each heartbeat beside the jobs (hgl-ai#1250).
     swept: AtomicBool,
@@ -243,7 +250,33 @@ pub struct Lane {
     admission_passes: watch::Sender<u64>,
 }
 
+/// Test barriers at the points where the lane has pulled a delivery,
+/// dispatched a build, or stopped pulling. Each lane has its own history.
+#[cfg(feature = "integration-tests")]
+#[derive(Default, Clone)]
+pub struct LaneEvents {
+    pub deliveries: Vec<u64>,
+    pub dispatched: Vec<String>,
+    pub high_water: (usize, usize),
+    pub drained: bool,
+    pub swept: bool,
+}
+
 impl Lane {
+    #[cfg(feature = "integration-tests")]
+    pub async fn step_blocked(&self) {
+        self.step_pool.as_ref().unwrap().blocked.notified().await;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn step_mode(&self) -> &'static str {
+        match self.step_pool.as_deref() {
+            None => "serial steps (no memory pool)",
+            Some(pool) if pool.profiles => "distinct step trees verified",
+            Some(_) => "serial steps (cannot distinguish process trees)",
+        }
+    }
+
     pub fn new(
         label: String,
         inbox: Seat,
@@ -262,6 +295,8 @@ impl Lane {
             busy: AtomicU32::new(0),
             #[cfg(feature = "integration-tests")]
             first_dispatch: Default::default(),
+            #[cfg(feature = "integration-tests")]
+            observed: watch::channel(LaneEvents::default()).0,
             swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             leftovers: Mutex::new(None),
@@ -476,6 +511,32 @@ impl Lane {
             tracing::info!(builder = %self.label, "the outgoing builder finished its builds");
         }
         *g = seen;
+    }
+
+    fn step_fence(&self) -> Option<&str> {
+        self.step_pool.as_ref()?.fence.get().map(String::as_str)
+    }
+
+    /// Called by the inbox owner under the label lock. An older outgoing
+    /// daemon can reclaim a dead peer's decimal ledger without checking
+    /// profile records. Verify that it has no builds left before starting
+    /// any profiled work. It cannot take new jobs after yielding the lock.
+    fn step_pause(&self) -> Option<String> {
+        if let Some(reason) = self.step_fence() {
+            return Some(reason.to_owned());
+        }
+        if !self.step_pool.as_ref()?.profiles {
+            return None;
+        }
+        // The cached outgoing count can be empty after a failed first scan.
+        match self.runs.others() {
+            Ok(others) => others.outgoing().map(|(pid, jobs)| {
+                format!(
+                    "waiting for {jobs} builds by outgoing PID {pid} before starting profiled steps"
+                )
+            }),
+            Err(e) => Some(format!("cannot verify outgoing builder drain: {e}")),
+        }
     }
 
     /// Builds running for this lane on this host: this process's and the outgoing one's.
@@ -704,8 +765,7 @@ pub struct Settings {
     /// Started as the incoming builder of a handover (its service manager's): wait for the
     /// outgoing process to give up a label's host lock instead of refusing to start.
     pub wait_for_outgoing: bool,
-    /// How long running builds may take after a handover is requested; `None`: the longest
-    /// step `time` of the recipes the lanes serve ([`handover_timeout`]).
+    /// By default allow both attempts of the longest step ([`handover_timeout`]).
     pub handover_timeout: Option<Duration>,
 }
 
@@ -943,12 +1003,13 @@ enum Handing {
     Until(tokio::time::Instant),
 }
 
-/// The default handover deadline: the longest step `time` of the active recipes, for the
+/// The default handover deadline covers both attempts of the longest step for the
 /// platforms the lanes build (a recipe's default where a step names none); the recipe
 /// default when no recipe can be read.
 pub async fn handover_timeout(bus: &Bus, platforms: &[hgl_ai_proto::build::Platform]) -> Duration {
-    let fallback =
-        hgl_ai_config::parse_duration(crate::recipe::DEFAULT_TIME).expect("a valid default");
+    let fallback = hgl_ai_config::parse_duration(crate::recipe::DEFAULT_TIME)
+        .expect("a valid default")
+        .saturating_mul(2);
     let keys = match bus.build_keys("recipe.").await {
         Ok(k) => k,
         Err(e) => {
@@ -964,11 +1025,23 @@ pub async fn handover_timeout(bus: &Bus, platforms: &[hgl_ai_proto::build::Platf
         };
         for p in platforms {
             for step in stored.recipe.plan(*p, None).unwrap_or_default() {
-                longest = longest.max(Some(step.time_limit()));
+                longest = longest.max(Some(step.budget()));
             }
         }
     }
     longest.unwrap_or(fallback)
+}
+
+fn running_until(
+    recipe: &crate::recipe::Recipe,
+    platform: hgl_ai_proto::build::Platform,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let limit = recipe
+        .plan(platform, None)
+        .map(|steps| running_budget(&steps))
+        .unwrap_or(RUNNING_MARGIN);
+    hgl_ai_proto::utc_stamp(now + chrono::Duration::from_std(limit).unwrap_or_default())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1325,6 +1398,7 @@ async fn lane_loop(
     let (sweep_snapshots, mut snapshot_sweeps) = mpsc::channel(1);
     // Heartbeat: gate, takeover (remote), probe, record.
     let hb = {
+        let fence = stop_tx.clone();
         let (bus, lane, settings, mut stop, lost, lease) = (
             bus.clone(),
             lane.clone(),
@@ -1352,11 +1426,18 @@ async fn lane_loop(
                 // A step pool whose last ledger write failed rewrites its record even
                 // while idle, so a peer is not stopped on it (hgl-ai#1530 r23).
                 if let Some(pool) = lane.step_pool.clone() {
-                    match blocking(move || pool.repair()).await {
+                    let checking = pool.clone();
+                    match blocking(move || checking.repair()).await {
                         Ok(()) => {}
                         Err(e) => {
                             tracing::warn!(builder = %lane.label, "repairing the step pool ledger: {e}")
                         }
+                    }
+                    if let Some(reason) = pool.fence.get() {
+                        tracing::error!(builder = %lane.label, "step admission fenced: {reason}");
+                        *lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
+                        let _ = fence.send(true);
+                        break;
                     }
                 }
                 let reachable = lane.reachable();
@@ -1661,18 +1742,22 @@ async fn lane_loop(
             for bundle in expired {
                 bundle.remove_unclaimed(&keep);
             }
+            #[cfg(feature = "integration-tests")]
+            lane.observed.send_modify(|e| e.swept = true);
         }
         lane.refresh_outgoing(false);
         // With the outgoing builder's running builds: `concurrency` for both processes. The
-        // incoming one never waits for them to end: their steps count in its step pool
-        // through the pools' ledger (hgl-ai#1530).
+        // pools count peers through the ledger (hgl-ai#1530). Profiled
+        // lanes also wait for the outgoing builder to drain.
         // Drain pauses starts, but still records deliveries in the bounded queue.
         // Retirement, sleep and process handover give the deliveries back.
         let accepting = lane.gate() != Gate::Retired && lane.power_awake.load(Ordering::SeqCst);
         if !accepting {
             release(&mut held).await;
         }
-        let mut waiting = lane.waiting_for();
+        let step_pause = lane.step_pause();
+        let paused_for_steps = step_pause.is_some();
+        let mut waiting = step_pause.or_else(|| lane.waiting_for());
         // A final delivery may already be acknowledged. Settle it through
         // the normal claim path before using the pending count for new work.
         let replay = held.iter().find_map(|(&seq, h)| h.replay.then_some(seq));
@@ -1725,7 +1810,7 @@ async fn lane_loop(
                 next_handover_check = tokio::time::Instant::now() + Duration::from_millis(500);
             }
         }
-        let paused = lane.gate() != Gate::Active;
+        let paused = paused_for_steps || lane.gate() != Gate::Active;
         let order = held_order(&held);
         let places = places(&held, &order, paused);
         lane.set_waiting(
@@ -1825,6 +1910,8 @@ async fn lane_loop(
                 }
             };
             for d in deliveries {
+                #[cfg(feature = "integration-tests")]
+                lane.observed.send_modify(|e| e.deliveries.push(d.seq));
                 returned.remove(&d.seq);
                 if let Some(job) = accept(&bus, &lane, &settings, &d).await {
                     let Some(replay) = Box::pin(replay_only(&bus, &lane, &job, &d)).await else {
@@ -1869,6 +1956,10 @@ async fn lane_loop(
                 }
                 let mut high = lane.high_water.lock().unwrap_or_else(|e| e.into_inner());
                 *high = (high.0.max(held.len()), high.1.max(returned.len()));
+                #[cfg(feature = "integration-tests")]
+                lane.observed.send_modify(|e| {
+                    e.high_water = *high;
+                });
             }
             continue;
         };
@@ -1961,6 +2052,9 @@ async fn lane_loop(
             lane.busy.fetch_add(1, Ordering::SeqCst);
             #[cfg(feature = "integration-tests")]
             lane.first_dispatch.get_or_init(|| job.id.clone());
+            #[cfg(feature = "integration-tests")]
+            lane.observed
+                .send_modify(|e| e.dispatched.push(job.id.clone()));
             if let Some(key) = &submission.key {
                 starting.retain(|_, rx| rx.has_changed().is_ok());
                 let (tx, rx) = watch::channel(job.id.clone());
@@ -2111,6 +2205,10 @@ async fn lane_loop(
     // Jobs accepted and not started go back to the inbox, for the incoming builder of a
     // handover or this one when it runs again.
     release(&mut held).await;
+    #[cfg(feature = "integration-tests")]
+    if *drain.borrow() {
+        lane.observed.send_modify(|e| e.drained = true);
+    }
     // Draining (hgl-ai#1136): the running builds finish and publish first, unless a
     // shutdown (or a lost lease) comes before they do; a handover keeps them running.
     if !handover.load(Ordering::SeqCst) && !*shutdown.borrow() && !jobs.is_empty() {
@@ -2394,7 +2492,7 @@ async fn can_start(bus: &Bus, lane: &Lane) -> bool {
         *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
         return false;
     }
-    lane.gate() == Gate::Active
+    lane.gate() == Gate::Active && lane.step_fence().is_none()
 }
 
 async fn read_gate(bus: &Bus, label: &str) -> Gate {
@@ -2875,10 +2973,16 @@ async fn run_job(
             // stop it as `owner restarted`. Under the run's guard, which the caller
             // holds until the delivery is settled.
             mark_requeued(&log_dir);
-            if submission.share.is_some() {
+            if let Some(reason) = lane.step_fence().or_else(|| {
+                submission
+                    .share
+                    .is_some()
+                    .then_some("waiting for readmission")
+            }) {
                 let mut queued = crate::request::queued(job, &lane.record());
                 queued.reoffered_from = reoffered_from;
-                queued.reason = Some("waiting for readmission".into());
+                queued.recipe_rev = s0.recipe_rev;
+                queued.reason = Some(reason.to_owned());
                 let _ = budget
                     .run(store::run_put_claimed(bus, &queued, job, seq))
                     .await;
@@ -3090,17 +3194,9 @@ async fn execute_job(
         if job.verdict.is_some() && budget.holds(lane.await_wake(bus, cancel)).await {
             let mut s = s0.clone();
             s.base_sha = ws.base_sha.clone();
-            // Bounded: every step's time limit and a margin. A builder not done by then
+            // Bounded: every step's two attempts and a margin. A builder not done by then
             // is presumed gone, and the gate asks another (BUILD-15).
-            let limit: Duration = stored
-                .recipe
-                .plan(lane.exec.platform(), None)
-                .map(|p| driver::plan_budget(&p))
-                .unwrap_or_default()
-                + RUNNING_MARGIN;
-            let until = hgl_ai_proto::utc_stamp(
-                chrono::Utc::now() + chrono::Duration::from_std(limit).unwrap_or_default(),
-            );
+            let until = running_until(&stored.recipe, lane.exec.platform(), chrono::Utc::now());
             // Under the stop budget, as the job's other writes.
             match budget
                 .run(store::verdict_put_claimed(bus, job, &s, Some(until), seq))
@@ -3257,9 +3353,10 @@ async fn execute_job(
                     keep,
                 });
         }
-        // Fail-fast interrupts siblings too. A simultaneous shutdown
-        // must not return this established gate failure to the inbox.
-        if settle_failed_gate(job.verdict.is_some(), &mut driven.summary)
+        // Fail-fast interrupts siblings too. An ordinary shutdown preserves
+        // the failure, but a sibling that lost local supervision needs takeover.
+        let fenced = driven.unreachable && lane.step_fence().is_some();
+        if settle_failed_gate(job.verdict.is_some(), fenced, &mut driven.summary)
             || (cancel.is_cancelled() && !shutdown.is_cancelled())
         {
             return Some(driven.summary);
@@ -3268,6 +3365,11 @@ async fn execute_job(
             return Some(stopped_after_closure(driven.summary));
         }
         if driven.unreachable {
+            // Local profile failures require takeover. A local lane always
+            // looks reachable to the SSH retry loop, so requeue directly.
+            if fenced {
+                return None;
+            }
             if retried {
                 return Some(driver::not_run(
                     driven.summary,
@@ -3315,8 +3417,8 @@ async fn execute_job(
     }
 }
 
-fn settle_failed_gate(gate: bool, summary: &mut Summary) -> bool {
-    if !gate || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
+fn settle_failed_gate(gate: bool, fenced: bool, summary: &mut Summary) -> bool {
+    if !gate || fenced || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
         return false;
     }
     // A host OOM invalidates the gate even if a sibling already failed.
@@ -3452,7 +3554,7 @@ fn identity(
         has_slot: true,
         id: job.id.clone(),
         label: lane.label.clone(),
-        budget: driver::plan_budget(&plan) + RUNNING_MARGIN,
+        budget: running_budget(&plan),
     };
     Some((identity, me))
 }
@@ -4720,9 +4822,28 @@ where
         .with_snapshots(cfg.snapshot_dir().map_err(|e| err(&e))?)
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         if let Some(gib) = cfg.builder.step_memory_gib {
-            let pool =
-                driver::admission::Host::native(gib, &cfg.builder, lane.runs.dir(), &lane.logs)
-                    .map_err(|e| err(&e))?;
+            #[cfg(target_os = "macos")]
+            let profiles = require_seatbelt
+                && cfg.builder.image_digest.is_none()
+                && match crate::exec::launch::profiles::probe(cfg.egress.proxy_port.get()) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!("serial build steps: cannot verify process isolation: {e}");
+                        false
+                    }
+                };
+            #[cfg(not(target_os = "macos"))]
+            let profiles = false;
+            let pool = driver::admission::Host::native(
+                profiles,
+                #[cfg(target_os = "macos")]
+                crate::exec::record::Records::new(root.join("records")),
+                gib,
+                &cfg.builder,
+                lane.runs.dir(),
+                &lane.logs,
+            )
+            .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));
@@ -4841,6 +4962,30 @@ mod tests {
     use hgl_ai_proto::build::StepSummary;
 
     use super::*;
+
+    #[test]
+    fn running_deadline_covers_both_attempts_and_the_margin() {
+        let recipe = crate::recipe::Recipe::parse(
+            r#"
+repo = "demo"
+[[step]]
+name = "check"
+run = "true"
+memcap_gb = 1
+time = "2m"
+"#,
+        )
+        .unwrap();
+        let plan = recipe
+            .plan(hgl_ai_proto::build::Platform::Linux, None)
+            .unwrap();
+        assert_eq!(running_budget(&plan), Duration::from_secs(19 * 60));
+        let now = hgl_ai_proto::parse_stamp("20261201T120000Z").unwrap();
+        assert_eq!(
+            running_until(&recipe, hgl_ai_proto::build::Platform::Linux, now),
+            "20261201T121900Z"
+        );
+    }
 
     /// r25 on #1851: every failure of a pass is kept, however long, and in any order; the
     /// record's reason is bounded and counts them.
@@ -5503,7 +5648,7 @@ mod tests {
         run.reason = Some(HOST_OOM.into());
         run.ended_at = Some("20261213T120000Z".into());
 
-        assert!(settle_failed_gate(true, &mut run));
+        assert!(settle_failed_gate(true, false, &mut run));
         assert_eq!(run.status, BuildStatus::NotRun);
         assert_eq!(run.reason.as_deref(), Some(HOST_OOM));
         let verdict = VerdictValue::of(&run).unwrap();
@@ -5517,8 +5662,9 @@ mod tests {
             step("failed", StepStatus::Fail, Some(1)),
             step("interrupted", StepStatus::Stopped, None),
         ]);
-        assert!(!settle_failed_gate(false, &mut run));
-        assert!(settle_failed_gate(true, &mut run));
+        assert!(!settle_failed_gate(false, false, &mut run));
+        assert!(!settle_failed_gate(true, true, &mut run));
+        assert!(settle_failed_gate(true, false, &mut run));
         assert_eq!(run.status, BuildStatus::Fail);
         assert!(run.ended_at.is_some());
     }
@@ -5618,6 +5764,43 @@ mod tests {
         let again = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
         assert_eq!(again.path, path, "kept for the change's next build");
         assert!(again.warm());
+    }
+
+    #[test]
+    fn a_profiled_lane_waits_for_all_legacy_runs_even_with_spare_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let outgoing = Live::new(&logs);
+        let held = outgoing.register("20261212-100000-aaaaaa", 1).unwrap();
+        let ex = crate::exec::local::Local::new(
+            dir.path().join("builder"),
+            Default::default(),
+            Default::default(),
+        );
+        let mut lane = Lane::new(
+            "lab1".into(),
+            hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
+            Arc::new(ex),
+            4,
+            logs,
+        );
+        let mut pool = driver::admission::Host::new(100, 4, false);
+        lane.step_pool = Some(pool.clone());
+        assert!(lane.step_pause().is_none());
+        lane.step_pool = None;
+        Arc::get_mut(&mut pool).unwrap().profiles = true;
+        lane.step_pool = Some(pool);
+        assert!(lane.outgoing().is_none());
+        assert!(lane.step_pause().unwrap().contains("outgoing PID"));
+        drop(held);
+        assert!(lane.step_pause().is_none());
+        lane.step_pool
+            .as_ref()
+            .unwrap()
+            .fence
+            .set("census failed".into())
+            .unwrap();
+        assert_eq!(lane.step_pause().as_deref(), Some("census failed"));
     }
 
     #[test]
