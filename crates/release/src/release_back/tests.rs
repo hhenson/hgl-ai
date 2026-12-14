@@ -1706,6 +1706,19 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
         .unwrap();
     bus.provision().await.unwrap();
 
+    // A failed post-transfer read must not strand the new lease.
+    let key = super::store::lease_key("post-transfer");
+    let lease = bus.lock_acquire(&key, "first").await.unwrap();
+    let failed = super::store::verified_transfer(lease, async {
+        Err(crate::Error::Bus(hgl_ai_bus::BusError::Nats(
+            "epoch unavailable".into(),
+        )))
+    })
+    .await;
+    assert!(matches!(failed, Err(crate::Error::Bus(_))));
+    let next = bus.lock_acquire(&key, "next").await.unwrap();
+    assert!(next.release().await.unwrap());
+
     let fork = GitFixture::new("live-fork");
     let public = GitFixture::new("live-public");
     let c0 = fork.commit_file("x.txt", "0\n", "cutover");
