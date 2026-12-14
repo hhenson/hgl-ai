@@ -84,20 +84,32 @@ impl Bus {
     /// purge marker included (0: no message at all): the revision [`Bus::state_replace`]
     /// asserts. Unlike [`Bus::state_get`], a deleted key keeps its revision.
     pub async fn state_last(&self, key: &str) -> Result<(Option<StateEntry>, u64)> {
+        let (entry, revision) = self.state_last_entry(key).await?;
+        Ok((entry.map(|e| state_entry(key, e)).transpose()?, revision))
+    }
+
+    /// Like [`Bus::state_last`], but malformed text can still be replaced
+    /// at exactly the revision read. Store errors remain fatal.
+    pub async fn state_last_bytes(&self, key: &str) -> Result<(Option<Vec<u8>>, u64)> {
+        let (entry, revision) = self.state_last_entry(key).await?;
+        if let Some(e) = &entry {
+            check_value_size(key, e.value.len())?;
+        }
+        Ok((entry.map(|e| e.value.to_vec()), revision))
+    }
+
+    async fn state_last_entry(&self, key: &str) -> Result<(Option<kv::Entry>, u64)> {
         check_state_key(key)?;
         let store = self.store(&self.state, KV_STATE).await?;
         let entry = store
             .entry(key)
             .await
             .map_err(|e| nats(&format!("reading {key}"), e))?;
-        match entry {
-            None => Ok((None, 0)),
-            Some(e) if e.operation == kv::Operation::Put => {
-                let rev = e.revision;
-                Ok((Some(state_entry(key, e)?), rev))
-            }
-            Some(e) => Ok((None, e.revision)),
-        }
+        let revision = entry.as_ref().map_or(0, |e| e.revision);
+        Ok((
+            entry.filter(|e| e.operation == kv::Operation::Put),
+            revision,
+        ))
     }
 
     /// Write `value` to `key` only if the newest message of the key is still `revision`

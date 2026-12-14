@@ -254,14 +254,16 @@ pub(crate) struct History {
     stream: String,
     through: u64,
     open: BTreeMap<(String, u64), LandAsk>,
+    #[cfg(all(test, feature = "integration-tests"))]
+    pub(crate) before_read: Option<futures::future::BoxFuture<'static, ()>>,
 }
 
-/// One refreshed view of the open asks. `first` is the stream's first retained
-/// sequence: an ask identity below it can only survive through a duplicate.
+/// One refreshed view of the open asks.
 pub(crate) struct Refreshed {
     pub stream: String,
-    pub first: u64,
     pub asks: Vec<LandAsk>,
+    /// False if the broker reported unread notes after the last page.
+    pub caught_up: bool,
 }
 
 impl History {
@@ -272,17 +274,31 @@ impl History {
             self.through = 0;
             self.stream = stream.clone();
         }
+        let mut caught_up = true;
         if last > self.through {
+            #[cfg(all(test, feature = "integration-tests"))]
+            if let Some(hook) = self.before_read.take() {
+                hook.await;
+            }
             // Commit only a complete read. A failed read must not apply a partial withdrawal.
             let mut open = self.open.clone();
-            read_into(bus, settings, &mut open, self.through + 1, last).await?;
+            let through = read_into(bus, settings, &mut open, self.through + 1, last).await?;
+            // Each page opens the stream by name. Even an empty page can
+            // come from a replacement stream with unrelated sequences.
+            let (current, tail) = bus.notes_tail().await?;
+            if current != stream {
+                return Err(Error::Invalid(
+                    "notes stream changed while reading Land asks".into(),
+                ));
+            }
             self.open = open;
-            self.through = last;
+            self.through = through;
+            caught_up = through >= tail;
         }
         Ok(Refreshed {
             stream,
-            first,
             asks: sorted(self.open.clone()),
+            caught_up,
         })
     }
 }
@@ -293,25 +309,21 @@ async fn read_into(
     open: &mut BTreeMap<(String, u64), LandAsk>,
     mut from: u64,
     through: u64,
-) -> Result<()> {
+) -> Result<u64> {
     let operator = Seat::new("operator").expect("valid operator seat");
     let subjects = vec![operator.subject(), Seat::broadcast().subject()];
     loop {
         let (page, last) = bus
             .read_subjects_page(subjects.clone(), from, PAGE, None)
             .await?;
-        apply(
-            open,
-            page.into_iter().take_while(|n| n.seq <= through),
-            &settings.controller,
-            &operator,
-        );
+        // The sampled tail bounds pagination. Keep controls that arrived
+        // beyond it in the same page and advance past them exactly once.
+        apply(open, page, &settings.controller, &operator);
         match last {
             Some(last) if last >= from && last < through => from = last + 1,
-            _ => break,
+            _ => return Ok(through.max(last.unwrap_or_default())),
         }
     }
-    Ok(())
 }
 
 fn current(ask: &LandAsk, pr: &forge::PullSource) -> bool {
@@ -342,16 +354,25 @@ pub async fn reconcile<F: Forge>(
 ) -> Result<Vec<LandAsk>> {
     let mut open = Vec::new();
     for ask in asks {
-        let forge = forge_for(&ask.repo).map_err(|e| *e)?;
-        let forge = forge::Guarded::new(&forge, Guard::new(Some(bus), None));
-        match forge.pull_source(&ask.repo, ask.pr).await {
-            Ok(pr) if current(&ask, &pr) => open.push(ask),
-            Ok(_) => {}
-            Err(e) if missing(&e) => {}
-            Err(e) => return Err(read_error(&ask, e)),
+        if confirm(bus, &ask, &mut forge_for).await? {
+            open.push(ask);
         }
     }
     Ok(open)
+}
+
+pub(crate) async fn confirm<F: Forge>(
+    bus: &Bus,
+    ask: &LandAsk,
+    forge_for: &mut impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
+) -> Result<bool> {
+    let forge = forge_for(&ask.repo).map_err(|e| *e)?;
+    let forge = forge::Guarded::new(&forge, Guard::new(Some(bus), None));
+    match forge.pull_source(&ask.repo, ask.pr).await {
+        Ok(pr) => Ok(current(ask, &pr)),
+        Err(e) if missing(&e) => Ok(false),
+        Err(e) => Err(read_error(ask, e)),
+    }
 }
 
 /// Reconcile one history snapshot at `now`; an active forge hold refuses the PR reads.
