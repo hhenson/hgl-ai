@@ -20,9 +20,9 @@ pub(super) enum Policy {
 }
 
 /// A proven chain from the head to a reviewed commit.
-pub(super) struct Chain {
+pub(crate) struct Chain {
     /// The first-parent commits from the head's parent to the reviewed commit, which is last.
-    pub(super) ancestors: Vec<String>,
+    pub(crate) ancestors: Vec<String>,
     /// The declared generated files (not documentation) the chain changed, which only a
     /// declaration lets it carry; empty when it would carry without one (hgl-ai#1750).
     pub(super) generated: BTreeSet<String>,
@@ -86,8 +86,17 @@ pub(super) async fn from_remote_declared_as(
     let scratch = fetch_commits_as(url, &wanted, auth)
         .await
         .map_err(|e| e.to_string())?;
-    let git = scratch.path();
+    in_history(scratch.path(), head, bases, verdicts, policy, generated).await
+}
 
+async fn in_history(
+    git: &Path,
+    head: &str,
+    bases: &[&str],
+    verdicts: &BTreeMap<&str, Verdict>,
+    policy: Policy,
+    generated: &[String],
+) -> Proof<Option<Chain>> {
     // ROLE-11 (HPH 2026-11-29, hgl-ai#231): a merge carries when what it merged is
     // reachable from `main`: a commit of `main`, or the head of a train car ahead once that
     // car has landed (the second parent of `main`'s merge of it).
@@ -96,6 +105,29 @@ pub(super) async fn from_remote_declared_as(
     let base_history = success(git, &rev_list).await?;
     let base_history: BTreeSet<_> = base_history.lines().collect();
     prove(git, head, bases, &base_history, verdicts, policy, generated).await
+}
+
+/// Run the same review walk in the checkout already held by Land.
+pub(crate) async fn review_in(
+    git: &Path,
+    head: &str,
+    main: &str,
+    verdicts: &BTreeMap<&str, Verdict>,
+    generated: &[String],
+) -> Proof<Option<Chain>> {
+    in_history(git, head, &[main], verdicts, Policy::Review, generated).await
+}
+
+impl Chain {
+    /// A declaration only matters when the walk needed one of its paths.
+    pub(crate) fn generated(
+        self,
+        declared: &[hgl_ai_build::recipe::Generated],
+    ) -> Option<super::generated::GeneratedCarry> {
+        (!self.generated.is_empty()).then(|| {
+            super::generated::GeneratedCarry::new(declared, self.ancestors, &self.generated)
+        })
+    }
 }
 
 /// Git proof for the specific head and main inspected by `land check`. A review

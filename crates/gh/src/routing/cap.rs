@@ -61,18 +61,20 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
     // ROLE-26: capacity frees only on an eligible clean review at the current head.
     let current;
     let f = if f.carry.as_ref().is_ok_and(Option::is_none)
+        && f.review_chain.as_ref().is_ok_and(Option::is_none)
         && f.same_patch.as_ref().is_ok_and(Option::is_none)
     {
         f
     } else {
         current = Facts {
             carry: Ok(None),
+            review_chain: Ok(None),
             same_patch: Ok(None),
             ..f.clone()
         };
         &current
     };
-    let lines = check::judge(f, shared);
+    let (lines, clean) = check::decision(f, shared);
     let head = f.head().unwrap_or_default();
     let reason = if let Some(why) = mutable_failure(f, &lines) {
         why
@@ -83,7 +85,7 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
         .any(|h| h.as_deref().is_none_or(|h| h.eq_ignore_ascii_case(head)))
     {
         "receipt not read"
-    } else if lines[1].status != Status::Holds {
+    } else if clean.is_none() {
         "no eligible clean review"
     } else if lines[5].status == Status::Fails {
         "conflict"
@@ -123,6 +125,7 @@ fn mutable_failure(f: &Facts, lines: &[check::Line]) -> Option<&'static str> {
         } else if lines[4].status == Status::Fails {
             "gate failed"
         } else if f.verdicts.is_err()
+            || f.comparison.is_err()
             || f.rest.predecessor.is_err()
             || matches!(
                 &f.rest.tier,

@@ -81,6 +81,7 @@ fn shared(repo: &str) -> Shared {
             Vec::new()
         },
         owner_question_labels: vec!["needs-owner".into()],
+        receipt: true,
         hosted: Hosted::default(),
         holds: Ok(Holds::default()),
         controller_hosts: Ok(vec!["hub".into()]),
@@ -122,6 +123,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
             labels: case.labels.clone(),
         }),
         main: Ok(case.main.clone()),
+        comparison: Ok(Vec::new()),
         changes: Ok(case
             .files
             .iter()
@@ -135,6 +137,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
+        review_chain: Ok(None),
         same_patch: Ok(None),
         bases_on_main: BTreeSet::new(),
         verdicts: Ok(if case.verdicts.is_empty() {
@@ -351,7 +354,7 @@ fn each_removed_prerequisite_is_named() {
             other: 0,
             bot_at_head: 1,
             bot_at_parent: 0,
-            bot_on_patch: 0,
+            bot_on_chain: 0,
         });
         refused(
             &f,
@@ -726,7 +729,7 @@ fn same_patch_is_review_only_and_needs_a_pass_on_the_tree_that_lands() {
             .record
             .contains("same patch (hgl-ai#1794 E)")
     );
-    f.threads.as_mut().unwrap().bot_on_patch = 1;
+    f.threads.as_mut().unwrap().bot_on_chain = 1;
     refused(&f, 4, Status::Fails, "bot thread along the chain");
     f.main = Ok(c.head.clone());
     refused(&f, 2, Status::Missing, "main moved");
@@ -1057,7 +1060,7 @@ fn review_threads_hold_the_head() {
             other: 1,
             bot_at_head: 0,
             bot_at_parent: 0,
-            bot_on_patch: 0,
+            bot_on_chain: 0,
         });
         let report = refused(&f, 4, Status::Fails, "another's unresolved thread");
         assert!(line(&report, 4).record.contains("1 from others"));
@@ -1189,7 +1192,7 @@ fn the_rest_of_the_gate() {
     };
     let crates_only = |f: &mut Facts| {
         slow(f);
-        f.changes = Ok(vec![ChangedPath {
+        f.comparison = Ok(vec![ChangedPath {
             path: "crates/gh/src/lib.rs".into(),
             previous_path: None,
             status: "modified".into(),
@@ -1198,7 +1201,7 @@ fn the_rest_of_the_gate() {
     assert_eq!(with(&crates_only, relaxed()).outcome, Outcome::Ready);
     let docs_too = |f: &mut Facts| {
         crates_only(f);
-        f.changes.as_mut().unwrap().push(ChangedPath {
+        f.comparison.as_mut().unwrap().push(ChangedPath {
             path: "docs/roles.md".into(),
             previous_path: None,
             status: "modified".into(),
@@ -1207,7 +1210,7 @@ fn the_rest_of_the_gate() {
     assert_eq!(status(&docs_too, relaxed()), Status::Missing);
     let unread = |f: &mut Facts| {
         slow(f);
-        f.changes = Err("unread".into());
+        f.comparison = Err("unread".into());
     };
     assert_eq!(status(&unread, relaxed()), Status::Missing);
 }
@@ -1357,7 +1360,7 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
         other: 1,
         bot_at_head: 0,
         bot_at_parent: 0,
-        bot_on_patch: 0,
+        bot_on_chain: 0,
     });
     assert!(counts(&f));
     let mut f = base.clone();
@@ -1371,6 +1374,9 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
     let mut required = shared.clone();
     required.hosted.advisory = false;
     assert!(crate::cap::counted(&f, &required).0);
+    let mut f = base.clone();
+    f.comparison = Err("unreadable".into());
+    assert!(counts(&f));
     base.verdicts = Err("unreadable".into());
     assert!(counts(&base));
 }
@@ -1477,8 +1483,17 @@ fn gate_and_land_agree_on_the_same_evidence() {
             (r.head == c.head).then_some(r)
         })
         .unwrap();
+    let docs = Regex::new("^docs/").unwrap();
+    let optional = Regex::new("^slow$").unwrap();
     for (scenario, ready) in [
         ("complete", true),
+        ("receipt disabled", true),
+        ("recorded bump", true),
+        ("required slow", false),
+        ("optional slow", true),
+        ("rename out of source", false),
+        ("299 docs", true),
+        ("300 docs", false),
         ("missing receipt", false),
         ("missing authors", false),
         ("author review", false),
@@ -1508,7 +1523,7 @@ fn gate_and_land_agree_on_the_same_evidence() {
         rules.required_checks.clear();
         rules.relax_required = vec!["ci".into()];
         let mut context = shared(&c.repo);
-        context.hosted = Hosted::of(&rules);
+
         let mut gate = gate::Facts {
             pr: gate::Pr {
                 mergeable: Some(true),
@@ -1519,6 +1534,7 @@ fn gate_and_land_agree_on_the_same_evidence() {
             predecessor: Some(None),
             parents: Some(Vec::new()),
             threads: Some(Default::default()),
+            comparison: Some(Vec::new()),
             pr_files: Some(Vec::new()),
             diff: Some(Ok(String::new())),
             closing_block: Some(None),
@@ -1526,6 +1542,82 @@ fn gate_and_land_agree_on_the_same_evidence() {
         };
         land.rest.tier = gate.tier.map(Ok);
         match scenario {
+            "receipt disabled" | "recorded bump" => {
+                rules.receipt = scenario != "receipt disabled";
+                if rules.receipt {
+                    gate.tier = Some(LandingTier::RecordedBump);
+                    land.rest.tier = gate.tier.map(Ok);
+                }
+                land.authors = Err("unread".into());
+                land.evidence.reviews.clear();
+            }
+            "required slow"
+            | "optional slow"
+            | "rename out of source"
+            | "299 docs"
+            | "300 docs" => {
+                let count = match scenario {
+                    "299 docs" => 299,
+                    "300 docs" => 300,
+                    _ => 1,
+                };
+                let mut files = (0..count)
+                    .map(|i| ChangedPath {
+                        path: format!("docs/{i}.md"),
+                        status: "added".into(),
+                        previous_path: None,
+                    })
+                    .collect::<Vec<_>>();
+                if scenario == "rename out of source" {
+                    files[0] = ChangedPath {
+                        path: "docs/logic.md".into(),
+                        previous_path: Some("src/logic.rs".into()),
+                        status: "renamed".into(),
+                    };
+                }
+                // Land can see all the files in Git even when the provider
+                // returns IncompleteComparison (covered by the GitHub adapter test).
+                land.changes = Ok(files.clone());
+                let compared = if count == crate::forge::github::COMPARE_FILE_LIMIT {
+                    Err(Error::IncompleteComparison("file limit".into()))
+                } else {
+                    Ok(files)
+                };
+                let paths = policy::comparison_paths(compared).unwrap();
+                gate.comparison = Some(paths.clone());
+                land.comparison = Ok(paths);
+                rules.hosted = HostedChecks::Required;
+                land.rest.checks = Ok(vec![check("ci", "completed", Some("success"))]);
+                if count > 1 {
+                    rules.verdicts_skip_paths = vec![docs.clone()];
+                    rules.verdicts_skipped = gate::every_path_matches(
+                        gate.comparison.as_ref().unwrap(),
+                        &rules.verdicts_skip_paths,
+                    );
+                    if rules.verdicts_skipped {
+                        rules.verdicts.clear();
+                    }
+                    land.verdicts = if gate::every_path_matches(
+                        land.comparison.as_ref().unwrap(),
+                        &rules.verdicts_skip_paths,
+                    ) {
+                        Ok(Verdicts::Skipped)
+                    } else {
+                        Ok(Verdicts::States(Vec::new()))
+                    };
+                } else {
+                    rules.relax_paths = vec![docs.clone()];
+                    rules.relax_optional = vec![optional.clone()];
+                    if scenario == "required slow" {
+                        rules.required_checks.push("slow".into());
+                    }
+                    land.rest
+                        .checks
+                        .as_mut()
+                        .unwrap()
+                        .push(check("slow", "queued", None));
+                }
+            }
             "missing receipt" => land.evidence.reviews.clear(),
             "missing authors" => land.authors = Err("unread".into()),
             "author review" => land.authors = Ok(vec![original.family]),
@@ -1599,6 +1691,8 @@ fn gate_and_land_agree_on_the_same_evidence() {
             }
             _ => {}
         }
+        context.receipt = rules.receipt;
+        context.hosted = Hosted::of(&rules);
         gate.main = land.main.clone().ok();
         gate.authors = Some(land.authors.clone());
         gate.same_patch = Some(land.same_patch.clone());
@@ -1630,6 +1724,15 @@ fn gate_and_land_agree_on_the_same_evidence() {
         let items = judge(&land, &context);
         let holds = items[..7].iter().all(|line| line.status == Status::Holds);
         assert_eq!(holds, ready, "{scenario}: {items:?}");
+        if scenario == "not run" {
+            assert!(matches!(&step, Step::Done(o) if !o.retry && o.kind() == gate::Kind::Blocked));
+            assert_eq!(items[4].status, Status::Fails);
+            let (counts, why) = crate::cap::counted(&land, &context);
+            assert!(counts && why.contains("gate failed"), "{why}");
+        }
+        if matches!(scenario, "receipt disabled" | "recorded bump") {
+            assert!(crate::cap::counted(&land, &context).0);
+        }
         if scenario == "unread checks" {
             assert_eq!(step, Step::NeedApproved(gate::Need::Checks));
             assert!(crate::cap::counted(&land, &context).0);

@@ -257,7 +257,7 @@ impl Candidates {
                     head: p.head,
                     seq,
                     earlier_clean,
-                    skip: facts.changes.is_ok_and(|paths| {
+                    skip: facts.comparison.is_ok_and(|paths| {
                         crate::gate::every_path_matches(&paths, &gather.rules.verdicts_skip_paths)
                     }),
                     predecessors: BTreeSet::new(),

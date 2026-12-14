@@ -1960,6 +1960,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     let mut s = settings();
     s.receipt_carry_url = path.to_str().unwrap().into();
+    s.clone_url.clone_from(&s.receipt_carry_url);
     let gate = s.gates.entry(repo.into()).or_default();
     gate.checks = vec!["lint".into()];
     gate.verdicts.clear();
@@ -2123,6 +2124,33 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         o.line
     );
 
+    let report = async |nodes: &[serde_json::Value]| {
+        let scripted = scripted_gate(nodes);
+        let forge = crate::forge::for_repo(&scripted, &s, repo).unwrap();
+        Box::pin(crate::land::check::check(
+            &forge,
+            &s,
+            &b,
+            repo,
+            7,
+            Some(&head),
+        ))
+        .await
+        .unwrap()
+    };
+    let checked = report(&[]).await;
+    assert_eq!(
+        checked.lines[1].status,
+        crate::land::check::Status::Holds,
+        "{}",
+        checked.text()
+    );
+    assert!(
+        checked.lines[1].record.contains(&reviewed),
+        "{}",
+        checked.text()
+    );
+
     let thread = |commit: &str, priority, resolved| {
         json!({
             "id":"PRRT_land_1","isResolved":resolved,"comments":{"nodes":[{
@@ -2140,7 +2168,15 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         (middle.as_str(), "P2", false, false),
         (main.as_str(), "P1", false, false),
     ] {
-        let o = run(&scripted_gate(&[thread(commit, priority, resolved)])).await;
+        let nodes = [thread(commit, priority, resolved)];
+        let o = run(&scripted_gate(&nodes)).await;
+        let checked = report(&nodes).await;
+        assert_eq!(
+            checked.lines[3].status == crate::land::check::Status::Fails,
+            blocks,
+            "{}",
+            checked.text()
+        );
         if blocks {
             assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
             assert!(!o.approved());
@@ -2159,6 +2195,13 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     send(&middle, Family::Claude, Verdict::Findings).await;
     send(&middle, Family::Gpt, Verdict::Clean).await;
+    let checked = report(&[]).await;
+    assert_eq!(
+        checked.lines[1].status,
+        crate::land::check::Status::Missing,
+        "{}",
+        checked.text()
+    );
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
 

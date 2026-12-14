@@ -906,6 +906,45 @@ async fn forgejo_generated_carry_and_proof_fetch_with_profile_header() {
             remote.seen().len() > before,
             "generated carry and proof must fetch over the Forgejo remote"
         );
+        let report = async || {
+            Box::pin(crate::land::check::check(
+                &forge,
+                &fx.s,
+                &r.b,
+                "demo",
+                9,
+                Some(&gen_head),
+            ))
+            .await
+            .unwrap()
+        };
+        let checked = report().await;
+        assert_eq!(
+            checked.lines[1].status,
+            crate::land::check::Status::Holds,
+            "{}",
+            checked.text()
+        );
+        assert!(
+            checked.lines[1].record.contains(&reviewed)
+                && checked.lines[1].record.contains("gen.txt"),
+            "{}",
+            checked.text()
+        );
+        run.tree = Some("a".repeat(40));
+        runs::run_put(&r.b, &run).await.unwrap();
+        let checked = report().await;
+        assert_eq!(
+            checked.lines[1].status,
+            crate::land::check::Status::Missing,
+            "{}",
+            checked.text()
+        );
+        assert!(
+            checked.lines[1].record.contains("tree that lands"),
+            "{}",
+            checked.text()
+        );
     })
     .await;
 

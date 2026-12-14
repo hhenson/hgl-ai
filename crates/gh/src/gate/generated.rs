@@ -24,6 +24,28 @@ pub(crate) struct GeneratedCarry {
     pub(crate) steps: Vec<String>,
 }
 
+pub(crate) fn paths(declared: &[Generated]) -> Vec<String> {
+    declared
+        .iter()
+        .flat_map(|g| g.paths.iter().cloned())
+        .collect()
+}
+
+/// Bind the step summaries to the landing tree of the exact pair being judged.
+pub(crate) async fn verify(
+    carry: &GeneratedCarry,
+    trees: &crate::builds::LandingTrees,
+    bus: Option<&Bus>,
+    repo: &str,
+    head: &str,
+    base: &str,
+    states: &[(String, VerdictState)],
+) -> Result<Proof> {
+    let landing = trees.of(head, base).await;
+    let seen = evidence(bus, repo, states).await?;
+    Ok(judge(carry, landing.as_deref(), &seen))
+}
+
 impl GeneratedCarry {
     pub(crate) fn new(
         declared: &[Generated],

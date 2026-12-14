@@ -7,6 +7,16 @@ use regex::Regex;
 
 use super::{CheckRun, GateFailure, GateRules, VerdictResult, VerdictState, carry};
 
+/// Incomplete comparisons establish neither a build skip nor a hosted relaxation.
+pub(crate) fn comparison_paths(
+    read: crate::Result<Vec<crate::forge::ChangedPath>>,
+) -> crate::Result<Vec<crate::forge::ChangedPath>> {
+    match read {
+        Err(crate::Error::IncompleteComparison(_)) => Ok(Vec::new()),
+        result => result,
+    }
+}
+
 /// Notes are bound to this PR, delta bases to actual main. The build reader
 /// verifies the exact pair (or a proven equivalent landing tree) before use.
 pub(crate) struct Snapshot<'a> {
@@ -18,6 +28,7 @@ pub(crate) struct Snapshot<'a> {
     pub required: &'a [String],
     pub states: Option<&'a [VerdictResult]>,
     pub skipped: bool,
+    pub comparison: &'a [crate::forge::ChangedPath],
     pub checks: Option<&'a [CheckRun]>,
 }
 
@@ -37,11 +48,7 @@ impl<'a> Snapshot<'a> {
         Builds::judge(self.required, self.states.unwrap_or_default())
     }
 
-    pub fn hosted<'b>(
-        &'b self,
-        rules: CheckRules<'b>,
-        paths: impl Iterator<Item = &'b str>,
-    ) -> Checks<'b> {
+    pub fn hosted<'b>(&'b self, rules: CheckRules<'b>) -> Checks<'b> {
         let mut result = Checks {
             advisory: rules.advisory && !self.skipped,
             unread: self.checks.is_none(),
@@ -62,10 +69,7 @@ impl<'a> Snapshot<'a> {
                 result.absent.push(name);
             }
         }
-        let mut paths = paths.peekable();
-        result.relaxed = !rules.relax_paths.is_empty()
-            && paths.peek().is_some()
-            && paths.all(|p| rules.relax_paths.iter().any(|r| r.is_match(p)))
+        result.relaxed = super::every_path_matches(self.comparison, rules.relax_paths)
             && rules
                 .relax_required
                 .iter()
@@ -75,7 +79,8 @@ impl<'a> Snapshot<'a> {
                 result.failed.push(&check.name);
             } else if check.passed() {
                 result.passed += 1;
-            } else if !result.relaxed
+            } else if rules.required.contains(&check.name)
+                || !result.relaxed
                 || !rules.relax_optional.iter().any(|r| r.is_match(&check.name))
             {
                 result.open.push(&check.name);
@@ -138,6 +143,11 @@ impl<'a> Reviews<'a> {
 
     pub fn at(&self, head: &str) -> Review {
         self.0.get(head).copied().unwrap_or_default()
+    }
+
+    pub fn can_carry(&self, head: &str) -> bool {
+        self.at(head).verdict().is_none()
+            && self.0.values().any(|r| r.verdict() == Some(Verdict::Clean))
     }
 
     pub fn verdicts(&self) -> BTreeMap<&'a str, Verdict> {
@@ -244,4 +254,12 @@ pub(crate) struct Checks<'a> {
 
 pub(crate) fn tiered(repo: &str, branch: &str) -> bool {
     repo.eq_ignore_ascii_case(crate::tier::LANDING_REPO) || branch.starts_with("release-bump/")
+}
+
+pub(crate) fn needs_receipt(
+    configured: bool,
+    tool_made: bool,
+    tier: Option<crate::tier::LandingTier>,
+) -> bool {
+    configured && !tool_made && tier != Some(crate::tier::LandingTier::RecordedBump)
 }

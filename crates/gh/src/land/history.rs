@@ -284,6 +284,11 @@ impl Projection {
     }
 }
 
+/// Scratch comparisons must stay below the same cap as the hosted reader.
+pub(crate) fn below_compare_limit(count: usize) -> bool {
+    count < crate::forge::github::COMPARE_FILE_LIMIT
+}
+
 /// GitHub cannot compare a scratch commit. Check both names of renames and
 /// require every path to match, as for a hosted comparison.
 pub(crate) async fn skips_paths(
@@ -311,7 +316,7 @@ pub(crate) async fn skips_paths(
     let paths = diff.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
     Ok(diff.status.success()
         && !diff.stdout.is_empty()
-        && paths.clone().count() < crate::forge::github::COMPARE_FILE_LIMIT
+        && below_compare_limit(paths.clone().count())
         && paths
             .into_iter()
             .all(|p| std::str::from_utf8(p).is_ok_and(|p| patterns.iter().any(|r| r.is_match(p)))))

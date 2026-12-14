@@ -138,12 +138,21 @@ pub(crate) async fn skip_local_verdicts_with_forge<F: Forge>(
     if patterns.is_empty() {
         return Ok(false);
     }
-    let files = match forge.compare_changes(repo, base, head).await {
-        Ok(files) => files,
-        Err(Error::IncompleteComparison(_)) => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    Ok(every_path_matches(&files, patterns))
+    Ok(every_path_matches(
+        &comparison(forge, repo, base, head).await?,
+        patterns,
+    ))
+}
+
+/// Path exceptions use the exact pair and the forge's completeness limit.
+/// A truncated or oversized response proves neither exception.
+pub(crate) async fn comparison<F: Forge>(
+    forge: &F,
+    repo: &str,
+    base: &str,
+    head: &str,
+) -> Result<Vec<forge::ChangedPath>> {
+    policy::comparison_paths(forge.compare_changes(repo, base, head).await)
 }
 
 /// Whether every changed path, and each rename's or copy's old one, matches a pattern;
@@ -208,6 +217,8 @@ pub struct Facts {
     /// The pull request's files since the merge base, and `main`'s.
     pub mine: Option<FileList>,
     pub theirs: Option<FileList>,
+    /// Exact main...head comparison for path exceptions, independent of PR hygiene.
+    pub comparison: Option<Vec<forge::ChangedPath>>,
     pub pr_files: Option<Vec<PrFile>>,
     /// The pull request's diff, or why it could not be read.
     pub diff: Option<std::result::Result<String, String>>,
@@ -253,6 +264,7 @@ pub enum Need {
     Verdicts,
     Checks,
     CompareFiles,
+    Comparison,
     PrFiles,
     Diff,
     UpdateFiles,
@@ -704,6 +716,7 @@ fn snapshot<'a>(f: &'a Facts, repo: &'a str, rules: &'a GateRules) -> policy::Sn
         required: &rules.verdicts,
         states: f.verdicts.as_deref(),
         skipped: rules.verdicts_skipped,
+        comparison: f.comparison.as_deref().unwrap_or_default(),
         checks: f.checks.as_deref(),
     }
 }
@@ -766,10 +779,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, line, false);
         }
     }
-    let hosted = evidence.hosted(
-        rules.into(),
-        f.pr_files.iter().flatten().map(|p| p.name.as_str()),
-    );
+    let hosted = evidence.hosted(rules.into());
     let threads = need!(f.threads, Need::Unresolved);
     let unresolved = threads.other + threads.bot_at(head);
     let mut behind = *need!(f.behind, Need::Behind);
@@ -816,8 +826,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
         }
     }
-    let needs_receipt =
-        rules.receipt && !opts.tool_made && f.tier != Some(LandingTier::RecordedBump);
+    let needs_receipt = policy::needs_receipt(rules.receipt, opts.tool_made, f.tier);
     if let Some(n) = need!(f.predecessor, Need::Predecessor) {
         return blocked(
             GateFailure::Stacked,
@@ -905,11 +914,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 r.receipt.reviewer, r.receipt.family
             )),
             Err((mut why, retry)) => {
-                let verdicts = evidence.reviews.verdicts();
-                if verdicts.get(head) != Some(&Verdict::Findings)
-                    && verdicts.values().any(|v| *v == Verdict::Clean)
-                    && let [parent, merged] = need!(f.parents, Need::Parents).as_slice()
-                {
+                let can_carry = evidence.reviews.can_carry(head);
+                if can_carry && let [parent, merged] = need!(f.parents, Need::Parents).as_slice() {
                     let mut parent_review = None;
                     if repo != RECEIPT_CARRY_REPO
                         && merged == main
@@ -965,11 +971,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 }
                 // hgl-ai#1750: a change in declared generated files alone carries when the
                 // step that checks them passed in a build of the tree that lands.
-                if carried.is_none()
-                    && !f.declared.is_empty()
-                    && verdicts.get(head) != Some(&Verdict::Findings)
-                    && verdicts.values().any(|v| *v == Verdict::Clean)
-                {
+                if carried.is_none() && !f.declared.is_empty() && can_carry {
                     match need!(f.generated_carry, Need::GeneratedCarry) {
                         Ok(Some(g)) => {
                             if let Some(commit) =
@@ -1045,8 +1047,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                     && rules.carry_same_patch
                     && !rules.verdicts.is_empty()
                     && f.verdict_base.as_deref().is_none_or(|base| base == main)
-                    && verdicts.get(head) != Some(&Verdict::Findings)
-                    && verdicts.values().any(|v| *v == Verdict::Clean)
+                    && can_carry
                     && matches!(f.parents.as_deref(), Some([_, _]))
                 {
                     match need!(f.same_patch, Need::SamePatch) {
@@ -1101,7 +1102,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 }
                 if carried.is_none() {
                     return blocked(
-                        if verdicts.get(head) == Some(&Verdict::Findings) {
+                        if evidence.at_head().verdict() == Some(Verdict::Findings) {
                             GateFailure::Findings
                         } else {
                             GateFailure::Review
@@ -1247,7 +1248,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             );
         }
         if rules.relax_configured() {
-            need!(f.pr_files, Need::PrFiles);
+            need!(f.comparison, Need::Comparison);
         }
         let open = &hosted.open;
         if !open.is_empty() {
@@ -2135,6 +2136,11 @@ async fn fill<F: Forge>(
                 && if let Some(url) = projected_url {
                     crate::land::history::skips_paths(url, base, &head, &rules.verdicts_skip_paths)
                         .await?
+                } else if base == main && !rules.verdicts_skip_paths.is_empty() {
+                    let paths = Box::pin(comparison(forge, repo, main, &head)).await?;
+                    let skip = every_path_matches(&paths, &rules.verdicts_skip_paths);
+                    f.comparison = Some(paths);
+                    skip
                 } else {
                     Box::pin(skip_local_verdicts_with_forge(
                         forge,
@@ -2187,6 +2193,9 @@ async fn fill<F: Forge>(
             };
             f.mine = Some(to_list(forge.compare_files(repo, main, &head).await)?);
             f.theirs = Some(to_list(forge.compare_files(repo, &head, main).await)?);
+        }
+        Need::Comparison => {
+            f.comparison = Some(Box::pin(comparison(forge, repo, main, &head)).await?);
         }
         Need::PrFiles => {
             f.pr_files = Some(forge.pr_files(repo, n).await?);
@@ -2339,11 +2348,7 @@ async fn fill<F: Forge>(
                 .main
                 .as_deref()
                 .ok_or_else(|| resp("receipt carry", "no main"))?;
-            let paths: Vec<String> = f
-                .declared
-                .iter()
-                .flat_map(|g| g.paths.iter().cloned())
-                .collect();
+            let paths = generated::paths(&f.declared);
             let url = if repo == RECEIPT_CARRY_REPO {
                 s.receipt_carry_url.clone()
             } else {
@@ -2361,12 +2366,7 @@ async fn fill<F: Forge>(
                         &paths,
                     )
                     .await
-                    .map(|chain| {
-                        // A chain that relies on no declared file carries, or not, by the other rules.
-                        chain.filter(|c| !c.generated.is_empty()).map(|c| {
-                            generated::GeneratedCarry::new(&f.declared, c.ancestors, &c.generated)
-                        })
-                    }),
+                    .map(|chain| chain.and_then(|c| c.generated(&f.declared))),
                     Err(e) => Err(e.to_string()),
                 };
             f.generated_carry = Some(chain);
@@ -2382,10 +2382,18 @@ async fn fill<F: Forge>(
                 forge.git_read_token(),
                 projected_url,
             );
-            let landing = trees.of(&head, base).await;
-            let seen =
-                generated::evidence(bus, repo, f.verdicts.as_deref().unwrap_or_default()).await?;
-            f.generated_proof = Some(generated::judge(g, landing.as_deref(), &seen));
+            f.generated_proof = Some(
+                Box::pin(generated::verify(
+                    g,
+                    &trees,
+                    bus,
+                    repo,
+                    &head,
+                    base,
+                    f.verdicts.as_deref().unwrap_or_default(),
+                ))
+                .await?,
+            );
         }
         Need::ClosingKeywords => {
             let (declared, block) = Box::pin(closing_block_for_pr(
@@ -3621,6 +3629,7 @@ mod tests {
             checks: Some(vec![]),
             mine: None,
             theirs: None,
+            comparison: Some(Vec::new()),
             pr_files: Some(pr_files(json("pr-files.json").as_array().unwrap())),
             diff: Some(Ok(fixture("pr.diff"))),
             update_files: None,
@@ -5562,11 +5571,12 @@ mod tests {
             ..r
         };
         f.pr.mergeable_state = "BLOCKED".into();
-        let inside = vec![PrFile {
-            name: "runtime/cpp/x.cpp".into(),
+        let inside = vec![forge::ChangedPath {
+            previous_path: None,
+            path: "runtime/cpp/x.cpp".into(),
             status: "modified".into(),
         }];
-        f.pr_files = Some(inside.clone());
+        f.comparison = Some(inside.clone());
         // Required and `relax_required` checks passed; the optional macOS and Windows runs
         // still going.
         let mut checks = compiler_green();
@@ -5624,15 +5634,16 @@ mod tests {
         );
         // A file outside, or no files at all (r1, major 3): no relaxation.
         f.checks = Some(checks.clone());
-        f.pr_files = Some(vec![PrFile {
-            name: "crates/hgl_types/src/lib.rs".into(),
+        f.comparison = Some(vec![forge::ChangedPath {
+            previous_path: None,
+            path: "crates/hgl_types/src/lib.rs".into(),
             status: "modified".into(),
         }]);
         wait(&f, "checks-not-done: test (macos-latest)");
-        f.pr_files = Some(vec![]);
+        f.comparison = Some(vec![]);
         wait(&f, "checks-not-done: test (macos-latest)");
         // Relaxed, but not `mergeable`: wait.
-        f.pr_files = Some(inside);
+        f.comparison = Some(inside);
         f.pr.mergeable = Some(false);
         wait(&f, "mergeable false");
     }
