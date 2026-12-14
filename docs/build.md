@@ -926,8 +926,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list
     asks for nothing. Each PR outside the queue gets a reason and an independent
-    check on current `main`. Pin a PR as `PR@HEAD` with `--ahead`. `--wait` checks
-    every 30 s up to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
+    check on current `main`. A single open draft also checks on `main`.
+    Pin a PR as `PR@HEAD` with `--ahead`. `--wait` includes queue refreshes and
+    time waiting for an eligible builder slot. It checks every 30 s up
+    to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
     not run, 3 building, blocked or missing.
     With `[github.gate.<repo>] ahead = false`, a single request asks on `main`
     and `--ahead` projects the supplied order up to the first conflict or invalid PR,
@@ -940,12 +942,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     free builder slots in that order, even for one clean PR or an unchanged
     queue (hgl-ai#2111). Queued deliveries count against capacity before the
     next heartbeat. Trains and clean queues share a lease per platform.
+    Ready and manual requests share the queue lease. Each closes prior
+    JetStream publish positions before scanning jobs and reserves a position
+    before its final lease check. A delayed send cannot cross the next scan.
+    When the PR head or main moves without changing the landing tree, Ready
+    can join a live manual build. It checks and reports each joined verdict
+    on the build's original head and base.
     Before the queue activates, a manual gate can still request a missing or
     lost build for the first clean PR on current `main`.
     The coordinator follows live queued and running jobs across builders.
     A changed base can reuse a job for the same PR, tree, verdict and recipe.
     Different PRs can share an exact head, base, platform and recipe. Lost or
-    expired jobs follow the ordinary gate's retry rules. Once the forge
+    expired jobs follow the ordinary gate's retry rules. An ordinary refusal
+    such as a missing tool ends automatic refill for that pair. Refill counts
+    attempts across restarts, including the three-ask limit on cache misses.
+    Once the forge
     confirms a PR landed or closed, the coordinator cancels its queued ahead
     jobs and asks builders to stop its running ones. Matching followers continue.
     A failure of the current projected tree goes to the Ready author and removes

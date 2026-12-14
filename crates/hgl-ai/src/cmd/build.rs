@@ -2149,6 +2149,7 @@ async fn gate(
         let mut lines = String::new();
         let mut states = Vec::new();
         let mut stopped = None;
+        let mut awaiting_refill = false;
         let rows = if let Some(pr) = pr.filter(|_| !s.gate_ahead(repo)) {
             let (head, main, states) =
                 hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
@@ -2165,6 +2166,7 @@ async fn gate(
                 .await
                 .map_err(super::gh::lift)?;
             stopped = report.stopped;
+            awaiting_refill = report.awaiting_refill;
             for message in report.messages {
                 lines.push_str(&message);
                 lines.push('\n');
@@ -2211,7 +2213,13 @@ async fn gate(
             states.extend(row);
         }
         if let Some(reason) = &stopped {
-            lines.push_str(&format!("blocked: {reason}\n"));
+            if !awaiting_refill {
+                lines.push_str("blocked: ");
+            }
+            lines.push_str(reason);
+            lines.push('\n');
+        } else if awaiting_refill {
+            lines.push_str("waiting for the coordinator to refill missing builds\n");
         }
         if lines != shown {
             print!("{lines}");
@@ -2220,6 +2228,7 @@ async fn gate(
         if let Some(code) = gate_result(
             &states,
             stopped.is_some(),
+            awaiting_refill,
             wait && Instant::now() < deadline,
         ) {
             if code == super::EXIT_NOT_READY && stopped.is_none() {
@@ -2238,6 +2247,7 @@ async fn gate(
 fn gate_result(
     states: &[hgl_ai_gh::gate::VerdictResult],
     blocked: bool,
+    awaiting_refill: bool,
     can_wait: bool,
 ) -> Option<i32> {
     use hgl_ai_gh::gate::VerdictState;
@@ -2247,9 +2257,10 @@ fn gate_result(
     {
         Some(EXIT_FAIL)
     } else if can_wait
-        && states
-            .iter()
-            .any(|(_, st)| matches!(st, VerdictState::Building(_)))
+        && (awaiting_refill
+            || states
+                .iter()
+                .any(|(_, st)| matches!(st, VerdictState::Building(_))))
     {
         None
     } else if blocked
@@ -3434,7 +3445,31 @@ mod tests {
     #[test]
     fn blocked_queue_waits_for_the_prefix_and_preserves_its_failure() {
         use hgl_ai_gh::gate::VerdictState::*;
-        let result = |state, blocked, wait| gate_result(&[("gate".into(), state)], blocked, wait);
+        let result =
+            |state, blocked, wait| gate_result(&[("gate".into(), state)], blocked, false, wait);
+        let missing = [("gate".into(), Missing(None))];
+        assert_eq!(gate_result(&[], true, true, true), None);
+        assert_eq!(
+            gate_result(&[], true, true, false),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(
+            gate_result(&[], true, false, true),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(gate_result(&missing, false, true, true), None);
+        assert_eq!(
+            gate_result(&missing, false, true, false),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(
+            gate_result(&missing, false, false, true),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(
+            gate_result(&[("gate".into(), NotRun("tool".into()))], false, true, true),
+            Some(EXIT_FAIL)
+        );
         assert_eq!(result(Building("A".into()), true, true), None);
         assert_eq!(
             result(Building("A".into()), true, false),

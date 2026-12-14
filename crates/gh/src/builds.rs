@@ -139,12 +139,36 @@ pub(crate) async fn requested_bases_on_hold(
 #[derive(Clone, Copy)]
 pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
+    Ready(&'a GateBuilds, &'a LandLock),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
     Ahead(&'a GateBuilds, &'a LandLock),
     /// Main-only request outside the active queue. Never take over an ahead job.
     Manual(&'a GateBuilds, &'a LandLock, &'a str),
     /// Read-only ahead poll. An unfinished dispatch needs the writer back.
     InspectAhead,
+    /// Read-only manual poll of the coordinator's dispatch pair. A bare
+    /// Missing can be refilled. A reason explains why no builder can take it.
+    RefillStatus(&'a GateBuilds),
+}
+
+impl<'a> Requests<'a> {
+    fn publisher(self) -> (Option<&'a GateBuilds>, Option<&'a LandLock>) {
+        match self {
+            Self::Landing(builds) => (builds, None),
+            Self::Ready(builds, lock)
+            | Self::Train(Some((builds, lock)))
+            | Self::Ahead(builds, lock)
+            | Self::Manual(builds, lock, _) => (Some(builds), Some(lock)),
+            Self::Train(None) | Self::InspectAhead | Self::RefillStatus(_) => (None, None),
+        }
+    }
+}
+
+/// The commit pair under which a joined job writes its verdict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct VerdictSource {
+    head: String,
+    base: String,
 }
 
 /// The gate builds one `gh land`, `gh merge-if-clean` or `build gate` has asked for. While
@@ -157,6 +181,8 @@ pub struct GateBuilds {
     /// Who asked, in the summaries.
     pub requester: String,
     asked: Arc<Mutex<BTreeMap<String, Asked>>>,
+    /// Each verdict in one Ready claim can join a different live job.
+    reused: Mutex<BTreeMap<String, VerdictSource>>,
     ahead: Option<Vec<String>>,
     /// Automatic projections share the last free slot across repositories.
     spare_only: bool,
@@ -212,6 +238,7 @@ impl GateBuilds {
             sender,
             requester: requester.into(),
             asked: Arc::default(),
+            reused: Mutex::default(),
             ahead: None,
             spare_only: false,
             at_ready: false,
@@ -232,6 +259,10 @@ impl GateBuilds {
         builds.ahead = Some(parts.to_vec());
         builds.spare_only = true;
         builds
+    }
+
+    fn supports_base(&self, builder: &BuilderRecord) -> bool {
+        self.ahead.as_ref().is_none_or(Vec::is_empty) || builder.projected_bases
     }
 
     /// The build asked for `w`'s exact head, `main` and recipe, if any.
@@ -274,12 +305,13 @@ impl GateBuilds {
         &self,
         bus: &Bus,
         w: &Want<'_>,
-        lock: Option<&LandLock>,
+        requests: Requests<'_>,
         builder: &BuilderRecord,
         id: &str,
         recovering: bool,
         at_ready: bool,
     ) -> Result<bool> {
+        let (_, lock) = requests.publisher();
         hgl_ai_proto::build::check_build_id(id)?;
         let msg_id = format!("train-build-{id}");
         if recovering
@@ -304,8 +336,7 @@ impl GateBuilds {
         }
         if recovering
             && self.ahead.is_some()
-            && (self.ahead.as_ref().is_some_and(|parts| !parts.is_empty())
-                && !builder.projected_bases
+            && (!self.supports_base(builder)
                 || self.spare_only
                     && Box::pin(spare_builders(bus, vec![builder.clone()], builder.platform))
                         .await?
@@ -323,8 +354,18 @@ impl GateBuilds {
                 Err(e) => return Err(store_err(e)),
             }
         }
-        confirm_dispatch(bus, lock).await?;
-        bus.send_with_id(&note, &msg_id).await?;
+        if matches!(requests, Requests::Ready(..) | Requests::Manual(..)) {
+            // Reserve *before* confirming. The next owner's pre-scan marker
+            // closes this position even if we stall inside the send. An
+            // unrelated note also conflicts, so try_verdict_for re-reads
+            // the intent and confirms the lease again on recovery.
+            let position = bus.reserve_note_position().await?;
+            confirm_dispatch(bus, lock).await?;
+            bus.send_with_id_after(&note, &msg_id, &position).await?;
+        } else {
+            confirm_dispatch(bus, lock).await?;
+            bus.send_with_id(&note, &msg_id).await?;
+        }
         Ok(true)
     }
 }
@@ -363,6 +404,13 @@ fn keeps_queue(builders: &[BuilderRecord], label: &str) -> bool {
             && b.power.awake()
             && (b.state == "draining" || (b.state == "active" && b.reachable))
     })
+}
+
+/// Could the coordinator publish here once the current work finishes?
+fn eligible_after_work(builder: &BuilderRecord) -> bool {
+    let mut idle = builder.clone();
+    idle.busy = 0;
+    idle.ready()
 }
 
 /// The trees that would land, read from the repository's remote once per (head, base)
@@ -1125,14 +1173,12 @@ async fn resolve(
     mut value: Option<VerdictValue>,
     capacity: Option<&LandLock>,
 ) -> Result<VerdictState> {
-    let (builds, lock) = match requests {
-        Requests::Landing(builds) => (builds, None),
-        Requests::Train(Some((builds, lock)))
-        | Requests::Ahead(builds, lock)
-        | Requests::Manual(builds, lock, _) => (Some(builds), Some(lock)),
-        Requests::Train(None) | Requests::InspectAhead => (None, None),
-    };
+    let (builds, lock) = requests.publisher();
     let train = matches!(requests, Requests::Train(_));
+    // A coordinator look has no previous command memory. An ordinary
+    // refusal is terminal for refill, including a race with dispatch.
+    let inspect = matches!(requests, Requests::InspectAhead | Requests::RefillStatus(_));
+    let refill = inspect || matches!(requests, Requests::Ahead(b, _) if b.spare_only);
     let entry = bus.state_get(pair).await?;
     let revision = entry.as_ref().map_or(0, |e| e.revision);
     let legacy;
@@ -1273,7 +1319,7 @@ async fn resolve(
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
                 reason if reason == store::ABANDONED || store::cancelled(reason) => {}
-                _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
+                _ if moved || train || refill || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
                 }
                 _ if builds.is_none() => {
@@ -1365,9 +1411,20 @@ async fn resolve(
                     && run
                         .as_ref()
                         .is_some_and(|s| s.status == BuildStatus::Queued);
-            if unsent && !moved && matches!(requests, Requests::InspectAhead) {
-                // Recover by the same ID even if the builder is still live.
-                // dispatch() checks whether the publish actually made it.
+            if unsent && !moved && inspect {
+                // A queued summary precedes publication. Recovery must send
+                // to this particular builder, even if another has room.
+                if let Requests::RefillStatus(plan) = requests {
+                    let builder = builders
+                        .iter()
+                        .find(|b| b.label == label)
+                        .expect("live builder");
+                    if !plan.supports_base(builder) || !eligible_after_work(builder) {
+                        return Ok(VerdictState::Missing(Some(format!(
+                            "{label} cannot accept the unpublished build {id}"
+                        ))));
+                    }
+                }
                 return Ok(VerdictState::Missing(None));
             }
             if unsent
@@ -1394,7 +1451,7 @@ async fn resolve(
                     revision = save_dispatch(bus, pair, &d, revision, lock).await?;
                 }
                 if !builds
-                    .dispatch(bus, &origin, lock, builder, id, true, at_ready)
+                    .dispatch(bus, &origin, requests, builder, id, true, at_ready)
                     .await?
                 {
                     return Ok(VerdictState::Missing(Some(format!(
@@ -1465,11 +1522,14 @@ async fn resolve(
         }
     } else if let Some(v) = value.filter(|v| v.word == VerdictWord::NotRun) {
         let reason = v.reason.as_deref().unwrap_or("no reason given");
-        if train {
+        if train || refill {
             return Ok(VerdictState::NotRun(reason.into()));
         }
     }
-    if attempts >= MAX_ASKS && (train || memory.is_some()) {
+    // A fresh coordinator shares the last dispatch's budget. In particular,
+    // alternating cache misses must not start a new budget on every look.
+    let count_attempts = train || refill || memory.is_some();
+    if attempts >= MAX_ASKS && count_attempts {
         if lock.is_some()
             && let Some(d) = &mut dispatch
         {
@@ -1481,17 +1541,23 @@ async fn resolve(
             lost.unwrap_or_default()
         )));
     }
-    let Some(builds) = builds else {
-        return Ok(VerdictState::Missing(lost));
+    let builds = match (builds, requests) {
+        (Some(b), _) | (None, Requests::RefillStatus(b)) => b,
+        _ => return Ok(VerdictState::Missing(lost)),
     };
     let platform = verdict_platform(w.name).expect("validated platform");
-    let live: Vec<_> = builders
+    let mut live: Vec<_> = builders
         .into_iter()
         .filter(|b| Some(b.label.as_str()) != avoid)
-        .filter(|b| builds.ahead.as_ref().is_none_or(|parts| parts.is_empty()) || b.projected_bases)
+        .filter(|b| builds.supports_base(b))
         .collect();
-    // A burst of requests lands between heartbeats (hgl-ai#1928).
-    let mut live = Box::pin(committed(bus, live, platform)).await?;
+    if matches!(requests, Requests::RefillStatus(_)) {
+        // Would any builder be eligible once its current work finishes?
+        live.retain(eligible_after_work);
+    } else {
+        // A burst of requests lands between heartbeats (hgl-ai#1928).
+        live = Box::pin(committed(bus, live, platform)).await?;
+    }
     if capacity.is_some() {
         live.retain(BuilderRecord::ready);
         if live.is_empty() {
@@ -1556,6 +1622,9 @@ async fn resolve(
             None => why,
         })));
     };
+    if matches!(requests, Requests::RefillStatus(_)) {
+        return Ok(VerdictState::Missing(None));
+    }
     if let Some(capacity) = capacity {
         capacity.confirm("ahead build slot").await?;
     }
@@ -1566,11 +1635,7 @@ async fn resolve(
         recipe: w.recipe,
         id,
         builder: builder.label.clone(),
-        asks: if !train && memory.is_none() {
-            1
-        } else {
-            attempts + 1
-        },
+        asks: if count_attempts { attempts + 1 } else { 1 },
         sdk_retried,
         why,
     };
@@ -1592,7 +1657,7 @@ async fn resolve(
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;
     builds
-        .dispatch(bus, w, lock, &builder, &a.id, false, builds.at_ready)
+        .dispatch(bus, w, requests, &builder, &a.id, false, builds.at_ready)
         .await?;
     d.sent = true;
     save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1645,42 +1710,70 @@ pub async fn gate<G: crate::exec::Gh>(
             "{repo} names no local build verdicts ([github.gate.{repo}] verdicts)"
         )));
     }
-    let p = crate::gate::fetch_pr(gh, s, repo, pr).await?;
-    if p.merged || p.state != "open" {
-        return Err(Error::Invalid(format!("{repo} #{pr} is not open")));
-    }
-    if let Some(head) = expect
-        && p.head != head
-    {
-        return Err(Error::Invalid(format!(
-            "{repo} #{pr} is at {}, not {}",
-            crate::short(&p.head),
-            crate::short(head)
-        )));
-    }
-    let main = crate::gate::main_head(gh, s, repo).await?;
-    let mut out = Vec::new();
-    if crate::gate::skip_local_verdicts(gh, s, repo, &main, &p.head, &rules.verdicts_skip_paths)
-        .await?
-    {
-        return Ok((p.head, main, out));
-    }
-    let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
-    for name in rules.verdicts {
-        let st = verdict_state_with(
-            Some(bus),
-            Requests::Landing(Some(builds)),
-            Some(&trees),
-            repo,
-            pr,
-            &name,
-            &p.head,
-            &main,
+    // Manual and Ready publishers share admission from reading the pins
+    // through delivery. A lost lease prevents an old intent from sending.
+    let lock = if builds.at_ready && s.gate_ahead(repo) {
+        Some(
+            LandLock::acquire_named(
+                bus,
+                &format!("lock.gate.ahead.{repo}"),
+                builds.sender.as_str(),
+                std::time::Duration::ZERO,
+            )
+            .await?,
         )
-        .await?;
-        out.push((name, st));
+    } else {
+        None
+    };
+    let result = async {
+        let p = crate::gate::fetch_pr(gh, s, repo, pr).await?;
+        if p.merged || p.state != "open" {
+            return Err(Error::Invalid(format!("{repo} #{pr} is not open")));
+        }
+        if let Some(head) = expect
+            && p.head != head
+        {
+            return Err(Error::Invalid(format!(
+                "{repo} #{pr} is at {}, not {}",
+                crate::short(&p.head),
+                crate::short(head)
+            )));
+        }
+        let main = crate::gate::main_head(gh, s, repo).await?;
+        let mut out = Vec::new();
+        if crate::gate::skip_local_verdicts(gh, s, repo, &main, &p.head, &rules.verdicts_skip_paths)
+            .await?
+        {
+            return Ok((p.head, main, out));
+        }
+        let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
+        if let Some(lock) = &lock {
+            let forge = crate::forge::for_repo(gh, s, repo)?;
+            let request = ahead::Replacement::new(bus, repo, builds, lock, rules.verdicts).await?;
+            let states = Box::pin(request.ready(&forge, &trees, pr, &p.head, &main)).await?;
+            return Ok((p.head, main, states));
+        }
+        for name in rules.verdicts {
+            let st = verdict_state_with(
+                Some(bus),
+                Requests::Landing(Some(builds)),
+                Some(&trees),
+                repo,
+                pr,
+                &name,
+                &p.head,
+                &main,
+            )
+            .await?;
+            out.push((name, st));
+        }
+        Ok((p.head, main, out))
     }
-    Ok((p.head, main, out))
+    .await;
+    if let Some(lock) = lock {
+        lock.release().await;
+    }
+    result
 }
 
 #[cfg(test)]
