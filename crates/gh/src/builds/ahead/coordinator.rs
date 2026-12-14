@@ -151,6 +151,7 @@ impl Coordinator {
             let main = forge.main_head(repo).await?;
             let list = self.candidates.read(forge, s, bus, repo, &main).await?;
             let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
+            let dispatched = entry.as_ref().map(|e| e.created_nanos);
             let record = entry
                 .map(|e| serde_json::from_str::<Record>(&e.value))
                 .transpose()
@@ -203,6 +204,7 @@ impl Coordinator {
             .await?;
             let mut round = Round {
                 revision,
+                dispatched: dispatched.filter(|_| record.coordinator),
                 forge,
                 s,
                 list: &list,
@@ -227,6 +229,7 @@ impl Coordinator {
 
 struct Round<'a, F> {
     revision: u64,
+    dispatched: Option<i128>,
     forge: &'a F,
     s: &'a Settings,
     list: &'a [Candidate],
@@ -308,13 +311,8 @@ impl Replacement<'_> {
         // H1 records its order before dispatch. Recover that order if the
         // lease expired before we could checkpoint the completed projection.
         let mut order = order::Order::new(&old.targets, &old.positions, round.interrupted);
-        order.recover(
-            &mut next.failed,
-            &old.targets,
-            round.queue_revision,
-            round.list,
-            &round.stream,
-        );
+        Box::pin(old.migrate_returns(self.bus, round, &mut next.failed)).await?;
+        order.recover(&mut next.failed, &old.targets, round.queue_revision);
         Box::pin(self.admit(round, &mut next, &mut order)).await?;
         let policy_changed = old.recipe != next.recipe
             || old.names != next.names
@@ -324,6 +322,7 @@ impl Replacement<'_> {
                 f.rejected = None;
             }
         }
+        let mut rejected = Vec::new();
         // Reproject the suffix after each eviction. A pending notice can
         // temporarily reinsert a failed member solely to recheck its tree.
         loop {
@@ -333,34 +332,20 @@ impl Replacement<'_> {
                 missing: BTreeMap::new(),
                 readmitting: false,
             };
-            // Recheck a previously rejected car before fetching Git. The
-            // prefix may have several such followers or a retained dispatch
-            // from before a landing. Only the live projection matters here.
-            if let Some(p) = old.rejected_follower(&next) {
-                let f = &next.failed[&p.pr];
-                let notices =
-                    Box::pin(self.inspect(p, None, None, &next.bases, &mut refill)).await?;
-                if !notices.is_empty()
-                    && notices.keys().all(|id| f.seen.contains(id))
-                    && (f.pending.is_empty()
-                        || round
-                            .list
-                            .iter()
-                            .find(|c| c.pr == p.pr)
-                            .expect("target from list")
-                            .author(self.bus, repo)
-                            .await?
-                            .is_none())
-                {
-                    next.targets.remove(old.targets.len());
-                    continue;
-                }
-                refill.missing.clear();
-            }
-            let changed = policy_changed || old.main != next.main || old.targets != next.targets;
+            // Inspect even a cached rejection in prefix order. Any earlier
+            // failure invalidates this tree and all other rejected followers.
+            let cached = if !drift && old.main == next.main {
+                old.rejected_follower(&next).cloned()
+            } else {
+                None
+            };
+            let changed = cached.is_none()
+                && (policy_changed || old.main != next.main || old.targets != next.targets);
             let mut report = if !changed {
+                let mut positions = old.positions.clone();
+                positions.extend(cached.iter().cloned());
                 Report {
-                    positions: old.positions.clone(),
+                    positions,
                     ..Report::default()
                 }
             } else {
@@ -369,7 +354,7 @@ impl Replacement<'_> {
             if report.pin_changed {
                 return Err(Error::Locked(report.stopped.unwrap_or_default()));
             }
-            if order.moved(&next.targets, &report) {
+            if cached.is_none() && order.moved(&next.targets, &report) {
                 continue;
             }
             let landing = changed
@@ -405,7 +390,10 @@ impl Replacement<'_> {
             record_bases(&mut next.bases, &report.positions);
             record_bases(&mut next.bases, &next.live_positions);
             let mut evict = None;
-            for target in &next.targets {
+            let limit = cached
+                .as_ref()
+                .map_or(next.targets.len(), |_| old.targets.len() + 1);
+            for target in &next.targets[..limit] {
                 let pr = target.pr;
                 let c = round
                     .list
@@ -436,7 +424,11 @@ impl Replacement<'_> {
                 let new_failure = notices
                     .keys()
                     .any(|id| prior.is_none_or(|f| f.readmitted || !f.seen.contains(id)));
-                if !new_failure && prior.is_some_and(|f| f.pending.is_empty()) {
+                if !new_failure
+                    && excluded
+                    && (prior.is_some_and(|f| f.pending.is_empty())
+                        || c.author(self.bus, repo).await?.is_none())
+                {
                     evict = Some(pr);
                     break;
                 }
@@ -494,7 +486,20 @@ impl Replacement<'_> {
                 if let Some(f) = next.failed.get_mut(&pr) {
                     f.rejected = report.positions.iter().find(|p| p.pr == pr).cloned();
                 }
-                next.targets.retain(|t| t.pr != pr);
+                if cached.as_ref().is_some_and(|p| p.pr == pr) {
+                    rejected.push(next.targets.remove(old.targets.len()));
+                } else {
+                    next.targets.retain(|t| t.pr != pr);
+                    if old.targets.iter().any(|t| t.pr == pr) {
+                        next.targets.append(&mut rejected);
+                    }
+                }
+                continue;
+            }
+            if let Some(p) = cached {
+                // A cleared rejection needs a full projection of the suffix
+                // before any dispatch or checkpoint.
+                next.failed.get_mut(&p.pr).expect("cached failure").rejected = None;
                 continue;
             }
             // Each coordinator look samples capacity even without a new

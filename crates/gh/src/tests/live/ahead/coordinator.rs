@@ -851,9 +851,9 @@ async fn identical_dispatch_pins_still_checkpoint_a_return_before_the_next_join(
     let two = t.snapshot().await;
     let revision = two["queue_revision"].as_u64().unwrap();
     // H1 has both pins, the coordinator stopped at the ejection write.
-    let (_, _, through) = bus.notes_window().await.unwrap();
+    let (stream, _, through) = bus.notes_window().await.unwrap();
     checkpoint["failed"]["9"] = json!({
-        "ejected_at":revision, "through":through, "head":t.c,
+        "ejected_at":revision, "through":through, "stream":stream, "head":t.c,
         "seen":["failed"], "pending":{"failed":{"tree":two["positions"][1]["tree"]}}
     });
     bus.state_put("coord.ahead.demo", &checkpoint.to_string())
@@ -887,10 +887,70 @@ async fn identical_dispatch_pins_still_checkpoint_a_return_before_the_next_join(
     bus.state_put("coord.ahead.demo", &three.to_string())
         .await
         .unwrap();
+    // A duplicate receipt must not erase proof of the earlier return.
+    t.review(9, &t.c, Verdict::Clean).await;
     t.reconcile(&mut Coordinator::default(), false)
         .await
         .unwrap();
     assert_eq!(t.snapshot().await["targets"], three["targets"]);
+    // An identical legacy pin can instead be the interrupted ejection.
+    // A receipt after the checkpoint cannot prove a completed return.
+    three["failed"]["9"]["through"] = json!(bus.notes_window().await.unwrap().2);
+    bus.verdict_del(&hgl_ai_proto::build::verdict_key(
+        "demo",
+        9,
+        t.r.name,
+        &t.c,
+        &t.main,
+        t.r.rev().await,
+    ))
+    .await
+    .unwrap();
+    bus.state_put("coord.ahead.demo", &three.to_string())
+        .await
+        .unwrap();
+    t.review(9, &t.c, Verdict::Clean).await;
+    let held = t.queue_forge(false);
+    held.api.set(|r| r.set_labels(8, &["hold"]));
+    t.look(&mut Coordinator::default(), &held).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], json!([three["targets"][2]]));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_prefix_failure_invalidates_a_cached_rejection_before_the_next_join() {
+    let t = Rig::start(false).await;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let old = t.snapshot().await;
+    let jobs = t.jobs().await;
+    t.finish(&jobs[1], &old["positions"][1]["tree"], BuildStatus::Fail)
+        .await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let alone = git(&t.r.seed, &["merge-tree", "--write-tree", &t.main, &t.b]);
+    t.pass(8, t.r.name, &t.b, &t.main, &alone).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let rejected = t.snapshot().await;
+    assert_eq!(rejected["targets"], json!([old["targets"][0]]));
+    assert_eq!(
+        rejected["failed"]["8"]["rejected"]["tree"],
+        old["positions"][1]["tree"]
+    );
+    t.finish(&jobs[0], &old["positions"][0]["tree"], BuildStatus::Fail)
+        .await;
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let after = t.snapshot().await;
+    assert_eq!(
+        after["targets"],
+        json!([old["targets"][1], {"pr":9,"expected":t.c}])
+    );
+    assert_eq!(after["positions"][0]["tree"], alone);
     t.r.stop().await;
 }
 

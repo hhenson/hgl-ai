@@ -29,6 +29,8 @@ pub(crate) struct Candidate {
     pub pr: u64,
     pub head: String,
     pub seq: u64,
+    /// A duplicate receipt after upgrade must not hide a legacy return.
+    pub earlier_clean: Vec<u64>,
     pub skip: bool,
     pub predecessors: BTreeSet<String>,
     author: Option<Seat>,
@@ -220,6 +222,22 @@ impl Candidates {
                 Box::pin(gather.facts(pr, Some(p.head.clone()), Ok(pull), FactsScope::Ahead))
                     .await?;
             if let Some(seq) = ahead_sequence(&facts, &shared) {
+                let reviews = &facts.evidence.reviews;
+                let selected = reviews
+                    .iter()
+                    .find(|r| r.seq == seq)
+                    .expect("selected receipt");
+                let earlier_clean = reviews
+                    .iter()
+                    .filter(|r| {
+                        r.seq < seq
+                            && r.clean
+                            && r.head == selected.head
+                            && r.family == selected.family
+                            && r.review_base == selected.review_base
+                    })
+                    .map(|r| r.seq)
+                    .collect();
                 let author = self
                     .notes
                     .iter()
@@ -238,6 +256,7 @@ impl Candidates {
                     branch: facts.pull.expect("read pull").branch,
                     head: p.head,
                     seq,
+                    earlier_clean,
                     skip: facts.changes.is_ok_and(|paths| {
                         crate::gate::every_path_matches(&paths, &gather.rules.verdicts_skip_paths)
                     }),
