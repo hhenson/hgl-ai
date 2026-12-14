@@ -730,8 +730,7 @@ pub struct Settings {
     /// Started as the incoming builder of a handover (its service manager's): wait for the
     /// outgoing process to give up a label's host lock instead of refusing to start.
     pub wait_for_outgoing: bool,
-    /// How long running builds may take after a handover is requested; `None`: the longest
-    /// step `time` of the recipes the lanes serve ([`handover_timeout`]).
+    /// By default allow both attempts of the longest step ([`handover_timeout`]).
     pub handover_timeout: Option<Duration>,
 }
 
@@ -969,12 +968,13 @@ enum Handing {
     Until(tokio::time::Instant),
 }
 
-/// The default handover deadline: the longest step `time` of the active recipes, for the
+/// The default handover deadline covers both attempts of the longest step for the
 /// platforms the lanes build (a recipe's default where a step names none); the recipe
 /// default when no recipe can be read.
 pub async fn handover_timeout(bus: &Bus, platforms: &[hgl_ai_proto::build::Platform]) -> Duration {
-    let fallback =
-        hgl_ai_config::parse_duration(crate::recipe::DEFAULT_TIME).expect("a valid default");
+    let fallback = hgl_ai_config::parse_duration(crate::recipe::DEFAULT_TIME)
+        .expect("a valid default")
+        .saturating_mul(2);
     let keys = match bus.build_keys("recipe.").await {
         Ok(k) => k,
         Err(e) => {
@@ -990,11 +990,23 @@ pub async fn handover_timeout(bus: &Bus, platforms: &[hgl_ai_proto::build::Platf
         };
         for p in platforms {
             for step in stored.recipe.plan(*p, None).unwrap_or_default() {
-                longest = longest.max(Some(step.time_limit()));
+                longest = longest.max(Some(step.budget()));
             }
         }
     }
     longest.unwrap_or(fallback)
+}
+
+fn running_until(
+    recipe: &crate::recipe::Recipe,
+    platform: hgl_ai_proto::build::Platform,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let limit = recipe
+        .plan(platform, None)
+        .map(|steps| running_budget(&steps))
+        .unwrap_or(RUNNING_MARGIN);
+    hgl_ai_proto::utc_stamp(now + chrono::Duration::from_std(limit).unwrap_or_default())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -3131,16 +3143,9 @@ async fn execute_job(
         if job.verdict.is_some() && budget.holds(lane.await_wake(bus, cancel)).await {
             let mut s = s0.clone();
             s.base_sha = ws.base_sha.clone();
-            // Bounded: every step's time limit and a margin. A builder not done by then
+            // Bounded: every step's two attempts and a margin. A builder not done by then
             // is presumed gone, and the gate asks another (BUILD-15).
-            let limit: Duration = stored
-                .recipe
-                .plan(lane.exec.platform(), None)
-                .map(|steps| running_budget(&steps))
-                .unwrap_or(RUNNING_MARGIN);
-            let until = hgl_ai_proto::utc_stamp(
-                chrono::Utc::now() + chrono::Duration::from_std(limit).unwrap_or_default(),
-            );
+            let until = running_until(&stored.recipe, lane.exec.platform(), chrono::Utc::now());
             // Under the stop budget, as the job's other writes.
             match budget
                 .run(store::verdict_put_claimed(bus, job, &s, Some(until), seq))
@@ -4883,22 +4888,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn running_verdict_includes_step_limits_and_one_margin() {
+    fn running_deadline_covers_both_attempts_and_the_margin() {
         let recipe = crate::recipe::Recipe::parse(
             r#"
 repo = "demo"
 [[step]]
 name = "check"
 run = "true"
-time = "2m"
 memcap_gb = 1
+time = "2m"
 "#,
         )
         .unwrap();
         let plan = recipe
             .plan(hgl_ai_proto::build::Platform::Linux, None)
             .unwrap();
-        assert_eq!(running_budget(&plan), Duration::from_secs(17 * 60));
+        assert_eq!(running_budget(&plan), Duration::from_secs(19 * 60));
+        let now = hgl_ai_proto::parse_stamp("20261201T120000Z").unwrap();
+        assert_eq!(
+            running_until(&recipe, hgl_ai_proto::build::Platform::Linux, now),
+            "20261201T121900Z"
+        );
     }
 
     /// r25 on #1851: every failure of a pass is kept, however long, and in any order; the

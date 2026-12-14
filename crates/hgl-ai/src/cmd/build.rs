@@ -74,6 +74,9 @@ enum Cmd {
         /// Only failed and not-run builds.
         #[arg(long)]
         failed: bool,
+        /// Show seven-day flake rates for each repository, platform and step.
+        #[arg(long, conflicts_with_all = ["failed", "limit"])]
+        flaky: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -87,7 +90,7 @@ enum Cmd {
     /// or of a report the summary names (`artifacts/<step>/<file>`).
     Log {
         id: String,
-        /// A step, or a report's path in the run's directory as the summary gives it.
+        /// A step (STEP@first before a retry), or a report path from the summary.
         step: Option<String>,
         /// A byte range of the log, START-END, as the summary gives it.
         #[arg(long, value_name = "START-END")]
@@ -373,8 +376,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::List {
             repo,
             failed,
+            flaky,
             limit,
-        } => list(ctx, repo, failed, limit).await,
+        } => {
+            if flaky {
+                list_flakes(ctx, repo.as_deref()).await
+            } else {
+                list(ctx, repo, failed, limit).await
+            }
+        }
         Cmd::Watch { after } => {
             if let Some(id) = &after {
                 check_build_id(id)?;
@@ -2455,6 +2465,38 @@ pub(super) fn queue_line(depth: &std::collections::BTreeMap<Platform, u32>) -> S
         .map(|(p, n)| format!("{p} {n}"))
         .collect::<Vec<_>>();
     format!("Queued builds by platform  {}", counts.join(", "))
+}
+
+async fn list_flakes(ctx: &Ctx, repo: Option<&str>) -> anyhow::Result<i32> {
+    use hgl_ai_build::flakes::{Window, rates};
+    let (_, bus) = connect(ctx).await?;
+    let rows = rates(&bus, repo, Window::LastWeek(chrono::Utc::now())).await?;
+    if !ctx.json {
+        println!("repository platform step flakes/runs rate (7 days)");
+    }
+    for rate in rows {
+        if ctx.json {
+            let mut row = serde_json::to_value(&rate)?;
+            row["percent"] = serde_json::json!(rate.percent());
+            println!("{row}");
+        } else {
+            println!(
+                "{} {} {} {}/{} {:.2}%{}",
+                rate.repo,
+                rate.platform,
+                rate.step,
+                rate.flakes,
+                rate.runs,
+                rate.percent(),
+                if rate.move_to_integration {
+                    " move to the integration tier"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    Ok(EXIT_OK)
 }
 
 async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> anyhow::Result<i32> {

@@ -579,6 +579,29 @@ fn a_verdict_job_a_full_job_or_a_record_of_every_step_is_a_gate() {
 }
 
 #[test]
+fn a_quiet_day_still_names_flaky_steps() {
+    let mut report = day::report(at(0).date_naive(), "UTC", &[], vec![]);
+    report.flaky_steps.push(hgl_ai_build::flakes::Rate {
+        repo: "demo".into(),
+        platform: hgl_ai_proto::build::Platform::Linux,
+        step: "unit".into(),
+        flakes: 2,
+        runs: 20,
+        move_to_integration: true,
+    });
+    assert!(
+        report
+            .render()
+            .contains("demo linux `unit` 2/20 (10.00%) — move to the integration tier")
+    );
+    report.flake_notice = Some("Step flake rates unavailable.");
+    let rendered = report.render();
+    assert!(rendered.contains("Merged pull requests"));
+    assert!(rendered.contains("Step flake rates unavailable."));
+    assert!(!rendered.contains("move to the integration tier"));
+}
+
+#[test]
 fn the_day_table_groups_by_size_and_names_the_slowest() {
     let timeline = |pr, lines, merged: u32| {
         let pull = Pull {

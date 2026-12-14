@@ -104,7 +104,8 @@ pub(crate) const SDK_BUILD: std::time::Duration = std::time::Duration::from_secs
 pub(crate) const SDK_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
 
 pub(crate) fn plan_budget(plan: &[&crate::Step]) -> std::time::Duration {
-    let mut limit = plan.iter().map(|s| s.time_limit()).sum();
+    // Both attempts of every step (a failed step is retried once).
+    let mut limit = plan.iter().map(|s| s.budget()).sum();
     if plan.iter().any(|s| needs_hgraph(s)) {
         limit += SDK_WAIT + SDK_BUILD;
     }
@@ -776,6 +777,7 @@ fn drive_at_width<const WIDTH: usize>(
         selected_sdk,
         exec,
         ws,
+        tree: s.tree.clone(),
         build_stop: cancel,
         recipe,
         opts,

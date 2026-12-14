@@ -85,8 +85,12 @@ fn checkout_ssh(state: &Path, args: &[String]) -> i32 {
         assert!(args.iter().any(|a| a == "ControlPath=none"), "{args:?}");
         let no_ack = state.join("no-ack");
         if no_ack.exists() {
+            let event = std::fs::read_to_string(&no_ack).unwrap();
             std::fs::remove_file(no_ack).unwrap();
             std::fs::write(state.join("no-ack-pid"), std::process::id().to_string()).unwrap();
+            if !event.is_empty() {
+                std::net::TcpStream::connect(event).unwrap();
+            }
             loop {
                 std::thread::park();
             }

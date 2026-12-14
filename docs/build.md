@@ -382,6 +382,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   its change kept on that builder, `cold` when it started from scratch; the text says
   which (hgl-ai#1065, hgl-ai#1066).
   Shared summaries omit host-local log paths; local status files retain them.
+  A failed step gets one retry before dependency and fail-fast decisions, on
+  the same builder in the same checkout under the same caps. Time or memory
+  limits, stops and unavailable steps get no retry. Before a gate retry,
+  the worker checks the index and tracked files against the recorded tree,
+  using a fresh Git index for the files. If verification fails, the first
+  failure stands. The check shares the retry's time limit. Steps can run
+  concurrently in the writable checkout. Unchanged artifacts from the first
+  attempt stay with that attempt. A recovered step passes as `flaky`. The verdict names
+  up to two flaky and two other retried steps and counts the rest. The summary
+  keeps the failure in `first_attempt`, combines resource use and counts
+  diagnostics and tests from the final attempt. Read the earlier log with
+  `hgl-ai build log ID STEP@first` and the final one with `STEP`.
   A local run compares the checkout's `origin` repository with the repository the
   build is for and the one its recipe names. A checkout of another repository is
   `not-run` before any step, naming both, so a missing manifest is not recorded as
@@ -737,6 +749,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   run, rewritten as steps finish, and the newest 1000 runs; `hgl-ai build list [--repo R]
   [--failed]`.
 
+  `hgl-ai build list --flaky [--repo R] [--json]` reports flaky passes over
+  completed step runs by repository, platform and step for the last seven
+  days. A passed or failed step counts once, excluding reused builds.
+  Before trimming, the hub retains those outcomes by build ID in nine days
+  of rotating hourly slots (`HGL_STATE/build.flakes.*`), split across keys
+  as they fill. The daily landing table uses seven local dates through the
+  reported day. It flags incomplete or unavailable data and omits recommendations
+  in that case. It recommends moving a step to the integration tier above 5%
+  with at least 20 runs.
+
+  Upgrade all recipe readers, including builders, landers and clients, before
+  activating a recipe with `flakes`. Older readers reject the unknown field.
+  Override either default in the active recipe with the top-level setting
+  `flakes = { percent = 5, min_runs = 20 }`.
+
 - **BUILD-15 — Gate builds.** Where `[github.gate.<repo>] verdicts` names local build
   verdicts, `gh land`, `gh merge-if-clean` and `gh train` ask for each one that has no `pass` or
   `fail` for the pull request's head on the current `main` under the current recipe: a
@@ -772,8 +799,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     revision. It merges the head onto `base`, runs the current recipe with its path
     filters, and records the commit it merged onto (`base_sha` in the summary). A job
     with a final verdict for the exact pair and recipe skips checkout and all steps.
-    The first failed step ends the gate with `fail`. The driver interrupts
-    active siblings and reports unstarted selected steps as `skipped: earlier failure`.
+    The first step still failing after its one retry ends the gate with `fail`. The
+    driver interrupts active siblings and reports unstarted selected steps as
+    `skipped: earlier failure`.
     This applies even to older gate requests carrying `keep_going`.
   - A full verdict (hgl-ai#1073): a gate job with `full` runs every step of the recipe
     for its platform, none left out by path. It writes its verdict in the full key

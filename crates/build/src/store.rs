@@ -1215,19 +1215,28 @@ pub async fn verdict_write_denial(bus: &Bus, host: &str) -> Result<Option<String
 pub async fn trim(bus: &Bus, keep: usize) -> Result<usize, StoreError> {
     let keys = bus.build_keys("run.").await?;
     let n = keys.len().saturating_sub(keep);
-    let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+    let now = chrono::Utc::now().timestamp();
+    let cutoff = now - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
     let mut removed = 0;
     for key in &keys[..n] {
         let Some(e) = bus.build_get(key).await? else {
             continue;
         };
-        if let Ok(s) = serde_json::from_slice::<Summary>(&e.value)
-            && (crate::orphan::active(s.status)
+        if let Ok(s) = serde_json::from_slice::<Summary>(&e.value) {
+            if crate::orphan::active(s.status)
                 || e.created > cutoff
-                    && (s.status == BuildStatus::Queued || recorded_refusal(&s).is_some()))
-        {
-            // Keep active runs for their owner and refusals while a delivery can still arrive.
-            continue;
+                    && (s.status == BuildStatus::Queued || recorded_refusal(&s).is_some())
+            {
+                // Keep active runs for their owner and refusals while a delivery can still arrive.
+                continue;
+            }
+            if run_key(&s.id) == *key
+                && let Err(error) = crate::flakes::archive(bus, &s, now).await
+            {
+                // Keep the original for the next trim. Metrics must not delay a verdict.
+                tracing::warn!(%error, "deferring build trim for step rates");
+                continue;
+            }
         }
         match bus.build_del_revision(key, e.revision).await {
             Ok(()) => removed += 1,

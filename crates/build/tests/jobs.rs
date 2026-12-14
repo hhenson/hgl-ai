@@ -1358,6 +1358,146 @@ async fn verdict(r: &Rig, head: &str, main: &str) -> (String, Option<String>) {
     (key, v)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gate_cannot_retry_on_inputs_repaired_by_the_failed_step() {
+    let Some(r) = Rig::start().await else { return };
+    store::recipe_put(
+        &r.bus,
+        r#"
+repo = "demo"
+[[step]]
+name = "unit"
+run = 'if grep -q fixed f.txt; then exit 0; fi; git update-index --assume-unchanged f.txt && echo fixed > f.txt; exit 1'
+memcap_gb = 1
+"#,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut job = gate_job(
+        &r,
+        &hgl_ai_proto::build::new_build_id(),
+        &r.heads[1],
+        mine(),
+    );
+    job.keep_going = false;
+    send_pr(&r, &job).await;
+    let s = r.receipt(&job.id).await;
+    assert_eq!(s.status, BuildStatus::Fail, "{s:?}");
+    assert!(s.steps[0].first_attempt.is_none());
+    assert!(
+        s.steps[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("tracked inputs")
+    );
+    let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert!(v.unwrap().contains(" fail "));
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flaky_gate_pass_survives_run_trim_and_replay() {
+    use hgl_ai_build::flakes::{Window, rates};
+    use hgl_ai_proto::build::StepStatus;
+
+    let Some(r) = Rig::start().await else { return };
+    store::recipe_put(
+        &r.bus,
+        r#"
+repo = "demo"
+flakes = { percent = 50, min_runs = 1 }
+[[step]]
+name = "unit"
+run = '''
+if test -e marker; then
+    echo recovered
+    echo '<testsuite><testcase name="ok"/></testsuite>' > fresh.xml
+else
+    touch marker
+    echo first
+    for n in $(seq 1 101); do
+        echo '<testsuite><testcase name="broken"><failure/></testcase></testsuite>' > "stale$n.xml"
+    done
+    exit 1
+fi
+'''
+parser = "junit"
+artifacts = ["*.xml"]
+memcap_gb = 1
+[[step]]
+name = "next"
+run = "test -e marker"
+needs = ["step:unit"]
+memcap_gb = 1
+"#,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut job = gate_job(
+        &r,
+        &hgl_ai_proto::build::new_build_id(),
+        &r.heads[1],
+        mine(),
+    );
+    job.keep_going = false;
+    send_pr(&r, &job).await;
+    let s = r.receipt(&job.id).await;
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    assert!(s.steps[0].flaky);
+    assert_eq!(s.steps[0].first_attempt.as_ref().unwrap().exit, Some(1));
+    assert_eq!(
+        s.steps[0].first_attempt.as_ref().unwrap().artifacts.len(),
+        100
+    );
+    assert_eq!(s.steps[0].artifacts, ["artifacts/unit@retry/fresh.xml"]);
+    assert_eq!((s.tests.passed, s.tests.failed), (1, 0));
+    assert_eq!(s.steps[1].status, StepStatus::Pass);
+    let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert!(v.unwrap().contains("flaky: unit"));
+    let dir = r.lane.logs.join(&job.id);
+    let local = store::read_status(&dir).unwrap();
+    let read = |name| hgl_ai_build::log::read(&dir, &local, Some(name), None).unwrap();
+    assert_eq!(read("unit@first"), b"first\n");
+    assert_eq!(read("unit"), b"recovered\n");
+    let end = hgl_ai_proto::parse_stamp(s.ended_at.as_deref().unwrap()).unwrap();
+    let read_rates = || rates(&r.bus, Some("demo"), Window::LastWeek(end));
+    let before = read_rates().await.unwrap();
+    assert_eq!(before.len(), 2);
+    assert!(!before[0].move_to_integration);
+    assert_eq!((before[1].flakes, before[1].runs), (1, 1));
+    assert!(before[1].move_to_integration);
+    // A corrupt overflow in the previous generation is outside this window.
+    // Reusing the ring slot retires it without decoding it.
+    let old = end.timestamp().div_euclid(3600) - 9 * 24;
+    let slot = format!("build.flakes.{}", old.rem_euclid(9 * 24));
+    let overflow = format!("{slot}.{old}.1");
+    let expired = serde_json::json!({"old": {"repo":"demo","steps":{"unit":true},
+        "ended":old * 3600,"platform":s.platform}});
+    r.bus
+        .state_update(&slot, &expired.to_string(), 0)
+        .await
+        .unwrap();
+    r.bus.state_update(&overflow, "invalid", 0).await.unwrap();
+    assert_eq!(read_rates().await.unwrap(), before);
+    assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
+    assert!(r.bus.state_get(&overflow).await.unwrap().is_none());
+    assert_eq!(read_rates().await.unwrap(), before);
+    store::run_put(&r.bus, &s).await.unwrap();
+    assert_eq!(read_rates().await.unwrap(), before);
+    assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
+    assert_eq!(read_rates().await.unwrap(), before);
+    let mut future = s.clone();
+    future.id = hgl_ai_proto::build::new_build_id();
+    future.ended_at = Some("20991201T000000Z".into());
+    store::run_put(&r.bus, &future).await.unwrap();
+    assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 0);
+    assert!(store::run_get(&r.bus, &future.id).await.unwrap().is_some());
+    r.stop().await;
+}
+
 /// hgl-ai#1066: with a warm slot already present, an explicit cold gate build starts
 /// from scratch and its verdict sits beside, never in place of, the warm verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1941,11 +2081,16 @@ async fn no_other_build_displaces_a_judged_verdict() {
         &r.heads[1],
         mine(),
     );
-    // While it builds: `running`, bounded by the step's limit and the margin. Each value
+    // While it builds: `running`, bounded by two attempts and the margin. Each value
     // written from before the send is judged, so a `running` that `pass` soon replaces
     // is still seen (hgl-ai#1939).
     let (key, _) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let mut verdicts = r.watch(hgl_ai_proto::KV_STATE, &key).await;
+    let platform = hgl_ai_proto::build::Platform::current().unwrap();
+    assert_eq!(
+        hgl_ai_build::service::handover_timeout(&r.bus, &[platform]).await,
+        std::time::Duration::from_secs(4 * 60)
+    );
     send_pr(&r, &honest).await;
     let running = verdicts
         .until("no running verdict", |value| {
@@ -1959,7 +2104,13 @@ async fn no_other_build_displaces_a_judged_verdict() {
         })
         .await;
     assert_eq!(running.recipe, Some(recipe_rev(&r).await));
-    assert!(running.until.is_some());
+    assert!(
+        running
+            .until
+            .as_deref()
+            .and_then(hgl_ai_proto::parse_stamp)
+            .is_some()
+    );
     r.started("go", &honest).await;
     r.release("go");
     assert_eq!(r.receipt(&honest.id).await.status, BuildStatus::Pass);
