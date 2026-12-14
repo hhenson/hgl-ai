@@ -33,6 +33,7 @@ pub(crate) mod fleet_health;
 mod harvest;
 mod idle;
 pub(crate) mod nightly;
+pub mod operator;
 mod repo_idle;
 mod tiers;
 mod unread_ready;
@@ -193,25 +194,14 @@ async fn publish(
             let info = infos
                 .iter()
                 .find(|info| info.row.repo == *repo && info.row.number == number);
-            let current = car.zip(info).is_some_and(|(car, info)| {
-                car.head == info.row.head
-                    && info.ready_at.is_some()
-                    && matches!(
-                        info.note,
-                        Some(crate::bot::NoteState::Ready | crate::bot::NoteState::Approved)
-                    )
-            });
+            let current = car
+                .zip(info)
+                .is_some_and(|(car, info)| car.head == info.row.head && info.ready_or_approved());
             let status = if car.is_some_and(|car| car.asked.is_some()) {
                 "conflict"
             } else if current {
                 "ready"
-            } else if info.is_some_and(|info| {
-                info.ready_at.is_some()
-                    && matches!(
-                        info.note,
-                        Some(crate::bot::NoteState::Ready | crate::bot::NoteState::Approved)
-                    )
-            }) {
+            } else if info.is_some_and(PrInfo::ready_or_approved) {
                 "waiting-review"
             } else {
                 "author-working"
@@ -465,6 +455,7 @@ where
         );
     }
     let mut conflict_cache = conflicts::Cache::default();
+    let mut land_asks = crate::land::queue::History::default();
     let mut capacity = crate::cap::History::default();
     let mut last_rate: Option<RateLimit> = None;
     let mut last_backlog: Option<Instant> = None;
@@ -531,6 +522,11 @@ where
         let mut capacity_round = None;
         match read {
             Ok((round, infos, rate, missing)) => {
+                if let Some(b) = bus
+                    && let Err(e) = Box::pin(operator::check(b, s, &infos, &mut land_asks)).await
+                {
+                    tracing::warn!("checking operator Land asks: {e}");
+                }
                 for m in &missing {
                     tracing::warn!("{}: no answer for this repository", s.full(m));
                 }
