@@ -17,64 +17,10 @@ fn candidate(job: &BuildJob) -> bool {
             .is_some_and(|b| hgl_ai_proto::check_head(b).is_ok())
 }
 
-/// Only the broker's retained build envelopes establish request order. The
-/// movement journal and run row are writable by seats and only fence ownership.
-async fn original(bus: &Bus, job: &BuildJob, mut seq: u64) -> Result<Option<u64>, StoreError> {
-    let reoffer = format!("reoffer-{}-", job.id);
-    while seq > 0 {
-        let Some((note, msg)) = bus.note_with_id_at(seq).await? else {
-            return Ok(None);
-        };
-        if note.kind != Kind::Build
-            || !hgl_ai_proto::build::is_builder_inbox(&note.recipient)
-            || job.check(&note).is_err()
-            || serde_json::from_str::<BuildJob>(&note.body).ok().as_ref() != Some(job)
-        {
-            return Ok(None);
-        }
-        if msg == note.msg_id()
-            || msg == format!("auto-build-{}", job.id)
-            || msg == format!("train-build-{}", job.id)
-        {
-            return Ok(Some(seq));
-        }
-        let Some(previous) = msg
-            .strip_prefix(&reoffer)
-            .or_else(|| msg.strip_prefix("sleep-build-"))
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|n| *n < seq)
-        else {
-            return Ok(None);
-        };
-        seq = previous;
-    }
-    Ok(None)
-}
-
-/// The builder binds the order to both deliveries in the protected verdict
-/// index. It survives expiry of the notes and cannot transfer to another run.
-#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct Evidence {
-    pub id: String,
-    pub delivery: u64,
-    first: u64,
-    gate_delivery: u64,
-    gate_first: u64,
-}
-
-impl Evidence {
-    pub fn matches(&self, fail: &VerdictValue) -> bool {
-        Some(self.gate_delivery) == fail.delivery
-            && self.gate_first > 0
-            && self.gate_first <= self.gate_delivery
-            && self.first > self.gate_first
-            && self.first <= self.delivery
-    }
-}
-
-pub fn evidence(text: &str) -> Vec<Evidence> {
-    // Legacy ID-only hints cannot prove even an unmoved request.
-    serde_json::from_str(text).unwrap_or_default()
+/// Only the delivery the builder actually ran can supersede a failed gate.
+/// The movement journal fences ownership but cannot establish this order.
+pub fn later(fail: &VerdictValue, delivery: u64) -> bool {
+    fail.delivery.is_some_and(|seq| seq > 0 && delivery > seq)
 }
 
 /// Keep verified candidates until PR cleanup deletes the protected index.
@@ -98,34 +44,13 @@ pub(super) async fn retained(bus: &Bus, run: &Summary, bytes: &[u8]) -> Result<b
         for id in ids {
             if check_build_id(&id).is_ok()
                 && let Some(e) = bus.verdict_get(&key(&run.repo, pr, &id)).await?
-                && evidence(&e.value).iter().any(|s| s.id == run.id)
+                && e.value.split_whitespace().any(|id| id == run.id)
             {
                 return Ok(true);
             }
         }
     }
     Ok(false)
-}
-
-async fn prove(
-    bus: &Bus,
-    job: &BuildJob,
-    delivery: u64,
-    gate: &BuildCompletion,
-) -> Result<Option<Evidence>, StoreError> {
-    let Some(gate_first) = original(bus, &gate.job, gate.delivery).await? else {
-        return Ok(None);
-    };
-    let Some(first) = original(bus, job, delivery).await? else {
-        return Ok(None);
-    };
-    Ok((first > gate_first).then(|| Evidence {
-        id: job.id.clone(),
-        delivery,
-        first,
-        gate_delivery: gate.delivery,
-        gate_first,
-    }))
 }
 
 /// Read the builder's original plan and projection, never the mutable run row.
@@ -163,8 +88,7 @@ pub async fn gate_completion(
 
 pub struct Failure {
     verdict: VerdictValue,
-    completion: BuildCompletion,
-    order: Option<Evidence>,
+    completion: Option<BuildCompletion>,
 }
 
 /// Both mac aliases can have a failure. A submission preview has no sequence yet.
@@ -190,20 +114,12 @@ pub async fn failures(
             && v.id
                 .as_ref()
                 .is_some_and(|id| id != &job.id && check_build_id(id).is_ok())
-            && let Some(completion) = gate_completion(bus, job, platform, &v).await?
+            && v.delivery.is_some()
+            && seq.is_none_or(|delivery| later(&v, delivery))
         {
-            let order = if let Some(seq) = seq {
-                let Some(proof) = prove(bus, job, seq, &completion).await? else {
-                    continue;
-                };
-                Some(proof)
-            } else {
-                None
-            };
             found.push(Failure {
+                completion: gate_completion(bus, job, platform, &v).await?,
                 verdict: v,
-                completion,
-                order,
             });
         }
     }
@@ -213,7 +129,7 @@ pub async fn failures(
 pub fn projection(failed: &[Failure]) -> &[String] {
     failed
         .iter()
-        .map(|f| f.completion.job.train_base.as_slice())
+        .filter_map(|f| f.completion.as_ref().map(|c| c.job.train_base.as_slice()))
         .find(|parts| !parts.is_empty())
         .unwrap_or_default()
 }
@@ -244,19 +160,18 @@ pub fn key(repo: &str, pr: u64, failed: &str) -> String {
 }
 
 /// Append before the run CAS. A stalled publisher cannot hide an older winner.
-async fn append(bus: &Bus, key: &str, proof: &Evidence) -> Result<(), StoreError> {
+async fn append(bus: &Bus, key: &str, id: &str) -> Result<(), StoreError> {
     for _ in 0..16 {
         let entry = bus.verdict_get(key).await?;
-        let (mut list, rev) = entry
-            .map(|e| (evidence(&e.value), e.revision))
-            .unwrap_or_default();
-        if list.contains(proof) {
+        let (mut ids, rev) = entry.map(|e| (e.value, e.revision)).unwrap_or_default();
+        if ids.split_whitespace().any(|s| s == id) {
             return Ok(());
         }
-        list.push(proof.clone());
-        let value = serde_json::to_string(&list)
-            .map_err(|_| StoreError::Other("encoding rerun index".into()))?;
-        match bus.verdict_update(key, &value, rev).await {
+        if !ids.is_empty() {
+            ids.push(' ');
+        }
+        ids.push_str(id);
+        match bus.verdict_update(key, &ids, rev).await {
             Ok(_) => return Ok(()),
             Err(BusError::Conflict { .. }) => continue,
             Err(e) => return Err(e.into()),
@@ -280,17 +195,17 @@ pub(super) async fn index(
         return Ok(indexed);
     };
     for fail in failures(bus, job, run.platform, recipe, Some(seq)).await? {
-        if let (Some(id), Some(proof)) = (&fail.verdict.id, &fail.order)
+        if let Some(id) = &fail.verdict.id
             && let Some(stored) = recipe_get(bus, &job.repo, Some(recipe)).await?
             && covers(
                 &stored.recipe,
                 job,
                 run,
                 &fail.verdict,
-                Some(&fail.completion),
+                fail.completion.as_ref(),
             )
         {
-            append(bus, &key(&job.repo, job.issue, id), proof).await?;
+            append(bus, &key(&job.repo, job.issue, id), &job.id).await?;
             indexed.push(id.clone());
         }
     }

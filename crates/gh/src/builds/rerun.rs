@@ -113,10 +113,9 @@ async fn replacements(
     else {
         return Ok(confirmed);
     };
-    for candidate in store::rerun::evidence(&hint.value).iter().rev() {
-        if check_build_id(&candidate.id).is_ok()
-            && candidate.id != *id
-            && candidate.matches(fail)
+    for candidate in hint.value.split_whitespace().rev() {
+        if check_build_id(candidate).is_ok()
+            && candidate != id
             && let Some(pass) = Box::pin(verify(bus, w, fail, id, candidate)).await?
         {
             confirmed.push(pass);
@@ -133,16 +132,16 @@ async fn verify(
     w: &Want<'_>,
     fail: &VerdictValue,
     id: &str,
-    candidate: &store::rerun::Evidence,
+    candidate: &str,
 ) -> Result<Option<Replacement>> {
-    let Some(entry) = bus.build_get(&run_key(&candidate.id)).await? else {
+    let Some(entry) = bus.build_get(&run_key(candidate)).await? else {
         return Ok(None);
     };
     let Ok(record) = serde_json::from_slice::<RunRecord>(&entry.value) else {
         return Ok(None);
     };
     let run = &record.summary;
-    if run.id != candidate.id
+    if run.id != candidate
         || run.repo != w.repo
         || run.issue != Some(w.pr)
         || verdict_platform(w.name) != Some(run.platform)
@@ -155,7 +154,7 @@ async fn verify(
     let Ok(job) = Box::pin(completion_confirms(bus, &record, entry.revision)).await? else {
         return Ok(None);
     };
-    if job.issue != w.pr || proof.delivery != candidate.delivery {
+    if job.issue != w.pr || !store::rerun::later(fail, proof.delivery) {
         return Ok(None);
     }
     let original = store::rerun::gate_completion(bus, &job, run.platform, fail)

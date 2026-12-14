@@ -1008,14 +1008,12 @@ empty author set or malformed ledger blocks; neither merge nor close deletes led
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 
 For a failed gate, `HGL_VERDICTS/verdict.<repo>.<pr>.rerun.<failed-id>` lists
-candidates in a JSON array (BUILD-15). Each entry binds the passing `id` to
-`delivery`, `first`, `gate_delivery` and `gate_first`. The builder follows
-each delivery's retained JetStream envelope through decreasing re-offer or
-sleep handoff sequences to an original publication of the same frozen job.
-Missing history prevents indexing. The builder appends by CAS before committing
-the run, so verified order survives note expiry. Readers require a later first
-request, the exact winning delivery and a protected completion covering the
-failed gate. A path skip needs the same exclusion in the gate completion.
+space-separated candidate build IDs (BUILD-15). Builders append by CAS before
+committing the run. A reader verifies the winning run against the builder's
+protected `completion.<seq>` and checks the same inputs and coverage. The
+completion's delivery must exceed the failed verdict's delivery. Re-offers
+use their new delivery. A path skip needs the same exclusion in the gate
+completion.
 Retention keeps indexed passes until PR cleanup. A verified replacement can
 account for a cited failed ID even if the failed row was already trimmed.
 

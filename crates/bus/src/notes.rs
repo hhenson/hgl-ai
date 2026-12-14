@@ -188,27 +188,6 @@ impl Bus {
         Ok(found)
     }
 
-    /// The retained envelope and publication ID at exactly this broker sequence.
-    /// A gap never falls forward to another publication.
-    pub async fn note_with_id_at(&self, seq: u64) -> Result<Option<(Note, String)>> {
-        let stream = self
-            .js
-            .get_stream_no_info(STREAM_NOTES)
-            .await
-            .map_err(|e| missing(STREAM_NOTES, e))?;
-        let Some(stored) = self.stream_raw(STREAM_NOTES, &stream, seq, None).await? else {
-            return Ok(None);
-        };
-        let Some(id) = stored.headers.get(async_nats::header::NATS_MESSAGE_ID) else {
-            return Ok(None);
-        };
-        Ok(
-            parse_note(stored.subject.as_str(), &stored.payload, self.coord_seat())
-                .ok()
-                .map(|note| (note, id.as_str().to_owned())),
-        )
-    }
-
     /// Inspect an exact stream position. `None` is missing history, distinct from
     /// evidence that a different message occupied the position.
     pub async fn note_id_at(
