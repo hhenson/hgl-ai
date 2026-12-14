@@ -42,6 +42,9 @@ struct State {
     wakes: BTreeMap<u64, Wake>,
 }
 
+#[cfg(target_os = "macos")]
+const MAX_POOL_BYTES: u64 = (u32::MAX as u64) << 30;
+
 impl State {
     // Publish the largest configurable pool to peers before opening a
     // profile's launch gate. Even if the watchdog later loses access to
@@ -53,7 +56,7 @@ impl State {
         }
         #[cfg(target_os = "macos")]
         if self.running.values().any(|r| r.profile.is_some()) {
-            return u64::from(u32::MAX) << 30;
+            return MAX_POOL_BYTES;
         }
         self.reserved
     }
@@ -388,7 +391,7 @@ impl Host {
                 .collect();
             use crate::exec::record::ProfileCheck;
             let check = records
-                .check_profiles(&profiles, &peers.missing_details)
+                .check_profiles(&profiles, &peers.missing_details, peers.unmapped_full_hold)
                 .inspect_err(|e| {
                     let _ = self.fence.set(e.to_string());
                 })?;
@@ -1073,6 +1076,8 @@ struct Peers {
     #[cfg(target_os = "macos")]
     draining: bool,
     #[cfg(target_os = "macos")]
+    unmapped_full_hold: bool,
+    #[cfg(target_os = "macos")]
     missing_details: std::collections::BTreeSet<u32>,
 }
 
@@ -1242,6 +1247,12 @@ impl Ledger {
             if let Some(entries) = entries {
                 running.extend(entries);
             } else {
+                #[cfg(target_os = "macos")]
+                {
+                    // The same live ledger must have both the full byte
+                    // reservation and the missing profile mappings.
+                    peers.unmapped_full_hold |= bytes >= MAX_POOL_BYTES;
+                }
                 #[cfg(target_os = "macos")]
                 if let Some(pid) = entry
                     .file_name()
@@ -1610,6 +1621,72 @@ mod tests {
         assert!(peer.take(1, false).is_none());
         drop(b);
         assert!(host.cleanup_pending().is_none());
+        assert!(peer.take(100, false).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r22_torn_usage_and_unreadable_profile_recover_without_fencing() {
+        use crate::exec::record::{Container, Record, Records};
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().join("records"));
+        let outgoing = shared_pool(dir.path());
+        let mut incoming = shared_pool(dir.path());
+        Arc::get_mut(&mut incoming).unwrap().records = Some(records.clone());
+        let peer = incoming.build().client(|| {});
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let permit = outgoing.build().client(|| {}).take(60, false).unwrap();
+        let registration = permit.registration();
+        registration.profile(nonce, 60).unwrap();
+        let record = records
+            .create(Record {
+                nonce: nonce.into(),
+                what: "step".into(),
+                owner: std::process::id(),
+                roots: vec![],
+                container: Container::Profile {
+                    sid: 123,
+                    leader: 456,
+                    cap_bytes: 60,
+                },
+            })
+            .unwrap();
+        registration.census_lost(&Default::default());
+        let ledger = outgoing.ledger.as_ref().unwrap();
+        std::fs::write(details(&ledger.path), b"[").unwrap();
+        let json = dir.path().join("records").join(format!("{nonce}.json"));
+        let saved = std::fs::read(&json).unwrap();
+        std::fs::write(&json, b"{").unwrap();
+
+        assert!(incoming.repair().is_err());
+        assert!(incoming.fence.get().is_none());
+        assert!(incoming.cleanup_pending().unwrap().contains("InvalidData"));
+        assert!(peer.take(1, false).is_none());
+
+        // The same hold cannot excuse a readable profile owned by a
+        // different process with no ledger. Check with a fresh successor.
+        let uncovered = records
+            .create(Record {
+                nonce: "abcdef0123456789abcdef0123456789".into(),
+                owner: std::process::id() + 1,
+                ..record.record().clone()
+            })
+            .unwrap();
+        let mut verifier = shared_pool(dir.path());
+        Arc::get_mut(&mut verifier).unwrap().records = Some(records.clone());
+        assert!(verifier.repair().is_err());
+        assert!(verifier.fence.get().unwrap().contains("60 bytes"));
+        uncovered.remove().unwrap();
+
+        std::fs::write(&json, saved).unwrap();
+        incoming.repair().unwrap();
+        assert!(incoming.cleanup_pending().unwrap().contains("outgoing"));
+        assert!(peer.take(1, false).is_none());
+        record.remove().unwrap();
+        drop(permit);
+        incoming.repair().unwrap();
+        assert!(incoming.fence.get().is_none());
+        assert!(incoming.cleanup_pending().is_none());
         assert!(peer.take(100, false).is_some());
     }
 

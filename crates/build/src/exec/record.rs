@@ -207,6 +207,7 @@ impl Records {
         &self,
         charges: &std::collections::BTreeMap<String, u64>,
         missing_details: &std::collections::BTreeSet<u32>,
+        unmapped_full_hold: bool,
     ) -> io::Result<ProfileCheck> {
         let mut check = ProfileCheck::Covered;
         let entries = match std::fs::read_dir(&self.dir) {
@@ -220,13 +221,15 @@ impl Records {
             }
             let record = match read(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                // The watchdog checks metadata only, so it cannot report
-                // an invalid JSON payload. Never log its contents.
+                // A torn usage file can hide the nonce while its live
+                // decimal hold still excludes every grant. Retry the read
+                // under that hold, but keep checking readable records.
                 Err(e)
-                    if path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|nonce| charges.contains_key(nonce)) =>
+                    if unmapped_full_hold
+                        || path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|nonce| charges.contains_key(nonce)) =>
                 {
                     check = ProfileCheck::Unreadable(e.kind());
                     continue;
