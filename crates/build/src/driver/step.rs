@@ -200,11 +200,11 @@ impl StepContext<'_> {
         spec: &StepSpec,
         cancel: &Cancel,
         started: Instant,
-    ) -> Result<(), StepRun> {
+    ) -> Result<(), Box<StepRun>> {
         let Some(tree) = self.tree.as_deref() else {
             // An iteration can start with local edits and no verified tree.
             return if self.opts.gate {
-                Err(StepRun::default())
+                Err(Box::default())
             } else {
                 Ok(())
             };
@@ -219,10 +219,10 @@ impl StepContext<'_> {
         let log = self.opts.log_dir.join(format!("{}.log", check.name));
         check.time = spec.time.saturating_sub(started.elapsed());
         if check.time.is_zero() {
-            return Err(StepRun {
+            return Err(Box::new(StepRun {
                 limit: Some("time"),
                 ..Default::default()
-            });
+            }));
         }
         let run = self.exec.run_step(self.ws, &check, &log, cancel);
         let _ = std::fs::remove_file(log);
@@ -234,7 +234,7 @@ impl StepContext<'_> {
         {
             Ok(())
         } else {
-            Err(run)
+            Err(Box::new(run))
         }
     }
 
@@ -257,7 +257,7 @@ impl StepContext<'_> {
         }
         let started = Instant::now();
         if let Err(check) = self.verify_retry(&spec, cancel, started) {
-            first.verification_failed(check);
+            first.verification_failed(*check);
             return first;
         }
         if cancel.is_cancelled() {
