@@ -315,6 +315,30 @@ mod tests {
         0,
         &[],
     );
+    let skips = |paths: &str, all: &str| {
+        let mut runner = repo.command();
+        configure(&mut runner);
+        let (stdout, _) = assert_output(
+            runner
+                .args(["test-workspace", "--fixture-skips"])
+                .env("HGL_AI_CHANGED_PATHS", paths)
+                .env("HGL_AI_CHANGED_ALL", all)
+                .output()
+                .unwrap(),
+            0,
+            &[],
+        );
+        stdout.trim().to_owned()
+    };
+    assert_eq!(skips("a/src/lib.rs", "a/src/lib.rs"), "b");
+    for (paths, all) in [
+        ("", ""),
+        ("a/src/lib.rs", ""),
+        ("a/src/lib.rs", "a/src/lib.rs Cargo.lock"),
+        ("ci/fixtures.sh", "ci/fixtures.sh"),
+    ] {
+        assert_eq!(skips(paths, all), "");
+    }
     let run = |paths: &str, all: &str| {
         let mut runner = repo.command();
         configure(&mut runner);
