@@ -21,7 +21,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "**/*.rs", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**", "docs/roles.md", ".github/workflows/release.yml"]
 # An iteration build gives the runner its changed paths; it runs the harnesses of the
 # changed packages and their dependents. A gate build always runs all (hgl-ai#1698).
 env = { HGL_AI_TEST_SELECT = "changed-paths" }
@@ -31,6 +31,39 @@ memcap_gb = 40
 time = "40m"
 parser = "cargo"
 needs = ["tool:cargo"]
+
+[[step]]
+name = "test-schedule"
+# Start with the independent groups and warm the default group for the
+# fixture and release-profile commands. Skip only on a verified older base.
+run = """
+module=crates/ci/src/workspace/inventory/schedule.rs
+if [ -f "$module" ] && grep -Fq 'test-schedule' recipes/hgl-ai.toml; then
+  cargo run --locked -p hgl-ai-ci -- test-schedule
+else
+  if [ -n "${HGL_AI_STRUCTURE_BASE:-}" ]; then
+    base=$(git merge-base HEAD "$HGL_AI_STRUCTURE_BASE") || exit 1
+  else
+    base=$(git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main) || exit 1
+  fi
+  prior=$(git show "$base:recipes/hgl-ai.toml") || exit 1
+  entry=$(git ls-tree "$base" -- "$module") || exit 1
+  if [ ! -f "$module" ] && [ -s recipes/hgl-ai.toml ] && ! grep -Fq 'test-schedule' recipes/hgl-ai.toml &&
+     [ -n "$prior" ] && [ -z "$entry" ] && ! printf '%s' "$prior" | grep -Fq 'test-schedule'; then
+    echo 'skipped: no schedule audit here or at the merge base'
+  else
+    echo 'missing test-schedule module or recipe entry' >&2
+    exit 1
+  fi
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "**/*.rs", "recipes/**", "ci/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml"]
+parallel_safe = true
+memcap_gb = 40
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git"]
 
 [[step]]
 name = "clippy"
@@ -163,7 +196,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["crates/**", "ci/**", "recipes/**", "Cargo.*", ".cargo/**"]
+paths = ["crates/**", "**/*.rs", "ci/**", "recipes/**", "Cargo.*", ".cargo/**"]
 cargo_group = "checks"
 parallel_safe = true
 memcap_gb = 4
@@ -610,25 +643,6 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
-name = "test-schedule"
-# Reuse the workspace build and overlap discovery with the integration suites.
-run = """
-if [ ! -f crates/ci/src/workspace/inventory/schedule.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'test-schedule' recipes/hgl-ai.toml; then
-  echo 'skipped: no recipe schedule audit in this checkout'
-else
-  cargo run --locked -p hgl-ai-ci -- test-schedule
-fi
-"""
-platforms = ["linux", "macos"]
-paths = ["crates/**", "recipes/**", "ci/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml"]
-cargo_group = "workspace"
-parallel_safe = true
-memcap_gb = 40
-time = "40m"
-parser = "lines"
-needs = ["tool:cargo"]
-
-[[step]]
 name = "install-lock-integration"
 # The lock a macOS install script runs under, as the binary (hgl-ai#1449).
 run = """
@@ -660,7 +674,6 @@ fi
 """
 platforms = ["linux", "macos"]
 paths = ["crates/config/**", "Cargo.toml", "Cargo.lock", ".cargo/**", "recipes/hgl-ai.toml"]
-cargo_group = "checks"
 parallel_safe = true
 memcap_gb = 8
 time = "10m"
