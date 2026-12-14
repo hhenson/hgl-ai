@@ -28,9 +28,9 @@ pub enum BuildDelivery {
 }
 
 pub trait BusApi: Registry + Send + Sync + 'static {
-    /// Dispatch uses this bridge's connection for the lease and publication.
+    /// This bridge's connection for operations that need JetStream directly.
     /// In-memory test buses have no hub.
-    fn assignment_hub(&self) -> Option<&hgl_ai_bus::Bus> {
+    fn jetstream_hub(&self) -> Option<&hgl_ai_bus::Bus> {
         None
     }
 
@@ -365,7 +365,7 @@ async fn remember_bridge_seen(bus: &hgl_ai_bus::Bus, host: &str, stamp: &str) {
 }
 
 impl BusApi for hgl_ai_bus::Bus {
-    fn assignment_hub(&self) -> Option<&hgl_ai_bus::Bus> {
+    fn jetstream_hub(&self) -> Option<&hgl_ai_bus::Bus> {
         Some(self)
     }
 

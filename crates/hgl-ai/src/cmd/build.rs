@@ -1103,11 +1103,18 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     std::fs::create_dir_all(&run_dir)?;
     let foreground = if let Some(config) = cfg.as_ref().filter(|_| bus.is_some()) {
-        match hgl_ai_build::orphan::ForegroundRun::register(config, &id) {
+        use hgl_ai_build::orphan::{ForegroundRegistrationError, ForegroundRun};
+        let task =
+            task_dir().filter(|_| std::env::var_os("HGL_AI_SEAT").is_some_and(|s| !s.is_empty()));
+        let registered = match task {
+            Some(tree) => ForegroundRun::register_in_tree(&tree, &id),
+            None => ForegroundRun::register(config, &id),
+        };
+        match registered {
             Ok(run) => Some(Arc::new(run)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            Err(e @ ForegroundRegistrationError::Busy) => return Err(e.into()),
             Err(e) => {
-                tracing::warn!("registering build {id} for recovery: {e}");
+                eprintln!("hgl-ai: build {id} cannot publish live progress: {e}");
                 None
             }
         }
@@ -1222,7 +1229,11 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let bus = bus.map(Arc::new);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
     let fwd = {
-        let (bus, dir, foreground) = (bus.clone(), run_dir.clone(), foreground.clone());
+        let (bus, dir, foreground) = (
+            bus.clone().filter(|_| foreground.is_some()),
+            run_dir.clone(),
+            foreground.clone(),
+        );
         tokio::spawn(async move {
             let mut warned = false;
             let mut recorded = false;
@@ -1231,11 +1242,14 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
                 if !recorded && let Some(run) = &foreground {
                     match run.record_start(&s) {
                         Ok(()) => recorded = true,
-                        Err(e) => tracing::warn!("recording the start of build {}: {e}", s.id),
+                        Err(e) => {
+                            tracing::warn!("recording the start of build {}: {e}", s.id);
+                            continue;
+                        }
                     }
                 }
                 if let Some(b) = &bus
-                    && let Err(e) = store::run_put(b, &s).await
+                    && let Err(e) = store::run_put_foreground_progress(b, &s).await
                     && !warned
                 {
                     eprintln!("hgl-ai: keeping the run on the hub: {e}");

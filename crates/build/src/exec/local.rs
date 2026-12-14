@@ -572,19 +572,7 @@ impl Local {
             )?;
         }
         let cmd = cmd(&mut launch)?;
-        let result = launch.run(&cmd, spec, log, cancel);
-        #[cfg(target_os = "macos")]
-        if result.unreachable
-            && let Some(registration) = &step.slice
-        {
-            registration.fence(
-                result
-                    .error
-                    .as_deref()
-                    .unwrap_or("step profile cleanup failed"),
-            );
-        }
-        Ok(result)
+        Ok(launch.run(&cmd, spec, log, cancel))
     }
 
     fn profiled_step(

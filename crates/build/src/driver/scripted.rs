@@ -1254,7 +1254,13 @@ fn audited_linux_recipe_fits_two_builds_of_four_independent_steps() {
     let host = Host::new(128 << 30, 32, true);
     let recipe = Recipe::parse(include_str!("../../../../recipes/hgl-ai.toml")).unwrap();
     let names = ["test", "clippy", "web", "fmt"];
-    let steps = &recipe.steps[..names.len()];
+    // Check the four steps selected below, even when other parallel steps precede fmt.
+    let steps: Vec<_> = recipe
+        .steps
+        .iter()
+        .take_while(|s| s.parallel_safe)
+        .filter(|s| names.contains(&s.name.as_str()))
+        .collect();
     assert!(steps.iter().map(|s| s.name.as_str()).eq(names));
     assert_eq!(
         steps.iter().map(|s| s.memcap_bytes()).sum::<u64>(),
@@ -1360,11 +1366,11 @@ fn a_fence_before_or_during_a_step_returns_a_partial_build_for_redelivery() {
         let host = super::admission::Host::new(2 << 30, 4, false);
         let build = pooled_build(&host, &[("step", 1, None)]);
         if before {
-            host.fence.set("census failed".into()).unwrap();
+            host.fence.set("profile did not drain".into()).unwrap();
         }
         let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
             assert!(!before);
-            host.fence.set("census failed".into()).unwrap();
+            host.fence.set("profile did not drain".into()).unwrap();
             StepRun {
                 unreachable: true,
                 ..Default::default()
@@ -1372,7 +1378,10 @@ fn a_fence_before_or_during_a_step_returns_a_partial_build_for_redelivery() {
         });
         let result = build.run::<1>(&exec, &Cancel::default(), |_| {});
         assert!(result.unreachable);
-        assert_eq!(result.summary.reason.as_deref(), Some("census failed"));
+        assert_eq!(
+            result.summary.reason.as_deref(),
+            Some("profile did not drain")
+        );
         assert!(!result.summary.status.is_final());
         assert!(result.summary.ended_at.is_none());
         assert!(!statuses(&result.summary).contains(&StepStatus::NotRun));
@@ -1414,10 +1423,82 @@ fn a_failed_prerequisites_group_does_not_take_idle_cores() {
 }
 
 #[test]
+fn census_loss_serializes_queued_steps_without_stopping_a_peer_build() {
+    use super::admission::Host;
+    let mut host = Host::new(9 << 30, 12, false);
+    std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
+    let peer = pooled_build(
+        &host,
+        &[
+            ("first", 4, None),
+            ("second", 4, Some("sdk")),
+            ("third", 2, Some("core")),
+            ("fourth", 2, Some("tools")),
+        ],
+    );
+    let aborted = pooled_build(&host, &[("lost", 1, None)]);
+    let release = Gate::new();
+    let busy = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        if matches!(spec.name.as_str(), "first" | "second") {
+            assert!(spec.track_profile);
+            release.wait();
+        } else {
+            assert!(!spec.track_profile);
+        }
+        pass()
+    });
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            peer.run::<1>(&busy, &Cancel::default(), |s| {
+                if s.steps.len() >= 3 {
+                    assert!(
+                        statuses(s)
+                            .iter()
+                            .filter(|s| **s == StepStatus::Running)
+                            .count()
+                            <= 1
+                    );
+                }
+            })
+        });
+        host.wait_for_queued();
+        let lost = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+            assert!(spec.track_profile);
+            host.fall_back();
+            assert_eq!(host.build().width(), 1);
+            assert!(host.build().client(|| {}).take(1, false).is_none());
+            StepRun {
+                unreachable: true,
+                ..Default::default()
+            }
+        });
+        assert!(
+            aborted
+                .run::<1>(&lost, &Cancel::default(), |_| {})
+                .unreachable
+        );
+        assert!(host.fence.get().is_none());
+        release.open();
+        release.open();
+        let result = running.join().unwrap();
+        assert!(!result.unreachable);
+        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 4]);
+    });
+    let retry = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        assert!(!spec.track_profile);
+        pass()
+    });
+    assert_eq!(
+        statuses(&aborted.run::<1>(&retry, &Cancel::default(), |_| {}).summary),
+        [StepStatus::Pass]
+    );
+}
+
+#[test]
 fn profiled_steps_overlap_without_slices_and_keep_their_caps() {
     use super::admission::Host;
     let mut host = Host::new(8 << 30, 12, false);
-    assert_eq!(host.build().width, 1);
+    assert_eq!(host.build().width(), 1);
     std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
     let mut build = pooled_build(
         &host,

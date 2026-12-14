@@ -179,7 +179,7 @@ impl TurnContext {
                 .await?;
         }
         let receipt = if note.kind == Kind::Assign
-            && let Some(hub) = bus.assignment_hub()
+            && let Some(hub) = bus.jetstream_hub()
         {
             let (cfg, publish) = assignments.ok_or("assignment dispatch unavailable")?;
             publish(cfg, hub, &note, &draft).await?

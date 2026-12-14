@@ -96,7 +96,7 @@ pub struct Options {
 
 impl Options {
     fn tracks_profiles(&self) -> bool {
-        self.admission.as_ref().is_some_and(|a| a.host.profiles)
+        self.admission.as_ref().is_some_and(|a| a.host.profiling())
     }
 }
 
@@ -794,8 +794,7 @@ fn drive_at_width<const WIDTH: usize>(
         cargo_root,
         scratch_root,
     };
-    let width = opts.admission.as_ref().map_or(WIDTH, |a| a.width);
-    let driven = schedule::run(&context, planned, s, started, cancel, progress, width);
+    let driven = schedule::run(&context, planned, s, started, cancel, progress, WIDTH);
     // Still under the build slot lease. Every selected cache step must
     // actually have passed, including those skipped after a failure.
     if let Some(tree) = context.tree

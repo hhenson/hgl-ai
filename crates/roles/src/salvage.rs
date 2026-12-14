@@ -1,7 +1,7 @@
 //! Remove the exact displaced generation after power failover.
 
 use hgl_ai_bridge::lock::FileLock;
-use hgl_ai_bridge::{Bridge, BusApi, lock};
+use hgl_ai_bridge::{Bridge, BusApi, lock::TURN_LOCK};
 use hgl_ai_bus::{BusError, power::DisplacedTree};
 use hgl_ai_proto::Seat;
 
@@ -19,31 +19,58 @@ impl Service {
         let _file = FileLock::registry(self.trees.layout().root(), &name)
             .await
             .map_err(|_| BusError::Nats("cannot lock sleep salvage registry".into()))?;
+        let layout = self.trees.layout();
+        let dir = layout
+            .task_dir(seat, &tree.task, tree.review)
+            .map_err(|e| BusError::Nats(e.to_string()))?;
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(BusError::Nats(
+                    "displaced tree path is not a directory".into(),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(BusError::Nats(e.to_string())),
+        }
+        let dir = layout
+            .confine_existing(&dir)
+            .map_err(|e| BusError::Nats(e.to_string()))?;
+        let matches_generation = || -> hgl_ai_bus::Result<bool> {
+            let file = hgl_ai_tree::read_task_or_removing(&dir)
+                .map_err(|e| BusError::Nats(e.to_string()))?;
+            Ok((file.seq, &file.created_at, file.handoff_seq)
+                == (tree.seq, &tree.created_at, tree.handoff_seq))
+        };
+        // Before opening the lock, rule out a newer generation with its own live turn.
+        if !matches_generation()? {
+            return Ok(());
+        }
+        let guard = FileLock::salvage_turn(&dir.join(TURN_LOCK), host.options().kill_grace)
+            .await
+            .map_err(|e| BusError::Nats(format!("checking displaced turn: {e}")))?
+            .ok_or_else(|| BusError::Nats("displaced turn still holds its tree".into()))?;
+        if !matches_generation()? {
+            return Ok(());
+        }
+        let lock_id = guard
+            .id()
+            .ok_or_else(|| BusError::Nats("cannot identify the displaced turn lock".into()))?;
+        crate::cleanup::stop_tree_runs(host, seat, &dir)
+            .await
+            .map_err(BusError::Nats)?;
         let trees = self.trees.clone();
         let generation = tree.clone();
-        if let Some(dir) = trees.existing(seat, &tree.task, tree.review)
-            && let Ok(file) = hgl_ai_tree::read_task(&dir)
-            && (file.seq, &file.created_at, file.handoff_seq)
-                == (tree.seq, &tree.created_at, tree.handoff_seq)
-        {
-            let path = dir.join(lock::TURN_LOCK);
-            if path.exists()
-                && FileLock::turn_patiently(&path)
-                    .await
-                    .map_err(|_| BusError::Nats("checking displaced turn".into()))?
-                    .is_none()
-                && !lock::reap_lock_holders(&path, host.options().kill_grace).await
-            {
-                return Err(BusError::Nats("displaced turn still holds its tree".into()));
-            }
-        }
+        let seat = seat.clone();
         tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             let tree = generation;
-            trees.remove_generation(
-                &tree.seat,
+            trees.remove_guarded_generation(
+                &seat,
                 &tree.task,
                 tree.review,
-                Some((&tree.created_at, tree.seq, tree.handoff_seq)),
+                lock_id,
+                (&tree.created_at, tree.seq, tree.handoff_seq),
             )
         })
         .await
