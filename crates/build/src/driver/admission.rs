@@ -23,6 +23,8 @@ fn monotonic() -> Duration {
 }
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
+#[cfg(test)]
+type Clock = Box<dyn Fn(&Host) -> Duration + Send + Sync>;
 
 pub(crate) fn cores_per_build(cores: usize, slots: u32) -> usize {
     (cores / slots as usize).max(1)
@@ -36,27 +38,38 @@ struct State {
     // Each ready step keeps its place across backfills, even within one build.
     queue: VecDeque<Waiting>,
     // Time already spent eligible, saved across group and width changes.
-    paused: BTreeMap<(u64, usize), Duration>,
+    paused: BTreeMap<(u64, usize), WaitTime>,
     waiter_dirty: bool,
     peaks: Peaks,
     wakes: BTreeMap<u64, Wake>,
 }
 
-impl State {
-    fn head(&self) -> Option<Duration> {
-        self.queue.front().map(|w| w.since)
-    }
+type Deadline = (Duration, Duration);
 
-    // FIFO order still breaks ties across pools. A later waiter returning
-    // with accrued time can have an earlier deadline than the front.
-    fn protection(&self) -> Option<(Duration, Duration)> {
-        let first = self.head()?;
-        let oldest = self
-            .queue
-            .iter()
-            .map(|w| w.since.saturating_sub(w.prior))
-            .min()?;
-        Some((first, oldest))
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+struct Protection {
+    head: Deadline,
+    earlier: Vec<Deadline>,
+}
+
+impl State {
+    // A later join only affects peers if it expires before every earlier
+    // join. Keep each such deadline paired with its own FIFO timestamp.
+    fn protection(&self, bound: Duration) -> Option<Protection> {
+        let mut pairs = self.queue.iter().map(|w| {
+            let remaining = bound.saturating_sub(w.prior.queued);
+            (w.since, w.since.saturating_add(remaining))
+        });
+        let head = pairs.next()?;
+        let mut earliest = head.1;
+        let mut earlier = Vec::new();
+        for pair in pairs {
+            if pair.1 < earliest {
+                earliest = pair.1;
+                earlier.push(pair);
+            }
+        }
+        Some(Protection { head, earlier })
     }
 
     fn notify(&mut self) {
@@ -66,16 +79,35 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct WaitTime {
+    queued: Duration,
+    // Only the summary includes contention before joining the FIFO.
+    before_queue: Duration,
+}
+
+impl WaitTime {
+    fn total(self) -> Duration {
+        self.queued.saturating_add(self.before_queue)
+    }
+}
+
 struct Waiting {
     key: (u64, usize),
     minimum: u64,
     since: Duration,
-    prior: Duration,
+    prior: WaitTime,
 }
 
 impl Waiting {
-    fn elapsed(&self, now: Duration) -> Duration {
-        self.prior.saturating_add(now.saturating_sub(self.since))
+    fn elapsed(&self, now: Duration) -> WaitTime {
+        WaitTime {
+            queued: self
+                .prior
+                .queued
+                .saturating_add(now.saturating_sub(self.since)),
+            ..self.prior
+        }
     }
 }
 
@@ -124,7 +156,7 @@ pub(crate) struct Host {
     margin: u32,
     backfill: Duration,
     #[cfg(test)]
-    clock: Option<Arc<std::sync::atomic::AtomicU64>>,
+    clock: Option<Clock>,
     rss: fn(&str) -> Option<u64>,
     state: Mutex<State>,
     /// What this pool holds beside the lane's other builder processes on the host.
@@ -377,8 +409,8 @@ impl Host {
 
     fn now(&self, clock: impl FnOnce() -> Duration) -> Duration {
         #[cfg(test)]
-        if let Some(seconds) = &self.clock {
-            return Duration::from_secs(seconds.load(std::sync::atomic::Ordering::SeqCst));
+        if let Some(read) = &self.clock {
+            return read(self);
         }
         clock()
     }
@@ -387,7 +419,10 @@ impl Host {
     pub(super) fn script_clock(self: &mut Arc<Self>) -> impl Fn(u64) + use<> {
         use std::sync::atomic::{AtomicU64, Ordering};
         let seconds = Arc::new(AtomicU64::new(0));
-        Arc::get_mut(self).unwrap().clock = Some(seconds.clone());
+        let read = seconds.clone();
+        Arc::get_mut(self).unwrap().clock = Some(Box::new(move |_| {
+            Duration::from_secs(read.load(Ordering::SeqCst))
+        }));
         move |at| seconds.store(at, Ordering::SeqCst)
     }
 
@@ -411,7 +446,7 @@ impl Host {
         if state.queue.is_empty() {
             return;
         }
-        let before = state.protection();
+        let before = state.protection(self.backfill);
         let len = state.queue.len();
         let now = self.now(monotonic);
         state.queue.retain(|w| {
@@ -422,7 +457,7 @@ impl Host {
                 true
             }
         });
-        if self.ledger.is_some() && state.protection() != before {
+        if self.ledger.is_some() && state.protection(self.backfill) != before {
             state.waiter_dirty = true;
             self.publish_dirty_waiter(state);
         }
@@ -552,7 +587,10 @@ impl Client {
         let mut state = self.host.state.lock().unwrap();
         let key = (self.id, index);
         self.host.remove_waiters(&mut state, |k| k == key);
-        state.paused.remove(&key).map(|d| d.as_millis() as u64)
+        state
+            .paused
+            .remove(&key)
+            .map(|d| d.total().as_millis() as u64)
     }
 
     /// A sibling just occupied a Cargo group or the last worker slot.
@@ -583,6 +621,7 @@ impl Client {
         starting: usize,
         ready: &[&Step],
     ) -> Result<Option<Permit>, HostError> {
+        let attempted = self.host.now(monotonic);
         let mut state = self.host.state.lock().unwrap();
         if let Some(reason) = self.host.fence.get() {
             return Err(HostError::Unreachable(reason.clone()));
@@ -612,6 +651,14 @@ impl Client {
                 "requests {minimum} bytes, host step budget is {} bytes",
                 self.host.total
             )));
+        }
+        // Once queued, retries already include time spent taking the lock.
+        let key = (self.id, index);
+        if !state.queue.iter().any(|w| w.key == key) {
+            let wait = state.paused.entry(key).or_default();
+            wait.before_queue = wait
+                .before_queue
+                .saturating_add(self.host.now(monotonic).saturating_sub(attempted));
         }
         let permit = self.request(&mut state, index, minimum, monotonic, true, |free| {
             let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
@@ -679,7 +726,7 @@ impl Client {
         let clock = || self.host.now(&clock);
         let requested = clock();
         let key = (self.id, index);
-        let before = state.protection();
+        let before = state.protection(self.host.backfill);
         let ledger = self.host.ledger.as_ref();
         let gate = ledger.map(Ledger::gate).transpose();
         let mut permit = match &gate {
@@ -699,12 +746,13 @@ impl Client {
             grant.waited = if let Some(pos) = state.queue.iter().position(|w| w.key == key) {
                 let waiter = state.queue.remove(pos).unwrap();
                 state.notify();
-                waiter.elapsed(now)
+                waiter.elapsed(now).total()
             } else {
                 state
                     .paused
                     .remove(&key)
                     .unwrap_or_default()
+                    .total()
                     .saturating_add(now.saturating_sub(requested))
             };
             if !state.queue.iter().any(|w| w.key.0 == self.id) {
@@ -728,7 +776,7 @@ impl Client {
             state.wakes.insert(self.id, self.wake.clone());
         }
         if let Some(l) = ledger {
-            state.waiter_dirty |= state.protection() != before;
+            state.waiter_dirty |= state.protection(self.host.backfill) != before;
             if gate.is_ok()
                 && let Err(e) = l.publish_waiter(state, self.host.backfill)
             {
@@ -760,7 +808,7 @@ impl Client {
                 .queue
                 .iter()
                 .take_while(|w| w.key != key)
-                .any(|w| w.minimum <= free.bytes || w.elapsed(now) >= self.host.backfill)
+                .any(|w| w.minimum <= free.bytes || w.elapsed(now).queued >= self.host.backfill)
         {
             return Ok(None);
         }
@@ -999,6 +1047,22 @@ fn waiter(path: &std::path::Path) -> std::path::PathBuf {
     ))
 }
 
+// Older builders read exactly one pair from the waiter file. Only a
+// returning request can require extra pairs, kept under the same gate.
+fn deadlines(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_file_name(format!(
+        ".deadlines{}",
+        path.file_name().unwrap().to_string_lossy()
+    ))
+}
+
+fn remove_if_present(path: std::path::PathBuf) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 fn details(path: &std::path::Path) -> std::path::PathBuf {
     path.with_file_name(format!(
         ".usage{}",
@@ -1029,6 +1093,7 @@ impl Ledger {
         own.rewrite(&record(0))?;
         let _ = std::fs::remove_file(details(&path));
         let _ = std::fs::remove_file(waiter(&path));
+        let _ = std::fs::remove_file(deadlines(&path));
         Ok(Ledger {
             dir: dir.to_path_buf(),
             path,
@@ -1049,15 +1114,16 @@ impl Ledger {
             return Ok(());
         }
         let path = waiter(&self.path);
-        if let Some((start, oldest)) = state.protection() {
-            std::fs::write(
-                path,
-                serde_json::to_vec(&(start, oldest.saturating_add(bound)))?,
-            )?;
-        } else if let Err(e) = std::fs::remove_file(path)
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e);
+        if let Some(protection) = state.protection(bound) {
+            std::fs::write(path, serde_json::to_vec(&protection.head)?)?;
+            if protection.earlier.is_empty() {
+                remove_if_present(deadlines(&self.path))?;
+            } else {
+                std::fs::write(deadlines(&self.path), serde_json::to_vec(&protection)?)?;
+            }
+        } else {
+            remove_if_present(path)?;
+            remove_if_present(deadlines(&self.path))?;
         }
         state.waiter_dirty = false;
         Ok(())
@@ -1118,6 +1184,7 @@ impl Ledger {
                     std::fs::remove_file(&path)?;
                     let _ = std::fs::remove_file(details(&path));
                     let _ = std::fs::remove_file(waiter(&path));
+                    let _ = std::fs::remove_file(deadlines(&path));
                 }
                 continue;
             }
@@ -1140,13 +1207,24 @@ impl Ledger {
             })?;
             match std::fs::read(waiter(&path)) {
                 Ok(data) => {
-                    let (start, deadline): (Duration, Duration) = serde_json::from_slice(&data)?;
+                    let head: Deadline = serde_json::from_slice(&data)?;
                     // A consistent tie-break prevents two equally old heads
                     // from waiting on one another during handover.
-                    if now >= deadline
-                        && since.is_none_or(|ours| (start, &path) < (ours, &self.path))
-                    {
-                        peers.blocked = true;
+                    let blocks = |(start, deadline): Deadline| {
+                        now >= deadline
+                            && since.is_none_or(|ours| (start, &path) < (ours, &self.path))
+                    };
+                    peers.blocked |= blocks(head);
+                    match std::fs::read(deadlines(&path)) {
+                        Ok(data) => {
+                            let extra: Protection = serde_json::from_slice(&data)?;
+                            // An older writer may reuse a dead process's path.
+                            if extra.head == head {
+                                peers.blocked |= extra.earlier.into_iter().any(blocks);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1189,6 +1267,7 @@ impl Drop for Ledger {
         if self.own.is_at(&self.path) {
             let _ = std::fs::remove_file(details(&self.path));
             let _ = std::fs::remove_file(waiter(&self.path));
+            let _ = std::fs::remove_file(deadlines(&self.path));
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -1641,6 +1720,51 @@ mod tests {
     }
 
     #[test]
+    fn a_rejoining_waiter_cannot_apply_its_deadline_to_an_older_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut outgoing = shared_pool(dir.path());
+        let mut incoming = shared_pool(dir.path());
+        let time = outgoing.script_clock();
+        let peer_time = incoming.script_clock();
+        let head = outgoing.build().client(|| {});
+        let returning = outgoing.build().client(|| {});
+        let peer = incoming.build().client(|| {});
+        let _held = head.take(60, false).unwrap();
+        let release = head.take(40, false).unwrap();
+        assert!(returning.take(70, true).is_none());
+        time(110);
+        returning.withdraw(|_| true);
+        time(900);
+        assert!(head.take(80, true).is_none());
+        peer_time(901);
+        assert!(peer.take(20, true).is_none());
+        time(902);
+        assert!(returning.take(70, true).is_none());
+        drop(release);
+
+        // A previous-generation reader still sees the head's own pair.
+        let path = &outgoing.ledger.as_ref().unwrap().path;
+        let legacy: Deadline =
+            serde_json::from_slice(&std::fs::read(waiter(path)).unwrap()).unwrap();
+        assert_eq!(
+            legacy,
+            (Duration::from_secs(900), Duration::from_secs(1020))
+        );
+
+        // Only the 902 request is protected. The 901 request precedes
+        // it, but a fresh request must still wait.
+        peer_time(912);
+        assert!(peer.take(20, true).is_some());
+        assert!(peer.take(20, false).is_none());
+        time(913);
+        returning.withdraw(|_| true);
+        peer_time(913);
+        assert!(peer.take(20, false).is_some());
+        peer_time(1020);
+        assert!(peer.take(20, false).is_none());
+    }
+
+    #[test]
     fn serial_width_pauses_waits_while_existing_workers_drain() {
         let mut host = Host::new(100, 16, true);
         let time = host.script_clock();
@@ -1695,6 +1819,36 @@ mod tests {
     }
 
     #[test]
+    fn first_mutex_wait_counts_once_in_the_summary_but_not_in_fifo_age() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut host = Host::new(40 << 30, 16, true);
+        let seconds = AtomicU64::new(0);
+        Arc::get_mut(&mut host).unwrap().clock = Some(Box::new(move |host| {
+            // Script ten seconds between the pre-lock and locked samples.
+            let at = if host.state.try_lock().is_ok() {
+                seconds.fetch_add(10, Ordering::SeqCst)
+            } else {
+                seconds.load(Ordering::SeqCst)
+            };
+            Duration::from_secs(at)
+        }));
+        let client = host.build().client(|| {});
+        let ask = |i| client.admit(i, "demo", &step(""), 1).unwrap();
+        let held = ask(0).unwrap();
+        assert_eq!(held.waited, Duration::from_secs(10));
+        assert!(ask(1).is_none());
+        {
+            let state = host.state.lock().unwrap();
+            let waiter = state.queue.front().unwrap();
+            assert_eq!(waiter.since, Duration::from_secs(20));
+            assert_eq!(waiter.elapsed(waiter.since).queued, Duration::ZERO);
+        }
+        // The retry's mutex wait already falls inside the queued interval.
+        drop(held);
+        assert_eq!(ask(1).unwrap().waited, Duration::from_secs(20));
+    }
+
+    #[test]
     fn gate_wait_counts_toward_both_backfill_age_and_the_new_request() {
         let dir = tempfile::tempdir().unwrap();
         let outgoing = shared_pool(dir.path());
@@ -1715,7 +1869,7 @@ mod tests {
             new.request(&mut state, 0, 10, clock, true, |_| (1, 10))
                 .is_none()
         );
-        assert_eq!(state.head(), Some(Duration::from_secs(119)));
+        assert_eq!(state.queue.front().unwrap().since, Duration::from_secs(119));
     }
 
     #[test]

@@ -660,7 +660,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Launched steps report `start_offset_ms` from build start. For Windows
     payloads sent on stdin, both offset and duration start at the bootstrap
     acknowledgement. A missing acknowledgement leaves no offset. Pooled steps
-    also report `admission_wait_ms`, summed over eligible capacity waits.
+    also report `admission_wait_ms`, summed over eligible capacity waits,
+    including time acquiring the pool lock before joining the queue.
     A host OOM below the step limit stops the build as `not-run` with
     reason `host out of memory`. A recorded OOM kill needs local OOM evidence
     in the scope or step slice to count as a cap failure. A handled nested
@@ -683,8 +684,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Matching `.usage.pool.<pid>.<n>` files let peers credit resident memory
     and count assigned jobs. Missing or inconsistent details give no credit.
     A pool worker updates these details after launch so registration cannot
-    delay supervision. Each pool publishes its queue head and the earliest
-    backfill deadline in `.wait.pool.<pid>.<n>` on the host monotonic clock.
+    delay supervision. Each pool publishes its head's join time and backfill
+    deadline in `.wait.pool.<pid>.<n>` on the host monotonic clock. Later
+    requests with earlier deadlines publish their own pairs alongside it
+    in `.deadlines.pool.<pid>.<n>`. Older builders read only the head pair.
     While outgoing steps drain, the ledger wake retries failed queue updates.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
