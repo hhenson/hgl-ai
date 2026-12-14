@@ -45,8 +45,7 @@ impl Service {
     ) {
         // The bridge and its seats share a registry even when the builder has its own.
         if let Some(bus) = host.bus().jetstream_hub()
-            && let Err(error) =
-                hgl_ai_build::orphan::stop_registered_runs(bus, host.config(), None).await
+            && let Err(error) = hgl_ai_build::orphan::stop_registered_runs(bus, host.config()).await
         {
             tracing::warn!(%error, "checking seat builds");
         }

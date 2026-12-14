@@ -480,6 +480,26 @@ fn missing_head_fails_and_leaves_nothing() {
 
 #[cfg(feature = "integration-tests")]
 #[test]
+fn guarded_removal_keeps_a_tree_whose_turn_lock_was_replaced() {
+    use std::os::unix::fs::MetadataExt as _;
+    let e = env();
+    let (worker, task) = (seat("w1"), task(1));
+    let tree = e.trees.create(&worker, &task, &implement("one")).unwrap();
+    let lock = tree.dir.join("turn.lock");
+    let old = std::fs::File::create(&lock).unwrap();
+    let meta = old.metadata().unwrap();
+    std::fs::rename(&lock, tree.dir.join("old-lock")).unwrap();
+    std::fs::File::create(&lock).unwrap();
+
+    let refused = e
+        .trees
+        .remove_guarded(&worker, &task, false, (meta.dev(), meta.ino()));
+    assert!(matches!(refused, Err(TreeError::Invalid(_))));
+    assert!(tree.dir.join("src").is_dir());
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
 fn clean_removal_frees_everything() {
     let e = env();
     let c = e

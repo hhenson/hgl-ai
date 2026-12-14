@@ -1465,12 +1465,6 @@ impl<B: BusApi> Execution<'_, B> {
             if let Err(error) = crate::cleanup::stop_tree_runs(self.host, &name, &dir).await {
                 tracing::warn!(seat = %name, %error, "reconciling turn builds");
             }
-            if let Some(bus) = self.bus.jetstream_hub()
-                && let Err(error) =
-                    hgl_ai_build::orphan::stop_registered_runs(bus, self.cfg, Some(&name)).await
-            {
-                tracing::warn!(seat = %name, %error, "reconciling registered builds");
-            }
         } else {
             tracing::error!(seat = %name, "a process of the turn survived; the turn lock stays held by it");
         }

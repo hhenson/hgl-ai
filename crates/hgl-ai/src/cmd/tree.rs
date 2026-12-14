@@ -7,7 +7,7 @@ use hgl_ai_gh::exec::{GhCli, GhLaunch};
 use hgl_ai_gh::forge::tree_state::{self, PullState};
 use std::sync::Arc;
 
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 use hgl_ai_bridge::lock::{FileLock, TURN_LOCK};
 use hgl_ai_bus::{Bus, read_credential};
 use hgl_ai_config::Config;
@@ -168,22 +168,24 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
     };
     let dir = trees.layout().task_dir(&a.seat, &task, a.review)?;
     let lock = dir.join(TURN_LOCK);
-    let held = if dir.exists() {
-        match FileLock::turn_patiently(&lock).await? {
+    let held = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() => match FileLock::turn_patiently(&lock).await? {
             Some(l) => Some(l),
             None => bail!(
                 "a turn is running in {} (its turn lock is held); stop the bridge or wait",
                 dir.display()
             ),
-        }
-    } else {
-        None
+        },
+        Ok(_) => bail!("{} is not a task directory", dir.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
     };
     let key = hgl_ai_proto::tree_key(&cfg.host, &a.seat, &task, a.review);
     let _registry = FileLock::registry(trees.layout().root(), &key).await?;
     // Local salvage is available even when the hub cannot be reached.
     let hub = Bus::connect(&cfg).await;
-    if held.is_some() {
+    let removed = if let Some(held) = held {
+        let lock_id = held.id().context("reading the held turn lock identity")?;
         let defer = match &hub {
             Ok(bus) => match hgl_ai_build::orphan::stop_tree_runs(bus, &cfg, &a.seat, &dir).await {
                 Ok(()) => false,
@@ -195,16 +197,19 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
             },
             Err(_) => true,
         };
-        if defer && let Err(error) = hgl_ai_build::orphan::retain_tree_runs(&cfg, &a.seat, &dir) {
-            eprintln!("hgl-ai: could not retain local build evidence: {error}");
+        if defer {
+            hgl_ai_build::orphan::retain_tree_runs(&cfg, &a.seat, &dir)
+                .context("retaining local build evidence before removal")?;
         }
-    }
-    let (t2, seat, review, task2) = (trees.clone(), a.seat.clone(), a.review, task.clone());
-    let removed = tokio::task::spawn_blocking(move || {
-        let _held = held;
-        t2.remove(&seat, &task2, review)
-    })
-    .await??;
+        let (seat, review, task) = (a.seat.clone(), a.review, task.clone());
+        tokio::task::spawn_blocking(move || {
+            let _held = held;
+            trees.remove_guarded(&seat, &task, review, lock_id)
+        })
+        .await??
+    } else {
+        None
+    };
     let Some(rm) = removed else {
         let bus = hub?;
         let Some(entry) = bus.tree_entry(&key).await? else {
@@ -212,6 +217,11 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
             return Ok(EXIT_FAIL);
         };
         let rec = entry.record;
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => bail!("a tree appeared at {}; retry removal", dir.display()),
+            Err(e) => return Err(e.into()),
+        }
         ensure!(
             rec.key() == key,
             "tree record at {key} names {}; not deregistered",
