@@ -463,14 +463,14 @@ pub(crate) struct ReviewChain {
     head: String,
     main: String,
     ancestors: Vec<String>,
-    generated: Option<(Vec<String>, generated::Proof)>,
+    generated: Option<(Vec<String>, Read<generated::Proof>)>,
 }
 
 impl ReviewChain {
     fn passed(&self) -> bool {
         matches!(
             self.generated,
-            None | Some((_, generated::Proof::Passed(_)))
+            None | Some((_, Ok(generated::Proof::Passed(_))))
         )
     }
 }
@@ -794,7 +794,10 @@ fn receipt_line<'a>(
     let record = match &f.review_chain {
         Err(e) => format!("{record}; review carry not verified: {e}"),
         Ok(Some(c)) => match &c.generated {
-            Some((_, generated::Proof::Refused(why) | generated::Proof::Waiting(why))) => {
+            Some((
+                _,
+                Err(why) | Ok(generated::Proof::Refused(why) | generated::Proof::Waiting(why)),
+            )) => {
                 format!("{record}; generated files: {why}")
             }
             _ => record,
@@ -1294,7 +1297,12 @@ fn decision(f: &Facts, shared: &Shared, needs_receipt: bool) -> (Vec<Line>, Opti
     } else {
         (
             Line::new(2, Status::Holds, "review receipt not required"),
-            None,
+            // An independent clean can still answer an architect's objection.
+            snapshot
+                .at_head()
+                .clean()
+                .filter(|_| f.authors.as_ref().is_ok_and(|a| !a.is_empty()))
+                .map(|i| &f.evidence.reviews[i]),
         )
     };
     // Report the latest GPT recommendation for manual review only. A later
@@ -1621,14 +1629,18 @@ impl<F: Forge> Gather<'_, F> {
         } else {
             Rest::default()
         };
+        let exempt = matches!(scope, FactsScope::Land) && !rest.needs_receipt(self.rules.receipt);
+        let needs_cutoff = head.as_ref().is_some_and(|head| {
+            evidence.objections.iter().any(|o| o.head == *head)
+                && evidence.reviews.iter().any(|r| r.head == *head && r.clean)
+        });
         let authors = match &pull {
-            _ if matches!(scope, FactsScope::Land) && !rest.needs_receipt(self.rules.receipt) => {
-                Ok(Vec::new())
-            }
+            _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
             Ok(p) => {
                 match crate::authors::authors_or_branch_tasks(self.bus, repo, pr, &p.branch).await {
                     Ok(families) => Ok(families),
+                    Err(e) if exempt => Err(reason(&e)),
                     Err(Error::Invalid(e)) => Err(e),
                     Err(e) => return Err(e),
                 }
@@ -1642,7 +1654,8 @@ impl<F: Forge> Gather<'_, F> {
                         && evidence.reviews.iter().any(|r| r.clean && r.head != head))
                         || evidence.signoffs.iter().any(|s| s.typed && s.head != head)) =>
             {
-                Box::pin(carry::main_merge(
+                Box::pin(carry::landing_merge(
+                    self.forge,
                     dir,
                     repo,
                     head,
@@ -1730,7 +1743,7 @@ impl<F: Forge> Gather<'_, F> {
                 &chain,
                 Ok(None)
                     | Ok(Some(ReviewChain {
-                        generated: Some((_, generated::Proof::Refused(_))),
+                        generated: Some((_, Ok(generated::Proof::Refused(_)))),
                         ..
                     }))
             );
@@ -1802,41 +1815,54 @@ impl<F: Forge> Gather<'_, F> {
         declared: &[hgl_ai_build::recipe::Generated],
         verdicts: &Read<Verdicts>,
     ) -> Read<Option<ReviewChain>> {
-        if self.repo != RECEIPT_CARRY_REPO && declared.is_empty() {
+        let globals = &self.rules.global_paths;
+        if self.repo == RECEIPT_CARRY_REPO
+            && let Some(chain) = carry::review_in(dir, head, main, candidates, globals, &[]).await?
+        {
+            return Ok(Some(ReviewChain {
+                head: head.into(),
+                main: main.into(),
+                ancestors: chain.ancestors,
+                generated: None,
+            }));
+        }
+        if declared.is_empty() {
             return Ok(None);
         }
         let paths = generated::paths(declared);
-        let Some(chain) = carry::review_in(dir, head, main, candidates, &paths).await? else {
+        let Some(g) = carry::review_in(dir, head, main, candidates, globals, &paths)
+            .await?
+            .and_then(|chain| chain.generated(declared))
+        else {
             return Ok(None);
         };
-        let ancestors = chain.ancestors.clone();
-        let generated = if let Some(g) = chain.generated(declared) {
-            let states = match verdicts.as_ref().map_err(Clone::clone)? {
-                Verdicts::States(states) => states.as_slice(),
-                _ => &[],
-            };
-            let proof = Box::pin(generated::verify(
-                &g,
-                &self.trees,
-                Some(self.bus),
-                self.repo,
-                head,
-                main,
-                states,
-            ))
-            .await
-            .map_err(|e| reason(&e))?;
-            Some((g.files, proof))
-        } else if self.repo == RECEIPT_CARRY_REPO {
-            None
-        } else {
-            return Ok(None);
+        // The history is proven even if the build or its summary cannot be read.
+        // Item 4 still checks every ancestor for unresolved threads.
+        let proof = match verdicts {
+            Err(e) => Err(e.clone()),
+            Ok(v) => {
+                let states = match v {
+                    Verdicts::States(states) => states.as_slice(),
+                    _ => &[],
+                };
+                Box::pin(generated::verify(
+                    &g,
+                    &self.trees,
+                    Some(self.bus),
+                    self.repo,
+                    head,
+                    main,
+                    states,
+                ))
+                .await
+                .map_err(|e| reason(&e))
+            }
         };
         Ok(Some(ReviewChain {
             head: head.into(),
             main: main.into(),
-            ancestors,
-            generated,
+            ancestors: g.ancestors,
+            generated: Some((g.files, proof)),
         }))
     }
 

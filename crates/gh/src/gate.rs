@@ -1321,6 +1321,25 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     Step::Merge(line)
 }
 
+async fn update_files(
+    forge: &impl Forge,
+    repo: &str,
+    parent: &str,
+    main: &str,
+) -> Result<(FileList, FileList)> {
+    let to_list = |res: Result<Vec<String>>| match res {
+        Ok(files) => Ok(FileList { files, whole: true }),
+        Err(Error::IncompleteComparison(_)) => Ok(FileList {
+            files: Vec::new(),
+            whole: false,
+        }),
+        Err(e) => Err(e),
+    };
+    let mine = to_list(forge.compare_files(repo, main, parent).await)?;
+    let theirs = to_list(forge.compare_files(repo, parent, main).await)?;
+    Ok((mine, theirs))
+}
+
 /// What `main` gained (`theirs`) that a change (`mine`) must be revalidated for: files both
 /// touch and global paths, at most three of each; also when either list is not known whole
 /// (the API lists at most 300) or `mine` is empty. `None`: nothing, as when `theirs` is
@@ -1496,7 +1515,7 @@ async fn merge_carry_status<F: Forge>(
             &[ahead],
             &verdicts,
             auth.git_read(),
-            carry::Policy::Review,
+            carry::Policy::Review(&rules.global_paths),
             &[],
         )
         .await
@@ -1756,7 +1775,7 @@ pub(crate) async fn review_carries_to<G: Gh>(
         bases,
         &verdicts,
         forge.git_read_token(),
-        carry::Policy::Review,
+        carry::Policy::Review(&s.gate_rules(repo).global_paths),
     )
     .await
     .map_err(Error::Invalid)?
@@ -2188,16 +2207,9 @@ async fn fill<F: Forge>(
             f.checks = Some(forge.commit_checks(repo, &head).await?);
         }
         Need::CompareFiles => {
-            let to_list = |res: Result<Vec<String>>| match res {
-                Ok(files) => Ok(FileList { files, whole: true }),
-                Err(Error::IncompleteComparison(_)) => Ok(FileList {
-                    files: Vec::new(),
-                    whole: false,
-                }),
-                Err(e) => Err(e),
-            };
-            f.mine = Some(to_list(forge.compare_files(repo, main, &head).await)?);
-            f.theirs = Some(to_list(forge.compare_files(repo, &head, main).await)?);
+            let (mine, theirs) = update_files(forge, repo, &head, main).await?;
+            f.mine = Some(mine);
+            f.theirs = Some(theirs);
         }
         Need::Comparison => {
             f.comparison = Some(Box::pin(comparison(forge, repo, main, &head)).await?);
@@ -2221,17 +2233,7 @@ async fn fill<F: Forge>(
                 .and_then(|p| p.first())
                 .cloned()
                 .ok_or_else(|| resp("git/commits", "no parent"))?;
-            let to_list = |res: Result<Vec<String>>| match res {
-                Ok(files) => Ok(FileList { files, whole: true }),
-                Err(Error::IncompleteComparison(_)) => Ok(FileList {
-                    files: Vec::new(),
-                    whole: false,
-                }),
-                Err(e) => Err(e),
-            };
-            let mine = to_list(forge.compare_files(repo, main, &parent).await)?;
-            let theirs = to_list(forge.compare_files(repo, &parent, main).await)?;
-            f.update_files = Some((mine, theirs));
+            f.update_files = Some(update_files(forge, repo, &parent, main).await?);
         }
         Need::Receipts => {
             f.declared = generated::declared(bus, repo).await;
@@ -2307,7 +2309,7 @@ async fn fill<F: Forge>(
                     &[main],
                     &carry_verdicts(f),
                     forge.git_read_token(),
-                    carry::Policy::Review,
+                    carry::Policy::Review(&rules.global_paths),
                 )
                 .await
             } else {
@@ -2367,7 +2369,7 @@ async fn fill<F: Forge>(
                         &[main],
                         &carry_verdicts(f),
                         auth.git_read(),
-                        carry::Policy::Review,
+                        carry::Policy::Review(&rules.global_paths),
                         &paths,
                     )
                     .await
@@ -5750,7 +5752,7 @@ mod tests {
         evaluate(gh, s, bus, repo, number, asked, pr, opts, act, lock, builds).await
     }
 
-    fn fake() -> FakeGh {
+    pub(super) fn fake() -> FakeGh {
         FakeGh::default()
             .approved_landing("hhenson/alpha", HEAD, "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", &fixture("pr-open.json"))
             .on("pulls/7/merge-async", MERGED_ASYNC)

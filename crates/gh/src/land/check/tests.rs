@@ -1467,6 +1467,41 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
     }
 }
 
+#[test]
+fn exempt_receipt_can_answer_an_older_architect_objection() {
+    let recording = recorded();
+    let c = case(&recording, "hgl-ai", 1749);
+    for bump in [false, true] {
+        let mut f = facts(&recording, c);
+        let mut context = shared(&c.repo);
+        context.receipt = bump;
+        context.owner_bar = false;
+        if bump {
+            f.rest.tier = Some(Ok(crate::tier::LandingTier::RecordedBump));
+        }
+        f.evidence.reviews.retain(|r| r.head == c.head);
+        f.evidence.reviews[0].seq = 11;
+        f.evidence.objections.push(Objection {
+            head: c.head.clone(),
+            seq: 10,
+            seat: "architect".into(),
+        });
+        let check = |f: &Facts, expected| {
+            let items = judge(f, &context);
+            assert_eq!(items[1].status, Status::Holds);
+            assert_eq!(items[3].status, expected, "{items:?}");
+        };
+        check(&f, Status::Holds);
+        f.evidence.objections.last_mut().unwrap().seq = 12;
+        check(&f, Status::Fails);
+        f.evidence.objections.last_mut().unwrap().seq = 10;
+        f.authors = Ok(vec![f.evidence.reviews[0].family]);
+        check(&f, Status::Fails);
+        f.authors = Err("unread".into());
+        check(&f, Status::Fails);
+    }
+}
+
 /// Exercise both public decisions, including the gate's on-demand read
 /// boundary. Only Land's common prerequisites are under comparison.
 #[test]
@@ -1485,6 +1520,7 @@ fn gate_and_land_agree_on_the_same_evidence() {
         .unwrap();
     let docs = Regex::new("^docs/").unwrap();
     let optional = Regex::new("^slow$").unwrap();
+    let ci = Regex::new("^ci$").unwrap();
     for (scenario, ready) in [
         ("complete", true),
         ("receipt disabled", true),
@@ -1495,6 +1531,8 @@ fn gate_and_land_agree_on_the_same_evidence() {
         ("advisory with relaxed paths", true),
         ("intermediate objection", true),
         ("generated pending with P1", false),
+        ("generated unread with P1", false),
+        ("required status pending after run", false),
         ("required slow", false),
         ("optional slow", true),
         ("rename out of source", false),
@@ -1589,7 +1627,7 @@ fn gate_and_land_agree_on_the_same_evidence() {
                     land.rest.checks.as_deref().ok()
                 ));
             }
-            "intermediate objection" | "generated pending with P1" => {
+            "intermediate objection" | "generated pending with P1" | "generated unread with P1" => {
                 let middle = "c".repeat(40);
                 let ancestors = vec![middle.clone(), OTHER.into()];
                 land.evidence.reviews[0].head = OTHER.into();
@@ -1613,12 +1651,18 @@ fn gate_and_land_agree_on_the_same_evidence() {
                         files: files.clone(),
                         steps: vec!["check".into()],
                     })));
-                    let waiting = generated::Proof::Waiting("queued".into());
-                    gate.generated_proof = Some(waiting.clone());
-                    let Ok(Verdicts::States(states)) = &mut land.verdicts else {
-                        unreachable!()
+                    let proof = if scenario == "generated unread with P1" {
+                        land.verdicts = Err("unread".into());
+                        Err("unread".into())
+                    } else {
+                        let waiting = generated::Proof::Waiting("queued".into());
+                        gate.generated_proof = Some(waiting.clone());
+                        let Ok(Verdicts::States(states)) = &mut land.verdicts else {
+                            unreachable!()
+                        };
+                        states[0].1 = VerdictState::Building("queued".into());
+                        Ok(waiting)
                     };
-                    states[0].1 = VerdictState::Building("queued".into());
                     let thread = crate::forge::ReviewThread {
                         id: "1".into(),
                         resolved: false,
@@ -1634,7 +1678,7 @@ fn gate_and_land_agree_on_the_same_evidence() {
                     let threads = gate::unresolved_threads(&[thread], "review-bot");
                     land.threads.as_mut().unwrap().bot_on_chain = threads.bot_at(OTHER);
                     gate.threads = Some(threads);
-                    Some((files, waiting))
+                    Some((files, proof))
                 };
                 land.review_chain = Ok(Some(ReviewChain {
                     head: c.head.clone(),
@@ -1642,6 +1686,24 @@ fn gate_and_land_agree_on_the_same_evidence() {
                     ancestors,
                     generated,
                 }));
+            }
+            "required status pending after run" => {
+                rules.relax_paths = vec![docs.clone()];
+                rules.relax_optional = vec![ci.clone()];
+                rules.verdicts_skip_paths = vec![docs.clone()];
+                rules.verdicts_skipped = true;
+                rules.verdicts.clear();
+                let paths = vec![ChangedPath {
+                    path: "docs/guide.md".into(),
+                    previous_path: None,
+                    status: "added".into(),
+                }];
+                gate.comparison = Some(paths.clone());
+                land.comparison = Ok(paths);
+                land.verdicts = Ok(Verdicts::Skipped);
+                let mut pending = check("ci", "queued", None);
+                pending.commit_status = true;
+                land.rest.checks = Ok(vec![check("ci", "completed", Some("success")), pending]);
             }
             "required slow"
             | "optional slow"
@@ -1798,7 +1860,7 @@ fn gate_and_land_agree_on_the_same_evidence() {
         gate.authors = Some(land.authors.clone());
         gate.same_patch = Some(land.same_patch.clone());
         gate.checks = land.rest.checks.clone().ok();
-        gate.verdicts = Some(match land.verdicts.as_ref().unwrap() {
+        gate.verdicts = land.verdicts.as_ref().ok().map(|v| match v {
             Verdicts::States(states) => states.clone(),
             _ => Vec::new(),
         });
@@ -1825,7 +1887,10 @@ fn gate_and_land_agree_on_the_same_evidence() {
         let items = judge(&land, &context);
         let holds = items[..7].iter().all(|line| line.status == Status::Holds);
         assert_eq!(holds, ready, "{scenario}: {items:?}");
-        if scenario == "generated pending with P1" {
+        if scenario == "required status pending after run" {
+            assert_ne!(items[4].status, Status::Holds);
+        }
+        if scenario.ends_with("with P1") {
             assert_eq!(items[3].status, Status::Fails);
             assert!(items[3].record.contains("P0/P1"));
             assert!(matches!(&step, Step::Done(o) if o.failure == gate::GateFailure::Unresolved));

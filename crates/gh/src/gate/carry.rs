@@ -14,8 +14,8 @@ mod patch;
 pub(crate) use patch::{SamePatch, same_patch};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Policy {
-    Review,
+pub(super) enum Policy<'a> {
+    Review(&'a [String]),
     Signoff,
 }
 
@@ -36,7 +36,7 @@ pub(super) async fn from_remote(
     bases: &[&str],
     verdicts: &BTreeMap<&str, Verdict>,
     token: Option<&str>,
-    policy: Policy,
+    policy: Policy<'_>,
 ) -> Proof<Option<Vec<String>>> {
     Ok(
         from_remote_declared(url, head, bases, verdicts, token, policy, &[])
@@ -55,7 +55,7 @@ pub(super) async fn from_remote_declared(
     bases: &[&str],
     verdicts: &BTreeMap<&str, Verdict>,
     token: Option<&str>,
-    policy: Policy,
+    policy: Policy<'_>,
     generated: &[String],
 ) -> Proof<Option<Chain>> {
     from_remote_declared_as(
@@ -78,7 +78,7 @@ pub(super) async fn from_remote_declared_as(
     bases: &[&str],
     verdicts: &BTreeMap<&str, Verdict>,
     auth: GitRead<'_>,
-    policy: Policy,
+    policy: Policy<'_>,
     generated: &[String],
 ) -> Proof<Option<Chain>> {
     let mut wanted = vec![head];
@@ -94,7 +94,7 @@ async fn in_history(
     head: &str,
     bases: &[&str],
     verdicts: &BTreeMap<&str, Verdict>,
-    policy: Policy,
+    policy: Policy<'_>,
     generated: &[String],
 ) -> Proof<Option<Chain>> {
     // ROLE-11 (HPH 2026-11-29, hgl-ai#231): a merge carries when what it merged is
@@ -113,9 +113,18 @@ pub(crate) async fn review_in(
     head: &str,
     main: &str,
     verdicts: &BTreeMap<&str, Verdict>,
+    global_paths: &[String],
     generated: &[String],
 ) -> Proof<Option<Chain>> {
-    in_history(git, head, &[main], verdicts, Policy::Review, generated).await
+    in_history(
+        git,
+        head,
+        &[main],
+        verdicts,
+        Policy::Review(global_paths),
+        generated,
+    )
+    .await
 }
 
 impl Chain {
@@ -150,7 +159,49 @@ pub(crate) async fn main_merge(
     global_paths: &[String],
     check_signoff: bool,
 ) -> Proof<Option<MainMerge>> {
-    main_merge_in(git, repo, head, main, global_paths, check_signoff).await
+    let Some(merge) = main_merge_in(git, repo, head, main, global_paths, check_signoff).await?
+    else {
+        return Ok(None);
+    };
+    // The offline signer check has only the scratch history.
+    if repo != RECEIPT_CARRY_REPO {
+        let merge_bases = success(git, &["merge-base", "--all", &merge.parent, main]).await?;
+        let [base] = merge_bases.split_whitespace().collect::<Vec<_>>()[..] else {
+            return Ok(None);
+        };
+        let mine = files_since(git, base, &merge.parent).await?;
+        let theirs = files_since(git, base, main).await?;
+        if moved_in(&mine, &theirs, global_paths).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(merge))
+}
+
+/// Land must use the same two provider comparisons as the gate, including
+/// their completeness limits, even when the scratch contains both trees.
+pub(crate) async fn landing_merge(
+    forge: &impl crate::forge::Forge,
+    git: &Path,
+    repo: &str,
+    head: &str,
+    main: &str,
+    global_paths: &[String],
+    check_signoff: bool,
+) -> Proof<Option<MainMerge>> {
+    let Some(merge) = main_merge_in(git, repo, head, main, global_paths, check_signoff).await?
+    else {
+        return Ok(None);
+    };
+    if repo != RECEIPT_CARRY_REPO {
+        let (mine, theirs) = super::update_files(forge, repo, &merge.parent, main)
+            .await
+            .map_err(|e| e.to_string())?;
+        if moved_in(&mine, &theirs, global_paths).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(merge))
 }
 
 async fn main_merge_in(
@@ -178,33 +229,19 @@ async fn main_merge_in(
     // independent receipt or sign-off, including any delta base and later findings.
     let candidate = BTreeMap::from([(parent, Verdict::Clean)]);
     let proof = |policy| prove(git, head, &bases, &history, &candidate, policy, &[]);
-    let merge_bases = success(git, &["merge-base", "--all", parent, main]).await?;
-    let [base] = merge_bases.split_whitespace().collect::<Vec<_>>()[..] else {
-        return Ok(None);
-    };
     if repo == RECEIPT_CARRY_REPO {
-        if changed_paths(git, base, main)
-            .await?
-            .iter()
-            .any(|path| global_paths.iter().any(|p| path.starts_with(p.as_bytes())))
-            || proof(Policy::Review).await?.is_none()
-        {
+        if proof(Policy::Review(global_paths)).await?.is_none() {
             return Ok(None);
         }
     } else {
-        // As in the gate's UpdateFiles and ReceiptCarry steps. A shared
-        // document also needs a fresh review under the branch-update policy.
-        let mine = files_since(git, base, parent).await?;
-        let theirs = files_since(git, base, main).await?;
         let commit = crate::forge::CommitMeta {
             sha: sha.into(),
             tree: Some(tree.into()),
             parents: vec![parent.into(), merged.into()],
         };
-        if moved_in(&mine, &theirs, global_paths).is_some()
-            || !matches_update(&commit, parent, main, head, git.predict(parent, main))
-                .await
-                .map_err(|e| e.to_string())?
+        if !matches_update(&commit, parent, main, head, git.predict(parent, main))
+            .await
+            .map_err(|e| e.to_string())?
         {
             return Ok(None);
         }
@@ -273,13 +310,12 @@ async fn prove(
     bases: &[&str],
     base_history: &BTreeSet<&str>,
     verdicts: &BTreeMap<&str, Verdict>,
-    policy: Policy,
+    policy: Policy<'_>,
     generated: &[String],
 ) -> Proof<Option<Chain>> {
-    let declared: BTreeSet<&[u8]> = if policy == Policy::Review {
-        generated.iter().map(|g| g.as_bytes()).collect()
-    } else {
-        BTreeSet::new()
+    let (global_paths, declared): (_, BTreeSet<&[u8]>) = match policy {
+        Policy::Review(paths) => (paths, generated.iter().map(|g| g.as_bytes()).collect()),
+        Policy::Signoff => (&[][..], BTreeSet::new()),
     };
     // Documentation carries by ruling; a declared file carries only with a passing check.
     let allowed = |path: &[u8]| documentation(path) || declared.contains(path);
@@ -298,7 +334,7 @@ async fn prove(
         {
             // A commit on the branch that changes declared generated files alone.
             let changed = changed_paths(git, parent, &commit).await?;
-            if !changed.iter().all(|p| declared.contains(p.as_slice())) {
+            if changed.is_empty() || !changed.iter().all(|p| declared.contains(p.as_slice())) {
                 return Ok(None);
             }
             // Documentation carries by the merge rule only; here a declared file of any
@@ -313,7 +349,8 @@ async fn prove(
                 // No merge above this commit checks the branch against `main`: do it for the
                 // head, as a merge would (hgl-ai#606). Merges lower in the chain check theirs.
                 for base in bases {
-                    let Some(overlap) = disjoint_changes(git, &commit, base, &declared).await?
+                    let Some(overlap) =
+                        disjoint_changes(git, &commit, base, global_paths, &declared).await?
                     else {
                         return Ok(None);
                     };
@@ -391,8 +428,10 @@ async fn prove(
         }
         // A conflict-free merge does not mean a reviewed edit still behaves as reviewed: main
         // may change what it means from another line of the same file (hgl-ai#606).
-        if policy == Policy::Review {
-            let Some(overlap) = disjoint_changes(git, parent, merged, &declared).await? else {
+        if matches!(policy, Policy::Review(_)) {
+            let Some(overlap) =
+                disjoint_changes(git, parent, merged, global_paths, &declared).await?
+            else {
                 return Ok(None);
             };
             rely(
@@ -402,7 +441,7 @@ async fn prove(
                 true,
             );
         }
-        if policy == Policy::Review && auto_tree != *tree {
+        if matches!(policy, Policy::Review(_)) && auto_tree != *tree {
             let diff = output(
                 git,
                 &[
@@ -503,6 +542,7 @@ async fn disjoint_changes(
     git: &(impl HistoryRead + ?Sized),
     parent: &str,
     merged: &str,
+    global_paths: &[String],
     declared: &BTreeSet<&[u8]>,
 ) -> Proof<Option<BTreeSet<Vec<u8>>>> {
     let bases = success(git, &["merge-base", "--all", parent, merged]).await?;
@@ -511,6 +551,12 @@ async fn disjoint_changes(
     };
     let mine = changed_paths(git, base, parent).await?;
     let theirs = changed_paths(git, base, merged).await?;
+    if theirs
+        .iter()
+        .any(|path| global_paths.iter().any(|p| path.starts_with(p.as_bytes())))
+    {
+        return Ok(None);
+    }
     let overlap: BTreeSet<Vec<u8>> = mine.intersection(&theirs).cloned().collect();
     Ok(overlap
         .iter()
@@ -652,7 +698,7 @@ mod scripted {
                     &["main"],
                     &BTreeSet::from(["main"]),
                     &verdicts,
-                    Policy::Review,
+                    Policy::Review(&[]),
                     &["index.json".into()],
                 )
                 .await
@@ -756,7 +802,7 @@ mod scripted {
                 &["main"],
                 &BTreeSet::from(["main"]),
                 &BTreeMap::from([("reviewed", verdict)]),
-                Policy::Review,
+                Policy::Review(&[]),
                 &[],
             )
             .await
@@ -841,7 +887,7 @@ mod tests {
                     .map(|&head| (head, Verdict::Clean))
                     .collect(),
                 None,
-                Policy::Review,
+                Policy::Review(&[]),
             )
             .await
             .unwrap()
@@ -864,7 +910,7 @@ mod tests {
                     .map(|&head| (head, Verdict::Clean))
                     .collect(),
                 None,
-                Policy::Review,
+                Policy::Review(&[]),
                 &generated
                     .iter()
                     .map(ToString::to_string)
@@ -1408,6 +1454,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn landing_merge_uses_both_provider_lists_even_with_complete_scratch_history() {
+        use serde_json::json;
+        let repo = History::new();
+        let parent = repo.commit("change.rs", "reviewed");
+        let main = repo.advance_main("other.rs", "disjoint");
+        repo.git(&["merge", "--no-edit", "main"]);
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let git = repo.0.path().join(".git");
+        let settings = crate::testutil::settings();
+        let edit = json!({"filename": "change.rs", "status": "modified"});
+        let renamed =
+            json!({"filename": "other.rs", "status": "renamed", "previous_filename": "change.rs"});
+        let capped: Vec<_> = (0..300)
+            .map(|i| json!({"filename": format!("docs/{i}"), "status": "added"}))
+            .collect();
+        for (mine, theirs, expected) in [
+            (
+                vec![edit.clone()],
+                vec![json!({"filename": "other.rs"})],
+                true,
+            ),
+            (vec![edit.clone()], capped.clone(), false),
+            (capped, vec![edit.clone()], false),
+            (vec![edit.clone()], vec![renamed.clone()], false),
+            (vec![renamed], vec![edit], false),
+        ] {
+            let gh = crate::gate::tests::fake();
+            gh.rules.lock().unwrap().clear();
+            let gh = gh
+                .on(
+                    &format!("compare/{main}...{parent}"),
+                    &json!({"files":mine}).to_string(),
+                )
+                .on(
+                    &format!("compare/{parent}...{main}"),
+                    &json!({"files":theirs}).to_string(),
+                );
+            let forge = crate::forge::for_repo(&gh, &settings, "alpha").unwrap();
+            let merge = landing_merge(&forge, &git, "alpha", &head, &main, &[], false)
+                .await
+                .unwrap();
+            assert_eq!(merge.is_some(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_commit_is_neither_a_merge_nor_a_regeneration() {
+        let repo = History::new();
+        let reviewed = repo.commit("change.rs", "reviewed");
+        repo.git(&["commit", "--allow-empty", "-m", "empty"]);
+        let head = repo.git(&["rev-parse", "HEAD"]);
+        let main = repo.git(&["rev-parse", "main"]);
+        let candidates = BTreeMap::from([(reviewed.as_str(), Verdict::Clean)]);
+        for paths in [vec![], vec!["generated.txt".into()]] {
+            assert!(
+                review_in(
+                    &repo.0.path().join(".git"),
+                    &head,
+                    &main,
+                    &candidates,
+                    &[],
+                    &paths
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+        assert!(
+            repo.carry_declared(&[&reviewed], &["generated.txt"])
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn carries_across_only_clean_first_parent_merges_of_main() {
         let repo = History::new();
         let reviewed = repo.commit("pr", "reviewed");
@@ -1674,7 +1796,7 @@ mod tests {
             &[&repo.git(&["rev-parse", "main"])],
             &BTreeMap::from([(reviewed.as_str(), Verdict::Findings)]),
             None,
-            Policy::Review,
+            Policy::Review(&[]),
             &[MAP.to_string()],
         )
         .await

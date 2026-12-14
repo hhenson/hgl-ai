@@ -80,11 +80,11 @@ impl<'a> CheckRules<'a> {
         let Some(checks) = checks else {
             return result;
         };
-        for name in self
+        let required = self
             .required
             .iter()
-            .chain(self.relax_required.iter().filter(|_| skipped))
-        {
+            .chain(self.relax_required.iter().filter(|_| skipped));
+        for name in required.clone() {
             if !checks.iter().any(|c| c.name == *name) && !result.absent.contains(&name.as_str()) {
                 result.absent.push(name);
             }
@@ -95,7 +95,7 @@ impl<'a> CheckRules<'a> {
                 .iter()
                 .all(|n| checks.iter().any(|c| c.name == *n && c.passed()));
         let optional = |name: &str| {
-            !self.required.iter().any(|n| n == name)
+            !required.clone().any(|n| n == name)
                 && self.relax_optional.iter().any(|r| r.is_match(name))
         };
         for check in checks {

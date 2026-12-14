@@ -692,6 +692,19 @@ async fn only_the_current_tree_can_fail_and_a_new_receipt_alone_cannot_readmit_i
 
 #[tokio::test]
 async fn merge_only_keeps_its_place_but_a_new_tree_or_a_hold_joins_last() {
+    // A carried review needs the forge's own comparison of the reviewed
+    // parent and main, in addition to the automatic tree in the scratch.
+    let updated = |t: &Rig, parent: &str| {
+        let fx = t.queue_forge(false);
+        fx.api.set(|r| {
+            r.commit(parent, &t.r.m1);
+            r.commit(&t.main, &t.r.m1);
+            for rev in [parent, &t.main, &t.r.m1] {
+                r.root_from_git(&t.r.seed, rev, rev);
+            }
+        });
+        fx
+    };
     let mut t = Rig::start(false).await;
     let mut coord = Coordinator::default();
     t.review(7, &t.r.head, Verdict::Clean).await;
@@ -701,8 +714,9 @@ async fn merge_only_keeps_its_place_but_a_new_tree_or_a_hold_joins_last() {
     git(&t.r.seed, &["checkout", "-B", "feature", &t.r.head]);
     git(&t.r.seed, &["merge", "--no-edit", "main"]);
     git(&t.r.seed, &["push", "origin", "feature"]);
+    let reviewed = t.r.head.clone();
     t.r.head = git(&t.r.seed, &["rev-parse", "HEAD"]);
-    t.reconcile(&mut coord, false).await.unwrap();
+    t.look(&mut coord, &updated(&t, &reviewed)).await.unwrap();
     let merge = t.snapshot().await;
     assert_eq!(merge["targets"][0]["expected"], t.r.head);
     assert_eq!(merge["positions"][0]["tree"], old["positions"][0]["tree"]);
@@ -726,9 +740,10 @@ async fn merge_only_keeps_its_place_but_a_new_tree_or_a_hold_joins_last() {
     git(&t.r.seed, &["checkout", "b"]);
     git(&t.r.seed, &["merge", "--no-edit", "main"]);
     git(&t.r.seed, &["push", "origin", "b"]);
+    let reviewed = t.b.clone();
     t.b = git(&t.r.seed, &["rev-parse", "HEAD"]);
     t.review(9, &t.c, Verdict::Clean).await;
-    t.reconcile(&mut Coordinator::default(), false)
+    t.look(&mut Coordinator::default(), &updated(&t, &reviewed))
         .await
         .unwrap();
     let restarted = t.snapshot().await;
@@ -739,12 +754,12 @@ async fn merge_only_keeps_its_place_but_a_new_tree_or_a_hold_joins_last() {
             changed["positions"][i]["tree"]
         );
     }
-    let held = t.queue_forge(false);
+    let held = updated(&t, &reviewed);
     held.api.set(|r| r.set_labels(8, &["hold"]));
     t.look(&mut coord, &held).await.unwrap();
     let without = t.snapshot().await;
     assert_eq!(without["targets"].as_array().unwrap().len(), 2);
-    t.reconcile(&mut Coordinator::default(), false)
+    t.look(&mut Coordinator::default(), &updated(&t, &reviewed))
         .await
         .unwrap();
     let released = t.snapshot().await;
