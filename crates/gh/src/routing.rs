@@ -89,9 +89,9 @@ pub fn redirect(g: &Github, note: &mut Note, review_tasks: &[TaskKey]) -> Result
         routed.issue = receipt.pr;
     } else if routed.kind != Kind::Ready {
         return Ok(());
-    } else if !to_controller && !routed.recipient.is_reserved() {
-        // Inbox retries and outside-turn sends may already name the coordinator.
-        // Start with the controller envelope just as the task endpoint does.
+    } else if !to_controller {
+        // Check the configured coordinator even when explicitly addressed.
+        // A reserved name such as "all" must not bypass automatic routing.
         routed.recipient = Seat::new(&g.controller)?;
     }
     if routed.recipient.as_str() == g.controller {
@@ -4270,6 +4270,54 @@ mod tests {
             assert_eq!(n, original);
         }
     }
+    #[test]
+    fn invalid_review_seats_block_both_ready_addresses_but_not_forge_reads() {
+        let mut cfg = hgl_ai_config::Config::new("test");
+        let controller = cfg.controller().unwrap();
+        let repo = "hgl-compiler";
+        for (coord, reviewer, field) in [
+            ("coord", controller.as_str(), "github.review_pools"),
+            ("coord", "coord", "github.review_pools"),
+            ("all", "r1", "github.coord_seat"),
+        ] {
+            cfg.github.coord_seat = coord.into();
+            cfg.github.review_pools.insert(
+                repo.into(),
+                ReviewPool {
+                    seats: vec![Seat::new(reviewer).unwrap()],
+                    ..Default::default()
+                },
+            );
+            assert!(cfg.github.routes_notes(repo));
+            let reads = Settings::for_task_reads(&cfg).unwrap();
+            assert!(reads.review_pools.is_empty());
+            let error = Settings::from_config(&cfg).unwrap_err().to_string();
+            assert!(error.contains(field), "{error}");
+            let mut text = Note::new(
+                Seat::new("w1").unwrap(),
+                controller.clone(),
+                Kind::Note,
+                "Ready: hgl-compiler#7",
+            );
+            text.repo = Some(repo.into());
+            text.issue = 7;
+            text.head = Some("a".repeat(40));
+            redirect(&cfg.github, &mut text, &[]).unwrap();
+            assert_eq!(text.recipient, controller);
+            for recipient in [controller.clone(), Seat::new(coord).unwrap()] {
+                let mut ready = Note {
+                    recipient,
+                    kind: Kind::Ready,
+                    ..text.clone()
+                };
+                let original = ready.clone();
+                let refusal = redirect(&cfg.github, &mut ready, &[]).unwrap_err();
+                assert_eq!(refusal.to_string(), error);
+                assert_eq!(ready, original);
+            }
+        }
+    }
+
     #[test]
     fn typed_ready_and_forge_text_use_the_checked_review_destinations() {
         let mut g = Github::default();

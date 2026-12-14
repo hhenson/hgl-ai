@@ -815,10 +815,25 @@ impl Github {
         Ok(seat)
     }
 
+    /// Coordinator startup and automatic sends must accept the same reviewer seats.
+    pub fn routing_coordinator(&self) -> Result<Seat> {
+        let coord = self.coordinator(self.repos.iter().any(|repo| self.routes_notes(repo)))?;
+        for (repo, pool) in &self.review_pools {
+            if pool.all_seats().any(|seat| {
+                seat.is_reserved() || seat.as_str() == self.controller || *seat == coord
+            }) {
+                return Err(ConfigError::Invalid(format!(
+                    "github.review_pools.{repo}: give reviewer seats"
+                )));
+            }
+        }
+        Ok(coord)
+    }
+
     /// Destination of a typed Ready or ordinary review receipt addressed to the controller.
     pub fn review_destination(&self, repo: &str, controller: &Seat) -> Result<Seat> {
         if self.routes_notes(repo) {
-            self.coordinator(true)
+            self.routing_coordinator()
         } else {
             Ok(controller.clone())
         }

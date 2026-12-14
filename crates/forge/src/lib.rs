@@ -304,9 +304,7 @@ fn repo_credentials(
 
 impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
-        let g = &cfg.github;
-        let coord = g.coordinator(g.repos.iter().any(|repo| g.routes_notes(repo)))?;
-        Self::load(cfg, Some(coord))
+        Self::load(cfg, Some(cfg.github.routing_coordinator()?))
     }
 
     /// Task checkout and standing-comment reads do not route notes. Keep their
@@ -365,16 +363,6 @@ impl Settings {
             BTreeMap::new()
         };
         let coord_seat = coordinator.unwrap_or_else(|| controller.clone());
-        for (repo, pool) in &g.review_pools {
-            if pool
-                .all_seats()
-                .any(|seat| seat.is_reserved() || *seat == controller || *seat == coord_seat)
-            {
-                return Err(invalid(format!(
-                    "github.review_pools.{repo}: give reviewer seats"
-                )));
-            }
-        }
         let resolved_repos: BTreeMap<String, forge::ResolvedRepo> = cfg
             .resolve_forge_repos()
             .map_err(|e| invalid(e.to_string()))?
