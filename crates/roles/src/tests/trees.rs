@@ -122,6 +122,22 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     );
 
     std::fs::write(log(&unproved).join("pid"), i32::MAX.to_string()).unwrap();
+    // Stop after reconciliation at the clone lock. The prompt must already
+    // be gone, and the displaced record must still make the retry possible.
+    let clone_lock = path.parent().unwrap().join("demo.lock");
+    std::fs::remove_file(&clone_lock).unwrap();
+    std::fs::create_dir(&clone_lock).unwrap();
+    let error = roles
+        .salvage(&bridge, &seat, &generation)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("sleep salvage failed"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert!(dir.join(hgl_ai_tree::REMOVING_FILE).is_file());
+    std::fs::remove_dir(&clone_lock).unwrap();
     let mut other = unrelated_holder(&unrelated);
     std::os::unix::fs::symlink(&unrelated, dir.join("turn.lock")).unwrap();
     roles.salvage(&bridge, &seat, &generation).await.unwrap();

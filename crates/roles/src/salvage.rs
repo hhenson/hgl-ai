@@ -60,7 +60,10 @@ impl Service {
         let seat = seat.clone();
         tokio::task::spawn_blocking(move || {
             let tree = generation;
-            let removed = trees
+            guard
+                .clear()
+                .map_err(|e| BusError::Nats(format!("clearing displaced turn: {e}")))?;
+            trees
                 .remove_generation(
                     &seat,
                     &tree.task,
@@ -68,11 +71,6 @@ impl Service {
                     Some((&tree.created_at, tree.seq, tree.handoff_seq)),
                 )
                 .map_err(|_| BusError::Nats("sleep salvage failed".into()))?;
-            if removed.is_some() {
-                guard
-                    .clear()
-                    .map_err(|e| BusError::Nats(format!("clearing displaced turn: {e}")))?;
-            }
             Ok::<_, BusError>(())
         })
         .await

@@ -21,7 +21,6 @@ async fn start(root: &std::path::Path) -> FileLock {
 #[tokio::test]
 async fn the_published_slot_does_not_hold_a_finished_turn_lock() {
     let d = tempfile::tempdir().unwrap();
-    let dir = d.path().join("w1/demo-1");
     let lock = start(d.path()).await;
     let slot = crate::proc::TreeSlot::default();
     let run = run(
@@ -38,14 +37,71 @@ async fn the_published_slot_does_not_hold_a_finished_turn_lock() {
     .await;
     assert!(run.ended.success());
     drop(lock);
-    let next = FileLock::try_turn(d.path(), &dir)
-        .unwrap()
-        .expect("immediately free");
+    let next = start(d.path()).await;
     let published = slot.lock().unwrap();
     let file = published.as_ref().unwrap().lock.as_ref().unwrap();
     use std::os::unix::fs::MetadataExt as _;
     let meta = file.metadata().unwrap();
     assert_eq!(next.id(), Some((meta.dev(), meta.ino())));
+}
+
+/// Run the listing in the child so the parent inspector cannot be mistaken
+/// for a fork of the bridge between fork and exec.
+#[tokio::test]
+async fn listing_child() {
+    use std::io::Read as _;
+    let Some(root) = std::env::var_os("HGL_TEST_LISTING_ROOT") else {
+        return;
+    };
+    let parent: i32 = std::env::var("HGL_TEST_INSPECTOR")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let lock = start(root.as_ref()).await;
+    let tree = crate::proc::TreeId {
+        lock: lock.listing_file(),
+        lock_path: Some(lock.path().to_owned()),
+        ..Default::default()
+    };
+    for (event, expected) in [("locked", true), ("listed", false)] {
+        eprintln!("{event}");
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        assert_eq!(crate::proc::members(&tree).contains(&parent), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_inspector_is_not_a_holder_at_turn_end() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::process::{Command, Stdio};
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("w1/demo-1");
+    let path = FileLock::try_turn(d.path(), &dir)
+        .unwrap()
+        .unwrap()
+        .path()
+        .to_owned();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "launch_tests::listing_child", "--nocapture"])
+        .env("HGL_TEST_LISTING_ROOT", d.path())
+        .env("HGL_TEST_INSPECTOR", std::process::id().to_string())
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut events = BufReader::new(child.stderr.take().unwrap()).lines();
+    let input = child.stdin.as_mut().unwrap();
+    assert_eq!(events.next().unwrap().unwrap(), "locked");
+    // Positive control: the child's listing sees this process with a file open.
+    let visible = std::fs::File::open(path).unwrap();
+    input.write_all(b"1").unwrap();
+    assert_eq!(events.next().unwrap().unwrap(), "listed");
+    drop(visible);
+    let mut inspection = std::pin::pin!(FileLock::turn(d.path(), &dir, Purpose::Inspect));
+    assert!(futures::poll!(&mut inspection).is_pending());
+    input.write_all(b"2").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(matches!(inspection.await.unwrap(), Acquisition::Taken(_)));
 }
 
 /// A child keeps the old descriptor open while the name is reused. A second

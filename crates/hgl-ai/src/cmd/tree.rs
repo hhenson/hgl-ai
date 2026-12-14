@@ -205,9 +205,8 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
         }
         let (seat, review, task) = (a.seat.clone(), a.review, task.clone());
         tokio::task::spawn_blocking(move || {
-            let removed = trees.remove(&seat, &task, review)?;
             held.clear()?;
-            Ok::<_, anyhow::Error>(removed)
+            Ok::<_, anyhow::Error>(trees.remove(&seat, &task, review)?)
         })
         .await??
     } else {

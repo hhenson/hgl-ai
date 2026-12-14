@@ -128,6 +128,12 @@ impl Service {
                 kept.push(format!("- {key}: removed; its record names {}", rec.key()));
                 continue;
             }
+            // The clean removal record is still present, so a failure here
+            // can resume before deregistration and the final directory rename.
+            if let Err(e) = guard.clear() {
+                kept.push(format!("- {key}: clearing the turn prompt: {e}"));
+                continue;
+            }
             // Deregistered only while the registry holds this tree's record: a tree made
             // anew at the key keeps its own. A failure leaves the record and the directory
             // for the next pass.
@@ -148,13 +154,10 @@ impl Service {
             }
             let (trees, dir) = (self.trees.clone(), t.dir.clone());
             let res = tokio::task::spawn_blocking(move || {
-                let r = trees
+                let _guard = guard;
+                trees
                     .finish_removal(&dir, &record)
-                    .map_err(|e| e.to_string())?;
-                if r.is_none() {
-                    guard.clear().map_err(|e| e.to_string())?;
-                }
-                Ok::<_, String>(r)
+                    .map_err(|e| e.to_string())
             })
             .await;
             match res {

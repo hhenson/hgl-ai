@@ -151,11 +151,10 @@ impl<B: BusApi> RoleService<B> for Service {
             crate::cleanup::stop_tree_runs(host, &seat, &dir).await?;
             let trees = self.trees.clone();
             tokio::task::spawn_blocking(move || {
-                let removed = trees
-                    .remove(&seat, &task, review)
-                    .map_err(|e| e.to_string())?;
                 guard.clear().map_err(|e| e.to_string())?;
-                Ok(removed)
+                trees
+                    .remove(&seat, &task, review)
+                    .map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| format!("removal panicked: {e}"))?

@@ -110,7 +110,7 @@ impl FileLock {
 
     /// A name outlives its checkout. Use only the two layout components, even
     /// for a tree that does not exist yet. Never unlink a lock file.
-    fn open_turn(root: &Path, dir: &Path, inherit: bool) -> std::io::Result<Self> {
+    fn open_turn(root: &Path, dir: &Path, purpose: Purpose) -> std::io::Result<Self> {
         use sha2::{Digest, Sha256};
         use std::os::unix::fs::OpenOptionsExt as _;
         use std::path::Component::Normal;
@@ -120,6 +120,15 @@ impl FileLock {
         else {
             return Err(invalid());
         };
+        let locks = hgl_ai_config::work_locks::ensure(root)?;
+        // Seat names are lowercase. Repositories allow mixed ASCII case, so
+        // fold them wherever the seat directory treats those names as aliases.
+        #[cfg(target_os = "macos")]
+        let task = if case_sensitive(root, seat)? {
+            task.to_owned()
+        } else {
+            task.to_ascii_lowercase()
+        };
         let hash = hex::encode(
             Sha256::new()
                 .chain_update(seat.as_encoded_bytes())
@@ -127,22 +136,39 @@ impl FileLock {
                 .chain_update(task.as_encoded_bytes())
                 .finalize(),
         );
-        let path = hgl_ai_config::work_locks::ensure(root)?.join(format!("turn-{hash}.lock"));
+        let path = locks.join(format!("turn-{hash}.lock"));
+        let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        // Darwin can keep even the brief open-before-flock window out of lsof.
+        #[cfg(target_os = "macos")]
+        let flags = if matches!(purpose, Purpose::Inspect) {
+            flags | libc::O_EXLOCK
+        } else {
+            flags
+        };
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.read(true).mode(0o600).custom_flags(flags);
+        let not_regular = || std::io::Error::other("the turn lock is not a regular file");
         let file = options
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)?;
+            .open(&path)
+            .map_err(|e| {
+                // Darwin rejects O_EXLOCK on a FIFO before fstat. Use the
+                // name only to explain a failed open, never to accept one.
+                if e.kind() == std::io::ErrorKind::Unsupported
+                    && path.symlink_metadata().is_ok_and(|m| !m.is_file())
+                {
+                    not_regular()
+                } else {
+                    e
+                }
+            })?;
         let meta = file.metadata()?;
         if !meta.is_file() {
-            return Err(std::io::Error::other("the turn lock is not a regular file"));
+            return Err(not_regular());
         }
-        let (file, writer) = if inherit {
+        let (file, writer) = if matches!(purpose, Purpose::Start) {
             use std::os::unix::fs::MetadataExt as _;
             let reader = options.write(false).create(false).open(&path)?;
             let other = reader.metadata()?;
@@ -161,12 +187,27 @@ impl FileLock {
         })
     }
 
-    /// A non-blocking maintenance pass. Never change the previous input.
-    pub fn try_turn(root: &Path, dir: &Path) -> std::io::Result<Option<Self>> {
-        let lock = Self::open_turn(root, dir, false)?;
+    /// A waiting inspector must not appear in the ending turn's holder
+    /// listing. Close a failed open before returning to the retry timer.
+    fn inspect(root: &Path, dir: &Path) -> std::io::Result<Option<Self>> {
+        let opened = Self::open_turn(root, dir, Purpose::Inspect);
+        #[cfg(target_os = "macos")]
+        if matches!(&opened, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
+            return Ok(None);
+        }
+        let lock = opened?;
+        #[cfg(not(target_os = "macos"))]
         if !try_flock(&lock.file)? {
             return Ok(None);
         }
+        Ok(Some(lock))
+    }
+
+    /// A non-blocking maintenance pass. Never change the previous input.
+    pub fn try_turn(root: &Path, dir: &Path) -> std::io::Result<Option<Self>> {
+        let Some(lock) = Self::inspect(root, dir)? else {
+            return Ok(None);
+        };
         Ok(match lock.acquired(dir, Purpose::Inspect)? {
             TurnLock::Taken(guard) => Some(guard),
             TurnLock::Busy(_) => None,
@@ -177,8 +218,15 @@ impl FileLock {
     /// only succeeds once this very descriptor holds the lock, even if the
     /// process listing failed or returned nothing.
     pub async fn turn(root: &Path, dir: &Path, purpose: Purpose) -> std::io::Result<TurnLock> {
-        let lock = Self::open_turn(root, dir, matches!(purpose, Purpose::Start))?;
-        if !patient_turn(&lock.file).await? {
+        if matches!(purpose, Purpose::Inspect) {
+            return match patient_turn(|| Self::inspect(root, dir)).await? {
+                Some(lock) => lock.acquired(dir, purpose),
+                None => Ok(TurnLock::Busy("held by another process".into())),
+            };
+        }
+        let lock = Self::open_turn(root, dir, purpose)?;
+        let acquire = || try_flock(&lock.file).map(|taken| taken.then_some(()));
+        if patient_turn(acquire).await?.is_none() {
             let tree = TreeId {
                 lock: Some(lock.file.clone()),
                 lock_path: Some(lock.path.clone()),
@@ -193,7 +241,7 @@ impl FileLock {
             };
             tracing::warn!(lock = %lock.path.display(), ?holders, "killing the holders of a turn lock");
             proc::reap(&tree, grace, Duration::from_secs(10)).await;
-            if !patient_turn(&lock.file).await? {
+            if patient_turn(acquire).await?.is_none() {
                 return Ok(TurnLock::Busy("a process survived the reap".into()));
             }
         }
@@ -213,7 +261,8 @@ impl FileLock {
         Ok(TurnLock::Taken(self))
     }
 
-    /// Clear a previous prompt at turn start or once its tree has been removed.
+    /// Clear at turn start or before committing removal. A failed clear must
+    /// leave a tree to retry, and a crash after removal must leave no prompt.
     pub fn clear(&self) -> std::io::Result<()> {
         self.writer.as_ref().unwrap_or(&self.file).set_len(0)
     }
@@ -256,14 +305,35 @@ impl FileLock {
     }
 }
 
-async fn patient_turn(file: &File) -> std::io::Result<bool> {
+/// Query the parent, since the checkout may not exist or may be replaced.
+/// Before the first seat directory is created it inherits the work volume.
+#[cfg(target_os = "macos")]
+fn case_sensitive(root: &Path, seat: &std::ffi::OsStr) -> std::io::Result<bool> {
+    fn query(dir: &Path) -> std::io::Result<bool> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+        // SAFETY: path is a live, NUL-terminated string.
+        match unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) } {
+            -1 => Err(std::io::Error::last_os_error()),
+            value => Ok(value != 0),
+        }
+    }
+    match query(&root.join(seat)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => query(root),
+        result => result,
+    }
+}
+
+async fn patient_turn<T>(
+    mut acquire: impl FnMut() -> std::io::Result<Option<T>>,
+) -> std::io::Result<Option<T>> {
     for _ in 0..5 {
-        if try_flock(file)? {
-            return Ok(true);
+        if let Some(lock) = acquire()? {
+            return Ok(Some(lock));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    try_flock(file)
+    acquire()
 }
 
 /// One-release transition. Only a regular, locked old file can prove that
@@ -393,6 +463,23 @@ mod tests {
         drop((shared, stdin));
         let _held = start(d.path(), &dir).await;
         assert_eq!(std::fs::metadata(&t).unwrap().len(), 0, "emptied again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repository_spellings_share_a_lock_exactly_when_they_share_a_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let mixed = root.path().join("w1/Demo-7-review");
+        let lower = root.path().join("w1/demo-7-review");
+        let held = start(root.path(), &mixed).await;
+        std::fs::create_dir_all(&mixed).unwrap();
+        let aliases = lower.try_exists().unwrap();
+        let blocked = || FileLock::try_turn(root.path(), &lower).unwrap().is_none();
+        assert_eq!(blocked(), aliases);
+        std::fs::remove_dir(&mixed).unwrap();
+        assert_eq!(blocked(), aliases);
+        std::fs::create_dir(&lower).unwrap();
+        assert_eq!(blocked(), aliases);
+        drop(held);
     }
 
     #[tokio::test(start_paused = true)]

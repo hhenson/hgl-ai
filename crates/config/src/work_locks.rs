@@ -16,49 +16,55 @@ pub fn is_turn_lock(name: &str) -> bool {
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Check and change the same directory, never the target of a link.
+#[cfg(unix)]
+fn protect(dir: &Path, mode: impl Fn(u32) -> u32) -> io::Result<()> {
+    use std::os::unix::fs::{
+        DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+    };
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode(0o777))
+        .create(dir)?;
+    let handle = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    let meta = handle.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::other(format!(
+            "{} must be owned by the current user",
+            dir.display()
+        )));
+    }
+    let current = meta.mode() & 0o7777;
+    let wanted = mode(current);
+    if current != wanted {
+        handle.set_permissions(std::fs::Permissions::from_mode(wanted))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn protect(dir: &Path, _mode: impl Fn(u32) -> u32) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} must be a real directory",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Every creator uses the same permissions, including commands run before bridge startup.
 /// Upgrade an existing directory in place, preserving all open lock files.
 pub fn ensure(work_root: &Path) -> io::Result<PathBuf> {
-    let clones = work_root.join("clones");
-    std::fs::create_dir_all(&clones)?;
-    if !clones.symlink_metadata()?.is_dir() {
-        return Err(io::Error::other("clones must be a real directory"));
-    }
+    // Protect the name .locks before using it. Keep existing clone access for readers.
+    protect(&work_root.join("clones"), |mode| mode & !0o022)?;
     let dir = path(work_root);
-    let mut create = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        create.mode(0o700);
-    }
-    if let Err(e) = create.create(&dir)
-        && e.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(e);
-    }
-    #[cfg(not(unix))]
-    if !dir.symlink_metadata()?.is_dir() {
-        return Err(io::Error::other("clones/.locks must be a real directory"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
-        // Check and change the same directory, never the target of a link.
-        let handle = std::fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&dir)?;
-        let meta = handle.metadata()?;
-        // SAFETY: geteuid has no preconditions.
-        if meta.uid() != unsafe { libc::geteuid() } {
-            return Err(io::Error::other(
-                "clones/.locks must be owned by the current user",
-            ));
-        }
-        if meta.mode() & 0o7777 != 0o700 {
-            handle.set_permissions(std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
+    protect(&dir, |_| 0o700)?;
     Ok(dir)
 }
 
@@ -75,6 +81,26 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
         symlink(root.path(), dir).unwrap();
         assert!(ensure(root.path()).is_err());
+    }
+
+    #[test]
+    fn protect_the_parent_before_using_the_lock_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let clones = root.path().join("clones");
+        let outside = tempfile::tempdir().unwrap();
+        symlink(outside.path(), &clones).unwrap();
+        assert!(ensure(root.path()).is_err());
+        assert!(!outside.path().join(".locks").exists());
+        std::fs::remove_file(&clones).unwrap();
+        std::fs::create_dir(&clones).unwrap();
+        for (initial, expected) in [(0o777, 0o755), (0o775, 0o755), (0o750, 0o750)] {
+            std::fs::set_permissions(&clones, std::fs::Permissions::from_mode(initial)).unwrap();
+            ensure(root.path()).unwrap();
+            assert_eq!(
+                clones.metadata().unwrap().permissions().mode() & 0o777,
+                expected
+            );
+        }
     }
 
     #[test]

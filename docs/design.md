@@ -498,11 +498,16 @@ must match before and after the holder listing. Cleanup proceeds only once it
 has acquired the lock, even when no holders are visible.
 
 The digest covers `<seat>/<task directory name>`, including review trees and `_inbox`.
-The first clone, registry or turn lock user sets an owned `clones/.locks` directory
-to mode 0700 in place. The bridge checks this at startup. A link or another owner
-is an error. Seatbelt denies the directory even under a broader grant.
+On case-insensitive macOS volumes the task name is folded to ASCII lowercase
+before hashing, even before the checkout exists. A waiting inspection closes
+failed opens between attempts so the reaper cannot mistake it for a holder.
+The first clone, registry or turn lock user removes group and other write access
+from `clones` and sets `clones/.locks` to mode 0700 in place. The bridge checks
+both at startup. A link or another owner is an error. Seatbelt denies the lock
+directory even under a broader grant.
 The agent inherits the lock while it reads its prompt from a pipe.
-Removal clears the prompt and keeps the lock file for the next tree at that name.
+Removal clears the prompt under the lock before deleting the tree, so a failed
+clear leaves a retryable record. The next tree at that name uses the same lock.
 
 During the transition a held regular `turn.lock` in the tree also blocks work.
 The bridge checks it read-only after taking the new lock. It never follows links
