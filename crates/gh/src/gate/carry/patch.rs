@@ -5,7 +5,7 @@ use super::{
     BTreeMap, BTreeSet, HistoryRead, Path, Proof, Verdict, changed_paths, output, success,
 };
 use crate::gate::{VerdictResult, VerdictState};
-use crate::train::history::Prediction;
+use crate::land::history::Prediction;
 use hgl_ai_proto::build::{VerdictValue, VerdictWord};
 
 #[derive(Debug, Clone)]
@@ -45,18 +45,6 @@ impl SamePatch {
                 })
             })
     }
-}
-
-/// Take eligible receipts in stream order. Only a later independent clean
-/// review can clear findings on the same commit.
-pub(crate) fn latest_verdicts<'a>(
-    ordered: impl IntoIterator<Item = (&'a str, Verdict)>,
-) -> BTreeMap<&'a str, Verdict> {
-    let mut latest = BTreeMap::new();
-    for (head, verdict) in ordered {
-        latest.insert(head, verdict);
-    }
-    latest
 }
 
 async fn patch_id(git: &(impl HistoryRead + ?Sized), from: &str, to: &str) -> Proof<String> {

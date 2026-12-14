@@ -1,9 +1,12 @@
 //! Exercise the printed secret step on a fresh pseudo-terminal.
 
 use super::*;
+use hgl_ai_test_hub::exit::Exit;
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::retry_on_intr;
 use std::fs::File;
 use std::io::{self, Read as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::fd::{AsFd, AsRawFd as _, FromRawFd as _};
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, Stdio};
 
@@ -66,7 +69,7 @@ fn echoes(tty: &File) -> bool {
     settings(tty).c_lflag & libc::ECHO != 0
 }
 
-pub(super) fn check(input: impl Fn(&mut File, libc::pid_t), continues: bool) {
+pub(super) fn check(name: &str, input: impl Fn(&mut File, libc::pid_t), continues: bool) {
     let dir = tempfile::tempdir().unwrap();
     let sys = Fake::new(dir.path(), Os::Linux);
     let mut root = Root {
@@ -93,7 +96,7 @@ pub(super) fn check(input: impl Fn(&mut File, libc::pid_t), continues: bool) {
         .args(["-c", &inherited])
         .process_group(0)
         .stderr(Stdio::piped());
-    run(shell, &input, continues);
+    run(shell, name, &input, continues);
 
     // Also exercise the unmodified /dev/tty redirections on the Ubuntu path.
     #[cfg(target_os = "linux")]
@@ -109,11 +112,11 @@ pub(super) fn check(input: impl Fn(&mut File, libc::pid_t), continues: bool) {
                 Ok(())
             });
         }
-        run(shell, &input, continues);
+        run(shell, name, &input, continues);
     }
 }
 
-fn run(mut command: Command, input: &impl Fn(&mut File, libc::pid_t), continues: bool) {
+fn run(mut command: Command, name: &str, input: &impl Fn(&mut File, libc::pid_t), continues: bool) {
     let (mut master, slave) = terminal();
     assert!(echoes(&slave));
     command
@@ -140,18 +143,65 @@ fn run(mut command: Command, input: &impl Fn(&mut File, libc::pid_t), continues:
     drop(command);
     let group = child.id() as libc::pid_t;
     let mut session = Session(Some(child));
-    // The actual prompt is written only after stty has disabled echo.
-    let mut shown = [0; TOKEN_PROMPT.len()];
-    if let Some(pipe) = &mut session.0.as_mut().unwrap().stderr {
-        pipe.read_exact(&mut shown).unwrap();
+    let child = session.0.as_mut().unwrap();
+    let exit = Exit::listen(child.id()).expect("register shell exit before sending input");
+    let pipe = child.stderr.take();
+    let mode = if pipe.is_some() {
+        "inherited tty"
     } else {
-        master.read_exact(&mut shown).unwrap();
+        "/dev/tty"
+    };
+    // One hang guard across partial prompt reads, interrupted syscalls and shell exit.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let wait = |events: &mut [PollFd<'_>], phase: &str| {
+        let ready = retry_on_intr(|| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            poll(events, Some(&remaining.try_into().unwrap()))
+        })
+        .unwrap();
+        assert!(ready > 0, "{mode}, {name}: hung waiting for {phase}");
+    };
+
+    // The parent keeps the slave open, so an early exit need not give the master EOF.
+    let source = pipe.as_ref().map_or_else(|| master.as_fd(), AsFd::as_fd);
+    let mut shown = [0; TOKEN_PROMPT.len()];
+    let mut used = 0;
+    while used < shown.len() {
+        let mut events = [
+            PollFd::new(&source, PollFlags::IN),
+            PollFd::new(&exit, PollFlags::IN),
+        ];
+        wait(&mut events, "the complete token prompt");
+        assert!(
+            events[1].revents().is_empty(),
+            "{mode}, {name}: shell exited before input"
+        );
+        assert!(
+            events[0].revents().contains(PollFlags::IN),
+            "{mode}, {name}: prompt stream closed"
+        );
+        let n = retry_on_intr(|| rustix::io::read(source, &mut shown[used..])).unwrap();
+        assert_ne!(n, 0, "{mode}, {name}: EOF in prompt");
+        used += n;
     }
-    assert_eq!(shown, TOKEN_PROMPT.as_bytes());
+    assert_eq!(shown, TOKEN_PROMPT.as_bytes(), "{mode}, {name}");
     assert!(!echoes(&slave));
     input(&mut master, group);
-    let output = session.0.take().unwrap().wait_with_output().unwrap();
-    assert!(echoes(&slave), "echo stayed off: {output:?}");
-    assert_eq!(output.status.success(), continues, "{output:?}");
-    assert_eq!(output.stdout, if continues { &b"after\n"[..] } else { b"" });
+    let mut exited = [PollFd::new(&exit, PollFlags::IN)];
+    wait(&mut exited, "shell exit after input");
+    assert!(
+        exited[0].revents().contains(PollFlags::IN),
+        "{mode}, {name}: {exited:?}"
+    );
+    // A descendant retaining stdout must not turn cleanup into another blocking wait.
+    let mut stdout = child.stdout.take().unwrap();
+    rustix::fs::fcntl_setfl(&stdout, rustix::fs::OFlags::NONBLOCK).unwrap();
+    let mut output = Vec::new();
+    stdout
+        .read_to_end(&mut output)
+        .expect("shell exited with stdout still open");
+    let status = session.0.take().unwrap().wait().unwrap();
+    assert!(echoes(&slave), "{mode}, {name}: echo stayed off: {status}");
+    assert_eq!(status.success(), continues, "{mode}, {name}: {status}");
+    assert_eq!(output, if continues { &b"after\n"[..] } else { b"" });
 }

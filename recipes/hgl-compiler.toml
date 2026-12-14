@@ -333,21 +333,28 @@ time = "60m"
 parser = "lines"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 
-# Core's documentation examples (ci.yml: plain mode only).
+# Give the plain docs their own hgl and native cache so they can enter
+# admission with the first Linux steps, even while Core is busy (#2191).
 [[step]]
 name = "core-doc-examples"
 cxx_cache = { source = "ccache-linux", mode = "plain", direct = true }
-run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && "${CARGO_TARGET_DIR:-target}/debug/hgl" test spec/hgl_core/hgl --target "$([ -d crates/hgl_hgraph ] && echo hgraph || echo cpp)"'
+run = '''
+set -e
+export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+cargo build --locked --bin hgl
+"${CARGO_TARGET_DIR:-target}/debug/hgl" test spec/hgl_core/hgl --target "$([ -d crates/hgl_hgraph ] && echo hgraph || echo cpp)"
+'''
 platforms = ["linux"]
-env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
-cargo_group = "core"
+env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-core-docs" }
+cargo_group = "core-docs"
 parallel_safe = true
 memory_per_job_mib = 1280
 job_budget_mib = 6144
 memcap_gb = 8
 time = "60m"
 parser = "hgl-test"
-needs = ["step:core-cases", "sdk:hgraph-sdks", "sdk:hgraph-deps"]
+needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 
 # --- cpp-macos (release.yml `cpp-macos`): the macOS C++ suite ---
 # The job runs before a release on the self-hosted macOS arm64 runner with
@@ -466,7 +473,7 @@ parser = "ctest"
 needs = ["step:macos-runtime-sanitize"]
 
 # SDK cases run in parallel. Split the step budget across them so each
-# nested native build cannot use the whole budget. Core reuses its own hgl.
+# nested native build cannot use the whole budget.
 [[step]]
 name = "macos-sdk-plain"
 cxx_cache = { source = "ccache-macos", mode = "plain", direct = true }
@@ -563,20 +570,26 @@ time = "120m"
 parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 
-# The hgl binary built by macos-core-cases, checked again under the
-# sanitizers, as the job's sanitized step does.
+# Use the same hgl profile in a separate target so both Core modes
+# and the sanitized SDK can run together on a pooled Mac (#2191).
 [[step]]
 name = "macos-core-cases-sanitize"
 cxx_cache = { source = "ccache-macos", mode = "sanitize", direct = true }
-run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && cargo run --locked --quiet -p hgl_build_tool -- check-core "${CARGO_TARGET_DIR:-target}/debug/hgl" spec/hgl_core'
+run = '''
+set -e
+export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+cargo build --locked --config "profile.dev.package.'*'.opt-level=3" --bin hgl
+cargo run --locked --quiet -p hgl_build_tool -- check-core "${CARGO_TARGET_DIR:-target}/debug/hgl" spec/hgl_core
+'''
 platforms = ["macos"]
 address_limit = false
 env = { CC = "clang", CXX = "clang++", MACOSX_DEPLOYMENT_TARGET = "26.0", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", HGL_CPP_FLAGS = "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined", HGL_NATIVE_CACHE = "$HGL_AI_BUILD_DIR/native-core-sanitize" }
-cargo_group = "core"
+cargo_group = "core-sanitize"
 parallel_safe = true
 memory_per_job_mib = 2816
 job_budget_mib = 18432
 memcap_gb = 24
 time = "90m"
 parser = "lines"
-needs = ["step:macos-core-cases", "sdk:hgraph-sdks", "sdk:hgraph-deps"]
+needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]

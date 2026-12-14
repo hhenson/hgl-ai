@@ -403,6 +403,7 @@ async fn deps_only_steps_recheck_the_selected_sdk() {
         build_stop: &Cancel::default(),
         tree: None,
         selected_sdk: Some(("1.2.3".into(), "a".repeat(40))),
+        builder_job: false,
         exec: &ex,
         ws: &Workspace {
             src: String::new(),
@@ -981,6 +982,33 @@ fn missing_need_interrupts_sibling_even_before_its_hook_registers() {
     );
 }
 
+/// hgl-ai#2146: the driver emits the local-run wording for a missing SDK unless it is
+/// a builder job, and `missing_sdk()` reads only the builder-job wording.
+#[test]
+fn a_missing_sdk_reason_follows_the_job() {
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
+    let local = Build::new(&[("missing", &["sdk:absent"])]);
+    let summary = local.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::NotRun);
+    let reason = summary.steps[0].reason.as_deref().unwrap();
+    assert_eq!(
+        reason,
+        "needs sdk:absent: send the build to a builder (`--platform PLATFORM` or `hgl-ai build gate`)"
+    );
+    assert_eq!(crate::request::missing_sdk(reason), None);
+
+    let mut job = Build::new(&[("missing", &["sdk:absent"])]);
+    job.opts.sdk_authority = super::SdkAuthority::Current;
+    let summary = job.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::NotRun);
+    let reason = summary.steps[0].reason.as_deref().unwrap();
+    assert_eq!(
+        reason,
+        "needs sdk:absent: set its prefix in [builder.sdk] of this host"
+    );
+    assert_eq!(crate::request::missing_sdk(reason), Some("absent"));
+}
+
 thread_local! {
     static STOP_IN_PROBE: std::cell::Cell<Option<Cancel>> = const { std::cell::Cell::new(None) };
 }
@@ -1484,7 +1512,7 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
 }
 
 #[test]
-fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
+fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
     let host = super::admission::Host::new(88 << 30, 128, true);
     let mut build = Build::from_recipe(super::compiler_recipe());
     build.opts.admission = Some(host.build());
@@ -1502,6 +1530,7 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
         "sdk-plain",
         "sdk-sanitize",
         "build-tool-test",
+        "core-doc-examples",
     ];
     let release = Gate::new();
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
@@ -1524,6 +1553,7 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
             "test" | "clippy" => assert!((1..=12).contains(&n)),
             "sdk-plain" | "sdk-sanitize" => assert_eq!(n, 20),
             "core-cases" => assert!((1..=9).contains(&n)),
+            "core-doc-examples" => assert_eq!(n, 4),
             _ => {}
         }
         pass()
@@ -1546,7 +1576,39 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
     summary.steps.retain(|s| s.trigger_skip.is_none());
     assert_eq!(statuses(&summary), [StepStatus::Pass; 12]);
     assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
+    assert!(summary.steps.iter().all(|s| s.cmake_jobs.is_none()));
+    assert_eq!(
+        summary
+            .steps
+            .iter()
+            .find(|s| s.name == "sdk-sanitize")
+            .unwrap()
+            .jobs,
+        Some(20)
+    );
     assert!(crate::summary::render(&summary).contains(" admission "));
+}
+
+#[test]
+fn pooled_summary_distinguishes_cargo_freshness_from_the_native_budget() {
+    let host = super::admission::Host::new(64 << 30, 32, true);
+    let mut build = Build::new(&[("sdk", &[])]);
+    build.opts.admission = Some(host.build());
+    build.recipe.steps[0].parser = crate::recipe::ParserKind::Cargo;
+    build
+        .recipe
+        .env
+        .insert("CMAKE_BUILD_PARALLEL_LEVEL".into(), "16".into());
+    let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, r#"{"reason":"compiler-artifact","fresh":true}"#).unwrap();
+        pass()
+    });
+    let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    let step = &summary.steps[0];
+    assert_eq!((step.jobs, step.cmake_jobs), (Some(32), Some(16)));
+    let text = crate::summary::render(&summary);
+    assert!(text.contains(" jobs 32 cmake 16"), "{text}");
+    assert!(text.contains(" Cargo cache hit"), "{text}");
 }
 
 #[test]

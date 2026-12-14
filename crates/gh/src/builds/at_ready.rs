@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use hgl_ai_build::store;
+use hgl_ai_build_client::store;
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{BuildStatus, VerdictValue};
 use hgl_ai_proto::{Kind, Note, Seat, parse_stamp, utc_stamp};

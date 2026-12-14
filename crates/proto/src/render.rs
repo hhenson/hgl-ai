@@ -31,7 +31,7 @@ fn ms(ms: u64) -> String {
 }
 
 fn size(bytes: u64) -> String {
-    hgl_ai_cap::format_size(bytes)
+    hgl_ai_output::format_size(bytes)
 }
 
 fn cut(s: &str, width: usize) -> String {
@@ -202,6 +202,12 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         if let Some(wait) = st.admission_wait_ms {
             let _ = write!(line, " admission {wait}ms");
         }
+        if let Some(jobs) = st.jobs {
+            let _ = write!(line, " jobs {jobs}");
+        }
+        if let Some(jobs) = st.cmake_jobs {
+            let _ = write!(line, " cmake {jobs}");
+        }
         if let Some(c) = st.cpu_ms {
             let _ = write!(line, " cpu {}", ms(c));
         }
@@ -215,7 +221,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             _ => {}
         }
         if let Some(c) = &st.cache {
-            let _ = write!(line, " cache {c}");
+            let _ = write!(line, " Cargo cache {c}");
         }
         if let Some(c) = &st.cxx_cache {
             let hits = u64::from(c.hits);

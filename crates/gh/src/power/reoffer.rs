@@ -3,8 +3,8 @@
 //! owner. Its embedded fence survives until the move journal is durable.
 use super::build_err;
 use crate::{Error, Result, invalid};
-use hgl_ai_build::request::live_builders;
-use hgl_ai_build::{
+use hgl_ai_build_client::request::live_builders;
+use hgl_ai_build_client::{
     request::{self, BuildMove, Load, Queued},
     store,
 };

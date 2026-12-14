@@ -3353,7 +3353,7 @@ async fn the_hub_lease_names_the_builder() {
     assert!(err.contains("served by lab9 pid 4242 (builder)"), "{err}");
     assert!(other.release().await.unwrap());
     // A builder of this host that died left its lease: taken over.
-    let id = hgl_ai_bridge::holder::host_id(&r.cfg.data_dir().unwrap());
+    let id = hgl_ai_bus::holder::host_id(&r.cfg.data_dir().unwrap());
     let _gone = r
         .bus
         .lock_acquire(
@@ -4095,7 +4095,7 @@ async fn a_sweep_stops_old_unheld_runs_and_preserves_recent_and_live_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn short_sleep_finishes_each_build_step_once_under_the_original_lease() {
     use hgl_ai_bus::power::PowerEvent;
-    let Some(r) = Rig::start_with(Opts {
+    let Some(mut r) = Rig::start_with(Opts {
         can_sleep: true,
         ..Default::default()
     })
@@ -4183,7 +4183,19 @@ time = "2m"
         ]
     );
     assert_eq!(r.bus.lock_get("builder.lab1").await.unwrap(), Some(lease));
-    r.stop().await;
+    r.halt().await;
+
+    // Reusing this power incarnation fails during binding, after acquisition.
+    // The failed start must return the label for a fresh process.
+    let (_stop, rx) = tokio::sync::watch::channel(false);
+    let err = service::serve(r.bus.clone(), vec![r.lane.clone()], r.settings.clone(), rx)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("incarnation already started"),
+        "{err}"
+    );
+    assert!(r.bus.lock_get("builder.lab1").await.unwrap().is_none());
 }
 
 async fn observed(lane: &service::Lane, ok: impl Fn(&service::LaneEvents) -> bool) {
@@ -5725,6 +5737,7 @@ async fn a_pooled_handover_admits_against_the_outgoing_reservations() {
             .unwrap();
         assert!(launched.start_offset_ms.is_some());
         assert!(launched.admission_wait_ms.is_some());
+        assert!(launched.jobs.is_some_and(|jobs| jobs > 0));
     }
     let m = marks(&r);
     let at = |line: String| {

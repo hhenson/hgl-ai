@@ -16,6 +16,7 @@ pub(super) struct StepContext<'a> {
     pub cxx_tools: BTreeMap<String, crate::exec::CxxTools>,
     pub started: std::time::Instant,
     pub selected_sdk: Option<(String, String)>,
+    pub builder_job: bool,
     pub exec: &'a dyn Executor,
     pub ws: &'a Workspace,
     /// Captured before the first step, even if a command later moves HEAD.
@@ -113,7 +114,12 @@ impl StepContext<'_> {
                 Need::Sdk(n) => match exec.sdk(n) {
                     Some(p) => env.push((sdk_var(n), p)),
                     None => {
-                        return Err(HostError::Failed(crate::request::missing_sdk_reason(n)));
+                        let why = if self.builder_job {
+                            crate::request::missing_sdk_reason(n)
+                        } else {
+                            crate::request::missing_sdk_local_reason(n)
+                        };
+                        return Err(HostError::Failed(why));
                     }
                 },
                 Need::Source(n) => {

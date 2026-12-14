@@ -259,6 +259,12 @@ pub struct StepSummary {
     /// Time spent awaiting step admission after prerequisites were satisfied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait_ms: Option<u64>,
+    /// Pooled dispatch grant, before smaller recipe environment limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<usize>,
+    /// CMAKE_BUILD_PARALLEL_LEVEL exported at dispatch when below the grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmake_jobs: Option<usize>,
     /// User and system time of the step's process tree, where measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_ms: Option<u64>,
@@ -315,6 +321,8 @@ impl StepSummary {
             exit: None,
             wall_ms: 0,
             admission_wait_ms: None,
+            jobs: None,
+            cmake_jobs: None,
             start_offset_ms: None,
             cpu_ms: None,
             peak_bytes: None,

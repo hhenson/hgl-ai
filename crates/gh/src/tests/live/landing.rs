@@ -1966,15 +1966,16 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     let mut s = settings();
     s.receipt_carry_url = path.to_str().unwrap().into();
+    s.clone_url.clone_from(&s.receipt_carry_url);
     let gate = s.gates.entry(repo.into()).or_default();
     gate.checks = vec!["lint".into()];
     gate.verdicts.clear();
-    let scripted_gate = |nodes: &[serde_json::Value]| {
+    let script = |head: &str, nodes: &[serde_json::Value]| {
         FakeGh::default()
         .on("reviewThreads", &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string())
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
-        .on("pulls/7", &tiered_pr(&s, &head, &main, &["tier-2"]).to_string())
+        .on("pulls/7", &tiered_pr(&s, head, &main, &["tier-2"]).to_string())
         .on("git/ref/heads/main", &json!({"object": {"sha": main}}).to_string())
         .on(&format!("compare/{main}...{head}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#)
         .on("compare/", r#"{"ahead_by":0}"#)
@@ -1983,7 +1984,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         .on("issues/980", &json!({"number": 980, "labels": [], "repository_url": format!("https://api.github.com/repos/{}", s.full(repo))}).to_string())
         .on(
             "issues/7/comments",
-            &fixture("comments-clean.json").replace(HEAD, &head).replace(&HEAD[..10], &head[..10]),
+            &fixture("comments-clean.json").replace(HEAD, head).replace(&HEAD[..10], &head[..10]),
         )
         .on(
             &format!("git/commits/{head}"),
@@ -1991,10 +1992,11 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         )
         .on(
             &format!("commits/{head}/check-runs"),
-            &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":&head,"name":"lint","status":"completed","conclusion":"success"}]}).to_string(),
+            &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":head,"name":"lint","status":"completed","conclusion":"success"}]}).to_string(),
         )
         .on(&format!("commits/{head}/status?"), r#"{"total_count":0,"statuses":[]}"#)
     };
+    let scripted_gate = |nodes: &[serde_json::Value]| script(&head, nodes);
     let gh = scripted_gate(&[]);
     let receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
     let sent = std::sync::atomic::AtomicU64::new(0);
@@ -2129,6 +2131,59 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         o.line
     );
 
+    let report = async |nodes: &[serde_json::Value]| {
+        let scripted = scripted_gate(nodes);
+        let forge = crate::forge::for_repo(&scripted, &s, repo).unwrap();
+        Box::pin(crate::land::check::check(
+            &forge,
+            &s,
+            &b,
+            repo,
+            7,
+            Some(&head),
+        ))
+        .await
+        .unwrap()
+    };
+    let checked = report(&[]).await;
+    assert_eq!(
+        checked.lines[1].status,
+        crate::land::check::Status::Holds,
+        "{}",
+        checked.text()
+    );
+    assert!(
+        checked.lines[1].record.contains(&reviewed),
+        "{}",
+        checked.text()
+    );
+
+    // Only the intermediate merge touched this global prefix.
+    let mut global = s.clone();
+    global.gates.get_mut(repo).unwrap().global_paths = vec!["main-f".into()];
+    assert!(
+        !crate::gate::has_carried_receipt(&gh, &global, &b, repo, 7, &head, &main)
+            .await
+            .unwrap()
+    );
+    let forge = crate::forge::for_repo(&gh, &global, repo).unwrap();
+    let blocked = Box::pin(crate::land::check::check(
+        &forge,
+        &global,
+        &b,
+        repo,
+        7,
+        Some(&head),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        blocked.lines[1].status,
+        crate::land::check::Status::Missing,
+        "{}",
+        blocked.text()
+    );
+
     let thread = |commit: &str, priority, resolved| {
         json!({
             "id":"PRRT_land_1","isResolved":resolved,"comments":{"nodes":[{
@@ -2146,7 +2201,15 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         (middle.as_str(), "P2", false, false),
         (main.as_str(), "P1", false, false),
     ] {
-        let o = run(&scripted_gate(&[thread(commit, priority, resolved)])).await;
+        let nodes = [thread(commit, priority, resolved)];
+        let o = run(&scripted_gate(&nodes)).await;
+        let checked = report(&nodes).await;
+        assert_eq!(
+            checked.lines[3].status == crate::land::check::Status::Fails,
+            blocks,
+            "{}",
+            checked.text()
+        );
         if blocks {
             assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
             assert!(!o.approved());
@@ -2165,6 +2228,13 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     send(&middle, Family::Claude, Verdict::Findings).await;
     send(&middle, Family::Gpt, Verdict::Clean).await;
+    let checked = report(&[]).await;
+    assert_eq!(
+        checked.lines[1].status,
+        crate::land::check::Status::Missing,
+        "{}",
+        checked.text()
+    );
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
 
@@ -2227,6 +2297,64 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(o.line.contains("receipt r1/gemini"), "{}", o.line);
+
+    // A broken build record denies the regeneration proof, but the proven
+    // parent must still be checked for bot findings.
+    let generated = commit("g.txt");
+    let recipe = format!(
+        "{}[[generated]]\nstep = \"check\"\npaths = [\"g.txt\"]\n",
+        GATE_RECIPE.replace("demo", repo)
+    );
+    let (_, rev) = hgl_ai_build::store::recipe_put(&b, &recipe, None)
+        .await
+        .unwrap();
+    let vkey = hgl_ai_proto::build::verdict_key(repo, 7, "linux", &generated, &main, rev);
+    let tree = git(path, &["rev-parse", "HEAD^{tree}"]);
+    b.state_put(
+        &vkey,
+        &format!("{generated} {main} pass b-gen-1 linux-a r{rev} tree={tree}"),
+    )
+    .await
+    .unwrap();
+    b.build_put(&hgl_ai_proto::build::run_key("b-gen-1"), b"{")
+        .await
+        .unwrap();
+    let mut configured = s.clone();
+    configured.gates.get_mut(repo).unwrap().verdicts = vec!["linux".into()];
+    let gh = script(&generated, &[thread(&head, "P1", false)]);
+    let forge = crate::forge::for_repo(&gh, &configured, repo).unwrap();
+    let report = Box::pin(crate::land::check::check(
+        &forge,
+        &configured,
+        &b,
+        repo,
+        7,
+        Some(&generated),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        report.lines[1].status,
+        crate::land::check::Status::Missing,
+        "{}",
+        report.text()
+    );
+    assert!(
+        report.lines[1].record.contains("run.b-gen-1"),
+        "{}",
+        report.text()
+    );
+    assert_eq!(
+        report.lines[3].status,
+        crate::land::check::Status::Fails,
+        "{}",
+        report.text()
+    );
+    assert!(
+        report.lines[3].record.contains("P0/P1"),
+        "{}",
+        report.text()
+    );
 }
 
 #[tokio::test]

@@ -11,6 +11,14 @@ pub(super) enum Settlement {
 }
 
 impl Settlement {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Retry, _) | (_, Self::Retry) => Self::Retry,
+            (Self::Lost(a), Self::Lost(b)) => Self::Lost(format!("{a}, {b}")),
+            (Self::Ack, status) | (status, Self::Ack) => status,
+        }
+    }
+
     // A handover or a full queue can cause any number of deliveries before
     // the first send. Only a definitive failure can establish a loss.
     fn receipt_error(seq: u64, to: &Seat, e: StoreError) -> Self {
@@ -44,7 +52,7 @@ pub(super) async fn record_loss(
     }
 }
 
-async fn retained(
+pub(super) async fn retained(
     bus: &Bus,
     lane: &Lane,
     job: &BuildJob,
@@ -93,37 +101,64 @@ async fn retained(
 
 /// Inspect both destinations before deciding. Either copy can survive a
 /// partial send. Never recreate logs or trust a mutable run row as a result.
-pub(super) async fn recover(bus: &Bus, lane: &Lane, job: &BuildJob, seq: u64) -> Settlement {
+pub(super) async fn recover(publisher: &impl super::publication::Publisher) -> Settlement {
+    let job = publisher.job();
+    let seq = publisher.sequence();
+    let mut status = Settlement::Ack;
     let mut source = None;
-    let mut missing = None;
+    let mut missing = Vec::new();
     for to in std::iter::once(&job.reply_to).chain(&job.notify) {
-        match retained(bus, lane, job, seq, to).await {
+        match publisher.retained(to).await {
             Ok(Some(s)) => source = Some(s),
-            Ok(None) => missing = Some(to),
-            Err(e) => return Settlement::receipt_error(seq, to, e),
+            Ok(None) => missing.push(to),
+            Err(e) if transient(&e) => return Settlement::Retry,
+            // A rejected copy cannot authorize a relay. Keep its loss and
+            // still inspect the other recipient for a missing receipt.
+            Err(e) => status = status.combine(Settlement::receipt_error(seq, to, e)),
         }
     }
-    let Some(to) = missing else {
-        return Settlement::Ack;
+    if missing.is_empty() {
+        return status;
+    }
+    // A crash between the final run CAS and the first receipt leaves only
+    // the builder's delivery-bound completion as authority for both sends.
+    let relay = source.is_some();
+    let s = match source {
+        Some(s) => s,
+        None => match publisher.completion().await {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                return status.combine(Settlement::Lost(
+                    "no saved result or matching receipt".into(),
+                ));
+            }
+            Err(e) => return status.combine(Settlement::receipt_error(seq, missing[0], e)),
+        },
     };
-    let Some(s) = source else {
-        return Settlement::Lost("no saved result or matching receipt".into());
-    };
-    match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
-        Ok(true) => {}
-        Ok(false) => return Settlement::Ack,
-        Err(e) => return Settlement::receipt_error(seq, to, e),
+    for to in missing {
+        match publisher.send(to, &s, relay).await {
+            Ok(true) => {}
+            Ok(false) => return status,
+            Err(e) if transient(&e) => return Settlement::Retry,
+            Err(e) => {
+                status = status.combine(Settlement::receipt_error(seq, to, e));
+                continue;
+            }
+        }
+        // A duplicate publish ACK alone cannot prove the recipient got the
+        // receipt. The broker deduplicates IDs across the entire stream.
+        match publisher.retained(to).await {
+            Ok(Some(copy)) if copy == s => {}
+            Ok(_) => {
+                status = status.combine(Settlement::Lost(format!(
+                    "missing or conflicting receipt for {to}"
+                )))
+            }
+            Err(e) if transient(&e) => return Settlement::Retry,
+            Err(e) => status = status.combine(Settlement::receipt_error(seq, to, e)),
+        }
     }
-    if let Err(e) = store::relay_receipt(bus, &lane.inbox, to, &s, job.issue, seq).await {
-        return Settlement::receipt_error(seq, to, e);
-    }
-    // A duplicate publish ACK alone cannot prove the recipient got the
-    // receipt. The broker deduplicates IDs across the entire stream.
-    match retained(bus, lane, job, seq, to).await {
-        Ok(Some(copy)) if copy == s => Settlement::Ack,
-        Ok(_) => Settlement::Lost(format!("missing or conflicting receipt for {to}")),
-        Err(e) => Settlement::receipt_error(seq, to, e),
-    }
+    status
 }
 
 #[cfg(test)]
