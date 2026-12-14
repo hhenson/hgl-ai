@@ -1047,86 +1047,6 @@ async fn a_clean_reply_after_a_failure_notice_survives_interrupted_eviction() {
 }
 
 #[tokio::test]
-async fn refill_expired_projection_on_real_main_despite_the_old_intent() {
-    let mut t = Rig::start(false).await;
-    let (_, id) = unsent_follower(&t).await;
-    let mut builder = Rig::idle_builder(&t.r).await;
-    builder.projected_bases = false;
-    t.r.b.builder_put(&builder).await.unwrap();
-    t.main = t.land(&t.main, &t.r.head);
-    // Age out every prior delivery while retaining the shared dispatch keys.
-    crate::builds::DISPATCH_CUTOFF
-        .scope(i64::MAX, t.reconcile(&mut Coordinator::default(), true))
-        .await
-        .unwrap();
-    let jobs = t.jobs().await;
-    assert_eq!(jobs.len(), 2);
-    assert_eq!(jobs[1].issue, 8);
-    assert_ne!(jobs[1].id, id);
-    assert_eq!(jobs[1].base.as_ref(), Some(&t.main));
-    assert!(jobs[1].train_base.is_empty());
-    t.r.stop().await;
-}
-
-#[tokio::test]
-async fn refill_cache_miss_after_landing_uses_a_different_builder_on_real_main() {
-    let mut t = Rig::start(false).await;
-    let bus = &t.r.b;
-    let mut coord = Coordinator::default();
-    t.review(7, &t.r.head, Verdict::Clean).await;
-    t.review(8, &t.b, Verdict::Clean).await;
-    t.reconcile(&mut coord, false).await.unwrap();
-    let follower = &t.jobs().await[1];
-    assert!(!follower.train_base.is_empty());
-    t.main = t.land(&t.main, &t.r.head);
-    t.reconcile(&mut coord, true).await.unwrap();
-
-    let cache_miss = async |job: &BuildJob| {
-        let mut run = t.run(job).await;
-        run.status = BuildStatus::NotRun;
-        run.reason = Some(runs::CARGO_CACHE_MISS.into());
-        runs::verdict_put(bus, job, &run, None).await.unwrap();
-        runs::run_put(bus, &run).await.unwrap();
-    };
-    cache_miss(follower).await;
-    // The original builder is free and would win on change affinity.
-    let mut first = Rig::idle_builder(&t.r).await;
-    first
-        .change_slots
-        .push(hgl_ai_proto::build::ChangeSlot::of("demo", 8, &t.b));
-    bus.builder_put(&first).await.unwrap();
-    t.reconcile(&mut coord, true).await.unwrap();
-    assert_eq!(t.jobs().await.len(), 2);
-
-    let mut spare = first;
-    spare.change_slots.clear();
-    spare.label = "spare".into();
-    spare.inbox = builder_inbox("spare").unwrap();
-    spare.projected_bases = false;
-    bus.builder_put(&spare).await.unwrap();
-    t.reconcile(&mut Coordinator::default(), true)
-        .await
-        .unwrap();
-    assert_eq!(t.jobs().await.len(), 2);
-    let (notes, _) = bus.read_page(&[spare.inbox], 1, 10).await.unwrap();
-    assert_eq!(notes.len(), 1);
-    let retry: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
-    assert_eq!(retry.issue, 8);
-    assert_eq!(retry.base.as_ref(), Some(&t.main));
-    assert!(retry.train_base.is_empty());
-
-    // A subsequent cache miss on main excludes the most recent builder.
-    cache_miss(&retry).await;
-    bus.builder_del(&spare.label).await.unwrap();
-    t.reconcile(&mut coord, true).await.unwrap();
-    let jobs = t.jobs().await;
-    assert_eq!(jobs.len(), 3);
-    assert_eq!(jobs[2].issue, 8);
-    assert_eq!(jobs[2].base.as_ref(), Some(&t.main));
-    t.r.stop().await;
-}
-
-#[tokio::test]
 async fn refill_sdk_refusal_after_landing_keeps_the_projected_retry_budget() {
     use hgl_ai_proto::build::{StepStatus, StepSummary};
 
@@ -1179,41 +1099,6 @@ async fn refill_sdk_refusal_after_landing_keeps_the_projected_retry_budget() {
         .unwrap();
     assert_eq!(t.jobs().await.len(), 2);
     assert_eq!(bus.read_page(&inbox, 1, 10).await.unwrap().0.len(), 1);
-    t.r.stop().await;
-}
-
-#[tokio::test]
-async fn refill_lost_projection_on_real_main_when_the_spare_cannot_replay_it() {
-    let mut t = Rig::start(false).await;
-    let mut coord = Coordinator::default();
-    let bus = &t.r.b;
-    let (_, id) = unsent_follower(&t).await;
-    let old_main = t.main.clone();
-    t.main = t.land(&t.main, &t.r.head);
-    t.reconcile(&mut coord, true).await.unwrap();
-    // A landing alone must finish the original intent on its original base.
-    let jobs = t.jobs().await;
-    assert_eq!(jobs.len(), 2);
-    let follower = &jobs[1];
-    assert_eq!(follower.id, id);
-    assert_eq!(follower.train_base, [old_main, t.r.head.clone()]);
-    let mut spare = Rig::idle_builder(&t.r).await;
-    bus.builder_del(&spare.label).await.unwrap();
-    spare.label = "spare".into();
-    spare.inbox = builder_inbox("spare").unwrap();
-    spare.projected_bases = false;
-    bus.builder_put(&spare).await.unwrap();
-    t.reconcile(&mut coord, true).await.unwrap();
-    assert_eq!(t.run(follower).await.reason.as_deref(), Some(runs::LOST));
-    t.reconcile(&mut Coordinator::default(), true)
-        .await
-        .unwrap();
-    let (notes, _) = bus.read_page(&[spare.inbox], 1, 10).await.unwrap();
-    assert_eq!(notes.len(), 1);
-    let retry: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
-    assert_eq!(retry.issue, 8);
-    assert_eq!(retry.base.as_ref(), Some(&t.main));
-    assert!(retry.train_base.is_empty());
     t.r.stop().await;
 }
 
@@ -1323,15 +1208,14 @@ async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
     let mut t = Rig::start(false).await;
     let mut coord = Coordinator::default();
     let bus = &t.r.b;
-    let mut other = second_platform(&mut t.s, Rig::idle_builder(&t.r).await);
-    other.projected_bases = false;
+    let other = second_platform(&mut t.s, Rig::idle_builder(&t.r).await);
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.review(8, &t.b, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
     let original = t.snapshot().await;
     let tree = original["positions"][1]["tree"].as_str().unwrap();
     t.main = t.land(&t.main, &t.r.head);
-    // The missing platform can build the follower now, on actual main.
+    // The missing platform replays the same projection after the landing.
     bus.builder_put(&other).await.unwrap();
     t.reconcile(&mut coord, true).await.unwrap();
     assert_eq!(t.jobs().await.len(), 2);
@@ -1355,8 +1239,16 @@ async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
     assert_eq!(notes.len(), 1);
     let refill: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
     assert_eq!(refill.issue, 8);
-    assert_eq!(refill.base.as_ref(), Some(&t.main));
-    assert!(refill.train_base.is_empty());
+    assert_eq!(
+        refill.base.as_deref(),
+        original["positions"][1]["base"].as_str()
+    );
+    assert_eq!(
+        refill.train_base,
+        [original["main"].as_str().unwrap(), &t.r.head]
+    );
+    assert_eq!(job.base, refill.base);
+    assert_eq!(job.train_base, refill.train_base);
 
     // A gate on real main now finds a failure outside the verdict bucket.
     let recipe = t.r.rev().await;

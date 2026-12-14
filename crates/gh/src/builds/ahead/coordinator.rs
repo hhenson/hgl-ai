@@ -8,7 +8,7 @@ use hgl_ai_proto::{
 use serde::{Deserialize, Serialize};
 
 use super::*;
-use crate::builds::{RetryBase, VerdictState, at_ready, reuse, tree_verdicts, try_verdict_for};
+use crate::builds::{VerdictState, at_ready, reuse, tree_verdicts};
 use crate::land::check::{Candidate, Candidates};
 
 mod manual;
@@ -454,10 +454,8 @@ impl Replacement<'_> {
                     .await?
                     .iter()
                     .any(|b| {
-                        refill.missing.iter().any(|((_, platform), job)| {
-                            *platform == b.platform
-                                && job.avoid.as_ref() != Some(&b.label)
-                                && (job.position.parts.is_empty() || b.projected_bases)
+                        refill.missing.iter().any(|((_, platform), p)| {
+                            *platform == b.platform && (p.parts.is_empty() || b.projected_bases)
                         })
                     });
             next.active = next.targets.len() >= 2
@@ -541,24 +539,11 @@ impl Replacement<'_> {
             let want = pos.want(self.repo, name, self.recipe);
             let mut found = tree_verdicts(self.bus, &want, true).await?;
             let mut missing = true;
-            let mut retry = RetryBase::Original;
-            let mut live_unasked = false;
             for base in std::iter::once(want.main).chain(live_base.filter(|b| *b != want.main)) {
                 let pair = Want { main: base, ..want };
-                let (exact, base_retry) = Box::pin(try_verdict_for(
-                    self.bus,
-                    Requests::InspectAhead,
-                    None,
-                    &pair,
-                ))
-                .await?
-                .expect("inspection takes no platform lease");
+                let exact =
+                    Box::pin(verdict_for(self.bus, Requests::InspectAhead, None, &pair)).await?;
                 missing &= matches!(exact, VerdictState::Missing(_));
-                if base == want.main {
-                    retry = base_retry;
-                } else {
-                    live_unasked = matches!(base_retry, RetryBase::Unasked);
-                }
                 if let VerdictState::Fail(raw) = exact
                     && let Some(v) = VerdictValue::parse(&raw)
                 {
@@ -570,22 +555,9 @@ impl Replacement<'_> {
                 && refill.active.matching(&want, platform, &pos.tree).is_none()
                 && reuse(&found, &pos.tree).is_none()
             {
-                let (position, avoid) = match (live, retry) {
-                    // Once the live pair has an attempt, its own result
-                    // determines which builder to exclude.
-                    (Some(live), RetryBase::CacheMiss(builder)) => {
-                        (live, live_unasked.then_some(builder))
-                    }
-                    (Some(live), RetryBase::Unasked | RetryBase::Live) => (live, None),
-                    _ => (pos, None),
-                };
-                refill.missing.insert(
-                    (pos.pr, platform),
-                    RefillJob {
-                        position: position.clone(),
-                        avoid,
-                    },
-                );
+                // Inspect both bases, but keep dispatch and retry history
+                // on the pair the queue holds, even after a landing.
+                refill.missing.insert((pos.pr, platform), pos.clone());
             }
             for (raw, v) in found {
                 if v.word == VerdictWord::Fail

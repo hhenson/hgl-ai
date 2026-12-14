@@ -266,12 +266,7 @@ pub struct Queue {
 /// Only the coordinator has inspected both the original and live bases.
 struct Refill<'a> {
     active: &'a active::Active,
-    missing: BTreeMap<(u64, Platform), RefillJob>,
-}
-
-struct RefillJob {
-    position: Position,
-    avoid: Option<String>,
+    missing: BTreeMap<(u64, Platform), Position>,
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
@@ -358,7 +353,7 @@ impl Queue {
                 if let Some(platform) = verdict_platform(name) {
                     let position = refill
                         .and_then(|r| r.missing.get(&(pos.pr, platform)))
-                        .map_or(pos, |job| &job.position);
+                        .unwrap_or(pos);
                     let want = position.want(repo, name, recipe);
                     let mut pair = want.pair(platform);
                     if let Some((original, id)) =
@@ -427,12 +422,12 @@ impl Queue {
                         .push((name.clone(), super::VerdictState::Building(id.clone())));
                     continue;
                 }
-                let (position, avoid) = match refill {
+                let position = match refill {
                     Some(r) => match platform.and_then(|p| r.missing.get(&(pos.pr, p))) {
-                        Some(job) => (&job.position, job.avoid.as_deref()),
+                        Some(position) => position,
                         None => continue,
                     },
-                    None => (&*pos, None),
+                    None => &*pos,
                 };
                 let mut scoped = builds.ahead(&position.parts);
                 // An explicit --ahead without a coordinator can still queue.
@@ -442,7 +437,7 @@ impl Queue {
                 let trees = position.trees();
                 let state = Box::pin(super::try_verdict_for(
                     bus,
-                    Requests::Ahead(&scoped, lock, avoid),
+                    Requests::Ahead(&scoped, lock),
                     Some(&trees),
                     &position.want(repo, name, recipe),
                 ))
@@ -451,7 +446,7 @@ impl Queue {
                 if let Ok(Some(lease)) = RELEASE_AFTER_LEADER.try_with(std::cell::Cell::take) {
                     assert!(lease.release().await.unwrap());
                 }
-                let Some((state, _)) = state else {
+                let Some(state) = state else {
                     deferred.insert(platform.expect("platform lease"));
                     continue;
                 };
