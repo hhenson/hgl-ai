@@ -759,6 +759,9 @@ async fn moved_gate_build_fences_pending_writes_and_follows_two_hops() {
         );
     }
     crate::power::reconcile(&b, &settings(), end).await.unwrap();
+    let second = request::movement(&b, id).await.unwrap().unwrap();
+    assert_eq!(second.through, notes[0].seq);
+    assert_eq!(second.original, Some(delivery.seq));
     for req in [Requests::Train(None), Requests::Landing(Some(&external))] {
         assert_eq!(
             gate(req).await,

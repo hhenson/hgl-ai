@@ -2645,6 +2645,106 @@ async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() 
 }
 
 #[tokio::test]
+async fn rerun_cannot_skip_a_step_that_failed_without_a_path_comparison() {
+    reject_incomplete_or_earlier_rerun(false).await;
+}
+
+#[tokio::test]
+async fn rerun_order_uses_the_request_before_reoffer() {
+    reject_incomplete_or_earlier_rerun(true).await;
+}
+
+async fn reject_incomplete_or_earlier_rerun(reoffered: bool) {
+    use hgl_ai_proto::build::{
+        BuildMove, StepSelection, StepStatus, StepSummary, move_key, reply_seat,
+    };
+
+    let t = Rig::manual(false).await;
+    let bus = &t.r.b;
+    let recipe = format!(
+        "{GATE_RECIPE}
+[[step]]
+name = 'docs'
+paths = ['docs/**']
+run = 'true'
+"
+    );
+    runs::recipe_put(bus, &recipe, None).await.unwrap();
+    let report = t.ask("7").await;
+    let mut job = t.jobs().await.remove(0);
+    let mut run = t.run(&job).await;
+    run.tree = Some(report.positions[0].tree.clone());
+    run.base_sha.clone_from(&job.base);
+    run.status = BuildStatus::Fail;
+    run.total_steps = Some(2);
+    run.steps.push(StepSummary::new("check", StepStatus::Pass));
+    let mut docs = StepSummary::new("docs", StepStatus::Fail);
+    docs.selection = Some(StepSelection::Unavailable);
+    run.steps.push(docs);
+    assert!(
+        runs::verdict_put_claimed(bus, &job, &run, None, 41)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, &run, &job, 41).await.unwrap());
+    let hint = runs::rerun::key("demo", 7, &job.id);
+    let gate = job.clone();
+
+    job.verdict = None;
+    job.at_ready = false;
+    job.recipe_rev = run.recipe_rev;
+    job.id = "20261214-134615-cfc8ae".into();
+    job.reply_to = reply_seat(&job.id).unwrap();
+    run.id.clone_from(&job.id);
+    run.status = BuildStatus::Pass;
+    if reoffered {
+        run.steps[1].status = StepStatus::Pass;
+        let moved = BuildMove {
+            original: Some(40),
+            through: 40,
+            job: job.clone(),
+            from: Some("source".into()),
+            to: Some(run.host.clone()),
+        };
+        bus.state_put(&move_key(&job.id), &serde_json::to_string(&moved).unwrap())
+            .await
+            .unwrap();
+    } else {
+        run.steps[1].status = StepStatus::Skipped;
+        run.steps[1].selection = Some(StepSelection::Unrelated);
+    }
+    assert!(runs::run_put_claimed(bus, &run, &job, 65).await.unwrap());
+    let indexed = bus.verdict_get(&hint).await.unwrap().is_some();
+    bus.verdict_put(&hint, &job.id).await.unwrap();
+    let state = t.gate(&t.main, 7).await;
+    assert!(
+        !indexed && matches!(state, VerdictState::Fail(_)),
+        "indexed={indexed}, {state:?}"
+    );
+    if reoffered {
+        // If the gate also moved, compare the two original requests (39 < 40).
+        let moved = BuildMove {
+            original: Some(39),
+            through: 39,
+            job: gate.clone(),
+            from: Some("source".into()),
+            to: Some(run.host.clone()),
+        };
+        bus.state_put(&move_key(&gate.id), &serde_json::to_string(&moved).unwrap())
+            .await
+            .unwrap();
+        let failed = runs::rerun::failures(bus, &job, run.platform, t.r.rev().await, Some(65))
+            .await
+            .unwrap();
+        assert_eq!(failed.len(), 1);
+        assert!(
+            matches!(t.gate(&t.main, 7).await, VerdictState::Pass(raw) if raw.contains(&job.id))
+        );
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn a_complete_rerun_supersedes_only_its_failed_gate() {
     use crate::land::check::{Status, check};
     use hgl_ai_proto::build::{
@@ -2686,6 +2786,12 @@ run = 'true'
     );
     assert!(runs::run_put_claimed(bus, &run, &job, 41).await.unwrap());
     let failed = job.id.clone();
+    // A newer final legacy mirror must not change the failure being retried.
+    let key = t.r.key(&job.head, &t.main).await;
+    let raw = bus.verdict_get(&key).await.unwrap().unwrap().value;
+    bus.state_put(&key, &raw.replace(&failed, "20261214-120000-000abc"))
+        .await
+        .unwrap();
     let mut fx = t.queue_forge(false);
     let other = second_platform(&mut fx.s, Rig::idle_builder(&t.r).await);
     fx.s.gates.get_mut("demo").unwrap().verdicts.reverse();
@@ -2701,6 +2807,11 @@ run = 'true'
     passed.steps[0].status = StepStatus::Pass;
     runs::verdict_put(bus, &peer, &passed, None).await.unwrap();
     runs::run_put(bus, &passed).await.unwrap();
+    let peer_key = peer.verdict_key(t.r.rev().await).unwrap();
+    let raw = bus.verdict_get(&peer_key).await.unwrap().unwrap().value;
+    bus.verdict_put(&peer_key, &format!("{raw} {}", "skipped ".repeat(80)))
+        .await
+        .unwrap();
     let gate_line = async || {
         fx.run(async {
             let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
@@ -2828,7 +2939,100 @@ run = 'true'
     .await
     .unwrap()
     .unwrap();
+    // A newer publisher stalls before committing its run, then completes.
+    let mut next = job.clone();
+    next.id = "20261214-144615-cfc8ae".into();
+    next.reply_to = reply_seat(&next.id).unwrap();
+    let mut second = run.clone();
+    second.id.clone_from(&next.id);
+    bus.verdict_put(&hint, &format!("{} {}", job.id, next.id))
+        .await
+        .unwrap();
+    assert!(matches!(t.gate(&t.main,7).await,VerdictState::Pass(raw) if raw.contains(&job.id)));
+    bus.verdict_put(&hint, &job.id).await.unwrap();
+    assert!(
+        runs::run_put_claimed(bus, &second, &next, 66)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(t.gate(&t.main,7).await,VerdictState::Pass(raw) if raw.contains(&next.id)));
+    verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // PR 8 shares the dispatch of 7. Keep both winners through normal run trim.
+    let shared = t.queue_forge(false);
+    shared
+        .api
+        .set(|r| r.pulls.get_mut(&8).unwrap().head.clone_from(&t.r.head));
+    let shared_ask = format!(
+        "Land: demo#8 head {}\nBuilds: {} {}\nEarlier failure {failed}",
+        t.r.head, t.r.name, job.id
+    );
+    runs::trim(bus, 0).await.unwrap();
+    assert!(matches!(t.gate(&t.main,7).await,VerdictState::Pass(raw) if raw.contains(&next.id)));
+    verify_ask(&shared, bus, 8, &t.r.head, shared_ask)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn rerun_recovers_the_gates_projection_and_matches_both_mac_aliases() {
+    use hgl_ai_proto::build::{Platform, reply_seat};
+    let t = Rig::manual(false).await;
+    let bus = &t.r.b;
+    let report = t.ask("7 8").await;
+    let mut job = t.jobs().await.remove(1);
+    let mut run = t.run(&job).await;
+    run.status = BuildStatus::Fail;
+    run.base_sha.clone_from(&job.base);
+    run.tree = Some(report.positions[1].tree.clone());
+    run.platform = Platform::Macos;
+    let parts = job.train_base.clone();
+    assert!(!parts.is_empty());
+    for (seq, name) in [(41, "macos"), (42, "mac")] {
+        job.verdict = Some(name.into());
+        job.id = format!("20261214-110000-{seq:06x}");
+        job.reply_to = reply_seat(&job.id).unwrap();
+        run.id.clone_from(&job.id);
+        assert!(
+            runs::verdict_put_claimed(bus, &job, &run, None, seq)
+                .await
+                .unwrap()
+        );
+        assert!(runs::run_put_claimed(bus, &run, &job, seq).await.unwrap());
+    }
+    job.train_base.clear();
+    job.at_ready = false;
+    job.verdict = None;
+    job.id = "20261214-115959-cfc8ae".into();
+    job.reply_to = reply_seat(&job.id).unwrap();
+    let failed = runs::rerun::failures(bus, &job, run.platform, t.r.rev().await, Some(65))
+        .await
+        .unwrap();
+    assert_eq!(failed.len(), 2);
+    assert_eq!(
+        runs::rerun::projection(bus, &job, run.platform, &failed)
+            .await
+            .unwrap(),
+        parts
+    );
+    run.status = BuildStatus::Pass;
+    run.id.clone_from(&job.id);
+    run.total_steps = Some(1);
+    run.steps.push(hgl_ai_proto::build::StepSummary::new(
+        "check",
+        hgl_ai_proto::build::StepStatus::Pass,
+    ));
+    assert!(runs::run_put_claimed(bus, &run, &job, 65).await.unwrap());
+    for v in failed {
+        let key = runs::rerun::key("demo", 8, v.id.as_deref().unwrap());
+        assert_eq!(bus.verdict_get(&key).await.unwrap().unwrap().value, job.id);
+    }
     t.r.stop().await;
 }
 
@@ -2959,6 +3163,7 @@ async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
 
     record.completion = Some(proof.clone());
     record.handoff = Some(BuildMove {
+        original: None,
         through: delivery,
         job: job.clone(),
         from: Some(record.summary.host.clone()),
@@ -2977,6 +3182,7 @@ async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
         .unwrap();
     assert_eq!(check().await.unwrap().tree, report.positions[0].tree);
     let handoff = BuildMove {
+        original: None,
         through: delivery,
         job: job.clone(),
         from: Some(record.summary.host),

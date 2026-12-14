@@ -1431,6 +1431,7 @@ mod tests {
         ));
         // Fenced by BuildMove rejected
         let fenced = BuildMove {
+            original: None,
             through: 10,
             job: job.clone(),
             to: Some("lab2".into()),
@@ -1447,6 +1448,7 @@ mod tests {
         ));
         // Replacement generation accepted by BuildMove
         let replacement = BuildMove {
+            original: None,
             through: 5,
             job: job.clone(),
             to: Some("lab1".into()),
@@ -1477,6 +1479,7 @@ mod tests {
             summary: not_run,
         };
         let fence = BuildMove {
+            original: None,
             through: 10,
             job: job.clone(),
             to: None,

@@ -472,6 +472,7 @@ async fn lost_release_builds(
                         .unwrap();
                 }
                 let movement = BuildMove {
+                    original: None,
                     through: seq,
                     from: Some(linux.label.clone()),
                     to: (!matches!(loss, Loss::Expired)).then(|| "other".into()),

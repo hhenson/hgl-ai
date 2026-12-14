@@ -80,58 +80,97 @@ impl Replacement {
     }
 }
 
-/// Trust neither the index by itself nor a seat-writable run summary.
 pub(super) async fn replacement(
     bus: &Bus,
     w: &Want<'_>,
     fail: &VerdictValue,
 ) -> Result<Option<Replacement>> {
-    let (VerdictWord::Fail, Some(id), Some(seq)) = (fail.word, &fail.id, fail.delivery) else {
-        return Ok(None);
+    Ok(replacements(bus, w, fail, false).await?.pop())
+}
+
+/// Trust neither the index by itself nor a seat-writable run summary.
+/// The gate stops at the first verified pass. Land accepts any verified citation.
+async fn replacements(
+    bus: &Bus,
+    w: &Want<'_>,
+    fail: &VerdictValue,
+    all: bool,
+) -> Result<Vec<Replacement>> {
+    let mut confirmed = Vec::new();
+    let (VerdictWord::Fail, Some(id), Some(_)) = (fail.word, &fail.id, fail.delivery) else {
+        return Ok(confirmed);
     };
     if check_build_id(id).is_err()
         || fail.tree.is_none()
         || fail.recipe != Some(w.recipe)
         || !fail.is_for(w.head, w.main)
     {
-        return Ok(None);
+        return Ok(confirmed);
     }
     let Some(hint) = bus
         .verdict_get(&store::rerun::key(w.repo, w.pr, id))
         .await?
     else {
-        return Ok(None);
+        return Ok(confirmed);
     };
-    if check_build_id(&hint.value).is_err() || hint.value == *id {
-        return Ok(None);
+    for candidate in hint.value.split_whitespace().rev() {
+        if check_build_id(candidate).is_ok()
+            && candidate != id
+            && let Some(pass) = Box::pin(verify(bus, w, fail, id, candidate)).await?
+        {
+            confirmed.push(pass);
+            if !all {
+                break;
+            }
+        }
     }
-    let Some(entry) = bus.build_get(&run_key(&hint.value)).await? else {
+    Ok(confirmed)
+}
+
+async fn verify(
+    bus: &Bus,
+    w: &Want<'_>,
+    fail: &VerdictValue,
+    id: &str,
+    candidate: &str,
+) -> Result<Option<Replacement>> {
+    let Some(entry) = bus.build_get(&run_key(candidate)).await? else {
         return Ok(None);
     };
     let Ok(record) = serde_json::from_slice::<RunRecord>(&entry.value) else {
         return Ok(None);
     };
     let run = &record.summary;
-    if run.id != hint.value
+    if run.id != candidate
         || run.repo != w.repo
         || run.issue != Some(w.pr)
         || verdict_platform(w.name) != Some(run.platform)
     {
         return Ok(None);
     }
-    let Some(proof) = record.completion.as_ref().filter(|p| p.delivery > seq) else {
+    let Some(proof) = record.completion.as_ref() else {
         return Ok(None);
     };
     let Ok(job) = Box::pin(completion_confirms(bus, &record, entry.revision)).await? else {
         return Ok(None);
     };
+    if job.issue != w.pr
+        || !store::rerun::later(bus, &job, proof.delivery, fail)
+            .await
+            .map_err(store_err)?
+    {
+        return Ok(None);
+    }
+    let original = store::rerun::gate_completion(bus, &job, run.platform, fail)
+        .await
+        .map_err(store_err)?;
     let Some(recipe) = store::recipe_get(bus, w.repo, Some(w.recipe))
         .await
         .map_err(store_err)?
     else {
         return Ok(None);
     };
-    if job.issue != w.pr || !store::rerun::covers(&recipe.recipe, &job, run, fail) {
+    if !store::rerun::covers(&recipe.recipe, &job, run, fail, original.as_ref()) {
         return Ok(None);
     }
     let Some(mut pass) = VerdictValue::of(run) else {
@@ -143,13 +182,13 @@ pub(super) async fn replacement(
         pass.reason.map(|r| format!(", {r}")).unwrap_or_default()
     ));
     Ok(Some(Replacement {
-        failed: id.clone(),
+        failed: id.into(),
         pass,
         revision: entry.revision,
     }))
 }
 
-pub(crate) type Failures = BTreeMap<String, Option<Replacement>>;
+pub(crate) type Failures = BTreeMap<String, Vec<Replacement>>;
 
 /// An exact failure takes precedence over citations of other scopes or pairs.
 pub(crate) async fn failures(
@@ -176,9 +215,25 @@ pub(crate) async fn failures(
             name,
             recipe: recipe.revision,
         };
-        let (_, value) = Box::pin(read_recorded(bus, &w.key(), &w)).await?;
-        if let Some(fail) = value.filter(|v| v.word == VerdictWord::Fail && v.is_for(head, main)) {
-            let pass = Box::pin(replacement(bus, &w, &fail)).await?;
+        let mut value = store::recorded_verdict(bus, &w.key(), head, main)
+            .await
+            .map_err(store_err)?;
+        let dispatch;
+        let mut source = w;
+        if !value.as_ref().is_some_and(VerdictValue::judged)
+            && let Some(platform) = verdict_platform(name)
+        {
+            (dispatch, _) = dispatch_for(bus, &source, &source.pair(platform)).await?;
+            let origin = dispatch_origin(&source, dispatch.as_ref())?;
+            if origin.pr != pr || origin.name != name {
+                value = store::recorded_verdict(bus, &origin.key(), head, main)
+                    .await
+                    .map_err(store_err)?;
+                source = origin;
+            }
+        }
+        if let Some(fail) = value.filter(|v| v.word == VerdictWord::Fail) {
+            let pass = Box::pin(replacements(bus, &source, &fail, true)).await?;
             found.insert(name.clone(), pass);
         }
     }

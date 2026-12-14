@@ -167,13 +167,14 @@ pub(crate) async fn commit(
 ) -> Result<bool> {
     let job = &q.job;
     let old = &source.lane;
+    let previous = request::movement(bus, &job.id).await.map_err(build_err)?;
     if !movable(source, q)
         || dest.label == old.label
         || dest.platform != old.platform
         || !dest.ready()
-        || !request::owns_delivery(bus, job, &old.label, q.seq)
-            .await
-            .map_err(build_err)?
+        || previous
+            .as_ref()
+            .is_some_and(|m| !m.owns_delivery(job, &old.label, q.seq))
     {
         return Ok(false);
     }
@@ -255,6 +256,7 @@ pub(crate) async fn commit(
                 summary,
                 completion: None,
                 handoff: Some(BuildMove {
+                    original: previous.as_ref().map_or(Some(q.seq), |m| m.original),
                     through: q.seq,
                     job: job.clone(),
                     from: Some(old.label.clone()),

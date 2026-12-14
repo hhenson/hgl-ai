@@ -573,6 +573,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
             admin.build_del(&key).await.unwrap();
         } else if id.ends_with("ffffff") {
             let moved = hgl_ai_proto::build::BuildMove {
+                original: None,
                 through: sent.seq,
                 job,
                 from: Some("mac192".into()),

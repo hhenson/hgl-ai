@@ -620,42 +620,9 @@ async fn read_recorded(
     key: &str,
     w: &Want<'_>,
 ) -> Result<(String, Option<VerdictValue>)> {
-    let current = bus.verdict_get(key).await?;
-    let raw = current
-        .as_ref()
-        .map(|e| e.value.trim().to_string())
-        .unwrap_or_default();
-    let v = Box::pin(hgl_ai_build_client::store::effective_verdict(bus, &raw))
+    store::read_recorded(bus, key, w.head, w.main)
         .await
-        .map_err(store_err)?;
-    if judged(&raw, &v, w).is_some() {
-        return Ok((raw, v));
-    }
-    if let Some(legacy) = bus.state_get(key).await? {
-        let text = legacy.value.trim().to_string();
-        let parsed = Box::pin(hgl_ai_build_client::store::effective_verdict(bus, &text))
-            .await
-            .map_err(store_err)?;
-        // A displaced verdict retains only the pending build ID. It cannot
-        // shadow the active builder's running bound or not-run reason in the other bucket.
-        let rank = |v: Option<&VerdictValue>| {
-            v.filter(|v| v.is_for(w.head, w.main))
-                .map(|v| v.builder.is_some())
-        };
-        let legacy_rank = rank(parsed.as_ref());
-        let current_rank = rank(v.as_ref());
-        if judged(&text, &parsed, w).is_some()
-            || legacy_rank > current_rank
-            || (legacy_rank.is_some()
-                && legacy_rank == current_rank
-                && current
-                    .as_ref()
-                    .is_none_or(|e| legacy.created_nanos > e.created_nanos))
-        {
-            return Ok((text, parsed));
-        }
-    }
-    Ok((raw, v))
+        .map_err(store_err)
 }
 
 /// Follow the original request across builder handoffs, including a displaced
@@ -1193,20 +1160,7 @@ async fn committed(
     .map_err(store_err)
 }
 
-async fn resolve(
-    bus: &Bus,
-    requests: Requests<'_>,
-    w: &Want<'_>,
-    pair: &str,
-    mut value: Option<VerdictValue>,
-    capacity: Option<&LandLock>,
-) -> Result<VerdictState> {
-    let (builds, lock) = requests.publisher();
-    let train = matches!(requests, Requests::Train(_));
-    // A coordinator look has no previous command memory. An ordinary
-    // refusal is terminal for refill, including a race with dispatch.
-    let inspect = matches!(requests, Requests::InspectAhead | Requests::RefillStatus(_));
-    let refill = inspect || matches!(requests, Requests::Ahead(b, _) if b.spare_only);
+async fn dispatch_for(bus: &Bus, w: &Want<'_>, pair: &str) -> Result<(Option<Dispatch>, u64)> {
     let entry = bus.state_get(pair).await?;
     let revision = entry.as_ref().map_or(0, |e| e.revision);
     let legacy;
@@ -1225,21 +1179,41 @@ async fn resolve(
             dispatch = Some(d);
         }
     }
-    let builders = live_builders(bus).await?;
-    if value.is_none() && dispatch.is_none() && entry.is_none() {
-        dispatch = pending_legacy(bus, w, &builders).await?;
-    }
+    Ok((dispatch, revision))
+}
+
+fn dispatch_origin<'a>(w: &Want<'a>, dispatch: Option<&'a Dispatch>) -> Result<Want<'a>> {
     let origin = Want {
-        pr: dispatch.as_ref().and_then(|d| d.pr).unwrap_or(w.pr),
-        name: dispatch
-            .as_ref()
-            .and_then(|d| d.name.as_deref())
-            .unwrap_or(w.name),
+        pr: dispatch.and_then(|d| d.pr).unwrap_or(w.pr),
+        name: dispatch.and_then(|d| d.name.as_deref()).unwrap_or(w.name),
         ..*w
     };
     if verdict_platform(origin.name) != verdict_platform(w.name) {
         return Err(Error::Invalid("gate build request changed platform".into()));
     }
+    Ok(origin)
+}
+
+async fn resolve(
+    bus: &Bus,
+    requests: Requests<'_>,
+    w: &Want<'_>,
+    pair: &str,
+    mut value: Option<VerdictValue>,
+    capacity: Option<&LandLock>,
+) -> Result<VerdictState> {
+    let (builds, lock) = requests.publisher();
+    let train = matches!(requests, Requests::Train(_));
+    // A coordinator look has no previous command memory. An ordinary
+    // refusal is terminal for refill, including a race with dispatch.
+    let inspect = matches!(requests, Requests::InspectAhead | Requests::RefillStatus(_));
+    let refill = inspect || matches!(requests, Requests::Ahead(b, _) if b.spare_only);
+    let (mut dispatch, revision) = dispatch_for(bus, w, pair).await?;
+    let builders = live_builders(bus).await?;
+    if value.is_none() && dispatch.is_none() && revision == 0 {
+        dispatch = pending_legacy(bus, w, &builders).await?;
+    }
+    let origin = dispatch_origin(w, dispatch.as_ref())?;
     if origin.pr != w.pr || origin.name != w.name {
         let (raw, original) = read(bus, &origin.key(), &origin).await?;
         if let Some(result) = judged(&raw, &original, &origin) {

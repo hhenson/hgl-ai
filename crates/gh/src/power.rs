@@ -320,6 +320,7 @@ pub(crate) async fn prepare_handoff(
     {
         return Ok(None);
     }
+    let original_seq = previous.as_ref().map_or(Some(active.seq), |m| m.original);
     let replay = previous.filter(|m| m.through == active.seq);
     if let Some(m) = &replay
         && m.from.is_some()
@@ -415,6 +416,7 @@ pub(crate) async fn prepare_handoff(
         }
     };
     let movement = request::BuildMove {
+        original: original_seq,
         through: active.seq,
         job: job.clone(),
         from: Some(old.label.clone()),

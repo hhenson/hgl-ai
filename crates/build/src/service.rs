@@ -1834,16 +1834,15 @@ async fn execute_job(
             };
         }
     }
-    let gate_rerun = match Box::pin(store::rerun::failure(
-        bus,
-        job,
-        lane.exec.platform(),
-        stored.revision,
-        seq,
-    ))
-    .await
-    {
-        Ok(failed) => failed.is_some(),
+    let platform = lane.exec.platform();
+    let retry = Box::pin(async {
+        let failed = store::rerun::failures(bus, job, platform, stored.revision, Some(seq)).await?;
+        let parts = store::rerun::projection(bus, job, platform, &failed).await?;
+        Ok((!failed.is_empty(), parts))
+    })
+    .await;
+    let (gate_rerun, projection) = match retry {
+        Ok(pair) => pair,
         Err(e) => {
             tracing::warn!("checking for a failed gate for {}: {e}", job.id);
             return if retryable_read(&e) {
@@ -1888,7 +1887,11 @@ async fn execute_job(
     };
     let checkout = Checkout {
         author: settings.author.clone(),
-        train_base: job.train_base.clone(),
+        train_base: if gate_rerun {
+            projection
+        } else {
+            job.train_base.clone()
+        },
         id: job.id.clone(),
         repo: job.repo.clone(),
         url: (settings.clone_url)(&job.repo),
@@ -2069,7 +2072,14 @@ async fn execute_job(
             keep_going: job.keep_going,
             // A full PR verdict still skips main/release-only steps while running every
             // PR-applicable step regardless of changed paths (hgl-ai#1385).
-            trigger: crate::selection::job_trigger(job, ws.base_sha.clone()),
+            trigger: if gate_rerun {
+                crate::selection::Trigger::PullRequest {
+                    base: ws.base_sha.clone(),
+                    full: true,
+                }
+            } else {
+                crate::selection::job_trigger(job, ws.base_sha.clone())
+            },
             gate: job.verdict.is_some(),
             env,
             git_urls,
@@ -2777,15 +2787,15 @@ async fn submit(
         Err(_) => return Submission::default(),
     };
     if !matches!(
-        Box::pin(store::rerun::failure(
+        Box::pin(store::rerun::failures(
             bus,
             job,
             lane.exec.platform(),
             stored.revision,
-            seq
+            Some(seq)
         ))
         .await,
-        Ok(None)
+        Ok(failed) if failed.is_empty()
     ) {
         return Submission::default();
     }

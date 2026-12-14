@@ -1600,6 +1600,22 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         },
         requester: requester(Some(&cfg)),
     };
+    // An ordinary request carries no caller-supplied train parts. The builder
+    // recovers them from the gate completion and verifies the projected SHA.
+    let mut projected = HashSet::new();
+    for p in builders.iter().map(|b| b.platform).collect::<HashSet<_>>() {
+        let failed = store::rerun::failures(&bus, &job, p, stored.revision, None).await?;
+        if !store::rerun::projection(&bus, &job, p, &failed)
+            .await?
+            .is_empty()
+        {
+            projected.insert(p);
+        }
+    }
+    let supports_base = |b: &hgl_ai_proto::build::BuilderRecord| {
+        !projected.contains(&b.platform) || b.projected_bases
+    };
+    builders.retain(supports_base);
     let b = if let Some(label) = a.builder.as_deref() {
         let p = platform
             .or_else(|| builders.first().map(|b| b.platform))
@@ -1683,14 +1699,9 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         let next = if retried || a.builder.is_some() {
             None
         } else {
-            hgl_ai_build::request::reroute(
-                &bus.builders().await?,
-                &stored.recipe,
-                &s,
-                platform,
-                change,
-                &needs,
-            )
+            let mut peers = bus.builders().await?;
+            peers.retain(supports_base);
+            hgl_ai_build::request::reroute(&peers, &stored.recipe, &s, platform, change, &needs)
         };
         let Some(next) = next else {
             print_summary(ctx, &s);

@@ -289,6 +289,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
     // authorises no same-tree landing, as it decides no exact key.
     let id = VerdictValue::parse(&built).unwrap().id.unwrap();
     let moved = hgl_ai_build::request::BuildMove {
+        original: None,
         through: u64::MAX - 1,
         job: BuildJob {
             worktree_trigger: None,
@@ -776,6 +777,7 @@ async fn a_sent_job_without_a_run_record_fills_a_builders_slot() {
     );
     // Moved off `parked`: its delivery there is no load.
     let moved = request::BuildMove {
+        original: None,
         through: u64::MAX,
         job: sent.clone(),
         from: Some("parked".into()),
@@ -1492,6 +1494,14 @@ async fn queued_gate_reoffer_resumes_and_produces_one_terminal_receipt() {
         .find(|l| l.label == "lab1")
         .unwrap();
     assert!(reoffer::commit(b, &source, q, &peer).await.unwrap());
+    assert_eq!(
+        request::movement(b, &job.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .original,
+        Some(q.seq)
+    );
     assert!(
         b.state_get(&request::move_key(&job.id))
             .await

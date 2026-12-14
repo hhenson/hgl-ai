@@ -897,8 +897,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     else, a bogus head or a skewed clock writes another key, so nothing displaces a
     verdict the gate reads. Build ids order nothing; they only need to be unique.
   - After a failed gate, rerun with `build run REPO --platform PLATFORM --issue PR
-    --head HEAD --base MAIN`, optionally `--cold` (hgl-ai#2190). The builder runs
-    each selected step's whole suite. A later request can supersede the failure
+    --head HEAD --base BASE --builder LABEL`, optionally `--cold` (hgl-ai#2190).
+    During rollout select a builder updated for #2190. An older builder can
+    pass without publishing rerun evidence. Use the failed job's PR and exact
+    base SHA. For a projected base the builder reconstructs the recorded train
+    and verifies its SHA. A retry runs every PR-applicable step's whole suite.
+    A later request can supersede the failure
     only with a verified passing completion for the same head, base, tree, recipe
     revision and platform. Explicit step lists, narrowed tests and cached answers
     cannot count. The original verdict stays in its key. Cite the passing ID on

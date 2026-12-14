@@ -375,10 +375,11 @@ async fn verify_inner(
             } else {
                 BTreeSet::new()
             };
-            for (name, replacement) in &failed {
+            for (name, replacements) in &failed {
                 if clean_pass
-                    && let Some(r) = replacement
-                    && r.confirms(&id, entry.revision)
+                    && let Some(r) = replacements
+                        .iter()
+                        .find(|r| r.confirms(&id, entry.revision))
                 {
                     verdicts.insert(name.clone());
                     detail.push_str(&format!(" supersedes {}", r.failed));

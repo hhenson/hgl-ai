@@ -1007,11 +1007,13 @@ empty author set or malformed ledger blocks; neither merge nor close deletes led
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 
-For a failed gate, `HGL_VERDICTS/verdict.<repo>.<pr>.rerun.<failed-id>` points
-to a passing build ID (BUILD-15). The builder writes this hint before committing
-the run. Readers require a later request sequence, the winning run and its
-protected completion, and matching gate inputs and coverage. The hint expires
-with the PR's verdicts.
+For a failed gate, `HGL_VERDICTS/verdict.<repo>.<pr>.rerun.<failed-id>` lists
+space-separated candidate build IDs (BUILD-15). Builders append by CAS before
+committing each run. Readers verify each winning run and protected completion
+against the failed gate's inputs. A path skip needs the same exclusion in the
+gate completion. Handoffs preserve the first request sequence in `original`.
+A delivery with unknown original order cannot establish a later request.
+Run retention keeps the indexed rows until PR verdict cleanup removes the list.
 
 `# car <JSON>` is one pull request scheduled to land, for the console's page; the same
 rows are in `train.<repo>`'s `view` (hgl-ai#735): per
