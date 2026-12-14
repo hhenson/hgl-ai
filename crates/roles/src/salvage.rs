@@ -21,6 +21,7 @@ impl Service {
             .map_err(|_| BusError::Nats("cannot lock sleep salvage registry".into()))?;
         let trees = self.trees.clone();
         let generation = tree.clone();
+        let mut guard = None;
         if let Some(dir) = trees.existing(seat, &tree.task, tree.review)
             && let Ok(file) = hgl_ai_tree::read_task(&dir)
             && (file.seq, &file.created_at, file.handoff_seq)
@@ -36,11 +37,15 @@ impl Service {
             {
                 return Err(BusError::Nats("displaced turn still holds its tree".into()));
             }
-            crate::cleanup::stop_local_runs(host, std::slice::from_ref(seat))
+            guard = crate::cleanup::removal_lock(&dir)
+                .await
+                .map_err(BusError::Nats)?;
+            crate::cleanup::stop_tree_runs(host, seat, &dir)
                 .await
                 .map_err(BusError::Nats)?;
         }
         tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             let tree = generation;
             trees.remove_generation(
                 &tree.seat,

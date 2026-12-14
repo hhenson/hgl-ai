@@ -1,12 +1,10 @@
 //! Reconcile a run only on the host that can account for its execution.
 
-use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use futures::{StreamExt, stream};
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_config::Config;
 use hgl_ai_proto::build::{
@@ -64,7 +62,6 @@ pub(crate) struct Foreground {
     host: String,
     data: PathBuf,
     work: PathBuf,
-    seats: HashSet<Seat>,
 }
 
 impl Foreground {
@@ -77,91 +74,38 @@ impl Foreground {
             work: config
                 .work_root()
                 .map_err(|e| StoreError::Other(e.to_string()))?,
-            seats: config.seats.iter().map(|s| s.name.clone()).collect(),
         })
     }
 
-    async fn idle(
-        &self,
-        bus: &Bus,
-        run: &Summary,
-        log_root: Option<&Path>,
-    ) -> Result<Option<ForegroundRun>, StoreError> {
-        if run.builder_job
-            || run.host != self.host
-            || run.proxy.is_some()
-            || run.executor != "local"
-            || Some(run.platform) != Platform::current()
-        {
-            return Ok(None);
-        }
-        let Ok(Some(guard)) = ForegroundRun::try_idle(&registry(&self.data), &run.id) else {
-            return Ok(None);
-        };
-        let Ok(stamp) = guard.lock.read(17) else {
-            return Ok(None);
-        };
-        if stamp == run.started_at && parse_stamp(&stamp).is_some() {
-            return Ok(Some(guard));
-        }
-        if !stamp.is_empty() {
-            return Ok(None);
-        }
-        let gone = match self.pid(run, log_root) {
-            Some(pid) => process_gone(pid),
-            None => {
-                self.tree_and_logs_missing(run, log_root).unwrap_or(false)
-                    && !was_queued(bus, run).await?
-                    && !store::staged_for_run(bus, run, None, None).await?
-            }
-        };
-        if gone {
-            return Ok(Some(guard));
-        }
-        guard.forget();
-        Ok(None)
+    fn owns(&self, run: &Summary) -> bool {
+        !run.builder_job
+            && run.host == self.host
+            && run.proxy.is_none()
+            && run.executor == "local"
+            && Some(run.platform) == Platform::current()
     }
 
-    fn tree_and_logs_missing(&self, run: &Summary, log_root: Option<&Path>) -> io::Result<bool> {
-        let Some(seat) = run.requester.as_deref().and_then(|s| Seat::new(s).ok()) else {
-            return Ok(false);
-        };
-        // A separate builder account has different work and data roots on the same host.
-        if !self.seats.contains(&seat)
-            || seat.as_str() == self.host
-            || run.queued_ms.is_some()
-            || run.slot.is_some()
-            || run.worktree
-            || !self.work.is_dir()
-        {
-            return Ok(false);
+    fn idle(&self, run: &Summary, log_root: Option<&Path>) -> Option<ForegroundRun> {
+        if !self.owns(run) {
+            return None;
         }
-        if !missing(&self.data.join("build-logs").join(&run.id))?
-            || match log_root {
-                Some(root) => !missing(&root.join(&run.id))?,
-                None => false,
-            }
-        {
-            return Ok(false);
+        let guard = ForegroundRun::try_idle(&registry(&self.data), &run.id).ok()??;
+        let evidence = guard.lock.read(crate::log::MAX_STATUS + 1).ok()?;
+        if evidence == run.started_at && parse_stamp(&evidence).is_some() {
+            return Some(guard);
         }
-        let root = self.work.join(seat.as_str());
-        let entries = match std::fs::read_dir(&root) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return missing(&root),
-            Err(e) => return Err(e),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let name = entry.file_name();
-            // Legacy summaries do not identify the source task tree. Any task tree
-            // for this seat may still hold evidence, even one for a different repo.
-            if name.to_str().and_then(parse_task_dir_name).is_some()
-                || name == INBOX && !missing(&entry.path().join("build-logs").join(&run.id))?
-            {
-                return Ok(false);
-            }
+        if !evidence.is_empty() {
+            // Offline removal can preserve a legacy invocation after confirming its PID is gone.
+            return serde_json::from_str::<Summary>(&evidence)
+                .ok()
+                .filter(|saved| crate::log::same_foreground(saved, run))
+                .map(|_| guard);
         }
-        Ok(true)
+        if self.pid(run, log_root).is_some_and(process_gone) {
+            return Some(guard);
+        }
+        guard.forget();
+        None
     }
 
     fn pid(&self, run: &Summary, log_root: Option<&Path>) -> Option<libc::pid_t> {
@@ -192,14 +136,6 @@ impl Foreground {
     }
 }
 
-fn missing(path: &Path) -> io::Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(e),
-    }
-}
-
 fn process_gone(pid: libc::pid_t) -> bool {
     // SAFETY: signal zero checks existence only. An inaccessible PID may be alive.
     (unsafe { libc::kill(pid, 0) == -1 })
@@ -213,25 +149,6 @@ pub(crate) struct Builder<'a> {
     pub runs: &'a Live,
 }
 
-// Older jobs lack the builder_job field. Their queue entry can still identify them.
-async fn was_queued(bus: &Bus, run: &Summary) -> Result<bool, StoreError> {
-    Ok(bus
-        .build_history(&run_key(&run.id))
-        .await?
-        .iter()
-        .any(|entry| {
-            serde_json::from_slice::<Summary>(&entry.value).is_ok_and(|queued| {
-                queued.id == run.id
-                    && queued.host == run.host
-                    && queued.proxy == run.proxy
-                    && queued.repo == run.repo
-                    && queued.head == run.head
-                    && queued.base == run.base
-                    && queued.status == BuildStatus::Queued
-            })
-        }))
-}
-
 impl Builder<'_> {
     async fn owns(&self, bus: &Bus, run: &Summary) -> Result<bool, StoreError> {
         if run.host != self.label || run.proxy.as_deref() != self.proxy {
@@ -240,7 +157,20 @@ impl Builder<'_> {
         if run.builder_job || crate::service::has_request(&self.logs.join(&run.id), run) {
             return Ok(true);
         }
-        was_queued(bus, run).await
+        for entry in bus.build_history(&run_key(&run.id)).await? {
+            if serde_json::from_slice::<Summary>(&entry.value).is_ok_and(|queued| {
+                queued.id == run.id
+                    && queued.host == run.host
+                    && queued.proxy == run.proxy
+                    && queued.repo == run.repo
+                    && queued.head == run.head
+                    && queued.base == run.base
+                    && queued.status == BuildStatus::Queued
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn idle(&self, bus: &Bus, run: &Summary) -> Result<Option<FileLock>, StoreError> {
@@ -299,10 +229,9 @@ pub(crate) async fn idle(
             .await?
             .map(|_guard| Idle::Builder { _guard }));
     }
-    match foreground {
-        Some(owner) => Ok(owner.idle(bus, run, log_root).await?.map(Idle::Foreground)),
-        None => Ok(None),
-    }
+    Ok(foreground
+        .and_then(|owner| owner.idle(run, log_root))
+        .map(Idle::Foreground))
 }
 
 pub(crate) fn overdue(run: &Summary, now: DateTime<Utc>, timeout: Duration) -> bool {
@@ -364,46 +293,135 @@ pub(crate) fn awaiting_publication(run: &Summary) -> bool {
     store::cancelling(run) || store::finishing(run)
 }
 
-/// Reconcile idle foreground runs before deleting seat trees and their logs.
-pub async fn stop_seat_runs(bus: &Bus, config: &Config, seats: &[Seat]) -> Result<(), StoreError> {
-    if seats.is_empty() {
-        return Ok(());
-    }
-    let owner = Foreground::new(config)?;
-    let keys = bus.build_keys("run.").await?;
-    let mut reads = stream::iter(keys.into_iter().map(|key| async move {
-        match key.strip_prefix("run.") {
-            Some(id) if check_build_id(id).is_ok() => read(bus, id).await,
-            _ => Ok(None),
+fn local_ids(root: &Path) -> io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        if let Ok(id) = entry?.file_name().into_string()
+            && check_build_id(&id).is_ok()
+        {
+            ids.push(id);
         }
-    }))
-    .buffer_unordered(16);
-    while let Some(result) = reads.next().await {
-        let (record, revision) = match result {
-            Ok(Some(entry)) => entry,
-            Ok(None) | Err(StoreError::Other(_)) => continue,
-            Err(e) => return Err(e),
+    }
+    Ok(ids)
+}
+
+/// Reconcile foreground runs recorded by the host, including runs with custom log roots.
+pub async fn stop_registered_runs(
+    bus: &Bus,
+    config: &Config,
+    seat: Option<&Seat>,
+) -> Result<(), StoreError> {
+    let owner = Foreground::new(config)?;
+    for id in local_ids(&registry(&owner.data)).map_err(|e| StoreError::Other(e.to_string()))? {
+        reconcile(bus, &owner, seat, &id, None).await?;
+    }
+    Ok(())
+}
+
+/// Reconcile a tree's own logs before removing them. The caller holds the turn lock.
+pub async fn stop_tree_runs(
+    bus: &Bus,
+    config: &Config,
+    seat: &Seat,
+    tree: &Path,
+) -> Result<(), StoreError> {
+    let owner = Foreground::new(config)?;
+    let logs = tree.join("build-logs");
+    for id in local_ids(&logs).map_err(|e| StoreError::Other(e.to_string()))? {
+        reconcile(bus, &owner, Some(seat), &id, Some(&logs)).await?;
+    }
+    Ok(())
+}
+
+async fn reconcile(
+    bus: &Bus,
+    owner: &Foreground,
+    seat: Option<&Seat>,
+    id: &str,
+    logs: Option<&Path>,
+) -> Result<(), StoreError> {
+    // One in-flight progress write may arrive after the process died. Check that
+    // newer revision as well. Keep the evidence if a second writer races us.
+    for _ in 0..2 {
+        let Some((record, revision)) = read(bus, id).await? else {
+            return Ok(());
         };
         let run = &record.summary;
-        if !active(run.status)
+        if !owner.owns(run)
+            || seat.is_some_and(|seat| run.requester.as_deref() != Some(seat.as_str()))
             || record.completion.is_some()
             || awaiting_publication(run)
-            || !seats
-                .iter()
-                .any(|seat| Some(seat.as_str()) == run.requester.as_deref())
         {
+            return Ok(());
+        }
+        if !active(run.status) {
+            if logs.is_none()
+                && run.status.is_final()
+                && let Some(guard) = owner.idle(run, None)
+            {
+                guard.forget();
+            }
+            return Ok(());
+        }
+        let Some(guard) = owner.idle(run, logs) else {
+            return if logs.is_some() {
+                Err(StoreError::Other(format!(
+                    "cannot confirm local build {id} is gone"
+                )))
+            } else {
+                Ok(())
+            };
+        };
+        if stop(
+            bus,
+            record,
+            revision,
+            Idle::Foreground(guard),
+            Utc::now(),
+            STALE,
+        )
+        .await?
+        .is_some()
+        {
+            return Ok(());
+        }
+    }
+    Err(StoreError::Other(format!(
+        "build {id} changed during cleanup; retry"
+    )))
+}
+
+/// Keep evidence from a local tree when the operator salvages it during a hub outage.
+/// A persisted observation of a dead PID remains valid if the PID is later reused.
+pub fn retain_tree_runs(config: &Config, seat: &Seat, tree: &Path) -> Result<(), StoreError> {
+    let owner = Foreground::new(config)?;
+    let logs = tree.join("build-logs");
+    let io_error = |e: io::Error| StoreError::Other(e.to_string());
+    for id in local_ids(&logs).map_err(io_error)? {
+        let Some(guard) = ForegroundRun::try_idle(&registry(&owner.data), &id).map_err(io_error)?
+        else {
+            continue;
+        };
+        if !guard.lock.read(1).map_err(io_error)?.is_empty() {
             continue;
         }
-        if let Some(guard) = owner.idle(bus, run, None).await? {
-            stop(
-                bus,
-                record,
-                revision,
-                Idle::Foreground(guard),
-                Utc::now(),
-                STALE,
-            )
-            .await?;
+        if let Some((saved, pid)) = crate::log::retained_foreground(&logs, Path::new(&id))
+            && saved.id == id
+            && owner.owns(&saved)
+            && saved.requester.as_deref() == Some(seat.as_str())
+            && parse_stamp(&saved.started_at).is_some()
+            && process_gone(pid)
+        {
+            let evidence = serde_json::to_vec(&crate::summary::bounded(&saved))
+                .map_err(|e| StoreError::Other(e.to_string()))?;
+            guard.lock.rewrite(&evidence).map_err(io_error)?;
+        } else {
+            guard.forget();
         }
     }
     Ok(())
@@ -529,5 +547,42 @@ mod tests {
             store::run_get(&bus, &replacement.id).await.unwrap(),
             Some(replacement)
         );
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn tree_cleanup_rechecks_a_run_after_losing_its_stop_revision() {
+        let hub = hgl_ai_test_hub::TestHub::start();
+        let bus = Bus::connect_url(hub.url(), None).await.unwrap();
+        bus.provision().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = &mut Config::new("lab1");
+        cfg.paths.data_dir = dir.path().join("data").display().to_string();
+        cfg.paths.work_root = dir.path().join("work").display().to_string();
+        let seat = Seat::new("w1").unwrap();
+        let tree = dir.path().join("work/w1/demo-1");
+        let mut run = run();
+        run.requester = Some(seat.to_string());
+        let logs = tree.join("build-logs").join(&run.id);
+        store::write_status(&logs, &run).unwrap();
+        std::fs::write(logs.join("pid"), i32::MAX.to_string()).unwrap();
+        store::run_put(&bus, &run).await.unwrap();
+
+        let paused = bus.pause_write_fixture(&run_key(&run.id), 0);
+        let race = async {
+            paused.wait().await;
+            run.wall_ms = 21;
+            store::run_put(&bus, &run).await.unwrap();
+            paused.wait().await;
+        };
+        let (result, ()) = tokio::join!(stop_tree_runs(&bus, cfg, &seat, &tree), race);
+        result.unwrap();
+        let saved = store::run_get(&bus, &run.id).await.unwrap().unwrap();
+        assert!(is_orphan_stop(&saved));
+        assert_eq!(saved.wall_ms, 21);
+        store::run_put_foreground_progress(&bus, &run)
+            .await
+            .unwrap();
+        assert_eq!(store::run_get(&bus, &run.id).await.unwrap(), Some(saved));
     }
 }

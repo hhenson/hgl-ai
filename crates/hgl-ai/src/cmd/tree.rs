@@ -168,7 +168,7 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
     };
     let dir = trees.layout().task_dir(&a.seat, &task, a.review)?;
     let lock = dir.join(TURN_LOCK);
-    let _held = if lock.exists() {
+    let held = if dir.exists() {
         match FileLock::turn_patiently(&lock).await? {
             Some(l) => Some(l),
             None => bail!(
@@ -183,13 +183,28 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
     let _registry = FileLock::registry(trees.layout().root(), &key).await?;
     // Local salvage is available even when the hub cannot be reached.
     let hub = Bus::connect(&cfg).await;
-    if let Ok(bus) = &hub
-        && dir.exists()
-    {
-        hgl_ai_build::orphan::stop_seat_runs(bus, &cfg, std::slice::from_ref(&a.seat)).await?;
+    if held.is_some() {
+        let defer = match &hub {
+            Ok(bus) => match hgl_ai_build::orphan::stop_tree_runs(bus, &cfg, &a.seat, &dir).await {
+                Ok(()) => false,
+                Err(hgl_ai_build::store::StoreError::Bus(error)) => {
+                    eprintln!("hgl-ai: local build reconciliation deferred: {error}");
+                    true
+                }
+                Err(error) => return Err(error.into()),
+            },
+            Err(_) => true,
+        };
+        if defer && let Err(error) = hgl_ai_build::orphan::retain_tree_runs(&cfg, &a.seat, &dir) {
+            eprintln!("hgl-ai: could not retain local build evidence: {error}");
+        }
     }
     let (t2, seat, review, task2) = (trees.clone(), a.seat.clone(), a.review, task.clone());
-    let removed = tokio::task::spawn_blocking(move || t2.remove(&seat, &task2, review)).await??;
+    let removed = tokio::task::spawn_blocking(move || {
+        let _held = held;
+        t2.remove(&seat, &task2, review)
+    })
+    .await??;
     let Some(rm) = removed else {
         let bus = hub?;
         let Some(entry) = bus.tree_entry(&key).await? else {

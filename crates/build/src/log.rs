@@ -16,7 +16,7 @@ use crate::parse::xml;
 pub const MAX: u64 = 64 << 10;
 // Redaction needs the complete source, including the start of a multiline match.
 const MAX_REDACTION_SOURCE: u64 = 64 << 20;
-const MAX_STATUS: u64 = 4 << 20;
+pub(crate) const MAX_STATUS: u64 = 4 << 20;
 #[derive(Serialize, Deserialize)]
 struct Request {
     id: String,
@@ -82,18 +82,26 @@ fn read_saved(
 /// The PID file of a legacy foreground build, only if its local status identifies
 /// the same invocation as the hub summary.
 pub(crate) fn retained_pid(root: &Path, run: &Path, expected: &Summary) -> Option<libc::pid_t> {
+    let (saved, pid) = retained_foreground(root, run)?;
+    same_foreground(&saved, expected).then_some(pid)
+}
+
+pub(crate) fn same_foreground(saved: &Summary, expected: &Summary) -> bool {
+    !saved.builder_job
+        && saved.id == expected.id
+        && saved.host == expected.host
+        && saved.platform == expected.platform
+        && saved.executor == expected.executor
+        && saved.proxy == expected.proxy
+        && saved.started_at == expected.started_at
+        && saved.repo == expected.repo
+        && saved.head == expected.head
+        && saved.requester == expected.requester
+}
+
+pub(crate) fn retained_foreground(root: &Path, run: &Path) -> Option<(Summary, libc::pid_t)> {
     let dir = open_file(&open_dir(root).ok()?, run).ok()?;
     let saved = read_status(&dir)?;
-    if saved.builder_job
-        || saved.id != expected.id
-        || saved.host != expected.host
-        || saved.started_at != expected.started_at
-        || saved.repo != expected.repo
-        || saved.head != expected.head
-        || saved.requester != expected.requester
-    {
-        return None;
-    }
     let pid = open_file(&dir, Path::new("pid")).ok()?;
     if !pid.metadata().ok()?.is_file() {
         return None;
@@ -104,6 +112,7 @@ pub(crate) fn retained_pid(root: &Path, run: &Path, expected: &Summary) -> Optio
         .parse::<libc::pid_t>()
         .ok()
         .filter(|pid| *pid > 0)
+        .map(|pid| (saved, pid))
 }
 
 fn read_in(

@@ -1107,13 +1107,14 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             Ok(run) => Some(Arc::new(run)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
             Err(e) => {
-                tracing::warn!("registering build {id} for recovery: {e}");
+                eprintln!("hgl-ai: build {id} will run locally without a hub record: {e}");
                 None
             }
         }
     } else {
         None
     };
+    let bus = bus.filter(|_| foreground.is_some());
     write_pid(&run_dir, std::process::id())?;
 
     let status = git_out(
@@ -1230,11 +1231,14 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
                 if !recorded && let Some(run) = &foreground {
                     match run.record_start(&s) {
                         Ok(()) => recorded = true,
-                        Err(e) => tracing::warn!("recording the start of build {}: {e}", s.id),
+                        Err(e) => {
+                            tracing::warn!("recording the start of build {}: {e}", s.id);
+                            continue;
+                        }
                     }
                 }
                 if let Some(b) = &bus
-                    && let Err(e) = store::run_put(b, &s).await
+                    && let Err(e) = store::run_put_foreground_progress(b, &s).await
                     && !warned
                 {
                     eprintln!("hgl-ai: keeping the run on the hub: {e}");

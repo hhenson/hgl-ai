@@ -132,12 +132,23 @@ impl<B: BusApi> RoleService<B> for Service {
         review: bool,
     ) -> BoxFuture<'a, Result<Option<Removed>, String>> {
         async move {
-            crate::cleanup::stop_local_runs(host, std::slice::from_ref(&seat)).await?;
+            let dir = self
+                .trees
+                .layout()
+                .task_dir(&seat, &task, review)
+                .map_err(|e| e.to_string())?;
+            let guard = crate::cleanup::removal_lock(&dir).await?;
+            if guard.is_some() {
+                crate::cleanup::stop_tree_runs(host, &seat, &dir).await?;
+            }
             let trees = self.trees.clone();
-            tokio::task::spawn_blocking(move || trees.remove(&seat, &task, review))
-                .await
-                .map_err(|e| format!("removal panicked: {e}"))?
-                .map_err(|e| e.to_string())
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                trees.remove(&seat, &task, review)
+            })
+            .await
+            .map_err(|e| format!("removal panicked: {e}"))?
+            .map_err(|e| e.to_string())
         }
         .boxed()
     }
