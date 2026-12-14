@@ -1098,9 +1098,11 @@ impl CapChild {
                     return Err(io::Error::other(gap));
                 };
                 if lost.is_none() || gap.sweep_error().is_some() {
-                    pause(&gap);
                     lost = Some(gap);
                 }
+                // Retry stale ledger publication even if the cause is unchanged
+                // and the outgoing builder no longer has a heartbeat.
+                pause(lost.as_ref().expect("observed census loss"));
             }
             if sample.complete() {
                 next = now + SAMPLE;

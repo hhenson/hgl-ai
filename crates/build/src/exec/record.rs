@@ -75,6 +75,13 @@ pub struct Records {
     dir: PathBuf,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) enum ProfileCheck {
+    Covered,
+    MissingDetails,
+    Unreadable(io::ErrorKind),
+}
+
 /// A record of this process's: removed with [`Held::remove`], else left for a successor
 /// when dropped.
 pub struct Held {
@@ -193,17 +200,17 @@ impl Records {
     /// Called under the pool gate *after* accounting for all live
     /// ledgers. A profile without its full charge fences admission until
     /// takeover has proved it empty, even if takeover already holds its lock.
-    /// Return false while its live owner has a torn usage file. The
-    /// decimal charge still counts and the owner can repair on heartbeat.
+    /// A torn usage file or unreadable charged record pauses admission
+    /// until a subsequent check succeeds. Still check for uncovered profiles.
     #[cfg(target_os = "macos")]
     pub(crate) fn check_profiles(
         &self,
         charges: &std::collections::BTreeMap<String, u64>,
         missing_details: &std::collections::BTreeSet<u32>,
-    ) -> io::Result<bool> {
-        let mut covered = true;
+    ) -> io::Result<ProfileCheck> {
+        let mut check = ProfileCheck::Covered;
         let entries = match std::fs::read_dir(&self.dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(check),
             other => other?,
         };
         for entry in entries {
@@ -213,15 +220,15 @@ impl Records {
             }
             let record = match read(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                // The live watchdog reports inaccessible markers and retries.
-                // Keep grants closed while its record cannot be checked.
-                Err(_)
+                // The watchdog checks metadata only, so it cannot report
+                // an invalid JSON payload. Never log its contents.
+                Err(e)
                     if path
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .is_some_and(|nonce| charges.contains_key(nonce)) =>
                 {
-                    covered = false;
+                    check = ProfileCheck::Unreadable(e.kind());
                     continue;
                 }
                 other => other?,
@@ -231,7 +238,9 @@ impl Records {
                     || charges.get(&record.nonce) != Some(&cap_bytes))
             {
                 if missing_details.contains(&record.owner) {
-                    covered = false;
+                    if matches!(check, ProfileCheck::Covered) {
+                        check = ProfileCheck::MissingDetails;
+                    }
                     continue;
                 }
                 return Err(io::Error::other(format!(
@@ -239,7 +248,7 @@ impl Records {
                 )));
             }
         }
-        Ok(covered)
+        Ok(check)
     }
 
     /// How many records live processes hold now (this one's included).
@@ -270,7 +279,7 @@ fn read(path: &Path) -> io::Result<Record> {
     std::fs::File::open(path)?
         .take(RECORD_BYTES)
         .read_to_end(&mut bytes)?;
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Remove a record, its lock last: a reader never takes a lock whose record is going.

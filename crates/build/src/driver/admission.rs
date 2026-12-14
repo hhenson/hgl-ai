@@ -43,14 +43,19 @@ struct State {
 }
 
 impl State {
-    // A survivor may exceed its step cap while the watchdog is blind.
-    // Reserve all remaining bytes, even for peers with a larger pool.
+    // Publish the largest configurable pool to peers before opening a
+    // profile's launch gate. Even if the watchdog later loses access to
+    // the ledger, a serial successor cannot spend the old balance.
+    // Our own scheduler continues to charge the individual caps.
     fn charge(&self) -> u64 {
         if self.draining {
-            u64::MAX
-        } else {
-            self.reserved
+            return u64::MAX;
         }
+        #[cfg(target_os = "macos")]
+        if self.running.values().any(|r| r.profile.is_some()) {
+            return u64::from(u32::MAX) << 30;
+        }
+        self.reserved
     }
 
     fn release(&mut self, id: u64) {
@@ -122,6 +127,8 @@ pub(crate) struct Host {
     // Writers hold state first and mirror non-emptiness in state.draining.
     #[cfg(target_os = "macos")]
     cleanup: Mutex<BTreeMap<u64, String>>,
+    #[cfg(target_os = "macos")]
+    shared_cleanup: Mutex<Option<String>>,
     pub(crate) fence: std::sync::OnceLock<String>,
     session_jobs: Option<usize>,
     sdk_jobs: usize,
@@ -267,6 +274,8 @@ impl Host {
             records: None,
             #[cfg(target_os = "macos")]
             cleanup: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            shared_cleanup: Mutex::default(),
             fence: Default::default(),
             session_jobs: None,
             sdk_jobs: 4,
@@ -317,7 +326,14 @@ impl Host {
 
     pub(crate) fn cleanup_pending(&self) -> Option<String> {
         #[cfg(target_os = "macos")]
-        return self.cleanup.lock().unwrap().values().next().cloned();
+        return self
+            .cleanup
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .cloned()
+            .or_else(|| self.shared_cleanup.lock().unwrap().clone());
         #[cfg(not(target_os = "macos"))]
         None
     }
@@ -370,14 +386,24 @@ impl Host {
                 .iter()
                 .filter_map(|r| r.profile.clone().map(|nonce| (nonce, r.bytes)))
                 .collect();
-            if !records
+            use crate::exec::record::ProfileCheck;
+            let check = records
                 .check_profiles(&profiles, &peers.missing_details)
                 .inspect_err(|e| {
                     let _ = self.fence.set(e.to_string());
-                })?
-            {
-                // Wait for a live writer to repair its details under this gate.
-                pool = 0;
+                })?;
+            let mut pending = self.shared_cleanup.lock().unwrap();
+            *pending = peers.draining.then(|| "outgoing builder step profile cleanup pending. Check access to its launch records if this persists".into());
+            match check {
+                ProfileCheck::Covered => {}
+                ProfileCheck::MissingDetails => pool = 0,
+                ProfileCheck::Unreadable(kind) => {
+                    let reason = format!(
+                        "cannot read charged step profile ({kind:?}). Restore the original launch record and check its permissions"
+                    );
+                    *pending = Some(reason.clone());
+                    return Err(std::io::Error::other(reason));
+                }
             }
         }
         free.bytes = free.bytes.min(pool);
@@ -798,16 +824,16 @@ impl SliceRegistration {
             "step profile cleanup pending ({cause}), retrying automatically. Check access to the builder launch records"
         );
         let mut cleanup = host.cleanup.lock().unwrap();
-        if cleanup.get(&self.id) == Some(&reason) {
-            return;
+        if cleanup.get(&self.id) != Some(&reason) {
+            tracing::warn!("{reason}");
+            cleanup.insert(self.id, reason);
         }
+        drop(cleanup);
         let first = !state.draining;
         state.draining = true;
-        cleanup.insert(self.id, reason.clone());
-        drop(cleanup);
-        tracing::warn!("{reason}");
-        if first
-            && let Some(ledger) = &host.ledger
+        // During handover the worker may be the only remaining writer.
+        if let Some(ledger) = &host.ledger
+            && (first || ledger.stale.load(std::sync::atomic::Ordering::SeqCst))
             && let Err(e) = ledger.gate().and_then(|_gate| ledger.publish_state(&state))
         {
             ledger
@@ -1045,6 +1071,8 @@ fn details(path: &std::path::Path) -> std::path::PathBuf {
 struct Peers {
     blocked: bool,
     #[cfg(target_os = "macos")]
+    draining: bool,
+    #[cfg(target_os = "macos")]
     missing_details: std::collections::BTreeSet<u32>,
 }
 
@@ -1111,9 +1139,10 @@ impl Ledger {
         let mut entries: Vec<_> = state.running.values().collect();
         // Preserve each real profile's exact cap for takeover checks.
         let remainder;
-        if state.draining {
+        let charge = state.charge();
+        if charge > state.reserved {
             remainder = Running {
-                bytes: state.charge() - state.reserved,
+                bytes: charge - state.reserved,
                 jobs: 0,
                 slice: None,
                 profile: None,
@@ -1185,6 +1214,11 @@ impl Ledger {
                     ),
                 )
             })?;
+            #[cfg(target_os = "macos")]
+            {
+                // The decimal hold survives a torn usage update.
+                peers.draining |= bytes == u64::MAX;
+            }
             match std::fs::read(waiter(&path)) {
                 Ok(data) => {
                     let (start, deadline): (Duration, Duration) = serde_json::from_slice(&data)?;
@@ -1496,8 +1530,24 @@ mod tests {
             })
             .unwrap();
         let lost = hgl_ai_cap::procs::macos::IncompleteCensus::default();
-        assert!(peer.take(40, false).is_some());
+        assert!(client.take(40, false).is_some());
+        // Simulate a gate open failure for the outgoing process alone.
+        // The successor still sees the valid pre-abort ledger.
+        let gate = dir.path().join(LEDGER_GATE);
+        std::fs::remove_file(&gate).unwrap();
+        std::fs::create_dir(&gate).unwrap();
         registration.census_lost(&lost);
+        std::fs::remove_dir(&gate).unwrap();
+        let ledger = host.ledger.as_ref().unwrap();
+        assert!(ledger.stale.load(std::sync::atomic::Ordering::SeqCst));
+        other.repair().unwrap();
+        assert!(peer.take(1, false).is_none());
+
+        // No outgoing heartbeat. The same gap drives a second publication.
+        registration.census_lost(&lost);
+        assert!(!ledger.stale.load(std::sync::atomic::Ordering::SeqCst));
+        other.repair().unwrap();
+        assert!(other.cleanup_pending().unwrap().contains("outgoing"));
         assert_eq!(host.build().width(), 1);
         assert!(host.cleanup_pending().unwrap().contains("incomplete"));
         assert!(client.take(1, false).is_none());
@@ -1516,7 +1566,13 @@ mod tests {
                 .contains("removing launch record")
         );
         assert_eq!(records.live().unwrap(), 1);
-        other.repair().unwrap();
+        assert!(
+            other
+                .repair()
+                .unwrap_err()
+                .to_string()
+                .contains("launch record")
+        );
         assert!(peer.take(1, false).is_none());
         std::fs::remove_dir(&json).unwrap();
         std::fs::rename(&saved, &json).unwrap();
@@ -1531,6 +1587,7 @@ mod tests {
         assert!(host.fence.get().is_none());
         drop((client, host));
         other.repair().unwrap();
+        assert!(other.cleanup_pending().is_none());
         assert!(other.fence.get().is_none());
         assert!(peer.take(100, false).is_some());
     }
@@ -1588,8 +1645,21 @@ mod tests {
                 },
             })
             .unwrap();
-        assert!(new.take(40, false).is_some());
-        assert!(new.take(41, false).is_none());
+        // The owner can use its balance. A serial successor must wait.
+        assert!(old.take(40, false).is_some());
+        assert!(new.take(1, false).is_none());
+        let json = dir.path().join("records").join(format!("{nonce}.json"));
+        let saved = std::fs::read(&json).unwrap();
+        std::fs::write(&json, b"{").unwrap();
+        let err = outgoing.repair().unwrap_err();
+        assert!(err.to_string().contains("InvalidData"));
+        assert!(outgoing.cleanup_pending().unwrap().contains("Restore"));
+        assert!(old.take(1, false).is_none());
+        assert!(outgoing.fence.get().is_none());
+        std::fs::write(&json, saved).unwrap();
+        outgoing.repair().unwrap();
+        assert!(outgoing.cleanup_pending().is_none());
+        assert!(old.take(40, false).is_some());
         // Even a telemetry-only update can tear the details. No admission
         // until repair, but the live owner need not be restarted.
         let ledger = outgoing.ledger.as_ref().unwrap();
@@ -1602,8 +1672,7 @@ mod tests {
         assert!(new.take(1, false).is_none());
         assert!(incoming.fence.get().is_none());
         outgoing.repair().unwrap();
-        assert!(new.take(40, false).is_some());
-        assert!(new.take(41, false).is_none());
+        assert!(new.take(1, false).is_none());
         drop(record);
         // Lost the pool owner before the worker, including its ledger.
         drop((held, old, outgoing));

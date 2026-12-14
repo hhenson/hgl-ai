@@ -708,7 +708,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     The ledger holds the full step cap until the leader exits and a complete
     sweep finds no live worker, including after cancellation or a limit.
     Before opening the launch gate the daemon records the nonce, leader
-    identity and cap. Admission checks every such record against live
+    identity and cap. It reserves the entire pool against other builder
+    processes before launch, so even a serial successor waits if a later
+    cleanup update fails. Local steps still share the pool by cap.
+    Admission checks every such record against live
     reservations under the pool gate. If a live peer's usage file is torn,
     a missing profile mapping pauses admission until repair. The sweep
     covers the builder UID, so a fork or exit in another build can
@@ -720,7 +723,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     including from its successor. The step worker keeps signalling and
     checking the profile through handover. After a complete empty sweep
     it reaps the leader and retries record removal before releasing the
-    reservation. The lane reports pending cleanup as unreachable. If
+    reservation. The worker retries failed ledger updates through handover.
+    The serving lane reports a published cleanup hold or an unreadable
+    charged record as unreachable. If
     that persists, restore access to the original launch records so
     the worker can retry. An uncovered record, a known survivor past
     the KILL grace or a hard wait failure requires BUILD-19 takeover.
