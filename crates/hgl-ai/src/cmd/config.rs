@@ -19,7 +19,7 @@ enum Cmd {
     Path { key: PathKey },
     /// Check one configuration file: parse and validate it with this binary's
     /// schema, and report the deployment values its checks need but it lacks.
-    /// Warn about open-PR limits that differ from the coordinator's fresh snapshot.
+    /// Warn about missing review routes and open-PR limits that differ from the coordinator's fresh snapshot.
     /// Only validation errors affect the exit status.
     Check {
         /// The configuration file to check.
@@ -56,6 +56,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let Some(cfg) = check(ctx, &file)? else {
                 return Ok(EXIT_FAIL);
             };
+            for repo in hgl_ai_config::fleet::missing_review_routes(&cfg) {
+                eprintln!(
+                    "WARN [github.review_pools.{repo}] no review pool or named hand route. Configure reviewer seats or manual = true."
+                );
+            }
             check_caps(ctx, &cfg, coordinator.as_ref()).await;
             Ok(EXIT_OK)
         }
