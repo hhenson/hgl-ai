@@ -606,21 +606,90 @@ The scheduled release-back watcher uses its own `lander` hub user. Installation,
 App provisioning and schedule activation are the operator's steps.
 [Scheduled release back](release-back-install.md)
 
-The `controller` role is for one controller process, not for a host. Seats on a
-shared host use one `seat` credential (`hub.token`), so installing a `controller`
-credential there would let every seat on the host import review recipes. Give it
-its own credential, readable only by the controller's OS user, and select it for
-that user with `HGL_AI_HUB_CREDENTIAL`; keep the host's `hub.token` a `seat`. It is
-separate from `controller-bridge`, which holds only release decisions
-(`[controller] credential_file`); the two are different users and credentials.
+#### Controller and operator accounts
+
+Keep credentials only in the recipient's default hgl-ai config directory,
+mode 0600. Run other seats as another OS user. File permissions provide
+isolation. The account check detects installation mistakes.
+
+| Credential | Permitted seat rows |
+| --- | --- |
+| Operator's `controller` without a seat line | None |
+| Controller's `controller.cred` with a seat line | None or just that seat, role controller, with the same name in `[github] controller` |
+| Operator's `host-restart` | None |
+
+Every credential must allow the rows in both the default config and the
+file in use. The check looks for role and seat lines in the account's config
+directory, both configs' `[hub] token_file` and `HGL_AI_HUB_CREDENTIAL`.
+Files elsewhere are invisible unless named there. Startup and local seat
+addition refuse a violation. The screen and precheck services also need
+accounts without these credentials, even when there are no seat rows.
+An invalid reload leaves the serving seats unchanged. `doctor` also reports
+credentials without a role as unknown.
+
+Before installing the credential, run
+`hgl-ai config check FILE --credential-role controller --seat S` as the
+recipient. Omit `--seat S` for the operator. Use
+`--credential-role host-restart` for the restart key. Issue the controller's
+credential with `hgl-ai server user add NAME --role controller --seat S`.
+Repeat `--seat S` on `--rotate`. Other roles refuse `--seat`.
+
+Leave `HGL_AI_HUB_CREDENTIAL` unset for the bridge and ordinary turns.
+They use `[hub] token_file` of role `seat`. Fleet writers use the explicit
+variable first, otherwise exactly one credential beside the active config
+with role `controller` (upgrade, settings, SDK and remote seat changes) or
+`host-restart` (forced restart). Reads use the ordinary credential.
+
+**Moving a headless controller** (#2054, operator setup)
+
+1. Remove only the controller seat row from the shared config. Wait for
+   the turn to end and the hub's `seat.<name>` lease to clear.
+2. Prepare a separate OS account, data directory, login profiles, fallbacks
+   and bridge. Keep the host label. Copy the seat row and `[controller]`
+   table. Check the config, issue a seat credential and a bound controller
+   credential. Copy the **current** release credential to the new account
+   at `[controller] credential_file`. Both bridges can now verify pending
+   decisions. The lease fences writes.
+3. Start the new bridge. Check one lease, one settlement of a pending
+   decision and a note in, turn and note out. Run `doctor` in both accounts.
+4. To back out before cleanup, stop the new bridge, delete its copy of the
+   release credential and restore the old seat row. Retry from step 1.
+5. To finish, remove the old table and release credential and run
+   `hgl-ai bridge handover` in the shared account. Rotate with
+   `hgl-ai server user add NAME --role controller-bridge --rotate`. Immediately
+   install the new credential and its adjacent `.previous` file only in the
+   new account and hand over that bridge. Until then handled deliveries wait.
+   Destroy old credential copies. Check one settlement with the new key, no
+   unauthenticated release warning, hub refusal of the old key and file
+   unreadability from the shared account. Returning requires a new setup.
+
+Release rotation requires server issuance and refuses `--nkey`. The server
+stages the replacement privately and records the old public key with the
+registry change. If interrupted, run `hgl-ai server user apply` before
+copying either file. It finishes a pending rotation with the same replacement
+and reuses any saved cutoff. Other user changes wait for this step. If the
+registry never changed, the previous key still serves and rotation can be
+retried. Never deploy the staging file.
+
+The server pins the registry's old public key and the last `HGL_STATE`
+sequence read after confirmation. The bridge accepts that key for the
+index and notice slots only through that sequence. Earlier forgeries remain
+indistinguishable from legitimate records. All writes use the new key.
+Remove `NAME.cred.previous` when the bridge logs `used=false` for the
+previous release key at startup. **Never retain a pin across replacement
+of the bucket.** Its sequences would start over.
+
+Before host bootstrap, provision the operator's restart user and both
+controller users with their respective grants (#2056). Bootstrap both
+controller public keys on the install list and only the operator's restart
+public key on the restart list.
 
 Re-provisioning after upgrading to the release with this grant (operator, on the hub):
 1. Refresh the hub configuration so the lander's user carries
    `HGL_BUILD/review-recipe.*`. Its credential and registration stay as they are.
 2. `hgl-ai server user add controller-review --role controller` (or `--nkey U...`),
-   copy the credential to the controller host for the controller's OS user, and set
-   `HGL_AI_HUB_CREDENTIAL` to it for that user. Without it the controller's import
-   is refused as before.
+   keep the credential in the operator's seatless account and select it with
+   `HGL_AI_HUB_CREDENTIAL` for the review import alone.
 
 To enable seat imports (hgl-ai#686), provision a `review-recipe` hub user per bridge
 with `hgl-ai server user add <label> --role review-recipe`. Drain the old bridge

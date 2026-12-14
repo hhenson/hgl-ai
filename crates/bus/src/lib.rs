@@ -49,6 +49,7 @@ mod fence;
 mod inbox_release;
 mod inbox_wait;
 mod kv_read;
+pub mod privilege;
 mod reader;
 pub mod scheduler;
 mod screen;
@@ -72,7 +73,7 @@ pub use inbox_release::{
     InboxRelease, NoticeReason, PendingNotice, PendingNoticeMeta, RELEASE_ADMIT_LIMIT,
     RELEASE_FENCE_LIMIT, RELEASE_VALUE_LIMIT, ReleaseDecision, ReleaseEntry, ReleaseFence,
     SlotAllocator, encoded_inbox_release_size, generate_release_seed, inbox_release_key,
-    inbox_release_notice_slot_key,
+    inbox_release_notice_slot_key, release_pin_path,
 };
 pub use inbox_wait::{CHECK_BUDGET, Deadline, InboxHeld, MAX_LISTED, WallDeadline, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
@@ -411,6 +412,8 @@ pub struct Bus {
     release_authority: Option<Arc<Bus>>,
     /// Isolated Ed25519 signer for durable release decisions on legacy shared-token hubs (hgl-ai#764).
     release_signer: Option<Arc<nkeys::KeyPair>>,
+    /// Public verification key for records persisted before a release-key rotation.
+    previous_release: Option<(u64, Box<nkeys::KeyPair>)>,
     intake: Arc<Intake>,
     url: String,
     who: String,
@@ -583,6 +586,7 @@ impl Bus {
             note_signer,
             release_authority: None,
             release_signer: None,
+            previous_release: None,
             intake: Arc::default(),
             url: url.to_string(),
             who,

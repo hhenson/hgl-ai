@@ -1612,7 +1612,10 @@ impl Hub {
 
     /// [`Hub::host_cfg`], the credential a bare seed when `bare`: no role named.
     fn host_cfg_as(&self, who: &str, bare: bool) -> hgl_ai_config::Config {
-        let Credential::Nkey { seed, user, role } = self.creds[who].clone() else {
+        let Credential::Nkey {
+            seed, user, role, ..
+        } = self.creds[who].clone()
+        else {
             unreachable!()
         };
         let dir = self.conf.with_file_name(format!("host-{who}-{bare}"));
@@ -1636,7 +1639,13 @@ impl Hub {
     /// `HGL_AI_HUB_CREDENTIAL` cannot select another (hgl-ai#739). `bare` drops the
     /// user and role lines, as [`Hub::host_cfg_as`] does.
     fn cred(&self, who: &str, bare: bool) -> Credential {
-        let Credential::Nkey { seed, user, role } = self.creds[who].clone() else {
+        let Credential::Nkey {
+            seed,
+            user,
+            role,
+            seat,
+        } = self.creds[who].clone()
+        else {
             unreachable!()
         };
         if bare {
@@ -1644,9 +1653,15 @@ impl Hub {
                 seed,
                 user: None,
                 role: None,
+                seat: None,
             }
         } else {
-            Credential::Nkey { seed, user, role }
+            Credential::Nkey {
+                seed,
+                user,
+                role,
+                seat,
+            }
         }
     }
 }

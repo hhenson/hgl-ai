@@ -465,7 +465,90 @@ fn decode_notice_envelope(
     }
 }
 
+/// The server writes this public verification pin beside the new credential.
+pub fn release_pin_path(credential: &std::path::Path) -> std::path::PathBuf {
+    let mut name = credential.as_os_str().to_owned();
+    name.push(".previous");
+    name.into()
+}
+
 impl Bus {
+    /// At cutover only, the operator pins the former public key and the last
+    /// pre-cutover HGL_STATE sequence beside the new bridge credential. Never
+    /// use a key supplied by the envelope, or the old key for a later write.
+    pub fn with_release_predecessor(mut self, credential: &std::path::Path) -> Result<Self> {
+        let path = release_pin_path(credential);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(self),
+            Err(source) => {
+                return Err(BusError::Token {
+                    path: path.display().to_string(),
+                    source,
+                });
+            }
+        };
+        let invalid = || {
+            BusError::Nats(format!(
+                "{}: expected previous public user NKey and last HGL_STATE revision",
+                path.display()
+            ))
+        };
+        let mut fields = text.split_whitespace();
+        let public = fields
+            .next()
+            .filter(|s| s.starts_with('U'))
+            .ok_or_else(invalid)?;
+        let key = KeyPair::from_public_key(public).map_err(|_| invalid())?;
+        let through = fields
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(invalid)?;
+        let (authority, signer) = self.release_channel()?;
+        if fields.next().is_some()
+            || authority.credential_role() != Some("controller-bridge")
+            || public == signer.public_key()
+        {
+            return Err(invalid());
+        }
+        self.previous_release = Some((through, Box::new(key)));
+        Ok(self)
+    }
+
+    // A pin adds one verifier only for entries through the fixed cutoff. The
+    // normal decoder still checks the signature, seat, slot and notice id.
+    fn release_verifier<'a>(
+        &'a self,
+        current: &'a KeyPair,
+        revision: u64,
+        raw: &[u8],
+    ) -> (&'a KeyPair, bool) {
+        #[derive(Deserialize)]
+        struct Signer<'a> {
+            signer: &'a str,
+        }
+        if let Some((through, key)) = &self.previous_release
+            && revision <= *through
+            && serde_json::from_slice::<Signer>(raw).is_ok_and(|s| s.signer == key.public_key())
+        {
+            return (key, true);
+        }
+        (current, false)
+    }
+
+    /// At startup an index already rewritten with the new key can still
+    /// reference older payloads. Check those before retiring the pin.
+    pub async fn release_pin_used(&self, seat: &Seat) -> Result<Option<bool>> {
+        if self.previous_release.is_none() {
+            return Ok(None);
+        }
+        let (record, _, mut used) = self.read_index(seat).await?;
+        for meta in record.notices.values() {
+            used |= self.read_notice(seat, meta.slot, &meta.id).await?.2;
+        }
+        Ok(Some(used))
+    }
+
     /// Attach an isolated bridge-only release identity from `[controller] credential_file`
     /// (hgl-ai#764). On NKey hubs this opens a separate `controller-bridge` connection
     /// whose public key must differ from this connection's key. On legacy shared-token
@@ -571,18 +654,25 @@ impl Bus {
     /// entry returns an empty [`InboxRelease`] with the existing KV revision so a fenced
     /// CAS write can safely replace it.
     pub async fn inbox_release_get(&self, seat: &Seat) -> Result<(InboxRelease, u64)> {
+        let (record, rev, _) = self.read_index(seat).await?;
+        Ok((record, rev))
+    }
+
+    async fn read_index(&self, seat: &Seat) -> Result<(InboxRelease, u64, bool)> {
         let (target, signer) = self.release_channel()?;
         let key = inbox_release_key(seat);
         check_state_key(&key)?;
         let Some(m) = target.scoped_kv(KV_STATE, &key).await?.get(&key).await? else {
-            return Ok((InboxRelease::default(), 0));
+            return Ok((InboxRelease::default(), 0, false));
         };
         let rev = m.sequence;
         if !is_put(&m) {
-            return Ok((InboxRelease::default(), rev));
+            return Ok((InboxRelease::default(), rev, false));
         }
-        let rec = decode_index_envelope(seat, &m.payload, signer).unwrap_or_default();
-        Ok((rec, rev))
+        let (verifier, pinned) = self.release_verifier(signer, rev, &m.payload);
+        let rec = decode_index_envelope(seat, &m.payload, verifier);
+        let used = pinned && rec.is_some();
+        Ok((rec.unwrap_or_default(), rev, used))
     }
 
     /// Inspect the current state of reusable notice payload slot `slot`: returns
@@ -634,20 +724,30 @@ impl Bus {
         slot: u64,
         notice_id: &str,
     ) -> Result<(Option<PendingNotice>, u64)> {
+        let (notice, rev, _) = self.read_notice(seat, slot, notice_id).await?;
+        Ok((notice, rev))
+    }
+
+    async fn read_notice(
+        &self,
+        seat: &Seat,
+        slot: u64,
+        notice_id: &str,
+    ) -> Result<(Option<PendingNotice>, u64, bool)> {
         let (target, signer) = self.release_channel()?;
         let key = inbox_release_notice_slot_key(seat, slot);
         check_state_key(&key)?;
         let Some(m) = target.scoped_kv(KV_STATE, &key).await?.get(&key).await? else {
-            return Ok((None, 0));
+            return Ok((None, 0, false));
         };
         let rev = m.sequence;
         if !is_put(&m) {
-            return Ok((None, rev));
+            return Ok((None, rev, false));
         }
-        Ok((
-            decode_notice_envelope(seat, &key, notice_id, &m.payload, signer),
-            rev,
-        ))
+        let (verifier, pinned) = self.release_verifier(signer, rev, &m.payload);
+        let notice = decode_notice_envelope(seat, &key, notice_id, &m.payload, verifier);
+        let used = pinned && notice.is_some();
+        Ok((notice, rev, used))
     }
 
     /// Compare-and-set subject-rollup purge of `slot` at `expected_revision`, reclaiming
