@@ -613,6 +613,7 @@ where
                     rows: infos.iter().map(|i| i.row.clone()).collect(),
                     conflicts,
                 };
+                let mut write_error = None;
                 match bus {
                     None => {
                         let _ = out.write_all(t.render().as_bytes());
@@ -630,10 +631,12 @@ where
                             (published, held) => published.and(held),
                         };
                         if let Err(e) = res {
+                            // Finish the earlier survey's rate-limit handling before stopping.
                             if o.once {
-                                return Err(first_error(operator_error, e));
+                                write_error = Some(e);
+                            } else {
+                                tracing::warn!("writing the round to the hub: {e}");
                             }
-                            tracing::warn!("writing the round to the hub: {e}");
                         } else {
                             tracing::info!(
                                 "{} open pull requests, cost {}, {} left",
@@ -655,10 +658,17 @@ where
                         on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, Utc::now(), out).await,
                     );
                     if o.once {
-                        return Err(first_error(operator_error, Error::RateLimited(m)));
+                        let first = first_error(operator_error, Error::RateLimited(m));
+                        return Err(match write_error {
+                            Some(later) => first_error(Some(first), later),
+                            None => first,
+                        });
                     }
                 } else if let Some(error) = scan_error {
                     tracing::warn!("checking PR conflicts: {error}");
+                }
+                if let Some(error) = write_error {
+                    return Err(first_error(operator_error, error));
                 }
                 if let Some(b) = bus
                     && !hold

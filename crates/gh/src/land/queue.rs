@@ -1,6 +1,6 @@
 //! Open operator Land asks, folded from the retained notes and reconciled with the forge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -185,54 +185,111 @@ pub fn fold(
     operator: &Seat,
 ) -> Vec<LandAsk> {
     let mut fold = Fold::default();
-    apply(&mut fold, notes, controller, operator);
+    apply(&mut fold, notes, controller, operator, 0);
     sorted(fold.open)
 }
 
-/// Retain the original identity through the last duplicate, even if a
-/// withdrawal has since removed it from the open set. Never persist note bodies.
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Origin {
+/// Check freshness and the current notes stream, inbox and PR before acting
+/// on this observation.
+#[derive(Serialize, Deserialize)]
+pub struct OperatorInbox {
+    pub stream: String,
+    pub checked_at: DateTime<Utc>,
+    pub ack_floor: u64,
+    pub last_ack_at: Option<DateTime<Utc>>,
+    pub open: Vec<OpenAsk>,
+    /// Asks an exact PR read found closed or at another head. A later scan
+    /// that omits their PR does not revive them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub resolved: BTreeSet<u64>,
+    /// Notes folded through this sequence. Zero on legacy snapshots.
+    #[serde(default)]
+    pub(crate) through: u64,
+    /// Live in the note fold, but omitted by the PR scan or exact read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) unlisted: Origins,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct OpenAsk {
+    pub seq: u64,
     pub repo: String,
     pub pr: u64,
     pub head: String,
-    pub asked_at: String,
-    pub last: u64,
+    pub asked_at: DateTime<Utc>,
+    pub acknowledged: bool,
+    pub alerted: bool,
 }
 
-pub(crate) type Origins = BTreeMap<u64, Origin>;
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Origin {
+    repo: String,
+    pr: u64,
+    head: String,
+    asked_at: String,
+}
+
+type Origins = BTreeMap<u64, Origin>;
+
+impl OperatorInbox {
+    pub(crate) async fn load(bus: &Bus) -> Result<(Option<Self>, u64)> {
+        let key = hgl_ai_proto::KEY_COORD_OPERATOR;
+        let (entry, revision) = bus.state_last_bytes(key).await?;
+        let Some(bytes) = entry else {
+            return Ok((None, revision));
+        };
+        let previous = match serde_json::from_slice(&bytes) {
+            Ok(snapshot) => Some(snapshot),
+            Err(error) => {
+                tracing::warn!("ignoring an invalid {key} snapshot: {error}");
+                bus.state_before(key, revision)
+                    .await?
+                    .iter()
+                    .rev()
+                    .find_map(|value| serde_json::from_slice(value).ok())
+            }
+        };
+        Ok((previous, revision))
+    }
+}
 
 #[derive(Clone, Default)]
 struct Fold {
     open: BTreeMap<(String, u64), LandAsk>,
-    origins: Origins,
+    // The body of each ask must still have a retained source note.
+    latest: BTreeMap<(String, u64), u64>,
 }
 
 impl Fold {
-    /// Seed only the missing prefix. Retained controls run in stream order
-    /// against the original sequence before a duplicate can carry it forward.
-    fn replay(origins: Origins) -> Self {
+    fn resume(saved: &OperatorInbox) -> Self {
         let mut fold = Self::default();
-        for (seq, origin) in origins {
-            fold.open.insert(
-                key(&origin.repo, origin.pr),
-                LandAsk {
-                    repo: origin.repo,
-                    pr: origin.pr,
-                    head: origin.head,
-                    seq,
-                    asked_at: origin.asked_at,
-                    body: String::new(),
-                },
-            );
+        for a in &saved.open {
+            fold.seed(a.seq, &a.repo, a.pr, &a.head, utc_stamp(a.asked_at));
+        }
+        for (&seq, a) in &saved.unlisted {
+            fold.seed(seq, &a.repo, a.pr, &a.head, a.asked_at.clone());
         }
         fold
     }
 
+    fn seed(&mut self, seq: u64, repo: &str, pr: u64, head: &str, asked_at: String) {
+        self.open.insert(
+            key(repo, pr),
+            LandAsk {
+                repo: repo.to_owned(),
+                pr,
+                head: head.to_owned(),
+                seq,
+                asked_at,
+                body: String::new(),
+            },
+        );
+    }
+
     fn expire(&mut self, first: u64) {
-        self.origins.retain(|_, origin| origin.last >= first);
-        self.open
-            .retain(|_, ask| ask.seq >= first || self.origins.contains_key(&ask.seq));
+        self.latest
+            .retain(|k, last| *last >= first && self.open.contains_key(k));
+        self.open.retain(|k, _| self.latest.contains_key(k));
     }
 }
 
@@ -241,9 +298,25 @@ fn apply(
     notes: impl IntoIterator<Item = StreamNote>,
     controller: &Seat,
     operator: &Seat,
+    covered: u64,
 ) {
     let open = &mut fold.open;
     for StreamNote { seq, note, .. } in notes {
+        // The checkpoint already applied controls in this prefix, including
+        // scoped withdrawals of expired originals. Recover bodies only.
+        if seq <= covered {
+            if let Some(new) = ask(&note, controller, operator) {
+                let k = key(&new.repo, new.pr);
+                if let Some(current) = open.get_mut(&k)
+                    && seq >= current.seq
+                    && current.head == new.head
+                {
+                    current.body = new.body;
+                    fold.latest.insert(k, seq);
+                }
+            }
+            continue;
+        }
         if let Some((repo, pr, head)) = landed(&note, controller) {
             if open
                 .get(&(repo.clone(), pr))
@@ -269,18 +342,9 @@ fn apply(
             continue;
         };
         new.seq = seq;
+        fold.latest.insert(key(&new.repo, new.pr), seq);
         match open.get_mut(&key(&new.repo, new.pr)) {
             Some(current) if current.head == new.head => {
-                fold.origins
-                    .entry(current.seq)
-                    .or_insert_with(|| Origin {
-                        repo: current.repo.clone(),
-                        pr: current.pr,
-                        head: current.head.clone(),
-                        asked_at: current.asked_at.clone(),
-                        last: seq,
-                    })
-                    .last = seq;
                 current.body = new.body;
             }
             _ => {
@@ -300,9 +364,11 @@ fn sorted(open: BTreeMap<(String, u64), LandAsk>) -> Vec<LandAsk> {
 
 /// Read the retained operator and broadcast notes without spending an inbox delivery.
 pub async fn history(bus: &Bus, settings: &Settings) -> Result<Vec<LandAsk>> {
-    let mut fold = Fold::default();
-    read_into(bus, settings, &mut fold, 1, u64::MAX).await?;
-    Ok(sorted(fold.open))
+    let (snapshot, _) = OperatorInbox::load(bus).await?;
+    Ok(History::default()
+        .refresh(bus, settings, snapshot.as_ref())
+        .await?
+        .asks)
 }
 
 /// Repeated scans only read new pages. Apply controls before expiring an
@@ -317,31 +383,68 @@ pub(crate) struct History {
 pub(crate) struct Refreshed {
     pub stream: String,
     pub asks: Vec<LandAsk>,
-    pub origins: Origins,
 }
 
 impl History {
+    /// Save only identities still live at the checkpoint. Closed groups
+    /// consume no space, and most identities are already in the inbox.
+    pub(crate) fn checkpoint(&self, inbox: &mut OperatorInbox) {
+        inbox.through = self.through;
+        let listed: BTreeSet<_> = inbox.open.iter().map(|a| a.seq).collect();
+        inbox.unlisted = self
+            .fold
+            .open
+            .values()
+            .filter(|a| !listed.contains(&a.seq))
+            .map(|a| {
+                (
+                    a.seq,
+                    Origin {
+                        repo: a.repo.clone(),
+                        pr: a.pr,
+                        head: a.head.clone(),
+                        asked_at: a.asked_at.clone(),
+                    },
+                )
+            })
+            .collect();
+    }
+
     pub(crate) async fn refresh(
         &mut self,
         bus: &Bus,
         settings: &Settings,
-        resume: impl FnOnce(&str, u64) -> Origins,
+        previous: Option<&OperatorInbox>,
     ) -> Result<Refreshed> {
-        let (stream, first, last) = bus.notes_window().await?;
-        if self.stream != stream {
+        let (stream, mut first, last) = bus.notes_window().await?;
+        // A lost unread note could be a withdrawal or a change of head.
+        // Neither a warm cache nor a checkpoint can bridge that gap.
+        if self.stream != stream || first > self.through.saturating_add(1) {
             *self = Self {
                 stream: stream.clone(),
                 ..Self::default()
             };
         }
         if last > self.through {
-            // Commit only a complete read. A failed read must not apply a partial withdrawal.
-            let mut fold = if self.through == 0 && first > 1 {
-                Fold::replay(resume(&stream, first))
-            } else {
-                self.fold.clone()
-            };
-            read_into(bus, settings, &mut fold, self.through + 1, last).await?;
+            let saved = previous.filter(|p| {
+                self.through == 0
+                    && first > 1
+                    && p.stream == stream
+                    && first <= p.through.saturating_add(1)
+                    && p.through <= last
+            });
+            let mut fold = saved.map_or_else(|| self.fold.clone(), Fold::resume);
+            let covered = saved.map_or(0, |p| p.through);
+            let from = first.max(self.through + 1);
+            read_into(bus, settings, &mut fold, from, last, covered).await?;
+            // Do not commit a partial page if retention raced the read.
+            let (current, retained, _) = bus.notes_window().await?;
+            if current != stream || retained > from {
+                return Err(Error::Invalid(
+                    "Land note history changed during replay".into(),
+                ));
+            }
+            first = retained;
             self.fold = fold;
             self.through = last;
         }
@@ -349,7 +452,6 @@ impl History {
         Ok(Refreshed {
             stream,
             asks: sorted(self.fold.open.clone()),
-            origins: self.fold.origins.clone(),
         })
     }
 }
@@ -360,6 +462,7 @@ async fn read_into(
     fold: &mut Fold,
     mut from: u64,
     through: u64,
+    covered: u64,
 ) -> Result<()> {
     let operator = Seat::new("operator").expect("valid operator seat");
     let subjects = vec![operator.subject(), Seat::broadcast().subject()];
@@ -372,6 +475,7 @@ async fn read_into(
             page.into_iter().take_while(|n| n.seq <= through),
             &settings.controller,
             &operator,
+            covered,
         );
         match last {
             Some(last) if last >= from && last < through => from = last + 1,
@@ -568,22 +672,66 @@ mod tests {
     #[test]
     fn incremental_expiry_keeps_an_original_only_through_its_last_duplicate() {
         let mut fold = Fold::default();
-        apply(&mut fold, [ask_note(10, A)], &controller(), &operator());
-        apply(&mut fold, [ask_note(15, A)], &controller(), &operator());
+        apply(&mut fold, [ask_note(10, A)], &controller(), &operator(), 0);
+        apply(&mut fold, [ask_note(15, A)], &controller(), &operator(), 0);
         fold.expire(12);
         let ask = &fold.open[&key("alpha", 7)];
         assert_eq!(ask.seq, 10);
         assert_eq!(ask.asked_at, "20261206T000010Z");
         let mut expired = fold.clone();
         expired.expire(16);
-        assert!(expired.open.is_empty() && expired.origins.is_empty());
+        assert!(expired.open.is_empty() && expired.latest.is_empty());
 
         let withdraw = note(16, Kind::Note, "Land update: alpha#7 Land ask 10 withdrawn");
-        apply(&mut fold, [withdraw], &controller(), &operator());
+        apply(&mut fold, [withdraw], &controller(), &operator(), 0);
         assert!(fold.open.is_empty());
-        assert_eq!(fold.origins[&10].last, 15);
         fold.expire(16);
-        assert!(fold.origins.is_empty());
+        assert!(fold.latest.is_empty());
+    }
+
+    #[test]
+    fn closed_duplicate_groups_do_not_fill_the_operator_snapshot() {
+        // Ten thousand origin records would exceed the state value limit.
+        let group = [
+            ask_note(1, A),
+            ask_note(2, A),
+            note(3, Kind::Note, "Land update: alpha#7 withdrawn"),
+        ];
+        let notes = (0..10_000).flat_map(|i| {
+            group.clone().map(move |mut n| {
+                n.seq += 3 * i;
+                n
+            })
+        });
+        let mut live = ask_note(4, B);
+        live.seq = 30_001;
+        let mut history = History {
+            stream: "stream".into(),
+            through: live.seq,
+            ..History::default()
+        };
+        apply(
+            &mut history.fold,
+            notes.chain([live]),
+            &controller(),
+            &operator(),
+            0,
+        );
+        history.fold.expire(1);
+        let mut inbox = OperatorInbox {
+            stream: history.stream.clone(),
+            checked_at: DateTime::UNIX_EPOCH,
+            ack_floor: 0,
+            last_ack_at: None,
+            open: Vec::new(),
+            resolved: BTreeSet::new(),
+            through: 0,
+            unlisted: Origins::new(),
+        };
+        history.checkpoint(&mut inbox);
+        assert_eq!(inbox.unlisted.len(), 1);
+        assert_eq!(inbox.unlisted[&30_001].head, B);
+        assert!(serde_json::to_vec(&inbox).unwrap().len() < hgl_ai_bus::MAX_VALUE_BYTES);
     }
 
     #[test]
