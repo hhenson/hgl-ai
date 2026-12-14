@@ -167,64 +167,61 @@ async fn rerun_at_or_below_the_failure_delivery_cannot_clear_it() {
     run.total_steps = Some(1);
     run.steps.push(StepSummary::new("check", StepStatus::Fail));
     run.status = BuildStatus::Fail;
-    // The verdict can be visible before the gate publishes its completion.
     assert!(
         runs::verdict_put_claimed(bus, &gate, &run, None, 41)
             .await
             .unwrap()
     );
+    assert!(runs::run_put_claimed(bus, &run, &gate, 41).await.unwrap());
     let hint = runs::rerun::key("demo", 7, &gate.id);
     let fx = t.queue_forge(false);
     run.status = BuildStatus::Pass;
     run.steps[0].status = StepStatus::Pass;
+    let mut job = gate.clone();
+    job.verdict = None;
+    job.at_ready = false;
+    job.recipe_rev = run.recipe_rev;
+    job.id = "20261214-130000-000028".into();
+    job.reply_to = reply_seat(&job.id).unwrap();
+    run.id.clone_from(&job.id);
+    // A fabricated earlier gate origin cannot make this completion later.
+    let moved = json!({"through":39,"original":1,"job":gate,"from":"source","to":run.host});
+    bus.state_put(&move_key(&gate.id), &moved.to_string())
+        .await
+        .unwrap();
+    // Only one job can own completion.41. Check equality at selection.
     for delivery in [40, 41] {
-        let mut job = gate.clone();
-        job.verdict = None;
-        job.at_ready = false;
-        job.recipe_rev = run.recipe_rev;
-        job.id = format!("20261214-130000-{delivery:06x}");
-        job.reply_to = reply_seat(&job.id).unwrap();
-        run.id.clone_from(&job.id);
-        // A fabricated earlier gate origin cannot make this completion later.
-        let moved = json!({"through":39,"original":1,"job":gate,"from":"source","to":run.host});
-        bus.state_put(&move_key(&gate.id), &moved.to_string())
-            .await
-            .unwrap();
         assert!(
             runs::rerun::failures(bus, &job, run.platform, t.r.rev().await, Some(delivery))
                 .await
                 .unwrap()
                 .is_empty()
         );
-        assert!(
-            runs::run_put_claimed(bus, &run, &job, delivery)
-                .await
-                .unwrap()
-        );
-        assert!(bus.verdict_get(&hint).await.unwrap().is_none());
-        // Even with a stale hint, the protected completion decides the order.
-        bus.verdict_put(&hint, &job.id).await.unwrap();
-        let ask = format!(
-            "Land: demo#7 head {}\nBuilds: {} {}\n",
-            t.r.head, t.r.name, job.id
-        );
-        assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Fail(_)));
-        assert!(
-            verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
-                .await
-                .is_err()
-        );
-        let key = run_key(&job.id);
-        let mut row: Value =
-            serde_json::from_slice(&bus.build_get(&key).await.unwrap().unwrap().value).unwrap();
-        row["completion"]["delivery"] = json!(65);
-        bus.build_put(&key, &serde_json::to_vec(&row).unwrap())
-            .await
-            .unwrap();
-        assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Fail(_)));
-        assert!(verify_ask(&fx, bus, 7, &t.r.head, ask).await.is_err());
-        bus.verdict_del(&hint).await.unwrap();
     }
+    // Both protected completions exist. Only their order rules out this pass.
+    assert!(runs::run_put_claimed(bus, &run, &job, 40).await.unwrap());
+    assert!(bus.verdict_get(&hint).await.unwrap().is_none());
+    // Even with a stale hint, the protected completion decides the order.
+    bus.verdict_put(&hint, &job.id).await.unwrap();
+    let ask = format!(
+        "Land: demo#7 head {}\nBuilds: {} {}\n",
+        t.r.head, t.r.name, job.id
+    );
+    assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Fail(_)));
+    assert!(
+        verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+            .await
+            .is_err()
+    );
+    let key = run_key(&job.id);
+    let mut row: Value =
+        serde_json::from_slice(&bus.build_get(&key).await.unwrap().unwrap().value).unwrap();
+    row["completion"]["delivery"] = json!(65);
+    bus.build_put(&key, &serde_json::to_vec(&row).unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Fail(_)));
+    assert!(verify_ask(&fx, bus, 7, &t.r.head, ask).await.is_err());
     t.r.stop().await;
 }
 

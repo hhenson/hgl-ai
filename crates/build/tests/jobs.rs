@@ -3809,6 +3809,54 @@ async fn a_requeued_build_is_run_again_after_a_restart() {
     r.stop().await;
 }
 
+#[tokio::test]
+async fn a_requeued_gate_rerun_cannot_conclude_an_old_toolchains_admission() {
+    use hgl_ai_build::admit;
+    use hgl_ai_proto::build::{ADMISSION_VERSION, Admission, admission_key};
+    let Some(r) = Rig::start().await else { return };
+    let gate = gate_job(&r, "20261214-120000-aaaaaa", &r.heads[1], mine());
+    let recipe = format!(
+        "repo = 'demo'\n[[step]]\nname = 'check'\nmemcap_gb = 1\nrun = 'test \"$HGL_AI_BUILD_ID\" != {}'\n",
+        gate.id
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    send_pr(&r, &gate).await;
+    assert_eq!(r.receipt(&gate.id).await.status, BuildStatus::Fail);
+
+    // The previous attempt led an admission under the same recipe before
+    // shutdown. The restarted builder must run this retry independently.
+    let mut job = gate_job(&r, "20261214-120001-bbbbbb", &r.heads[1], mine());
+    job.verdict = None;
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), b"").unwrap();
+    let old = Admission {
+        v: ADMISSION_VERSION,
+        identity: "previous toolchain".into(),
+        leader: job.id.clone(),
+        label: "lab1".into(),
+        admitted_at: "20261214T120000Z".into(),
+        until: "20261214T130000Z".into(),
+        ended: None,
+    };
+    let key = admission_key(&old.identity);
+    let bytes = serde_json::to_vec(&old).unwrap();
+    r.bus.build_put(&key, &bytes).await.unwrap();
+    admit::save_lead(&dir, &key, recipe_rev(&r).await).unwrap();
+    send_pr(&r, &job).await;
+    let pass = r.receipt(&job.id).await;
+    assert_eq!(pass.status, BuildStatus::Pass, "{pass:?}");
+    assert_eq!(admit::bound_lead(&dir, &pass), None);
+    assert_eq!(r.bus.build_get(&key).await.unwrap().unwrap().value, bytes);
+    let hint = store::rerun::key(&job.repo, job.issue, &gate.id);
+    assert_eq!(
+        r.bus.verdict_get(&hint).await.unwrap().unwrap().value,
+        job.id
+    );
+    r.stop().await;
+}
+
 /// Set the age of `path`'s modification time.
 fn age_file(path: &Path, age: Duration) {
     std::fs::File::options()

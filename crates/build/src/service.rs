@@ -1868,7 +1868,12 @@ async fn execute_job(
             return None;
         }
     }
-    let decision = if gate_rerun {
+    // A requeued leader may now be a gate rerun under a different toolchain.
+    // Clear the previous attempt's binding even when bypassing admission.
+    let decision = if let Err(e) = crate::admit::begin_attempt(&log_dir) {
+        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
+        Admitted::Retry
+    } else if gate_rerun {
         // A cached iteration pass cannot supply a new execution.
         Admitted::Run
     } else {
@@ -2408,11 +2413,6 @@ async fn admit(
 ) -> Admitted {
     use crate::admit::{self, Outcome};
     let dir = lane.logs.join(&job.id);
-    // Whatever an earlier attempt led does not describe this one (hgl-ai#1710 r6).
-    if let Err(e) = admit::begin_attempt(&dir) {
-        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
-        return Admitted::Retry;
-    }
     let Some((identity, mut me)) = identity(lane, settings, job, stored) else {
         return Admitted::Run;
     };
