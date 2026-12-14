@@ -11,6 +11,7 @@ use super::{Local, MacStepMode};
 use crate::Recipe;
 use crate::driver::{Options, SdkAuthority};
 use crate::exec::{Cancel, Executor, ResourceWait as Wait, StepRun, Workspace};
+use crate::request::hgraph_release as release;
 pub(super) use cache::{Adoption, Cache};
 use hgl_ai_proto::build::{HOST_OOM, Platform};
 
@@ -19,14 +20,6 @@ const SCRIPT: &str = "scripts/provision-hgraph-sdk.sh";
 const LOG: &str = "provision-hgraph-sdk.log";
 const COMPILER: &str = "hgl-compiler";
 const TAG_FILE_BYTES: u64 = 64 + 2; // Numeric release plus optional CRLF.
-
-fn release(tag: &str) -> bool {
-    tag.len() <= 64
-        && tag.split('.').count() == 3
-        && tag
-            .split('.')
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-}
 
 fn read_file(path: &Path, limit: u64) -> io::Result<String> {
     let file = fs::File::options()
@@ -181,10 +174,11 @@ pub(super) fn ensure(
             return Ok(Some((tag, commit)));
         }
         if !sdk.can_provision {
-            return Err(format!(
-                "SDK {tag} is missing and the SDK cache is read-only"
-            ));
+            return Err(crate::request::missing_tag_reason(&tag));
         }
+    } else if matches!(cache.validate_layout(), Ok(false)) {
+        // The last tag may have been damaged since the heartbeat.
+        return Err(crate::request::missing_tag_reason(&tag));
     }
     let recipe = active.ok_or_else(|| {
         format!("no marked SDK for {tag} and no active recipe authorizes installation")

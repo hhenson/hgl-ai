@@ -198,7 +198,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   At first start the builder marks whole existing installations once.
   A read-only cache serves only complete tags. On first start with a legacy
   cache, the builder keeps the verified stamps in memory if it cannot write
-  markers. It rechecks them and the dependency tools before use. Restart
+  markers. It rechecks the stamps, version header, shared runtime and wiring
+  libraries, CMake exports and executable CMake and Ninja tools before use. Restart
   after granting write access so the builder can persist those markers and
   provision new tags. A managed cache still requires its markers.
   `builder list` shows the tags and flags read-only caches at the latest heartbeat.
@@ -508,9 +509,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     before that preference. Gate requests use an older builder that reports no
     keys only when none advertises them. With none, the request is
     refused at submit time naming the missing key. A build that
-    still does not run for a missing SDK (on any step) is asked again once, on another
+    still does not run for a missing SDK during preparation or on any step is asked again once, on another
     builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without
-    `--builder`; a detached or in-turn request gets the not-run receipt. The gate records
+    `--builder`. A detached or in-turn request gets the not-run receipt.
+    If a read-only cache lacks the tag selected at checkout, the retry stays
+    on a peer that advertises that tag or can provision it. The gate records
     the retry with its request, so the retry's own missing SDK is the verdict for any gate
     client, and acts on a not-run only once its final summary is written. Without that
     summary (its builder gone, or its record), the retry needs every key the job may need,
