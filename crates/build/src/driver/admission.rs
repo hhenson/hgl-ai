@@ -1137,8 +1137,14 @@ impl Drop for Permit {
             // holds (or nothing a reader can parse): the other pools admit less, never
             // more, until this pool's next reservation rewrites it.
             let written = ledger.gate().and_then(|_gate| {
-                ledger.publish_waiter(&mut state, self.host.backfill)?;
-                ledger.publish_state(&state)
+                // A failed waiter update stays dirty. The outgoing heartbeat
+                // may already have stopped, so always publish the release.
+                let waiter = ledger.publish_waiter(&mut state, self.host.backfill);
+                let charge = ledger.publish_state(&state);
+                if let Err(e) = waiter {
+                    tracing::warn!("step queue update: {e}");
+                }
+                charge
             });
             if let Err(e) = written {
                 ledger
@@ -2097,6 +2103,31 @@ mod tests {
         assert!(peer.take(21, false).is_none());
         assert!(peer.take(20, false).is_some());
         std::fs::remove_dir(details(path)).unwrap();
+    }
+
+    #[test]
+    fn failed_waiter_write_still_releases_the_charge_without_a_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let outgoing = shared_pool(dir.path());
+        let incoming = shared_pool(dir.path());
+        let old = outgoing.build().client(|| {});
+        let peer = incoming.build().client(|| {});
+        let ledger = outgoing.ledger.as_ref().unwrap();
+        let path = waiter(&ledger.path);
+        let last = old.take(100, false).unwrap();
+        assert!(old.take(40, true).is_none());
+        outgoing.fall_back();
+
+        // Reactivating the sibling cannot write its waiter file.
+        std::fs::create_dir(&path).unwrap();
+        drop(last);
+        std::fs::remove_dir(&path).unwrap();
+        assert!(peer.take(100, false).is_some());
+        assert!(!ledger.stale.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(outgoing.state.lock().unwrap().waiter_dirty);
+        outgoing.repair().unwrap();
+        assert!(path.is_file());
+        assert!(!outgoing.state.lock().unwrap().waiter_dirty);
     }
 
     #[test]
