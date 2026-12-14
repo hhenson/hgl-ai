@@ -222,11 +222,27 @@ pub struct CxxStats {
     pub uncacheable: u32,
 }
 
-/// One step of a run.
+/// The failed execution preceding a retry. Its log is addressed as STEP@first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedAttempt {
+    pub exit: Option<i32>,
+    pub reason: Option<String>,
+    pub wall_ms: u64,
+    pub log_bytes: u64,
+    pub errors: u64,
+    pub warnings: u64,
+    pub artifacts: Vec<String>,
+}
+
+/// One step of a run. Status and diagnostics describe the final attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepSummary {
     pub name: String,
     pub status: StepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_attempt: Option<Box<FailedAttempt>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flaky: bool,
     /// One-based position in the selected recipe plan, including skipped steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<u32>,
@@ -290,6 +306,8 @@ impl StepSummary {
         StepSummary {
             name: name.into(),
             status,
+            first_attempt: None,
+            flaky: false,
             index: None,
             exit: None,
             wall_ms: 0,
@@ -737,6 +755,9 @@ pub struct BuilderRecord {
     /// The builder can reconstruct and verify the ordered train_base of a job.
     #[serde(default)]
     pub projected_bases: bool,
+    /// Recipe reader revision, independent of the package version on development builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_schema: Option<u32>,
     #[serde(default, skip_serializing_if = "crate::Power::awake")]
     pub power: crate::Power,
     pub label: String,
@@ -1828,6 +1849,31 @@ impl VerdictValue {
                 .map(|x| format!("step {} failed", x.name)),
             VerdictWord::Running => None,
         };
+        // Two names per list (40 characters each) leave room under 300 for
+        // the decisive failure. List a failed retry before stopped retries.
+        let mut details = Vec::new();
+        for (label, flaky) in [("flaky", true), ("retried", false)] {
+            let mut steps: Vec<_> = s
+                .steps
+                .iter()
+                .filter(|step| step.first_attempt.is_some() && step.flaky == flaky)
+                .collect();
+            if !steps.is_empty() {
+                steps.sort_by_key(|step| step.status != StepStatus::Fail);
+                let names: Vec<_> = steps
+                    .iter()
+                    .take(2)
+                    .map(|step| step.name.as_str())
+                    .collect();
+                let mut list = format!("{label}: {}", names.join(", "));
+                if steps.len() > names.len() {
+                    list.push_str(&format!(" (+{} more)", steps.len() - names.len()));
+                }
+                details.push(list);
+            }
+        }
+        details.extend(reason);
+        let reason = (!details.is_empty()).then(|| details.join(", "));
         Some(VerdictValue {
             head,
             main,
@@ -2394,6 +2440,38 @@ mod tests {
         // The mean does not overflow on the largest waits.
         let q = QueueTime::of(&[u64::MAX, u64::MAX]).unwrap();
         assert_eq!((q.mean_ms, q.max_ms), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn many_flaky_steps_leave_room_for_the_failed_retry() {
+        let job = sample_job("20261127-083000-3fa9c1", None);
+        let mut s = sample_summary(&job, "lab1", BuildStatus::Fail);
+        s.base_sha = Some("b".repeat(40));
+        for n in 0..9 {
+            let status = if n < 8 {
+                StepStatus::Pass
+            } else {
+                StepStatus::Fail
+            };
+            let mut step = StepSummary::new(format!("{n:040}"), status);
+            step.flaky = n < 8;
+            step.first_attempt = Some(Box::new(FailedAttempt {
+                exit: Some(1),
+                reason: None,
+                wall_ms: 1,
+                log_bytes: 0,
+                errors: 0,
+                warnings: 0,
+                artifacts: vec![],
+            }));
+            s.steps.push(step);
+        }
+        let line = VerdictValue::of(&s).unwrap().render();
+        assert!(line.contains("(+6 more)"), "{line}");
+        assert!(
+            line.ends_with(&format!("retried: {0:040}, step {0:040} failed", 8)),
+            "{line}"
+        );
     }
 
     #[test]

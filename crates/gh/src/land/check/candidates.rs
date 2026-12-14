@@ -13,7 +13,14 @@ pub struct Candidates {
     stream: String,
     through: u64,
     notes: Vec<StreamNote>,
-    git: BTreeMap<String, (Vec<String>, Arc<tempfile::TempDir>)>,
+    git: BTreeMap<String, Checkout>,
+}
+
+struct Checkout {
+    main: String,
+    commits: Vec<String>,
+    dir: Arc<tempfile::TempDir>,
+    histories: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -42,6 +49,56 @@ impl Candidate {
 }
 
 impl Candidates {
+    /// Use the queue's own judgement for a manual gate's explanation, including
+    /// carried receipts, owner questions and holds beyond the PR labels.
+    pub(crate) async fn outside(
+        forge: &impl Forge,
+        s: &Settings,
+        bus: &Bus,
+        repo: &str,
+        main: &str,
+        dir: &std::path::Path,
+        heads: &[(u64, String)],
+    ) -> Result<BTreeMap<u64, &'static str>> {
+        let hosts = bus.hosts().await?;
+        let evidence = read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?;
+        let rules = s.gate_rules(repo);
+        let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
+        let gather = Gather {
+            forge,
+            s,
+            bus,
+            repo,
+            rules,
+            main: Ok(main.into()),
+            git: Ok(dir),
+            trees: LandingTrees::for_repo(s, repo, forge.git_read_token()),
+            evidence: &evidence,
+        };
+        let mut reasons = BTreeMap::new();
+        for (pr, head) in heads {
+            let pull = forge.land_pull(repo, *pr).await?;
+            let facts =
+                Box::pin(gather.facts(*pr, Some(head.clone()), Ok(pull), FactsScope::Ahead))
+                    .await?;
+            let (items, receipt) = decision(&facts, &shared);
+            let reason = if items
+                .iter()
+                .any(|l| l.item == 7 && l.status != Status::Holds)
+            {
+                "held"
+            } else if receipt.is_none() {
+                "no clean receipt for this head"
+            } else if !ready_items(&items, false) {
+                "waiting for landing prerequisites"
+            } else {
+                "waiting to join"
+            };
+            reasons.insert(*pr, reason);
+        }
+        Ok(reasons)
+    }
+
     pub(crate) fn stream(&self) -> &str {
         &self.stream
     }
@@ -89,6 +146,7 @@ impl Candidates {
         }
         let mut open = forge.open_pr_heads(repo).await?;
         self.open.extend(open.iter().map(|p| p.number));
+        let tips = open.iter().map(|p| p.head.clone()).collect();
         open.retain(|p| evidence.contains_key(&(key.clone(), p.number)));
         if open.is_empty() {
             self.git.remove(repo);
@@ -100,12 +158,20 @@ impl Candidates {
         commits.dedup();
         let url = s.clone_url_for(repo);
         let git = match self.git.get(repo) {
-            Some((cached, dir)) if *cached == commits => dir.clone(),
+            Some(cached) if cached.main == main && cached.commits == commits => cached.dir.clone(),
             _ => {
                 let auth = crate::forge::fetch_auth(forge.git_read_token(), s, repo)?;
                 let ids: Vec<_> = commits.iter().map(String::as_str).collect();
                 let dir = Arc::new(history::fetch_commits_as(&url, &ids, auth.git_read()).await?);
-                self.git.insert(repo.to_owned(), (commits, dir.clone()));
+                self.git.insert(
+                    repo.to_owned(),
+                    Checkout {
+                        main: main.to_owned(),
+                        commits,
+                        dir: dir.clone(),
+                        histories: BTreeMap::new(),
+                    },
+                );
                 dir
             }
         };
@@ -158,6 +224,54 @@ impl Candidates {
             }
         }
         list.sort_by_key(|c| c.seq);
+        if list.len() > 1 {
+            self.git
+                .get_mut(repo)
+                .expect("cached checkout")
+                .order_stack(&mut list, &tips)
+                .await?;
+        }
         Ok(list)
+    }
+}
+
+impl Checkout {
+    /// Keep receipt order among unblocked candidates. A strict ancestor or
+    /// the winner of a shared-history tie must be projected first.
+    async fn order_stack(&mut self, list: &mut [Candidate], tips: &BTreeSet<String>) -> Result<()> {
+        let mut ranks = BTreeMap::new();
+        for c in list.iter() {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.histories.entry(c.head.clone())
+            {
+                let out = history::run(
+                    self.dir.path(),
+                    &["rev-list", &c.head, "--not", &self.main, "--"],
+                    None,
+                )
+                .await?;
+                if !out.status.success() {
+                    return Err(Error::Invalid("cannot read queue ancestry".into()));
+                }
+                let text = String::from_utf8(out.stdout)
+                    .map_err(|_| Error::Invalid("invalid queue ancestry".into()))?;
+                entry.insert(text.lines().map(str::to_owned).collect());
+            }
+            ranks.insert(c.pr, stack::rank(&self.histories[&c.head], tips, c.pr));
+        }
+        for start in 0..list.len() {
+            let rest = &mut list[start..];
+            let next = rest
+                .iter()
+                .position(|c| {
+                    !rest.iter().any(|p| {
+                        ranks[&p.pr] < ranks[&c.pr]
+                            && !self.histories[&c.head].is_disjoint(&self.histories[&p.head])
+                    })
+                })
+                .expect("minimum stack rank has no predecessor");
+            rest[..=next].rotate_right(1);
+        }
+        Ok(())
     }
 }

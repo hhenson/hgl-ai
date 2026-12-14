@@ -234,6 +234,14 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         if let Some(l) = &st.limit {
             let _ = write!(line, " {l} limit");
         }
+        if let Some(first) = &st.first_attempt {
+            let label = if st.flaky { "flaky" } else { "retried" };
+            let _ = write!(line, " {label} ({}@first failed", st.name);
+            if let Some(exit) = first.exit {
+                let _ = write!(line, " exit {exit}");
+            }
+            let _ = write!(line, " in {})", ms(first.wall_ms));
+        }
         if let Some(skip) = st.trigger_skip {
             let _ = write!(line, " ({})", skip.reason());
         } else if let Some(selection) = st.selection {

@@ -30,8 +30,8 @@ enum Cmd {
     Run {
         #[arg(long, hide = true)]
         require_seatbelt: bool,
-        /// Time to let running builds finish after SIGHUP (default: the longest step
-        /// `time` of the recipes this builder serves).
+        /// Time to let running builds finish after SIGHUP. Defaults to twice the
+        /// longest step time of the recipes this builder serves.
         #[arg(long, value_name = "DURATION", value_parser = super::bridge::handover_timeout)]
         handover_timeout: Option<Duration>,
         /// Wait for systemd's readiness handshake when started as its managed unit.
@@ -664,13 +664,14 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     )
                 };
                 println!(
-                    "{} {} {}{via} {}{power} {health} busy {}/{}{waiting}{free}{queue}{handover}{restart}{boot}{}{missing}",
+                    "{} {} {}{via} {}{power} {health} busy {}/{}{waiting}{free}{queue}{handover}{restart}{boot}; hgl-ai {}{}{missing}",
                     b.label,
                     b.platform,
                     b.executor,
                     b.state,
                     b.busy,
                     b.slots,
+                    preflight::reader_version(&b),
                     if tools.is_empty() {
                         String::new()
                     } else {

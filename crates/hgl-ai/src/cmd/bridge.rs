@@ -142,6 +142,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
             "the installed seat profile cannot be requested for the dedicated precheck service"
         );
         let cfg = ctx.load_config()?;
+        hgl_ai_bus::privilege::check_service_seat(&cfg, &Seat::precheck())?;
         let path = cfg
             .precheck
             .credential_file
@@ -188,6 +189,7 @@ async fn serve_screen(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         "the screen runs as its own bridge service"
     );
     let cfg = ctx.load_config()?;
+    hgl_ai_bus::privilege::check_service_seat(&cfg, &Seat::screen())?;
     super::client::require_legacy_mode(&cfg)?;
     let settings = cfg
         .screen
@@ -211,6 +213,7 @@ async fn serve_screen(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
 }
 
 async fn connect_seat_bus(cfg: &Config, seats: &[Seat]) -> anyhow::Result<Bus> {
+    hgl_ai_bus::privilege::check_bridge(cfg)?;
     let mut bus = Bus::connect(cfg).await?;
     let serves_headless = if seats.is_empty() {
         cfg.default_bridge_seats().any(|s| s.headless)
@@ -250,7 +253,19 @@ async fn connect_seat_bus(cfg: &Config, seats: &[Seat]) -> anyhow::Result<Bus> {
             );
         }
         let cred = hgl_ai_bus::read_credential(&expanded)?;
-        bus = bus.with_release_credential(&cfg.hub.url, cred).await?;
+        bus = bus
+            .with_release_credential(&cfg.hub.url, cred)
+            .await?
+            .with_release_predecessor(&expanded)?;
+        for row in cfg
+            .seats
+            .iter()
+            .filter(|s| s.headless && (seats.is_empty() || seats.contains(&s.name)))
+        {
+            if let Some(used) = bus.release_pin_used(&row.name).await? {
+                tracing::info!(target: "hgl_ai_bus::inbox", seat=%row.name, used, "previous release key at startup");
+            }
+        }
     }
     Ok(bus)
 }
@@ -383,7 +398,7 @@ async fn serve_seats(
                     config_id,
                     CONFIG_POLL,
                     || !a.systemd_notify && a.launchd_slot.is_none() && !legacy_retired(),
-                    |path| config_has_work(path, &only),
+                    |path| config_has_work(path, &only, hgl_ai_bus::privilege::check_bridge),
                     &mut hup,
                     &mut replaced,
                     shutdown_signal(),
@@ -443,8 +458,13 @@ async fn observe_reloaded_sign_in(
     }
 }
 
-fn config_has_work(path: &std::path::Path, only: &[Seat]) -> std::result::Result<bool, String> {
+fn config_has_work(
+    path: &std::path::Path,
+    only: &[Seat],
+    check: impl FnOnce(&Config) -> hgl_ai_bus::Result<()>,
+) -> std::result::Result<bool, String> {
     let cfg = Config::load(path).map_err(|e| e.to_string())?;
+    check(&cfg).map_err(|e| e.to_string())?;
     super::client::require_legacy_mode(&cfg).map_err(|e| e.to_string())?;
     if cfg.node_policy().main_node {
         return Ok(true);
@@ -1796,6 +1816,15 @@ mod tests {
         }
     }
 
+    fn fixture_has_work(path: &std::path::Path) -> std::result::Result<bool, String> {
+        let dir = path.parent().unwrap();
+        config_has_work(path, &[], |cfg| {
+            let files =
+                hgl_ai_bus::privilege::Inventory::scan(cfg, dir, None, |p| Ok(dir.join(p)))?;
+            files.check_bridge(cfg, &dir.join(&cfg.hub.token_file))
+        })
+    }
+
     async fn settle_paused(task: &tokio::task::JoinHandle<IdleOutcome>, ticks: usize) {
         for _ in 0..ticks {
             tokio::time::advance(Duration::from_millis(600)).await;
@@ -1825,7 +1854,7 @@ mod tests {
                 initial_id,
                 Duration::from_millis(500),
                 || true,
-                |p| config_has_work(p, &[]),
+                fixture_has_work,
                 &mut hup_rx,
                 &mut rep_rx,
                 async move {
@@ -1887,7 +1916,7 @@ mod tests {
                 if changed { before } else { after },
                 Duration::from_secs(3600),
                 || reloads,
-                |p| config_has_work(p, &[]),
+                fixture_has_work,
                 &mut hup_rx,
                 &mut rep_rx,
                 std::future::pending(),
@@ -1920,7 +1949,7 @@ mod tests {
                 initial_id,
                 Duration::from_secs(3600),
                 || true,
-                |p| config_has_work(p, &[]),
+                fixture_has_work,
                 &mut hup_rx,
                 &mut rep_rx,
                 async move {
@@ -1951,7 +1980,7 @@ mod tests {
                 hgl_ai_bus::upgrade::BinaryId::of(&cfg_path).ok(),
                 Duration::from_secs(3600),
                 || false,
-                |p| config_has_work(p, &[]),
+                fixture_has_work,
                 &mut hup_rx,
                 &mut rep_rx,
                 async move {
@@ -1996,7 +2025,7 @@ mod tests {
                     id,
                     Duration::from_secs(3600),
                     || false,
-                    |p| config_has_work(p, &[]),
+                    fixture_has_work,
                     &mut hup_rx,
                     &mut rep_rx,
                     async move {
@@ -2026,7 +2055,7 @@ mod tests {
                 id,
                 Duration::from_secs(3600),
                 || true,
-                |p| config_has_work(p, &[]),
+                fixture_has_work,
                 &mut hup_rx,
                 &mut rep_rx,
                 async move {

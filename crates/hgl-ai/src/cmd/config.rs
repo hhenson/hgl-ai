@@ -27,6 +27,12 @@ enum Cmd {
         /// Compare caps offline against this coordinator configuration instead.
         #[arg(long)]
         coordinator: Option<std::path::PathBuf>,
+        /// Check this account before installing a controller or host-restart credential.
+        #[arg(long)]
+        credential_role: Option<hgl_ai_bus::privilege::Privilege>,
+        /// Seat binding of the proposed controller credential. Omit for the operator.
+        #[arg(long, requires = "credential_role")]
+        seat: Option<hgl_ai_proto::Seat>,
     },
 }
 
@@ -48,18 +54,26 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             println!("{}", path.display());
             Ok(EXIT_OK)
         }
-        Cmd::Check { file, coordinator } => {
+        Cmd::Check {
+            file,
+            coordinator,
+            credential_role,
+            seat,
+        } => {
             let coordinator = coordinator
                 .as_deref()
                 .map(hgl_ai_config::Config::load)
                 .transpose()?;
-            let Some(cfg) = check(ctx, &file)? else {
+            let Some(cfg) = check(ctx, &file, credential_role.map(|r| (r, seat)))? else {
                 return Ok(EXIT_FAIL);
             };
             for repo in hgl_ai_config::fleet::missing_review_routes(&cfg) {
                 eprintln!(
                     "WARN [github.review_pools.{repo}] no review pool or named hand route. Configure reviewer seats or manual = true."
                 );
+            }
+            if credential_role.is_some() {
+                return Ok(EXIT_OK);
             }
             check_caps(ctx, &cfg, coordinator.as_ref()).await;
             Ok(EXIT_OK)
@@ -117,11 +131,20 @@ async fn check_caps(
     }
 }
 
-fn check(ctx: &Ctx, file: &std::path::Path) -> anyhow::Result<Option<hgl_ai_config::Config>> {
+fn check(
+    ctx: &Ctx,
+    file: &std::path::Path,
+    credential_role: Option<(hgl_ai_bus::privilege::Privilege, Option<hgl_ai_proto::Seat>)>,
+) -> anyhow::Result<Option<hgl_ai_config::Config>> {
     let mut problems: Vec<String> = Vec::new();
     let config = hgl_ai_config::Config::load(file);
     match &config {
         Ok(cfg) => {
+            if let Some((role, seat)) = credential_role
+                && let Err(e) = hgl_ai_bus::privilege::check_proposed(cfg, role, seat.as_ref())
+            {
+                problems.push(e.to_string());
+            }
             for m in cfg.missing_deployment_values() {
                 problems.push(format!("missing {}: {}; fix: {}", m.name, m.detail, m.fix));
             }
@@ -205,7 +228,7 @@ bottle_tag = "arm64"
 anchor = "here"
 "#;
         std::fs::write(&path, base).unwrap();
-        assert!(check(&ctx, &path).unwrap().is_some());
+        assert!(check(&ctx, &path, None).unwrap().is_some());
         for (key, text) in [
             (
                 "github.repos",
@@ -246,7 +269,7 @@ anchor = "here"
             std::fs::write(&path, text).unwrap();
             let error = hgl_ai_config::Config::load(&path).unwrap_err().to_string();
             assert!(error.contains(key), "expected {key} in {error}");
-            assert!(check(&ctx, &path).unwrap().is_none(), "{key}");
+            assert!(check(&ctx, &path, None).unwrap().is_none(), "{key}");
         }
     }
 
@@ -278,7 +301,7 @@ clone_url = "http://127.0.0.1:3000/{owner}/{repo}.git"
             ),
         )
         .unwrap();
-        assert!(check(&ctx, &valid).unwrap().is_some());
+        assert!(check(&ctx, &valid, None).unwrap().is_some());
 
         for bad in ["complexity:huge", "risk:low-risk", "complexity:any"] {
             let path = dir.path().join(format!("{}.toml", bad.replace(':', "_")));
@@ -288,7 +311,7 @@ clone_url = "http://127.0.0.1:3000/{owner}/{repo}.git"
             )
             .unwrap();
             assert!(
-                check(&ctx, &path).unwrap().is_none(),
+                check(&ctx, &path, None).unwrap().is_none(),
                 "expected `config check` to reject {bad:?}"
             );
         }

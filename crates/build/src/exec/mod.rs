@@ -389,6 +389,13 @@ impl From<HostError> for Prep {
     }
 }
 
+/// Keep the source versions across attempts, while saving each attempt's
+/// copies separately. Never unlink a recipe's files in the checkout.
+pub struct ArtifactTarget<'a> {
+    pub dir: &'a Path,
+    pub seen: &'a mut std::collections::BTreeSet<(PathBuf, String)>,
+}
+
 pub trait Executor: Send + Sync {
     /// `local`, `container` or `ssh`.
     fn kind(&self) -> &'static str;
@@ -485,6 +492,9 @@ pub trait Executor: Send + Sync {
     fn prepare_step_dirs(&self, ws: &Workspace, _indices: &[usize]) -> Result<String, HostError> {
         Ok(ws.tmp.clone())
     }
+    fn step_dialect(&self) -> ssh::Dialect {
+        ssh::Dialect::Posix
+    }
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
     /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from
@@ -495,7 +505,7 @@ pub trait Executor: Send + Sync {
         cwd: &str,
         patterns: &[String],
         env: &[(String, String)],
-        dest: &Path,
+        target: ArtifactTarget<'_>,
         cancel: &Cancel,
     ) -> Vec<PathBuf>;
     /// Remove the job directory and its worktree. Always called after `prepare` succeeded.

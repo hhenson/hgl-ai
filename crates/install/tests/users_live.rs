@@ -413,6 +413,14 @@ async fn author_ledger_writes_require_the_coord() {
             seat.state_get(caps).await.unwrap().unwrap().value,
             "observed"
         );
+        // The operator inbox snapshot suppresses owner pages (hgl-ai#2110).
+        let operator = hgl_ai_proto::KEY_COORD_OPERATOR;
+        coord.state_create(operator, "observed").await.unwrap();
+        assert!(seat.state_put(operator, "forged").await.is_err());
+        assert_eq!(
+            seat.state_get(operator).await.unwrap().unwrap().value,
+            "observed"
+        );
         let key = "authors.alpha.7";
         let first = coord.state_create(key, "family gpt\n").await.unwrap();
         let mut others = vec!["build-1", "lab2", "lab1-builder", "hub-lander"];
@@ -1508,6 +1516,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "d.a.b.c",
                 "authors.seed",
                 hgl_ai_proto::capacity::KEY,
+                hgl_ai_proto::KEY_COORD_OPERATOR,
                 "idle-intake.seed",
                 "idle-intake-ack.seed",
                 "controller.runbook",
@@ -1612,7 +1621,10 @@ impl Hub {
 
     /// [`Hub::host_cfg`], the credential a bare seed when `bare`: no role named.
     fn host_cfg_as(&self, who: &str, bare: bool) -> hgl_ai_config::Config {
-        let Credential::Nkey { seed, user, role } = self.creds[who].clone() else {
+        let Credential::Nkey {
+            seed, user, role, ..
+        } = self.creds[who].clone()
+        else {
             unreachable!()
         };
         let dir = self.conf.with_file_name(format!("host-{who}-{bare}"));
@@ -1636,7 +1648,13 @@ impl Hub {
     /// `HGL_AI_HUB_CREDENTIAL` cannot select another (hgl-ai#739). `bare` drops the
     /// user and role lines, as [`Hub::host_cfg_as`] does.
     fn cred(&self, who: &str, bare: bool) -> Credential {
-        let Credential::Nkey { seed, user, role } = self.creds[who].clone() else {
+        let Credential::Nkey {
+            seed,
+            user,
+            role,
+            seat,
+        } = self.creds[who].clone()
+        else {
             unreachable!()
         };
         if bare {
@@ -1644,9 +1662,15 @@ impl Hub {
                 seed,
                 user: None,
                 role: None,
+                seat: None,
             }
         } else {
-            Credential::Nkey { seed, user, role }
+            Credential::Nkey {
+                seed,
+                user,
+                role,
+                seat,
+            }
         }
     }
 }

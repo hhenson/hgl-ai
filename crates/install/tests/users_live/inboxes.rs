@@ -44,18 +44,6 @@ async fn no_user_sees_another_users_replies() {
                 "{who} may subscribe to {w}: {got:?}"
             );
         }
-        // Its own prefix works.
-        let probe = if who == "hub-slack" {
-            "$JS.API.STREAM.INFO.KV_HGL_SLACK"
-        } else {
-            "$JS.API.INFO"
-        };
-        let r = c.request(probe, "".into()).await.unwrap();
-        assert!(
-            !String::from_utf8_lossy(&r.payload).contains("\"error\""),
-            "{who}: {:?}",
-            r.payload
-        );
         spies.push((who, c, subs));
     }
 
@@ -70,14 +58,23 @@ async fn no_user_sees_another_users_replies() {
         let m = seat_bus.state_get("mode").await.unwrap().unwrap();
         assert_eq!(m.value, SECRET);
     }
-    for (who, _c, subs) in &mut spies {
-        for sub in subs {
-            let r = tokio::time::timeout(Duration::from_millis(300), sub.next()).await;
-            assert!(
-                !matches!(r, Ok(Some(_))),
-                "{who} saw a message: {:?}",
-                r.ok().flatten().map(|m| m.subject)
-            );
+    for (who, c, subs) in spies {
+        // A round trip on this connection follows all the reads above.
+        // Closing the receivers still leaves any queued replies to inspect.
+        let probe = if who == "hub-slack" {
+            "$JS.API.STREAM.INFO.KV_HGL_SLACK"
+        } else {
+            "$JS.API.INFO"
+        };
+        let r = c.request(probe, "".into()).await.unwrap();
+        assert!(
+            !String::from_utf8_lossy(&r.payload).contains("\"error\""),
+            "{who}: {:?}",
+            r.payload
+        );
+        for mut sub in subs {
+            sub.unsubscribe().await.unwrap();
+            assert!(sub.next().await.is_none(), "{who} saw a reply");
         }
     }
 
@@ -92,23 +89,32 @@ async fn no_user_sees_another_users_replies() {
     s.flush().await.unwrap();
     let got = refusals(&mut rx, 1).await;
     assert!(got.iter().any(|e| e.contains(&into)), "{got:?}");
-    let r = tokio::time::timeout(Duration::from_millis(500), own.next()).await;
-    assert!(!matches!(r, Ok(Some(_))), "the forged reply arrived");
+    c.request("$JS.API.INFO", "".into()).await.unwrap();
+    own.unsubscribe().await.unwrap();
+    assert!(own.next().await.is_none(), "the forged reply arrived");
 
     // A client on the shared `_INBOX` (one that predates this) gets no replies.
     let Credential::Nkey { seed, .. } = hub.creds["build-1"].clone() else {
         unreachable!()
     };
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let old = async_nats::ConnectOptions::with_nkey(seed)
+        .event_callback(move |e| {
+            let tx = tx.clone();
+            async move {
+                let text = e.to_string();
+                if text.to_ascii_lowercase().contains("permissions violation") {
+                    let _ = tx.send(text);
+                }
+            }
+        })
         .connect(&hub.url)
         .await
         .unwrap();
-    let r = tokio::time::timeout(
-        Duration::from_secs(3),
-        old.request("$JS.API.INFO", "".into()),
-    )
-    .await;
-    assert!(!matches!(r, Ok(Ok(_))), "{r:?}");
+    tokio::select! {
+        result = old.request("$JS.API.INFO", "".into()) => panic!("expected a subscription refusal, got {result:?}"),
+        refusal = events.recv() => assert!(refusal.unwrap().contains("_INBOX.")),
+    }
 
     // `doctor`'s probe: an upgraded hub refuses `_INBOX.>`; the admin and a bare seed
     // cannot tell.

@@ -809,12 +809,9 @@ async fn a_reconnect_checks_the_fence_again(layout: Layout) {
     let filter = Bus::state_filter("landing.alpha.");
     let epoch = bus.state_put("landing.alpha.e", "first").await.unwrap();
     bus.fence_check(&filter, "landing.alpha.p").await.unwrap();
+    let mut connections = bus.connections();
     hub.restart_same_port();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while bus.state_get("landing.alpha.e").await.is_err() {
-        assert!(Instant::now() < deadline, "no reconnect");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    connections.wait_for(|n| *n >= 2).await.unwrap();
     let r = bus
         .fenced_write("landing.alpha.7", Some("x"), &filter, epoch)
         .await;

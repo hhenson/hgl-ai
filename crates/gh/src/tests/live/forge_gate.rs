@@ -308,6 +308,7 @@ async fn forgejo_gate_ahead_reads_the_provider_fetches_with_the_profile_header_a
     );
     assert!(!s.github_serves("demo"));
     s.gates.entry("demo".into()).or_default().verdicts = vec![r.name.into()];
+    s.gates.get_mut("demo").unwrap().ahead = false;
     let b = commit_on(&r.seed, "b", &r.m1, "b.txt", "b");
     let main = commit_on(&r.seed, "main", &r.m1, "main.txt", "main");
     let api = Arc::new(Mutex::new(Api {
@@ -478,6 +479,7 @@ async fn forgejo_gate_precheck_and_land_check_read_landing_tree_with_profile_hea
     fx.s.resolved_repos.get_mut("demo").unwrap().clone_url = remote.url.clone();
     fx.s = without_receipts(fx.s, &["demo"]);
     fx.s.gates.entry("demo".into()).or_default().verdicts = vec![r.name.into()];
+    fx.s.gates.get_mut("demo").unwrap().ahead = false;
 
     let b = commit_on(&r.seed, "b", &r.m1, "b.txt", "b");
     let main = commit_on(&r.seed, "main", &r.m1, "main.txt", "main");

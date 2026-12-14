@@ -74,6 +74,9 @@ enum Cmd {
         /// Only failed and not-run builds.
         #[arg(long)]
         failed: bool,
+        /// Show seven-day flake rates for each repository, platform and step.
+        #[arg(long, conflicts_with_all = ["failed", "limit"])]
+        flaky: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -87,7 +90,7 @@ enum Cmd {
     /// or of a report the summary names (`artifacts/<step>/<file>`).
     Log {
         id: String,
-        /// A step, or a report's path in the run's directory as the summary gives it.
+        /// A step (STEP@first before a retry), or a report path from the summary.
         step: Option<String>,
         /// A byte range of the log, START-END, as the summary gives it.
         #[arg(long, value_name = "START-END")]
@@ -106,15 +109,15 @@ enum Cmd {
     /// Compare the cold and warm verdicts of an exact change, asking for missing builds.
     /// Run nightly to detect a stale warm cache. Exit 0 match, 1 difference.
     Compare(CompareArgs),
-    /// The local build verdicts a pull request needs for its head on the present main,
-    /// asking builders for those not judged (BUILD-15), as `gh land` does. Exit 0 all
+    /// Show local verdicts in the coordinator's landing order. Ask on main for
+    /// pull requests outside the queue (BUILD-15). Exit 0 all
     /// pass, 1 one failed or did not run, 3 still building or missing.
     Gate {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: String,
         #[arg(required_unless_present = "ahead", conflicts_with = "ahead")]
         pr: Option<u64>,
-        /// Ask for each PR on the clean merges before it, in landing order.
+        /// Follow these PRs in queue order. With ahead disabled, project this order.
         #[arg(long, value_name = "PR[@HEAD]", num_args = 1..)]
         ahead: Vec<ahead::Target>,
         /// Wait until every verdict is judged or did not run.
@@ -263,6 +266,9 @@ enum RecipeCmd {
     Edit {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
+        /// Activate even when a live builder cannot read the recipe fields.
+        #[arg(long)]
+        allow_old_readers: bool,
     },
     /// Store FILE as the recipe of the repository it names.
     Import {
@@ -274,6 +280,9 @@ enum RecipeCmd {
         /// Activate even when a live builder does not report a tool a step needs.
         #[arg(long, conflicts_with = "review")]
         allow_missing: bool,
+        /// Activate even when a live builder cannot read the recipe fields.
+        #[arg(long, conflicts_with = "review")]
+        allow_old_readers: bool,
         #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
         /// Stage pull request N's `recipes/<repo>.toml` from the forge instead of FILE: a
@@ -310,6 +319,9 @@ enum RecipeCmd {
         /// Activate even when a live builder does not report a tool a step needs.
         #[arg(long)]
         allow_missing: bool,
+        /// Activate even when a live builder cannot read the recipe fields.
+        #[arg(long)]
+        allow_old_readers: bool,
     },
     /// Check active hub recipes against `recipes/<repo>.toml` on `main`; with `--tracked`,
     /// list the files of a checkout that no step's `paths` and no `inert` pattern names.
@@ -373,8 +385,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::List {
             repo,
             failed,
+            flaky,
             limit,
-        } => list(ctx, repo, failed, limit).await,
+        } => {
+            if flaky {
+                list_flakes(ctx, repo.as_deref()).await
+            } else {
+                list(ctx, repo, failed, limit).await
+            }
+        }
         Cmd::Watch { after } => {
             if let Some(id) = &after {
                 check_build_id(id)?;
@@ -2124,12 +2143,13 @@ async fn gate(
     let deadline = Instant::now() + timeout;
     let mut shown = String::new();
     let mut queue = ahead::Queue::default();
+    let single = pr.map(ahead::Target::from);
     let subject = pr.map_or_else(|| format!("{repo} --ahead"), |n| format!("{repo} #{n}"));
     loop {
         let mut lines = String::new();
         let mut states = Vec::new();
         let mut stopped = None;
-        let rows = if let Some(pr) = pr {
+        let rows = if let Some(pr) = pr.filter(|_| !s.gate_ahead(repo)) {
             let (head, main, states) =
                 hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
                     .await
@@ -2140,22 +2160,28 @@ async fn gate(
             )]
         } else {
             let forge = hgl_ai_gh::forge::for_repo(&gh, &s, repo).map_err(super::gh::lift)?;
-            let report = Box::pin(queue.poll(&forge, &s, &bus, &builds, repo, ahead))
+            let targets = single.as_ref().map_or(ahead, std::slice::from_ref);
+            let report = Box::pin(queue.poll(&forge, &s, &bus, &builds, repo, targets))
                 .await
                 .map_err(super::gh::lift)?;
             stopped = report.stopped;
+            for message in report.messages {
+                lines.push_str(&message);
+                lines.push('\n');
+            }
             for id in report.still_running {
                 lines.push_str(&format!(
                     "{repo} superseded build {id} is running and will finish\n"
                 ));
             }
+            let base = if s.gate_ahead(repo) { "base" } else { "main" };
             report
                 .positions
                 .into_iter()
                 .map(|p| {
                     (
                         format!(
-                            "{repo} #{} head {} on main {} tree {}",
+                            "{repo} #{} head {} on {base} {} tree {}",
                             p.pr, p.head, p.base, p.tree
                         ),
                         p.states,
@@ -2457,6 +2483,38 @@ pub(super) fn queue_line(depth: &std::collections::BTreeMap<Platform, u32>) -> S
     format!("Queued builds by platform  {}", counts.join(", "))
 }
 
+async fn list_flakes(ctx: &Ctx, repo: Option<&str>) -> anyhow::Result<i32> {
+    use hgl_ai_build::flakes::{Window, rates};
+    let (_, bus) = connect(ctx).await?;
+    let rows = rates(&bus, repo, Window::LastWeek(chrono::Utc::now())).await?;
+    if !ctx.json {
+        println!("repository platform step flakes/runs rate (7 days)");
+    }
+    for rate in rows {
+        if ctx.json {
+            let mut row = serde_json::to_value(&rate)?;
+            row["percent"] = serde_json::json!(rate.percent());
+            println!("{row}");
+        } else {
+            println!(
+                "{} {} {} {}/{} {:.2}%{}",
+                rate.repo,
+                rate.platform,
+                rate.step,
+                rate.flakes,
+                rate.runs,
+                rate.percent(),
+                if rate.move_to_integration {
+                    " move to the integration tier"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
 async fn list(ctx: &Ctx, repo: Option<String>, failed: bool, limit: usize) -> anyhow::Result<i32> {
     let (_, bus) = connect(ctx).await?;
     if !ctx.json {
@@ -2729,6 +2787,15 @@ fn recipe_unnamed(ctx: &Ctx, dir: &Path, file: &Path, strict: bool) -> anyhow::R
     Ok(if ok { EXIT_OK } else { EXIT_FAIL })
 }
 
+fn warn_old_readers(readers: &[preflight::OldReader]) {
+    if !readers.is_empty() {
+        eprintln!(
+            "hgl-ai: warning: activated with --allow-old-readers despite:\n{}",
+            preflight::reader_diagnostics(readers)
+        );
+    }
+}
+
 async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
     if let RecipeCmd::Check {
         tracked: Some(dir),
@@ -2791,6 +2858,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             repo,
             review,
             allow_missing,
+            allow_old_readers,
             pr,
             source_repo,
             head,
@@ -2823,15 +2891,21 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 println!("review-recipe.{repo} revision {rev}");
                 return Ok(EXIT_OK);
             }
-            let missing = if review {
-                Vec::new()
+            let (missing, old_readers) = if review {
+                (Vec::new(), Vec::new())
             } else {
                 let proposed = Recipe::parse(&text)?;
-                let missing = preflight::missing_tools(
-                    &proposed,
-                    &bus.builders().await?,
-                    chrono::Utc::now().timestamp(),
-                );
+                let builders = bus.builders().await?;
+                let now = chrono::Utc::now().timestamp();
+                let old_readers = preflight::check_readers(
+                    &proposed.repo,
+                    &text,
+                    &builders,
+                    now,
+                    allow_old_readers,
+                )
+                .map_err(anyhow::Error::msg)?;
+                let missing = preflight::missing_tools(&proposed, &builders, now);
                 if !missing.is_empty() && !allow_missing {
                     bail!(
                         "recipe {} was not activated; missing builder tools:\n{}\ninstall the missing tools or rerun with --allow-missing",
@@ -2839,7 +2913,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                         preflight::diagnostics(&missing)
                     );
                 }
-                missing
+                (missing, old_readers)
             };
             // The host name is no substitute: seats share a host (hgl-ai#866).
             let importer = if review {
@@ -2849,6 +2923,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             };
             let (repo, rev) =
                 store::recipe_import(&bus, &text, repo.as_deref(), importer.as_ref()).await?;
+            warn_old_readers(&old_readers);
             if !missing.is_empty() {
                 eprintln!(
                     "hgl-ai: warning: activated with --allow-missing despite:\n{}",
@@ -2858,7 +2933,10 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             let kind = if review { "review-recipe" } else { "recipe" };
             println!("{kind}.{repo} revision {rev}");
         }
-        RecipeCmd::Edit { repo } => {
+        RecipeCmd::Edit {
+            repo,
+            allow_old_readers,
+        } => {
             let repo = repo_or(repo)?;
             let current = store::recipe_get(&bus, &repo, None).await?;
             let text = current.as_ref().map(|s| s.text.clone()).unwrap_or_else(|| {
@@ -2885,8 +2963,21 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                     println!("unchanged");
                     break;
                 }
+                if let Err(error) = Recipe::parse(&new) {
+                    eprintln!("hgl-ai: {error}; edit again (an unchanged file stops)");
+                    continue;
+                }
+                let readers = preflight::check_readers(
+                    &repo,
+                    &new,
+                    &bus.builders().await?,
+                    chrono::Utc::now().timestamp(),
+                    allow_old_readers,
+                )
+                .map_err(|error| anyhow::anyhow!("{error}\ndraft saved at {}", f.display()))?;
                 match store::recipe_put(&bus, &new, Some(&repo)).await {
                     Ok((repo, rev)) => {
+                        warn_old_readers(&readers);
                         println!("recipe.{repo} revision {rev}");
                         break;
                     }
@@ -2913,6 +3004,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             source_repo,
             merge_sha,
             allow_missing,
+            allow_old_readers,
         } => {
             let source_cfg = super::doctor::recipe_source_config()?;
             let source_cfg = source_cfg.as_ref().unwrap_or(&cfg);
@@ -2929,10 +3021,14 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 &bus,
                 &source_repo,
                 &merge_sha,
-                allow_missing,
+                hgl_ai_gh::repo_config::RecipeOverrides {
+                    allow_missing,
+                    allow_old_readers,
+                },
             )
             .await
             .map_err(super::gh::lift)?;
+            warn_old_readers(&report.old_readers);
             if !report.missing_tools.is_empty() {
                 eprintln!(
                     "hgl-ai: warning: activated with --allow-missing despite:\n{}",
@@ -3050,9 +3146,12 @@ fn tempfile_dir(cfg: &Config) -> anyhow::Result<PathBuf> {
         .map(|t| t.join("tmp"))
         .filter(|t| t.is_dir())
         .unwrap_or_else(|| data_dir(Some(cfg)).join("tmp"));
-    let d = base.join(format!("hgl-ai-recipe-{}", std::process::id()));
-    std::fs::create_dir_all(&d)?;
-    Ok(d)
+    std::fs::create_dir_all(&base)?;
+    // A refused draft survives the command. A later editor must never reuse it.
+    Ok(tempfile::Builder::new()
+        .prefix("hgl-ai-recipe-")
+        .tempdir_in(base)?
+        .keep())
 }
 
 #[cfg(test)]
@@ -3430,6 +3529,7 @@ mod tests {
             started_at: String::new(),
             pid: None,
             projected_bases: true,
+            recipe_schema: None,
             power: Default::default(),
             label: label.into(),
             inbox: Seat::new(format!("builder-{label}")).unwrap(),

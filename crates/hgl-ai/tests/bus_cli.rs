@@ -203,6 +203,7 @@ impl Hub {
         c.arg("--config")
             .arg(&self.config)
             .args(args)
+            .env("XDG_CONFIG_HOME", self.dir.0.join("xdg"))
             // These tests are the tool outside a bridge turn, even when the suite runs
             // inside one (hgl-ai#475).
             .env_remove("HGL_AI_SEAT")
@@ -936,6 +937,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             started_at: String::new(),
             pid: None,
             projected_bases: false,
+            recipe_schema: None,
             power: Default::default(),
             label: "lab1".into(),
             inbox: hgl_ai_proto::build::builder_inbox("lab1").unwrap(),

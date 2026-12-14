@@ -357,7 +357,7 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/bus/src/timers.rs",
-        "acquire_with_poll",
+        "retry_held",
         "timer generator lease poll",
     ),
     (
