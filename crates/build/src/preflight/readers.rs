@@ -20,7 +20,7 @@ pub const RECIPE_SCHEMA: u32 = FLAKES;
 fn schema(builder: &BuilderRecord) -> u32 {
     let Some(version) = hgl_ai_config::parse_version(&builder.running_version) else {
         // No proof of support beyond the last unversioned release, 2026.12.8.
-        return WORKSPACE;
+        return builder.recipe_schema.unwrap_or(WORKSPACE).min(WORKSPACE);
     };
     builder.recipe_schema.unwrap_or(match version {
         v if v < (2026, 12, 4) => ORIGINAL,

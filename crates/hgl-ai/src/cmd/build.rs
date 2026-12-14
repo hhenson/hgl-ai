@@ -2974,10 +2974,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                     chrono::Utc::now().timestamp(),
                     allow_old_readers,
                 )
-                .map_err(|error| {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    anyhow::Error::msg(error)
-                })?;
+                .map_err(|error| anyhow::anyhow!("{error}\ndraft saved at {}", f.display()))?;
                 match store::recipe_put(&bus, &new, Some(&repo)).await {
                     Ok((repo, rev)) => {
                         warn_old_readers(&readers);
@@ -3149,9 +3146,12 @@ fn tempfile_dir(cfg: &Config) -> anyhow::Result<PathBuf> {
         .map(|t| t.join("tmp"))
         .filter(|t| t.is_dir())
         .unwrap_or_else(|| data_dir(Some(cfg)).join("tmp"));
-    let d = base.join(format!("hgl-ai-recipe-{}", std::process::id()));
-    std::fs::create_dir_all(&d)?;
-    Ok(d)
+    std::fs::create_dir_all(&base)?;
+    // A refused draft survives the command. A later editor must never reuse it.
+    Ok(tempfile::Builder::new()
+        .prefix("hgl-ai-recipe-")
+        .tempdir_in(base)?
+        .keep())
 }
 
 #[cfg(test)]

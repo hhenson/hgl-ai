@@ -758,6 +758,12 @@ needs = ["tool:node"]
         "{}",
         text(&edited)
     );
+    let stderr = String::from_utf8_lossy(&edited.stderr);
+    let draft = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("draft saved at "))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(draft).unwrap(), incompatible);
     let refused = hub.run(&["build", "recipe", "import", "--allow-missing", path]);
     assert!(!refused.status.success(), "{}", text(&refused));
     let error = String::from_utf8_lossy(&refused.stderr);
@@ -774,7 +780,7 @@ needs = ["tool:node"]
         .unwrap()
         .unwrap();
     assert_eq!(active.revision, 3);
-    let allowed = hub.run(&["build", "recipe", "import", "--allow-old-readers", path]);
+    let allowed = hub.run(&["build", "recipe", "import", "--allow-old-readers", draft]);
     assert!(allowed.status.success(), "{}", text(&allowed));
     assert!(
         String::from_utf8_lossy(&allowed.stderr).contains("activated with --allow-old-readers")

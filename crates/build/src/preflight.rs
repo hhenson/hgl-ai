@@ -275,6 +275,9 @@ mod tests {
         let gaps = check_readers("demo", text, &[old, reader.clone()], now(), true).unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].fields, ["step.parallel_safe"]);
+        let mut unreported = reader.clone();
+        unreported.running_version.clear();
+        assert!(check_readers("demo", text, &[unreported], now(), false).is_err());
         // Model a writer adding keys to strict tables before recording their reader.
         let future = format!("{text}patterns.future=[]\n[[git]]\nfuture=true\n");
         let gaps = check_readers("demo", &future, &[reader], now(), true).unwrap();

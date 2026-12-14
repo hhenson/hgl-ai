@@ -329,7 +329,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   2026.12.8 schema. The `flakes` table and step fields `parallel_safe`, `memory_per_job_mib`
   and `job_budget_mib` first ship in 2026.12.9. Builders parse even default values and
   steps for other platforms. Upgrade the named
-  builders first. `--allow-old-readers` overrides only this check and prints a warning.
+  builders first. A refused edit prints the saved draft path for correction or import.
+  `--allow-old-readers` overrides only this check and prints a warning.
   Activation and import also check every applicable step's `tool:` needs against every live
   builder's probe and name each
   confirmed missing tool, builder, step and platform install command (`apt`, `brew` or
