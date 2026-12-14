@@ -1088,25 +1088,19 @@ pub(crate) mod ps {
     }
 }
 
-/// Compare fdinfo with fdinfo. On OverlayFS the device printed in a flock
-/// record can differ from the device reported by stat for the same file.
+/// Bind mounts can give the same inode different mount IDs.
 #[cfg(any(target_os = "linux", test))]
-fn fdinfo_id(info: &str) -> Option<(u64, u64)> {
-    let field = |key: &str| {
-        info.lines()
-            .find_map(|line| line.strip_prefix(key))?
-            .trim()
-            .parse::<u64>()
-            .ok()
-    };
-    Some((field("mnt_id:")?, field("ino:")?))
+fn fdinfo_ino(info: &str) -> Option<u64> {
+    info.lines()
+        .find_map(|line| line.strip_prefix("ino:"))?
+        .trim()
+        .parse()
+        .ok()
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn has_turn_flock(info: &str, id: (u64, u64)) -> bool {
-    // The kernel emits the mount, inode and locks from one open file
-    // description. Its recorded locker pid may belong to an earlier bridge.
-    if fdinfo_id(info) != Some(id) {
+fn has_turn_flock(info: &str, ino: u64) -> bool {
+    if fdinfo_ino(info) != Some(ino) {
         return false;
     }
     info.lines()
@@ -1119,17 +1113,41 @@ fn has_turn_flock(info: &str, id: (u64, u64)) -> bool {
         })
 }
 
+/// The device in a flock record can differ from stat on OverlayFS, and
+/// different layers can reuse inode numbers. Check stat's device and inode
+/// on both sides of the read in case the process reused the descriptor.
+#[cfg(any(target_os = "linux", test))]
+fn verified_turn_flock(
+    lock: (u64, u64),
+    ino: u64,
+    stat: impl Fn() -> Option<(u64, u64)>,
+    read: impl FnOnce() -> std::io::Result<String>,
+) -> bool {
+    stat() == Some(lock)
+        && read().is_ok_and(|info| has_turn_flock(&info, ino))
+        && stat() == Some(lock)
+}
+
 #[test]
 fn only_an_exclusive_flock_on_the_expected_file_counts() {
     let bridge = "mnt_id:\t17\nino:\t42\n";
-    let id = fdinfo_id(bridge).unwrap();
-    let info = format!("{bridge}lock:\t1: FLOCK  ADVISORY  WRITE 123 00:ab:42 0 EOF\n");
-    assert!(has_turn_flock(&info, id));
-    assert!(!has_turn_flock(&info, (18, 42)));
-    assert!(!has_turn_flock(&info, (17, 43)));
-    assert!(!has_turn_flock(bridge, id));
-    assert!(!has_turn_flock(&info.replace("FLOCK", "POSIX"), id));
-    assert!(!has_turn_flock(&info.replace("WRITE", "READ"), id));
+    let ino = fdinfo_ino(bridge).unwrap();
+    let info = "mnt_id:\t18\nino:\t42\nlock:\t1: FLOCK  ADVISORY  WRITE 123 00:ab:42 0 EOF\n";
+    let lock = (7, 42);
+    let fd = std::cell::Cell::new(lock);
+    let stat = || Some(fd.get());
+    assert!(verified_turn_flock(lock, ino, stat, || Ok(info.into())));
+    assert!(!has_turn_flock(info, 43));
+    assert!(!has_turn_flock(bridge, ino));
+    assert!(!has_turn_flock(&info.replace("FLOCK", "POSIX"), ino));
+    assert!(!has_turn_flock(&info.replace("WRITE", "READ"), ino));
+    assert!(!verified_turn_flock(lock, ino, stat, || {
+        fd.set((8, 42)); // Same inode number, different layer.
+        Ok(info.into())
+    }));
+    assert!(!verified_turn_flock(lock, ino, stat, || panic!(
+        "wrong file"
+    )));
 }
 
 #[cfg(target_os = "linux")]
@@ -1148,7 +1166,7 @@ mod imp {
         let lock_id = t.lock_id().and_then(|id| {
             let fd = t.lock.as_ref()?.as_raw_fd();
             let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
-            Some((id, super::fdinfo_id(&info)?))
+            Some((id, super::fdinfo_ino(&info)?))
         });
         let my_exe = std::fs::read_link("/proc/self/exe").ok();
         let mut out = BTreeSet::new();
@@ -1179,7 +1197,7 @@ mod imp {
                     continue;
                 }
                 if t.pgid.is_some_and(|g| g == pgrp)
-                    || lock_id.is_some_and(|(lock, id)| holds(pid, lock, id))
+                    || lock_id.is_some_and(|(lock, ino)| holds(pid, lock, ino))
                     || marker.as_ref().is_some_and(|m| has_env(pid, m))
                 {
                     out.insert(pid);
@@ -1205,18 +1223,21 @@ mod imp {
         Some((state, ppid, pgrp))
     }
 
-    fn holds(pid: i32, lock: (u64, u64), id: (u64, u64)) -> bool {
+    fn holds(pid: i32, lock: (u64, u64), ino: u64) -> bool {
         let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
             return false;
         };
         rd.flatten().any(|e| {
-            if !std::fs::metadata(e.path()).is_ok_and(|m| (m.dev(), m.ino()) == lock) {
-                return false;
-            }
-            // An inspector can be descheduled between open and flock. Check
-            // the identity again in fdinfo in case the fd number was reused.
-            let path = std::path::PathBuf::from(format!("/proc/{pid}/fdinfo")).join(e.file_name());
-            std::fs::read_to_string(path).is_ok_and(|info| super::has_turn_flock(&info, id))
+            super::verified_turn_flock(
+                lock,
+                ino,
+                || std::fs::metadata(e.path()).ok().map(|m| (m.dev(), m.ino())),
+                || {
+                    let path =
+                        std::path::PathBuf::from(format!("/proc/{pid}/fdinfo")).join(e.file_name());
+                    std::fs::read_to_string(path)
+                },
+            )
         })
     }
 
