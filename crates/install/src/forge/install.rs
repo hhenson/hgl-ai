@@ -2500,36 +2500,6 @@ unit_dir = "{d}/units"
         assert!(sys.runs().is_empty(), "{:?}", sys.runs());
     }
 
-    /// An `install` that must not block: a watchdog ends the process if it does, and stops
-    /// watching the moment the install returns.
-    fn install_that_must_not_hang(sys: &Fake, f: &ForgeInstall) -> Result<Vec<String>> {
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        struct Disarm(std::sync::Arc<std::sync::atomic::AtomicBool>);
-        impl Drop for Disarm {
-            fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        let watch = done.clone();
-        std::thread::spawn(move || {
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-            while std::time::Instant::now() < until {
-                if watch.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            // Completion during the last sleep is still completion.
-            if watch.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            eprintln!("install blocked on a FIFO");
-            std::process::abort();
-        });
-        let _disarm = Disarm(done);
-        install(sys, f)
-    }
-
     #[test]
     fn the_owner_token_retry_looks_at_what_is_there_before_it_reads_or_removes_it() {
         // A FIFO at the name: refused, not read (a read would block forever), not removed.
@@ -2543,9 +2513,7 @@ unit_dir = "{d}/units"
         // SAFETY: a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
-        let e = install_that_must_not_hang(&sys, &f)
-            .unwrap_err()
-            .to_string();
+        let e = install(&sys, &f).unwrap_err().to_string();
         assert!(e.contains("not a plain file"), "{e}");
         assert!(token.exists(), "a FIFO is not ours to remove");
         assert!(

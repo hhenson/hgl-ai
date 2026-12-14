@@ -693,43 +693,25 @@ impl ReleaseWorkspace {
             .commit_tree(&tree, &[], &payload, &epoch_id, epoch_time)
             .await?;
 
-        let target_lease = format!("--force-with-lease={target_ref}:{expected_old}");
-        let epoch_lease = format!("--force-with-lease={RELEASE_EPOCH_REF}:{expected_epoch}");
-        let target_refspec = format!("{commit}:{target_ref}");
-        let epoch_refspec = format!("{next_epoch}:{RELEASE_EPOCH_REF}");
-        let args = [
-            "push",
-            "--quiet",
-            "--atomic",
-            target_lease.as_str(),
-            epoch_lease.as_str(),
-            "--",
-            endpoint.url.as_str(),
-            target_refspec.as_str(),
-            epoch_refspec.as_str(),
-        ];
-        match self.run_checked(&args, Some(endpoint), None).await {
-            Ok(_) => Ok(next_epoch),
-            Err(push_err) => {
-                // Distinguish ownership displacement on `refs/release/epoch` from ordinary
-                // ref-lock / stale-target failures so callers get `Error::LeaseLost`.
-                if let Ok(Some(cur_epoch)) = self
-                    .fetch_ref(
-                        endpoint,
-                        RELEASE_EPOCH_REF,
-                        "refs/remotes/fork/release-epoch",
-                    )
-                    .await
-                    && cur_epoch != expected_epoch
-                {
-                    return Err(Error::LeaseLost(format!(
-                        "fork {RELEASE_EPOCH_REF} moved away from epoch {} during atomic push of {target_ref}",
-                        owner.epoch
-                    )));
-                }
-                Err(push_err)
-            }
-        }
+        fenced_push(
+            &endpoint.url,
+            commit,
+            target_ref,
+            expected_old,
+            expected_epoch,
+            &next_epoch,
+            owner.epoch,
+            async |args| self.run_checked(args, Some(endpoint), None).await,
+            async || {
+                self.fetch_ref(
+                    endpoint,
+                    RELEASE_EPOCH_REF,
+                    "refs/remotes/fork/release-epoch",
+                )
+                .await
+            },
+        )
+        .await
     }
 
     /// Conditionally push `commit` to `target_ref` on `endpoint` using `--force-with-lease`.
@@ -838,4 +820,106 @@ fn parse_git_config_null_submodules(bytes: &[u8]) -> Result<BTreeMap<String, Str
         }
     }
     Ok(by_path)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fenced_push(
+    url: &str,
+    commit: &str,
+    target_ref: &str,
+    expected_old: &str,
+    expected_epoch: &str,
+    next_epoch: &str,
+    epoch: u64,
+    push: impl AsyncFnOnce(&[&str]) -> Result<String>,
+    read_epoch: impl AsyncFnOnce() -> Result<Option<String>>,
+) -> Result<String> {
+    let target_lease = format!("--force-with-lease={target_ref}:{expected_old}");
+    let epoch_lease = format!("--force-with-lease={RELEASE_EPOCH_REF}:{expected_epoch}");
+    let target_refspec = format!("{commit}:{target_ref}");
+    let epoch_refspec = format!("{next_epoch}:{RELEASE_EPOCH_REF}");
+    let args = [
+        "push",
+        "--quiet",
+        "--atomic",
+        target_lease.as_str(),
+        epoch_lease.as_str(),
+        "--",
+        url,
+        target_refspec.as_str(),
+        epoch_refspec.as_str(),
+    ];
+    match push(&args).await {
+        Ok(_) => Ok(next_epoch.to_owned()),
+        Err(push_err) => {
+            // Distinguish ownership displacement on `refs/release/epoch` from ordinary
+            // ref-lock / stale-target failures so callers get `Error::LeaseLost`.
+            if let Ok(Some(cur_epoch)) = read_epoch().await
+                && cur_epoch != expected_epoch
+            {
+                return Err(Error::LeaseLost(format!(
+                    "fork {RELEASE_EPOCH_REF} moved away from epoch {} during atomic push of {target_ref}",
+                    epoch
+                )));
+            }
+            Err(push_err)
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn publication_checks_both_leases_and_distinguishes_epoch_loss() {
+    for old in ["", "previous"] {
+        for (ok, observed) in [
+            (true, None),
+            (false, None),
+            (false, Some("owner")),
+            (false, Some("replacement")),
+        ] {
+            let result = fenced_push(
+                "fork",
+                "new",
+                "refs/heads/public",
+                old,
+                "owner",
+                "next",
+                1,
+                async |args| {
+                    assert_eq!(
+                        args,
+                        [
+                            "push",
+                            "--quiet",
+                            "--atomic",
+                            &format!("--force-with-lease=refs/heads/public:{old}"),
+                            "--force-with-lease=refs/release/epoch:owner",
+                            "--",
+                            "fork",
+                            "new:refs/heads/public",
+                            "next:refs/release/epoch"
+                        ]
+                    );
+                    if ok {
+                        Ok(String::new())
+                    } else {
+                        Err(invalid("push failed"))
+                    }
+                },
+                async || {
+                    assert!(!ok);
+                    Ok(observed.map(str::to_owned))
+                },
+            )
+            .await;
+            if ok {
+                assert_eq!(result.unwrap(), "next");
+            } else {
+                assert_eq!(
+                    matches!(result.unwrap_err(), Error::LeaseLost(_)),
+                    observed == Some("replacement")
+                );
+            }
+        }
+    }
 }

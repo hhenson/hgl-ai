@@ -288,7 +288,7 @@ fn changed_list(stdout: &str) -> Option<(u32, String)> {
     Some((u32::try_from(names.len()).ok()?, list))
 }
 
-/// The trigger a builder gives a remote job (hgl-ai#1385): a pull request (`verdict`,
+/// Without an explicit trigger a remote job is a pull request (`verdict`,
 /// `issue > 0` or `base`) or `main`. A gate build that is not a full verdict filters its
 /// steps by path, and so does an iteration build (no verdict) naming no steps, whose
 /// asking steps may then choose their tests from the changed paths (hgl-ai#1698); named
@@ -356,11 +356,14 @@ pub(crate) fn plan_by<'a>(
 ) -> Vec<(&'a Step, StepPlan)> {
     // A selected step can require any earlier step in the plan, including one
     // that would otherwise be omitted by its own path filter. Trigger exclusions
-    // (`on`) are never bypassed by downstream dependencies.
+    // (`on`) are never bypassed by downstream dependencies. A manual run
+    // already contains only the explicit selection.
     let mut needed = BTreeSet::new();
     let mut plan = Vec::with_capacity(steps.len());
     for step in steps.into_iter().rev() {
-        let mut planned = if let Some(reason) = step.trigger_skip(trigger) {
+        let mut planned = if *trigger != Trigger::Manual
+            && let Some(reason) = step.trigger_skip(trigger)
+        {
             StepPlan {
                 selection: None,
                 trigger_skip: Some(reason),
@@ -368,7 +371,9 @@ pub(crate) fn plan_by<'a>(
         } else {
             let selection = step.paths.as_ref().map(|paths| match trigger {
                 Trigger::PullRequest { full: false, .. } => compare(paths),
-                Trigger::Full | Trigger::PullRequest { full: true, .. } => Selection::Full,
+                Trigger::Manual | Trigger::Full | Trigger::PullRequest { full: true, .. } => {
+                    Selection::Full
+                }
                 Trigger::ReleaseTag => Selection::ReleaseTag,
                 Trigger::WorkflowDispatch => Selection::WorkflowDispatch,
                 Trigger::Nightly => Selection::Nightly,
@@ -545,65 +550,7 @@ mod tests {
         }
     }
 
-    /// A path against one glob, as git's `glob` pathspec reads it: `*` and `?` stay within
-    /// a component, a `**` component crosses directories, and a pattern with no wildcard
-    /// also names everything under it.
-    fn glob(pattern: &[&str], path: &[&str]) -> bool {
-        match (pattern.split_first(), path.split_first()) {
-            (None, None) => true,
-            (Some((&"**", rest)), _) => {
-                glob(rest, path)
-                    || path
-                        .split_first()
-                        .is_some_and(|(_, tail)| glob(pattern, tail))
-            }
-            (Some((p, rest)), Some((c, tail))) => component(p, c) && glob(rest, tail),
-            (None, Some(_)) => false,
-            (Some(_), None) => false,
-        }
-    }
-
-    fn component(pattern: &str, name: &str) -> bool {
-        match pattern.chars().next() {
-            None => name.is_empty(),
-            Some('*') => (0..=name.len())
-                .filter(|i| name.is_char_boundary(*i))
-                .any(|i| component(&pattern[1..], &name[i..])),
-            Some('?') => name
-                .chars()
-                .next()
-                .is_some_and(|c| component(&pattern[1..], &name[c.len_utf8()..])),
-            Some(c) => name
-                .strip_prefix(c)
-                .is_some_and(|n| component(&pattern[c.len_utf8()..], n)),
-        }
-    }
-
-    fn spec_matches(pattern: &str, path: &str) -> bool {
-        let pat: Vec<_> = pattern.split('/').collect();
-        let path: Vec<_> = path.split('/').collect();
-        let wildcard = pattern.contains(['*', '?']);
-        glob(&pat, &path) || (!wildcard && path.len() > pat.len() && glob(&pat, &path[..pat.len()]))
-    }
-
-    /// Whether git's pathspec list selects `path`: some include matches and no
-    /// `exclude` does.
-    fn pathspecs_match(specs: &[&str], path: &str) -> bool {
-        let mut included = false;
-        for spec in specs {
-            if let Some(p) = spec.strip_prefix(":(exclude,top,glob)") {
-                if spec_matches(p, path) {
-                    return false;
-                }
-            } else if *spec == ":(top)" {
-                included = true;
-            } else {
-                let p = spec.strip_prefix(":(top,glob)").expect("a known pathspec");
-                included |= spec_matches(p, path);
-            }
-        }
-        included
-    }
+    use super::pathspec::pathspecs_match;
 
     fn ws() -> Workspace {
         Workspace {
@@ -913,6 +860,37 @@ paths = ["docs/**"]
     }
 
     #[test]
+    fn manual_and_scheduled_suites_ignore_paths_without_widening_a_pr() {
+        let recipe = r#"
+repo = "demo"
+[[step]]
+name = "integration"
+on = ["nightly", "release"]
+paths = ["src/**"]
+run = "true"
+"#;
+        for (trigger, why) in [
+            (Trigger::Nightly, Selection::Nightly),
+            (Trigger::ReleaseTag, Selection::ReleaseTag),
+            (Trigger::Manual, Selection::Full),
+        ] {
+            let steps = planned(recipe, &[], &trigger);
+            assert_eq!(picks(&steps), [Some(why)]);
+            assert!(!steps[0].is_skipped());
+        }
+        for trigger in [
+            pr(),
+            Trigger::PullRequest {
+                base: None,
+                full: true,
+            },
+            Trigger::Full,
+        ] {
+            assert!(planned(recipe, &["src/a.rs"], &trigger)[0].is_skipped());
+        }
+    }
+
+    #[test]
     fn a_change_under_a_steps_paths_runs_that_step_and_skips_the_other() {
         let p = planned(NAMED, &["src/a.rs"], &pr());
         assert_eq!(
@@ -1045,3 +1023,7 @@ paths = ["docs/**"]
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/support/pathspec.rs"]
+mod pathspec;

@@ -1109,6 +1109,7 @@ mod tests {
     }
 
     /// The GitHub provider for `owner/repo` on `gh`.
+    #[cfg(feature = "integration-tests")]
     fn forge_of<'a>(gh: &'a GhCli, owner: &str, repo: &str) -> forge::Adapter<'a, GhCli> {
         forge::for_resolved(
             Some(gh),
@@ -1145,6 +1146,7 @@ mod tests {
     }
 
     /// A fake `gh` in `dir` that records its arguments and environment, then runs `body`.
+    #[cfg(feature = "integration-tests")]
     fn fake_gh(dir: &std::path::Path, body: &str) -> GhCli {
         use std::os::unix::fs::PermissionsExt as _;
         let p = dir.join("gh");
@@ -1175,6 +1177,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn merged_branch_lookup_fails_closed_and_redacts_errors() {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
@@ -1219,6 +1222,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn reused_branch_with_multiple_merged_prs_is_merged() {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
@@ -1450,6 +1454,7 @@ mod tests {
     /// A task PR from a verified other repository is absent; one whose source the forge does
     /// not report is an error, so the bridge never creates the task branch past it.
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn task_pr_tells_a_foreign_source_from_an_unreadable_one() {
         let d = tempfile::tempdir().unwrap();
         let script = |head: &str| {
@@ -1485,6 +1490,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn open_branch_head_requires_exact_branch_and_source_repository() {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
@@ -1537,6 +1543,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn the_title_from_the_rest_issue() {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
@@ -1568,6 +1575,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn a_failed_gh_gives_a_bounded_reason_without_its_output() {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
@@ -1585,6 +1593,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn bad_json_and_a_missing_title_are_reasons() {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(d.path(), "echo 'not json'");
@@ -1600,6 +1609,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn a_gh_that_hangs_times_out() {
         let d = tempfile::tempdir().unwrap();
         let mut gh = fake_gh(d.path(), "exec sleep 30");
@@ -1618,6 +1628,7 @@ mod tests {
     /// The bridge calls it on a blocking thread of its runtime; an unreadable token file
     /// fails the lookup, not the bridge.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "integration-tests")]
     async fn the_blocking_lookup_and_a_bad_token_file() {
         let d = tempfile::tempdir().unwrap();
         let mut owner = Config::new("h");

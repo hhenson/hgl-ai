@@ -30,6 +30,8 @@ pub const SCHEDULE_BRIDGE_CLEAN: &str = "bridge-clean";
 /// entry and the deployed schedule are registered by hgl-ai#1424, not listed in
 /// [`S4_SCHEDULES`] until then.
 pub const SCHEDULE_FLEET_HEALTH: &str = "fleet-health";
+/// Full platform builds of the testing plan's repository.
+pub const SCHEDULE_NIGHTLY: &str = "nightly-build";
 
 /// Every canonical S4 job schedule name, in migration slice order.
 pub const S4_SCHEDULES: [&str; 9] = [

@@ -95,6 +95,10 @@ jobs:
     needs: [version, plan]
     if: needs.plan.outputs.build == 'true'
     name: build ${{ matrix.target }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: true
       matrix:
@@ -129,18 +133,33 @@ jobs:
       - name: Build, check and package
         shell: bash
         run: bash ci/release-package.sh "$TARGET"
+      - name: Attest the release archive
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/hgl-ai-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
+      - name: Keep the build's bundle beside its archive
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          test -s "$BUNDLE"
+          cp "$BUNDLE" "dist/hgl-ai-$VERSION-$TARGET.tar.gz.sigstore.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hgl-ai-${{ matrix.target }}
           path: |
             dist/hgl-ai-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
             dist/hgl-ai-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz.sha256
+            dist/hgl-ai-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz.sigstore.json
           if-no-files-found: error
           overwrite: true
 
   # Verifies this run's build, or the archives of the adopted build run.
   verify:
     needs: [version, plan, build]
+    outputs:
+      manifest: ${{ steps.provenance.outputs.manifest }}
     if: >-
       !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.published != 'true' &&
       (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.plan.outputs.build_run != ''))
@@ -149,6 +168,10 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: hgl-ai-*
@@ -157,17 +180,17 @@ jobs:
           # Set: the build run's artifacts; empty: this run's.
           run-id: ${{ needs.plan.outputs.build_run || github.run_id }}
           github-token: ${{ needs.plan.outputs.build_run != '' && github.token || '' }}
-      - name: Verify archives and render the Homebrew formula
+      - name: Verify archive checksums and build provenance
+        id: provenance
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RUN: ${{ needs.plan.outputs.build_run }}
+        run: bash ci/verify-release.sh
+      - name: Render the Homebrew formula
         shell: bash
         run: |
           cd "$RUNNER_TEMP/dist"
-          read -ra targets <<< "$RELEASE_TARGETS"
-          for target in "${targets[@]}"; do
-            archive="hgl-ai-$VERSION-$target.tar.gz"
-            # Verify the named archive, regardless of the filename in the sidecar.
-            read -r digest _ < "$archive.sha256"
-            printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
-          done
           name="hgl-ai-$VERSION-x86_64-unknown-linux-musl"
           tar -xzf "$name.tar.gz"
           mkdir -p "$RUNNER_TEMP/Formula"
@@ -223,6 +246,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          VERIFIED_MANIFEST: ${{ needs.verify.outputs.manifest }}
         run: bash ci/publish-release.sh
 
   # Every tag run ends here, after publishing or after finding the release published;

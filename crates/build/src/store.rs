@@ -1208,7 +1208,7 @@ enum ReceiptRoute {
     Protected,
 }
 
-/// A release needs evidence on the protected builder subject. It never
+/// A full suite needs evidence on the protected builder subject. It never
 /// publishes a PR verdict or accepts an ordinary reply as delivery proof.
 pub async fn publish_job_receipt(
     bus: &Bus,
@@ -1218,7 +1218,7 @@ pub async fn publish_job_receipt(
     job: &BuildJob,
     seq: u64,
 ) -> Result<(), StoreError> {
-    let route = if job.is_release() {
+    let route = if job.is_full_suite() {
         ReceiptRoute::Protected
     } else {
         ReceiptRoute::WithEvent

@@ -2,19 +2,26 @@
 //! process. The coordinator's pass, the reads of `tier` and the gate, and the dry-run
 //! `merge-if-clean` plan run to their end over a scripted Forgejo transport that serves
 //! pull request 7, with a `gh` runner that records each run and fails; the test fails when
-//! it was asked for one. Scope: unit tests, scripted transport, no hub. The pre-check
+//! it was asked for one. Scripted transport and real Git reads, no hub. The pre-check
 //! (which reads the hub) is in `tests::live::forge_routing`, and the bridge's lookups in
 //! `hgl-ai`'s `cmd::bridge`.
 
+#[cfg(feature = "integration-tests")]
 use crate::coord::{self, CoordOpts};
+use crate::gate;
 use crate::testutil::forgejo::{Fixture, NoGh};
-use crate::{gate, land, tier};
+#[cfg(feature = "integration-tests")]
+use crate::{land, tier};
+#[cfg(feature = "integration-tests")]
 use serde_json::json;
 
+#[cfg(feature = "integration-tests")]
 const MAIN: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+#[cfg(feature = "integration-tests")]
 const HEAD: &str = "1111111111111111111111111111111111111111";
 
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn no_repository_on_github_means_no_gh_process() {
     let fx = Fixture::new(&["alpha"]);
     let s = &fx.s;

@@ -7,6 +7,8 @@
 # Tests, fixtures, examples and reserved synthetic values are scoped out by the guard.
 # crates/console/web/dist/ is an aggregate of generated assets; source-linked values need
 # no generated entry, while unmatched vendor output requires reviewed provenance here.
+ci/test-release.sh	token.actions.githubusercontent.com	1	protocol	The scripted verifier checks the exact GitHub Actions OIDC issuer required by the Mac helper (#2041)
+ci/verify-release.sh	token.actions.githubusercontent.com	1	protocol	Fixed GitHub Actions OIDC issuer claim on the Sigstore signing certificate for release archives (#2041)
 .github/CODEOWNERS	github.com	1	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
 .github/CODEOWNERS	hhenson	2	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
 .github/workflows/ci.yml	~/.cargo/git/db/	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)

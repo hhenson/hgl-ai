@@ -1,8 +1,10 @@
 //! Git lifecycle against a local bare "remote" (no network).
 
+#[cfg(feature = "integration-tests")]
 use super::testing::{commit, git, remote};
 use super::*;
 
+#[cfg(feature = "integration-tests")]
 struct Env {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -11,6 +13,7 @@ struct Env {
     trees: Trees,
 }
 
+#[cfg(feature = "integration-tests")]
 fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -35,10 +38,12 @@ fn env() -> Env {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn seat(s: &str) -> Seat {
     Seat::new(s).unwrap()
 }
 
+#[cfg(feature = "integration-tests")]
 fn task(n: u64) -> TaskKey {
     TaskKey {
         repo: "demo".into(),
@@ -46,6 +51,7 @@ fn task(n: u64) -> TaskKey {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn implement(title: &str) -> Create {
     Create::Implement {
         title: title.into(),
@@ -53,6 +59,7 @@ fn implement(title: &str) -> Create {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn read_only_go_cache(root: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
     let leaf = root.join("cache/download/example.com/module/@v");
@@ -70,6 +77,7 @@ fn read_only_go_cache(root: &Path) {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
     let e = env();
@@ -162,6 +170,7 @@ fn pr_binding_recovers_after_upstream_write_and_serializes_retries() {
     assert_eq!(new.pushed_pr_head, Some(pushed));
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn implementor_tree_on_a_new_branch() {
     let e = env();
@@ -221,6 +230,7 @@ fn implementor_tree_on_a_new_branch() {
     assert_eq!(read_task(&c.dir).unwrap(), c.file);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_pushed_branch_is_resumed() {
     let e = env();
@@ -256,6 +266,7 @@ fn a_pushed_branch_is_resumed() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn review_tree_merges_head_onto_main() {
     let e = env();
@@ -332,6 +343,7 @@ fn review_tree_merges_head_onto_main() {
     assert!(!rm.dir.exists());
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn review_conflict_is_a_result_not_an_error() {
     let e = env();
@@ -374,6 +386,7 @@ fn review_conflict_is_a_result_not_an_error() {
 
 /// hgl-ai#1798: the request's earlier head is in the tree's clone, so `git diff EARLIER
 /// HEAD` runs with no fetch; one the remote no longer has leaves the round and the tree.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn review_tree_fetches_the_earlier_head_of_the_stamp() {
     use hgl_ai_proto::ReviewStamp;
@@ -447,6 +460,7 @@ fn review_tree_fetches_the_earlier_head_of_the_stamp() {
     assert_eq!(c.file.stamp.as_ref().map(|s| s.round), Some(2));
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn missing_head_fails_and_leaves_nothing() {
     let e = env();
@@ -464,6 +478,7 @@ fn missing_head_fails_and_leaves_nothing() {
     assert!(!e.root.join("work/r1/demo-6-review").exists());
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn clean_removal_frees_everything() {
     let e = env();
@@ -517,6 +532,7 @@ fn clean_removal_frees_everything() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn removal_deletes_read_only_go_caches_without_following_links() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -559,6 +575,7 @@ fn removal_deletes_read_only_go_caches_without_following_links() {
 /// (mode 0500) is removed by both `Trees::remove` and `Trees::remove_if_clean`, without
 /// altering anything linked outside the tree.
 #[test]
+#[cfg(feature = "integration-tests")]
 fn removal_deletes_read_only_test_job_directories_in_tmp() {
     use std::os::unix::fs::PermissionsExt as _;
     struct RestoreMode(PathBuf);
@@ -744,6 +761,7 @@ fn deep_rename_retries_for_subordinate_parent_or_child() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn dirty_removal_salvages_a_patch() {
     let e = env();
@@ -780,6 +798,7 @@ fn dirty_removal_salvages_a_patch() {
     assert!(!c.dir.exists());
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn listing_and_staleness() {
     let e = env();
@@ -814,6 +833,7 @@ fn listing_and_staleness() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn removal_refuses_a_link_out_of_work_root() {
     let e = env();
@@ -895,6 +915,7 @@ fn a_stale_index_lock_does_not_stop_the_removal() {
 
 /// Carbon's check 7b: the task moves to another seat of the same host (ROLE-15) while the
 /// first still has its branch checked out: the new seat's tree shares the branch.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_task_moved_to_another_seat_of_the_host_keeps_its_branch() {
     let e = env();
@@ -961,6 +982,7 @@ fn a_task_moved_to_another_seat_of_the_host_keeps_its_branch() {
 
 /// Carbon's check 7c: branches named as docs/work.md says (`codex/q<issue>-<short-name>`)
 /// are made and resumed, and so are older `codex/<issue>-<slug>` ones.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn q_branches_and_older_ones_are_resumed() {
     let e = env();
@@ -986,6 +1008,7 @@ fn q_branches_and_older_ones_are_resumed() {
 
 /// hgl-ai#27: a new branch is named from the issue's title, every word kept; the title is
 /// asked for only when no `q<issue>-*` branch exists, on the remote or on this host.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn only_a_new_branch_asks_for_the_issue_title() {
     let e = env();
@@ -1062,6 +1085,7 @@ fn only_a_new_branch_asks_for_the_issue_title() {
 
 /// Carbon's check 7d: a repository whose name cannot be a bucket key part (`.github`) is
 /// refused before any tree is made.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_leading_dot_repository_is_refused_before_a_tree() {
     let e = env();
@@ -1078,10 +1102,12 @@ fn a_leading_dot_repository_is_refused_before_a_tree() {
 }
 
 /// `git status --porcelain` of a tree's checkout.
+#[cfg(feature = "integration-tests")]
 fn status(e: &Env, src: &Path) -> String {
     e.git.run(src, ["status", "--porcelain"]).unwrap()
 }
 
+#[cfg(feature = "integration-tests")]
 fn head(e: &Env, src: &Path) -> String {
     e.git
         .run(src, ["rev-parse", "HEAD"])
@@ -1090,6 +1116,7 @@ fn head(e: &Env, src: &Path) -> String {
         .to_string()
 }
 
+#[cfg(feature = "integration-tests")]
 fn push(e: &Env, src: &Path, branch: &str) {
     e.git
         .run(
@@ -1102,6 +1129,7 @@ fn push(e: &Env, src: &Path, branch: &str) {
 /// hgl-ai#55: a kept tree takes the commits the seat the task moved to pushed in between,
 /// from another clone, keeping its own changes; a branch never pushed, or ahead, is left;
 /// one that has diverged is blocked, naming the files both sides changed.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_kept_tree_fast_forwards_to_its_pushed_branch() {
     let e = env();
@@ -1169,6 +1197,7 @@ fn a_kept_tree_fast_forwards_to_its_pushed_branch() {
 /// The controller's decision on PR 75: two trees of one host never share a local branch.
 /// Each moves only by its own actions; the kept one fast-forwards to what the other pushed,
 /// files and index, and a change of its own the pushed commits would overwrite blocks it.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn trees_of_one_host_have_branches_of_their_own() {
     let e = env();
@@ -1262,6 +1291,7 @@ fn trees_of_one_host_have_branches_of_their_own() {
 
 /// #47's branch reuse never takes a tree's own `<branch>@<seat>` for the task's branch,
 /// even one pushed by mistake.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_seats_own_branch_is_not_the_tasks() {
     let e = env();
@@ -1288,6 +1318,7 @@ fn a_seats_own_branch_is_not_the_tasks() {
     assert_eq!(c.file.local_branch, None);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn clone_lock_child() {
     let Some(path) = std::env::var_os("HGL_TEST_CLONE_LOCK") else {
@@ -1298,6 +1329,7 @@ fn clone_lock_child() {
     assert_eq!(acquired, std::env::var_os("HGL_TEST_EXPECT_LOCK").is_some());
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn removal_without_clone_does_not_touch_enclosing_repository() {
     let e = env();
@@ -1350,6 +1382,7 @@ fn removal_without_clone_does_not_touch_enclosing_repository() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn clone_lock_serializes_processes_and_unlocks_inherited_descriptors() {
     let e = env();
@@ -1372,6 +1405,7 @@ fn clone_lock_serializes_processes_and_unlocks_inherited_descriptors() {
     child(true);
     drop(inherited);
 }
+#[cfg(feature = "integration-tests")]
 #[test]
 fn salvage_preserves_non_utf8_patch_bytes() {
     let e = env();
@@ -1415,6 +1449,7 @@ fn salvage_preserves_non_utf8_patch_bytes() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 fn assert_invalid_metadata_removed(metadata: &str, create_target: bool) {
     let e = env();
     let dir = e
@@ -1437,22 +1472,26 @@ fn assert_invalid_metadata_removed(metadata: &str, create_target: bool) {
     assert!(!dir.exists());
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn removal_with_pruned_worktree_metadata() {
     assert_invalid_metadata_removed("gitdir: ../missing\n", false);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn removal_with_malformed_worktree_metadata() {
     assert_invalid_metadata_removed("not a gitdir\n", false);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn removal_with_worktree_metadata_missing_head() {
     assert_invalid_metadata_removed("gitdir: ../metadata\n", true);
 }
 
 /// Two trees of one task: w1's, w2's at the task's branch, after w1 pushed a first commit.
+#[cfg(feature = "integration-tests")]
 fn two_trees(e: &Env, n: u64) -> (Created, PathBuf, PathBuf, String) {
     let w1 = e
         .trees
@@ -1471,6 +1510,7 @@ fn two_trees(e: &Env, n: u64) -> (Created, PathBuf, PathBuf, String) {
 }
 
 /// w2 commits `path` (making its directories) and pushes.
+#[cfg(feature = "integration-tests")]
 fn push_file(e: &Env, src2: &Path, branch: &str, path: &str) {
     if let Some(d) = Path::new(path).parent() {
         std::fs::create_dir_all(src2.join(d)).unwrap();
@@ -1482,6 +1522,7 @@ fn push_file(e: &Env, src2: &Path, branch: &str, path: &str) {
 /// r6's findings 3 and 4 on PR 94: an untracked path git would quote, and a file of one side
 /// where the other has a directory, either way round, block the refresh before the merge.
 /// Disjoint paths under one new directory still fast-forward.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn quoted_paths_and_file_directory_collisions_block_the_refresh() {
     let cases: [(&str, &str, &str); 3] = [
@@ -1532,6 +1573,7 @@ fn quoted_paths_and_file_directory_collisions_block_the_refresh() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 fn trees_ignoring_config(e: &Env) -> (Created, PathBuf, PathBuf, String) {
     let (w1, src1, src2, branch) = two_trees(e, 253);
     let ignored = commit(
@@ -1549,6 +1591,7 @@ fn trees_ignoring_config(e: &Env) -> (Created, PathBuf, PathBuf, String) {
     (w1, src1, src2, branch)
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn ignored_files_block_refresh_only_when_they_collide() {
     for pushed_path in ["config/local.ini", "config/default.ini"] {
@@ -1591,6 +1634,7 @@ fn ignored_files_block_refresh_only_when_they_collide() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn refresh_bounds_and_escapes_ignored_collision_diagnostics() {
     let e = env();
@@ -1638,6 +1682,7 @@ fn refresh_bounds_and_escapes_ignored_collision_diagnostics() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn refresh_blocks_a_push_inside_an_ignored_nested_repository() {
     let e = env();
@@ -1676,6 +1721,7 @@ fn refresh_blocks_a_push_inside_an_ignored_nested_repository() {
 
 /// r6's finding 1 on PR 94: a local branch git refuses to delete (its ref locked) fails the
 /// removal and keeps the tree's record, so the owed removal deletes it once it can.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_refused_branch_deletion_fails_the_removal_and_is_tried_again() {
     let e = env();
@@ -1712,6 +1758,7 @@ fn a_refused_branch_deletion_fails_the_removal_and_is_tried_again() {
 
 /// r5 on PR 94: after a refused branch deletion the partial tree is not reused; the task's
 /// next create makes a usable tree anew once the ref is free.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_create_after_a_refused_branch_deletion_makes_the_tree_anew() {
     let e = env();
@@ -1766,6 +1813,7 @@ fn a_create_after_a_refused_branch_deletion_makes_the_tree_anew() {
 
 /// r6 on PR 94: a removal whose record cannot be set aside stops before the checkout goes:
 /// the tree stays whole and is reused once the obstruction is gone.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_record_that_cannot_be_set_aside_leaves_the_tree_whole() {
     let e = env();
@@ -1788,6 +1836,7 @@ fn a_record_that_cannot_be_set_aside_leaves_the_tree_whole() {
 /// r6's finding 1 at 49b55e49: after w2's interrupted removal, w1 commits privately on its
 /// divergent branch. w2's tree made anew starts from the task head w2 pushed, not from
 /// w1's private commit.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_tree_made_after_an_interrupted_removal_starts_from_the_task_head() {
     let e = env();
@@ -1815,6 +1864,7 @@ fn a_tree_made_after_an_interrupted_removal_starts_from_the_task_head() {
 /// r6's finding 2 at 49b55e49: w1's removal is interrupted with the task's branch locked;
 /// w2 then takes that branch and pushes. A handoff back to w1 keeps w2's branch and gives
 /// w1 a local branch of its own at the task head.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_handoff_back_after_an_interrupted_removal_keeps_the_new_owners_branch() {
     let e = env();
@@ -1861,6 +1911,7 @@ fn a_handoff_back_after_an_interrupted_removal_keeps_the_new_owners_branch() {
 
 /// r6's finding 3 at 49b55e49: removals tried again while the record cannot be set aside
 /// write the unchanged salvage once.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_removal_tried_again_writes_unchanged_salvage_once() {
     let e = env();
@@ -1899,6 +1950,7 @@ fn a_removal_tried_again_writes_unchanged_salvage_once() {
 }
 
 /// The salvage patches of `who` (a seat) for task `n`, read.
+#[cfg(feature = "integration-tests")]
 fn salvaged(e: &Env, who: &str, n: u64) -> Vec<String> {
     let Ok(rd) = std::fs::read_dir(e.root.join("work/salvage")) else {
         return Vec::new();
@@ -1915,6 +1967,7 @@ fn salvaged(e: &Env, who: &str, n: u64) -> Vec<String> {
         .collect()
 }
 
+#[cfg(feature = "integration-tests")]
 fn origin_head(e: &Env, branch: &str) -> String {
     e.git
         .run(
@@ -1929,6 +1982,7 @@ fn origin_head(e: &Env, branch: &str) -> String {
 /// r6's first open case at 1ff27f92: after w1's interrupted removal w2 takes the branch,
 /// pushes, then commits privately. The handoff back to w1 fails once on a held ref; the
 /// retry still starts at the task head, not at w2's private commit (TREE-START).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_retried_handoff_back_starts_at_the_task_head() {
     let e = env();
@@ -1990,6 +2044,7 @@ fn a_retried_handoff_back_starts_at_the_task_head() {
 /// commits privately and detaches HEAD. w1's tree still names the task's branch, so w2 is
 /// made on a branch of its own at the task head; w1's commit stays, and w1's next turn is
 /// blocked until its HEAD is back on its branch.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_detached_tree_keeps_its_branch_and_is_blocked() {
     let e = env();
@@ -2040,6 +2095,7 @@ fn a_detached_tree_keeps_its_branch_and_is_blocked() {
 }
 
 /// Item 4 of the TREE-START design: a kept tree whose HEAD is on another branch is blocked.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_tree_on_another_branch_is_blocked() {
     let e = env();
@@ -2059,6 +2115,7 @@ fn a_tree_on_another_branch_is_blocked() {
 
 /// TREE-START (hgl-ai#89), per pre-state of the clone: a new tree's HEAD is the task head on
 /// origin, and every commit that was only local is in salvage or still in its live tree.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_new_tree_starts_at_the_task_head_whatever_the_clone_holds() {
     #[derive(Debug, Clone, Copy)]
@@ -2214,6 +2271,7 @@ fn a_new_tree_starts_at_the_task_head_whatever_the_clone_holds() {
 
 /// A leftover local branch `name` at the tip of `src`'s tree, no tree left: the tree's
 /// directory goes by hand, as an interrupted removal would leave it.
+#[cfg(feature = "integration-tests")]
 fn leave_branch(e: &Env, dir: &Path) {
     std::fs::remove_dir_all(dir).unwrap();
     e.git
@@ -2222,6 +2280,7 @@ fn leave_branch(e: &Env, dir: &Path) {
 }
 
 /// The heads a salvage bundle holds, after `git bundle verify`.
+#[cfg(feature = "integration-tests")]
 fn bundle_heads(e: &Env, patch: &Path) -> String {
     let b = patch.with_extension("bundle");
     let clone = e.root.join("work/clones/demo");
@@ -2233,6 +2292,7 @@ fn bundle_heads(e: &Env, patch: &Path) -> String {
         .unwrap()
 }
 
+#[cfg(feature = "integration-tests")]
 fn salvage_patches(e: &Env, who: &str, n: u64) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(e.root.join("work/salvage")) else {
         return Vec::new();
@@ -2248,6 +2308,7 @@ fn salvage_patches(e: &Env, who: &str, n: u64) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_failed_branch_listing_or_fetch_fails_the_check_before_a_turn() {
     let e = env();
@@ -2289,6 +2350,7 @@ fn a_failed_branch_listing_or_fetch_fails_the_check_before_a_turn() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn refresh_matches_the_exact_published_branch() {
     let e = env();
@@ -2327,6 +2389,7 @@ fn refresh_matches_the_exact_published_branch() {
 /// r6's finding 2 at 91021b61: w1 commits on its branch, then detaches at the published
 /// parent; w2 takes `<branch>@w2`. Removing w1 deletes w1's branch, and its private commit
 /// is in the salvage.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn removing_a_detached_tree_salvages_its_branch() {
     let e = env();
@@ -2361,6 +2424,7 @@ fn removing_a_detached_tree_salvages_its_branch() {
 
 /// A shared clone whose `core.bare` holds a path rather than a boolean (hgl-ai#1078) is
 /// refused before any tree is made from it.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_clone_whose_core_bare_is_not_a_boolean_is_refused() {
     let e = env();
@@ -2381,6 +2445,7 @@ fn a_clone_whose_core_bare_is_not_a_boolean_is_refused() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 fn fresh_clone(e: &Env) -> PathBuf {
     let fresh = e.root.join("fresh");
     let origin = e.root.join("demo.git");
@@ -2399,6 +2464,7 @@ fn fresh_clone(e: &Env) -> PathBuf {
     fresh
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_uncommitted_patch_records_its_published_checkout_base() {
     let e = env();
@@ -2445,6 +2511,7 @@ fn an_uncommitted_patch_records_its_published_checkout_base() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn removing_a_clean_unborn_checkout_salvages_the_recorded_branch() {
     let e = env();
@@ -2496,6 +2563,7 @@ fn removing_a_clean_unborn_checkout_salvages_the_recorded_branch() {
     assert_eq!(salvage_patches(&e, "w1", 265).len(), 1);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn failing_to_resolve_an_existing_checkout_tip_holds_cleanup() {
     let e = env();
@@ -2550,6 +2618,7 @@ fn failing_to_resolve_an_existing_checkout_tip_holds_cleanup() {
 }
 
 // APFS rejects the byte sequence before Git can create the ref.
+#[cfg(feature = "integration-tests")]
 #[cfg(target_os = "linux")]
 #[test]
 fn removing_a_checkout_on_a_non_utf8_branch_salvages_its_tip() {
@@ -2588,6 +2657,7 @@ fn removing_a_checkout_on_a_non_utf8_branch_salvages_its_tip() {
 
 /// r6's finding 3 at 91021b61: a tag shares the name of a leftover branch one commit ahead
 /// of origin. The create salvages the branch's commit before it sets the branch anew.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_same_named_tag_does_not_hide_a_leftover_branch() {
     let e = env();
@@ -2618,6 +2688,7 @@ fn a_same_named_tag_does_not_hide_a_leftover_branch() {
 
 /// r6's finding 4 at 91021b61 (and the bot's): a leftover branch whose only local commit
 /// is a merge of two published parents. The salvage keeps the merge whole, in its bundle.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_leftover_merge_is_salvaged_whole() {
     let e = env();
@@ -2691,6 +2762,7 @@ fn a_leftover_merge_is_salvaged_whole() {
 
 /// A `Trees` whose git fails (exit 128) any command with an argument equal to the text of
 /// the returned marker file, while that file exists.
+#[cfg(feature = "integration-tests")]
 fn faulty_trees(e: &Env) -> (Trees, PathBuf) {
     let marker = e.root.join("fail-arg");
     // Do not write an executable while other tests spawn processes: a fork can
@@ -2709,6 +2781,7 @@ fn faulty_trees(e: &Env) -> (Trees, PathBuf) {
         Git {
             program: wrapper,
             env,
+            script: None,
         },
     );
     (trees, marker)
@@ -2717,6 +2790,7 @@ fn faulty_trees(e: &Env) -> (Trees, PathBuf) {
 /// r6's finding 1 at ba5640e0: whichever ref read fails (exit 128), a create never resets
 /// a leftover branch's private commit unsalvaged. It fails, leaving the branch as it was,
 /// or it salvages first; once git works again the commit is salvaged.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_failed_ref_read_never_resets_a_branch_unsalvaged() {
     for sub in ["for-each-ref", "show-ref", "rev-parse", "rev-list"] {
@@ -2767,6 +2841,7 @@ fn a_failed_ref_read_never_resets_a_branch_unsalvaged() {
 
 /// r6's finding 2 at ba5640e0: a commit on top of a review tree's own (unpublished) merge.
 /// Its bundle holds the merge too, so a clone of origin alone can read it.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_review_trees_bundle_needs_only_origin() {
     let e = env();
@@ -2851,6 +2926,7 @@ fn a_review_trees_bundle_needs_only_origin() {
 /// be searched but not listed (0300: a listing comes back empty and successful), or not even
 /// searched (0200: a lookup is denied). Never read as absent: the create salvages before it
 /// resets, or fails with the branch as it was; readable again, the commit is salvaged.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_unreadable_ref_directory_never_reads_as_absent() {
     use std::os::unix::fs::PermissionsExt;
@@ -2899,6 +2975,7 @@ fn an_unreadable_ref_directory_never_reads_as_absent() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn merged_branch_is_skipped_even_when_it_matches_the_new_title() {
     let e = env();
@@ -2921,6 +2998,7 @@ fn merged_branch_is_skipped_even_when_it_matches_the_new_title() {
     assert_ne!(made.file.start, old_head);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn failed_merged_lookup_refuses_assignment() {
     let e = env();
@@ -2935,6 +3013,7 @@ fn failed_merged_lookup_refuses_assignment() {
     assert!(result.is_err());
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn adoption_candidate_needs_external_proof_and_refuses_a_moved_remote_head() {
     let e = env();
@@ -2973,6 +3052,7 @@ fn adoption_candidate_needs_external_proof_and_refuses_a_moved_remote_head() {
     assert_eq!(read_task(&c.dir).unwrap().branch, c.file.branch);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn follow_takes_only_a_pushed_branch_named_for_the_task() {
     let e = env();
@@ -3058,6 +3138,7 @@ fn a_turn_end_registers_only_the_tasks_clean_pushed_branch() {
     assert_eq!(read_task(&c.dir).unwrap().branch.as_deref(), Some(branch));
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn set_branch_re_points_a_clean_pushed_checkout_and_refuses_the_rest() {
     let e = env();
@@ -3203,6 +3284,7 @@ fn detached_recovery_verifies_the_verdict_and_rolls_back_ref_failures() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn adoption_retries_after_interrupted_task_record_write() {
     let e = env();
@@ -3235,6 +3317,7 @@ fn adoption_retries_after_interrupted_task_record_write() {
     assert_eq!(e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(), head);
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn adoption_refuses_untracked_files() {
     let e = env();
@@ -3264,6 +3347,7 @@ fn adoption_refuses_untracked_files() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn adoption_blocks_divergence_and_uncommitted_collisions() {
     for diverged in [false, true] {
@@ -3296,6 +3380,7 @@ fn adoption_blocks_divergence_and_uncommitted_collisions() {
     }
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn adoption_fast_forwards_without_a_collision() {
     let e = env();
@@ -3321,6 +3406,7 @@ fn adoption_fast_forwards_without_a_collision() {
     );
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn adoption_refuses_when_pr_advances_after_lookup() {
     let e = env();
@@ -3393,9 +3479,11 @@ fn adopt_clean_checked_out_pr_branch_and_record_start() {
 
 // hgl-ai#538 (PROTO-25, the architect's amendment 2): clean-only removal.
 
+#[cfg(feature = "integration-tests")]
 use crate::clean::{Clean, GitHubPulls, PrState, Pull};
 
 /// GitHub for a test: the pull requests containing each commit, and states by number.
+#[cfg(feature = "integration-tests")]
 #[derive(Default)]
 struct Gh {
     by_sha: std::collections::HashMap<String, Vec<Pull>>,
@@ -3403,6 +3491,7 @@ struct Gh {
     unknown: bool,
 }
 
+#[cfg(feature = "integration-tests")]
 impl GitHubPulls for Gh {
     fn pulls_with(&self, _: &str, sha: &str) -> Option<Vec<Pull>> {
         (!self.unknown).then(|| self.by_sha.get(sha).cloned().unwrap_or_default())
@@ -3413,6 +3502,7 @@ impl GitHubPulls for Gh {
 }
 
 /// GitHub with `head` in pull request 12, merged at `final_head`.
+#[cfg(feature = "integration-tests")]
 fn merged_with(head: &str, final_head: &str) -> Gh {
     let mut gh = Gh::default();
     gh.by_sha.insert(
@@ -3428,6 +3518,7 @@ fn merged_with(head: &str, final_head: &str) -> Gh {
 
 /// A tree of task `n` with the task's work committed and pushed, the bridge's own entries
 /// beside `src`. Returns its directory and `HEAD`.
+#[cfg(feature = "integration-tests")]
 fn pushed_tree(e: &Env, n: u64) -> (PathBuf, String) {
     let c = e
         .trees
@@ -3455,6 +3546,7 @@ fn pushed_tree(e: &Env, n: u64) -> (PathBuf, String) {
 
 /// The clean removal of the tree at `dir` as the bridge runs it, under the lock of `dir`:
 /// judged, then (deregistered and) finished.
+#[cfg(feature = "integration-tests")]
 fn clean(e: &Env, dir: &Path, gh: &Gh) -> Clean {
     let listed = read_task(dir).unwrap();
     let r = e.trees.remove_if_clean(dir, &listed, gh).unwrap();
@@ -3470,6 +3562,7 @@ fn clean(e: &Env, dir: &Path, gh: &Gh) -> Clean {
     r
 }
 
+#[cfg(feature = "integration-tests")]
 fn exclude(e: &Env, pattern: &str) {
     let info = e.root.join("work/clones/demo/info");
     std::fs::create_dir_all(&info).unwrap();
@@ -3479,6 +3572,7 @@ fn exclude(e: &Env, pattern: &str) {
     std::fs::write(info.join("exclude"), text).unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_merged_clean_tree_is_removed_with_its_branch() {
     let e = env();
@@ -3515,6 +3609,7 @@ fn a_merged_clean_tree_is_removed_with_its_branch() {
     assert!(!list.contains("demo-90"), "{list}");
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn clean_removal_deletes_read_only_go_caches_in_bridge_directories() {
     let e = env();
@@ -3530,6 +3625,7 @@ fn clean_removal_deletes_read_only_go_caches_in_bridge_directories() {
 
 /// Amendment 2: a superseded head goes too, when it is an ancestor of the merged pull
 /// request's final head (fetched as `refs/pull/12/head`); a head that is not stays.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_head_the_merged_pull_request_contains_is_removed() {
     let e = env();
@@ -3577,6 +3673,7 @@ fn a_head_the_merged_pull_request_contains_is_removed() {
 
 /// Every rule keeps the tree when it does not hold (review 6123947379 and the decision on
 /// #538: an ignored draft under src, an extra file beside src).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn anything_that_could_be_lost_keeps_the_tree() {
     type Setup = fn(&Env, &Path, &str) -> Option<Gh>;
@@ -3758,6 +3855,7 @@ fn anything_that_could_be_lost_keeps_the_tree() {
 
 /// r6 on 213acbce: the directory the caller locked must be the tree's own path, and its
 /// `task.json` the listed one.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_lock_or_record_of_another_tree_keeps_it() {
     let e = env();
@@ -3782,6 +3880,7 @@ fn a_lock_or_record_of_another_tree_keeps_it() {
 
 /// A clean removal stopped at its commit point, before git removed the checkout: the
 /// record (and verified `HEAD`) in place of `task.json`.
+#[cfg(feature = "integration-tests")]
 fn stop_before_git(dir: &Path, head: &str) {
     let f = read_task(dir).unwrap();
     let c = serde_json::json!({ "task": f, "head": head });
@@ -3796,6 +3895,7 @@ fn stop_before_git(dir: &Path, head: &str) {
 /// Each state a stopped clean removal can leave (r6 on 213acbce and 8693d96e, bot 4748783568),
 /// resumed by the report and by a create through the same gates, never forced, never
 /// reused as a removed tree.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_stopped_clean_removal_resumes_through_its_gates() {
     let e = env();
@@ -3936,6 +4036,7 @@ fn a_stopped_clean_removal_resumes_through_its_gates() {
 /// r6 on 4f2c2a31 (4748954170): anything at `task.json` that is not a readable record of
 /// this tree (a directory here) keeps the stopped removal, its record and the checkout's
 /// uncommitted file; neither the report nor a create treats it as absent.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn an_unreadable_task_json_keeps_a_stopped_removal() {
     let e = env();
@@ -3959,6 +4060,7 @@ fn an_unreadable_task_json_keeps_a_stopped_removal() {
 
 /// r6 on 4f2c2a31 (4748954174): restoring `task.json` writes a fresh temporary file of its
 /// own; a file someone saved as `task.json.tmp` is not opened, and keeps the directory.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn restoring_task_json_never_touches_a_sibling_file() {
     let e = env();
@@ -3987,6 +4089,7 @@ fn restoring_task_json_never_touches_a_sibling_file() {
 /// (resumed as any stopped removal); after it, nothing at the path, and a retired directory
 /// neither a listing nor a create takes for a tree. A foreign file in a partial directory
 /// keeps it from a create.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn the_last_step_leaves_the_path_by_one_rename() {
     let e = env();
@@ -4048,6 +4151,7 @@ fn the_last_step_leaves_the_path_by_one_rename() {
 /// r6 on 38410847 (round 5, P1): before a tree is replaced or removed (a new review's fresh
 /// tree, `landed`, `tree remove`), a directory at `task.json` keeps it all, and a stopped
 /// clean removal is resumed first, never removed as a tree.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_replace_never_removes_a_directory_it_cannot_read_as_this_tree() {
     let e = env();
@@ -4094,6 +4198,7 @@ fn a_replace_never_removes_a_directory_it_cannot_read_as_this_tree() {
 
 /// r6 on 38410847 (round 5): a FIFO at `task.json` cannot stall the listing; the tree is
 /// listed with no record.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_fifo_at_task_json_does_not_stall_the_listing() {
     let e = env();
@@ -4130,6 +4235,7 @@ fn a_fifo_at_task_json_does_not_stall_the_listing() {
 }
 
 /// The record read from a stopped removal's directory, as the removal had it.
+#[cfg(feature = "integration-tests")]
 fn read_task_after_stop(dir: &Path) -> crate::TaskFile {
     let v: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(dir.join(crate::clean::CLEANING_FILE)).unwrap(),
@@ -4141,6 +4247,7 @@ fn read_task_after_stop(dir: &Path) -> crate::TaskFile {
 /// r6 on 8693d96e: a stopped removal's record is read only as a regular file naming the
 /// directory locked; a FIFO, or a record naming another tree, keeps it without waiting or
 /// touching that tree.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_stopped_removal_record_must_be_this_directorys_own() {
     let e = env();
@@ -4197,6 +4304,7 @@ fn a_stopped_removal_record_must_be_this_directorys_own() {
 
 /// r6 on 213acbce: the branch goes only when no other live tree names it (and, by one
 /// `update-ref -d` with the old value, only while its tip is still the verified `HEAD`).
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_branch_another_tree_names_is_kept() {
     let e = env();
@@ -4220,6 +4328,7 @@ fn a_branch_another_tree_names_is_kept() {
 
 /// Amendment 2: a review tree goes when its checkout is still the commit it was made at
 /// and its pull request is merged or closed. A reviewer's untracked test program keeps it.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_review_tree_goes_when_untouched_and_its_pull_request_is_done() {
     let e = env();
@@ -4306,6 +4415,7 @@ fn a_review_tree_goes_when_untouched_and_its_pull_request_is_done() {
 /// hgl-ai#538 (PROTO-25 rule 6): removal salvages first and stops when salvage fails: the
 /// tree, its uncommitted change and its record stay, and a removal once git works salvages
 /// the change before the tree goes.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_failed_salvage_stops_the_removal() {
     let e = env();
@@ -4337,6 +4447,7 @@ fn a_failed_salvage_stops_the_removal() {
 /// Review 6123430846 (data loss): a real checkout with an uncommitted file whose worktree
 /// metadata is missing cannot be salvaged: the removal fails and the tree, its file and its
 /// record stay. A checkout holding nothing but `.git` has nothing to lose and goes.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn a_checkout_salvage_cannot_read_is_kept() {
     let e = env();
@@ -4363,6 +4474,7 @@ fn a_checkout_salvage_cannot_read_is_kept() {
 /// r6 on 8cd2481b: git output that is not UTF-8 decodes lossily, and two names can then
 /// map to one path: an ignored `target/` in a directory with no crate, judged by the crate
 /// of another directory. Such output keeps the tree.
+#[cfg(feature = "integration-tests")]
 #[cfg(target_os = "linux")]
 #[test]
 fn git_output_that_is_not_utf8_keeps_the_tree() {
@@ -4397,6 +4509,7 @@ fn git_output_that_is_not_utf8_keeps_the_tree() {
     assert!(raw.join("target/draft.md").exists());
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn late_wake_salvages_only_its_own_tree_and_preserves_an_intervening_push() {
     let e = env();

@@ -41,6 +41,12 @@ Contents read, Issues read, Variables read and Secrets read on the public
 destination. The signer requests these permissions for one repository. The
 watcher still receives Actions read and Issues write only.
 
+For hgl-ai, the Release build writes a Sigstore provenance bundle named
+`hgl-ai-VERSION-TARGET.tar.gz.sigstore.json` beside each archive. The workflow
+verifies it before publication. The Mac helper uses the published bundle to
+check the tagged build. See [release recovery](install.md#release-recovery)
+for runs that adopt an earlier build.
+
 Set `[release.repos.REPO] publication_token_file` to a separate absolute file
 in a private directory. As the fleet signer, run
 

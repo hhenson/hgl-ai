@@ -428,9 +428,32 @@ impl Rig {
         KeyWatch(kv.watch_with_history(key).await.unwrap())
     }
 
+    /// Subsequent writes to `key` of `bucket`, omitting earlier history revisions.
+    /// Subscribe before reading the current state so no intervening write is missed.
+    async fn watch_current(&self, bucket: &str, key: &str) -> KeyWatch {
+        let client = async_nats::ConnectOptions::with_token(self._nats.token().to_string())
+            .connect(self._nats.url())
+            .await
+            .unwrap();
+        let kv = async_nats::jetstream::new(client)
+            .get_key_value(bucket)
+            .await
+            .unwrap();
+        KeyWatch(kv.watch(key).await.unwrap())
+    }
+
     /// [`Rig::watch`] on the run record of `id`.
     async fn watch_run(&self, id: &str) -> KeyWatch {
         self.watch(
+            hgl_ai_proto::build::KV_BUILD,
+            &hgl_ai_proto::build::run_key(id),
+        )
+        .await
+    }
+
+    /// [`Rig::watch_current`] on the run record of `id`.
+    async fn watch_run_current(&self, id: &str) -> KeyWatch {
+        self.watch_current(
             hgl_ai_proto::build::KV_BUILD,
             &hgl_ai_proto::build::run_key(id),
         )
@@ -1429,7 +1452,7 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     let seed = r.root.join("seed");
     git(&seed, &["checkout", "-qb", "proposed", &r.heads[0]]);
     std::fs::create_dir(seed.join("recipes")).unwrap();
-    let proposed = "repo='demo'\n[[step]]\nname='new-step'\nrun='true'\n";
+    let proposed = "repo='demo'\n[[step]]\nname='new-step'\non=['nightly']\npaths=['unrelated/**']\nrun='true'\n";
     std::fs::write(seed.join("recipes/demo.toml"), proposed).unwrap();
     git(&seed, &["add", "recipes"]);
     git(&seed, &["commit", "-qm", "propose new step"]);
@@ -1492,6 +1515,8 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     assert!(reason.contains("required"), "{reason}");
 
     let mut pinned = r.job(&hgl_ai_proto::build::new_build_id(), &head);
+    pinned.v = hgl_ai_proto::build::EXPLICIT_BUILD_VERSION;
+    pinned.worktree_trigger = Some(hgl_ai_proto::build::Trigger::Manual);
     pinned.issue = 7;
     pinned.base = job.base;
     pinned.steps = job.steps;
@@ -1537,6 +1562,46 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     let verdict = hgl_ai_proto::build::VerdictValue::parse(&stored).unwrap();
     assert_eq!(verdict.word, hgl_ai_proto::build::VerdictWord::Fail);
     assert_eq!(verdict.tree.as_deref(), Some(tree));
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nightly_and_release_builds_execute_their_full_suites_without_a_gate() {
+    use hgl_ai_proto::build::{EXPLICIT_BUILD_VERSION, Trigger, new_build_id};
+    let Some(r) = Rig::start().await else { return };
+    let recipe = "repo='demo'\n[[step]]\nname='suite'\non=['nightly','release']\npaths=['unrelated/**']\nrun='true'\n";
+    let (_, rev) = store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
+        let mut job = r.job(&new_build_id(), &r.heads[1]);
+        job.v = EXPLICIT_BUILD_VERSION;
+        job.recipe_rev = Some(rev);
+        job.worktree_trigger = Some(trigger);
+        job.keep_going = true;
+        job.cold = true;
+        send_pr(&r, &job).await;
+        let (reply, id) = r
+            .bus
+            .next_build_reply(&job.reply_to, 0, WATCHDOG)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.subject, job.reply_to.builder_subject());
+        let hgl_ai_proto::build::ReceiptCheck::Valid(receipt) = r
+            .bus
+            .resolve_build_receipt(&reply, id.as_deref(), Some(&job.id))
+            .await
+            .unwrap()
+        else {
+            panic!("invalid full-suite receipt")
+        };
+        assert!(receipt.trust.is_authenticated());
+        let run = receipt.summary;
+        assert_eq!(run.recipe_rev, Some(rev));
+        assert_eq!(run.status, BuildStatus::Pass, "{run:?}");
+        assert_eq!(run.steps[0].exit, Some(0));
+        assert!(run.reused.is_none());
+    }
+    assert!(r.bus.state_keys("verdict.demo.").await.unwrap().is_empty());
     r.stop().await;
 }
 
@@ -3698,6 +3763,13 @@ async fn until<F: std::future::Future<Output = bool>>(what: &str, mut cond: impl
     }
 }
 
+/// Run an event-driven wait under the rig's [`WATCHDOG`] hang guard.
+async fn watchdog<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(WATCHDOG, fut)
+        .await
+        .unwrap_or_else(|_| panic!("{what}"))
+}
+
 /// The writes to one hub key, each judged as delivered and in order: a value a later write
 /// replaces before the test looks is still seen (hgl-ai#1939).
 struct KeyWatch(async_nats::jetstream::kv::Watch);
@@ -3720,9 +3792,7 @@ impl KeyWatch {
             }
             panic!("{what}: the watch ended");
         };
-        tokio::time::timeout(WATCHDOG, seen)
-            .await
-            .unwrap_or_else(|_| panic!("{what}"))
+        watchdog(what, seen).await
     }
 
     /// The first run record whose step is running; a run that ends first fails at once.
@@ -3750,7 +3820,6 @@ impl KeyWatch {
         })
         .await
     }
-
     /// The first run summary accepted by `judge`.
     async fn run<T>(
         &mut self,
@@ -4928,7 +4997,12 @@ async fn late_admission(two_slots: bool) {
     // With two slots, let this leader finish without waiting for a poll.
     std::fs::write(go, "").unwrap();
     assert_eq!(r.receipt(&leader.id).await.status, BuildStatus::Pass);
-    assert_eq!(r.receipt(&repeat.id).await.reused.unwrap().from, leader.id);
+    let repeated = r.receipt(&repeat.id).await;
+    assert_eq!(
+        repeated.reused.as_ref().map(|x| x.from.as_str()),
+        Some(leader.id.as_str()),
+        "{repeated:?}"
+    );
     assert_eq!(marks(&r).len(), 2);
     if two_slots {
         std::fs::write(hold, "").unwrap();
@@ -6272,6 +6346,7 @@ async fn a_run_whose_delivery_aged_out_hides_no_older_job() {
     let outgoing = hgl_ai_build::live::Live::new(&logs);
     let run_x = outgoing.register(&x.id, dx.seq).unwrap();
     let (lane, tx, svc) = lane_holding(&r, 1);
+    let mut passes = lane.admission_passes();
     let b = step_job(&r, "20261210-200002-cccccc", "quick");
     let c = step_job(&r, "20261210-200003-dddddd", "quick");
     r.send(&b).await;
@@ -6295,8 +6370,38 @@ async fn a_run_whose_delivery_aged_out_hides_no_older_job() {
         r.inbox_counts().await.0 == 3
     })
     .await;
-    // Admission passes with X aged out and its run still held.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Two admission passes after X leaves the hub's count: the first may have read
+    // `ack_pending` before the purge and written "2 earlier jobs"; the second reads
+    // both `ack_pending` and `first_kept` after X aged out, with X's run still held.
+    let after_age_out = *passes.borrow_and_update();
+    watchdog(
+        "admission did not run after X aged out",
+        passes.wait_for(|&n| n >= after_age_out + 2),
+    )
+    .await
+    .unwrap();
+    let mut run_b = r.watch_run_current(&b.id).await;
+    let current = store::run_get(&r.bus, &b.id).await.unwrap().unwrap();
+    assert_eq!(
+        current.status,
+        BuildStatus::Queued,
+        "B left the queue before A returned: {current:?}"
+    );
+    if current.queue_position != Some(1) || current.reason.as_deref() != Some(why) {
+        run_b
+            .run(
+                "B did not settle back to waiting for 1 earlier job after X aged out",
+                |s| {
+                    assert_eq!(
+                        s.status,
+                        BuildStatus::Queued,
+                        "B left the queue before A returned: {s:?}"
+                    );
+                    (s.queue_position == Some(1) && s.reason.as_deref() == Some(why)).then_some(())
+                },
+            )
+            .await;
+    }
     assert_eq!(queued(&r, &b.id).await, Some((1, why.to_string())));
     assert!(marks(&r).is_empty(), "B started before A: {:?}", marks(&r));
 

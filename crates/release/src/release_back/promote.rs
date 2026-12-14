@@ -396,6 +396,91 @@ impl Pass<'_> {
         Ok(PassOutcome::Stopped(msg))
     }
 
+    async fn judge_candidate(
+        &mut self,
+        runs: &[checks::WorkflowRun],
+        seen: &str,
+        builds: Verdict,
+    ) -> Result<Option<PassOutcome>> {
+        let a = self.attempt();
+        let r = a
+            .release_commit
+            .as_deref()
+            .ok_or_else(|| invalid("stored attempt has no release commit"))?;
+        // The jobs stored with the attempt decide, never the configuration of the moment.
+        if a.checks.is_empty() {
+            return Err(invalid(format!(
+                "FORGE-9: attempt {} stores no required checks; refusing to judge its candidate",
+                a.id
+            )));
+        }
+        match checks::judge(
+            &a.checks,
+            runs,
+            &checks::candidate_branch(&a.id),
+            r,
+            since(seen, self.now)?,
+        ) {
+            CheckVerdict::Pending(left) => {
+                return Ok(Some(PassOutcome::Waiting(clean(&format!(
+                    "attempt {} candidate checks pending: {}",
+                    a.id,
+                    left.join(", ")
+                )))));
+            }
+            CheckVerdict::Failed(why) => {
+                self.fail(format!("candidate checks failed: {}", why.join(", ")))
+                    .await?;
+            }
+            CheckVerdict::Passed => {
+                if let Verdict::Pending(why) = builds {
+                    return Ok(Some(PassOutcome::Waiting(why)));
+                }
+                // Step 6: `promoting` is stored before the update is sent.
+                self.attempt_mut().state = AttemptState::Promoting;
+                self.save("storing promoting").await?;
+            }
+        }
+        Ok(None)
+    }
+
+    async fn confirm_promotion(&mut self, main: Option<&str>) -> Result<Option<PassOutcome>> {
+        let a = self.attempt().clone();
+        let r = a
+            .release_commit
+            .ok_or_else(|| invalid("stored attempt has no release commit"))?;
+        if main != Some(r.as_str()) {
+            return self.foreign_main(main).await.map(Some);
+        }
+        // Step 7: it arrived; store `confirmed` with M as the new M-prev.
+        let confirmed = ConfirmedRelease {
+            release_commit: r.clone(),
+            fork_commit: a.fork_commit.clone(),
+            tree: a.tree.clone(),
+            history: a.history,
+            attempt_id: Some(a.id.clone()),
+            tag: a.tag.clone(),
+            manifest: a.manifest.clone(),
+            confirmed_at: Some(self.now.to_rfc3339()),
+        };
+        self.rec.confirmed = Some(confirmed);
+        if let Some(tag) = &a.tag
+            && !self.rec.tag_handoffs.iter().any(|h| h.attempt == a.id)
+        {
+            self.rec.tag_handoffs.push(TagHandoff {
+                tag: tag.clone(),
+                attempt: a.id.clone(),
+                fork_commit: a.fork_commit.clone(),
+                release_commit: r.clone(),
+            });
+        }
+        let am = self.attempt_mut();
+        am.state = AttemptState::Confirmed;
+        am.owed = Some(OwedSteps::default());
+        self.save("storing confirmed").await?;
+        Ok(None)
+    }
+
     /// End the attempt as failed (FORGE-9) and store it before anything else.
     async fn fail(&mut self, reason: String) -> Result<()> {
         let a = self.attempt_mut();
@@ -894,33 +979,8 @@ async fn drive(
                     }
                     Err(e) => return Err(e),
                 };
-                // The jobs stored with the attempt decide, never the configuration of the moment.
-                if a.checks.is_empty() {
-                    return Err(invalid(format!(
-                        "FORGE-9: attempt {} stores no required checks; refusing to judge its candidate",
-                        a.id
-                    )));
-                }
-                match checks::judge(&a.checks, &runs, &branch, &r, since(&seen, now)?) {
-                    CheckVerdict::Pending(left) => {
-                        return Ok(PassOutcome::Waiting(clean(&format!(
-                            "attempt {} candidate checks pending: {}",
-                            a.id,
-                            left.join(", ")
-                        ))));
-                    }
-                    CheckVerdict::Failed(why) => {
-                        pass.fail(format!("candidate checks failed: {}", why.join(", ")))
-                            .await?;
-                    }
-                    CheckVerdict::Passed => {
-                        if let Verdict::Pending(why) = builds {
-                            return Ok(PassOutcome::Waiting(why));
-                        }
-                        // Step 6: `promoting` is stored before the update is sent.
-                        pass.attempt_mut().state = AttemptState::Promoting;
-                        pass.save("storing promoting").await?;
-                    }
+                if let Some(stop) = pass.judge_candidate(&runs, &seen, builds).await? {
+                    return Ok(stop);
                 }
             }
             AttemptState::Promoting => {
@@ -958,35 +1018,9 @@ async fn drive(
                         )));
                     }
                 }
-                if main.as_deref() != Some(r.as_str()) {
-                    return pass.foreign_main(main.as_deref()).await;
+                if let Some(stop) = pass.confirm_promotion(main.as_deref()).await? {
+                    return Ok(stop);
                 }
-                // Step 7: it arrived; store `confirmed` with M as the new M-prev.
-                let confirmed = ConfirmedRelease {
-                    release_commit: r.clone(),
-                    fork_commit: a.fork_commit.clone(),
-                    tree: a.tree.clone(),
-                    history: a.history,
-                    attempt_id: Some(a.id.clone()),
-                    tag: a.tag.clone(),
-                    manifest: a.manifest.clone(),
-                    confirmed_at: Some(now.to_rfc3339()),
-                };
-                pass.rec.confirmed = Some(confirmed);
-                if let Some(tag) = &a.tag
-                    && !pass.rec.tag_handoffs.iter().any(|h| h.attempt == a.id)
-                {
-                    pass.rec.tag_handoffs.push(TagHandoff {
-                        tag: tag.clone(),
-                        attempt: a.id.clone(),
-                        fork_commit: a.fork_commit.clone(),
-                        release_commit: r.clone(),
-                    });
-                }
-                let am = pass.attempt_mut();
-                am.state = AttemptState::Confirmed;
-                am.owed = Some(OwedSteps::default());
-                pass.save("storing confirmed").await?;
             }
             AttemptState::Confirmed => {
                 return finish_owed(pass, remotes, &a, &p, &r).await;
@@ -1270,4 +1304,113 @@ async fn settle_replies(
     }
     let open = pass.rec.replies.iter().filter(|r| !r.settled).count();
     Ok((open > 0).then(|| format!("{open} release replies not yet settled")))
+}
+
+#[cfg(test)]
+mod scripted {
+    use super::*;
+    use crate::release_back::store::MemoryReleaseStore;
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Notices(Mutex<Vec<String>>);
+    impl ReleaseAlerts for Notices {
+        fn alert<'a>(&'a self, _: &'a str, id: &'a str, _: &'a str) -> BoxFuture<'a, Result<()>> {
+            self.0.lock().unwrap().push(id.to_string());
+            Box::pin(async { Ok(()) })
+        }
+        fn evidence_window(&self) -> Duration {
+            Duration::from_secs(3600)
+        }
+    }
+
+    #[tokio::test]
+    async fn candidate_results_survive_a_restart_and_foreign_main_alerts_once() {
+        let p = "a".repeat(40);
+        let r = "b".repeat(40);
+        let now = DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        for conclusion in ["failure", "success"] {
+            let store = MemoryReleaseStore::new();
+            let lease = store
+                .acquire_release_lease("demo", "test", None)
+                .await
+                .unwrap();
+            let alerts = Notices::default();
+            let mut rec = ReleaseBackRecord::from_baseline(&p);
+            rec.attempt = Some(
+                serde_json::from_value(serde_json::json!({
+                    "id":"one","base_release":p,"base_fork_commit":p,"fork_commit":"c".repeat(40),
+                    "tree":"d".repeat(40),"history":"full","release_commit":r,"tag":"v1",
+                    "manifest":{"from_fork_commit":p,"to_fork_commit":"c".repeat(40),"entries":[]},
+                    "state":"checking","checks":[{"workflow":"ci.yml","job":"test"}]
+                }))
+                .unwrap(),
+            );
+            let resume = |rec, rev| Pass {
+                lease: &lease,
+                store: &store,
+                alerts: &alerts,
+                repo: "demo".into(),
+                rec,
+                rev,
+                now,
+                tick: None,
+            };
+            let mut pass = resume(rec, 0);
+            let seen = now.to_rfc3339();
+            assert!(matches!(
+                pass.judge_candidate(&[], &seen, Verdict::Passed)
+                    .await
+                    .unwrap(),
+                Some(PassOutcome::Waiting(_))
+            ));
+            let run = checks::WorkflowRun {
+                id: 1,
+                workflow_path: "ci.yml".into(),
+                event: "push".into(),
+                head_branch: checks::candidate_branch("one"),
+                head_sha: r.clone(),
+                jobs: vec![checks::JobResult {
+                    name: "test".into(),
+                    status: "completed".into(),
+                    conclusion: Some(conclusion.into()),
+                }],
+            };
+            assert!(
+                pass.judge_candidate(&[run], &seen, Verdict::Passed)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let (rec, rev) = store.load_record("demo").await.unwrap().unwrap();
+            let mut restarted = resume(rec, rev);
+            if conclusion == "failure" {
+                assert_eq!(restarted.attempt().state, AttemptState::Failed);
+                assert_eq!(accepted_mains(&restarted.rec), std::slice::from_ref(&p));
+            } else {
+                assert_eq!(restarted.attempt().state, AttemptState::Promoting);
+                assert_eq!(accepted_mains(&restarted.rec), [p.clone(), r.clone()]);
+                for _ in 0..2 {
+                    assert!(matches!(
+                        restarted.confirm_promotion(Some("other")).await.unwrap(),
+                        Some(PassOutcome::Stopped(_))
+                    ));
+                    let (rec, rev) = store.load_record("demo").await.unwrap().unwrap();
+                    restarted = resume(rec, rev);
+                }
+                assert_eq!(alerts.0.lock().unwrap().len(), 1);
+                assert!(
+                    restarted
+                        .confirm_promotion(Some(&r))
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                let (rec, _) = store.load_record("demo").await.unwrap().unwrap();
+                assert_eq!(rec.tag_handoffs.len(), 1);
+                assert_eq!(accepted_mains(&rec), std::slice::from_ref(&r));
+                assert_eq!(rec.attempt.unwrap().owed, Some(OwedSteps::default()));
+            }
+            lease.release().await.unwrap();
+        }
+    }
 }

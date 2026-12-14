@@ -245,6 +245,7 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
         merge_commit,
         url: s(&["html_url"]).unwrap_or_default(),
         review_tier: super::label_tier(v),
+        held: super::types::pull_held(v)?,
         merged_at: s(&["merged_at"]).as_deref().and_then(super::parse_time),
     })
 }
@@ -2177,6 +2178,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         let pr: Value =
             serde_json::from_str(&current).map_err(|_| invalid("unreadable landing target"))?;
         Ok(LandingPullSnapshot {
+            held: super::types::pull_held(&pr)?,
             number: pr["number"].as_u64().unwrap_or(0),
             open: pr["state"] == "open",
             draft: pr["draft"] != false,
@@ -2219,6 +2221,12 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         guard: Guard<'_>,
         checks: &C,
     ) -> Result<(Submission, LandingAttempt)> {
+        let held = || {
+            Submission::new(Asked::Done(Merge::Refused {
+                why: super::LANDING_HOLD.into(),
+                stop: None,
+            }))
+        };
         let approval_id = match self.owner_review_for_landing(target).await? {
             GithubOwnerReview::ChangesRequested => {
                 return Ok((
@@ -2231,7 +2239,9 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             }
             GithubOwnerReview::Approved(id) => id,
             GithubOwnerReview::Needed => {
-                self.confirm_target(target, main, guard, None).await?;
+                if self.confirm_target(target, main, guard, None).await?.held {
+                    return Ok((held(), LandingAttempt::default()));
+                }
                 match self.approve_landing_raw(target).await? {
                     GithubApprovalOutcome::Refused { why } => {
                         return Ok((
@@ -2262,9 +2272,14 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
                 LandingAttempt::default(),
             ));
         }
-        self.confirm_target(target, main, guard, approval_id)
-            .await?;
         let attempt = LandingAttempt(approval_id.map(|id| id.to_string()));
+        if self
+            .confirm_target(target, main, guard, approval_id)
+            .await?
+            .held
+        {
+            return Ok((held(), attempt));
+        }
         if let Some(why) = checks.check_automatic().await? {
             return Ok((
                 Submission::new(Asked::Done(Merge::Refused { why, stop: None })),
@@ -2601,7 +2616,7 @@ impl<G: Gh> GithubForge<'_, G> {
         main: &str,
         guard: Guard<'_>,
         approval_id: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<LandingPullSnapshot> {
         guard.check_hold("confirming the landing target").await?;
         let pr = self.read_target(target, guard, approval_id).await?;
         if pr.number != target.number
@@ -2618,7 +2633,7 @@ impl<G: Gh> GithubForge<'_, G> {
         guard
             .confirm_lock("approving or merging the gated head")
             .await?;
-        Ok(())
+        Ok(pr)
     }
 
     pub async fn submit_merge_raw(&self, target: &LandingTarget) -> Result<Submission> {

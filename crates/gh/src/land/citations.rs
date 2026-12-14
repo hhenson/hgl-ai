@@ -160,6 +160,8 @@ pub async fn verify_ask(
     check_builds_line(s, parsed)?;
     let rules = s.gate_rules(&parsed.ask.repo);
     if rules.verdicts.is_empty() && parsed.ids.is_empty() {
+        let ask = &parsed.ask;
+        check_target(forge, &ask.repo, ask.pr, &ask.head).await?;
         return Ok(None);
     }
     let verdicts_needed = (!rules.verdicts.is_empty()).then_some(&rules);
@@ -493,18 +495,26 @@ async fn verify_inner(
             )));
         }
     }
-    let pull = forge.land_pull(repo, pr).await?;
-    if pull.merged || pull.state != "open" || pull.base != "main" || pull.head != head {
-        return Err(invalid(format!(
-            "refused: {repo}#{pr} no longer open onto main at {head}"
-        )));
-    }
+    check_target(forge, repo, pr, head).await?;
     if forge.main_head(repo).await? != main {
         return Err(invalid(format!(
             "refused: main moved during build verification from {main}"
         )));
     }
     Ok(Verified { main, tree, builds })
+}
+
+async fn check_target(forge: &impl Forge, repo: &str, pr: u64, head: &str) -> Result<()> {
+    let pull = forge.land_pull(repo, pr).await?;
+    if pull.merged || pull.state != "open" || pull.base != "main" || pull.head != head {
+        return Err(invalid(format!(
+            "refused: {repo}#{pr} no longer open onto main at {head}"
+        )));
+    }
+    if pull.labels.iter().any(|name| forge::is_landing_hold(name)) {
+        return Err(invalid(forge::LANDING_HOLD));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
