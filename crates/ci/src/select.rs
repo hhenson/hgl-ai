@@ -227,6 +227,8 @@ struct Dependency {
 struct Target {
     kind: Vec<String>,
     src_path: PathBuf,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
 }
 
 fn relative(root: &Path, path: &Path) -> Option<String> {
@@ -235,8 +237,7 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
     Some(parts?.join("/"))
 }
 
-/// The workspace members from `cargo metadata --no-deps`, with their source reads.
-pub(crate) fn load(root: &Path) -> Result<Vec<Member>> {
+fn metadata(root: &Path) -> Result<Metadata> {
     let out = child("cargo")
         .current_dir(root)
         .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
@@ -245,7 +246,26 @@ pub(crate) fn load(root: &Path) -> Result<Vec<Member>> {
     if !out.status.success() {
         bail!("cargo metadata: {}", out.status);
     }
-    let meta: Metadata = serde_json::from_slice(&out.stdout).context("read cargo metadata")?;
+    serde_json::from_slice(&out.stdout).context("read cargo metadata")
+}
+
+/// Cargo resolves both auto-discovered and explicitly pathed test targets.
+pub(crate) fn unit_test_targets(root: &Path) -> Result<BTreeSet<String>> {
+    let meta = metadata(root)?;
+    meta.packages
+        .iter()
+        .flat_map(|p| &p.targets)
+        .filter(|t| {
+            t.kind.iter().any(|k| k == "test")
+                && !t.required_features.iter().any(|f| f == "integration-tests")
+        })
+        .map(|t| relative(&meta.workspace_root, &t.src_path).context("test outside workspace"))
+        .collect()
+}
+
+/// The workspace members from `cargo metadata --no-deps`, with their source reads.
+pub(crate) fn load(root: &Path) -> Result<Vec<Member>> {
+    let meta = metadata(root)?;
     let root = meta.workspace_root.canonicalize()?;
     let ids: BTreeSet<_> = meta.workspace_members.iter().collect();
     let packages: Vec<_> = meta

@@ -1,5 +1,7 @@
 //! Audit each recipe invocation separately. Cargo identifies harnesses and their
 //! resolved features. Libtest identifies cases, including doctests and ignores.
+pub(crate) mod schedule;
+
 use super::Artifact;
 use crate::select::child;
 use anyhow::{Context, Result, bail, ensure};
@@ -71,11 +73,12 @@ struct Row {
 }
 
 type Cases = BTreeMap<Case, String>;
+type Identity<'a> = (&'a str, &'a str, &'a str, &'a str);
 
 impl Case {
     // The workspace feature build is a census, not a second destination
     // for every unit test compiled into an integration harness.
-    fn identity(&self) -> (&str, &str, &str, &str) {
+    fn identity(&self) -> Identity<'_> {
         (&self.platform, &self.package, &self.target, &self.name)
     }
 
@@ -376,6 +379,15 @@ fn exclusion(c: &Case) -> Option<&'static str> {
         ("hgl-ai-build", _) if c.platform == "macos" && c.target == "test:takeover" => {
             Some("native builder account outside Seatbelt, automated on Linux")
         }
+        (
+            "hgl-ai-build",
+            "limit_kills_only_the_over_budget_tree"
+            | "sibling_failure_stops_and_drains_the_other_tree"
+            | "cleanup_observes_stop_deadline_and_worker_rss"
+            | "takeover_recovers_the_profile_after_its_leader_exited",
+        ) if c.platform == "macos" && c.name.starts_with("exec::launch::profiles::tests::") => {
+            Some("native unconfined macOS builder account")
+        }
         ("hgl-ai", _)
             if c.platform == "macos"
                 && matches!(
@@ -402,7 +414,7 @@ fn exclusion(c: &Case) -> Option<&'static str> {
         }
         ("hgl-ai-seats", "codex_profile_live") => Some("manual Codex login and Git"),
         ("hgl-ai-seats", "the_portable_listing_finds_a_group_and_a_lock_holder")
-            if !c.step.starts_with("bridge-integration-") =>
+            if c.step != "unscheduled" && !c.step.starts_with("bridge-integration-") =>
         {
             Some("explicit --ignored in bridge-integration")
         }
@@ -488,7 +500,7 @@ fn reconcile(expected: Cases, mut actual: Option<Cases>) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
+fn rust_args(line: &str) -> Result<(&str, String)> {
     let (prefix, args) = line.split_once("cargo test ").context("cargo test")?;
     // Match roles-fixtures-integration's shell expansion and four-thread cap.
     let threads = env::var("RUST_TEST_THREADS")
@@ -499,6 +511,11 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
     let args = args
         .replace("$selection_env", "--test selection_env")
         .replace(r#""$threads""#, &threads.to_string());
+    Ok((prefix, args))
+}
+
+fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
+    let (prefix, args) = rust_args(line)?;
     let args: Vec<_> = args
         .split_whitespace()
         .filter(|s| !s.starts_with("--message-format="))
@@ -557,6 +574,17 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
         parse(&log, &template, list)
     };
     let expected = execute(true)?;
+    check_filters(&args, &expected)?;
+    let mut rows = reconcile(expected, (!list_only).then(|| execute(false)).transpose()?)?;
+    if list_only && args.contains(&"--ignored") {
+        for r in &mut rows {
+            r.outcome = "explicit".into();
+        }
+    }
+    Ok(rows)
+}
+
+fn check_filters(args: &[&str], expected: &Cases) -> Result<()> {
     for pair in args.windows(2) {
         if matches!(pair[0], "--test" | "--bin") {
             let target = format!("{}:{}", &pair[0][2..], pair[1]);
@@ -567,7 +595,7 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
         }
     }
     let mut value = false;
-    for &arg in &args {
+    for &arg in args {
         if value {
             value = false;
             continue;
@@ -594,13 +622,7 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
             "empty filter {arg}"
         );
     }
-    let mut rows = reconcile(expected, (!list_only).then(|| execute(false)).transpose()?)?;
-    if list_only && args.contains(&"--ignored") {
-        for r in &mut rows {
-            r.outcome = "explicit".into();
-        }
-    }
-    Ok(rows)
+    Ok(())
 }
 
 fn web(list_only: bool) -> Result<Vec<Row>> {
@@ -797,10 +819,9 @@ fn mark_ignored(rows: &mut [Row], ignored: &Cases, integration: bool) -> Result<
     Ok(())
 }
 
-pub(crate) fn run(options: Options) -> Result<u8> {
+fn steps() -> Result<Vec<Step>> {
     let recipe: Recipe = toml::from_str(&fs::read_to_string("recipes/hgl-ai.toml")?)?;
-    let mut rows = vec![];
-    let mut steps = recipe
+    let steps = recipe
         .step
         .into_iter()
         .filter(|s| {
@@ -812,6 +833,21 @@ pub(crate) fn run(options: Options) -> Result<u8> {
         steps.iter().any(|s| s.name == "test") && steps.iter().any(|s| s.name == "web"),
         "missing workspace or web step"
     );
+    Ok(steps)
+}
+
+impl Step {
+    fn invocations(&self) -> impl Iterator<Item = &str> {
+        self.run
+            .split(['\n', '&'])
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#') && l.contains("cargo test "))
+    }
+}
+
+pub(crate) fn run(options: Options) -> Result<u8> {
+    let mut rows = vec![];
+    let mut steps = steps()?;
     for step in &steps {
         for need in &step.needs {
             check_tool(
@@ -835,11 +871,7 @@ pub(crate) fn run(options: Options) -> Result<u8> {
             }
             rows.extend(web(options.list_only)?);
         } else {
-            for line in step
-                .run
-                .split(&['\n', '&'][..])
-                .filter(|l| l.contains("cargo test "))
-            {
+            for line in step.invocations() {
                 rows.extend(
                     rust(&step, line, options.list_only).with_context(|| step.name.clone())?,
                 );

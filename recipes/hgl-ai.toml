@@ -334,11 +334,13 @@ cargo test --locked -p hgl-ai-cap --features integration-tests --test cap -- \
 cargo test --locked -p hgl-ai-bridge --features integration-tests,test-util --lib -- holder::tests::dead_holders note_send::tests::assignment_finishes &&
 cargo test --locked -p hgl-ai-console --features integration-tests --test tls &&
 cargo test --locked -p hgl-ai-build --features integration-tests --lib -- \
+  driver::admission::tests::stalled_usage_ledger_does_not_block_supervising_a_running_step \
   orphan::tests::a_concurrent_run_update_wins \
   exec::ssh::tests::a_direct_connection exec::ssh::tests::a_stalled_artifact \
   exec::local::tests::a_cleanup_prunes exec::local::tests::confined_steps_drop &&
 cargo test --locked -p hgl-ai-build --features integration-tests --test remove &&
 cargo test --locked -p hgl-ai-build --features integration-tests --test recipes --test local -- \
+  hgl_ai_shared_rust_inputs_select_the_test_step jetbrains_plugin_checks_the_jdk_banner \
   unnamed_files_are_listed a_clone_whose_core a_plain_directory_inside a_recipe_is_not_run \
   a_step_reads_the_sources concurrent_checkouts_share every_configured_sdk local_merge_uses_builder &&
 cargo test --locked -p hgl-ai-install --features integration-tests --lib -- \
@@ -591,6 +593,25 @@ paths = ["crates/install/**", "crates/config/**", "Cargo.toml", "Cargo.lock", "r
 cargo_group = "hub"
 memcap_gb = 4
 time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "test-schedule"
+# Reuse the workspace build and overlap discovery with the integration suites.
+run = """
+if [ ! -f crates/ci/src/workspace/inventory/schedule.rs ] && [ -f recipes/hgl-ai.toml ] && ! grep -Fq 'test-schedule' recipes/hgl-ai.toml; then
+  echo 'skipped: no recipe schedule audit in this checkout'
+else
+  cargo run --locked -p hgl-ai-ci -- test-schedule
+fi
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "recipes/**", "ci/**", "Cargo.*", ".cargo/**", "rust-toolchain", "rust-toolchain.toml"]
+cargo_group = "workspace"
+parallel_safe = true
+memcap_gb = 40
+time = "40m"
 parser = "lines"
 needs = ["tool:cargo"]
 

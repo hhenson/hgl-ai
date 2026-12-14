@@ -186,8 +186,6 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             "{script}"
         );
         assert!(script.contains(r#"*'"25"'*|*'"25.'*)"#), "{script}");
-        #[cfg(feature = "integration-tests")]
-        assert_jdk_25_version_check(script);
     }
     assert!(probe.contains("python3 -m unittest discover -s tools/integration -p 'test_*.py'"));
 
@@ -204,6 +202,16 @@ fn jetbrains_plugin_recipe_runs_the_linux_gate() {
             ".github/workflows/ci.yml",
         ]
     );
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn jetbrains_plugin_checks_the_jdk_banner() {
+    use hgl_ai_proto::build::Platform;
+    let r = Recipe::parse(include_str!("../../../recipes/hgl_jetbrains_plugin.toml")).unwrap();
+    for name in ["gradle", "verifier-integration"] {
+        assert_jdk_25_version_check(step_of(&r, name).run_for(Platform::Linux).unwrap());
+    }
 }
 
 #[cfg(feature = "integration-tests")]
@@ -1828,11 +1836,18 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             .unwrap_or("default")
     };
     for platform in [Platform::Linux, Platform::Macos] {
+        assert_eq!(group("test-schedule"), group("test"));
+        assert!(
+            step_of(&recipe, "test-schedule")
+                .run_for(platform)
+                .unwrap()
+                .contains("hgl-ai-ci -- test-schedule")
+        );
         for step in recipe.plan(platform, None).unwrap() {
             let run = step.run_for(platform).unwrap();
             if run.contains("-p hgl-ai-ci")
                 && !run.contains("-- image context")
-                && step.name != "test"
+                && !matches!(step.name.as_str(), "test" | "test-schedule")
             {
                 assert_eq!(group(&step.name), "checks", "{}", step.name);
             }
@@ -1879,7 +1894,10 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
 fn hgl_ai_shared_rust_inputs_select_the_test_step() {
     use hgl_ai_proto::build::Platform;
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-ai.toml");
-    let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let mut r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    // Limit the Git comparison to the steps under test.
+    let steps = ["test", "test-schedule", "clippy", "fmt"];
+    r.steps.retain(|s| steps.contains(&s.name.as_str()));
     let test = r.steps.iter().find(|s| s.name == "test").unwrap();
     assert_eq!(
         test.env.get("HGL_AI_TEST_SELECT").map(String::as_str),
@@ -1893,10 +1911,12 @@ fn hgl_ai_shared_rust_inputs_select_the_test_step() {
         "crates/bus/Cargo.toml",
         ".cargo/config.toml",
         "crates/config/build.rs",
+        "crates/build/tests/recipes.rs",
+        "recipes/hgl-ai.toml",
     ] {
         for platform in [Platform::Linux, Platform::Macos] {
             let picked = selected(&r, platform, &[shared]);
-            for step in ["test", "clippy", "fmt"] {
+            for step in steps {
                 assert!(
                     picked.iter().any(|s| s == step),
                     "{shared} on {platform}: {step} not in {picked:?}"
@@ -1904,6 +1924,21 @@ fn hgl_ai_shared_rust_inputs_select_the_test_step() {
             }
         }
     }
+}
+
+// The same recipe filter must also select a case absent from the default list.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn hgl_ai_shared_rust_inputs_select_the_test_step_with_git_exclusions() {
+    use hgl_ai_proto::build::Platform;
+    let mut r = Recipe::parse(include_str!("../../../recipes/hgl-ai.toml")).unwrap();
+    r.steps.retain(|s| s.name == "test");
+    // The planner excludes both a named input and an inert path from the
+    // unnamed-file fallback. Only the input matches the step itself.
+    r.inert = Some(vec!["docs/guide.md".into()]);
+    assert_eq!(selected(&r, Platform::Linux, &["Cargo.lock"]), ["test"]);
+    assert!(selected(&r, Platform::Linux, &["docs/guide.md"]).is_empty());
+    assert_eq!(selected(&r, Platform::Linux, &["unknown"]), ["test"]);
 }
 
 /// hgl-ai#1449 (owner ruling on hgl-ai#1444): hgl-ai's own farm code is Rust, so no
@@ -2361,8 +2396,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        72,
-        "72 Linux steps in recipes/hgl-ai.toml"
+        73,
+        "73 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -2374,10 +2409,11 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        71,
-        "71 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        72,
+        "72 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
     for name in [
+        "test-schedule",
         "release-back-credentials",
         "git-fixtures-integration",
         "process-fixtures-integration",

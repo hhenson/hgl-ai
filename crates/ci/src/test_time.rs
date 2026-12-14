@@ -210,7 +210,11 @@ fn test_binary(path: &str) -> bool {
 }
 
 pub(crate) fn test_modules(path: &str, text: &str, raw: &str) -> Vec<String> {
-    let base = if test_binary(path) {
+    modules(path, text, raw, test_binary(path))
+}
+
+fn modules(path: &str, text: &str, raw: &str, binary: bool) -> Vec<String> {
+    let base = if binary {
         parent(path)
     } else {
         module_dir(path)
@@ -252,6 +256,12 @@ fn unit_test_files(
     files: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, (String, String)>> {
     let production = production_files(root, files, None)?;
+    let binaries = if root.join("Cargo.toml").is_file() {
+        crate::select::unit_test_targets(root)?
+    } else {
+        // Source-only fixtures have no Cargo workspace.
+        files.iter().filter(|p| test_binary(p)).cloned().collect()
+    };
     let mut texts = BTreeMap::new();
     let mut pending = Vec::new();
     for path in files {
@@ -265,7 +275,7 @@ fn unit_test_files(
         // Spans from the original: selecting test code can blank an integration
         // attribute stacked above it.
         let test = mask(&selected, &integration_spans(&code, &text));
-        if (production.contains_key(path) && !test.trim().is_empty()) || test_binary(path) {
+        if (production.contains_key(path) && !test.trim().is_empty()) || binaries.contains(path) {
             pending.push(path.clone());
         }
         texts.insert(path.clone(), (test, raw));
@@ -273,7 +283,7 @@ fn unit_test_files(
     let mut reached = BTreeMap::new();
     while let Some(path) = pending.pop() {
         if let Some((mut test, raw)) = texts.remove(&path) {
-            pending.extend(test_modules(&path, &test, &raw));
+            pending.extend(modules(&path, &test, &raw, binaries.contains(&path)));
             if path == "crates/roles/src/tests.rs" {
                 test = without_watchdogs(&test);
             }
