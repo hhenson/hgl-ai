@@ -1022,6 +1022,7 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
     );
     other.bridge = Some(hgl_ai_proto::BridgeInstance {
         running_version: String::new(),
+        running_commit: None,
         started_at: String::new(),
         id: "abcd1234.replacement".into(),
         pid: 42,

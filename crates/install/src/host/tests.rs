@@ -7,6 +7,19 @@ use nkeys::KeyPair;
 const OLD: &str = "2026.12.9";
 const NEW: &str = "2026.12.10";
 
+#[test]
+fn host_report_only_includes_a_known_running_commit() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    for commit in [None, Some(sha)] {
+        let body = report_body(None, &Journal::default(), None, commit);
+        assert_eq!(body["running_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            body.get("running_commit"),
+            commit.map(serde_json::Value::from).as_ref()
+        );
+    }
+}
+
 fn daemon(version: &str, pid: u32) -> Daemon {
     Daemon {
         running_version: version.into(),

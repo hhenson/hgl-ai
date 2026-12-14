@@ -5222,6 +5222,7 @@ base = "https://api.kimi.example.test/coding/v1"
         let mut old = host("example", true);
         old.bridge = Some(hgl_ai_proto::BridgeInstance {
             running_version: String::new(),
+            running_commit: None,
             started_at: String::new(),
             id: "old".into(),
             pid: 12,
