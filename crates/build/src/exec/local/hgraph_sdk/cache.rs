@@ -4,11 +4,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use super::{Cancel, Local, Wait, read_file, release};
+use crate::exec::HgraphInventory;
 use crate::lock::FileLock;
 
 const MARKER: &str = ".hgl-ai-complete";
+const MIGRATED: &str = ".hgl-ai-migrated";
 const PREFIX: &str = "hgraph-sdk-";
 
 fn mark(dir: &Path, value: &str) -> io::Result<()> {
@@ -20,6 +23,11 @@ fn mark(dir: &Path, value: &str) -> io::Result<()> {
 
 fn marked(dir: &Path, value: &str) -> bool {
     read_file(&dir.join(MARKER), 4096).is_ok_and(|s| s == value)
+}
+
+fn absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 fn real_dir(dir: &Path) -> bool {
@@ -57,14 +65,20 @@ fn prefix(path: &Path) -> Option<PathBuf> {
     )
 }
 
-fn writable_dir_or_missing(path: &Path) -> io::Result<()> {
+fn writable_dir_or_missing(path: &Path) -> io::Result<bool> {
     use rustix::fs::{Access, access};
     let dir = existing_ancestor(path)?;
     if !real_dir(dir) {
         return Err(io::Error::other("invalid SDK directory"));
     }
-    access(dir, Access::WRITE_OK | Access::EXEC_OK)?;
-    Ok(())
+    access(dir, Access::EXEC_OK)?;
+    match access(dir, Access::WRITE_OK) {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::ACCESS | rustix::io::Errno::ROFS | rustix::io::Errno::PERM) => {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn stamp(dir: &Path, tag: &str, deps: &Path) -> Option<String> {
@@ -97,9 +111,20 @@ fn entries(root: &Path, prefix: &'static str) -> io::Result<impl Iterator<Item =
     }))
 }
 
+/// In-memory counterparts of the first-start markers for a read-only installation.
+#[derive(Clone, Default)]
+pub struct Adoption(Arc<OnceLock<Legacy>>);
+
+struct Legacy {
+    root: PathBuf,
+    deps: PathBuf,
+    commits: BTreeMap<String, String>,
+}
+
 pub struct Cache {
     pub root: PathBuf,
     pub deps: PathBuf,
+    adoption: Adoption,
 }
 
 enum Dependencies {
@@ -115,6 +140,7 @@ impl Cache {
         Some(Self {
             root: resolve("hgraph-sdks")?,
             deps: resolve("hgraph-deps")?,
+            adoption: local.sdk_adoption.clone(),
         })
     }
 
@@ -171,7 +197,35 @@ impl Cache {
     }
 
     pub fn inventory(&self) -> Option<BTreeMap<String, String>> {
-        self.validate_layout().ok()?;
+        self.inspect().map(|sdk| sdk.commits)
+    }
+
+    pub fn inspect(&self) -> Option<HgraphInventory> {
+        let can_provision = self.validate_layout().ok()?;
+        if !can_provision && !self.existing_deps() {
+            return None;
+        }
+        let commits = if !can_provision && self.unmanaged() {
+            let adopted = self.adoption.0.get()?;
+            if adopted.root != self.root || adopted.deps != self.deps {
+                return None;
+            }
+            adopted
+                .commits
+                .iter()
+                .filter(|(tag, sha)| self.legacy_stamp(tag).as_ref() == Some(*sha))
+                .map(|(tag, sha)| (tag.clone(), sha.clone()))
+                .collect()
+        } else {
+            self.managed_inventory()?
+        };
+        (can_provision || !commits.is_empty()).then_some(HgraphInventory {
+            commits,
+            can_provision,
+        })
+    }
+
+    fn managed_inventory(&self) -> Option<BTreeMap<String, String>> {
         let deps = self
             .dependencies(|| match read_file(&self.lock("deps"), 4096) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
@@ -189,14 +243,47 @@ impl Cache {
         )
     }
 
+    // Never infer a successful install from a stamp after migration or an
+    // interrupted writer. Even a dangling link counts as an existing record.
+    fn unmanaged(&self) -> bool {
+        absent(&self.root.join(MIGRATED))
+            && absent(&self.lock("migration"))
+            && absent(&self.lock("deps"))
+            && absent(&self.deps.join(MARKER))
+    }
+
+    fn legacy_stamp(&self, tag: &str) -> Option<String> {
+        let dir = self.sdk(tag);
+        let sha = stamp(&dir, tag, &self.deps)?;
+        (absent(&dir.join(MARKER)) && absent(&self.lock(tag))).then_some(sha)
+    }
+
     /// Only the startup migration may adopt existing stamps. Never adopt a
     /// later install that died between writing its stamp and publication.
     pub fn startup(&self) -> io::Result<()> {
+        if !self.validate_layout()? {
+            if self.unmanaged() && self.existing_deps() {
+                let commits: BTreeMap<_, _> = entries(&self.root, PREFIX)?
+                    .filter_map(|tag| self.legacy_stamp(&tag).map(|sha| (tag, sha)))
+                    .collect();
+                if !commits.is_empty() {
+                    let _ = self.adoption.0.set(Legacy {
+                        root: self.root.clone(),
+                        deps: self.deps.clone(),
+                        commits,
+                    });
+                }
+            }
+            tracing::warn!(
+                "SDK cache is read-only, provisioning disabled. Only complete installed tags can be served"
+            );
+            return Ok(());
+        }
         self.prepare()?;
         let Some(_guard) = FileLock::try_lock(&self.lock("migration"))? else {
             return Ok(());
         };
-        let migrated = self.root.join(".hgl-ai-migrated");
+        let migrated = self.root.join(MIGRATED);
         if !migrated.try_exists()? {
             let Some(deps) = FileLock::try_lock(&self.lock("deps"))? else {
                 return Ok(());
@@ -247,7 +334,7 @@ impl Cache {
 
     // Shared by the read-only probe and the writer. A missing prefix is
     // provisionable only when its closest existing ancestor is usable.
-    fn validate_layout(&self) -> io::Result<()> {
+    fn validate_layout(&self) -> io::Result<bool> {
         let staging = self.stage_root()?;
         if self.root.starts_with(&self.deps)
             || staging.starts_with(&self.deps)
@@ -262,17 +349,29 @@ impl Cache {
         {
             return Err(io::Error::other("invalid or overlapping SDK directories"));
         }
-        writable_dir_or_missing(&self.root)?;
-        writable_dir_or_missing(&staging)?;
-        writable_dir_or_missing(&self.deps)?;
+        let root = writable_dir_or_missing(&self.root)?;
+        let stage = writable_dir_or_missing(&staging)?;
+        let deps = writable_dir_or_missing(&self.deps)?;
+        // A live permission change must not let a writer set aside dependencies
+        // adopted in memory. The next daemon start can migrate them on disk.
+        Ok(root && stage && deps && (self.adoption.0.get().is_none() || self.deps_ready()))
+    }
+
+    fn require_writable(&self) -> io::Result<()> {
+        if !self.validate_layout()? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SDK cache is read-only, provisioning disabled",
+            ));
+        }
         Ok(())
     }
 
     fn prepare(&self) -> io::Result<()> {
-        self.validate_layout()?;
+        self.require_writable()?;
         fs::create_dir_all(&self.root)?;
         fs::create_dir_all(self.stage_root()?)?;
-        self.validate_layout()?;
+        self.require_writable()?;
         Ok(())
     }
 
@@ -413,6 +512,7 @@ mod tests {
             Cache {
                 deps: root.join("deps"),
                 root,
+                adoption: Default::default(),
             },
         )
     }
@@ -504,12 +604,55 @@ mod tests {
     }
 
     #[test]
-    fn step_grants_exclude_unmarked_siblings_and_the_cache_root() {
+    fn read_only_startup_adopts_only_whole_legacy_stamps_and_rechecks_them() {
         let (tmp, c) = fixture();
         tools(&c);
-        write(&c, &c.sdk(TAG));
-        c.startup().unwrap();
-        fs::create_dir(c.sdk("2.3.4")).unwrap();
+        let sdk = c.sdk(TAG);
+        write(&c, &sdk);
+        let (local, ws) = step_fixture(&tmp, &c);
+        let cache = Cache::configured(&local).unwrap();
+        let original = c.deps.metadata().unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&c.deps, readonly).unwrap();
+        assert!(local.hgraph_inventory().is_none());
+        cache.startup().unwrap();
+        assert!(cache.unmanaged() && !cache.stage_root().unwrap().exists());
+        assert_eq!(local.hgraph_inventory().unwrap()[TAG], SHA);
+        let mut grants = vec![];
+        local
+            .grant_step_paths(&ws, None, |path, write| {
+                assert!(!write);
+                grants.push(path.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(grants, [c.deps.clone(), sdk.clone()]);
+        let recipe =
+            crate::Recipe::parse("repo = 'demo'\n[[step]]\nname = 'sdk'\nrun = 'true'").unwrap();
+        let select = |tag| {
+            fs::write(tmp.path().join("HGRAPH_TAG"), tag).unwrap();
+            local.provision_hgraph_sdk(&ws, &recipe, &Default::default(), None, &Cancel::default())
+        };
+        assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
+        assert!(select("2.3.4").unwrap_err().contains("read-only"));
+        assert!(cache.prepare().is_err());
+        let file = sdk.join("hgl-sdk.txt");
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace(SHA, &"b".repeat(40))).unwrap();
+        assert!(local.hgraph_inventory().is_none());
+        fs::write(file, text).unwrap();
+        fs::remove_file(c.deps.join("bin/ninja")).unwrap();
+        assert!(local.hgraph_inventory().is_none());
+        tools(&c);
+        fs::set_permissions(&c.deps, original).unwrap();
+        assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
+        assert!(cache.prepare().is_err());
+        fs::write(c.root.join(MIGRATED), "").unwrap();
+        assert!(local.hgraph_inventory().is_none());
+    }
+
+    fn step_fixture(tmp: &tempfile::TempDir, c: &Cache) -> (Local, crate::exec::Workspace) {
         let local = Local::new(
             tmp.path().into(),
             [
@@ -520,7 +663,7 @@ mod tests {
             Default::default(),
         );
         let ws = crate::exec::Workspace {
-            src: String::new(),
+            src: tmp.path().display().to_string(),
             build: String::new(),
             tmp: String::new(),
             job: Some(tmp.path().join("job").display().to_string()),
@@ -528,6 +671,17 @@ mod tests {
             base_sha: None,
             slot: false,
         };
+        (local, ws)
+    }
+
+    #[test]
+    fn step_grants_exclude_unmarked_siblings_and_the_cache_root() {
+        let (tmp, c) = fixture();
+        tools(&c);
+        write(&c, &c.sdk(TAG));
+        c.startup().unwrap();
+        fs::create_dir(c.sdk("2.3.4")).unwrap();
+        let (local, ws) = step_fixture(&tmp, &c);
         let grants = || {
             let mut paths = vec![];
             local

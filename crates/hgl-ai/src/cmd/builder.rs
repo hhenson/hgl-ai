@@ -715,6 +715,9 @@ fn sdk_text(b: &hgl_ai_proto::build::BuilderRecord) -> Option<String> {
         text.push_str(&format!("; provisions: {}", list(&b.provisions)));
     }
     if let Some(tags) = &b.hgraph_sdk_tags {
+        if !tags.is_empty() && !b.provisions.contains("hgraph-sdks") {
+            text.push_str("; read-only SDK cache, provisioning disabled");
+        }
         text.push_str(&format!("; hgraph-sdks tags: {}", list(tags)));
     }
     Some(text)
@@ -817,6 +820,13 @@ mod tests {
         b.hgraph_sdk_tags = Some(Default::default());
         assert!(sdk_text(&b).unwrap().ends_with("hgraph-sdks tags: none"));
         b.hgraph_sdk_tags = Some(["0.9.35".into(), "0.9.34".into()].into());
+        assert!(
+            sdk_text(&b)
+                .unwrap()
+                .contains("read-only SDK cache, provisioning disabled")
+        );
+        b.provisions.insert("hgraph-sdks".into());
+        assert!(!sdk_text(&b).unwrap().contains("read-only"));
         assert!(
             sdk_text(&b)
                 .unwrap()

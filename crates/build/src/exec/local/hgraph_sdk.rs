@@ -11,7 +11,7 @@ use super::{Local, MacStepMode};
 use crate::Recipe;
 use crate::driver::{Options, SdkAuthority};
 use crate::exec::{Cancel, Executor, ResourceWait as Wait, StepRun, Workspace};
-pub(super) use cache::Cache;
+pub(super) use cache::{Adoption, Cache};
 use hgl_ai_proto::build::{HOST_OOM, Platform};
 
 const MEM: u64 = 32 << 30;
@@ -176,8 +176,15 @@ pub(super) fn ensure(
     // The active recipe names the file, but the compiler mirror must always
     // belong to the job: it is the compiler whose runtime will load this SDK.
     let tag = read_tag(local, ws, active.unwrap_or(recipe), compiler, cancel)?;
-    if let Some(commit) = cache.inventory().and_then(|mut m| m.remove(&tag)) {
-        return Ok(Some((tag, commit)));
+    if let Some(mut sdk) = cache.inspect() {
+        if let Some(commit) = sdk.commits.remove(&tag) {
+            return Ok(Some((tag, commit)));
+        }
+        if !sdk.can_provision {
+            return Err(format!(
+                "SDK {tag} is missing and the SDK cache is read-only"
+            ));
+        }
     }
     let recipe = active.ok_or_else(|| {
         format!("no marked SDK for {tag} and no active recipe authorizes installation")

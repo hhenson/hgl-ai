@@ -193,10 +193,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   over 60 s, where the Linux step runs, as in a seat's turn sandbox, leaves its step *not run* with that
   error and stops no other step (hgl-ai#1842).
 - For `sdk:hgraph-sdks`, configure both `hgraph-sdks` and `hgraph-deps`.
-  The native builder account needs write access to the SDK directory, its
+  To provision, the native builder account needs write access to the SDK directory, its
   parent and the dependency prefix. A missing prefix needs micromamba on PATH.
   At first start the builder marks whole existing installations once.
-  `builder list` shows marked tags as of the latest builder heartbeat.
+  A read-only cache serves only complete tags. On first start with a legacy
+  cache, the builder keeps the verified stamps in memory if it cannot write
+  markers. It rechecks them and the dependency tools before use. Restart
+  after granting write access so the builder can persist those markers and
+  provision new tags. A managed cache still requires its markers.
+  `builder list` shows the tags and flags read-only caches at the latest heartbeat.
   Remove `HGL_HGRAPH_SDK` and `HGL_HGRAPH_DEPS` from service drop-ins.
   Builder steps discard inherited values before applying the recipe environment.
   - Only the active recipe authorizes provisioning. `HGL_HGRAPH_TAG_FILE`
