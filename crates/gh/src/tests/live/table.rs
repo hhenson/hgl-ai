@@ -344,6 +344,26 @@ async fn a_backlog_round_writes_the_queue_and_the_day() {
     assert!(!gh.calls().iter().any(|c| c.contains("graphql")));
 }
 
+#[tokio::test]
+async fn ready_watcher_keeps_one_recovery_when_the_read_error_arrives_late() {
+    use futures::FutureExt;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut idx = crate::tasks::NotesIndex::default();
+    let mut written = None;
+    let notes_read = tokio::sync::Notify::new();
+    // Both refreshes finish while the watcher's read is still in flight.
+    for _ in 0..2 {
+        crate::tasks::keep(&b, &mut idx, &mut written, &notes_read)
+            .await
+            .unwrap();
+    }
+    // The watcher only registers for recovery after seeing the read error.
+    assert!(notes_read.notified().now_or_never().is_some());
+    assert!(notes_read.notified().now_or_never().is_none());
+}
+
 /// `tasks` with no task is never written empty (an empty create fails every round), and
 /// a text left from a task that is gone is cleared.
 #[tokio::test]
@@ -352,10 +372,16 @@ async fn tasks_without_a_task_write_nothing() {
     let b = bus(&h).await;
     let mut idx = crate::tasks::NotesIndex::default();
     let mut written = None;
+    let notes_read = tokio::sync::Notify::new();
     for _ in 0..2 {
-        crate::tasks::keep(&b, &mut idx, &mut written)
+        // A reader waiting for recovery is woken even on the unchanged pass.
+        let recovery = notes_read.notified();
+        tokio::pin!(recovery);
+        assert!(!recovery.as_mut().enable());
+        crate::tasks::keep(&b, &mut idx, &mut written, &notes_read)
             .await
             .unwrap();
+        assert!(futures::FutureExt::now_or_never(recovery).is_some());
     }
     assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
 
@@ -374,7 +400,7 @@ async fn tasks_without_a_task_write_nothing() {
     }))
     .unwrap();
     b.tree_put(&tree).await.unwrap();
-    crate::tasks::keep(&b, &mut idx, &mut written)
+    crate::tasks::keep(&b, &mut idx, &mut written, &notes_read)
         .await
         .unwrap();
     let held = b.state_get(state::KEY_TASKS).await.unwrap().unwrap().value;
@@ -384,13 +410,13 @@ async fn tasks_without_a_task_write_nothing() {
     );
 
     b.tree_del(&tree.key()).await.unwrap();
-    crate::tasks::keep(&b, &mut idx, &mut written)
+    crate::tasks::keep(&b, &mut idx, &mut written, &notes_read)
         .await
         .unwrap();
     assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
     // A new run (nothing written yet) finds nothing to clear.
     let mut written = None;
-    crate::tasks::keep(&b, &mut idx, &mut written)
+    crate::tasks::keep(&b, &mut idx, &mut written, &notes_read)
         .await
         .unwrap();
     assert!(b.state_get(state::KEY_TASKS).await.unwrap().is_none());
