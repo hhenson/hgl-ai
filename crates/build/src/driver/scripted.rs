@@ -1098,7 +1098,8 @@ fn only_dispatchable_waiters_can_hold_up_other_builds() {
         ("lint", 7, true),    // the backfill takes the last slot
         ("lint", 0, false),   // the waiter is still first in line
     ] {
-        let host = super::admission::Host::new((12 + busy) << 30, 32, true);
+        let mut host = super::admission::Host::new((12 + busy) << 30, 32, true);
+        let _clock = host.script_clock();
         let peer = host.build().client(|| {});
         let mut held = peer.take(8 << 30, false);
         let mut steps = ["a", "b", "c", "d", "e", "f", "g"]

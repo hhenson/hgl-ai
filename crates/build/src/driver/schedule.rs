@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use hgl_ai_proto::build::{BuildStatus, HOST_OOM, StepStatus, StepSummary, Summary};
 use hgl_ai_proto::utc_now_stamp;
@@ -25,20 +25,11 @@ struct Slot<'a> {
     deps: Vec<usize>,
     summary: Option<StepSummary>,
     prepared: Option<(StepSpec, StepSummary)>,
-    waiting: Option<Instant>,
-    waited: Option<Duration>,
 }
 
 impl<'a> Slot<'a> {
     fn group(&self) -> &'a str {
         self.step.cargo_group.as_deref().unwrap_or("default")
-    }
-
-    fn end_wait(&mut self) -> Option<u64> {
-        if let Some(start) = self.waiting.take() {
-            *self.waited.get_or_insert(Duration::ZERO) += start.elapsed();
-        }
-        self.waited.map(|d| d.as_millis() as u64)
     }
 }
 
@@ -76,8 +67,6 @@ impl<'a> Schedule<'a> {
                     deps,
                     summary: None,
                     prepared: None,
-                    waiting: None,
-                    waited: None,
                 }
             })
             .collect();
@@ -177,7 +166,6 @@ impl<'a> Schedule<'a> {
                 },
             }
         }
-        st.admission_wait_ms = self.slots[index].end_wait();
         self.slots[index].summary = Some(st);
         false
     }
@@ -186,7 +174,7 @@ impl<'a> Schedule<'a> {
         let slot = &mut self.slots[index];
         let (mut spec, mut st) = slot.prepared.take().expect("prepared step");
         if let Some(permit) = &permit {
-            st.admission_wait_ms = slot.end_wait();
+            st.admission_wait_ms = Some(permit.waited.as_millis() as u64);
             let cmake = super::capacity::bound_jobs(permit.jobs, &mut spec.env);
             st.jobs = Some(permit.jobs);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
@@ -205,18 +193,9 @@ impl<'a> Schedule<'a> {
     // A request can outlive its eligibility when a sibling backfills.
     // Keeping it in the pool would block every later build as soon as it
     // fits (or ages out), even though choose cannot dispatch it.
-    fn withdraw_blocked(&mut self, client: &Client, index: usize, full: bool) {
+    fn withdraw_blocked(&self, client: &Client, index: usize, full: bool) {
         let group = self.slots[index].group();
-        let mut withdrawn = false;
-        for slot in &mut self.slots {
-            if slot.waiting.is_some() && (full || slot.group() == group) {
-                slot.end_wait();
-                withdrawn = true;
-            }
-        }
-        if withdrawn {
-            client.withdraw(|i| self.slots[i].waiting.is_none());
-        }
+        client.withdraw(|i| full || self.slots[i].group() == group);
     }
 
     fn choose(
@@ -228,7 +207,7 @@ impl<'a> Schedule<'a> {
         running: usize,
         width: usize,
     ) -> Result<Dispatch, Idle> {
-        if self.unreachable || running == width {
+        if self.unreachable || running >= width {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
         let active = self.slots.iter().filter(|s| {
@@ -291,12 +270,17 @@ impl<'a> Schedule<'a> {
                 continue;
             }
             if !self.prepare(i, ctx, external, child) {
+                if let Some((_, client)) = admission
+                    && self.slots[i].prepared.is_some()
+                    && let Some(st) = self.slots[i].summary.as_mut()
+                {
+                    st.admission_wait_ms = client.end_wait(i);
+                }
                 return Err(Idle::Retry);
             }
             let Some((_, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            self.slots[i].waiting.get_or_insert_with(Instant::now);
             match client.admit_ready(i, &ctx.recipe.repo, step, starting, &ready) {
                 Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
                 Ok(None) => blocked = true,
@@ -308,7 +292,7 @@ impl<'a> Schedule<'a> {
                 }
                 Err(HostError::Failed(reason)) => {
                     let (_, mut st) = self.slots[i].prepared.take().unwrap();
-                    st.admission_wait_ms = self.slots[i].end_wait();
+                    st.admission_wait_ms = client.end_wait(i);
                     st.log = None;
                     st.status = StepStatus::NotRun;
                     st.reason = Some(reason);
@@ -452,6 +436,9 @@ pub(super) fn run(
         let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
         let mut running = 0;
         loop {
+            if let Some((_, client)) = admission {
+                client.check_width(running, width);
+            }
             let (work, event) = match rx.try_recv() {
                 Ok(event) => (None, event),
                 Err(_) => match state.choose(ctx, external, child, admission, running, width) {
@@ -463,10 +450,11 @@ pub(super) fn run(
                     Err(Idle::Wait) if shared => match rx.recv_timeout(LEDGER_POLL) {
                         Ok(event) => (None, event),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if running > 0
-                                && let Some((policy, _)) = admission
-                            {
-                                policy.host.refresh_capacity();
+                            if let Some((policy, _)) = admission {
+                                policy.host.retry_waiter();
+                                if running > 0 {
+                                    policy.host.refresh_capacity();
+                                }
                             }
                             (None, None)
                         }

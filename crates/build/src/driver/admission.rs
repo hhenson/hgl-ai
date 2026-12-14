@@ -35,6 +35,8 @@ struct State {
     running: BTreeMap<u64, Running>,
     // Each ready step keeps its place across backfills, even within one build.
     queue: VecDeque<Waiting>,
+    // Time already spent eligible, saved across group and width changes.
+    paused: BTreeMap<(u64, usize), Duration>,
     waiter_dirty: bool,
     peaks: Peaks,
     wakes: BTreeMap<u64, Wake>,
@@ -43,6 +45,18 @@ struct State {
 impl State {
     fn head(&self) -> Option<Duration> {
         self.queue.front().map(|w| w.since)
+    }
+
+    // FIFO order still breaks ties across pools. A later waiter returning
+    // with accrued time can have an earlier deadline than the front.
+    fn protection(&self) -> Option<(Duration, Duration)> {
+        let first = self.head()?;
+        let oldest = self
+            .queue
+            .iter()
+            .map(|w| w.since.saturating_sub(w.prior))
+            .min()?;
+        Some((first, oldest))
     }
 
     fn notify(&mut self) {
@@ -56,6 +70,13 @@ struct Waiting {
     key: (u64, usize),
     minimum: u64,
     since: Duration,
+    prior: Duration,
+}
+
+impl Waiting {
+    fn elapsed(&self, now: Duration) -> Duration {
+        self.prior.saturating_add(now.saturating_sub(self.since))
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -102,6 +123,8 @@ pub(crate) struct Host {
     sdk_jobs: usize,
     margin: u32,
     backfill: Duration,
+    #[cfg(test)]
+    clock: Option<Arc<std::sync::atomic::AtomicU64>>,
     rss: fn(&str) -> Option<u64>,
     state: Mutex<State>,
     /// What this pool holds beside the lane's other builder processes on the host.
@@ -242,6 +265,8 @@ impl Host {
             sdk_jobs: 4,
             margin: 10,
             backfill: Duration::from_secs(120),
+            #[cfg(test)]
+            clock: None,
             rss: hgl_ai_cap::container::step_rss,
             allows_slices,
             state: Mutex::default(),
@@ -350,20 +375,56 @@ impl Host {
         Ok(())
     }
 
-    fn remove_waiters(&self, state: &mut State, remove: impl Fn((u64, usize)) -> bool) {
-        let before = state.head();
-        let len = state.queue.len();
-        state.queue.retain(|w| !remove(w.key));
-        if state.head() != before
+    fn now(&self, clock: impl FnOnce() -> Duration) -> Duration {
+        #[cfg(test)]
+        if let Some(seconds) = &self.clock {
+            return Duration::from_secs(seconds.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        clock()
+    }
+
+    #[cfg(test)]
+    pub(super) fn script_clock(self: &mut Arc<Self>) -> impl Fn(u64) + use<> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let seconds = Arc::new(AtomicU64::new(0));
+        Arc::get_mut(self).unwrap().clock = Some(seconds.clone());
+        move |at| seconds.store(at, Ordering::SeqCst)
+    }
+
+    fn publish_dirty_waiter(&self, state: &mut State) {
+        if state.waiter_dirty
             && let Some(l) = &self.ledger
-        {
-            state.waiter_dirty = true;
-            if let Err(e) = l
+            && let Err(e) = l
                 .gate()
                 .and_then(|_gate| l.publish_waiter(state, self.backfill))
-            {
-                tracing::warn!("step queue update: {e}");
+        {
+            tracing::warn!("step queue update: {e}");
+        }
+    }
+
+    // The outgoing heartbeat stops before its last worker drains.
+    pub(super) fn retry_waiter(&self) {
+        self.publish_dirty_waiter(&mut self.state.lock().unwrap());
+    }
+
+    fn remove_waiters(&self, state: &mut State, remove: impl Fn((u64, usize)) -> bool) {
+        if state.queue.is_empty() {
+            return;
+        }
+        let before = state.protection();
+        let len = state.queue.len();
+        let now = self.now(monotonic);
+        state.queue.retain(|w| {
+            if remove(w.key) {
+                state.paused.insert(w.key, w.elapsed(now));
+                false
+            } else {
+                true
             }
+        });
+        if self.ledger.is_some() && state.protection() != before {
+            state.waiter_dirty = true;
+            self.publish_dirty_waiter(state);
         }
         // Any earlier fundable waiter can block backfill, even when the
         // oldest timestamp published to peers stays the same.
@@ -479,6 +540,21 @@ pub(super) struct Client {
 }
 
 impl Client {
+    /// A switch to serial execution can leave workers above the new
+    /// width. Even the first serial request must pause until they drain.
+    pub(super) fn check_width(&self, running: usize, width: usize) {
+        if width == 1 && running > 0 {
+            self.withdraw(|_| true);
+        }
+    }
+
+    pub(super) fn end_wait(&self, index: usize) -> Option<u64> {
+        let mut state = self.host.state.lock().unwrap();
+        let key = (self.id, index);
+        self.host.remove_waiters(&mut state, |k| k == key);
+        state.paused.remove(&key).map(|d| d.as_millis() as u64)
+    }
+
     /// A sibling just occupied a Cargo group or the last worker slot.
     /// Withdraw only this build's ineligible requests, including from the
     /// handover ledger. Continuously ready steps keep their queue age.
@@ -600,12 +676,13 @@ impl Client {
         queue: bool,
         size: impl FnOnce(Capacity) -> (usize, u64),
     ) -> Option<Permit> {
+        let clock = || self.host.now(&clock);
         let requested = clock();
         let key = (self.id, index);
-        let before = state.head();
+        let before = state.protection();
         let ledger = self.host.ledger.as_ref();
         let gate = ledger.map(Ledger::gate).transpose();
-        let permit = match &gate {
+        let mut permit = match &gate {
             Ok(_) => self
                 .reserve(state, key, minimum, clock(), size)
                 .unwrap_or_else(|e| {
@@ -617,7 +694,23 @@ impl Client {
                 None
             }
         };
-        if permit.is_none() {
+        if let Some(grant) = &mut permit {
+            let now = clock();
+            grant.waited = if let Some(pos) = state.queue.iter().position(|w| w.key == key) {
+                let waiter = state.queue.remove(pos).unwrap();
+                state.notify();
+                waiter.elapsed(now)
+            } else {
+                state
+                    .paused
+                    .remove(&key)
+                    .unwrap_or_default()
+                    .saturating_add(now.saturating_sub(requested))
+            };
+            if !state.queue.iter().any(|w| w.key.0 == self.id) {
+                state.wakes.remove(&self.id);
+            }
+        } else {
             #[cfg(feature = "integration-tests")]
             self.host.blocked.notify_one();
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
@@ -627,22 +720,15 @@ impl Client {
                     key,
                     minimum,
                     since: requested,
+                    prior: state.paused.remove(&key).unwrap_or_default(),
                 });
                 #[cfg(test)]
                 self.host.queued.notify_all();
             }
             state.wakes.insert(self.id, self.wake.clone());
-        } else {
-            if let Some(pos) = state.queue.iter().position(|w| w.key == key) {
-                state.queue.remove(pos);
-                state.notify();
-            }
-            if !state.queue.iter().any(|w| w.key.0 == self.id) {
-                state.wakes.remove(&self.id);
-            }
         }
         if let Some(l) = ledger {
-            state.waiter_dirty |= state.head() != before;
+            state.waiter_dirty |= state.protection() != before;
             if gate.is_ok()
                 && let Err(e) = l.publish_waiter(state, self.host.backfill)
             {
@@ -670,9 +756,11 @@ impl Client {
         let since = state.queue.iter().find(|w| w.key == key).map(|w| w.since);
         let free = self.host.free(state, since, now)?;
         if minimum > free.bytes
-            || state.queue.iter().take_while(|w| w.key != key).any(|w| {
-                w.minimum <= free.bytes || now.saturating_sub(w.since) >= self.host.backfill
-            })
+            || state
+                .queue
+                .iter()
+                .take_while(|w| w.key != key)
+                .any(|w| w.minimum <= free.bytes || w.elapsed(now) >= self.host.backfill)
         {
             return Ok(None);
         }
@@ -702,6 +790,7 @@ impl Client {
             return Err(e);
         }
         Ok(Some(Permit {
+            waited: Duration::ZERO,
             host: self.host.clone(),
             id,
             jobs,
@@ -804,10 +893,12 @@ impl Drop for Client {
         let mut state = self.host.state.lock().unwrap();
         state.wakes.remove(&self.id);
         self.host.remove_waiters(&mut state, |k| k.0 == self.id);
+        state.paused.retain(|(id, _), _| *id != self.id);
     }
 }
 
 pub(crate) struct Permit {
+    pub(super) waited: Duration,
     host: Arc<Host>,
     id: u64,
     pub jobs: usize,
@@ -958,10 +1049,10 @@ impl Ledger {
             return Ok(());
         }
         let path = waiter(&self.path);
-        if let Some(start) = state.head() {
+        if let Some((start, oldest)) = state.protection() {
             std::fs::write(
                 path,
-                serde_json::to_vec(&(start, start.saturating_add(bound)))?,
+                serde_json::to_vec(&(start, oldest.saturating_add(bound)))?,
             )?;
         } else if let Err(e) = std::fs::remove_file(path)
             && e.kind() != std::io::ErrorKind::NotFound
@@ -1504,6 +1595,103 @@ mod tests {
         assert!(ask(&new, 41, 122).is_none());
         drop(busy);
         assert!(ask(&new, 41, 123).is_some());
+    }
+
+    #[test]
+    fn two_backfills_pause_the_same_deadline_locally_and_across_handover() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = shared_pool(dir.path());
+        let mut incoming = shared_pool(dir.path());
+        let time = host.script_clock();
+        let peer_time = incoming.script_clock();
+        let large = host.build().client(|| {});
+        let other = host.build().client(|| {});
+        let peer = incoming.build().client(|| {});
+        let busy = other.take(60, false).unwrap();
+        // Two separate eligible intervals of 50 and 60 seconds.
+        for (start, end) in [(0, 50), (500, 560)] {
+            time(start);
+            assert!(large.take(70, true).is_none());
+            time(end);
+            let sibling = large.take(5, true).unwrap();
+            large.withdraw(|_| true);
+            time(end + 300);
+            assert!(other.take(10, false).is_some());
+            drop(sibling);
+        }
+        // A fresh, unfundable head precedes the resumed request. Its
+        // later deadline must not hide the returning step from peers.
+        time(900);
+        assert!(other.take(80, true).is_none());
+        time(901);
+        assert!(large.take(70, true).is_none());
+        for (at, allowed) in [(910, true), (911, false)] {
+            time(at);
+            peer_time(at);
+            assert_eq!(other.take(10, false).is_some(), allowed);
+            assert_eq!(peer.take(10, false).is_some(), allowed);
+        }
+        drop(busy);
+        assert!(large.take(70, true).is_none());
+        drop(other.take(80, true).unwrap());
+        assert_eq!(
+            large.take(70, true).unwrap().waited,
+            Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn serial_width_pauses_waits_while_existing_workers_drain() {
+        let mut host = Host::new(100, 16, true);
+        let time = host.script_clock();
+        let build = host.build().client(|| {});
+        let first = build.take(40, false).unwrap();
+        let second = build.take(50, false).unwrap();
+        assert!(build.take(70, true).is_none());
+        assert!(build.take(60, true).is_none());
+        time(12);
+        build.check_width(2, 8);
+        time(20);
+        build.check_width(2, 1);
+        time(300);
+        drop(first);
+        build.check_width(1, 1);
+        assert!(host.build().client(|| {}).take(5, false).is_some());
+        time(500);
+        drop(second);
+        let next = build.take(70, true).unwrap();
+        assert_eq!(next.waited, Duration::from_secs(20));
+        time(600);
+        drop(next);
+        assert_eq!(
+            build.take(60, true).unwrap().waited,
+            Duration::from_secs(20)
+        );
+    }
+
+    #[test]
+    fn ledger_wake_retries_a_failed_withdrawal_without_the_outgoing_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut outgoing = shared_pool(dir.path());
+        let mut incoming = shared_pool(dir.path());
+        let time = outgoing.script_clock();
+        let peer_time = incoming.script_clock();
+        let old = outgoing.build().client(|| {});
+        let peer = incoming.build().client(|| {});
+        let _busy = old.take(60, false).unwrap();
+        assert!(old.take(70, true).is_none());
+        time(10);
+        let gate = dir.path().join(LEDGER_GATE);
+        std::fs::remove_file(&gate).unwrap();
+        std::fs::create_dir(&gate).unwrap();
+        old.withdraw(|_| true);
+        outgoing.retry_waiter();
+        std::fs::remove_dir(&gate).unwrap();
+        peer_time(130);
+        assert!(peer.take(10, false).is_none());
+        outgoing.retry_waiter();
+        assert!(peer.take(10, false).is_some());
+        assert!(peer.take(41, false).is_none());
     }
 
     #[test]

@@ -653,7 +653,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Smaller requests may pass a blocked step until it has waited
     `step_backfill_seconds` (default 120). If a sibling takes its Cargo
     group or the build's last worker slot, the step leaves the pool queue.
-    It rejoins at the tail when eligible again. Other ready steps keep
+    It rejoins at the tail when eligible again, retaining time already
+    spent waiting toward the backfill bound. Other ready steps keep
     their positions and deadlines.
     A minimum charge above the pool maximum yields `not-run`.
     Launched steps report `start_offset_ms` from build start. For Windows
@@ -682,8 +683,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Matching `.usage.pool.<pid>.<n>` files let peers credit resident memory
     and count assigned jobs. Missing or inconsistent details give no credit.
     A pool worker updates these details after launch so registration cannot
-    delay supervision. Each pool publishes its oldest wait and backfill deadline in `.wait.pool.<pid>.<n>`
-    on the same host monotonic clock, so handover preserves the age bound.
+    delay supervision. Each pool publishes its queue head and the earliest
+    backfill deadline in `.wait.pool.<pid>.<n>` on the host monotonic clock.
+    While outgoing steps drain, the ledger wake retries failed queue updates.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
     parse error, or a held file with no byte count, admits no step until it clears. A
