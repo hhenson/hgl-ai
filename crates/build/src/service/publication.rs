@@ -14,17 +14,6 @@ pub(super) async fn complete(
     forget: impl FnOnce(),
     snapshot: crate::worktree::ConsumedSnapshot,
 ) {
-    let settlement = match &out {
-        JobOutcome::Publish(s) => budget.run(finish(bus, lane, job, s, cancel, d.seq)).await,
-        JobOutcome::Recover => {
-            budget
-                .run(Box::pin(receipts::recover(bus, lane, job, d.seq)))
-                .await
-        }
-        JobOutcome::Done => Some(Settlement::Ack),
-        JobOutcome::Retry => None,
-    }
-    .unwrap_or(Settlement::Retry);
     let publisher = Hub {
         bus,
         lane,
@@ -32,20 +21,23 @@ pub(super) async fn complete(
         seq: d.seq,
         cancel,
     };
-    let settlement = retire(&publisher, budget, settlement).await;
-    if let Settlement::Lost(why) = &settlement {
-        budget
-            .run(receipts::record_loss(bus, lane, job, d, why))
-            .await;
-    }
-    let terminal = !matches!(settlement, Settlement::Retry);
-    keep.abort();
     let bounded = Duration::from_secs(10);
-    let confirmed = settle(
-        terminal,
+    let confirmed = deliver(
+        &publisher,
+        &out,
+        budget,
+        cancel,
+        async |settlement| {
+            if let Settlement::Lost(why) = settlement {
+                budget
+                    .run(receipts::record_loss(bus, lane, job, d, why))
+                    .await;
+            }
+            keep.abort();
+        },
         forget,
-        || async {
-            if matches!(settlement, Settlement::Lost(_)) {
+        |lost| async move {
+            if lost {
                 hub_settle(budget, bounded, d.term()).await
             } else {
                 hub_settle(budget, bounded, d.ack()).await
@@ -59,6 +51,41 @@ pub(super) async fn complete(
     } else if matches!(out, JobOutcome::Publish(_) | JobOutcome::Recover) {
         publication_ended(lane, job, d.seq, true);
     }
+}
+
+/// Choose the publication and broker actions together. A delivery cannot
+/// leave the inbox before its durable work has settled.
+#[allow(clippy::too_many_arguments)]
+async fn deliver<A, N>(
+    publisher: &impl Publisher,
+    out: &JobOutcome,
+    budget: &StopBudget,
+    cancel: &Cancel,
+    before_settle: impl AsyncFnOnce(&Settlement),
+    forget: impl FnOnce(),
+    ack: impl FnOnce(bool) -> A,
+    nak: impl FnOnce() -> N,
+) -> bool
+where
+    A: std::future::Future<Output = bool>,
+    N: std::future::Future<Output = bool>,
+{
+    let settlement = match out {
+        JobOutcome::Publish(s) => budget.run(publish(publisher, s, cancel)).await,
+        JobOutcome::Recover => budget.run(Box::pin(receipts::recover(publisher))).await,
+        JobOutcome::Done => Some(Settlement::Ack),
+        JobOutcome::Retry => None,
+    }
+    .unwrap_or(Settlement::Retry);
+    let settlement = retire(publisher, budget, settlement).await;
+    before_settle(&settlement).await;
+    settle(
+        !matches!(settlement, Settlement::Retry),
+        forget,
+        || ack(matches!(settlement, Settlement::Lost(_))),
+        nak,
+    )
+    .await
 }
 
 async fn retire(
@@ -126,29 +153,87 @@ pub(super) async fn hub_settle(
 
 /// The durable boundaries of a single delivery. A fresh publisher may repeat
 /// any of these operations after losing a reply.
-trait Publisher {
+pub(super) trait Publisher {
     fn job(&self) -> &BuildJob;
+    fn sequence(&self) -> u64;
+    fn save(&self, s: &Summary) -> (bool, Option<String>);
+    fn can_sleep(&self) -> bool;
+    async fn completion(&self) -> Result<Option<Summary>, store::StoreError>;
+    async fn backup(&self) -> Result<Option<Summary>, store::StoreError>;
+    async fn retained(&self, to: &Seat) -> Result<Option<Summary>, store::StoreError>;
     async fn stage(&self, s: &Summary) -> Result<(), store::StoreError>;
     async fn awake(&self) -> bool;
     async fn seal(&self, s: &Summary, saved: bool) -> Result<Option<Summary>, store::StoreError>;
     async fn conclude(&self, key: &str, s: &Summary) -> Result<(), store::StoreError>;
     async fn verdict(&self, s: &Summary) -> Result<bool, store::StoreError>;
     async fn run(&self, s: &Summary) -> Result<bool, store::StoreError>;
-    async fn send(&self, seat: &Seat, s: &Summary) -> Result<bool, store::StoreError>;
+    async fn send(&self, seat: &Seat, s: &Summary, relay: bool) -> Result<bool, store::StoreError>;
     async fn retire(&self) -> Result<(), store::StoreError>;
 }
 
-struct Hub<'a> {
-    bus: &'a Bus,
-    lane: &'a Lane,
-    job: &'a BuildJob,
-    seq: u64,
-    cancel: &'a Cancel,
+pub(super) struct Hub<'a> {
+    pub(super) bus: &'a Bus,
+    pub(super) lane: &'a Lane,
+    pub(super) job: &'a BuildJob,
+    pub(super) seq: u64,
+    pub(super) cancel: &'a Cancel,
+}
+
+/// Decide whether a validated delivery can resume without executing. A
+/// backup may precede the seal if the builder lost its wake lease.
+pub(super) async fn resume(
+    publisher: &impl Publisher,
+    run: Option<&Summary>,
+    revision: u64,
+    replay: bool,
+) -> Option<JobOutcome> {
+    if run.is_some_and(|s| s.status.is_final()) || (replay && run.is_none() && revision != 0) {
+        return Some(JobOutcome::Recover);
+    }
+    let publishing = replay || run.is_some_and(store::finishing);
+    match saved_result(publisher, publishing).await {
+        Ok(Some(saved)) => Some(JobOutcome::Publish(Box::new(saved))),
+        Ok(None) if !publishing => None,
+        _ => Some(JobOutcome::Retry),
+    }
+}
+
+/// A committed completion takes precedence over a provisional backup.
+pub(super) async fn saved_result(
+    publisher: &impl Publisher,
+    check_backup: bool,
+) -> Result<Option<Summary>, store::StoreError> {
+    match publisher.completion().await? {
+        None if check_backup => publisher.backup().await,
+        saved => Ok(saved),
+    }
 }
 
 impl Publisher for Hub<'_> {
     fn job(&self) -> &BuildJob {
         self.job
+    }
+    fn sequence(&self) -> u64 {
+        self.seq
+    }
+    fn save(&self, s: &Summary) -> (bool, Option<String>) {
+        save_local(self.lane, self.job, s, self.seq)
+    }
+    fn can_sleep(&self) -> bool {
+        self.lane.sleep_grace.is_some()
+    }
+    async fn completion(&self) -> Result<Option<Summary>, store::StoreError> {
+        Ok(
+            store::completion_result(self.bus, &self.lane.label, self.job, self.seq)
+                .await?
+                .map(|(s, _)| s),
+        )
+    }
+    async fn backup(&self) -> Result<Option<Summary>, store::StoreError> {
+        store::saved_candidate(self.bus, &self.lane.label, self.job, self.seq).await
+    }
+    async fn retained(&self, to: &Seat) -> Result<Option<Summary>, store::StoreError> {
+        receipts::retained(self.bus, self.lane, self.job, self.seq, to).await
     }
     async fn stage(&self, s: &Summary) -> Result<(), store::StoreError> {
         store::stage_candidate(self.bus, self.job, self.seq, s).await
@@ -182,11 +267,26 @@ impl Publisher for Hub<'_> {
     async fn run(&self, s: &Summary) -> Result<bool, store::StoreError> {
         store::run_put_claimed(self.bus, s, self.job, self.seq).await
     }
-    async fn send(&self, seat: &Seat, s: &Summary) -> Result<bool, store::StoreError> {
+    async fn send(&self, seat: &Seat, s: &Summary, relay: bool) -> Result<bool, store::StoreError> {
         if !crate::request::owns_delivery(self.bus, self.job, &self.lane.label, self.seq).await? {
             return Ok(false);
         }
-        store::publish_job_receipt(self.bus, &self.lane.inbox, seat, s, self.job, self.seq).await?;
+        // Protected jobs always use the builder subject, which emits no
+        // verdict event. Ordinary relays must suppress that event.
+        if relay && !self.job.is_full_suite() {
+            store::relay_receipt(
+                self.bus,
+                &self.lane.inbox,
+                seat,
+                s,
+                self.job.issue,
+                self.seq,
+            )
+            .await?;
+        } else {
+            store::publish_job_receipt(self.bus, &self.lane.inbox, seat, s, self.job, self.seq)
+                .await?;
+        }
         Ok(true)
     }
     async fn retire(&self) -> Result<(), store::StoreError> {
@@ -194,17 +294,7 @@ impl Publisher for Hub<'_> {
     }
 }
 
-/// Keep the summary (log directory first, then a gate build's verdict, then the hub) and
-/// send the receipts. A local save failure alone must not discard the in-memory
-/// result. After the first receipt the hub also has a copy for recovery.
-pub(super) async fn finish(
-    bus: &Bus,
-    lane: &Lane,
-    job: &BuildJob,
-    s: &Summary,
-    cancel: &Cancel,
-    seq: u64,
-) -> Settlement {
+fn save_local(lane: &Lane, job: &BuildJob, s: &Summary, seq: u64) -> (bool, Option<String>) {
     let dir = lane.logs.join(&job.id);
     // A queued refusal or a concurrent prune can leave no log directory.
     // Never recreate one with just a summary and no binding to the request.
@@ -224,32 +314,37 @@ pub(super) async fn finish(
         }
     }
     let admission = crate::admit::bound_lead(&dir, s);
-    let publisher = Hub {
-        bus,
-        lane,
-        job,
-        seq,
-        cancel,
-    };
+    (saved, admission)
+}
+
+#[cfg(feature = "integration-tests")]
+pub(super) async fn finish(
+    bus: &Bus,
+    lane: &Lane,
+    job: &BuildJob,
+    s: &Summary,
+    cancel: &Cancel,
+    seq: u64,
+) -> Settlement {
     publish(
-        &publisher,
+        &Hub {
+            bus,
+            lane,
+            job,
+            seq,
+            cancel,
+        },
         s,
-        admission.as_deref(),
-        saved,
-        lane.sleep_grace.is_some(),
         cancel,
     )
     .await
 }
 
-async fn publish(
-    publisher: &impl Publisher,
-    s: &Summary,
-    admission: Option<&str>,
-    mut saved: bool,
-    can_sleep: bool,
-    cancel: &Cancel,
-) -> Settlement {
+/// A local save failure alone must not discard the in-memory result.
+async fn publish(publisher: &impl Publisher, s: &Summary, cancel: &Cancel) -> Settlement {
+    let (mut saved, admission) = publisher.save(s);
+    let admission = admission.as_deref();
+    let can_sleep = publisher.can_sleep();
     let job = publisher.job();
     // The cancellation/recovery CAS already stored the full run. Preserve its steps
     // and timestamps when acknowledging a subsequent delivery.
@@ -352,7 +447,7 @@ async fn publish(
             // refusal applies only to its recipient; finish the other sends.
             let mut left = Vec::new();
             for seat in to {
-                match publisher.send(seat, s).await {
+                match publisher.send(seat, s, false).await {
                     Ok(false) => return Settlement::Ack,
                     Ok(true) => {}
                     Err(e) if transient(&e) => {

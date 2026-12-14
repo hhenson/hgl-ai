@@ -549,6 +549,32 @@ async fn restart_after_failed_save(pending: bool) {
         .await
         .unwrap();
 
+    // Reuse this restart to exercise the adjacent interruption too. Either
+    // the wake check has yet to seal the backup, or the run committed but
+    // neither receipt has been sent.
+    let mut adjacent = step_job(&r, "20261213-061500-fedcba", "quick");
+    adjacent.notify = Some(notify.clone());
+    r.send(&adjacent).await;
+    let other = take_as_former(&r, &adjacent.id).await;
+    let mut result = hgl_ai_build::request::queued(&adjacent, &r.lane.record());
+    result.status = BuildStatus::Running;
+    store::run_put(&r.bus, &result).await.unwrap();
+    result.status = BuildStatus::Fail;
+    result.reason = Some("original failure".into());
+    store::stage_candidate(&r.bus, &adjacent, other.seq, &result)
+        .await
+        .unwrap();
+    if !pending {
+        store::begin_publication(&r.bus, &adjacent, other.seq, &result, true)
+            .await
+            .unwrap();
+        assert!(
+            store::run_put_claimed(&r.bus, &result, &adjacent, other.seq)
+                .await
+                .unwrap()
+        );
+    }
+
     // Direct re-invocation with newer timestamps/duration recovers the existing completion.
     let mut newer = saved.clone();
     newer.ended_at = Some("20261213T060099Z".into());
@@ -556,15 +582,34 @@ async fn restart_after_failed_save(pending: bool) {
     // Exercise redelivery through a restarted builder lane.
     r.send(&younger).await;
     d.nak(Duration::ZERO).await.unwrap();
+    other.nak(Duration::ZERO).await.unwrap();
     let (stop, svc) = r.second();
     r.stop = stop;
     r.svc = Some(svc);
 
     assert_eq!(r.receipt(&job.id).await, saved);
+    assert_eq!(r.receipt(&adjacent.id).await, result);
     assert_eq!(r.receipt(&younger.id).await.status, BuildStatus::Pass);
     r.halt().await;
 
-    // Only `younger` ran; `job` recovered its saved hub completion without re-executing.
+    // Only the younger job ran. Both interrupted deliveries recovered.
+    assert_eq!(
+        store::run_get(&r.bus, &adjacent.id).await.unwrap(),
+        Some(result.clone())
+    );
+    let pending_key = format!("completion.pending.{}", other.seq);
+    assert!(r.bus.build_get(&pending_key).await.unwrap().is_none());
+    let msg_id = store::ReceiptGeneration::Delivery(other.seq).message_id(&notify);
+    let sent = r
+        .bus
+        .retained_note(Some(&notify), other.seq, &msg_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store::parse_receipt(&sent.note, &adjacent.id).unwrap(),
+        result
+    );
     assert_eq!(marks(&r), [format!("quick {}", younger.id)]);
     assert!(!dir.join(store::SUMMARY_FILE).exists());
     assert_eq!(r.inbox_counts().await.0, 0);

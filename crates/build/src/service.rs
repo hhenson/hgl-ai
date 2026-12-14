@@ -1582,6 +1582,13 @@ async fn run_job(
     };
     match store::run_revision(bus, &job.id).await {
         Ok(entry) => {
+            let publisher = publication::Hub {
+                bus,
+                lane,
+                job,
+                seq,
+                cancel,
+            };
             if let Some((previous, seen)) = &entry {
                 if *seen != revision {
                     return JobOutcome::Retry;
@@ -1607,8 +1614,10 @@ async fn run_job(
                 }
                 if let Some(reason) = store::recorded_refusal(previous) {
                     if orphan::is_orphan_stop(previous) {
-                        match store::completion_result(bus, &lane.label, job, seq).await {
-                            Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
+                        // Startup may have marked an unsealed run orphaned
+                        // before redelivery could publish its saved result.
+                        match publication::saved_result(&publisher, true).await {
+                            Ok(Some(saved)) => return JobOutcome::Publish(Box::new(saved)),
                             Ok(None) => {}
                             Err(_) => return JobOutcome::Retry,
                         }
@@ -1633,28 +1642,12 @@ async fn run_job(
                     };
                     return JobOutcome::Publish(Box::new(driver::cancelled(own, reason)));
                 }
-                if previous.status.is_final() {
-                    return JobOutcome::Recover;
-                }
             }
-            // A trimmed result still owes exactly the same recipients.
-            if replay && entry.is_none() && revision != 0 {
-                return JobOutcome::Recover;
-            }
-            match store::completion_result(bus, &lane.label, job, seq).await {
-                Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
-                Ok(None) => {}
-                Err(_) => return JobOutcome::Retry,
-            }
-            if entry.as_ref().is_some_and(|(s, _)| store::finishing(s)) {
-                return match store::saved_candidate(bus, &lane.label, job, seq).await {
-                    Ok(Some(saved)) => JobOutcome::Publish(Box::new(saved)),
-                    _ => JobOutcome::Retry,
-                };
-            }
-            if replay {
-                // A non-final run needs normal admission before execution.
-                return JobOutcome::Retry;
+            if let Some(out) =
+                publication::resume(&publisher, entry.as_ref().map(|(s, _)| s), revision, replay)
+                    .await
+            {
+                return out;
             }
             // Under the stop budget: a claim a cancellation catches waiting on the hub
             // gives up with the rest of the job's writes.
@@ -2925,6 +2918,15 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
     match store::run_revision(bus, &job.id).await {
         Ok(Some((s, rev))) => {
             if s.status.is_final() || store::finishing(&s) || store::cancelling(&s) {
+                return Some(true);
+            }
+            // Staging precedes the wake check and the publication seal.
+            if s.status == BuildStatus::Running
+                && store::saved_candidate(bus, &lane.label, job, d.seq)
+                    .await
+                    .ok()?
+                    .is_some()
+            {
                 return Some(true);
             }
             // A restart interrupted the gate check or rollback. Restore

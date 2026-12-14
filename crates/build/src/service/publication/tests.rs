@@ -1,5 +1,5 @@
-//! Drop the publisher after the selected write, before its reply. Only the
-//! fake hub and the delivery survive. Resume with fresh publication state.
+//! Interrupt after a committed write but before its reply. Restart with
+//! only the fake hub, broker state and the frozen delivery.
 use super::*;
 use crate::admit::{
     self, Hub as _, Outcome,
@@ -10,12 +10,22 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use store::StoreError;
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Records {
+    pending: bool,
+    run: Summary,
+    backup: Option<Summary>,
+    verdict: Option<Summary>,
+    completion: Option<Summary>,
+    receipts: BTreeMap<String, Summary>,
+}
+
 struct DeliveryStore {
     job: BuildJob,
     hub: Fake,
     key: Option<String>,
+    records: RefCell<Records>,
     writes: RefCell<Vec<&'static str>>,
-    receipts: RefCell<BTreeMap<String, Summary>>,
     interrupt: Option<&'static str>,
 }
 
@@ -27,25 +37,70 @@ impl DeliveryStore {
         }
     }
 
-    async fn attempt(&self, result: &Summary) -> bool {
+    async fn attempt(&self, out: JobOutcome) -> bool {
         let cancel = Cancel::default();
-        let budget = StopBudget::new(&cancel);
-        let status = publish(self, result, self.key.as_deref(), false, true, &cancel).await;
-        let status = retire(self, &budget, status).await;
-        assert!(matches!(status, Settlement::Ack));
-        settle(
-            true,
+        deliver(
+            self,
+            &out,
+            &StopBudget::new(&cancel),
+            &cancel,
+            async |_| {},
             || self.writes.borrow_mut().push("forget"),
-            || async {
+            |lost| async move {
+                assert!(!lost, "terminated a recoverable delivery");
                 if self.interrupt == Some("forget") {
                     std::future::pending::<()>().await;
                 }
+                assert!(std::mem::take(&mut self.records.borrow_mut().pending));
                 self.written("ack").await;
                 true
             },
-            || async { unreachable!() },
+            || async { panic!("unexpected NAK") },
         )
         .await
+    }
+
+    fn message_id(&self, to: &Seat) -> String {
+        store::ReceiptGeneration::Delivery(self.sequence()).message_id(to)
+    }
+
+    fn check(&self, expected: &Summary, committed: &[&str]) {
+        let r = self.records.borrow();
+        assert_eq!(r.pending, !committed.contains(&"ack"));
+        assert_eq!(
+            r.backup.as_ref(),
+            (!committed.contains(&"retire")).then_some(expected)
+        );
+        assert_eq!(
+            r.completion.as_ref(),
+            committed.contains(&"completion").then_some(expected)
+        );
+        assert_eq!(
+            r.verdict.as_ref(),
+            committed.contains(&"verdict").then_some(expected)
+        );
+        if let Some(key) = &self.key {
+            assert_eq!(
+                self.hub.record(key).unwrap().ended.as_deref(),
+                committed.contains(&"admission").then_some(expected)
+            );
+        }
+        if committed.contains(&"run") {
+            assert_eq!(&r.run, expected);
+        } else {
+            assert_eq!(r.run.status, BuildStatus::Running);
+            assert_eq!(store::finishing(&r.run), committed.contains(&"seal"));
+        }
+        let mut receipts = BTreeMap::new();
+        for (step, to) in [
+            ("reply", &self.job.reply_to),
+            ("notify", self.job.notify.as_ref().unwrap()),
+        ] {
+            if committed.contains(&step) {
+                receipts.insert(self.message_id(to), expected.clone());
+            }
+        }
+        assert_eq!(r.receipts, receipts);
     }
 }
 
@@ -53,7 +108,32 @@ impl Publisher for DeliveryStore {
     fn job(&self) -> &BuildJob {
         &self.job
     }
-    async fn stage(&self, _: &Summary) -> Result<(), StoreError> {
+    fn sequence(&self) -> u64 {
+        7
+    }
+    fn save(&self, _: &Summary) -> (bool, Option<String>) {
+        // Local writes fail throughout. The hub owns the only result.
+        (false, self.key.clone())
+    }
+    fn can_sleep(&self) -> bool {
+        true
+    }
+    async fn completion(&self) -> Result<Option<Summary>, StoreError> {
+        Ok(self.records.borrow().completion.clone())
+    }
+    async fn backup(&self) -> Result<Option<Summary>, StoreError> {
+        Ok(self.records.borrow().backup.clone())
+    }
+    async fn retained(&self, to: &Seat) -> Result<Option<Summary>, StoreError> {
+        Ok(self
+            .records
+            .borrow()
+            .receipts
+            .get(&self.message_id(to))
+            .cloned())
+    }
+    async fn stage(&self, s: &Summary) -> Result<(), StoreError> {
+        self.records.borrow_mut().backup = Some(s.clone());
         self.written("backup").await;
         Ok(())
     }
@@ -62,6 +142,7 @@ impl Publisher for DeliveryStore {
     }
     async fn seal(&self, _: &Summary, saved: bool) -> Result<Option<Summary>, StoreError> {
         assert!(saved);
+        self.records.borrow_mut().run.reason = Some("publishing build result".into());
         self.written("seal").await;
         Ok(None)
     }
@@ -70,20 +151,35 @@ impl Publisher for DeliveryStore {
         self.written("admission").await;
         Ok(())
     }
-    async fn verdict(&self, _: &Summary) -> Result<bool, StoreError> {
+    async fn verdict(&self, s: &Summary) -> Result<bool, StoreError> {
+        self.records.borrow_mut().verdict = Some(s.clone());
         self.written("verdict").await;
         Ok(true)
     }
-    async fn run(&self, _: &Summary) -> Result<bool, StoreError> {
+    async fn run(&self, s: &Summary) -> Result<bool, StoreError> {
+        self.records
+            .borrow_mut()
+            .completion
+            .get_or_insert_with(|| s.clone());
+        self.written("completion").await;
+        self.records.borrow_mut().run = s.clone();
         self.written("run").await;
         Ok(true)
     }
-    async fn send(&self, to: &Seat, s: &Summary) -> Result<bool, StoreError> {
-        let id = store::ReceiptGeneration::Delivery(7).message_id(to);
-        if let Some(previous) = self.receipts.borrow_mut().insert(id, s.clone()) {
-            assert_eq!(previous, *s);
+    async fn send(&self, to: &Seat, s: &Summary, relay: bool) -> Result<bool, StoreError> {
+        if relay {
+            assert_eq!(self.records.borrow().receipts.len(), 1);
         }
-        self.written(if *to == self.job.reply_to {
+        assert!(
+            self.records
+                .borrow_mut()
+                .receipts
+                .insert(self.message_id(to), s.clone())
+                .is_none()
+        );
+        self.written(if relay {
+            "relay"
+        } else if *to == self.job.reply_to {
             "reply"
         } else {
             "notify"
@@ -92,6 +188,7 @@ impl Publisher for DeliveryStore {
         Ok(true)
     }
     async fn retire(&self) -> Result<(), StoreError> {
+        self.records.borrow_mut().backup = None;
         self.written("retire").await;
         Ok(())
     }
@@ -101,7 +198,16 @@ impl Publisher for DeliveryStore {
 async fn replay_after_each_publication_and_ack_boundary() {
     for decision in ["admission", "verdict"] {
         let order = [
-            "backup", "seal", decision, "run", "reply", "notify", "retire", "forget", "ack",
+            "backup",
+            "seal",
+            decision,
+            "completion",
+            "run",
+            "reply",
+            "notify",
+            "retire",
+            "forget",
+            "ack",
         ];
         for (index, &step) in order.iter().enumerate() {
             let mut hub = Fake::new();
@@ -116,25 +222,55 @@ async fn replay_after_each_publication_and_ack_boundary() {
                 job.verdict = Some("gate".into());
                 None
             };
-            let result = summary("a", "lab1", BuildStatus::Pass, hub.now());
-            let mut store = DeliveryStore {
+            let now = hub.now();
+            let result = crate::summary::bounded(&summary("a", "lab1", BuildStatus::Pass, now));
+            let store = DeliveryStore {
                 job,
                 hub,
                 key,
+                records: RefCell::new(Records {
+                    pending: true,
+                    run: summary("a", "lab1", BuildStatus::Running, now),
+                    backup: None,
+                    verdict: None,
+                    completion: None,
+                    receipts: BTreeMap::new(),
+                }),
                 writes: RefCell::default(),
-                receipts: RefCell::default(),
                 interrupt: Some(step),
             };
-            assert!(store.attempt(&result).now_or_never().is_none(), "{step}");
+            let out = JobOutcome::Publish(Box::new(result));
+            assert!(store.attempt(out).now_or_never().is_none(), "{step}");
             assert_eq!(*store.writes.borrow(), order[..=index]);
-            store.interrupt = None;
-            store.writes.borrow_mut().clear();
-            assert!(store.attempt(&result).await);
-            assert_eq!(*store.writes.borrow(), order);
-            assert_eq!(store.receipts.borrow().len(), 2);
-            if let Some(key) = &store.key {
-                assert!(store.hub.record(key).unwrap().ended.is_some());
+            let bytes = serde_json::to_vec(&store.records.into_inner()).unwrap();
+            let fresh = DeliveryStore {
+                records: RefCell::new(serde_json::from_slice(&bytes).unwrap()),
+                writes: RefCell::default(),
+                interrupt: None,
+                ..store
+            };
+            let expected = crate::summary::bounded(&summary("a", "lab1", BuildStatus::Pass, now));
+            fresh.check(&expected, &order[..=index]);
+            if fresh.records.borrow().pending {
+                let previous = fresh.records.borrow().run.clone();
+                let out = resume(&fresh, Some(&previous), 1, true)
+                    .await
+                    .expect("must not execute again");
+                assert!(fresh.attempt(out).await, "{step}");
+                // Once the run committed, only missing receipts and
+                // settlement may replay. A receipt authorizes a relay only.
+                let sends: &[&str] = match step {
+                    "run" => &["reply", "notify"],
+                    "reply" => &["relay"],
+                    "notify" | "retire" | "forget" => &[],
+                    _ => &order[..7],
+                };
+                assert_eq!(
+                    *fresh.writes.borrow(),
+                    [sends, &["retire", "forget", "ack"]].concat()
+                );
             }
+            fresh.check(&expected, &order);
         }
     }
 }

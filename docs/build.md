@@ -580,9 +580,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   final job can replay publication without credit or a queue position because its ACK
   may arrive late. The builder keeps the saved result through publication of
   both the reply and any turn notification so redelivery can finish either.
-  If the summary save fails, publication continues from memory. With no saved
+  If the summary save fails, publication continues from memory. Without a local
   result on restart, the builder checks each recipient by delivery for both
-  final and trimmed runs.
+  final and trimmed runs. If the builder crashed before the first receipt,
+  it can send both from the verified `completion.<delivery>` for that job.
   A matching builder receipt can supply the missing copy. On an NKey hub it
   must be builder-protected or signed by this builder. Shared-token hubs retain
   ordinary receipt compatibility. This relay writes no run, verdict or event.
@@ -760,7 +761,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     waits for that builder lane to resume. Only the builder can settle its steps.
     The builder saves the result locally or, if that fails, stages it in
     `completion.pending.<delivery>`. A sleep-capable builder makes that backup
-    before checking for wake. Replay applies any accepted stop to the saved steps.
+    before checking for wake. Redelivery can recover that backup even if startup
+    marked the unsealed run orphaned. Replay applies any accepted stop to the saved steps.
     The builder removes the temporary copy before acknowledging the delivery,
     including on replay. Once publication wins the run revision, later stops are refused.
     Use `build wait ID` for the result.
