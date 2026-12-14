@@ -29,6 +29,7 @@ pub(crate) struct Candidate {
     pub pr: u64,
     pub head: String,
     pub seq: u64,
+    pub skip: bool,
     pub predecessors: BTreeSet<u64>,
     author: Option<Seat>,
     branch: String,
@@ -163,7 +164,7 @@ impl Candidates {
         }
         let mut open = forge.open_pr_heads(repo).await?;
         self.open.extend(open.iter().map(|p| p.number));
-        let tips = open.iter().map(|p| p.head.clone()).collect();
+        let tips: BTreeMap<_, _> = open.iter().map(|p| (p.number, p.head.clone())).collect();
         open.retain(|p| evidence.contains_key(&(key.clone(), p.number)));
         if open.is_empty() {
             self.git.remove(repo);
@@ -237,13 +238,16 @@ impl Candidates {
                     branch: facts.pull.expect("read pull").branch,
                     head: p.head,
                     seq,
+                    skip: facts.changes.is_ok_and(|paths| {
+                        crate::gate::every_path_matches(&paths, &gather.rules.verdicts_skip_paths)
+                    }),
                     predecessors: BTreeSet::new(),
                     author,
                 });
             }
         }
         list.sort_by_key(|c| c.pr);
-        if list.len() > 1 {
+        if !list.is_empty() && tips.len() > 1 {
             self.git
                 .get_mut(repo)
                 .expect("cached checkout")
@@ -256,7 +260,12 @@ impl Candidates {
 
 impl Checkout {
     /// Mark dependencies before the coordinator filters out failed cars.
-    async fn mark_stack(&mut self, list: &mut [Candidate], tips: &BTreeSet<String>) -> Result<()> {
+    async fn mark_stack(
+        &mut self,
+        list: &mut [Candidate],
+        tips: &BTreeMap<u64, String>,
+    ) -> Result<()> {
+        let open = tips.values().cloned().collect();
         let mut ranks = BTreeMap::new();
         for c in list.iter() {
             if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -275,10 +284,15 @@ impl Checkout {
                     .map_err(|_| Error::Invalid("invalid queue ancestry".into()))?;
                 entry.insert(text.lines().map(str::to_owned).collect());
             }
-            ranks.insert(c.pr, stack::rank(&self.histories[&c.head], tips, c.pr));
+            ranks.insert(c.pr, stack::rank(&self.histories[&c.head], &open, c.pr));
         }
         for i in 0..list.len() {
             let c = &list[i];
+            // A strict ancestor is already known before it gets a receipt.
+            // Do not let its descendant join ahead of it in the meantime.
+            let ancestors = tips.iter().filter_map(|(&pr, head)| {
+                (head != &c.head && self.histories[&c.head].contains(head)).then_some(pr)
+            });
             list[i].predecessors = list
                 .iter()
                 .filter(|p| {
@@ -286,6 +300,7 @@ impl Checkout {
                         && !self.histories[&c.head].is_disjoint(&self.histories[&p.head])
                 })
                 .map(|p| p.pr)
+                .chain(ancestors)
                 .collect();
         }
         Ok(())

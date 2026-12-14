@@ -247,6 +247,10 @@ struct Record {
     /// has exactly the same pairs as a different request.
     #[serde(default)]
     targets: Vec<Target>,
+    /// Keep the tree at each place in the same revision as its head,
+    /// including path skips and jobs shared across exact pairs.
+    #[serde(default)]
+    position_trees: BTreeMap<u64, String>,
     pairs: BTreeSet<String>,
     /// Projected trees, including queued jobs with no checkout yet.
     #[serde(default)]
@@ -385,8 +389,14 @@ impl Queue {
             }
         }
         lock.confirm("replace build queue").await?;
+        let position_trees = report
+            .positions
+            .iter()
+            .map(|p| (p.pr, p.tree.clone()))
+            .collect();
         self.revision = Some(
             if previous.targets == targets
+                && previous.position_trees == position_trees
                 && previous.pairs == pairs
                 && previous.trees == projected
                 && previous.running == running
@@ -399,6 +409,7 @@ impl Queue {
                     &serde_json::to_string(&Record {
                         coordinator: builds.at_ready,
                         targets: targets.to_vec(),
+                        position_trees,
                         pairs,
                         trees: projected,
                         running,

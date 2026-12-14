@@ -53,8 +53,12 @@ struct Snapshot {
 #[serde(default)]
 struct Failure {
     /// Keep handled IDs after admission without making every later main
-    /// advance require another standalone pass. Old ejections default closed.
+    /// advance require another standalone pass.
     readmitted: bool,
+    /// H1 revision observed when recording the failure, before eviction.
+    ejected_at: Option<u64>,
+    /// Recheck the verdict without projecting this same rejected tail again.
+    rejected: Option<Position>,
     stream: String,
     pending: BTreeMap<String, Notice>,
     head: String,
@@ -206,7 +210,8 @@ impl Coordinator {
                 candidates: &mut self.candidates,
                 active: &active,
                 recorded,
-                interrupted: (drift && record.coordinator).then_some(&record.targets),
+                queue_revision,
+                interrupted: (drift && record.coordinator).then_some(&record),
             };
             let next = Box::pin(request.reconcile(&mut round, main, &mut old, drift)).await?;
             if next != old {
@@ -229,7 +234,8 @@ struct Round<'a, F> {
     candidates: &'a mut Candidates,
     active: &'a active::Active,
     recorded: bool,
-    interrupted: Option<&'a [Target]>,
+    queue_revision: u64,
+    interrupted: Option<&'a Record>,
 }
 
 impl<F: Forge> Round<'_, F> {
@@ -301,28 +307,36 @@ impl Replacement<'_> {
         }
         // H1 records its order before dispatch. Recover that order if the
         // lease expired before we could checkpoint the completed projection.
-        let mut order = order::Order::new(round.interrupted.unwrap_or(&old.targets));
+        let mut order = order::Order::new(&old.targets, &old.positions, round.interrupted);
+        order.recover(&mut next.failed, &old.targets, round.queue_revision);
         Box::pin(self.admit(round, &mut next, &mut order)).await?;
         let policy_changed = old.recipe != next.recipe
             || old.names != next.names
             || old.skip_paths != next.skip_paths;
+        if policy_changed {
+            for f in next.failed.values_mut() {
+                f.rejected = None;
+            }
+        }
         // Reproject the suffix after each eviction. A pending notice can
         // temporarily reinsert a failed member solely to recheck its tree.
         loop {
             order.arrange(&mut next.targets, round.list);
             let changed = policy_changed || old.main != next.main || old.targets != next.targets;
-            let mut report = if changed {
-                project(forge, round.s, repo, &next.main, &next.targets).await?
-            } else {
+            let mut report = if !changed {
                 Report {
                     positions: old.positions.clone(),
                     ..Report::default()
                 }
+            } else if !policy_changed && let Some(report) = old.rejected_tail(&next) {
+                report
+            } else {
+                project(forge, round.s, repo, &next.main, &next.targets).await?
             };
             if report.pin_changed {
                 return Err(Error::Locked(report.stopped.unwrap_or_default()));
             }
-            if order.moved(old, &next.targets, &report) {
+            if order.moved(&next.targets, &report) {
                 continue;
             }
             let landing = changed
@@ -393,6 +407,10 @@ impl Replacement<'_> {
                 let new_failure = notices
                     .keys()
                     .any(|id| prior.is_none_or(|f| f.readmitted || !f.seen.contains(id)));
+                if !new_failure && prior.is_some_and(|f| f.pending.is_empty()) {
+                    evict = Some(pr);
+                    break;
+                }
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
                 self.lock.confirm("report ahead failure").await?;
                 let f = next.failed.entry(pr).or_default();
@@ -401,6 +419,8 @@ impl Replacement<'_> {
                 }
                 if new_failure {
                     f.readmitted = false;
+                    f.ejected_at = Some(round.queue_revision);
+                    f.rejected = None;
                     f.head.clone_from(&c.head);
                     f.stream.clone_from(&round.stream);
                     f.through = c.seq;
@@ -442,6 +462,9 @@ impl Replacement<'_> {
                 }
             }
             if let Some(pr) = evict {
+                if let Some(f) = next.failed.get_mut(&pr) {
+                    f.rejected = report.positions.iter().find(|p| p.pr == pr).cloned();
+                }
                 next.targets.retain(|t| t.pr != pr);
                 continue;
             }
@@ -490,6 +513,7 @@ impl Replacement<'_> {
             for t in &next.targets {
                 if let Some(f) = next.failed.get_mut(&t.pr) {
                     f.readmitted = true;
+                    f.rejected = None;
                 }
             }
             for p in &mut next.positions {

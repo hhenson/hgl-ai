@@ -707,15 +707,24 @@ async fn merge_only_keeps_its_place_but_a_new_tree_or_a_hold_joins_last() {
         .state_put("coord.ahead.demo", &merge.to_string())
         .await
         .unwrap();
+    // The new front merges main before recovery. Its old place behind
+    // #7 had a different tree, so only H1 can prove this is the same one.
+    git(&t.r.seed, &["checkout", "b"]);
+    git(&t.r.seed, &["merge", "--no-edit", "main"]);
+    git(&t.r.seed, &["push", "origin", "b"]);
+    t.b = git(&t.r.seed, &["rev-parse", "HEAD"]);
     t.review(9, &t.c, Verdict::Clean).await;
     t.reconcile(&mut Coordinator::default(), false)
         .await
         .unwrap();
     let restarted = t.snapshot().await;
-    assert_eq!(
-        &restarted["positions"].as_array().unwrap()[..2],
-        changed["positions"].as_array().unwrap()
-    );
+    assert_eq!(restarted["targets"][0]["expected"], t.b);
+    for i in 0..2 {
+        assert_eq!(
+            restarted["positions"][i]["tree"],
+            changed["positions"][i]["tree"]
+        );
+    }
     let held = t.queue_forge(false);
     held.api.set(|r| r.set_labels(8, &["hold"]));
     t.look(&mut coord, &held).await.unwrap();
@@ -754,6 +763,13 @@ async fn ejected_pr_needs_its_current_tree_even_after_a_push() {
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.pass(7, t.r.name, &t.r.head, &t.r.m1, &"a".repeat(40))
         .await;
+    let recipe = t.r.rev().await;
+    let key = hgl_ai_proto::build::verdict_key("demo", 7, t.r.name, &t.r.head, &t.main, recipe);
+    let legacy = format!(
+        "{} {} pass 20261212-100000-aaa124 parked r{recipe}",
+        t.r.head, t.main
+    );
+    t.r.b.state_put(&key, &legacy).await.unwrap();
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
     let tree = git(
@@ -771,6 +787,41 @@ async fn ejected_pr_needs_its_current_tree_even_after_a_push() {
     assert_eq!(joined["targets"][1]["expected"], t.r.head);
     assert_ne!(joined["positions"][1]["tree"], tree);
     assert_eq!(t.jobs().await.last().unwrap().issue, 7);
+    // A path-exempt fix can return without a standalone verdict.
+    t.finish(
+        t.jobs().await.last().unwrap(),
+        &joined["positions"][1]["tree"],
+        BuildStatus::Fail,
+    )
+    .await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], survivor["targets"]);
+    t.s.gates.get_mut("demo").unwrap().verdicts_skip_paths = vec!["^notes$".into()];
+    t.r.head = commit_on(&t.r.seed, "feature", &t.main, "notes", "docs");
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let skipped = t.snapshot().await;
+    assert_eq!(skipped["positions"][1]["head"], t.r.head);
+    assert_eq!(skipped["positions"][1]["skip"], true);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn waiting_for_an_open_ancestor_protects_the_independent_prefix() {
+    let mut t = Rig::start(false).await;
+    t.r.head = commit_on(&t.r.seed, "feature", &t.b, "child", "dependent");
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(9, &t.c, Verdict::Clean).await;
+    let mut coord = Coordinator::default();
+    t.reconcile(&mut coord, false).await.unwrap();
+    let before = t.snapshot().await;
+    assert_eq!(before["targets"], json!([{"pr":9,"expected":t.c}]));
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let after = t.snapshot().await;
+    assert_eq!(before["positions"][0], after["positions"][0]);
+    assert_eq!(after["targets"][1]["pr"], 8);
+    assert_eq!(after["targets"][2]["pr"], 7);
     t.r.stop().await;
 }
 
@@ -1474,6 +1525,16 @@ async fn legacy_and_second_platform_failures_wait_for_the_author_and_both_passes
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.snapshot().await["targets"].as_array().unwrap().len(), 1);
     t.pass(8, other, &t.b, &t.main, &alone).await;
+    // The rejected projection is reusable, the verdict must be reread.
+    t.reconcile(&mut coord, false).await.unwrap();
+    let rejected = t.snapshot().await;
+    assert_eq!(rejected["failed"]["8"]["rejected"]["tree"], tree);
+    let fx = t.queue_forge(false);
+    fx.api.change_on_read("pulls/8", 2, |_| {
+        panic!("reprojected or reconfirmed unchanged failure")
+    });
+    t.look(&mut coord, &fx).await.unwrap();
+    assert_eq!(t.snapshot().await, rejected);
     for (pr, name) in [(80, t.r.name), (8, other)] {
         bus.state_del(&verdict_key("demo", pr, name, &t.b, base, recipe))
             .await
