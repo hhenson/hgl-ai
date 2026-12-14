@@ -16,6 +16,34 @@ pub fn is_turn_lock(name: &str) -> bool {
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Darwin extended ACLs can grant write access independently of the mode.
+#[cfg(target_os = "macos")]
+fn reject_acl(handle: &std::fs::File, dir: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // Darwin <sys/acl.h>. The ACL is opaque and owned by the caller.
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x100;
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+    }
+    // SAFETY: the directory descriptor remains open throughout this call.
+    let acl = unsafe { acl_get_fd_np(handle.as_raw_fd(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: free this non-null result of acl_get_fd_np exactly once.
+    unsafe { acl_free(acl) };
+    Err(io::Error::other(format!(
+        "{} has an extended ACL",
+        dir.display()
+    )))
+}
+
 /// Check and change the same directory, never the target of a link.
 #[cfg(unix)]
 fn protect(dir: &Path, mode: impl Fn(u32) -> u32) -> io::Result<()> {
@@ -38,6 +66,8 @@ fn protect(dir: &Path, mode: impl Fn(u32) -> u32) -> io::Result<()> {
             dir.display()
         )));
     }
+    #[cfg(target_os = "macos")]
+    reject_acl(&handle, dir)?;
     let current = meta.mode() & 0o7777;
     let wanted = mode(current);
     if current != wanted {

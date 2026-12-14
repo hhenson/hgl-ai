@@ -1088,6 +1088,31 @@ pub(crate) mod ps {
     }
 }
 
+/// Linux fdinfo lists locks on the open file description. An inherited
+/// descriptor can report the original locker's pid, so match the file instead.
+#[cfg(any(target_os = "linux", test))]
+fn has_turn_flock(info: &str, id: &str) -> bool {
+    info.lines()
+        .filter_map(|line| line.strip_prefix("lock:"))
+        .any(|lock| {
+            let mut fields = lock.split_ascii_whitespace();
+            fields.nth(1) == Some("FLOCK")
+                && fields.next() == Some("ADVISORY")
+                && fields.next() == Some("WRITE")
+                && fields.nth(1) == Some(id)
+        })
+}
+
+#[test]
+fn only_an_exclusive_flock_on_the_expected_file_counts() {
+    let info = "pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 123 08:01:42 0 EOF\n";
+    assert!(has_turn_flock(info, "08:01:42"));
+    assert!(!has_turn_flock(info, "08:01:43"));
+    assert!(!has_turn_flock("pos:\t0\nino:\t42\n", "08:01:42"));
+    assert!(!has_turn_flock(&info.replace("FLOCK", "POSIX"), "08:01:42"));
+    assert!(!has_turn_flock(&info.replace("WRITE", "READ"), "08:01:42"));
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{MARKER, TreeId, cgroup_procs, signal_group};
@@ -1160,8 +1185,17 @@ mod imp {
         let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
             return false;
         };
-        rd.flatten()
-            .any(|e| std::fs::metadata(e.path()).is_ok_and(|m| (m.dev(), m.ino()) == lock))
+        rd.flatten().any(|e| {
+            if !std::fs::metadata(e.path()).is_ok_and(|m| (m.dev(), m.ino()) == lock) {
+                return false;
+            }
+            // An inspector can be descheduled between open and flock. Check
+            // the identity again in fdinfo in case the fd number was reused.
+            let (dev, ino) = lock;
+            let id = format!("{:02x}:{:02x}:{ino}", libc::major(dev), libc::minor(dev));
+            let path = std::path::PathBuf::from(format!("/proc/{pid}/fdinfo")).join(e.file_name());
+            std::fs::read_to_string(path).is_ok_and(|info| super::has_turn_flock(&info, &id))
+        })
     }
 
     fn has_env(pid: i32, needle: &[u8]) -> bool {

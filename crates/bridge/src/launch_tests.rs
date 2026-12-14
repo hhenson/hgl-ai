@@ -45,6 +45,24 @@ async fn the_published_slot_does_not_hold_a_finished_turn_lock() {
     assert_eq!(next.id(), Some((meta.dev(), meta.ino())));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn an_extended_acl_on_either_lock_directory_is_refused() {
+    for name in ["clones", "clones/.locks"] {
+        let d = tempfile::tempdir().unwrap();
+        hgl_ai_config::work_locks::ensure(d.path()).unwrap();
+        let dir = d.path().join(name);
+        let status = std::process::Command::new("chmod")
+            .args(["+a", "everyone allow readattr"])
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let error = hgl_ai_config::work_locks::ensure(d.path()).unwrap_err();
+        assert!(error.to_string().contains("has an extended ACL"), "{error}");
+    }
+}
+
 /// Run the listing in the child so the parent inspector cannot be mistaken
 /// for a fork of the bridge between fork and exec.
 #[tokio::test]
@@ -63,7 +81,7 @@ async fn listing_child() {
         lock_path: Some(lock.path().to_owned()),
         ..Default::default()
     };
-    for (event, expected) in [("locked", true), ("listed", false)] {
+    for (event, expected) in [("locked", !cfg!(target_os = "linux")), ("listed", false)] {
         eprintln!("{event}");
         std::io::stdin().read_exact(&mut [0]).unwrap();
         assert_eq!(crate::proc::members(&tree).contains(&parent), expected);
@@ -92,11 +110,16 @@ async fn a_waiting_inspector_is_not_a_holder_at_turn_end() {
     let mut events = BufReader::new(child.stderr.take().unwrap()).lines();
     let input = child.stdin.as_mut().unwrap();
     assert_eq!(events.next().unwrap().unwrap(), "locked");
-    // Positive control: the child's listing sees this process with a file open.
-    let visible = std::fs::File::open(path).unwrap();
+    // Hold the inspector between open and flock. Linux must exclude it even
+    // here. On Darwin lsof sees this plain open, but O_EXLOCK opens atomically.
+    let inspector = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
     input.write_all(b"1").unwrap();
     assert_eq!(events.next().unwrap().unwrap(), "listed");
-    drop(visible);
+    drop(inspector);
     let mut inspection = std::pin::pin!(FileLock::turn(d.path(), &dir, Purpose::Inspect));
     assert!(futures::poll!(&mut inspection).is_pending());
     input.write_all(b"2").unwrap();

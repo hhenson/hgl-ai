@@ -121,14 +121,9 @@ impl FileLock {
             return Err(invalid());
         };
         let locks = hgl_ai_config::work_locks::ensure(root)?;
-        // Seat names are lowercase. Repositories allow mixed ASCII case, so
-        // fold them wherever the seat directory treats those names as aliases.
-        #[cfg(target_os = "macos")]
-        let task = if case_sensitive(root, seat)? {
-            task.to_owned()
-        } else {
-            task.to_ascii_lowercase()
-        };
+        // Seat names are lowercase. Repository names allow mixed ASCII case
+        // and even individual directories can have case folding enabled.
+        let task = task.to_ascii_lowercase();
         let hash = hex::encode(
             Sha256::new()
                 .chain_update(seat.as_encoded_bytes())
@@ -305,25 +300,6 @@ impl FileLock {
     }
 }
 
-/// Query the parent, since the checkout may not exist or may be replaced.
-/// Before the first seat directory is created it inherits the work volume.
-#[cfg(target_os = "macos")]
-fn case_sensitive(root: &Path, seat: &std::ffi::OsStr) -> std::io::Result<bool> {
-    fn query(dir: &Path) -> std::io::Result<bool> {
-        use std::os::unix::ffi::OsStrExt as _;
-        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-        // SAFETY: path is a live, NUL-terminated string.
-        match unsafe { libc::pathconf(path.as_ptr(), libc::_PC_CASE_SENSITIVE) } {
-            -1 => Err(std::io::Error::last_os_error()),
-            value => Ok(value != 0),
-        }
-    }
-    match query(&root.join(seat)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => query(root),
-        result => result,
-    }
-}
-
 async fn patient_turn<T>(
     mut acquire: impl FnMut() -> std::io::Result<Option<T>>,
 ) -> std::io::Result<Option<T>> {
@@ -466,19 +442,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn repository_spellings_share_a_lock_exactly_when_they_share_a_checkout() {
+    async fn repository_case_variants_always_share_a_lock() {
         let root = tempfile::tempdir().unwrap();
         let mixed = root.path().join("w1/Demo-7-review");
         let lower = root.path().join("w1/demo-7-review");
         let held = start(root.path(), &mixed).await;
-        std::fs::create_dir_all(&mixed).unwrap();
-        let aliases = lower.try_exists().unwrap();
         let blocked = || FileLock::try_turn(root.path(), &lower).unwrap().is_none();
-        assert_eq!(blocked(), aliases);
+        assert!(blocked());
+        std::fs::create_dir_all(&mixed).unwrap();
+        assert!(blocked());
         std::fs::remove_dir(&mixed).unwrap();
-        assert_eq!(blocked(), aliases);
+        assert!(blocked());
         std::fs::create_dir(&lower).unwrap();
-        assert_eq!(blocked(), aliases);
+        assert!(blocked());
         drop(held);
     }
 
