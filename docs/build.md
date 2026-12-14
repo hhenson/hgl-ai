@@ -938,10 +938,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     projects PRs passing Land items 1–4 and 6–7. Unblocked PRs keep their
     recorded places. A changed head keeps its place only for the same projected
     tree. Holds remove a PR. New and returning PRs join at the back, breaking
-    simultaneous ties by PR number. A descendant waits outside until its open
-    ancestor can join. A newly discovered predecessor missing from a queued
-    car's prefix ejects that dependent car. For shared unlanded
-    history, projection and landing break cycles by fewest open tips contained,
+    simultaneous ties by PR number. A PR waits outside until its open
+    predecessors can join, including siblings that win a shared-history tie.
+    A newly discovered predecessor missing from a queued car's prefix ejects
+    that dependent car. For shared unlanded history, projection and landing
+    break cycles by fewest open tips contained,
     then lowest PR number. On each Ready watcher pass the coordinator fills
     free builder slots in that order, even for one clean PR or an unchanged
     queue (hgl-ai#2111). Queued deliveries count against capacity before the
@@ -964,10 +965,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     confirms a PR landed or closed, the coordinator cancels its queued ahead
     jobs and asks builders to stop its running ones. Matching followers continue.
     A failure of the current projected tree goes to the Ready author and removes
-    that PR. The failed head needs a later clean receipt. Reentry also requires
-    a pass on each required platform for the current head merged onto main alone,
-    under the current recipe, unless that diff is path-exempt. The projected
-    tree still needs its own gate. Recompute
+    that PR. A later clean receipt is required even after a head change.
+    Reentry also requires a pass on each required platform for the current
+    head merged onto main alone, under the current recipe, unless that diff
+    is path-exempt. The projected tree still needs its own gate. Recompute
     the suffix before judging its failures.
   - `hgl-ai build compare REPO PR NAME --head SHA --base SHA [--builder LABEL] [--timeout
     DUR]` is the nightly stale-cache guard (hgl-ai#1066). It uses the current recipe,

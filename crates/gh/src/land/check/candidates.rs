@@ -167,11 +167,13 @@ impl Candidates {
             self.git.remove(repo);
             return Ok(Vec::new());
         }
-        let mut open = forge.open_pr_heads(repo).await?;
+        let open = forge.open_pr_heads(repo).await?;
         self.open.extend(open.iter().map(|p| p.number));
-        let tips: BTreeSet<_> = open.iter().map(|p| p.head.clone()).collect();
-        open.retain(|p| evidence.contains_key(&(key.clone(), p.number)));
-        if open.is_empty() {
+        let reviewed: Vec<_> = open
+            .iter()
+            .filter(|p| evidence.contains_key(&(key.clone(), p.number)))
+            .collect();
+        if reviewed.is_empty() {
             self.git.remove(repo);
             return Ok(Vec::new());
         }
@@ -213,7 +215,7 @@ impl Candidates {
             rules,
         };
         let mut list = Vec::new();
-        for p in open {
+        for p in reviewed {
             let pr = p.number;
             let pull = forge.land_pull(repo, pr).await?;
             if pull.head != p.head {
@@ -241,7 +243,7 @@ impl Candidates {
                 list.push(Candidate {
                     pr,
                     branch: facts.pull.expect("read pull").branch,
-                    head: p.head,
+                    head: p.head.clone(),
                     seq,
                     skip: facts.changes.is_ok_and(|paths| {
                         crate::gate::every_path_matches(&paths, &gather.rules.verdicts_skip_paths)
@@ -252,11 +254,11 @@ impl Candidates {
             }
         }
         list.sort_by_key(|c| c.pr);
-        if list.len() > 1 || (!list.is_empty() && tips.len() > 1) {
+        if !list.is_empty() && open.len() > 1 {
             self.git
                 .get_mut(repo)
                 .expect("cached checkout")
-                .mark_stack(&mut list, &tips)
+                .mark_stack(&mut list, &open)
                 .await?;
         }
         Ok(list)
@@ -264,10 +266,16 @@ impl Candidates {
 }
 
 impl Checkout {
-    /// Mark dependencies before the coordinator filters out failed cars.
-    async fn mark_stack(&mut self, list: &mut [Candidate], tips: &BTreeSet<String>) -> Result<()> {
+    /// Rank every open branch, including those awaiting review. Otherwise a
+    /// later receipt for a winning sibling could displace an existing prefix.
+    async fn mark_stack(
+        &mut self,
+        list: &mut [Candidate],
+        open: &[crate::forge::OpenPrHead],
+    ) -> Result<()> {
+        let tips: BTreeSet<_> = open.iter().map(|p| p.head.clone()).collect();
         let mut ranks = BTreeMap::new();
-        for c in list.iter() {
+        for c in open {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 self.histories.entry(c.head.clone())
             {
@@ -284,25 +292,22 @@ impl Checkout {
                     .map_err(|_| Error::Invalid("invalid queue ancestry".into()))?;
                 entry.insert(text.lines().map(str::to_owned).collect());
             }
-            ranks.insert(c.pr, stack::rank(&self.histories[&c.head], tips, c.pr));
+            ranks.insert(
+                c.number,
+                stack::rank(&self.histories[&c.head], &tips, c.number),
+            );
         }
-        for i in 0..list.len() {
-            let c = &list[i];
-            // A strict ancestor is already known before it gets a receipt.
-            // Do not let its descendant join ahead of it in the meantime.
-            // Another PR at the same commit satisfies the same dependency.
-            let ancestors = self.histories[&c.head]
-                .intersection(tips)
-                .filter(|head| *head != &c.head);
-            list[i].predecessors = list
+        for c in list {
+            // Strict ancestors always rank first. A duplicate of a tip
+            // satisfies the same dependency and cannot require itself.
+            c.predecessors = open
                 .iter()
                 .filter(|p| {
-                    ranks[&p.pr] < ranks[&c.pr]
+                    p.head != c.head
+                        && ranks[&p.number] < ranks[&c.pr]
                         && !self.histories[&c.head].is_disjoint(&self.histories[&p.head])
                 })
-                .map(|p| &p.head)
-                .chain(ancestors)
-                .cloned()
+                .map(|p| p.head.clone())
                 .collect();
         }
         Ok(())
