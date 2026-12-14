@@ -336,6 +336,7 @@ async fn deps_only_steps_recheck_the_selected_sdk() {
         build_stop: &Cancel::default(),
         tree: None,
         selected_sdk: Some(("1.2.3".into(), "a".repeat(40))),
+        builder_job: false,
         exec: &ex,
         ws: &Workspace {
             src: String::new(),
