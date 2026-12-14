@@ -21,6 +21,7 @@ pub use priority::{EvidenceGap, PriorityAssignment, assigned_idle_incident};
 const HEARTBEAT_LIMIT: TimeDelta = TimeDelta::minutes(5);
 const DRAIN_LIMIT: TimeDelta = TimeDelta::minutes(30);
 const REQUEUE_WINDOW: TimeDelta = TimeDelta::hours(1);
+const QUEUE_LIMIT: TimeDelta = TimeDelta::minutes(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -94,6 +95,11 @@ pub enum Finding {
     ShutdownRequeues {
         builder: String,
         build_ids: Vec<String>,
+    },
+    QueuedBuild {
+        builder: String,
+        build_id: String,
+        elapsed_secs: u64,
     },
     OverdueBuild {
         builder: String,
@@ -178,6 +184,8 @@ impl Finding {
             Self::ShutdownRequeues { builder, .. } => {
                 format!("shutdown-requeues:{}", clean(builder))
             }
+            // A re-offer changes the host, but the same job is still waiting.
+            Self::QueuedBuild { build_id, .. } => format!("queued-build:{}", clean(build_id)),
             Self::OverdueBuild {
                 builder, build_id, ..
             } => format!("overdue-build:{}:{}", clean(builder), clean(build_id)),
@@ -214,33 +222,36 @@ pub struct Snapshot {
 /// Read the hub without changing fleet state. Read retained revisions so a build
 /// that has already resumed or finished still contributes its shutdown requeue.
 pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError> {
-    let (bridges, builders, keys) = tokio::try_join!(
-        Box::pin(bus.hosts()),
-        Box::pin(bus.builders()),
-        Box::pin(bus.build_keys("run.")),
-    )?;
+    let (bridges, builders) = tokio::try_join!(Box::pin(bus.hosts()), Box::pin(bus.builders()))?;
+    let mut pending = bus.unrecorded_builds(&builders).await?;
+    let keys = bus.build_keys("run.").await?;
     let cutoff = (now - REQUEUE_WINDOW).timestamp();
     // The same prefix also contains run.e.<label> builder ownership records.
     let run_keys = keys.iter().filter(|key| {
         key.strip_prefix("run.")
             .is_some_and(|id| check_build_id(id).is_ok())
     });
-    let (runs, shutdown_requeues) = stream::iter(run_keys)
+    let mut reads = stream::iter(run_keys)
         .map(|key| async move { read_run(bus, key, cutoff).await })
-        .buffered(16)
-        .try_fold(
-            (Vec::new(), Vec::new()),
-            |(mut runs, mut requeues), read| async {
-                if let Some((run, events)) = read {
-                    if run.status == BuildStatus::Running {
-                        runs.push(run);
-                    }
-                    requeues.extend(events);
-                }
-                Ok((runs, requeues))
-            },
-        )
-        .await?;
+        .buffered(16);
+    let mut runs = Vec::new();
+    let mut shutdown_requeues = Vec::new();
+    while let Some(read) = reads.try_next().await? {
+        if let Some((run, events)) = read {
+            pending.remove(&run.id);
+            if matches!(run.status, BuildStatus::Running | BuildStatus::Queued) {
+                runs.push(run);
+            }
+            shutdown_requeues.extend(events);
+        }
+    }
+    for (label, job, stamp) in pending.into_values() {
+        if let Some(lane) = builders.iter().find(|lane| lane.label == label) {
+            let mut run = crate::request::queued(&job, lane);
+            run.started_at = stamp;
+            runs.push(run);
+        }
+    }
     Ok(Snapshot {
         bridges,
         builders,
@@ -319,17 +330,25 @@ pub fn evaluate(
         }
     }
     for run in &snapshot.runs {
-        if run.status == BuildStatus::Running
-            && let Some(started) = parse_stamp(&run.started_at)
-            && let Ok(elapsed) = (now - started).to_std()
-            && elapsed > turn_timeout
-        {
-            findings.push(Finding::OverdueBuild {
+        let Some(started) = parse_stamp(&run.started_at) else {
+            continue;
+        };
+        let age = now - started;
+        match run.status {
+            BuildStatus::Queued if age > QUEUE_LIMIT => findings.push(Finding::QueuedBuild {
                 builder: run.host.clone(),
                 build_id: run.id.clone(),
-                elapsed_secs: elapsed.as_secs(),
-                timeout_secs: turn_timeout.as_secs(),
-            });
+                elapsed_secs: age.num_seconds() as u64,
+            }),
+            BuildStatus::Running if age.to_std().is_ok_and(|d| d > turn_timeout) => {
+                findings.push(Finding::OverdueBuild {
+                    builder: run.host.clone(),
+                    build_id: run.id.clone(),
+                    elapsed_secs: age.num_seconds() as u64,
+                    timeout_secs: turn_timeout.as_secs(),
+                });
+            }
+            _ => {}
         }
     }
     priority::check(policy, snapshot, now, &mut findings);
@@ -580,6 +599,16 @@ impl fmt::Display for Finding {
                     .map(|id| clean(id))
                     .collect::<Vec<_>>()
                     .join(", ")
+            ),
+            Self::QueuedBuild {
+                builder,
+                build_id,
+                elapsed_secs,
+            } => write!(
+                f,
+                "build {} on {} has been queued for {elapsed_secs}s (over 15 minutes)",
+                clean(build_id),
+                clean(builder)
             ),
             Self::OverdueBuild {
                 builder,

@@ -1565,7 +1565,7 @@ async fn run_job(
         slot: None,
         worktree: job.worktree,
         reoffered_from: None,
-        queued_ms: queued_ms(enqueued, chrono::Utc::now()),
+        queued_ms: None,
     };
     if !budget.holds(lane.await_wake(bus, cancel)).await {
         return JobOutcome::Retry;
@@ -1580,6 +1580,9 @@ async fn run_job(
     };
     match store::run_revision(bus, &job.id).await {
         Ok(entry) => {
+            meta.queued_ms =
+                attempt_wait(enqueued, entry.as_ref().map(|(s, _)| s), chrono::Utc::now());
+            s0.queued_ms = meta.queued_ms;
             let publisher = publication::Hub {
                 bus,
                 lane,
@@ -2182,6 +2185,8 @@ async fn execute_job(
             // job runs again, so what waiters see is that it is queued.
             let mut s = driven.summary;
             s.status = BuildStatus::Queued;
+            s.started_at = utc_now_stamp();
+            s.queued_ms = None;
             s.ended_at = None;
             s.reason = Some(store::SHUTDOWN_REQUEUE.into());
             // The retry intent first, before any wait on the hub: until the delivery is
@@ -2438,7 +2443,21 @@ async fn admit(
     }
 }
 
-/// How long a job waited, from its note's stamp (whole seconds) to `now`, in milliseconds:
+/// Redelivery keeps the original note, even after hours of execution.
+/// Count only the current wait. A lost requeue write leaves no start for it.
+fn attempt_wait(
+    enqueued: &str,
+    previous: Option<&Summary>,
+    now: DateTime<chrono::Utc>,
+) -> Option<u64> {
+    match previous {
+        None => queued_ms(enqueued, now),
+        Some(s) if s.status == BuildStatus::Queued => queued_ms(&s.started_at, now),
+        Some(_) => None,
+    }
+}
+
+/// How long a job waited, from its queue stamp (whole seconds) to `now`, in milliseconds:
 /// zero when the clocks disagree, `None` for a stamp that is none (hgl-ai#1321).
 fn queued_ms(created_at: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
     let at = hgl_ai_proto::parse_stamp(created_at)?;
@@ -2632,17 +2651,11 @@ const RETURN_DELAY: Duration = Duration::from_secs(1);
 /// unacknowledged: those handed back at the limit, and older ones held elsewhere.
 pub const RECOVERY_ALLOWANCE: usize = 4;
 
-/// The order the lane starts the jobs it holds: those asked for a landing or by hand first,
-/// then those the coordinator asked at a Ready (hgl-ai#1741), each by stream sequence. A
-/// landing's build is never behind one asked at Ready. Among the jobs this lane holds only:
-/// one still in the inbox, past its held limit, is not ranked.
-fn start_order(jobs: impl Iterator<Item = (u64, bool)>) -> Vec<u64> {
-    let (ready, first): (Vec<_>, Vec<_>) = jobs.partition(|(_, at_ready)| *at_ready);
-    first.into_iter().chain(ready).map(|(seq, _)| seq).collect()
-}
-
+/// Only deliveries within the held limit are available for ranking.
 fn held_order(held: &std::collections::BTreeMap<u64, Held>) -> Vec<u64> {
-    start_order(held.iter().map(|(seq, h)| (*seq, h.job.at_ready)))
+    let mut order: Vec<_> = held.keys().copied().collect();
+    order.sort_unstable_by_key(|seq| held[seq].job.queue_order(*seq));
+    order
 }
 
 type Starting = std::collections::BTreeMap<String, watch::Receiver<String>>;
@@ -3131,6 +3144,9 @@ async fn record_queued(
         }
         let b = builder.get_or_insert_with(|| lane.record());
         let mut s = crate::request::queued(&h.job, b);
+        // First publication may be well after dispatch. run_put_queued
+        // preserves an existing queue timestamp, including after a retry.
+        s.started_at.clone_from(&h.d.note.created_at);
         s.recipe_rev = h.submission.revision;
         s.queue_position = Some(place.0);
         s.reason = Some(place.1.clone());
@@ -3771,15 +3787,17 @@ time = "2m"
         assert!(lease.lock().await.is_none());
     }
 
-    /// hgl-ai#1741: a landing's build starts before every build asked at Ready, whatever
-    /// their order in the inbox; each kind keeps its own order.
     #[test]
-    fn a_landings_build_starts_before_the_builds_asked_at_ready() {
-        let held = [(3, true), (4, false), (5, true), (9, false)];
-        assert_eq!(start_order(held.into_iter()), [4, 9, 3, 5]);
-        assert_eq!(start_order([(1, true), (2, true)].into_iter()), [1, 2]);
-        assert_eq!(start_order([(2, false), (1, false)].into_iter()), [2, 1]);
-        assert!(start_order(std::iter::empty()).is_empty());
+    fn redelivery_does_not_count_previous_execution_as_queue_time() {
+        let note = "20261207T101500Z";
+        let now = hgl_ai_proto::parse_stamp("20261207T111530Z").unwrap();
+        let mut run = summary(vec![]);
+        run.status = BuildStatus::Running;
+        assert_eq!(attempt_wait(note, Some(&run), now), None);
+        run.status = BuildStatus::Queued;
+        run.started_at = "20261207T111500Z".into();
+        assert_eq!(attempt_wait(note, Some(&run), now), Some(30_000));
+        assert_eq!(attempt_wait(note, None, now), Some(3_630_000));
     }
 
     /// A scripted hub for admission: its answers (`None`: no answer), a hook run while it

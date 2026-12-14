@@ -309,13 +309,46 @@ fn requeue_window_counts_distinct_builds_per_builder() {
 }
 
 #[test]
+fn queued_builds_over_fifteen_minutes_have_one_incident_across_moves() {
+    let cutoff = now() - TimeDelta::minutes(15);
+    let old = cutoff - TimeDelta::seconds(1);
+    let mut snapshot = Snapshot {
+        runs: vec![
+            run("late", BuildStatus::Queued, old),
+            run("equal", BuildStatus::Queued, cutoff),
+            run("future", BuildStatus::Queued, now() + TimeDelta::minutes(1)),
+            run("running", BuildStatus::Running, old),
+            run("ended", BuildStatus::Pass, old),
+        ],
+        ..Snapshot::default()
+    };
+    let findings = check(&Fleet::default(), &snapshot);
+    assert_eq!(
+        findings,
+        vec![Finding::QueuedBuild {
+            builder: "builder-a".into(),
+            build_id: "late".into(),
+            elapsed_secs: 901,
+        }]
+    );
+    assert!(findings[0].to_string().contains("queued for 901s"));
+    snapshot.runs[0].host = "builder-b".into();
+    assert_eq!(
+        check(&Fleet::default(), &snapshot)[0].incident_key(),
+        findings[0].incident_key()
+    );
+    snapshot.runs[0].status = BuildStatus::Running;
+    assert!(check(&Fleet::default(), &snapshot).is_empty());
+}
+
+#[test]
 fn only_running_builds_older_than_the_turn_timeout_are_orphans() {
     let old = now() - TimeDelta::seconds(7201);
     let snapshot = Snapshot {
         runs: vec![
             run("old", BuildStatus::Running, old),
             run("done", BuildStatus::Pass, old),
-            run("queued", BuildStatus::Queued, old),
+            run("queued", BuildStatus::Queued, now()),
             run("equal", BuildStatus::Running, old + TimeDelta::seconds(1)),
             run("recent", BuildStatus::Running, old + TimeDelta::seconds(2)),
         ],

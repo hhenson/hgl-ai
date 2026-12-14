@@ -101,7 +101,9 @@ async fn publish(bus: &Bus, sender: &Seat, m: &BuildMove, pending: Pending) -> R
     Ok(())
 }
 
-fn movable(source: &Load, q: &Queued) -> bool {
+const GATE_WAIT_SECS: i64 = 5 * 60;
+
+fn movable(source: &Load, q: &Queued, now: i64) -> bool {
     let s = &q.run;
     let job = &q.job;
     let lane = &source.lane;
@@ -126,8 +128,11 @@ fn movable(source: &Load, q: &Queued) -> bool {
     {
         return false;
     }
-    // Do not split a shared admission rank or steal a slot the source
-    // already has for this job. Unranked jobs have publication order only.
+    // A nominally free slot can be stalled in cleanup or readmission.
+    // Only queued gates can outwait that reservation. Never split a rank.
+    let aged_gate = job.verdict.is_some()
+        && q.offered_at
+            .is_some_and(|at| now.saturating_sub(at) > GATE_WAIT_SECS);
     if let Some(place) = s.queue_position {
         if source
             .queued
@@ -136,15 +141,16 @@ fn movable(source: &Load, q: &Queued) -> bool {
         {
             return false;
         }
-        return !lane.ready() || place > lane.slots - lane.busy;
+        return aged_gate || !lane.ready() || place > lane.slots - lane.busy;
     }
     // Before intake, count distinct ranks ahead of this delivery. Repeated
     // subscribers on one rank need only one slot.
-    !lane.ready()
+    aged_gate
+        || !lane.ready()
         || source
             .queued
             .iter()
-            .filter(|other| (other.job.at_ready, other.seq) < (job.at_ready, q.seq))
+            .filter(|other| other.job.queue_order(other.seq) < job.queue_order(q.seq))
             .map(|other| {
                 (
                     other.run.queue_position,
@@ -164,13 +170,15 @@ pub(crate) async fn commit(
     source: &Load,
     q: &Queued,
     dest: &BuilderRecord,
+    now: i64,
 ) -> Result<bool> {
     let job = &q.job;
     let old = &source.lane;
-    if !movable(source, q)
+    if !movable(source, q, now)
         || dest.label == old.label
         || dest.platform != old.platform
         || !dest.ready()
+        || dest.waiting.is_some()
         || !request::owns_delivery(bus, job, &old.label, q.seq)
             .await
             .map_err(build_err)?
@@ -239,6 +247,7 @@ pub(crate) async fn commit(
             && b.inbox == dest.inbox
             && b.platform == old.platform
             && b.ready()
+            && b.waiting.is_none()
             && request::eligible(&recipe.recipe, job, b)
     });
     if let Some(peer) = peer {
@@ -278,6 +287,10 @@ pub(crate) async fn commit(
 }
 
 pub async fn sweep(bus: &Bus, sender: &Seat) -> Result<()> {
+    sweep_at(bus, sender, chrono::Utc::now().timestamp()).await
+}
+
+pub(crate) async fn sweep_at(bus: &Bus, sender: &Seat, now: i64) -> Result<()> {
     Box::pin(recover(bus, sender)).await?;
     let live = live_builders(bus).await?;
     let mut lanes = Vec::new();
@@ -294,12 +307,12 @@ pub async fn sweep(bus: &Bus, sender: &Seat) -> Result<()> {
     let mut work = Vec::new();
     for lane in &lanes {
         for q in &lane.queued {
-            if movable(lane, q) {
+            if movable(lane, q, now) {
                 work.push((lane, q));
             }
         }
     }
-    work.sort_by_key(|(_, q)| (q.job.at_ready, q.seq));
+    work.sort_by_key(|(_, q)| q.job.queue_order(q.seq));
     if work.is_empty() {
         return Ok(());
     }
@@ -315,7 +328,7 @@ pub async fn sweep(bus: &Bus, sender: &Seat) -> Result<()> {
             )
         });
         for dest in peers.iter_mut() {
-            match Box::pin(commit(bus, source, q, dest)).await {
+            match Box::pin(commit(bus, source, q, dest, now)).await {
                 Ok(true) => {
                     Box::pin(recover(bus, sender)).await?;
                     dest.busy += 1;

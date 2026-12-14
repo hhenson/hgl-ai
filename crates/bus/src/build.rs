@@ -431,11 +431,13 @@ impl Bus {
             .collect())
     }
 
-    /// All lanes count, including sleeping, comparison and retired builders.
     /// Include pulled jobs waiting for their first record. A trimmed run keeps
     /// a revision, and a move can outlive its run in the handoff journal.
-    pub async fn build_activity(&self, builders: &[BuilderRecord]) -> Result<BuildActivity> {
-        const FETCH_CONCURRENCY: usize = 16;
+    /// Reconcile against the run scan afterwards so a concurrent claim wins.
+    pub async fn unrecorded_builds(
+        &self,
+        builders: &[BuilderRecord],
+    ) -> Result<BTreeMap<String, (String, BuildJob, String)>> {
         let mut pending = BTreeMap::new();
         for b in builders {
             for (seq, job, stamp) in self.builder_inbox_jobs(&b.inbox, true).await? {
@@ -449,6 +451,13 @@ impl Bus {
                 }
             }
         }
+        Ok(pending)
+    }
+
+    /// All lanes count, including sleeping, comparison and retired builders.
+    pub async fn build_activity(&self, builders: &[BuilderRecord]) -> Result<BuildActivity> {
+        const FETCH_CONCURRENCY: usize = 16;
+        let mut pending = self.unrecorded_builds(builders).await?;
         // Read the runs last, so a claim or move during the inbox scan
         // takes precedence. The visible list limit does not limit this scan.
         let mut activity = BuildActivity::default();

@@ -1462,6 +1462,111 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
     assert!(jobs.iter().any(|job| !job.cold));
 }
 
+/// Even a nominally idle lane can stall. Both a held gate and an
+/// undelivered ordinary build are visible before and after the move.
+#[tokio::test]
+async fn queued_gate_reoffer_beats_routine_work_despite_a_free_source_slot() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    use hgl_ai_build_client::fleet_health::{self, Finding};
+    use hgl_ai_proto::build::{BUILD_VERSION, reply_seat};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let b = &r.b;
+    let sender = settings().coord_seat;
+    let source = idle_holder(&r, &[]).await;
+    let peer = idle_peer(&r, &source, "spare").await;
+    let stamp = "20261201T120000Z";
+    let offered = hgl_ai_proto::parse_stamp(stamp).unwrap();
+    let gate = BuildJob {
+        v: BUILD_VERSION,
+        id: "20261201-120000-aaaaaa".into(),
+        repo: "demo".into(),
+        head: r.head.clone(),
+        base: Some(r.m1.clone()),
+        issue: 7,
+        verdict: Some(r.name.into()),
+        at_ready: true,
+        reply_to: reply_seat("20261201-120000-aaaaaa").unwrap(),
+        requester: "controller".into(),
+        notify: None,
+        train_base: vec![],
+        worktree_trigger: None,
+        worktree: false,
+        source: None,
+        steps: None,
+        recipe_rev: None,
+        keep_going: false,
+        full: false,
+        cold: false,
+    };
+    let routine = BuildJob {
+        id: "20261201-120000-bbbbbb".into(),
+        reply_to: reply_seat("20261201-120000-bbbbbb").unwrap(),
+        at_ready: false,
+        verdict: None,
+        ..gate.clone()
+    };
+    let send = async |job: &BuildJob, prefix: &str| {
+        let mut note = request::note(sender.clone(), &source, job).unwrap();
+        note.created_at = stamp.into();
+        b.send_with_id(&note, &format!("{prefix}-build-{}", job.id))
+            .await
+            .unwrap();
+    };
+    let mut queued = request::queued(&gate, &source);
+    queued.started_at = stamp.into();
+    queued.queue_position = Some(1);
+    queued.recipe_rev = Some(r.rev().await);
+    store::run_put(b, &queued).await.unwrap();
+    send(&gate, "train").await;
+    reoffer::sweep_at(b, &sender, offered.timestamp())
+        .await
+        .unwrap();
+    assert_eq!(store::run_get(b, &gate.id).await.unwrap().unwrap(), queued);
+
+    send(&routine, "auto").await;
+    let late = offered + chrono::TimeDelta::minutes(16);
+    let waiting = async || {
+        let snapshot = fleet_health::read(b, late).await.unwrap();
+        fleet_health::evaluate(
+            &Default::default(),
+            Duration::from_secs(3600),
+            &snapshot,
+            late,
+        )
+        .into_iter()
+        .filter_map(|f| match f {
+            Finding::QueuedBuild {
+                build_id, builder, ..
+            } => Some((build_id, builder)),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = waiting().await;
+    assert_eq!(before[&gate.id], source.label);
+    assert_eq!(before[&routine.id], source.label);
+    reoffer::sweep_at(b, &sender, late.timestamp())
+        .await
+        .unwrap();
+    let after = waiting().await;
+    assert_eq!(after[&gate.id], peer.label);
+    assert_eq!(after[&routine.id], source.label);
+    // A new destination gets its own chance, even though the wait
+    // shown by health spans both lanes.
+    idle_peer(&r, &source, "third").await;
+    let moved = b
+        .state_get(&request::move_key(&gate.id))
+        .await
+        .unwrap()
+        .unwrap();
+    reoffer::sweep_at(b, &sender, moved.created).await.unwrap();
+    assert_eq!(waiting().await, after);
+    r.stop().await;
+}
+
 /// A real destination lane and a full source. Restart with the source's
 /// delivery still outstanding, after winning the run CAS and before dispatch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1491,7 +1596,7 @@ async fn queued_gate_reoffer_resumes_and_produces_one_terminal_receipt() {
         .into_iter()
         .find(|l| l.label == "lab1")
         .unwrap();
-    assert!(reoffer::commit(b, &source, q, &peer).await.unwrap());
+    assert!(reoffer::commit(b, &source, q, &peer, 0).await.unwrap());
     assert!(
         b.state_get(&request::move_key(&job.id))
             .await
@@ -1576,7 +1681,7 @@ async fn queued_reoffer_respects_drain_last_slot_pins_and_a_concurrent_claim() {
     b.builder_put(&peer).await.unwrap();
     let key = hgl_ai_build::service::gate_key(&peer.label);
     b.state_put(&key, "drain").await.unwrap();
-    assert!(!reoffer::commit(b, &source, q, &peer).await.unwrap());
+    assert!(!reoffer::commit(b, &source, q, &peer, 0).await.unwrap());
     b.state_put(&key, "").await.unwrap();
     let mut pinned = q.job.clone();
     pinned.id = hgl_ai_proto::build::new_build_id();
@@ -1584,7 +1689,7 @@ async fn queued_reoffer_respects_drain_last_slot_pins_and_a_concurrent_claim() {
     request::send(b, settings().coord_seat.clone(), &peer, &pinned)
         .await
         .unwrap();
-    assert!(!reoffer::commit(b, &source, q, &peer).await.unwrap());
+    assert!(!reoffer::commit(b, &source, q, &peer, 0).await.unwrap());
     let lanes = b.builders().await.unwrap();
     assert_eq!(
         request::queue_depth(b, &lanes).await.unwrap()[&old.platform],
@@ -1616,7 +1721,7 @@ async fn queued_reoffer_respects_drain_last_slot_pins_and_a_concurrent_claim() {
     let mut other = idle_peer(&r, &old, "other").await;
     other.busy = 0;
     b.builder_put(&other).await.unwrap();
-    assert!(!reoffer::commit(b, &source, q, &other).await.unwrap());
+    assert!(!reoffer::commit(b, &source, q, &other, 0).await.unwrap());
     reoffer::sweep(b, &settings().coord_seat).await.unwrap();
     assert_eq!(
         store::run_get(b, &q.job.id).await.unwrap().unwrap().host,
@@ -1679,7 +1784,7 @@ async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain(
     let source = request::load(b, first.clone()).await.unwrap();
     let q = &source.queued[0];
     assert_eq!(q.revision, 0);
-    assert!(reoffer::commit(b, &source, q, &peer).await.unwrap());
+    assert!(reoffer::commit(b, &source, q, &peer, 0).await.unwrap());
     // Simulate stream expiry between the CAS and restart without waiting
     // for retention. Neither inbox now has the job, but the run counts.
     let js = async_nats::jetstream::new(async_nats::connect(&r.h.url).await.unwrap());
@@ -1741,7 +1846,11 @@ async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain(
     let mut draining = returned;
     draining.lane.state = "draining".into();
     let latest = &draining.queued[0];
-    assert!(reoffer::commit(b, &draining, latest, &peer).await.unwrap());
+    assert!(
+        reoffer::commit(b, &draining, latest, &peer, 0)
+            .await
+            .unwrap()
+    );
     store::cancel_queued(b, &id).await.unwrap();
     assert!(
         !request::owns_delivery(b, &job, &first.label, latest.seq)

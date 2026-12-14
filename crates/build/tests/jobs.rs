@@ -5346,7 +5346,7 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     r.send(&hit).await;
     assert_eq!(r.receipt(&hit.id).await.reused.unwrap().from, first.id);
 
-    // A gate requested at Ready yields its place to later ordinary work.
+    // Later ordinary work and its subscribers stay behind the Ready gate.
     let mut ready = gate_job(&r, "20261211-120006-111111", &r.heads[1], mine());
     ready.at_ready = true;
     let mut ready_run = r.watch_run(&ready.id).await;
@@ -5380,27 +5380,27 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
         let lp = queued(&r, &leader.id).await;
         assert!(
             lp.as_ref()
-                .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID"))),
-            "leader not ranked first: {lp:?}"
+                .is_some_and(|p| p.0 == 2 && (!handover || p.1.contains("outgoing PID"))),
+            "leader not ranked second: {lp:?}"
         );
         let fp = queued(&r, &follower.id).await;
         assert!(
             fp.as_ref().is_some_and(|p| {
-                p.0 == 1 && p.1.contains(&leader.id) && (!handover || p.1.contains("outgoing PID"))
+                p.0 == 2 && p.1.contains(&leader.id) && (!handover || p.1.contains("outgoing PID"))
             }),
-            "follower not attached at rank 1: {fp:?}"
+            "follower not attached at rank 2: {fp:?}"
         );
         let op = queued(&r, &other.id).await;
         assert!(
             op.as_ref()
-                .is_some_and(|p| p.0 == 2 && (!handover || p.1.contains("outgoing PID"))),
-            "other not ranked second: {op:?}"
+                .is_some_and(|p| p.0 == 3 && (!handover || p.1.contains("outgoing PID"))),
+            "other not ranked third: {op:?}"
         );
         let rp = queued(&r, &ready.id).await;
         assert!(
             rp.as_ref()
-                .is_some_and(|p| p.0 == 3 && (!handover || p.1.contains("outgoing PID"))),
-            "ready gate not ranked third: {rp:?}"
+                .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID"))),
+            "ready gate not ranked first: {rp:?}"
         );
         let w = waiting(&r).await;
         assert!(
@@ -5411,19 +5411,16 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     };
     let what = "the repeat took a queue place";
     leader_run
-        .run(what, |s| expect_queued(s, 1, false).then_some(()))
+        .run(what, |s| expect_queued(s, 2, false).then_some(()))
         .await;
     follower_run
         .run(what, |s| {
-            (expect_queued(s, 1, false)
+            (expect_queued(s, 2, false)
                 && s.reason.as_deref().is_some_and(|w| w.contains(&leader.id)))
             .then_some(())
         })
         .await;
     other_run
-        .run(what, |s| expect_queued(s, 2, false).then_some(()))
-        .await;
-    ready_run
         .run(what, |s| expect_queued(s, 3, false).then_some(()))
         .await;
     host.builder(what, |b| {
@@ -5439,20 +5436,20 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     let _ = r.hup.send(true);
     let what = "the incoming builder did not restore the queue";
     leader_run
-        .run(what, |s| expect_queued(s, 1, true).then_some(()))
+        .run(what, |s| expect_queued(s, 2, true).then_some(()))
         .await;
     follower_run
         .run(what, |s| {
-            (expect_queued(s, 1, true)
+            (expect_queued(s, 2, true)
                 && s.reason.as_deref().is_some_and(|w| w.contains(&leader.id)))
             .then_some(())
         })
         .await;
     other_run
-        .run(what, |s| expect_queued(s, 2, true).then_some(()))
+        .run(what, |s| expect_queued(s, 3, true).then_some(()))
         .await;
     ready_run
-        .run(what, |s| expect_queued(s, 3, true).then_some(()))
+        .run(what, |s| expect_queued(s, 1, true).then_some(()))
         .await;
     host.builder(what, |b| {
         b.waiting

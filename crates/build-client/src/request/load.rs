@@ -14,6 +14,9 @@ pub struct Queued {
     pub run: Summary,
     pub revision: u64,
     pub automatic: bool,
+    /// Unix seconds of the offer to this lane. A retry keeps its age, but
+    /// a move gives the destination its own chance to start the job.
+    pub offered_at: Option<i64>,
 }
 
 pub struct Load {
@@ -78,7 +81,7 @@ pub async fn load(bus: &Bus, mut lane: BuilderRecord) -> Result<Load, StoreError
                     None if revision == 0 => {
                         let mut s = super::queued(&job, &lane);
                         s.recipe_rev = job.recipe_rev;
-                        s.started_at = n.created_at;
+                        s.started_at.clone_from(&n.created_at);
                         (s, 0)
                     }
                     _ => continue,
@@ -87,7 +90,16 @@ pub async fn load(bus: &Bus, mut lane: BuilderRecord) -> Result<Load, StoreError
                 // generations, even those still above the ACK floor.
                 if super::owns_delivery(bus, &job, &lane.label, item.seq).await? {
                     let automatic = automatic(&job.id, msg.as_deref());
+                    let offered_at = if run.reoffered_from.is_some() {
+                        // The replacement note preserves the original timestamp.
+                        bus.state_get(&super::move_key(&job.id))
+                            .await?
+                            .map(|e| e.created)
+                    } else {
+                        hgl_ai_proto::parse_stamp(&n.created_at).map(|at| at.timestamp())
+                    };
                     queued.entry(job.id.clone()).or_insert(Queued {
+                        offered_at,
                         seq: item.seq,
                         job,
                         run,
