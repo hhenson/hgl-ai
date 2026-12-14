@@ -1812,7 +1812,7 @@ impl<F: Forge> Gather<'_, F> {
         head: &str,
         main: &str,
         candidates: &BTreeMap<&str, Verdict>,
-        declared: &[hgl_ai_build::recipe::Generated],
+        declared: &[hgl_ai_build_client::recipe::Generated],
         verdicts: &Read<Verdicts>,
     ) -> Read<Option<ReviewChain>> {
         let globals = &self.rules.global_paths;

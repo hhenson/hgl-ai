@@ -131,7 +131,7 @@ impl Chain {
     /// A declaration only matters when the walk needed one of its paths.
     pub(crate) fn generated(
         self,
-        declared: &[hgl_ai_build::recipe::Generated],
+        declared: &[hgl_ai_build_client::recipe::Generated],
     ) -> Option<super::generated::GeneratedCarry> {
         (!self.generated.is_empty()).then(|| {
             super::generated::GeneratedCarry::new(declared, self.ancestors, &self.generated)
