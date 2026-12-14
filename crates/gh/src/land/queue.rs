@@ -209,6 +209,9 @@ pub struct OperatorInbox {
     /// Live in the note fold, but omitted by the PR scan or exact read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) unlisted: Origins,
+    /// First unlisted ask that did not fit. Replay the suffix from notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replay_from: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -233,6 +236,11 @@ pub(crate) struct Origin {
 type Origins = BTreeMap<u64, Origin>;
 
 impl OperatorInbox {
+    fn covered(&self) -> u64 {
+        self.replay_from
+            .map_or(self.through, |seq| seq.saturating_sub(1))
+    }
+
     pub(crate) async fn load(bus: &Bus) -> Result<(Option<Self>, u64)> {
         let key = hgl_ai_proto::KEY_COORD_OPERATOR;
         let (entry, revision) = bus.state_last_bytes(key).await?;
@@ -259,6 +267,7 @@ struct Fold {
     open: BTreeMap<(String, u64), LandAsk>,
     // The body of each ask must still have a retained source note.
     latest: BTreeMap<(String, u64), u64>,
+    deleted: BTreeSet<u64>,
 }
 
 impl Fold {
@@ -321,7 +330,7 @@ fn apply(
         if let Some((repo, pr, head)) = landed(&note, controller) {
             if open
                 .get(&(repo.clone(), pr))
-                .is_some_and(|ask| ask.head.eq_ignore_ascii_case(head))
+                .is_some_and(|ask| seq >= ask.seq && ask.head.eq_ignore_ascii_case(head))
             {
                 open.remove(&(repo, pr));
             }
@@ -330,7 +339,8 @@ fn apply(
         if let Some(update) = withdrawal(&note, controller, operator) {
             let key = (update.repo, update.pr);
             if open.get(&key).is_some_and(|ask| {
-                update.seq.is_none_or(|seq| ask.seq == seq)
+                seq >= ask.seq
+                    && update.seq.is_none_or(|seq| ask.seq == seq)
                     && update
                         .head
                         .is_none_or(|head| ask.head.eq_ignore_ascii_case(head))
@@ -343,13 +353,26 @@ fn apply(
             continue;
         };
         new.seq = seq;
-        fold.latest.insert(key(&new.repo, new.pr), seq);
-        match open.get_mut(&key(&new.repo, new.pr)) {
-            Some(current) if current.head == new.head => {
+        let k = key(&new.repo, new.pr);
+        // A listed ask can be newer than the suffix we must replay.
+        if open.get(&k).is_some_and(|current| current.seq > seq) {
+            continue;
+        }
+        // A missing note between copies might have withdrawn the first one.
+        let prior = fold.latest.insert(k.clone(), seq);
+        match open.get_mut(&k) {
+            Some(current)
+                if current.head == new.head
+                    && fold
+                        .deleted
+                        .range(prior.unwrap_or(current.seq)..seq)
+                        .next()
+                        .is_none() =>
+            {
                 current.body = new.body;
             }
             _ => {
-                open.insert(key(&new.repo, new.pr), new);
+                open.insert(k, new);
             }
         }
     }
@@ -376,6 +399,7 @@ pub async fn history(bus: &Bus, settings: &Settings) -> Result<Vec<LandAsk>> {
 /// original so a retained duplicate keeps its sequence and replay boundary.
 #[derive(Default)]
 pub(crate) struct History {
+    pub(crate) committed: Option<u64>,
     stream: String,
     through: u64,
     fold: Fold,
@@ -391,6 +415,7 @@ impl History {
     /// consume no space, and most identities are already in the inbox.
     pub(crate) fn checkpoint(&self, inbox: &mut OperatorInbox) {
         inbox.through = self.through;
+        inbox.replay_from = None;
         let listed: BTreeSet<_> = inbox.open.iter().map(|a| a.seq).collect();
         inbox.unlisted = self
             .fold
@@ -409,6 +434,18 @@ impl History {
                 )
             })
             .collect();
+        // Give the visible inbox priority. Remove newest origins first so
+        // the shortest possible suffix has to be rebuilt on restart.
+        if !inbox.unlisted.is_empty() {
+            let mut bytes = serde_json::to_vec(inbox).unwrap().len();
+            // Reserve room for replay_from and the KV write headers.
+            while bytes > hgl_ai_bus::MAX_VALUE_BYTES - 1024
+                && let Some((seq, origin)) = inbox.unlisted.pop_last()
+            {
+                bytes -= serde_json::to_vec(&origin).unwrap().len() + seq.to_string().len() + 3;
+                inbox.replay_from = Some(seq);
+            }
+        }
     }
 
     pub(crate) async fn refresh(
@@ -417,10 +454,13 @@ impl History {
         settings: &Settings,
         previous: Option<&OperatorInbox>,
     ) -> Result<Refreshed> {
-        let (stream, mut first, last) = bus.notes_window().await?;
+        let (stream, mut first, last, deleted) = bus.notes_window_with_deletions().await?;
         // A lost unread note could be a withdrawal or a change of head.
         // Neither a warm cache nor a checkpoint can bridge that gap.
-        if self.stream != stream || first > self.through.saturating_add(1) {
+        if self.stream != stream
+            || first > self.through.saturating_add(1)
+            || self.fold.deleted != deleted
+        {
             *self = Self {
                 stream: stream.clone(),
                 ..Self::default()
@@ -435,12 +475,13 @@ impl History {
                     && p.through <= last
             });
             let mut fold = saved.map_or_else(|| self.fold.clone(), Fold::resume);
-            let covered = saved.map_or(0, |p| p.through);
+            fold.deleted = deleted;
+            let covered = saved.map_or(0, OperatorInbox::covered);
             let from = first.max(self.through + 1);
             read_into(bus, settings, &mut fold, from, last, covered).await?;
             // Do not commit a partial page if retention raced the read.
-            let (current, retained, _) = bus.notes_window().await?;
-            if current != stream || retained > from {
+            let (current, retained, _, gaps) = bus.notes_window_with_deletions().await?;
+            if current != stream || retained > from || gaps != fold.deleted {
                 return Err(Error::Invalid(
                     "Land note history changed during replay".into(),
                 ));
@@ -449,6 +490,7 @@ impl History {
             self.fold = fold;
             self.through = last;
         }
+        self.committed = None;
         self.fold.expire(first);
         Ok(Refreshed {
             stream,
@@ -728,11 +770,59 @@ mod tests {
             resolved: BTreeSet::new(),
             through: 0,
             unlisted: Origins::new(),
+            replay_from: None,
         };
         history.checkpoint(&mut inbox);
         assert_eq!(inbox.unlisted.len(), 1);
         assert_eq!(inbox.unlisted[&30_001].head, B);
         assert!(serde_json::to_vec(&inbox).unwrap().len() < hgl_ai_bus::MAX_VALUE_BYTES);
+    }
+
+    #[test]
+    fn moved_asks_leave_space_for_paging_and_replay_from_retained_notes() {
+        let mut history = History {
+            stream: "stream".into(),
+            through: 12_002,
+            ..History::default()
+        };
+        let moved = (1..=12_000).map(|i| {
+            let mut n = note(1, Kind::Note, &format!("Land: alpha#{} head {A}", i + 10));
+            n.note.issue = i + 10;
+            n.seq = i;
+            n
+        });
+        let mut current = ask_note(2, B);
+        current.seq = history.through;
+        let notes = moved.chain([current]);
+        apply(
+            &mut history.fold,
+            notes.clone(),
+            &controller(),
+            &operator(),
+            0,
+        );
+        let mut inbox: OperatorInbox = serde_json::from_value(serde_json::json!({
+            "stream":"stream", "checked_at":DateTime::UNIX_EPOCH, "ack_floor":0,
+            "open":[{"seq": history.through, "repo":"alpha", "pr":7, "head":B,
+                "asked_at":"2026-12-06T00:00:02Z", "acknowledged":false, "alerted":false}]
+        }))
+        .unwrap();
+        history.checkpoint(&mut inbox);
+        let saved = serde_json::to_vec(&inbox).unwrap();
+        assert!(saved.len() < hgl_ai_bus::MAX_VALUE_BYTES);
+        let saved: OperatorInbox = serde_json::from_slice(&saved).unwrap();
+        assert!(saved.replay_from.is_some());
+        assert_eq!(saved.open[0].seq, history.through);
+        let mut resumed = Fold::resume(&saved);
+        apply(
+            &mut resumed,
+            notes,
+            &controller(),
+            &operator(),
+            saved.covered(),
+        );
+        resumed.expire(1);
+        assert_eq!(resumed.open, history.fold.open);
     }
 
     #[test]

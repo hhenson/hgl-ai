@@ -82,6 +82,7 @@ impl OperatorInbox {
             resolved,
             through: 0,
             unlisted: Default::default(),
+            replay_from: None,
         }
     }
 
@@ -138,10 +139,17 @@ impl OperatorInbox {
         }
     }
 
-    async fn save(&mut self, bus: &Bus, revision: u64, history: &queue::History) -> Result<u64> {
+    async fn save(
+        &mut self,
+        bus: &Bus,
+        revision: u64,
+        history: &mut queue::History,
+    ) -> Result<u64> {
         history.checkpoint(self);
         let value = serde_json::to_string(self).expect("operator snapshot encodes");
-        Ok(bus.state_replace(KEY, &value, revision).await?)
+        let saved = bus.state_replace(KEY, &value, revision).await?;
+        history.committed = self.replay_from.is_none().then_some(saved);
+        Ok(saved)
     }
 
     /// Apply every control that arrived during replay or an exact read.
@@ -262,6 +270,11 @@ pub(crate) async fn check<F: Forge>(
     forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
 ) -> Result<()> {
     let (previous, revision) = OperatorInbox::load(bus).await?;
+    // Only reuse a fold published by this process at the revision just read.
+    // A failed CAS or interrupted round may have consumed uncommitted notes.
+    if history.committed != Some(revision) {
+        *history = queue::History::default();
+    }
     let notes = history.refresh(bus, settings, previous.as_ref()).await?;
     let ack = bus.inbox_ack(&Seat::new("operator")?).await?;
     let prior: BTreeSet<u64> = previous

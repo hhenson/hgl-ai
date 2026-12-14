@@ -221,8 +221,44 @@ async fn withdrawal_of_an_expired_original_still_clears_its_duplicate() {
 }
 
 #[tokio::test]
+async fn failed_checkpoint_cannot_extend_the_next_round_across_expiry() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let fx = current();
+    let mut history = History::default();
+    bus.send(&ask("alpha")).await.unwrap();
+    check_with(&bus, &fx, start(), &mut history).await.unwrap();
+    let saved = bus.state_get(operator::KEY).await.unwrap().unwrap();
+    let lost = bus.send_with_id(&ask("alpha"), "second").await.unwrap().seq;
+    let pause = bus.pause_write_fixture(operator::KEY, 0);
+    let (result, ()) = tokio::join!(check_with(&bus, &fx, start(), &mut history), async {
+        pause.wait().await;
+        bus.state_put(operator::KEY, &saved.value).await.unwrap();
+        pause.wait().await;
+    });
+    assert!(matches!(
+        result,
+        Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+    ));
+    let fresh = bus.send_with_id(&ask("alpha"), "third").await.unwrap().seq;
+    expire(&h, lost);
+    assert_eq!(
+        land::queue::history(&bus, &fx.s).await.unwrap()[0].seq,
+        fresh
+    );
+    bus.send(&control(
+        "alpha",
+        &format!("Land update: alpha#7 Land ask {fresh} withdrawn"),
+    ))
+    .await
+    .unwrap();
+    check_with(&bus, &fx, start(), &mut history).await.unwrap();
+    assert!(snapshot(&bus).await.open.is_empty());
+}
+
+#[tokio::test]
 async fn unread_retention_gap_starts_a_new_identity_warm_or_cold() {
-    for restart in [false, true] {
+    for (restart, interior) in [(false, false), (true, false), (false, true), (true, true)] {
         let Some(h) = hub() else { return };
         let bus = bus(&h).await;
         let fx = current();
@@ -241,7 +277,16 @@ async fn unread_retention_gap_starts_a_new_identity_warm_or_cold() {
             .await
             .unwrap()
             .seq;
-        expire(&h, lost);
+        if interior {
+            let reply = js_api(
+                &h.url,
+                "$JS.API.STREAM.MSG.DELETE.HGL_NOTES",
+                &json!({"seq": lost}).to_string(),
+            );
+            assert!(reply.contains("\"success\":true"), "{reply}");
+        } else {
+            expire(&h, lost);
+        }
         if restart {
             history = History::default();
         }
