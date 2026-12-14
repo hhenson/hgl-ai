@@ -174,6 +174,9 @@ struct PullHistory {
     reviews: BTreeMap<(String, Seat), u64>,
     /// The latest receipt by head and reviewer, with the original note's sequence.
     receipts: BTreeMap<(String, Seat), (u64, Verdict)>,
+    /// Current-head stage receipts by original sequence. A second clean
+    /// from the same seat must not hide the clean that opened the round.
+    stages: BTreeMap<u64, (Model, Seat, Verdict)>,
     /// The first sequence of each receipt note, by [`original`].
     originals: BTreeMap<u64, u64>,
     sendbacks: BTreeSet<String>,
@@ -204,6 +207,27 @@ impl PullHistory {
         self.receipts
             .get(review)
             .is_some_and(|(receipt, _)| *receipt > request)
+    }
+
+    fn final_covered(&self, head: &str, hosts: &[HostRecord]) -> bool {
+        let mut rounds = policy::Reviews::new(policy::Rule::Final);
+        for (index, (&seq, (model, seat, verdict))) in self.stages.iter().enumerate() {
+            rounds.record(
+                head,
+                seq,
+                index,
+                *verdict,
+                true,
+                (Some(*model), seat.as_str()),
+            );
+        }
+        rounds.at(head).verdict() == Some(Verdict::Clean)
+            || self.reviews.iter().any(|(review @ (sha, seat), &request)| {
+                sha == head
+                    && !self.answered(review, request)
+                    && Model::Astra.serves(hosts, seat)
+                    && rounds.follows_sol(head, request, seat.as_str())
+            })
     }
 
     fn handoff(&self, pr: u64, head: &str, reason: ReadyReason) -> ReadyHandoff {
@@ -258,7 +282,6 @@ impl History {
         let receipt = if n.kind == Kind::Receipt {
             let Some(receipt) =
                 state::bound_receipt(&settings.owner, n, n.recipient == settings.controller)
-                    .filter(|r| state::reviewer_family_matches(hosts, r) == Some(true))
             else {
                 return;
             };
@@ -305,12 +328,12 @@ impl History {
             }
             return;
         }
-        if !pulls
+        let Some(pull) = pulls
             .iter()
-            .any(|p| p.pr.row.repo == key.repo && p.number() == key.issue)
-        {
+            .find(|p| p.pr.row.repo == key.repo && p.number() == key.issue)
+        else {
             return;
-        }
+        };
         match (n.kind, receipt) {
             (Kind::Review, _)
                 if n.sender == settings.controller || n.sender == settings.coord_seat =>
@@ -335,6 +358,16 @@ impl History {
                 // whether or not the original is still retained.
                 let seq = review_sequence(item.seq, id);
                 let seq = *past.originals.entry(original(n)).or_insert(seq);
+                if pull.pr.row.head == head
+                    && let Some(model) = Model::parse(receipt.family, &receipt.model)
+                    && crate::gate::land_check::Seats::from_hosts(hosts).accepts_review(n, &receipt)
+                {
+                    past.stages
+                        .insert(seq, (model, n.sender.clone(), receipt.verdict));
+                }
+                if state::reviewer_family_matches(hosts, &receipt) != Some(true) {
+                    return;
+                }
                 let review = (head, n.sender.clone());
                 // An answer to a superseded request does not finish another round.
                 // Use the original receipt's position even when replaying a forward.
@@ -1000,13 +1033,7 @@ impl Facts<'_> {
                         {
                             return Ok(Action::Candidate { pr });
                         }
-                        // A request from before this Sol round cannot satisfy its final.
-                        let sol_seq = past.receipts[&requested].0;
-                        if past.reviews.iter().any(|((sha, seat), request)| {
-                            sha == head
-                                && *request > sol_seq
-                                && Model::Astra.serves(&self.hosts, seat)
-                        }) {
+                        if past.final_covered(head, &self.hosts) {
                             return Ok(Action::AlreadyRouted);
                         }
                         let requirement = if self.capabilities.is_empty() {
@@ -4852,7 +4879,33 @@ mod tests {
                 finding.body = sol.body.replace("clean", "findings");
                 let mut fresh = sol.clone();
                 fresh.body = sol.body.replace("ok", "fixed");
-                for (seq, note) in [(4, final_clean), (5, finding), (6, fresh.clone())] {
+                // More evidence in the same round needs no second request,
+                // both while Astra is working and after a distinct seat answers.
+                for (seq, evidence) in [(4, "additional"), (6, "confirmed")] {
+                    if seq == 6 {
+                        f.history.record(
+                            StreamNote::new(5, final_clean.clone()),
+                            None,
+                            &f.pulls,
+                            f.settings,
+                            &f.hosts,
+                        );
+                    }
+                    let mut repeated = sol.clone();
+                    repeated.body = sol.body.replace("ok", evidence);
+                    f.history.record(
+                        StreamNote::new(seq, repeated.clone()),
+                        None,
+                        &f.pulls,
+                        f.settings,
+                        &f.hosts,
+                    );
+                    assert!(matches!(
+                        fx.run(f.plan(&fx.gh, &repeated)).await.unwrap(),
+                        Action::AlreadyRouted
+                    ));
+                }
+                for (seq, note) in [(7, finding), (8, fresh.clone())] {
                     f.history.record(
                         StreamNote::new(seq, note),
                         None,
@@ -4868,7 +4921,7 @@ mod tests {
                 );
                 let ask = review_note(&f.settings.coord_seat, &action, &fresh, "");
                 f.history.record(
-                    StreamNote::new(7, ask),
+                    StreamNote::new(9, ask),
                     None,
                     &f.pulls,
                     f.settings,

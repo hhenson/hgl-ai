@@ -538,11 +538,119 @@ async fn a_duplicate_land_ask_keeps_its_sol_approval() {
     let open = crate::land::queue::history(&b, &fx.s).await.unwrap();
     let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
     fx.run(crate::land::check::record_ask_review(
-        &forge, &fx.s, &b, &open[0],
+        &forge,
+        &fx.s,
+        &b,
+        &open[0],
+        Some(&"a".repeat(40)),
     ))
     .await
     .unwrap();
     let after = b.state_get(&key).await.unwrap().unwrap();
     assert_eq!(after.value, before.value);
     assert_eq!(after.revision, before.revision);
+}
+
+#[tokio::test]
+async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
+    use crate::gate::policy::SolApproval;
+    use crate::testutil::forgejo::git::Repos;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let git = Repos::new();
+    let head = git.head(7);
+    let main = git.advance_main();
+    let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
+    let fx = Fixture::with_clone_url("alpha", &remote.url);
+    fx.api.set(|r| {
+        r.main = main.clone();
+        r.pull(7, &head);
+        r.change_file(7, "src/lib.rs", "", "new line");
+        r.issue(980);
+    });
+    crate::authors::record(&b, "alpha", 7, [980], [hgl_ai_proto::Family::Gpt])
+        .await
+        .unwrap();
+    let mut body = crate::testutil::json("receipt.json");
+    body["head"] = head.clone().into();
+    body["main"] = main.clone().into();
+    body["family"] = "gpt".into();
+    body["model"] = "gpt-6.2-sol".into();
+    let mut receipt = Note::new(
+        Seat::new("r1").unwrap(),
+        fx.s.controller.clone(),
+        Kind::Receipt,
+        body.to_string(),
+    );
+    receipt.repo = Some("alpha".into());
+    receipt.issue = 7;
+    receipt.head = Some(head.clone());
+    receipt.receipt_identity = Some((
+        hgl_ai_proto::Role::Reviewer,
+        "gpt".into(),
+        "gpt-6.2-sol".into(),
+    ));
+    b.send(&receipt).await.unwrap();
+    let mut approval = SolApproval {
+        main: git.base.clone(),
+        head: head.clone(),
+        reviewer: "r1".into(),
+        model: "gpt-6.2-sol".into(),
+    };
+    SolApproval::record(&b, "alpha", 7, Some(approval.clone()))
+        .await
+        .unwrap();
+    b.send(&control(
+        "alpha",
+        &format!("Land: alpha#7 head {head} onto main {}", git.base),
+    ))
+    .await
+    .unwrap();
+    let mut ask = crate::land::queue::history(&b, &fx.s)
+        .await
+        .unwrap()
+        .remove(0);
+    ask.body = format!("Land: alpha#7 head {head} onto main {main}");
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+        let report = Box::pin(land::check::check(
+            &forge,
+            &fx.s,
+            &b,
+            "alpha",
+            7,
+            Some(&head),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(report.main.as_ref(), Some(&main), "{}", report.text());
+        assert_eq!(
+            report.lines[7].status,
+            land::check::Status::Missing,
+            "{}",
+            report.text()
+        );
+        Box::pin(land::check::record_ask_review(
+            &forge,
+            &fx.s,
+            &b,
+            &ask,
+            Some(&main),
+        ))
+        .await
+        .unwrap();
+        let saved = b
+            .state_get(&SolApproval::key("alpha", 7))
+            .await
+            .unwrap()
+            .unwrap();
+        approval.main = main;
+        assert_eq!(
+            saved.value,
+            serde_json::to_string(&approval).unwrap(),
+            "{}",
+            report.text()
+        );
+    })
+    .await;
 }

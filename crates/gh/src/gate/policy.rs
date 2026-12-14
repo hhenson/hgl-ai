@@ -411,6 +411,15 @@ impl<'a> Reviews<'a> {
         }
     }
 
+    /// A pending request and a completed final cover the same Sol round.
+    pub fn follows_sol(&self, head: &str, seq: u64, reviewer: &str) -> bool {
+        self.by_head.get(head).is_some_and(|rounds| {
+            rounds.sol.iter().any(|&(prior, _, seat)| {
+                prior < seq && seat != reviewer && rounds.sol_finding.is_none_or(|f| f < prior)
+            })
+        })
+    }
+
     pub fn at(&self, head: &str) -> Review {
         let Some(rounds) = self.by_head.get(head) else {
             return Review {
@@ -432,10 +441,7 @@ impl<'a> Reviews<'a> {
             Rule::Final => rounds
                 .astra
                 .iter()
-                .filter(|(seq, _, seat)| {
-                    sol.clone()
-                        .any(|(prior, _, other)| prior < seq && other != seat)
-                })
+                .filter(|(seq, _, seat)| self.follows_sol(head, *seq, seat))
                 .map(|&(seq, i, _)| (seq, i))
                 .max(),
         };

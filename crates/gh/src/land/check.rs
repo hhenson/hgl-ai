@@ -2281,16 +2281,28 @@ pub async fn record_ask_review(
     s: &Settings,
     bus: &Bus,
     ask: &LandAsk,
+    verified_main: Option<&str>,
 ) -> Result<()> {
     let LandAsk { repo, pr, head, .. } = ask;
-    // A repeat of the open ask keeps its original evidence. Running the
-    // check again would fail item 8 on that very ask and erase the decision.
-    if queue::history(bus, s)
-        .await?
-        .iter()
-        .any(|a| a.repo == *repo && a.pr == *pr && a.head == *head)
-    {
-        return Ok(());
+    let mut asks = queue::history(bus, s).await?;
+    // The queue coalesces by head. The review decision also depends on
+    // the base verified by the build citations (or live main without builds).
+    let same_head = |a: &LandAsk| a.repo == *repo && a.pr == *pr && a.head == *head;
+    let mut base = verified_main.map(str::to_owned);
+    if asks.iter().any(same_head) {
+        if base.is_none() {
+            base = Some(forge.main_head(repo).await?);
+        }
+        if let Some(record) = bus.state_get(&policy::SolApproval::key(repo, *pr)).await?
+            && let Some(saved) = serde_json::from_str::<Option<policy::SolApproval>>(&record.value)
+                .map_err(|_| crate::invalid("invalid Sol approval"))?
+            && saved.head == *head
+            && Some(&saved.main) == base.as_ref()
+        {
+            return Ok(());
+        }
+        // Only this replacement can ignore its own open ask at item 8.
+        asks.retain(|a| !same_head(a));
     }
     let mut approval = None;
     if s.gate_rules(repo).receipt
@@ -2304,7 +2316,14 @@ pub async fn record_ask_review(
                         == Some(policy::Model::Sol)
             })
     {
-        let report = Box::pin(check(forge, s, bus, repo, *pr, Some(head))).await?;
+        let report = Box::pin(check_with_asks(forge, s, bus, repo, *pr, Some(head), asks)).await?;
+        if let Some(base) = base
+            && report.main.as_ref() != Some(&base)
+        {
+            return Err(crate::invalid(
+                "main changed or unread after Land verification",
+            ));
+        }
         approval = report.sol;
     }
     policy::SolApproval::record(bus, repo, *pr, approval).await
@@ -2326,10 +2345,23 @@ pub async fn check<F: Forge>(
         check_head(asked)
             .map_err(|_| Error::Invalid("HEAD must be a full 40-hex commit".into()))?;
     }
+    let asks = queue::history(bus, s).await?;
+    Box::pin(check_with_asks(forge, s, bus, repo, pr, asked, asks)).await
+}
+
+async fn check_with_asks(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    asked: Option<&str>,
+    asks: Vec<LandAsk>,
+) -> Result<Report> {
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
     let hosts = bus.hosts().await?;
-    let shared = shared_facts(bus, s, repo, &rules, &hosts, queue::history(bus, s).await?).await?;
+    let shared = shared_facts(bus, s, repo, &rules, &hosts, asks).await?;
     let target = forge.land_pull(repo, pr).await?;
     let open = forge.open_pr_heads(repo).await.map_err(|e| reason(&e));
     let evidence = read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?;
