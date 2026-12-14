@@ -292,8 +292,8 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/bridge/src/lock.rs",
-        "turn_patiently",
-        "turn lock poll",
+        "patient_turn",
+        "bounded turn lock retry while a forked child may still hold the descriptor",
     ),
     (
         "crates/bridge/src/note_send.rs",
