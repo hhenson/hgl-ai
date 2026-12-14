@@ -30,6 +30,28 @@ pub struct StepTree {
 
 pub(crate) const MAX_INCOMPLETE: usize = 8;
 
+/// A blind sweep with no live leader has nobody to signal. Start the
+/// grace with the first actual target, then keep it across census gaps.
+#[derive(Default)]
+pub(crate) struct KillGrace(Option<Duration>);
+
+impl KillGrace {
+    pub(crate) fn started(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn record(&mut self, elapsed: Duration, leader_live: bool, workers: usize) {
+        if leader_live || workers != 0 {
+            self.0.get_or_insert(elapsed);
+        }
+    }
+
+    pub(crate) fn overdue(&self, elapsed: Duration) -> bool {
+        self.0
+            .is_some_and(|start| elapsed.saturating_sub(start) >= Duration::from_secs(5))
+    }
+}
+
 /// The watchdog lost visibility. The caller must still prove the profile
 /// empty before releasing its charge. Never include process data here.
 #[derive(Debug, Default, thiserror::Error)]
@@ -384,8 +406,7 @@ mod tests {
     }
 
     #[cfg(feature = "integration-tests")]
-    #[test]
-    fn lost_marker_keeps_the_waiter_until_reap_and_successful_retirement() {
+    fn child_with_missing_marker() -> (tempfile::TempDir, crate::CapChild) {
         use crate::{CapCommand, CapSpec};
         use std::process::{Command, Stdio};
 
@@ -406,6 +427,51 @@ mod tests {
         .spawn()
         .unwrap();
         child.track_step(tree);
+        (dir, child)
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn cleanup_gaps_preserve_established_memory_and_time_limits() {
+        for timeout in [false, true] {
+            let (_dir, child) = child_with_missing_marker();
+            let mut first = true;
+            let paused = std::cell::Cell::new(false);
+            let mut removals = 0;
+            let (out, _) = child
+                .supervise_profile(
+                    |_| timeout,
+                    |tree, pid| {
+                        if std::mem::take(&mut first) {
+                            Sample {
+                                rss: if timeout { 1 } else { 2 << 30 },
+                                ..Sample::new()
+                            }
+                        } else if paused.get() {
+                            Sample::new()
+                        } else {
+                            tree.sample(pid)
+                        }
+                    },
+                    Some(&mut |_| paused.set(true)),
+                    || {
+                        removals += 1;
+                        removals == 2
+                    },
+                )
+                .unwrap();
+            assert!(paused.get());
+            assert_eq!(removals, 2);
+            assert_eq!(out.memory_limit, !timeout);
+            assert_eq!(out.time_limit, timeout);
+            assert_ne!(out.status, 0);
+        }
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn lost_marker_keeps_the_waiter_until_reap_and_successful_retirement() {
+        let (_dir, child) = child_with_missing_marker();
         let leader = child.id();
         let paused = std::cell::Cell::new(false);
         let mut attempts = 0;
@@ -493,6 +559,18 @@ mod tests {
         let error = census.observe(&leader, false, true).unwrap().unwrap();
         assert!(error.to_string().contains("Unpinned"));
         assert!(error.to_string().contains("LeaderRss"));
+    }
+
+    #[test]
+    fn an_orphan_first_seen_after_a_blind_sweep_gets_its_kill_grace() {
+        let mut grace = KillGrace::default();
+        grace.record(Duration::ZERO, false, 0);
+        let seen = Duration::from_secs(30);
+        assert!(!grace.started());
+        grace.record(seen, false, 1);
+        grace.record(Duration::from_secs(31), false, 0);
+        grace.record(Duration::from_secs(32), false, 1);
+        assert_eq!(grace.0, Some(seen));
     }
 
     #[test]

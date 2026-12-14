@@ -4374,6 +4374,7 @@ time = "2m"
             let wait = crate::exec::ResourceWait::new(&Cancel::default());
             let (permit, _, _) = pool.build().provision(60, &wait).unwrap();
             permit.registration().census_lost(&Default::default());
+            pool.flush_usage();
             let pending = lane.record();
             assert!(!pending.reachable);
             assert_eq!(pending.reason, lane.step_pause());

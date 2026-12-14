@@ -6,6 +6,8 @@ use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -113,10 +115,25 @@ impl Running {
     }
 }
 
-type Start = (SliceRegistration, Option<String>, Duration);
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+struct CensusHold {
+    lost: AtomicBool,
+    queued: AtomicBool,
+}
+
+enum Usage {
+    Start(SliceRegistration, Option<String>, Duration),
+    #[cfg(target_os = "macos")]
+    CensusLost(SliceRegistration, String),
+    #[cfg(all(target_os = "macos", test))]
+    Flush(std::sync::mpsc::Sender<()>),
+}
 
 pub(crate) struct Host {
-    starts: std::sync::mpsc::Sender<Start>,
+    usage: std::sync::mpsc::Sender<Usage>,
+    #[cfg(target_os = "macos")]
+    census_holds: AtomicUsize,
     pub total: u64,
     sample: Box<dyn Fn() -> std::io::Result<Capacity> + Send + Sync>,
     pub allows_slices: bool,
@@ -254,19 +271,31 @@ impl Host {
         // Never wait on a pool lock or ledger I/O between spawn and child.wait().
         // The worker holds only weak registrations while idle. If unavailable,
         // the full byte and job reservations remain in force until release.
-        let (starts, reports) = std::sync::mpsc::channel::<Start>();
+        let (usage, reports) = std::sync::mpsc::channel();
         if let Err(e) = std::thread::Builder::new()
             .name("step-usage".into())
             .spawn(move || {
-                for (registration, slice, at) in reports {
-                    registration.record_start(slice, at);
+                for report in reports {
+                    match report {
+                        Usage::Start(registration, slice, at) => {
+                            registration.record_start(slice, at)
+                        }
+                        #[cfg(target_os = "macos")]
+                        Usage::CensusLost(registration, reason) => {
+                            registration.publish_loss(reason)
+                        }
+                        #[cfg(all(target_os = "macos", test))]
+                        Usage::Flush(done) => done.send(()).unwrap(),
+                    }
                 }
             })
         {
             tracing::warn!("step usage worker unavailable: {e}");
         }
         Arc::new(Self {
-            starts,
+            usage,
+            #[cfg(target_os = "macos")]
+            census_holds: AtomicUsize::new(0),
             total,
             sample: Box::new(sample),
             profiles: false,
@@ -316,9 +345,15 @@ impl Host {
     pub(crate) fn fall_back(&self) {
         let mut state = self.state.lock().unwrap();
         if self.serial.set(()).is_ok() {
-            // A queued sibling can no longer backfill ahead of the first
-            // step. Rebuild queues in serial order or it could block that step.
-            self.remove_waiters(&mut state, |_| true);
+            // Keep each client's earliest recipe step in its original
+            // position, including single-request SDK clients.
+            let mut first = BTreeMap::new();
+            for w in &state.queue {
+                let (client, step) = w.key;
+                let index = first.entry(client).or_insert(step);
+                *index = (*index).min(step);
+            }
+            self.remove_waiters(&mut state, |(client, step)| first[&client] != step);
             drop(state);
             #[cfg(target_os = "macos")]
             if let Some(report) = self.on_serial.get() {
@@ -336,6 +371,10 @@ impl Host {
             .values()
             .next()
             .cloned()
+            .or_else(|| {
+                (self.census_holds.load(Ordering::SeqCst) != 0)
+                    .then(|| "step profile cleanup pending, waiting for the usage worker".into())
+            })
             .or_else(|| self.shared_cleanup.lock().unwrap().clone());
         #[cfg(not(target_os = "macos"))]
         None
@@ -478,6 +517,13 @@ impl Host {
         }
     }
 
+    #[cfg(all(target_os = "macos", test))]
+    pub(crate) fn flush_usage(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.usage.send(Usage::Flush(tx)).unwrap();
+        rx.recv().unwrap();
+    }
+
     #[cfg(test)]
     pub(super) fn wait_for_queued(&self) {
         let (state, _) = self
@@ -608,6 +654,12 @@ impl Client {
             // Fallback raced preparation. The coordinator must recheck
             // running siblings and order before requesting a serial permit.
             return Ok(None);
+        }
+        if width == 1 && self.host.profiles {
+            // A dependency or group can make an earlier step eligible
+            // after fallback. Only this step can run next for this build.
+            self.host
+                .remove_waiters(&mut state, |k| k.0 == self.id && k.1 != index);
         }
         let expected = state
             .peaks
@@ -767,6 +819,10 @@ impl Client {
         }
         let since = state.queue.iter().find(|w| w.key == key).map(|w| w.since);
         let free = self.host.free(state, since, now)?;
+        #[cfg(target_os = "macos")]
+        if self.host.census_holds.load(Ordering::SeqCst) != 0 {
+            return Ok(None);
+        }
         if minimum > free.bytes
             || state.queue.iter().take_while(|w| w.key != key).any(|w| {
                 w.minimum <= free.bytes || now.saturating_sub(w.since) >= self.host.backfill
@@ -799,11 +855,24 @@ impl Client {
             let _ = l.publish_state(state);
             return Err(e);
         }
+        // A watchdog may have closed admission while the gate was held.
+        // Roll back before returning the permit to the scheduler.
+        #[cfg(target_os = "macos")]
+        if self.host.census_holds.load(Ordering::SeqCst) != 0 {
+            state.running.remove(&id);
+            state.reserved -= bytes;
+            if let Some(l) = ledger {
+                l.publish_state(state)?;
+            }
+            return Ok(None);
+        }
         Ok(Some(Permit {
             host: self.host.clone(),
             id,
             jobs,
             track_profile: self.host.profiling(),
+            #[cfg(target_os = "macos")]
+            census: Arc::default(),
             #[cfg(test)]
             free,
         }))
@@ -816,13 +885,20 @@ impl Client {
 pub struct SliceRegistration {
     host: Weak<Host>,
     id: u64,
+    #[cfg(target_os = "macos")]
+    census: Arc<CensusHold>,
 }
 
 impl SliceRegistration {
     #[cfg(target_os = "macos")]
     fn pause(&self, cause: String) {
-        let host = self.host.upgrade().expect("live permit");
+        let Some(host) = self.host.upgrade() else {
+            return;
+        };
         let mut state = host.state.lock().unwrap();
+        if !state.running.contains_key(&self.id) {
+            return;
+        }
         let reason = format!(
             "step profile cleanup pending ({cause}), retrying automatically. Check access to the builder launch records"
         );
@@ -848,8 +924,27 @@ impl SliceRegistration {
 
     #[cfg(target_os = "macos")]
     pub(crate) fn census_lost(&self, gap: &hgl_ai_cap::procs::macos::IncompleteCensus) {
-        self.pause(gap.to_string());
-        self.host.upgrade().expect("live permit").fall_back();
+        let host = self.host.upgrade().expect("live permit");
+        // Neither the pool mutex nor the registry gate may delay KILL.
+        // The prelaunch reservation already excludes peer grants.
+        if !self.census.lost.swap(true, Ordering::SeqCst) {
+            host.census_holds.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.census.queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = host
+            .usage
+            .send(Usage::CensusLost(self.clone(), gap.to_string()));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn publish_loss(&self, reason: String) {
+        if let Some(host) = self.host.upgrade() {
+            self.pause(reason);
+            host.fall_back();
+        }
+        self.census.queued.store(false, Ordering::SeqCst);
     }
 
     #[cfg(target_os = "macos")]
@@ -920,7 +1015,9 @@ impl SliceRegistration {
 
     pub(crate) fn started(&self, slice: Option<String>) {
         if let Some(host) = self.host.upgrade() {
-            let _ = host.starts.send((self.clone(), slice, monotonic()));
+            let _ = host
+                .usage
+                .send(Usage::Start(self.clone(), slice, monotonic()));
         }
     }
 
@@ -960,6 +1057,8 @@ impl Drop for Client {
 pub(crate) struct Permit {
     host: Arc<Host>,
     id: u64,
+    #[cfg(target_os = "macos")]
+    census: Arc<CensusHold>,
     pub jobs: usize,
     pub(super) track_profile: bool,
     #[cfg(test)]
@@ -979,12 +1078,21 @@ impl Permit {
         SliceRegistration {
             host: Arc::downgrade(&self.host),
             id: self.id,
+            #[cfg(target_os = "macos")]
+            census: self.census.clone(),
         }
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.census.lost.load(Ordering::SeqCst) {
+            // The worker may still be queued, or unavailable. The leader
+            // has been reaped, so it is safe to wait for the transition.
+            self.host.fall_back();
+            self.host.census_holds.fetch_sub(1, Ordering::SeqCst);
+        }
         let mut state = self.host.state.lock().unwrap();
         #[cfg(target_os = "macos")]
         if state.draining {
@@ -1418,6 +1526,42 @@ mod tests {
     }
 
     #[test]
+    fn fallback_preserves_backfill_age_and_order_across_clients() {
+        let host = Host::new(100, 16, false);
+        let build = host.build().client(|| {});
+        let sdk = host.build().client(|| {});
+        let small = host.build().client(|| {});
+        let busy = small.take(60, false).unwrap();
+        let ask = |client: &Client, index, bytes, seconds| {
+            client.request(
+                &mut host.state.lock().unwrap(),
+                index,
+                bytes,
+                || Duration::from_secs(seconds),
+                true,
+                |_| (1, bytes),
+            )
+        };
+        assert!(ask(&build, 4, 80, 1).is_none());
+        assert!(ask(&sdk, 0, 75, 2).is_none());
+        assert!(ask(&build, 2, 70, 3).is_none());
+        host.fall_back();
+        let queue = host
+            .state
+            .lock()
+            .unwrap()
+            .queue
+            .iter()
+            .map(|w| (w.key, w.since.as_secs()))
+            .collect::<Vec<_>>();
+        assert_eq!(queue, [((sdk.id, 0), 2), ((build.id, 2), 3)]);
+        assert!(ask(&small, 0, 5, 130).is_none());
+        drop(busy);
+        assert!(ask(&sdk, 0, 75, 131).is_some());
+        assert!(ask(&build, 2, 70, 132).is_some());
+    }
+
+    #[test]
     fn a_profile_grant_counts_against_the_same_idle_reading_before_launch() {
         let dir = tempfile::tempdir().unwrap();
         let pool = || {
@@ -1511,6 +1655,37 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn census_loss_closes_admission_while_the_pool_and_ledger_are_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = shared_pool(dir.path());
+        let client = host.build().client(|| {});
+        let permit = client.take(60, false).unwrap();
+        let registration = permit.registration();
+        // Sizing runs with both locks held. Loss must return immediately
+        // and deny even the grant already being calculated.
+        let grant = client.request(
+            &mut host.state.lock().unwrap(),
+            1,
+            1,
+            || Duration::ZERO,
+            false,
+            |_| {
+                registration.census_lost(&Default::default());
+                registration.census_lost(&Default::default());
+                assert_eq!(host.census_holds.load(Ordering::SeqCst), 1);
+                assert!(host.cleanup_pending().is_some());
+                (1, 1)
+            },
+        );
+        assert!(grant.is_none());
+        host.flush_usage();
+        assert!(client.take(1, false).is_none());
+        drop(permit);
+        assert!(client.take(100, false).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn worker_drains_through_handover_and_retries_unlink_before_release() {
         use crate::exec::record::{Container, Record, Records};
         let dir = tempfile::tempdir().unwrap();
@@ -1548,6 +1723,7 @@ mod tests {
         std::fs::remove_file(&gate).unwrap();
         std::fs::create_dir(&gate).unwrap();
         registration.census_lost(&lost);
+        host.flush_usage();
         std::fs::remove_dir(&gate).unwrap();
         let ledger = host.ledger.as_ref().unwrap();
         assert!(ledger.stale.load(std::sync::atomic::Ordering::SeqCst));
@@ -1556,6 +1732,7 @@ mod tests {
 
         // No outgoing heartbeat. The same gap drives a second publication.
         registration.census_lost(&lost);
+        host.flush_usage();
         assert!(!ledger.stale.load(std::sync::atomic::Ordering::SeqCst));
         other.repair().unwrap();
         assert!(other.cleanup_pending().unwrap().contains("outgoing"));
@@ -1615,6 +1792,7 @@ mod tests {
         let sibling = client.take(10, false).unwrap();
         a.registration().census_lost(&Default::default());
         b.registration().census_lost(&Default::default());
+        host.flush_usage();
         drop((sibling, a));
         assert!(host.cleanup_pending().is_some());
         assert!(client.take(1, false).is_none());
@@ -1652,6 +1830,7 @@ mod tests {
             })
             .unwrap();
         registration.census_lost(&Default::default());
+        outgoing.flush_usage();
         let ledger = outgoing.ledger.as_ref().unwrap();
         std::fs::write(details(&ledger.path), b"[").unwrap();
         let json = dir.path().join("records").join(format!("{nonce}.json"));

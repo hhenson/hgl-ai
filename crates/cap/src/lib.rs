@@ -1051,7 +1051,7 @@ impl CapChild {
             forwarded: false,
         };
         let mut term = None;
-        let mut kill = None;
+        let mut kill = procs::macos::KillGrace::default();
         let mut census = procs::macos::IncompleteCensus::default();
         let mut lost = None;
         let mut next = Instant::now();
@@ -1075,7 +1075,7 @@ impl CapChild {
             let now = Instant::now();
             if !exited
                 && term.is_none()
-                && kill.is_none()
+                && !kill.started()
                 && now < next
                 && !self.stop.load(Ordering::SeqCst)
                 && !expired(now)
@@ -1089,9 +1089,8 @@ impl CapChild {
             if sample.rss > 0 {
                 out.peak_bytes = out.peak_bytes.max(Some(sample.rss));
             }
-            let overdue = kill.is_some_and(|start| {
-                Instant::now().duration_since(start) >= Duration::from_secs(5)
-            });
+            let overdue = kill.overdue(self.started.elapsed());
+            let cleaning_up = lost.is_some();
             if let Some(gap) = census.observe(&sample, overdue, !exited)? {
                 let Some(pause) = &mut pause else {
                     // Startup probes have no job or reservation to retain.
@@ -1112,7 +1111,9 @@ impl CapChild {
                 next = now;
             }
             let now = Instant::now();
-            if !out.memory_limit && !out.stopped && !out.time_limit {
+            // A cleanup delay cannot create a new timeout or erase a
+            // limit already observed while the step was running.
+            if !cleaning_up && !out.limit_reached() && !out.stopped {
                 if self.stop.load(Ordering::SeqCst) {
                     out.stopped = true;
                 } else if expired(now) {
@@ -1133,9 +1134,9 @@ impl CapChild {
                 let sig = if lost.is_some()
                     || sample.rss > self.spec.mem_bytes
                     || now.duration_since(since) >= self.spec.kill_after
-                    || kill.is_some()
+                    || kill.started()
                 {
-                    kill.get_or_insert(now);
+                    kill.record(self.started.elapsed(), !exited, sample.members.len());
                     out.killed = out.stopped || out.time_limit;
                     libc::SIGKILL
                 } else {
@@ -1147,7 +1148,9 @@ impl CapChild {
                 sample.signal(sig);
             }
         };
-        if let Some(gap) = lost {
+        if let Some(gap) = lost
+            && !out.limit_reached()
+        {
             return Err(io::Error::other(gap));
         }
         out.command_status = status_code(ExitStatus::from_raw(status));
