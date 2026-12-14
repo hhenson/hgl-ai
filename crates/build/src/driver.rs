@@ -774,7 +774,32 @@ fn drive_at_width<const WIDTH: usize>(
             }
         }
     };
+    // A cold comparison and a nightly must not even fetch the optional tool.
+    let mut cxx_tools = BTreeMap::new();
+    if meta.builder_job
+        && !matches!(opts.trigger, Trigger::Nightly | Trigger::ReleaseTag)
+        && !opts
+            .env
+            .iter()
+            .any(|(k, v)| k == "HGL_AI_BUILD_COLD" && v == "1")
+    {
+        for source in &recipe.sources {
+            if !cancel.is_cancelled()
+                && planned.iter().any(|(step, plan)| {
+                    !plan.is_skipped()
+                        && step
+                            .cxx_cache
+                            .as_ref()
+                            .is_some_and(|c| c.source == source.name)
+                })
+                && let Some(tools) = exec.stage_ccache(ws, source, log_dir, cancel)
+            {
+                cxx_tools.insert(source.name.clone(), tools);
+            }
+        }
+    }
     let context = StepContext {
+        cxx_tools,
         started,
         selected_sdk,
         exec,

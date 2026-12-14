@@ -1,0 +1,31 @@
+repo = "demo"
+
+# ccache 4.14.4. The offline replay supplies the pinned binary archive.
+[[source]]
+name = "ccache-linux"
+url = "https://example.invalid/ccache-4.14.4-linux-x86_64-musl-static.tar.gz"
+sha256 = "0bc8e7d2f7f23a9c31d824955d51e6b61eb4ffbe32ae2615696769d87c3a07a2"
+
+[[source]]
+name = "ccache-macos"
+url = "https://example.invalid/ccache-4.14.4-darwin.tar.gz"
+sha256 = "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72"
+
+[[step]]
+name = "runtime-plain"
+run = "cmake"
+env = { CXX = "g++-15" }
+cxx_cache = { source = "ccache-linux", mode = "plain" }
+
+[[step]]
+name = "sdk-sanitize"
+run = "ninja"
+env = { CXX = "g++-15" }
+cxx_cache = { source = "ccache-linux", mode = "sanitize", direct = true }
+
+[[step]]
+name = "macos-sdk-plain"
+platforms = ["macos"]
+run = "ninja"
+env = { CXX = "clang++" }
+cxx_cache = { source = "ccache-macos", mode = "plain", direct = true }

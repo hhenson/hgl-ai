@@ -275,6 +275,25 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 
   A digest mismatch, a refused archive or a failed download returns `not-run`.
   An older hgl-ai cannot parse a recipe with `[[source]]`. Deploy before importing.
+- A step can opt into `cxx_cache = { source = "ccache-linux", mode = "plain" }`.
+  Upgrade recipe readers before activation. The activation check requires
+  recipe schema 6 or later on every live builder, including those for other
+  platforms. Review-only runs need compatible readers on the selected builders.
+  The named source pins a ccache distribution with one top-level directory.
+  If staging or the tool probe fails the step uses its ordinary compiler.
+  Foreground, remote, nightly, release and explicit `--cold` runs bypass this cache.
+
+  All steps in a build share one 32 GB limit under `$HGL_AI_BUILD_DIR/ccache`,
+  even when they use different tool archives. Repository and mode namespaces
+  separate their objects. Each build starts fresh, including in a warm slot.
+
+  CMake uses `CMAKE_CXX_COMPILER_LAUNCHER`. Add `direct = true` for drivers
+  invoking the step's `CXX` directly. GCC keys also cover the resolved
+  front end and assembler.
+  Subprogram overrides and precompiled header consumers bypass the cache.
+  The launcher preserves semantic paths and the compiler's exit status.
+  A step reports hits over cacheable calls alongside the uncacheable count,
+  including bypassed objects, independently of Cargo freshness.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
   `CARGO_TARGET_DIR` and `TMPDIR`. Local task runs reuse one Cargo target and intermediate
   directory per checkout path and selected toolchain, across commits and dirty edits.

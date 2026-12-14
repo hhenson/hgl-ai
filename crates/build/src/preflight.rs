@@ -285,6 +285,37 @@ mod tests {
     }
 
     #[test]
+    fn compiler_cache_requires_an_explicit_capable_reader() {
+        let text = include_str!("../../build/tests/fixtures/ccache.toml");
+        let recipe = Recipe::parse(text).unwrap();
+        let mut reader = builder("current", Platform::Macos, &[]);
+        reader.running_version = "2026.12.9".into();
+        for schema in [None, Some(5)] {
+            reader.recipe_schema = schema;
+            let gaps = check_readers(
+                &recipe.repo,
+                text,
+                std::slice::from_ref(&reader),
+                now(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(gaps.len(), 1);
+            assert_eq!(
+                gaps[0].fields,
+                [
+                    "step.cxx_cache",
+                    "step.cxx_cache.direct",
+                    "step.cxx_cache.mode",
+                    "step.cxx_cache.source",
+                ]
+            );
+        }
+        reader.recipe_schema = Some(RECIPE_SCHEMA);
+        assert!(check_readers(&recipe.repo, text, &[reader], now(), false).is_ok());
+    }
+
+    #[test]
     fn readers_check_top_level_fields_by_release() {
         let mut reader = builder("old", Platform::Linux, &[]);
         reader.running_version = "2026.12.6".into();
