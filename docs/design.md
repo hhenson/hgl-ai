@@ -668,6 +668,13 @@ runtime = "claude"
 config_dir = "~/.config/hgl-ai/logins/claude-b"
 ```
 
+A profile may set `rotation_limit` (weekly all-models percent, 1–100), e.g.
+`rotation_limit = 85`. Implementor pool picks and hand `assign` refuse a seat
+whose live profile is at or over its limit, measured from the latest collected
+`all`/`week` bucket for that profile; other roles are not gated. A missing or
+stale reading (older than two 15-minute collection intervals) counts as over the
+limit, and a fresh collected value below the limit returns the seat to rotation.
+
 Create the directory with mode `0700` and sign in once as the bridge user with
 `CLAUDE_CONFIG_DIR` set to that directory and native credential environment
 variables unset. `hgl-ai doctor` prints the sign-in commands when needed. Login

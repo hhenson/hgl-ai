@@ -904,6 +904,10 @@ pub struct Profile {
     /// whose host has no login keychain (a macOS daemon, hgl-ai#1260).
     #[serde(default)]
     pub oauth_token_file: Option<String>,
+    /// Weekly all-models usage percentage at which implementor rotation stops
+    /// (hgl-ai#2188). Absent: the profile has no rotation limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_limit: Option<u8>,
 }
 
 /// A runtime and model choice: either a pinned `model` or a `family` + `tier`.
@@ -1490,6 +1494,14 @@ impl Config {
                 (Some(path), None, None) if !path.trim().is_empty() && profile.family.is_some() => {},
                 (None, Some(path), None) | (None, None, Some(path)) if !path.trim().is_empty() && profile.family.is_none_or(|f| f == Family::Claude) => {},
                 _ => return Err(ConfigError::Invalid("profile requires exactly one valid env_file, config_dir or oauth_token_file and a matching family".into())),
+            }
+            if profile
+                .rotation_limit
+                .is_some_and(|p| !(1..=100).contains(&p))
+            {
+                return Err(ConfigError::Invalid(
+                    "profile.rotation_limit must be between 1 and 100".into(),
+                ));
             }
         }
         self.fleet.validate().map_err(ConfigError::Invalid)?;
@@ -2318,6 +2330,31 @@ model = "deepseek-flash[1m]"
                     .unwrap();
             assert!(cfg.validate().is_err());
         }
+    }
+
+    #[test]
+    fn profile_rotation_limit_is_optional_validated_and_round_trips() {
+        let cfg: Config = toml::from_str(
+            "host = \"test\"\n[profile.claude-e-hn]\nruntime = \"claude\"\nconfig_dir = \"/state\"\nrotation_limit = 85\n",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.profile["claude-e-hn"].rotation_limit, Some(85));
+        assert!(cfg.to_toml().unwrap().contains("rotation_limit = 85"));
+        for bad in [0, 101] {
+            let cfg: Config = toml::from_str(&format!(
+                "host = \"test\"\n[profile.example]\nruntime = \"claude\"\nconfig_dir = \"/state\"\nrotation_limit = {bad}\n"
+            ))
+            .unwrap();
+            assert!(cfg.validate().is_err(), "{bad}");
+        }
+        let none: Config = toml::from_str(
+            "host = \"test\"\n[profile.example]\nruntime = \"claude\"\nconfig_dir = \"/state\"\n",
+        )
+        .unwrap();
+        none.validate().unwrap();
+        assert_eq!(none.profile["example"].rotation_limit, None);
+        assert!(!none.to_toml().unwrap().contains("rotation_limit"));
     }
 
     #[test]

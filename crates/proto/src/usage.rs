@@ -14,6 +14,8 @@ pub const STREAM_USAGE: &str = "HGL_USAGE_LOG";
 pub const USAGE_PREFIX: &str = "hgl.usage";
 /// Hex digits of SHA-256 kept in an account fingerprint.
 pub const ACCOUNT_HEX: usize = 12;
+/// Seconds between a bridge's periodic usage collections (docs/protocol.md §10).
+pub const COLLECTION_INTERVAL_SECS: u64 = 15 * 60;
 /// Lines of a source's text kept when they do not parse, and their length.
 pub const MAX_UNPARSED: usize = 20;
 pub const MAX_UNPARSED_CHARS: usize = 240;

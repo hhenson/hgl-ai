@@ -242,6 +242,7 @@ fn seat_add_rejects_invalid_profiles_without_writing_config() {
             env_file: Some("/missing.env".into()),
             config_dir: None,
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     cfg.save(&path).unwrap();

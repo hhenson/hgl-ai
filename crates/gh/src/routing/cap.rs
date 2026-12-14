@@ -1185,6 +1185,9 @@ impl PendingState {
             &mut self.prior_tasks,
         )
         .await?;
+        let rotation =
+            super::rotation::blocked_seat_for(bus, s, hosts, &note.recipient, chrono::Utc::now())
+                .await;
         Ok(check_admission(
             s,
             hosts,
@@ -1195,6 +1198,7 @@ impl PendingState {
             over_cap,
             second_task,
             ready,
+            rotation.as_deref(),
         ))
     }
 }
@@ -1210,6 +1214,7 @@ fn check_admission(
     over_cap: Option<&str>,
     second_task: Option<&str>,
     ready: &BTreeSet<(&str, &str)>,
+    rotation: Option<&str>,
 ) -> std::result::Result<(), String> {
     if let Some(task) = note.task() {
         let foreign: BTreeSet<_> = work
@@ -1240,6 +1245,9 @@ fn check_admission(
                 task.issue, a.seat
             ));
         }
+    }
+    if let Some(why) = rotation {
+        return Err(why.to_string());
     }
     if let Some(why) = repo_refusal(s, hosts, snapshot, repo, note, over_cap) {
         return Err(why);
@@ -1283,6 +1291,11 @@ async fn assignment<F: Forge>(
     }
     if !held.is_empty() || !implementor(hosts, &note.recipient) {
         return Ok(Preflight::Exempt);
+    }
+    if let Some(why) =
+        super::rotation::blocked_seat_for(bus, s, hosts, &note.recipient, chrono::Utc::now()).await
+    {
+        return Ok(Preflight::Refused(why));
     }
     let repo = repo_key(&task.repo);
 

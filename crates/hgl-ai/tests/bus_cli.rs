@@ -4282,6 +4282,203 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
+    use hgl_ai_gh::exec::{Gh, Output};
+    use hgl_ai_proto::{
+        Family, HostRecord, Role, Runtime, Seat, SeatRecord, UsageBucket, UsageRecord,
+        account_fingerprint, utc_now_stamp, utc_stamp,
+    };
+
+    struct OpenIssue;
+    impl Gh for OpenIssue {
+        async fn exec(&self, _args: Vec<String>, _: Option<Vec<u8>>) -> hgl_ai_gh::Result<Output> {
+            Ok(Output {
+                ok: true,
+                stdout: serde_json::json!({
+                    "number": 467,
+                    "state": "open",
+                    "labels": [{"name": "ready"}]
+                })
+                .to_string(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let Some(hub) = Hub::start("assign-rotation") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.owner = "owner".into();
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.implementor_pool.seats = vec![Seat::new("w1").unwrap(), Seat::new("w2").unwrap()];
+    cfg.profile.insert(
+        "claude-e-hn".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: None,
+            env_file: None,
+            config_dir: Some("/nonexistent/hgl-ai-test/claude-e-hn".into()),
+            oauth_token_file: None,
+            rotation_limit: Some(85),
+        },
+    );
+    cfg.save(&hub.config).unwrap();
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    let now = chrono::Utc::now();
+    let record = |used: f64, observed: String| UsageRecord {
+        profile: Some("claude-e-hn".into()),
+        runtime: Runtime::Claude,
+        account: account_fingerprint("claude-e-hn"),
+        label: None,
+        host: "linux192".into(),
+        plan: None,
+        observed_at: observed.clone(),
+        collected_at: observed,
+        source_age_s: 0,
+        buckets: vec![
+            UsageBucket {
+                scope: "all".into(),
+                window: "week".into(),
+                used_pct: used,
+                resets_at: None,
+            },
+            UsageBucket {
+                scope: "fable".into(),
+                window: "week".into(),
+                used_pct: 10.0,
+                resets_at: None,
+            },
+        ],
+        exhaustion: vec![],
+        limit_reached: None,
+        unparsed: vec![],
+        replaced_by: None,
+    };
+    bus.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
+        host: "linux192".into(),
+        bridge: None,
+        seats: vec![
+            SeatRecord {
+                profile: Some("claude-e-hn".into()),
+                seat: Seat::new("w1").unwrap(),
+                role: Role::Implementor,
+                runtime: Runtime::Codex,
+                family: Family::Gpt,
+                model: "gpt-6.2-sol".into(),
+                effort: None,
+                turn: None,
+                held: None,
+                activity: None,
+            },
+            SeatRecord {
+                profile: None,
+                seat: Seat::new("w2").unwrap(),
+                role: Role::Implementor,
+                runtime: Runtime::Codex,
+                family: Family::Gpt,
+                model: "gpt-6.2-sol".into(),
+                effort: None,
+                turn: None,
+                held: None,
+                activity: None,
+            },
+        ],
+        memcap_gb: 32,
+        work_root_free_gb: 500,
+        min_free_gb: None,
+        free_measured: true,
+        updated_at: utc_now_stamp(),
+        accounts_capable: true,
+        seat_builds: None,
+    })
+    .await
+    .unwrap();
+    let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
+    let send_assign = |to: &str, issue: u64| {
+        hub.run(&[
+            "note",
+            "send",
+            "--from",
+            "controller",
+            "--to",
+            to,
+            "--kind",
+            "assign",
+            "--repo",
+            "demo",
+            "--issue",
+            &issue.to_string(),
+            "--body",
+            "work",
+        ])
+    };
+    let pick = || async {
+        hgl_ai_gh::routing::worker::recommend(&OpenIssue, &bus, &cfg, &settings, "demo", 467)
+            .await
+            .unwrap()
+    };
+
+    // Missing reading: the limited profile stays out of rotation.
+    let rec = pick().await;
+    assert_eq!(rec.seat, Some(Seat::new("w2").unwrap()), "{rec:?}");
+    let w1 = rec
+        .candidates
+        .iter()
+        .find(|c| c.seat == Seat::new("w1").unwrap())
+        .unwrap();
+    assert_eq!(
+        w1.excluded_by,
+        Some(hgl_ai_gh::routing::worker::Exclusion::RotationLimit)
+    );
+    let refused = send_assign("w1", 467);
+    assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+    let why = err(&refused);
+    assert!(
+        why.contains("out of rotation") && why.contains("claude-e-hn"),
+        "{why}"
+    );
+
+    // A stale reading (older than two collection intervals) still counts as over.
+    bus.usage_put(&record(
+        10.0,
+        utc_stamp(now - chrono::TimeDelta::minutes(31)),
+    ))
+    .await
+    .unwrap();
+    assert!(
+        pick()
+            .await
+            .seat
+            .as_ref()
+            .is_some_and(|s| s.as_str() == "w2")
+    );
+    assert!(!send_assign("w1", 467).status.success());
+
+    // A fresh reading at the limit blocks; below it returns the seat to rotation.
+    bus.usage_put(&record(
+        85.0,
+        utc_stamp(now - chrono::TimeDelta::minutes(5)),
+    ))
+    .await
+    .unwrap();
+    let rec = pick().await;
+    assert_eq!(rec.seat, Some(Seat::new("w2").unwrap()), "{rec:?}");
+    let refused = send_assign("w1", 467);
+    assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+    assert!(err(&refused).contains("85% used"), "{}", err(&refused));
+
+    bus.usage_put(&record(84.0, utc_stamp(now))).await.unwrap();
+    let rec = pick().await;
+    assert_eq!(rec.seat, Some(Seat::new("w1").unwrap()), "{rec:?}");
+    ok(&send_assign("w1", 467));
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn assign_ninth_in_flight_refused_before_any_bridge_creates_a_tree() {
     let Some(hub) = Hub::start("assign-cap") else {
         return;

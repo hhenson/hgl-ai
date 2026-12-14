@@ -18,6 +18,7 @@ async fn provider_turn_gets_private_environment_and_session() {
             env_file: Some(env_path.display().to_string()),
             config_dir: None,
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     h.cfg.profile.insert(
@@ -28,6 +29,7 @@ async fn provider_turn_gets_private_environment_and_session() {
             env_file: Some(h.root.join("absent.env").display().to_string()),
             config_dir: None,
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     h.cfg.profile.insert(
@@ -38,6 +40,7 @@ async fn provider_turn_gets_private_environment_and_session() {
             env_file: None,
             config_dir: Some(h.root.join("absent-login").display().to_string()),
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     h.cfg.seats[0].binding = Binding {
@@ -103,6 +106,7 @@ async fn login_profile_turn_uses_private_directory() {
             env_file: None,
             config_dir: Some(state.display().to_string()),
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     h.cfg.seats[0].binding = Binding {
@@ -161,6 +165,7 @@ async fn login_refusal_and_failover_use_each_account() {
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
                 oauth_token_file: None,
+                rotation_limit: None,
             },
         );
     }
@@ -250,6 +255,7 @@ async fn login_failover_skips_same_account() {
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
                 oauth_token_file: None,
+                rotation_limit: None,
             },
         );
     }
@@ -318,6 +324,7 @@ async fn invalid_login_refusal_does_not_probe_native_account() {
             env_file: None,
             config_dir: Some(state.display().to_string()),
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     h.cfg.seats[0].binding = Binding {
@@ -363,6 +370,7 @@ fn login_profile_is_refused_on_non_linux() {
             env_file: None,
             config_dir: Some(state.display().to_string()),
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     assert_eq!(
@@ -387,6 +395,7 @@ fn invalid_login_profiles_are_not_used_for_account_probes() {
             env_file: None,
             config_dir: Some(state.display().to_string()),
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     assert!(hgl_ai_seats::seatbelt::checked_login_dir(&h.cfg, "one").is_ok());
@@ -406,6 +415,7 @@ fn invalid_login_profiles_are_not_used_for_account_probes() {
             env_file: None,
             config_dir: Some(state.join("child").display().to_string()),
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     assert!(hgl_ai_seats::seatbelt::checked_login_dir(&h.cfg, "one").is_err());
@@ -434,6 +444,7 @@ async fn invalid_fallback_is_never_probed_by_failover_or_collector() {
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
                 oauth_token_file: None,
+                rotation_limit: None,
             },
         );
     }
@@ -499,6 +510,7 @@ async fn oauth_token_profile_turn_masks_the_token_and_rejects_bad_files() {
             env_file: None,
             config_dir: None,
             oauth_token_file: Some(token_path.display().to_string()),
+            rotation_limit: None,
         },
     );
     h.cfg.seats[0].binding = Binding {
