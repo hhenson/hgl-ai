@@ -1,17 +1,22 @@
-//! Match the recipe against two workspace builds. Replaying each Cargo
-//! invocation here would rebuild the same packages in many feature sets.
+//! Use workspace lists where the profile and package features match. Ask
+//! Cargo directly for the other selections (including the release profile).
 use super::*;
 
 /// The Cargo and libtest options used in this recipe. Reject new selectors
 /// until we know how to account for them.
-fn select(line: &str, compiled: &Cases, ignored: &BTreeSet<Identity<'_>>) -> Result<Cases> {
+fn select(
+    step: &str,
+    line: &str,
+    compiled: &Cases,
+    ignored: &BTreeSet<Identity<'_>>,
+) -> Result<Option<Cases>> {
     let (_, args) = rust_args(line)?;
     let args: Vec<_> = args.split_whitespace().collect();
     let mut packages = vec![];
     let mut targets = vec![];
     let mut filters = vec![];
     let mut skips = vec![];
-    let mut integration = false;
+    let mut features = vec![];
     let mut iter = args.iter().copied();
     while let Some(arg) = iter.next() {
         let mut value = || {
@@ -20,8 +25,8 @@ fn select(line: &str, compiled: &Cases, ignored: &BTreeSet<Identity<'_>>) -> Res
         };
         match arg {
             "-p" => packages.push(value()?),
-            "--features" => integration |= value()?.split(',').any(|f| f == "integration-tests"),
-            "--all-features" => integration = true,
+            "--features" => features.extend(value()?.split(',')),
+            "--all-features" => {}
             "--lib" => targets.push("lib:".to_owned()),
             "--test" | "--bin" => targets.push(format!("{}:{}", &arg[2..], value()?)),
             "--skip" => skips.push(value()?),
@@ -32,9 +37,20 @@ fn select(line: &str, compiled: &Cases, ignored: &BTreeSet<Identity<'_>>) -> Res
         }
     }
     ensure!(
-        integration && !packages.is_empty(),
+        (features.contains(&"integration-tests") || args.contains(&"--all-features"))
+            && !packages.is_empty(),
         "expected feature-enabled package selection"
     );
+    features.sort_unstable();
+    if args.contains(&"--release")
+        || args.contains(&"--all-features")
+        || packages.iter().any(|&p| {
+            let mut cases = compiled.keys().filter(|c| c.package == p).peekable();
+            cases.peek().is_none() || cases.any(|c| c.profile != "test" || c.features != features)
+        })
+    {
+        return Ok(None);
+    }
     let matches = |name: &str, pattern: &str| {
         if args.contains(&"--exact") {
             name == pattern
@@ -60,35 +76,74 @@ fn select(line: &str, compiled: &Cases, ignored: &BTreeSet<Identity<'_>>) -> Res
         {
             continue;
         }
-        insert(&mut selected, case.clone(), "listed")?;
+        insert(
+            &mut selected,
+            Case {
+                step: step.into(),
+                ..case.clone()
+            },
+            "listed",
+        )?;
     }
-    check_filters(&args, &selected)?;
+    check_filters(step, env::consts::OS, &args, &selected)?;
     ensure!(!selected.is_empty(), "empty test selection {line}");
-    Ok(selected)
+    Ok(Some(selected))
+}
+
+fn defaults(default: Cases, ignored: &Cases) -> Result<Vec<Row>> {
+    let names: BTreeSet<_> = ignored.keys().map(Case::identity).collect();
+    let mut rows = vec![];
+    for mut row in reconcile(default, None)? {
+        if names.contains(&row.case.identity()) {
+            exclusion(&row.case)
+                .with_context(|| format!("unexpected default ignore {:?}", row.case))?;
+        } else {
+            row.case.step = "test".into();
+            rows.push(row);
+        }
+    }
+    Ok(rows)
+}
+
+fn require_release(rows: &[Row]) -> Result<()> {
+    ensure!(
+        rows.iter().any(|r| {
+            let c = &r.case;
+            c.step == "release-profile-override-integration"
+                && c.profile == "release"
+                && c.package == "hgl-ai-config"
+                && c.target == "lib:hgl_ai_config"
+                && c.features.iter().any(|f| f == "test-profile")
+                && c.name
+                    == "install::tests::test_profile_override_is_compiled_only_into_dev_builds"
+        }),
+        "missing release-profile-override-integration release test"
+    );
+    Ok(())
 }
 
 pub(crate) fn run() -> Result<u8> {
     let steps = steps()?;
-    ensure!(
-        steps
-            .iter()
-            .any(|s| s.name == "test" && s.run.contains("test-workspace")),
-        "missing test-workspace invocation"
-    );
-    let mut default = census(false, false)?;
-    let default_ignored = census(false, true)?;
-    let names: BTreeSet<_> = default_ignored.keys().map(Case::identity).collect();
-    default.retain(|c, _| !names.contains(&c.identity()));
-    let mut rows = reconcile(default, None)?;
+    let mut commands = vec![];
+    for step in steps.iter().filter(|s| s.name != "web") {
+        for line in step.invocations()? {
+            commands.push((step, line));
+        }
+    }
+    let mut rows = defaults(census(false, false)?, &census(false, true)?)?;
     let compiled = census(true, false)?;
     let ignored = census(true, true)?;
     let ignored = ignored.keys().map(Case::identity).collect();
-    for step in steps.iter().filter(|s| s.name != "test") {
-        for line in step.invocations() {
-            let selected = select(line, &compiled, &ignored).with_context(|| step.name.clone())?;
-            rows.extend(reconcile(selected, None)?);
+    for (step, line) in commands {
+        match select(&step.name, line, &compiled, &ignored).with_context(|| step.name.clone())? {
+            Some(selected) => rows.extend(reconcile(selected, None)?),
+            None => {
+                rows.extend(rust(step, line, Mode::Schedule).with_context(|| step.name.clone())?)
+            }
         }
     }
+    require_release(&rows)?;
+    rows.retain(|r| r.case.profile == "test");
     let total = compiled.len();
     account(&mut rows, compiled, false)?;
     eprintln!("checked recipe selections for {total} compiled Rust cases");
@@ -98,6 +153,62 @@ pub(crate) fn run() -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignored_default_only_cases_need_a_disposition() {
+        let mut c = template("unscheduled");
+        c.name = "unit_only".into();
+        let default = Cases::from([(c.clone(), "listed".into())]);
+        c.step = "ignored".into();
+        let ignored = Cases::from([(c, "listed".into())]);
+        assert!(defaults(default, &ignored).is_err());
+    }
+
+    #[test]
+    fn release_and_different_features_need_their_own_list() {
+        let mut c = template("release-profile-override-integration");
+        c.package = "hgl-ai-config".into();
+        c.target = "lib:hgl_ai_config".into();
+        c.name = "install::tests::test_profile_override_is_compiled_only_into_dev_builds".into();
+        c.features = vec!["test-profile".into()];
+        let dev = Cases::from([(c.clone(), "listed".into())]);
+        for flags in ["--release --all-features", "--features integration-tests"] {
+            let line = format!("cargo test -p hgl-ai-config {flags} --lib test_profile");
+            assert!(
+                select(&c.step, &line, &dev, &BTreeSet::new())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut rows = reconcile(dev, None).unwrap();
+        assert!(require_release(&[]).is_err());
+        assert!(require_release(&rows).is_err());
+        rows[0].case.profile = "release".into();
+        require_release(&rows).unwrap();
+        rows[0].case.features.clear();
+        assert!(require_release(&rows).is_err());
+    }
+
+    #[test]
+    fn only_the_macos_build_signal_command_can_omit_contention() {
+        let mut c = template("build-signal-integration");
+        c.name = "turn_term_preserves_an_earlier_failure".into();
+        c.target = "test:build_cli".into();
+        let args = [
+            "-p",
+            "hgl-ai",
+            "--test",
+            "build_cli",
+            "--",
+            "--exact",
+            "turn_term_preserves_an_earlier_failure",
+            "turn_term_preserves_an_earlier_failure_under_contention",
+        ];
+        let expected = Cases::from([(c, "listed".into())]);
+        check_filters("build-signal-integration", "macos", &args, &expected).unwrap();
+        assert!(check_filters("other", "macos", &args, &expected).is_err());
+        assert!(check_filters("build-signal-integration", "linux", &args, &expected).is_err());
+    }
 
     #[test]
     fn a_matching_sibling_cannot_hide_a_missing_case_or_empty_filter() {
@@ -129,7 +240,7 @@ mod tests {
             ] {
                 let line = format!("cargo test -p demo --features integration-tests {args}");
                 rows.extend(reconcile(
-                    select(&line, &compiled, &BTreeSet::new())?,
+                    select("fixture", &line, &compiled, &BTreeSet::new())?.unwrap(),
                     None,
                 )?);
             }

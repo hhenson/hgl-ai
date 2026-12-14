@@ -7,8 +7,7 @@ use anyhow::Result;
 
 use crate::{
     common::{
-        CountCheck, Counts, line_of, normalize_join, parent, preceding_line, prefix, read,
-        rust_files,
+        CountCheck, Counts, line_of, normalize_join, parent, preceding_line, prefix, read, tracked,
     },
     rust_source::{
         Span, cfg_predicate, cfg_spans_in, mask, matching_delimiter, module_decls, module_dir,
@@ -260,35 +259,51 @@ fn unit_test_files(
         crate::select::unit_test_targets(root)?
     } else {
         // Source-only fixtures have no Cargo workspace.
-        files.iter().filter(|p| test_binary(p)).cloned().collect()
+        files
+            .iter()
+            .filter(|p| test_binary(p))
+            .map(|p| (p.clone(), false))
+            .collect()
     };
-    let mut texts = BTreeMap::new();
-    let mut pending = Vec::new();
-    for path in files {
-        let raw = read(root, path)?;
+    let mut pending: Vec<_> = production.keys().map(|p| (p.clone(), false)).collect();
+    pending.extend(binaries.iter().map(|(p, &enabled)| (p.clone(), enabled)));
+    let mut reached = BTreeMap::new();
+    let mut enabled = BTreeSet::new();
+    while let Some((path, integration)) = pending.pop() {
+        // A shared module can be reached by two packages with different
+        // defaults. The enabled visit covers both, regardless of order.
+        if !files.contains(&path)
+            || (integration && !enabled.insert(path.clone()))
+            || (!integration && reached.contains_key(&path))
+        {
+            continue;
+        }
+        let raw = read(root, &path)?;
         let (text, code) = strip_comments(&raw);
-        let selected = if production.contains_key(path) {
+        let binary = binaries.contains_key(&path);
+        let selected = if production.contains_key(&path) && !binary {
             retain_spans(&raw, cfg_spans_in(&code, &text, compiled_under_test))
         } else {
             raw.clone()
         };
         // Spans from the original: selecting test code can blank an integration
         // attribute stacked above it.
-        let test = mask(&selected, &integration_spans(&code, &text));
-        if (production.contains_key(path) && !test.trim().is_empty()) || binaries.contains(path) {
-            pending.push(path.clone());
+        let mut test = if integration {
+            selected
+        } else {
+            mask(&selected, &integration_spans(&code, &text))
+        };
+        if !test.trim().is_empty() {
+            pending.extend(
+                modules(&path, &test, &raw, binary)
+                    .into_iter()
+                    .map(|p| (p, integration)),
+            );
         }
-        texts.insert(path.clone(), (test, raw));
-    }
-    let mut reached = BTreeMap::new();
-    while let Some(path) = pending.pop() {
-        if let Some((mut test, raw)) = texts.remove(&path) {
-            pending.extend(modules(&path, &test, &raw, binaries.contains(&path)));
-            if path == "crates/roles/src/tests.rs" {
-                test = without_watchdogs(&test);
-            }
-            reached.insert(path, (test, raw));
+        if path == "crates/roles/src/tests.rs" {
+            test = without_watchdogs(&test);
         }
+        reached.insert(path, (test, raw));
     }
     Ok(reached)
 }
@@ -309,7 +324,10 @@ fn instant_is_wall(offset: usize, full_text: &str, counted: &str) -> bool {
 
 fn scan(root: &Path) -> Result<Counts> {
     let mut found = Counts::new();
-    for (path, (text, full)) in unit_test_files(root, &rust_files(root)?)? {
+    for (path, (text, full)) in unit_test_files(root, &tracked(root, &["*.rs"])?)? {
+        if text.trim().is_empty() {
+            continue;
+        }
         let (_, code) = strip_comments(&text);
         let paused = paused_spans(&code);
         let sleep =

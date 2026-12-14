@@ -152,7 +152,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   defaults to `HGL_AI_CHANGED_PATHS` there).
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
 - On Rust or recipe changes, `test-schedule` lists the default and
-  `integration-tests` workspace cases on each platform. It checks the
+  `integration-tests` workspace cases on each platform. It asks Cargo for
+  a separate list when a step changes the profile or package features.
+  The release override test must appear in its release build. The audit checks the
   recipe's Rust filters for empty selections and cases without a step or
   manual exclusion. Run `cargo run --locked -p hgl-ai-ci -- test-schedule`
   for discovery alone.

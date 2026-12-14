@@ -1836,7 +1836,20 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             .unwrap_or("default")
     };
     for platform in [Platform::Linux, Platform::Macos] {
-        assert_eq!(group("test-schedule"), group("test"));
+        assert_ne!(group("test-schedule"), group("test"));
+        assert_eq!(group("test-schedule"), group("git-fixtures-integration"));
+        assert_eq!(
+            group("test-schedule"),
+            group("release-profile-override-integration")
+        );
+        assert!(
+            recipe
+                .plan(platform, None)
+                .unwrap()
+                .iter()
+                .take_while(|s| s.parallel_safe)
+                .any(|s| s.name == "test-schedule")
+        );
         assert!(
             step_of(&recipe, "test-schedule")
                 .run_for(platform)
@@ -1890,8 +1903,7 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
 /// hgl-ai#1698 (r25): a shared Rust input selects the workspace `test` step, which asks
 /// for its changed paths, so a change to it alone never skips the suite; the runner then
 /// widens to the full suite. Lint and format follow the toolchain too.
-#[test]
-fn hgl_ai_shared_rust_inputs_select_the_test_step() {
+fn check_shared_rust_inputs() {
     use hgl_ai_proto::build::Platform;
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-ai.toml");
     let mut r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
@@ -1926,7 +1938,19 @@ fn hgl_ai_shared_rust_inputs_select_the_test_step() {
     }
 }
 
-// The same recipe filter must also select a case absent from the default list.
+#[cfg(not(feature = "integration-tests"))]
+#[test]
+fn shared_rust_inputs_select_the_test_step_scripted() {
+    check_shared_rust_inputs();
+}
+
+// Only the feature-enabled version of selected() checks each decision with Git.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn hgl_ai_shared_rust_inputs_select_the_test_step() {
+    check_shared_rust_inputs();
+}
+
 #[cfg(feature = "integration-tests")]
 #[test]
 fn hgl_ai_shared_rust_inputs_select_the_test_step_with_git_exclusions() {

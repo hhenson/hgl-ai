@@ -54,6 +54,53 @@ path = "tests/custom/root.rs"
 }
 
 #[test]
+fn default_features_enable_an_external_target_and_its_modules_only() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write("Cargo.toml", "[workspace]\nmembers = ['crates/demo']\n");
+    repo.write(
+        "crates/demo/Cargo.toml",
+        r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[features]
+default = ["fixtures"]
+fixtures = ["integration-tests"]
+integration-tests = []
+other = []
+[[test]]
+name = "external"
+path = "../../fixtures/check.rs"
+required-features = ["integration-tests"]
+[[test]]
+name = "disabled"
+required-features = ["other"]
+"#,
+    );
+    repo.write("crates/demo/src/lib.rs", "");
+    repo.write(
+        "crates/demo/tests/disabled.rs",
+        "fn disabled() { Command::new(\"unused\"); }",
+    );
+    repo.write("fixtures/check.rs", "#![cfg(feature = \"integration-tests\")]\nmod helper;\nfn test() { Command::new(\"test\"); }");
+    repo.write(
+        "fixtures/helper.rs",
+        "fn helper() { Command::new(\"helper\"); }",
+    );
+    repo.write(
+        "fixtures/unrelated.rs",
+        "fn other() { Command::new(\"other\"); }",
+    );
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(
+        stdout,
+        "process\tfixtures/check.rs\t1\tTODO\nprocess\tfixtures/helper.rs\t1\tTODO\n"
+    );
+}
+
+#[test]
 fn counts_unit_calls_and_holds_the_baseline_exactly() {
     let repo = Fixture::new();
     repo.init();

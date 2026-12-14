@@ -22,6 +22,7 @@ use std::{
     process::Command,
 };
 
+use crate::common::normalize_path;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
@@ -204,6 +205,18 @@ struct Metadata {
     packages: Vec<Package>,
     workspace_members: Vec<String>,
     workspace_root: PathBuf,
+    resolve: Option<Resolve>,
+}
+
+#[derive(Deserialize)]
+struct Resolve {
+    nodes: Vec<Node>,
+}
+
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+    features: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -237,35 +250,68 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
     Some(parts?.join("/"))
 }
 
-fn metadata(root: &Path) -> Result<Metadata> {
-    let out = child("cargo")
+fn metadata(root: &Path, resolve: bool) -> Result<Metadata> {
+    let mut cargo = child("cargo");
+    cargo
         .current_dir(root)
-        .args(["metadata", "--format-version", "1", "--no-deps", "--locked"])
-        .output()
-        .context("start cargo metadata")?;
+        .args(["metadata", "--format-version", "1"]);
+    if !resolve || root.join("Cargo.lock").exists() {
+        cargo.arg("--locked");
+    }
+    if resolve {
+        let host = child("rustc")
+            .current_dir(root)
+            .args(["--print", "host-tuple"])
+            .output()?;
+        anyhow::ensure!(host.status.success(), "rustc --print host-tuple failed");
+        cargo.args([
+            "--filter-platform",
+            std::str::from_utf8(&host.stdout)?.trim(),
+        ]);
+    } else {
+        cargo.arg("--no-deps");
+    }
+    let out = cargo.output().context("start cargo metadata")?;
     if !out.status.success() {
         bail!("cargo metadata: {}", out.status);
     }
     serde_json::from_slice(&out.stdout).context("read cargo metadata")
 }
 
-/// Cargo resolves both auto-discovered and explicitly pathed test targets.
-pub(crate) fn unit_test_targets(root: &Path) -> Result<BTreeSet<String>> {
-    let meta = metadata(root)?;
-    meta.packages
+/// Test roots enabled by the default workspace resolution, and whether
+/// integration-tests is itself enabled in each root.
+pub(crate) fn unit_test_targets(root: &Path) -> Result<BTreeMap<String, bool>> {
+    let meta = metadata(root, true)?;
+    let resolve = meta.resolve.context("missing Cargo feature resolution")?;
+    let mut roots = BTreeMap::new();
+    for p in meta
+        .packages
         .iter()
-        .flat_map(|p| &p.targets)
-        .filter(|t| {
-            t.kind.iter().any(|k| k == "test")
-                && !t.required_features.iter().any(|f| f == "integration-tests")
-        })
-        .map(|t| relative(&meta.workspace_root, &t.src_path).context("test outside workspace"))
-        .collect()
+        .filter(|p| meta.workspace_members.contains(&p.id))
+    {
+        let node = resolve
+            .nodes
+            .iter()
+            .find(|n| n.id == p.id)
+            .context("unresolved workspace package")?;
+        for t in &p.targets {
+            if t.kind.iter().any(|k| k == "test")
+                && t.required_features
+                    .iter()
+                    .all(|f| node.features.contains(f))
+            {
+                let path = relative(&meta.workspace_root, &normalize_path(&t.src_path))
+                    .context("test outside workspace")?;
+                *roots.entry(path).or_default() |= node.features.contains("integration-tests");
+            }
+        }
+    }
+    Ok(roots)
 }
 
 /// The workspace members from `cargo metadata --no-deps`, with their source reads.
 pub(crate) fn load(root: &Path) -> Result<Vec<Member>> {
-    let meta = metadata(root)?;
+    let meta = metadata(root, false)?;
     let root = meta.workspace_root.canonicalize()?;
     let ids: BTreeSet<_> = meta.workspace_members.iter().collect();
     let packages: Vec<_> = meta
