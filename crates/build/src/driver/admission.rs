@@ -66,11 +66,24 @@ impl State {
     fn release(&mut self, id: u64) {
         let running = self.running.remove(&id).expect("live step");
         self.reserved -= running.bytes;
+        if let Some(waiter) = self
+            .queue
+            .iter_mut()
+            .find(|w| w.suspended && w.key.0 == running.client)
+            && !self.running.values().any(|r| r.client == running.client)
+        {
+            waiter.suspended = false;
+            self.waiter_dirty = true;
+        }
         self.notify();
     }
 
+    fn eligible(&self) -> impl Iterator<Item = &Waiting> {
+        self.queue.iter().filter(|w| !w.suspended)
+    }
+
     fn head(&self) -> Option<Duration> {
-        self.queue.front().map(|w| w.since)
+        self.eligible().next().map(|w| w.since)
     }
 
     fn notify(&mut self) {
@@ -84,10 +97,13 @@ struct Waiting {
     key: (u64, usize),
     minimum: u64,
     since: Duration,
+    suspended: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Running {
+    #[serde(skip)]
+    client: u64,
     bytes: u64,
     jobs: usize,
     slice: Option<String>,
@@ -353,7 +369,16 @@ impl Host {
                 let index = first.entry(client).or_insert(step);
                 *index = (*index).min(step);
             }
-            self.remove_waiters(&mut state, |(client, step)| first[&client] != step);
+            // A serial build cannot launch another step until its last
+            // permit drops. Keep its place without blocking backfills.
+            let before = state.head();
+            let State { queue, running, .. } = &mut *state;
+            queue.retain_mut(|w| {
+                let (client, step) = w.key;
+                w.suspended = running.values().any(|r| r.client == client);
+                first[&client] == step
+            });
+            self.waiters_changed(&mut state, before);
             drop(state);
             #[cfg(target_os = "macos")]
             if let Some(report) = self.on_serial.get() {
@@ -499,6 +524,12 @@ impl Host {
         let before = state.head();
         let len = state.queue.len();
         state.queue.retain(|w| !remove(w.key));
+        if state.queue.len() != len {
+            self.waiters_changed(state, before);
+        }
+    }
+
+    fn waiters_changed(&self, state: &mut State, before: Option<Duration>) {
         if state.head() != before
             && let Some(l) = &self.ledger
         {
@@ -512,9 +543,7 @@ impl Host {
         }
         // Any earlier fundable waiter can block backfill, even when the
         // oldest timestamp published to peers stays the same.
-        if state.queue.len() != len {
-            state.notify();
-        }
+        state.notify();
     }
 
     #[cfg(all(target_os = "macos", test))]
@@ -777,6 +806,7 @@ impl Client {
                     key,
                     minimum,
                     since: requested,
+                    suspended: false,
                 });
                 #[cfg(test)]
                 self.host.queued.notify_all();
@@ -824,7 +854,7 @@ impl Client {
             return Ok(None);
         }
         if minimum > free.bytes
-            || state.queue.iter().take_while(|w| w.key != key).any(|w| {
+            || state.eligible().take_while(|w| w.key != key).any(|w| {
                 w.minimum <= free.bytes || now.saturating_sub(w.since) >= self.host.backfill
             })
         {
@@ -839,6 +869,7 @@ impl Client {
         state.running.insert(
             id,
             Running {
+                client: self.id,
                 bytes,
                 jobs,
                 slice: None,
@@ -1105,7 +1136,10 @@ impl Drop for Permit {
             // A release that is not written leaves the file saying more than this pool
             // holds (or nothing a reader can parse): the other pools admit less, never
             // more, until this pool's next reservation rewrites it.
-            let written = ledger.gate().and_then(|_gate| ledger.publish_state(&state));
+            let written = ledger.gate().and_then(|_gate| {
+                ledger.publish_waiter(&mut state, self.host.backfill)?;
+                ledger.publish_state(&state)
+            });
             if let Err(e) = written {
                 ledger
                     .stale
@@ -1255,6 +1289,7 @@ impl Ledger {
         let charge = state.charge();
         if charge > state.reserved {
             remainder = Running {
+                client: 0,
                 bytes: charge - state.reserved,
                 jobs: 0,
                 slice: None,
@@ -1372,6 +1407,7 @@ impl Ledger {
                     peers.missing_details.insert(pid);
                 }
                 running.push(Running {
+                    client: 0,
                     bytes,
                     jobs: 0,
                     slice: None,
@@ -1559,6 +1595,46 @@ mod tests {
         drop(busy);
         assert!(ask(&sdk, 0, 75, 131).is_some());
         assert!(ask(&build, 2, 70, 132).is_some());
+    }
+
+    #[test]
+    fn fallback_suspends_a_sibling_until_its_clients_last_permit_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = shared_pool(dir.path());
+        let incoming = shared_pool(dir.path());
+        let build = host.build().client(|| {});
+        let other = host.build().client(|| {});
+        let sdk = host.build().client(|| {});
+        let peer = incoming.build().client(|| {});
+        let ask = |c: &Client, bytes: u64, sec| {
+            c.request(
+                &mut c.host.state.lock().unwrap(),
+                bytes as usize,
+                bytes,
+                || Duration::from_secs(sec),
+                true,
+                |_| (1, bytes),
+            )
+        };
+        let first = ask(&build, 10, 0).unwrap();
+        let last = ask(&build, 20, 0).unwrap();
+        let lost = ask(&other, 50, 0).unwrap();
+        assert!(ask(&build, 40, 1).is_none());
+        host.fall_back();
+        assert!(ask(&sdk, 10, 121).is_some());
+        drop(lost);
+        assert!(ask(&sdk, 10, 122).is_some());
+        drop(first);
+        assert!(ask(&other, 10, 130).is_some());
+        assert!(ask(&peer, 10, 130).is_some());
+        assert!(ask(&sdk, 90, 130).is_none());
+
+        drop(last);
+        assert!(ask(&peer, 10, 131).is_none());
+        assert!(ask(&sdk, 90, 131).is_none());
+        assert!(ask(&build, 40, 132).is_some());
+        assert!(ask(&sdk, 90, 133).is_some());
+        assert!(ask(&peer, 10, 134).is_some());
     }
 
     #[test]
