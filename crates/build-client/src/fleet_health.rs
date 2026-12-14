@@ -8,7 +8,9 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Fleet;
-use hgl_ai_proto::build::{BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id};
+use hgl_ai_proto::build::{
+    BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id, run_key,
+};
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{HostRecord, Seat, TaskKey, parse_stamp, utc_stamp};
 use serde::Serialize;
@@ -224,82 +226,119 @@ pub struct Snapshot {
 /// that has already resumed or finished still contributes its shutdown requeue.
 pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError> {
     let (bridges, builders) = tokio::try_join!(Box::pin(bus.hosts()), Box::pin(bus.builders()))?;
-    let cursor = bus
-        .state_get(REOFFER_PENDING)
-        .await?
-        .and_then(|e| serde_json::from_str::<PendingReoffer>(&e.value).ok());
-    let keys = bus.build_keys("run.").await?;
     let cutoff = (now - REQUEUE_WINDOW).timestamp();
     // The same prefix also contains run.e.<label> builder ownership records.
-    let run_keys = keys.iter().filter(|key| {
-        key.strip_prefix("run.")
-            .is_some_and(|id| check_build_id(id).is_ok())
-    });
-    let mut reads = stream::iter(run_keys)
-        .map(|key| read_run(bus, key, cutoff, cursor.as_ref()))
-        .buffered(16);
-    let mut runs = BTreeMap::new();
-    let mut queued = BTreeMap::new();
-    let mut shutdown_requeues = Vec::new();
-    while let Some((activity, events)) = reads.try_next().await? {
-        match activity {
-            Activity::Active(run) => {
-                runs.insert(run.id.clone(), run);
+    let mut keys: BTreeSet<_> = bus
+        .build_keys("run.")
+        .await?
+        .into_iter()
+        .filter(|key| {
+            key.strip_prefix("run.")
+                .is_some_and(|id| check_build_id(id).is_ok())
+        })
+        .collect();
+    let mut runs = Vec::new();
+    let mut requeues = BTreeMap::new();
+    // Bracket the cursor and inbox observations with the run revision.
+    // A move can invalidate even a *missing* delivery. Revisit only changed
+    // IDs, including jobs that got their first record during the scan.
+    for pass in 0..3 {
+        let mut queued = BTreeMap::new();
+        let mut reads = stream::iter(&keys)
+            .map(|key| async move { Ok::<_, StoreError>((key, read_run(bus, key, cutoff).await?)) })
+            .buffered(16);
+        while let Some((key, (activity, events))) = reads.try_next().await? {
+            match activity {
+                Activity::Active(run) => runs.push(run),
+                Activity::Queued(q) => {
+                    queued.insert(q.run.id.clone(), q);
+                }
+                Activity::Inactive => {}
             }
-            Activity::NeedsDelivery(run, origin) => {
-                queued.insert(run.id.clone(), (run, origin));
-            }
-            Activity::Inactive => {}
+            requeues.insert(key.clone(), events);
         }
-        shutdown_requeues.extend(events);
+        drop(reads);
+        // Discover jobs without a record on the first pass only.
+        let lanes = if pass == 0 { builders.as_slice() } else { &[] };
+        match_deliveries(bus, lanes, &keys, &mut queued).await?;
+        keys.clear();
+        for (id, mut q) in queued {
+            let key = run_key(&id);
+            if bus.build_revision(&key).await? != q.revision {
+                keys.insert(key);
+            } else if let (Some(stamp), Some(origin)) = (q.dispatch, q.origin) {
+                q.run.started_at = origin.stamp(&stamp).to_owned();
+                runs.push(q.run);
+            }
+        }
+        if keys.is_empty() {
+            return Ok(Snapshot {
+                bridges,
+                builders,
+                runs,
+                shutdown_requeues: requeues.into_values().flatten().collect(),
+                ..Snapshot::default()
+            });
+        }
     }
+    // A failed read leaves the incident ledger intact for the next tick.
+    Err(StoreError::Other(
+        "queued builds changed throughout the fleet health scan".into(),
+    ))
+}
+
+struct QueuedRun {
+    run: Summary,
+    revision: u64,
+    origin: Option<store::QueueOrigin>,
+    /// Present only for a recoverable handoff or a matching live delivery.
+    dispatch: Option<String>,
+}
+
+async fn match_deliveries(
+    bus: &Bus,
+    builders: &[BuilderRecord],
+    known: &BTreeSet<String>,
+    queued: &mut BTreeMap<String, QueuedRun>,
+) -> Result<(), StoreError> {
     // A delivery can outlive the builder's heartbeat. Scan each inbox once,
     // including those known only from a queued summary.
     let mut inboxes: BTreeMap<_, _> = builders
         .iter()
         .map(|b| (b.label.clone(), (b.inbox.clone(), Some(b))))
         .collect();
-    for (run, _) in queued.values() {
-        if let Ok(inbox) = hgl_ai_proto::build::builder_inbox(&run.host) {
-            inboxes.entry(run.host.clone()).or_insert((inbox, None));
+    for q in queued.values() {
+        if let Ok(inbox) = hgl_ai_proto::build::builder_inbox(&q.run.host) {
+            inboxes.entry(q.run.host.clone()).or_insert((inbox, None));
         }
     }
     for (label, (inbox, lane)) in inboxes {
         for d in bus.builder_deliveries(&inbox).await? {
             let job = &d.job;
-            if runs.contains_key(&job.id) {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Occupied(entry) =
-                queued.entry(job.id.clone())
-            {
-                if request::matches_queued(&entry.get().0, job, &label)
+            if let Some(q) = queued.get_mut(&job.id) {
+                if q.dispatch.is_none()
+                    && request::matches_queued(&q.run, job, &label)
                     && request::owns_delivery(bus, job, &label, d.seq).await?
                 {
-                    let (mut run, origin) = entry.remove();
-                    run.started_at = origin.stamp(&d.dispatched_at).to_owned();
-                    runs.insert(job.id.clone(), run);
+                    q.dispatch = Some(d.dispatched_at);
                 }
             } else if let Some(lane) = lane
-                && bus
-                    .build_revision(&hgl_ai_proto::build::run_key(&job.id))
-                    .await?
-                    == 0
-                && request::owns_delivery(bus, job, &label, d.seq).await?
+                && !known.contains(&run_key(&job.id))
             {
-                let mut run = request::queued(job, lane);
-                run.started_at = d.dispatched_at;
-                runs.insert(job.id.clone(), run);
+                let owned = request::owns_delivery(bus, job, &label, d.seq).await?;
+                queued.insert(
+                    job.id.clone(),
+                    QueuedRun {
+                        run: request::queued(job, lane),
+                        revision: 0,
+                        origin: Some(store::QueueOrigin::Dispatch),
+                        dispatch: owned.then_some(d.dispatched_at),
+                    },
+                );
             }
         }
     }
-    Ok(Snapshot {
-        bridges,
-        builders,
-        runs: runs.into_values().collect(),
-        shutdown_requeues,
-        ..Snapshot::default()
-    })
+    Ok(())
 }
 
 fn decode_run(key: &str, bytes: &[u8]) -> Result<Summary, StoreError> {
@@ -311,7 +350,7 @@ fn decode_run(key: &str, bytes: &[u8]) -> Result<Summary, StoreError> {
 
 enum Activity {
     Active(Summary),
-    NeedsDelivery(Summary, store::QueueOrigin),
+    Queued(QueuedRun),
     Inactive,
 }
 
@@ -319,12 +358,11 @@ async fn read_run(
     bus: &Bus,
     key: &str,
     cutoff: i64,
-    cursor: Option<&PendingReoffer>,
 ) -> Result<(Activity, Vec<ShutdownRequeue>), StoreError> {
     let Some(latest) = bus.build_get(key).await? else {
         return Ok((Activity::Inactive, vec![]));
     };
-    let mut run = decode_run(key, &latest.value)?;
+    let run = decode_run(key, &latest.value)?;
     let mut requeues = Vec::new();
     let history = if latest.created >= cutoff || run.status == BuildStatus::Queued {
         bus.build_history(key).await?
@@ -352,23 +390,31 @@ async fn read_run(
     if run.status == BuildStatus::Running {
         return Ok((Activity::Active(run), requeues));
     }
-    if run.status == BuildStatus::Queued
-        && let Some(origin) = store::queue_origin(latest.revision, &history)
-    {
-        // Between the CAS and publication the old delivery is fenced.
-        // The saved envelope and matching handoff together prove recovery.
-        if let Some(p) = cursor.filter(|p| p.id == run.id)
-            && let Ok(record) =
-                serde_json::from_slice::<hgl_ai_proto::build::RunRecord>(&latest.value)
+    if run.status == BuildStatus::Queued {
+        // Even a revision that fell out of history needs reconciliation.
+        let origin = store::queue_origin(latest.revision, &history);
+        // Read the cursor after the run and before scanning the inbox. If
+        // recovery already cleared it, the replacement has been published.
+        let mut dispatch = None;
+        if let Ok(record) = serde_json::from_slice::<hgl_ai_proto::build::RunRecord>(&latest.value)
             && let Some(m) = record.handoff
             && m.to.as_ref() == Some(&run.host)
-            && p.matches(&m)
             && request::matches_queued(&run, &m.job, &run.host)
+            && let Some(entry) = bus.state_get(REOFFER_PENDING).await?
+            && let Ok(p) = serde_json::from_str::<PendingReoffer>(&entry.value)
+            && p.matches(&m)
         {
-            run.started_at = origin.stamp(&p.note.created_at).to_owned();
-            return Ok((Activity::Active(run), requeues));
+            dispatch = Some(p.note.created_at);
         }
-        return Ok((Activity::NeedsDelivery(run, origin), requeues));
+        return Ok((
+            Activity::Queued(QueuedRun {
+                run,
+                revision: latest.revision,
+                origin,
+                dispatch,
+            }),
+            requeues,
+        ));
     }
     Ok((Activity::Inactive, requeues))
 }

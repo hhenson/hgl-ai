@@ -1764,6 +1764,99 @@ async fn queued_health_requires_a_live_delivery() {
     r.stop().await;
 }
 
+// Halt a health scan on either side of its first run read. The writer
+// commits while the reader is stopped, with no dependence on scheduler timing.
+async fn health_during_move(cut: &str, publish: bool) {
+    use crate::power::reoffer;
+    use hgl_ai_build::{fleet_health, request, store};
+    use hgl_ai_proto::build::run_key;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = super::train::parked_builder(&r).await;
+    let _ = building(&r, 7).await;
+    let first = request::load(&r.b, old.clone()).await.unwrap();
+    store::run_put(&r.b, &first.queued[0].run).await.unwrap();
+    let source = request::load(&r.b, old.clone()).await.unwrap();
+    let q = &source.queued[0];
+    let mut peer = idle_peer(&r, &old, "spare").await;
+    peer.busy = 0;
+    r.b.builder_put(&peer).await.unwrap();
+    let now = chrono::DateTime::from_timestamp(q.offered_at.unwrap() + 960, 0).unwrap();
+    let reader = bus(&r.h).await;
+    let pause = reader.pause_write_fixture(&format!("{cut}:{}", run_key(&q.job.id)), 0);
+    let (snapshot, ()) = tokio::join!(fleet_health::read(&reader, now), async {
+        pause.wait().await;
+        assert!(reoffer::commit(&r.b, &source, q, &peer, 0).await.unwrap());
+        if publish {
+            reoffer::recover(&r.b, &settings().coord_seat)
+                .await
+                .unwrap();
+        }
+        pause.wait().await;
+    });
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.runs.len(), 1);
+    assert!(matches!(
+        fleet_health::evaluate(&Default::default(), Duration::from_secs(3600), &snapshot, now).as_slice(),
+        [fleet_health::Finding::QueuedBuild { builder, build_id, elapsed_secs: 960 }]
+        if builder == &peer.label && build_id == &q.job.id
+    ));
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_follows_a_move_committed_after_the_run_read() {
+    health_during_move("after-read", true).await;
+}
+
+#[tokio::test]
+async fn queued_health_finds_a_new_cursor_with_publication_pending() {
+    health_during_move("before-read", false).await;
+}
+
+#[tokio::test]
+async fn queued_health_does_not_pair_a_claimed_delivery_with_an_old_run() {
+    use hgl_ai_build::{fleet_health, request, store};
+    use hgl_ai_proto::build::{BuildStatus, run_key};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = idle_holder(&r, &[]).await;
+    let _ = building(&r, 7).await;
+    let source = request::load(&r.b, old).await.unwrap();
+    let q = &source.queued[0];
+    store::run_put(&r.b, &q.run).await.unwrap();
+    let key = run_key(&q.job.id);
+    let revision = r.b.build_revision(&key).await.unwrap();
+    let now = chrono::DateTime::from_timestamp(q.offered_at.unwrap() + 960, 0).unwrap();
+    let reader = bus(&r.h).await;
+    let pause = reader.pause_write_fixture(&format!("after-read:{key}"), 0);
+    let (snapshot, ()) = tokio::join!(fleet_health::read(&reader, now), async {
+        pause.wait().await;
+        let mut running = q.run.clone();
+        running.status = BuildStatus::Running;
+        running.started_at = hgl_ai_proto::utc_stamp(now);
+        store::claim_running(&r.b, &running, revision, q.seq)
+            .await
+            .unwrap();
+        pause.wait().await;
+    });
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.runs.len(), 1);
+    assert_eq!(snapshot.runs[0].status, BuildStatus::Running);
+    assert!(
+        fleet_health::evaluate(
+            &Default::default(),
+            Duration::from_secs(3600),
+            &snapshot,
+            now
+        )
+        .is_empty()
+    );
+    r.stop().await;
+}
+
 /// A real destination lane and a full source. Restart with the source's
 /// delivery still outstanding, after winning the run CAS and before dispatch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -5800,7 +5800,10 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     let pause = r
         .bus
         .pause_write_fixture(&hgl_ai_proto::build::run_key(&j.id), 0);
-    r.send(&j).await;
+    let mut note =
+        hgl_ai_build::request::note(Seat::new("w1").unwrap(), &r.lane.record(), &j).unwrap();
+    note.created_at = "20261212T120002Z".into();
+    r.bus.send(&note).await.unwrap();
     tokio::time::timeout(Duration::from_secs(60), pause.wait())
         .await
         .unwrap();
@@ -5839,6 +5842,23 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     );
     assert!(marks(&r).is_empty());
 
+    let check_wait = async |bus: &Bus| {
+        use hgl_ai_build::fleet_health::{self, Finding};
+        let now = hgl_ai_proto::parse_stamp("20261212T121602Z").unwrap();
+        let snapshot = fleet_health::read(bus, now).await.unwrap();
+        let findings = fleet_health::evaluate(
+            &Default::default(),
+            Duration::from_secs(3600),
+            &snapshot,
+            now,
+        );
+        assert!(findings.iter().any(|finding| matches!(
+            finding,
+            Finding::QueuedBuild { build_id, elapsed_secs: 960, .. } if build_id == &j.id
+        )));
+    };
+    check_wait(&r.bus).await;
+
     // Restart with the hub record captured before rollback and the real
     // on-disk marker. The stopped lane returns the same pending delivery.
     r.halt().await;
@@ -5853,6 +5873,7 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     )
     .await;
     assert!(marks(&r).is_empty());
+    check_wait(&r.bus).await;
     r.bus.state_del(&gate).await.unwrap();
     let result = r.receipt(&j.id).await;
     assert_eq!(result.status, BuildStatus::Pass);

@@ -325,6 +325,7 @@ pub fn queue_origin(revision: u64, history: &[hgl_ai_bus::BuildEntry]) -> Option
     struct State {
         status: BuildStatus,
         reason: Option<String>,
+        rolled_back_claim: Option<u64>,
     }
     let mut entries = history
         .iter()
@@ -336,12 +337,19 @@ pub fn queue_origin(revision: u64, history: &[hgl_ai_bus::BuildEntry]) -> Option
     }
     let mut since = None;
     let mut retry = history.len() >= hgl_ai_bus::BUILD_HISTORY as usize;
+    let mut rollback = None;
     for entry in entries {
         let state: State = serde_json::from_slice(&entry.value).ok()?;
+        // The second gate check can undo exactly one provisional claim.
+        // Never skip a real start or another writer's intervening revision.
+        if state.status == BuildStatus::Running && rollback.take() == Some(entry.revision) {
+            continue;
+        }
         if state.status != BuildStatus::Queued {
             retry = true;
             break;
         }
+        rollback = state.rolled_back_claim;
         retry |= state.reason.as_deref() == Some(SHUTDOWN_REQUEUE);
         since = Some(entry.created);
     }
@@ -381,6 +389,25 @@ pub async fn run_update_revision(bus: &Bus, s: &Summary, revision: u64) -> Resul
     Ok(bus
         .build_update_revision(&run_key(&s.id), &bytes, revision)
         .await?)
+}
+
+/// Undo a provisional Running CAS before execution. The CAS and the history
+/// marker refer to the same revision, even on recovery after a restart.
+pub async fn rollback_claim(bus: &Bus, queued: &Summary, claimed: u64) -> Result<(), StoreError> {
+    #[derive(serde::Serialize)]
+    struct Rollback {
+        #[serde(flatten)]
+        summary: Summary,
+        rolled_back_claim: u64,
+    }
+    let bytes = serde_json::to_vec(&Rollback {
+        summary: bounded(queued),
+        rolled_back_claim: claimed,
+    })
+    .map_err(|e| StoreError::Other(e.to_string()))?;
+    bus.build_update_revision(&run_key(&queued.id), &bytes, claimed)
+        .await?;
+    Ok(())
 }
 
 // Advertise support on the exact running revision. A registry entry may

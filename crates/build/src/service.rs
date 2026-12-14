@@ -1698,7 +1698,14 @@ async fn run_job(
                     };
                     queued.recipe_rev = queued.recipe_rev.or(s0.recipe_rev);
                     queued.reoffered_from.clone_from(&s0.reoffered_from);
-                    if let Err(e) = store::run_update_revision(bus, &queued, claimed).await {
+                    let restored = if claimed == revision {
+                        store::run_update_revision(bus, &queued, revision)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        store::rollback_claim(bus, &queued, claimed).await
+                    };
+                    if let Err(e) = restored {
                         tracing::warn!("returning build {} to the queue: {e}", job.id);
                     }
                     Err(JobOutcome::Retry)
@@ -2967,7 +2974,7 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
                 let mut queued = crate::request::queued(job, &lane.record());
                 queued.recipe_rev = s.recipe_rev;
                 queued.reoffered_from = s.reoffered_from;
-                store::run_update_revision(bus, &queued, rev).await.ok()?;
+                store::rollback_claim(bus, &queued, rev).await.ok()?;
             }
             Some(false)
         }
@@ -3823,6 +3830,40 @@ time = "2m"
         );
         assert_eq!(attempt_wait(note, Some(&previous), &[], now), None);
         assert_eq!(attempt_wait(note, None, &[], now), Some(3_630_000));
+    }
+
+    #[test]
+    fn a_rolled_back_claim_keeps_the_wait_until_the_actual_start() {
+        let note = "20261207T101500Z";
+        let dispatch = hgl_ai_proto::parse_stamp(note).unwrap();
+        let now = dispatch + chrono::Duration::seconds(960);
+        let entry = |revision, elapsed: i64, value| hgl_ai_bus::BuildEntry {
+            revision,
+            created: dispatch.timestamp() + elapsed,
+            value: serde_json::to_vec(&value).unwrap(),
+        };
+        let mut run = summary(vec![]);
+        run.status = BuildStatus::Queued;
+        let previous = (run, 13);
+        let queued = serde_json::json!({"status":"queued"});
+        let claimed = serde_json::json!({"status":"running"});
+        let restored = serde_json::json!({"status":"queued","rolled_back_claim":7});
+        let mut history = [
+            entry(2, 0, queued.clone()),
+            entry(7, 870, claimed),
+            entry(9, 871, restored),
+            entry(13, 900, queued),
+        ];
+        assert_eq!(
+            attempt_wait(note, Some(&previous), &history, now),
+            Some(960_000)
+        );
+        // Only the exact revision may be skipped. A new claim is a real boundary.
+        history[1].revision = 8;
+        assert_eq!(
+            attempt_wait(note, Some(&previous), &history, now),
+            Some(89_000)
+        );
     }
 
     #[test]

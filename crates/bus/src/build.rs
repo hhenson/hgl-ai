@@ -84,7 +84,12 @@ impl Bus {
     pub async fn build_get(&self, key: &str) -> Result<Option<BuildEntry>> {
         check_kv_key(key)?;
         let store = self.build_store().await?;
-        Ok(live_entry_at(store, &self.url, key).await?.map(entry))
+        #[cfg(feature = "integration-tests")]
+        self.before_write(&format!("before-read:{key}")).await;
+        let value = live_entry_at(store, &self.url, key).await?.map(entry);
+        #[cfg(feature = "integration-tests")]
+        self.before_write(&format!("after-read:{key}")).await;
+        Ok(value)
     }
 
     /// Observe the current run and subsequent changes without a read/subscribe gap.
