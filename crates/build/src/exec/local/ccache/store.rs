@@ -188,11 +188,7 @@ impl CxxStore {
                 && !live.contains(id)
             {
                 if let Some(_exclusive) = FileLock::try_lock(&entry.path().join("reader"))? {
-                    // A crash may have left a rejected, unreadable subtree.
-                    // It is never indexed or reused. Retry on the next sweep.
-                    if let Err(error) = discard(&entry.path()) {
-                        tracing::warn!(%error, "could not remove abandoned C++ cache");
-                    }
+                    discard_unindexed(&entry.path());
                 } else {
                     pinned_orphan = true;
                 }
@@ -336,12 +332,7 @@ impl CxxStore {
         let bytes = match moved() {
             Ok(bytes) if bytes <= self.limit => bytes,
             other => {
-                if let Err(error) = discard(&path) {
-                    // In particular, macOS cannot remove a mode-000 subtree.
-                    // Return the remainder to the job, outside the store.
-                    tracing::warn!(%error, "returning rejected C++ cache to job");
-                    renameat(rustix::fs::CWD, &path, &build, format!("rejected-{id}"))?;
-                }
+                discard_unindexed(&path);
                 return other.map(|_| ());
             }
         };
@@ -353,6 +344,15 @@ impl CxxStore {
             main: None,
         });
         self.save(&mut index.records)
+    }
+}
+
+// macOS can refuse removal of a mode-000 subtree. Leave any remainder
+// unindexed for the next sweep. Returning it to the job would prevent
+// workspace cleanup from releasing the slot.
+fn discard_unindexed(path: &Path) {
+    if let Err(error) = discard(path) {
+        tracing::warn!(%error, "could not remove abandoned C++ cache");
     }
 }
 

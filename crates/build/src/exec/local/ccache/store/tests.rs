@@ -159,13 +159,18 @@ fn a_path_granted_before_an_index_reset_never_reaches_a_new_candidate() {
 }
 
 #[test]
-fn rejected_and_abandoned_unreadable_caches_do_not_block_the_lane() {
+fn unreadable_rejections_allow_slot_cleanup_and_the_next_seed() {
+    use crate::exec::Executor;
+
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
+    let local = Local::new(root.into(), Default::default(), Default::default());
     let open = || CxxStore::new(root, "demo", 1 << 20);
     let tree = "a".repeat(40);
     let history = format!("{} {tree}", "b".repeat(40));
     let ws = workspace(root);
+    fs::create_dir_all(&ws.tmp).unwrap();
+    fs::create_dir_all(&ws.src).unwrap();
     let hidden = Path::new(&ws.build).join("ccache/hidden");
     fs::create_dir(&hidden).unwrap();
     fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
@@ -175,13 +180,13 @@ fn rejected_and_abandoned_unreadable_caches_do_not_block_the_lane() {
         return;
     }
     assert!(open().publish(&ws, &tree).is_err());
-    assert!(fs::read_dir(open().root).unwrap().all(|e| {
-        !e.unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("entry-")
-    }));
-    // Also cover a crash before the rejected entry could be returned.
+    // Slot release depends on this cleanup succeeding on the first try.
+    local.cleanup(&ws).unwrap();
+    assert!(!Path::new(&ws.build).exists());
+    assert!(!Path::new(&ws.tmp).exists());
+    assert!(Path::new(&ws.src).is_dir());
+    assert!(open().select(&history).unwrap().is_none());
+    // Also cover a crash after moving a legacy entry but before indexing it.
     let orphan = open().entry("1").join("cache/hidden");
     fs::create_dir_all(&orphan).unwrap();
     fs::set_permissions(&orphan, fs::Permissions::from_mode(0o000)).unwrap();
@@ -190,16 +195,20 @@ fn rejected_and_abandoned_unreadable_caches_do_not_block_the_lane() {
     open().publish(&fresh, &tree).unwrap();
     let seed = open().select(&history).unwrap().unwrap();
     assert_eq!(fs::read_to_string(seed.path.join("object")).unwrap(), "ok");
-    drop(seed);
-    for item in fs::read_dir(&ws.build).unwrap() {
-        let hidden = item.unwrap().path().join("cache/hidden");
+    // Linux can remove mode-000 directories directly. On macOS repair the
+    // permissions and check that the next sweep retries the leftovers.
+    let mut leftovers = Vec::new();
+    for item in fs::read_dir(open().root).unwrap() {
+        let entry = item.unwrap().path();
+        let hidden = entry.join("cache/hidden");
         if hidden.exists() {
             fs::set_permissions(hidden, fs::Permissions::from_mode(0o700)).unwrap();
+            leftovers.push(entry);
         }
     }
-    if orphan.exists() {
-        fs::set_permissions(orphan, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    assert_eq!(open().select(&history).unwrap().unwrap().path, seed.path);
+    assert!(leftovers.iter().all(|entry| !entry.exists()));
+    drop(seed);
     discard(&root.join("job")).unwrap();
     discard(&open().root).unwrap();
 }
