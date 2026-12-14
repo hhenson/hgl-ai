@@ -822,6 +822,75 @@ async fn waiting_for_an_open_ancestor_protects_the_independent_prefix() {
     assert_eq!(before["positions"][0], after["positions"][0]);
     assert_eq!(after["targets"][1]["pr"], 8);
     assert_eq!(after["targets"][2]["pr"], 7);
+    // A held duplicate of the predecessor cannot require a second copy
+    // of a commit the prefix already contains.
+    t.c.clone_from(&t.b);
+    t.review(9, &t.c, Verdict::Clean).await;
+    let held = t.queue_forge(false);
+    held.api.set(|r| r.set_labels(9, &["hold"]));
+    t.look(&mut coord, &held).await.unwrap();
+    assert_eq!(
+        t.snapshot().await["targets"],
+        json!([
+            {"pr":8,"expected":t.b}, {"pr":7,"expected":t.r.head}
+        ])
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn identical_dispatch_pins_still_checkpoint_a_return_before_the_next_join() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let mut checkpoint = t.snapshot().await;
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let two = t.snapshot().await;
+    let revision = two["queue_revision"].as_u64().unwrap();
+    // H1 has both pins, the coordinator stopped at the ejection write.
+    let (_, _, through) = bus.notes_window().await.unwrap();
+    checkpoint["failed"]["9"] = json!({
+        "ejected_at":revision, "through":through, "head":t.c,
+        "seen":["failed"], "pending":{"failed":{"tree":two["positions"][1]["tree"]}}
+    });
+    bus.state_put("coord.ahead.demo", &checkpoint.to_string())
+        .await
+        .unwrap();
+    t.review(9, &t.c, Verdict::Clean).await;
+    let alone = git(&t.r.seed, &["merge-tree", "--write-tree", &t.main, &t.c]);
+    t.pass(9, t.r.name, &t.c, &t.main, &alone).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let returned = t.snapshot().await;
+    assert_eq!(returned["targets"], two["targets"]);
+    assert!(returned["queue_revision"].as_u64().unwrap() > revision);
+    // Lose the coordinator checkpoint again. A smaller PR cannot cut in.
+    bus.state_put("coord.ahead.demo", &checkpoint.to_string())
+        .await
+        .unwrap();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let mut three = t.snapshot().await;
+    assert_eq!(three["targets"][1]["pr"], 9);
+    assert_eq!(three["targets"][2]["pr"], 7);
+    // Simulate upgrade with the undelivered notice the old coordinator
+    // kept after readmission when no author could be found.
+    let f = &mut three["failed"]["9"];
+    assert!(f["pending"]["failed"].is_object());
+    for key in ["ejected_at", "readmitted", "rejected"] {
+        f.as_object_mut().unwrap().remove(key);
+    }
+    bus.state_put("coord.ahead.demo", &three.to_string())
+        .await
+        .unwrap();
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(t.snapshot().await["targets"], three["targets"]);
     t.r.stop().await;
 }
 

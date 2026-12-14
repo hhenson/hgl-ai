@@ -271,6 +271,8 @@ pub struct Queue {
 struct Refill<'a> {
     active: &'a active::Active,
     missing: BTreeMap<(u64, Platform), Position>,
+    /// Even identical pins need a new H1 revision to commit a return.
+    readmitting: bool,
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
@@ -395,7 +397,8 @@ impl Queue {
             .map(|p| (p.pr, p.tree.clone()))
             .collect();
         self.revision = Some(
-            if previous.targets == targets
+            if !refill.is_some_and(|r| r.readmitting)
+                && previous.targets == targets
                 && previous.position_trees == position_trees
                 && previous.pairs == pairs
                 && previous.trees == projected
