@@ -6,7 +6,7 @@ use hgl_ai_proto::redact::{redact_range, sensitive_ranges};
 use hgl_ai_proto::{Kind, Note, Seat};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Component, Path};
 use std::time::Duration;
@@ -75,14 +75,17 @@ fn read_saved(
     step: Option<&str>,
     bytes: Option<&str>,
 ) -> Option<Result<Vec<u8>, String>> {
-    let s = read_status(dir).filter(|s| s.id == id && s.host == host)?;
+    let s = read_status(dir)
+        .ok()
+        .flatten()
+        .filter(|s| s.id == id && s.host == host)?;
     Some(read_in(dir, &s, step, bytes, false))
 }
 
 /// The PID file of a legacy foreground build, only if its local status identifies
 /// the same invocation as the hub summary.
 pub(crate) fn retained_pid(root: &Path, run: &Path, expected: &Summary) -> Option<libc::pid_t> {
-    let (saved, pid) = retained_foreground(root, run)?;
+    let (saved, pid) = retained_foreground(root, run).ok()??;
     same_foreground(&saved, expected).then_some(pid)
 }
 
@@ -99,20 +102,29 @@ pub(crate) fn same_foreground(saved: &Summary, expected: &Summary) -> bool {
         && saved.requester == expected.requester
 }
 
-pub(crate) fn retained_foreground(root: &Path, run: &Path) -> Option<(Summary, libc::pid_t)> {
-    let dir = open_file(&open_dir(root).ok()?, run).ok()?;
-    let saved = read_status(&dir)?;
-    let pid = open_file(&dir, Path::new("pid")).ok()?;
-    if !pid.metadata().ok()?.is_file() {
-        return None;
+pub(crate) fn retained_foreground(
+    root: &Path,
+    run: &Path,
+) -> io::Result<Option<(Summary, libc::pid_t)>> {
+    let Some(dir) = optional_file(open_dir(root).and_then(|root| open_file(&root, run)))? else {
+        return Ok(None);
+    };
+    let Some(saved) = read_status(&dir)? else {
+        return Ok(None);
+    };
+    let Some(pid) = optional_file(open_file(&dir, Path::new("pid")))? else {
+        return Ok(None);
+    };
+    if !pid.metadata()?.is_file() {
+        return Ok(None);
     }
-    let mut text = String::new();
-    pid.take(32).read_to_string(&mut text).ok()?;
-    text.trim()
-        .parse::<libc::pid_t>()
+    let mut data = Vec::new();
+    pid.take(32).read_to_end(&mut data)?;
+    Ok(std::str::from_utf8(&data)
         .ok()
+        .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
         .filter(|pid| *pid > 0)
-        .map(|pid| (saved, pid))
+        .map(|pid| (saved, pid)))
 }
 
 fn read_in(
@@ -257,18 +269,28 @@ fn single_component(name: &str) -> bool {
         && !name.contains('/')
 }
 
-fn read_status(dir: &std::fs::File) -> Option<Summary> {
-    let file = open_file(dir, Path::new(crate::store::STATUS_FILE)).ok()?;
-    let meta = file.metadata().ok()?;
+fn optional_file(file: io::Result<std::fs::File>) -> io::Result<Option<std::fs::File>> {
+    match file {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_status(dir: &std::fs::File) -> io::Result<Option<Summary>> {
+    let Some(file) = optional_file(open_file(dir, Path::new(crate::store::STATUS_FILE)))? else {
+        return Ok(None);
+    };
+    let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_STATUS {
-        return None;
+        return Ok(None);
     }
     let mut data = Vec::new();
-    file.take(MAX_STATUS + 1).read_to_end(&mut data).ok()?;
+    file.take(MAX_STATUS + 1).read_to_end(&mut data)?;
     if data.len() as u64 > MAX_STATUS {
-        return None;
+        return Ok(None);
     }
-    serde_json::from_slice(&data).ok()
+    Ok(serde_json::from_slice(&data).ok())
 }
 
 fn open_dir(dir: &Path) -> std::io::Result<std::fs::File> {
@@ -645,12 +667,12 @@ mod tests {
         let other = dir.path().join("other");
         std::fs::write(&other, serde_json::to_vec(&summary()).unwrap()).unwrap();
         std::os::unix::fs::symlink(&other, &status).unwrap();
-        assert!(read_status(&fd).is_none());
+        assert!(read_status(&fd).is_err());
         std::fs::remove_file(&status).unwrap();
         std::fs::write(&status, vec![b' '; MAX_STATUS as usize + 1]).unwrap();
-        assert!(read_status(&fd).is_none());
+        assert!(read_status(&fd).unwrap().is_none());
         std::fs::write(&status, serde_json::to_vec(&summary()).unwrap()).unwrap();
-        assert!(read_status(&fd).is_some());
+        assert!(read_status(&fd).unwrap().is_some());
     }
 
     #[test]

@@ -474,6 +474,17 @@ fn tree_remove_reconciles_only_its_seats_local_records_before_removing_logs() {
     assert!(other_log.join("status.json").is_file());
     offline.paths.data_dir.clone_from(&cfg.paths.data_dir);
     offline.save(&unavailable.config).unwrap();
+    let pid = other_log.join("pid");
+    std::fs::remove_file(&pid).unwrap();
+    std::os::unix::fs::symlink("pid", &pid).unwrap();
+    let refused = unavailable.run(&["tree", "remove", "w2", "demo", "42"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("retaining local build evidence before removal"));
+    assert!(pid.is_symlink());
+    assert!(other_log.join("status.json").is_file());
+    std::fs::remove_file(&pid).unwrap();
+    std::fs::write(&pid, i32::MAX.to_string()).unwrap();
+
     // A stale stop can hold this empty marker while trying to publish its update.
     let busy = hgl_ai_build::orphan::ForegroundRun::register(&cfg, &run.id).unwrap();
     let refused = unavailable.run(&["tree", "remove", "w2", "demo", "42"]);
@@ -628,36 +639,52 @@ env = {{ HGL_TEST_RELEASE = {} }}
         "repo = 'demo'\n[[step]]\nname = 'finish'\nrun = 'true'\n",
     )
     .unwrap();
-    let final_id = "20991207-180004-dddddd";
-    let completed = hub.run(&[
-        "build",
-        "run",
-        "demo",
-        "--id",
-        final_id,
-        "--recipe",
-        recipe.to_str().unwrap(),
-        "--dir",
-        src.to_str().unwrap(),
-        "--log-dir",
-        custom_logs.to_str().unwrap(),
-        "--build-dir",
-        tree.join("fallback-build").to_str().unwrap(),
-        "--notify",
-        "w2",
-        "--issue",
-        "42",
-    ]);
-    assert!(completed.status.success(), "{}", text(&completed));
-    let summary = runtime
-        .block_on(hgl_ai_build::store::run_get(&bus, final_id))
-        .unwrap()
-        .unwrap();
-    assert_eq!(summary.status, BuildStatus::Pass);
+    let registry = tree.join("build-logs/.live");
+    std::fs::remove_dir(&registry).unwrap();
+    std::fs::write(&registry, "not a directory").unwrap();
+    for (final_id, in_tree) in [
+        ("20991207-180004-dddddd", false),
+        ("20991207-180005-eeeeee", true),
+    ] {
+        let mut cmd = hub.cmd(&[
+            "build",
+            "run",
+            "demo",
+            "--id",
+            final_id,
+            "--recipe",
+            recipe.to_str().unwrap(),
+            "--dir",
+            src.to_str().unwrap(),
+            "--log-dir",
+            custom_logs.to_str().unwrap(),
+            "--build-dir",
+            tree.join("fallback-build").to_str().unwrap(),
+            "--notify",
+            "w2",
+            "--issue",
+            "42",
+        ]);
+        if in_tree {
+            cmd.env("HGL_AI_TASK_DIR", &tree).env("HGL_AI_SEAT", "w1");
+        }
+        let completed = cmd.output().unwrap();
+        assert!(completed.status.success(), "{}", text(&completed));
+        assert!(text(&completed).contains("cannot publish live progress"));
+        let summary = runtime
+            .block_on(hgl_ai_build::store::run_get(&bus, final_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.status, BuildStatus::Pass);
+        let history = runtime
+            .block_on(bus.build_history(&hgl_ai_proto::build::run_key(final_id)))
+            .unwrap();
+        assert_eq!(history.len(), 1);
+    }
     let receipts = runtime
         .block_on(bus.read_notes(&[Seat::new("w2").unwrap()], 1, 10, Duration::ZERO))
         .unwrap();
-    assert_eq!(receipts.len(), 1, "{}", text(&completed));
+    assert_eq!(receipts.len(), 2);
 }
 
 /// hgl-ai#1066: the nightly comparison reads the separate cold and warm verdicts of the

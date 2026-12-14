@@ -28,18 +28,25 @@ pub struct ForegroundRun {
     path: PathBuf,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ForegroundRegistrationError {
+    #[error("build id is in use")]
+    Busy,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
 impl ForegroundRun {
-    pub fn register(config: &Config, id: &str) -> io::Result<Self> {
+    pub fn register(config: &Config, id: &str) -> Result<Self, ForegroundRegistrationError> {
         Self::register_at(&registry(&config.data_dir().map_err(io::Error::other)?), id)
     }
 
-    pub fn register_in_tree(tree: &Path, id: &str) -> io::Result<Self> {
+    pub fn register_in_tree(tree: &Path, id: &str) -> Result<Self, ForegroundRegistrationError> {
         Self::register_at(&tree_registry(tree), id)
     }
 
-    fn register_at(dir: &Path, id: &str) -> io::Result<Self> {
-        let run = Self::try_idle(dir, id)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "build id is in use"))?;
+    fn register_at(dir: &Path, id: &str) -> Result<Self, ForegroundRegistrationError> {
+        let run = Self::try_idle(dir, id)?.ok_or(ForegroundRegistrationError::Busy)?;
         run.lock.rewrite(b"")?;
         Ok(run)
     }
@@ -422,15 +429,36 @@ pub async fn stop_tree_runs(
     let logs = tree.join("build-logs");
     let root = tree_registry(tree);
     let mut ids: BTreeSet<_> = local_ids(&logs).map_err(io_error)?.into_iter().collect();
-    for id in local_ids(&root).map_err(io_error)? {
-        if !retire_empty_marker(&root, &id)? {
-            ids.insert(id);
+    let mut failure = None;
+    let mut record_failure = |err| {
+        // The CLI can fall back to offline retention for hub errors. A local
+        // failure must still prevent removal when the scan encounters both.
+        if failure.is_none()
+            || matches!(failure, Some(StoreError::Bus(_))) && !matches!(err, StoreError::Bus(_))
+        {
+            failure = Some(err);
         }
+    };
+    match local_ids(&root) {
+        Ok(markers) => {
+            for id in markers {
+                match retire_empty_marker(&root, &id) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        ids.insert(id);
+                    }
+                    Err(e) => record_failure(e),
+                }
+            }
+        }
+        Err(e) => record_failure(io_error(e)),
     }
     for id in ids {
-        reconcile(bus, &owner, Some(seat), &id, Some(&logs)).await?;
+        if let Err(e) = reconcile(bus, &owner, Some(seat), &id, Some(&logs)).await {
+            record_failure(e);
+        }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 async fn reconcile(
@@ -506,7 +534,8 @@ pub fn retain_tree_runs(config: &Config, seat: &Seat, tree: &Path) -> Result<(),
         retain_marker(&root, &host, &id)?;
     }
     for id in local_ids(&logs).map_err(io_error)? {
-        if let Some((saved, pid)) = crate::log::retained_foreground(&logs, Path::new(&id))
+        if let Some((saved, pid)) =
+            crate::log::retained_foreground(&logs, Path::new(&id)).map_err(io_error)?
             && saved.id == id
             && owner.owns(&saved)
             && saved.requester.as_deref() == Some(seat.as_str())

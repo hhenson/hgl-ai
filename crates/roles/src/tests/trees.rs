@@ -1,5 +1,99 @@
 use super::*;
 
+#[tokio::test]
+async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
+    use hgl_ai_build::store;
+    use hgl_ai_bus::{Bus, power::DisplacedTree};
+    use hgl_ai_proto::build::{BuildStatus, Platform, Summary};
+
+    let h = harness();
+    let hub = hgl_ai_test_hub::TestHub::start();
+    let bus = Bus::connect_url(hub.url(), None).await.unwrap();
+    bus.provision().await.unwrap();
+    let trees = trees_of(&h.cfg, h.git.clone());
+    let seat = seat("w1");
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 42,
+    };
+    trees
+        .create(
+            &seat,
+            &task,
+            &hgl_ai_tree::Create::Implement {
+                title: "Task 42".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    let dir = trees.existing(&seat, &task, false).unwrap();
+    let file = hgl_ai_tree::read_task(&dir).unwrap();
+    let generation = DisplacedTree {
+        seat: seat.clone(),
+        task,
+        review: false,
+        created_at: file.created_at,
+        seq: file.seq,
+        handoff_seq: file.handoff_seq,
+    };
+    std::fs::rename(
+        dir.join(hgl_ai_tree::TASK_FILE),
+        dir.join(hgl_ai_tree::REMOVING_FILE),
+    )
+    .unwrap();
+    let unproved: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": "20261207-180001-aaaaaa", "repo": "demo", "host": h.cfg.host,
+        "platform": Platform::current().unwrap(), "executor": "local", "requester": seat,
+        "status": "running", "started_at": "20261207T180001Z", "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    let mut proved = unproved.clone();
+    proved.id = "20261207-180002-bbbbbb".into();
+    proved.started_at = "20261207T180002Z".into();
+    let log = |run: &Summary| dir.join("build-logs").join(&run.id);
+    for run in [&unproved, &proved] {
+        store::write_status(&log(run), run).unwrap();
+        store::run_put(&bus, run).await.unwrap();
+    }
+    std::fs::write(log(&proved).join("pid"), i32::MAX.to_string()).unwrap();
+    let bridge = h.bridge(&h.cfg, bus);
+    let bus = bridge.bus();
+    let roles = Service::new(
+        trees,
+        Deps {
+            closed: Arc::new(|_: &str, _: u64, _: bool| None),
+            pr: h.prs.clone(),
+            title: h.title.clone(),
+        },
+    );
+    let error = roles
+        .salvage(&bridge, &seat, &generation)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(&unproved.id), "{error}");
+    assert!(log(&proved).join("pid").is_file());
+    assert_eq!(
+        store::run_get(bus, &proved.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Stopped
+    );
+
+    std::fs::write(log(&unproved).join("pid"), i32::MAX.to_string()).unwrap();
+    roles.salvage(&bridge, &seat, &generation).await.unwrap();
+    assert!(!dir.exists());
+    assert_eq!(
+        store::run_get(bus, &unproved.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Stopped
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn split_sendbacks_bind_each_tree_to_its_pr_and_preserve_local_work() {
     let h = harness();
