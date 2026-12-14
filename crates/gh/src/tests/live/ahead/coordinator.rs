@@ -796,47 +796,77 @@ async fn strict_ancestry_overrides_receipt_order_and_divergence_breaks_the_cycle
 }
 
 #[tokio::test]
-async fn a_manual_gate_reuses_a_pass_but_rechecks_a_changed_tree() {
+async fn manual_and_ready_share_jobs_across_lease_takeover_and_main_changes() {
+    use super::super::at_ready::look_at_ready;
+
     let mut t = Rig::start(false).await;
     let report = t.ask("9").await;
     let job = &t.jobs().await[0];
     // An outsider's Ready job has neither a queue projection nor a checkout.
     let ready = crate::builds::GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
     let fx = t.queue_forge(false);
-    let (saved, paused) = tokio::sync::oneshot::channel();
-    let (resume, resumed) = tokio::sync::oneshot::channel();
-    let publish = crate::builds::READY_INTENT.scope(
-        std::cell::Cell::new(Some((saved, resumed))),
-        fx.run(crate::builds::gate(
-            &fx.gh,
-            &fx.s,
-            &t.r.b,
-            &ready,
-            "demo",
-            8,
-            Some(&t.b),
-        )),
-    );
-    let advance = async {
-        paused.await.unwrap();
-        assert_eq!(t.jobs().await.len(), 1);
-        git(&t.r.seed, &["checkout", "main"]);
-        git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
-        git(&t.r.seed, &["push", "origin", "main"]);
-        // The manual publisher cannot enter between intent and delivery.
-        assert!(matches!(
-            t.r.b.lock_acquire("lock.gate.ahead.demo", "manual").await,
-            Err(hgl_ai_bus::BusError::Held { .. })
-        ));
-        resume.send(()).unwrap();
-    };
-    let (published, ()) = tokio::join!(Box::pin(publish), advance);
-    published.unwrap();
+    let bus = &t.r.b;
+    fx.run(crate::builds::gate(
+        &fx.gh,
+        &fx.s,
+        bus,
+        &ready,
+        "demo",
+        8,
+        Some(&t.b),
+    ))
+    .await
+    .unwrap();
     let pending = &t.jobs().await[1];
     assert!(pending.at_ready && t.run(pending).await.tree.is_none());
-    let tree = json!(report.positions[0].tree);
+    // Pause a second Ready inside the broker client after the final lease check.
+    let pause = bus.pause_write_fixture(&builder_inbox("parked").unwrap().subject(), 0);
+    let publish = fx.run(crate::builds::gate(
+        &fx.gh,
+        &fx.s,
+        bus,
+        &ready,
+        "demo",
+        7,
+        Some(&t.r.head),
+    ));
+    let mut publish = Box::pin(publish);
+    tokio::select! {
+        _ = pause.wait() => {}
+        result = &mut publish => panic!("Ready missed the publish barrier: {result:?}"),
+    }
+    assert_eq!(t.jobs().await.len(), 2);
+    assert!(matches!(
+        bus.lock_acquire("lock.gate.ahead.demo", "manual").await,
+        Err(hgl_ai_bus::BusError::Held { .. })
+    ));
+    // Displace the lease without waiting for its TTL. The new owner
+    // sees no delivery for #7 and can publish on the new main.
+    assert!(
+        bus.lock_snapshot("lock.gate.ahead.demo")
+            .await
+            .unwrap()
+            .unwrap()
+            .release_unchanged()
+            .await
+            .unwrap()
+    );
+    git(&t.r.seed, &["checkout", "main"]);
+    git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
+    git(&t.r.seed, &["push", "origin", "main"]);
     t.main = git(&t.r.seed, &["rev-parse", "HEAD"]);
-    let queued = t.ask("9 8").await;
+    let queued = t.ask("9 8 7").await;
+    assert_eq!(queued.stopped, None);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].issue, 7);
+    assert_eq!(jobs[2].base.as_ref(), Some(&t.main));
+    let (published, _) = tokio::join!(publish, pause.wait());
+    assert!(
+        matches!(published, Err(crate::Error::LeaseLost(_))),
+        "{published:?}"
+    );
+    assert_eq!(t.jobs().await.len(), 3);
     assert!(
         matches!(&queued.positions[1].states[0].1, VerdictState::Building(id) if id == &pending.id)
     );
@@ -845,36 +875,57 @@ async fn a_manual_gate_reuses_a_pass_but_rechecks_a_changed_tree() {
     );
     // Reverse the order. Ready must also see the manual job across bases.
     let fx = t.queue_forge(false);
-    let (_, _, states) = fx
-        .run(crate::builds::gate(
-            &fx.gh,
-            &fx.s,
-            &t.r.b,
-            &ready,
-            "demo",
-            9,
-            Some(&t.c),
-        ))
+    look_at_ready(&fx, bus, Some((9, &t.c))).await;
+    assert_eq!(t.jobs().await.len(), 3);
+    // A new Ready supersedes the claim, but the manual job survives.
+    // Both commit IDs have now moved without changing the landing tree.
+    git(&t.r.seed, &["checkout", "c"]);
+    git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance PR"]);
+    git(&t.r.seed, &["push", "origin", "c"]);
+    t.c = git(&t.r.seed, &["rev-parse", "HEAD"]);
+    assert_ne!(t.c, job.head);
+    let fx = t.queue_forge(false);
+    look_at_ready(&fx, bus, Some((9, &t.c))).await;
+    assert_eq!(t.jobs().await.iter().filter(|j| j.issue == 9).count(), 1);
+    let ledger = bus
+        .state_get(crate::builds::at_ready::KEY)
         .await
+        .unwrap()
         .unwrap();
-    assert!(matches!(&states[0].1, VerdictState::Building(id) if id.contains(&job.id)));
-    t.finish(job, &tree, BuildStatus::Pass).await;
-    let joined = t.ask("9").await;
+    let ledger: Value = serde_json::from_str(&ledger.value).unwrap();
+    assert_eq!(ledger["prs"]["demo#9"]["head"], t.c);
+    t.finish(job, &json!(report.positions[0].tree), BuildStatus::Fail)
+        .await;
+    look_at_ready(&fx, bus, None).await;
+    look_at_ready(&fx, bus, None).await;
+    let notes = bus
+        .read_page(&[Seat::new("w1").unwrap()], 1, 10)
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].note.head.as_ref(), Some(&job.head));
+    assert!(notes[0].note.body.contains(&job.id));
+    let on = crate::short(job.base.as_ref().unwrap());
+    assert!(notes[0].note.body.contains(&format!("on {on})")));
+    let tree = json!(queued.positions[1].tree);
+    t.finish(pending, &tree, BuildStatus::Pass).await;
+    let joined = t.ask("8").await;
     assert!(
-        matches!(&joined.positions[0].states[0].1, VerdictState::Pass(raw) if raw.contains(&job.id))
+        matches!(&joined.positions[0].states[0].1, VerdictState::Pass(raw) if raw.contains(&pending.id))
     );
-    assert_eq!(t.jobs().await.len(), 2);
+    assert_eq!(t.jobs().await.len(), 3);
     t.main = commit_on(&t.r.seed, "main", &t.main, "change", "changed");
-    let changed = t.ask("9").await;
+    let changed = t.ask("8").await;
     assert_ne!(changed.positions[0].tree, tree);
     let jobs = t.jobs().await;
-    assert_eq!(jobs.len(), 3);
-    runs::cancel_queued(&t.r.b, &jobs[2].id).await.unwrap();
-    let retry = t.ask("9").await;
-    let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 4);
+    runs::cancel_queued(&t.r.b, &jobs[3].id).await.unwrap();
+    let retry = t.ask("8").await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 5);
     assert!(
-        matches!(&retry.positions[0].states[0].1, VerdictState::Building(id) if id.contains(&jobs[3].id))
+        matches!(&retry.positions[0].states[0].1, VerdictState::Building(id) if id.contains(&jobs[4].id))
     );
     assert!(t.r.b.state_get("gate.ahead.demo").await.unwrap().is_none());
     t.r.stop().await;

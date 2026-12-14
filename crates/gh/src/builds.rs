@@ -46,13 +46,6 @@ pub enum VerdictState {
 /// and again for a build that was lost).
 pub const MAX_ASKS: u32 = 3;
 
-#[cfg(all(test, feature = "integration-tests"))]
-tokio::task_local! {
-    pub(crate) static READY_INTENT: std::cell::Cell<Option<(
-        tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>,
-    )>>;
-}
-
 /// The last request for one verdict.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Asked {
@@ -158,6 +151,26 @@ pub(crate) enum Requests<'a> {
     RefillStatus(&'a GateBuilds),
 }
 
+impl<'a> Requests<'a> {
+    fn publisher(self) -> (Option<&'a GateBuilds>, Option<&'a LandLock>) {
+        match self {
+            Self::Landing(builds) => (builds, None),
+            Self::Ready(builds, lock)
+            | Self::Train(Some((builds, lock)))
+            | Self::Ahead(builds, lock)
+            | Self::Manual(builds, lock, _) => (Some(builds), Some(lock)),
+            Self::Train(None) | Self::InspectAhead | Self::RefillStatus(_) => (None, None),
+        }
+    }
+}
+
+/// The commit pair under which a joined job writes its verdict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct VerdictSource {
+    head: String,
+    base: String,
+}
+
 /// The gate builds one `gh land`, `gh merge-if-clean` or `build gate` has asked for. While
 /// the build it asked for may still come, it waits for that one and asks nothing more; it
 /// asks again only when that build is lost (at most [`MAX_ASKS`] in all).
@@ -168,6 +181,8 @@ pub struct GateBuilds {
     /// Who asked, in the summaries.
     pub requester: String,
     asked: Arc<Mutex<BTreeMap<String, Asked>>>,
+    /// Each verdict in one Ready claim can join a different live job.
+    reused: Mutex<BTreeMap<String, VerdictSource>>,
     ahead: Option<Vec<String>>,
     /// Automatic projections share the last free slot across repositories.
     spare_only: bool,
@@ -223,6 +238,7 @@ impl GateBuilds {
             sender,
             requester: requester.into(),
             asked: Arc::default(),
+            reused: Mutex::default(),
             ahead: None,
             spare_only: false,
             at_ready: false,
@@ -289,12 +305,13 @@ impl GateBuilds {
         &self,
         bus: &Bus,
         w: &Want<'_>,
-        lock: Option<&LandLock>,
+        requests: Requests<'_>,
         builder: &BuilderRecord,
         id: &str,
         recovering: bool,
         at_ready: bool,
     ) -> Result<bool> {
+        let (_, lock) = requests.publisher();
         hgl_ai_proto::build::check_build_id(id)?;
         let msg_id = format!("train-build-{id}");
         if recovering
@@ -337,8 +354,18 @@ impl GateBuilds {
                 Err(e) => return Err(store_err(e)),
             }
         }
-        confirm_dispatch(bus, lock).await?;
-        bus.send_with_id(&note, &msg_id).await?;
+        if matches!(requests, Requests::Ready(..) | Requests::Manual(..)) {
+            // Reserve *before* confirming. The next owner's pre-scan marker
+            // closes this position even if we stall inside the send. An
+            // unrelated note also conflicts, so try_verdict_for re-reads
+            // the intent and confirms the lease again on recovery.
+            let position = bus.reserve_note_position().await?;
+            confirm_dispatch(bus, lock).await?;
+            bus.send_with_id_after(&note, &msg_id, &position).await?;
+        } else {
+            confirm_dispatch(bus, lock).await?;
+            bus.send_with_id(&note, &msg_id).await?;
+        }
         Ok(true)
     }
 }
@@ -1146,14 +1173,7 @@ async fn resolve(
     mut value: Option<VerdictValue>,
     capacity: Option<&LandLock>,
 ) -> Result<VerdictState> {
-    let (builds, lock) = match requests {
-        Requests::Landing(builds) => (builds, None),
-        Requests::Ready(builds, lock)
-        | Requests::Train(Some((builds, lock)))
-        | Requests::Ahead(builds, lock)
-        | Requests::Manual(builds, lock, _) => (Some(builds), Some(lock)),
-        Requests::Train(None) | Requests::InspectAhead | Requests::RefillStatus(_) => (None, None),
-    };
+    let (builds, lock) = requests.publisher();
     let train = matches!(requests, Requests::Train(_));
     // A coordinator look has no previous command memory. An ordinary
     // refusal is terminal for refill, including a race with dispatch.
@@ -1431,7 +1451,7 @@ async fn resolve(
                     revision = save_dispatch(bus, pair, &d, revision, lock).await?;
                 }
                 if !builds
-                    .dispatch(bus, &origin, lock, builder, id, true, at_ready)
+                    .dispatch(bus, &origin, requests, builder, id, true, at_ready)
                     .await?
                 {
                     return Ok(VerdictState::Missing(Some(format!(
@@ -1636,15 +1656,8 @@ async fn resolve(
         repo: Some(w.repo.into()),
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;
-    #[cfg(all(test, feature = "integration-tests"))]
-    if d.at_ready
-        && let Ok(Some((saved, resume))) = READY_INTENT.try_with(std::cell::Cell::take)
-    {
-        saved.send(()).unwrap();
-        resume.await.unwrap();
-    }
     builds
-        .dispatch(bus, w, lock, &builder, &a.id, false, builds.at_ready)
+        .dispatch(bus, w, requests, &builder, &a.id, false, builds.at_ready)
         .await?;
     d.sent = true;
     save_dispatch(bus, pair, &d, revision, lock).await?;

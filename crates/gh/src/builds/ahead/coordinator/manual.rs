@@ -231,15 +231,7 @@ impl Replacement<'_> {
                 ));
             }
         }
-        let mut active = Box::pin(active::Active::read(
-            bus,
-            forge,
-            None,
-            repo,
-            self.recipe,
-            &record,
-        ))
-        .await?;
+        let mut active = Box::pin(self.admission_scan(forge, &record)).await?;
         let trees = LandingTrees::for_repo(s, repo, forge.git_read_token());
         let dir = projection.as_ref().map(Projection::url).transpose()?;
         active

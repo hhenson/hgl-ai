@@ -1,7 +1,7 @@
 //! A dispatch describes the latest attempt for an exact pair. A previous
 //! attempt or another projected base can still be building the same tree.
 use super::*;
-use crate::builds::{alive, keeps_queue, live_builders, outstanding, read};
+use crate::builds::{VerdictSource, alive, keeps_queue, live_builders, outstanding, read};
 use hgl_ai_proto::build::{BuilderRecord, Platform, Summary};
 
 #[derive(Default)]
@@ -16,7 +16,9 @@ struct Job {
     name: String,
     platform: Platform,
     tree: Option<String>,
-    ready_pair: Option<(String, String)>,
+    source: VerdictSource,
+    at_ready: bool,
+    replayable: bool,
     id: String,
 }
 
@@ -233,8 +235,12 @@ impl Active {
                     }
                 }
                 active.jobs.push(Job {
-                    ready_pair: (tree.is_none() && job.replayable)
-                        .then(|| (want.head.to_owned(), want.main.to_owned())),
+                    source: VerdictSource {
+                        head: want.head.to_owned(),
+                        base: want.main.to_owned(),
+                    },
+                    at_ready: job.at_ready,
+                    replayable: job.replayable,
                     tree,
                     pair,
                     pr,
@@ -257,10 +263,9 @@ impl Active {
         trees: &LandingTrees,
     ) {
         for job in &mut self.jobs {
-            let Some((head, base)) = &job.ready_pair else {
-                continue;
-            };
-            if job.tree.is_some()
+            let VerdictSource { head, base } = &job.source;
+            if !job.replayable
+                || job.tree.is_some()
                 || !positions
                     .iter()
                     .any(|p| !p.skip && p.pr == job.pr && (&p.head != head || &p.base != base))
@@ -278,7 +283,11 @@ impl Active {
     }
 
     /// Avoid fetching Git on an ordinary Ready without a previous manual job.
-    pub async fn other_base(&self, want: &Want<'_>, trees: &LandingTrees) -> Option<&str> {
+    pub async fn other_pair(
+        &self,
+        want: &Want<'_>,
+        trees: &LandingTrees,
+    ) -> Option<(&str, &VerdictSource)> {
         let platform = verdict_platform(want.name)?;
         let pair = want.pair(platform);
         let mut candidates = self
@@ -289,6 +298,9 @@ impl Active {
                     && job.name == want.name
                     && job.platform == platform
                     && job.pair != pair
+                    // A newer Ready cancels superseded Ready jobs. Manual
+                    // jobs survive a head change and can still judge the tree.
+                    && (!job.at_ready || job.source.head == want.head)
                     && job.tree.is_some()
             })
             .peekable();
@@ -296,7 +308,7 @@ impl Active {
         let tree = trees.of(want.head, want.main).await?;
         candidates
             .find(|job| job.tree.as_ref() == Some(&tree))
-            .map(|job| job.id.as_str())
+            .map(|job| (job.id.as_str(), &job.source))
     }
 
     /// Exact dispatches can be shared across PRs. Tree verdicts live
