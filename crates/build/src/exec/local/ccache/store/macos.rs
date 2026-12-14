@@ -4,7 +4,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::PermissionsExt;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, openat, statat};
 
 const READ: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
@@ -50,18 +50,22 @@ pub(super) fn prepare_cleanup(parent: &impl AsFd, name: &CStr) -> io::Result<()>
     repair(parent, name, 0)
 }
 
-fn repair(parent: &impl AsFd, name: &CStr, depth: usize) -> io::Result<()> {
-    if depth > 64 {
-        return Err(io::Error::other("excessive cache depth"));
-    }
+fn open_directory(parent: &impl AsFd, name: &CStr) -> io::Result<File> {
     let open = || openat(parent, name, READ | OFlags::DIRECTORY, Mode::empty());
-    let dir = File::from(match open() {
+    Ok(File::from(match open() {
         Err(rustix::io::Errno::ACCESS) => {
             grant_directory(parent, name)?;
             open()?
         }
         result => result?,
-    });
+    }))
+}
+
+fn repair(parent: &impl AsFd, name: &CStr, depth: usize) -> io::Result<()> {
+    if depth > 64 {
+        return Err(io::Error::other("excessive cache depth"));
+    }
+    let dir = open_directory(parent, name)?;
     if dir.metadata()?.permissions().mode() & 0o700 != 0o700 {
         dir.set_permissions(Permissions::from_mode(0o700))?;
     }
@@ -77,6 +81,73 @@ fn repair(parent: &impl AsFd, name: &CStr, depth: usize) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+const REMOVAL_FLAGS: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND;
+
+fn allow_removal(file: &impl AsFd, stat: &Stat) -> io::Result<()> {
+    if stat.st_flags & REMOVAL_FLAGS != 0 {
+        // SAFETY: stat describes the open descriptor held through this call.
+        let flags = stat.st_flags & !REMOVAL_FLAGS;
+        if unsafe { libc::fchflags(file.as_fd().as_raw_fd(), flags) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+// A blocked store cannot take another quarantine. Prepare just the
+// incoming cache for the slot remover. Descend by descriptor and reopen
+// from the pinned root when backtracking. This needs no recursion, deep
+// path syscall or descriptor per level.
+pub(super) fn prepare_slot_cleanup(build: &impl AsFd) -> io::Result<()> {
+    let root = open_directory(build, c"ccache")?;
+    let mut dir = root.try_clone()?;
+    let mut path = Vec::<CString>::new();
+    let mut pending = Vec::new();
+    loop {
+        let stat = fstat(&dir)?;
+        allow_removal(&dir, &stat)?;
+        if stat.st_mode & 0o700 != 0o700 {
+            dir.set_permissions(Permissions::from_mode(0o700))?;
+        }
+        for child in Dir::read_from(&dir)? {
+            let child = child?;
+            let name = child.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            let entry = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            match FileType::from_raw_mode(entry.st_mode) {
+                FileType::Directory => pending.push((path.len(), name.to_owned())),
+                FileType::RegularFile if entry.st_flags & REMOVAL_FLAGS != 0 => {
+                    let file = openat(&dir, name, READ, Mode::empty())?;
+                    let now = fstat(&file)?;
+                    if now.st_nlink != 1
+                        || now.st_dev != entry.st_dev
+                        || now.st_ino != entry.st_ino
+                        || FileType::from_raw_mode(now.st_mode) != FileType::RegularFile
+                    {
+                        return Err(io::Error::other("linked or replaced C++ cache file"));
+                    }
+                    allow_removal(&file, &now)?;
+                }
+                _ => {}
+            }
+        }
+        let Some((depth, name)) = pending.pop() else {
+            return Ok(());
+        };
+        if depth < path.len() {
+            path.truncate(depth);
+            dir = root.try_clone()?;
+            for component in &path {
+                dir = open_directory(&dir, component)?;
+            }
+        }
+        dir = open_directory(&dir, &name)?;
+        path.push(name);
+    }
 }
 
 #[test]

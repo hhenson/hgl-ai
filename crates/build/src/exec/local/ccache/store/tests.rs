@@ -174,6 +174,16 @@ fn an_unreclaimed_entry_blocks_collection_but_not_reads_or_slot_cleanup() {
     use std::os::fd::AsRawFd;
 
     struct Immutable(File);
+    impl Immutable {
+        fn new(file: File) -> Self {
+            // SAFETY: a fresh test file, kept open until the flag is removed.
+            assert_eq!(
+                unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_IMMUTABLE) },
+                0
+            );
+            Self(file)
+        }
+    }
     impl Drop for Immutable {
         fn drop(&mut self) {
             // SAFETY: the test owns this open file and set its immutable bit.
@@ -191,24 +201,36 @@ fn an_unreclaimed_entry_blocks_collection_but_not_reads_or_slot_cleanup() {
     let seed = open().select(&history).unwrap().unwrap();
     let orphan = open().entry("1");
     fs::create_dir(&orphan).unwrap();
-    let data = File::create(orphan.join("data")).unwrap();
-    // SAFETY: a fresh test file, kept open until the flag is removed.
-    assert_eq!(
-        unsafe { libc::fchflags(data.as_raw_fd(), libc::UF_IMMUTABLE) },
-        0
-    );
-    let immutable = Immutable(data);
-    for _ in 0..3 {
+    let immutable = Immutable::new(File::create(orphan.join("data")).unwrap());
+    for depth in [1, 80, 1] {
         let ws = workspace(root);
-        let hidden = Path::new(&ws.build).join("ccache/hidden");
-        fs::create_dir(&hidden).unwrap();
-        fs::write(hidden.join("data"), "rejected").unwrap();
+        let cache = Path::new(&ws.build).join("ccache");
+        symlink(&orphan, cache.join("outside")).unwrap();
+        fs::create_dir(cache.join("sibling")).unwrap();
+        let sibling = Immutable::new(File::create(cache.join("sibling/other")).unwrap());
+        let hidden = cache.join("d/".repeat(depth));
+        fs::create_dir_all(&hidden).unwrap();
+        let incoming = Immutable::new(File::create(hidden.join("data")).unwrap());
         fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+        if depth == 80 {
+            fs::set_permissions(&cache, fs::Permissions::from_mode(0o400)).unwrap();
+        }
         open().publish(&ws, &tree, false).unwrap();
-        assert!(hidden.exists(), "the blocked store took a second cache");
+        assert!(cache.exists(), "the blocked store took a second cache");
         local.cleanup(&ws).unwrap();
+        assert!(!Path::new(&ws.build).exists());
+        drop(incoming);
+        drop(sibling);
         assert_eq!(open().select(&history).unwrap().unwrap().path, seed.path);
         assert!(orphan.exists());
+        assert_eq!(
+            fs::read_dir(open().root)
+                .unwrap()
+                .filter(|item| item.as_ref().unwrap().file_type().unwrap().is_dir())
+                .count(),
+            2,
+            "only the seed and the original quarantine"
+        );
     }
     drop(immutable);
     assert!(!open().index().unwrap().collection_blocked);

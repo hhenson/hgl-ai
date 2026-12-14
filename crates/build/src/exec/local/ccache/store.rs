@@ -320,8 +320,9 @@ impl CxxStore {
         let build = artifact_directory(ws, Path::new(&ws.build))?;
         let mut index = self.index()?;
         if index.collection_blocked {
+            drop(index);
             #[cfg(target_os = "macos")]
-            macos::prepare_cleanup(&build, c"ccache")?;
+            macos::prepare_slot_cleanup(&build)?;
             return Ok(());
         }
         // A surviving macOS descendant can retain a pathname grant after
