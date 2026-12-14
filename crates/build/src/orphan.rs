@@ -17,16 +17,8 @@ use crate::live::{Live, try_run_lock};
 use crate::lock::FileLock;
 use crate::store::{self, StoreError};
 
-pub(crate) const RESTARTED: &str = "owner restarted";
-pub(crate) const STALE: &str = "owner confirmed the build is gone";
-
-pub(crate) fn active(status: BuildStatus) -> bool {
-    matches!(status, BuildStatus::Running | BuildStatus::Paused)
-}
-
-pub fn is_orphan_stop(run: &Summary) -> bool {
-    run.status == BuildStatus::Stopped && matches!(run.reason.as_deref(), Some(RESTARTED | STALE))
-}
+pub use crate::store::is_orphan_stop;
+pub(crate) use crate::store::{RESTARTED, STALE, active};
 
 /// Held by a foreground supervisor until its last hub write. A crash leaves the
 /// start stamp behind even when its scratch or custom log directory is gone.

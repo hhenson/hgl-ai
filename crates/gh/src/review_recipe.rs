@@ -1,7 +1,7 @@
 //! Authorize and store a review recipe: a task's current Forge PR head, or a named pull
 //! request at a commit of its branch (hgl-ai#1550).
 
-use hgl_ai_build::store::{self, ReviewSource};
+use hgl_ai_build_client::store::{self, ReviewSource};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{ImportedRecipe, ReviewRecipe};
 use hgl_ai_proto::task_tree::TaskFile;

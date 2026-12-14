@@ -5,7 +5,7 @@
 //! the exact tree that lands. [`super::carry`] proves the history; this module proves the
 //! check, from the build's own summary, never from a verdict's prose.
 
-use hgl_ai_build::recipe::Generated;
+use hgl_ai_build_client::recipe::Generated;
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{StepStatus, VerdictValue};
 
@@ -177,7 +177,7 @@ async fn built(bus: Option<&Bus>, repo: &str, name: &str, raw: &str) -> Result<E
     let Some(bus) = bus else {
         return Ok(Evidence::Unjudged(format!("{name}: no hub connection")));
     };
-    let summary = hgl_ai_build::store::run_get(bus, &id)
+    let summary = hgl_ai_build_client::store::run_get(bus, &id)
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?;
     let Some(s) = summary.filter(|s| s.repo == repo && !s.dirty && !s.worktree) else {
@@ -197,7 +197,7 @@ async fn built(bus: Option<&Bus>, repo: &str, name: &str, raw: &str) -> Result<E
 /// declaration: the carry is as it was.
 pub(crate) async fn declared(bus: Option<&Bus>, repo: &str) -> Vec<Generated> {
     let Some(bus) = bus else { return Vec::new() };
-    hgl_ai_build::store::recipe_get(bus, repo, None)
+    hgl_ai_build_client::store::recipe_get(bus, repo, None)
         .await
         .ok()
         .flatten()

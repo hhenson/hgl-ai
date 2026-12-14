@@ -64,12 +64,12 @@ fn requirements(recipe: &Recipe, platform: Platform) -> impl Iterator<Item = (St
 
 /// Revisions also detect activations that keep the same tool requirements.
 #[derive(PartialEq, Eq)]
-pub(crate) struct RecipeTools {
+pub struct RecipeTools {
     revisions: Vec<u64>,
     pub tools: BTreeSet<String>,
 }
 
-pub(crate) async fn active_recipe_tools(
+pub async fn active_recipe_tools(
     bus: &Bus,
     platform: Platform,
 ) -> Result<RecipeTools, hgl_ai_bus::BusError> {

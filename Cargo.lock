@@ -1368,6 +1368,7 @@ dependencies = [
  "chrono",
  "futures",
  "hex",
+ "hgl-ai-build-client",
  "hgl-ai-bus",
  "hgl-ai-cap",
  "hgl-ai-config",
@@ -1389,6 +1390,26 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "hgl-ai-build-client"
+version = "2026.12.9"
+dependencies = [
+ "chrono",
+ "futures",
+ "hex",
+ "hgl-ai-bus",
+ "hgl-ai-config",
+ "hgl-ai-proto",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]
@@ -1539,6 +1560,7 @@ dependencies = [
  "hex",
  "hgl-ai-bridge",
  "hgl-ai-build",
+ "hgl-ai-build-client",
  "hgl-ai-bus",
  "hgl-ai-config",
  "hgl-ai-forge",
@@ -1675,7 +1697,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "hex",
- "hgl-ai-build",
+ "hgl-ai-build-client",
  "hgl-ai-bus",
  "hgl-ai-config",
  "hgl-ai-forge",

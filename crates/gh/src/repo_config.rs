@@ -1,7 +1,7 @@
 //! Activate reviewed repository configuration from the confirmed merge.
 
-use hgl_ai_build::preflight::{self, BuilderMissingTools};
-use hgl_ai_build::recipe::Recipe;
+use hgl_ai_build_client::preflight::{self, BuilderMissingTools};
+use hgl_ai_build_client::recipe::Recipe;
 use hgl_ai_bus::{Bus, MAX_VALUE_BYTES};
 
 use crate::forge::Forge;
