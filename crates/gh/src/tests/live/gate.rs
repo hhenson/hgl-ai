@@ -1462,24 +1462,9 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
     assert!(jobs.iter().any(|job| !job.cold));
 }
 
-/// Even a nominally idle lane can stall. Both a held gate and an
-/// undelivered ordinary build are visible before and after the move.
-#[tokio::test]
-async fn queued_gate_reoffer_beats_routine_work_despite_a_free_source_slot() {
-    use crate::power::reoffer;
-    use hgl_ai_build::{request, store};
-    use hgl_ai_build_client::fleet_health::{self, Finding};
+fn queued_gate_job(r: &GateRig) -> BuildJob {
     use hgl_ai_proto::build::{BUILD_VERSION, reply_seat};
-    let Some(r) = GateRig::start(false).await else {
-        return;
-    };
-    let b = &r.b;
-    let sender = settings().coord_seat;
-    let source = idle_holder(&r, &[]).await;
-    let peer = idle_peer(&r, &source, "spare").await;
-    let stamp = "20261201T120000Z";
-    let offered = hgl_ai_proto::parse_stamp(stamp).unwrap();
-    let gate = BuildJob {
+    BuildJob {
         v: BUILD_VERSION,
         id: "20261201-120000-aaaaaa".into(),
         repo: "demo".into(),
@@ -1500,7 +1485,27 @@ async fn queued_gate_reoffer_beats_routine_work_despite_a_free_source_slot() {
         keep_going: false,
         full: false,
         cold: false,
+    }
+}
+
+/// Even a nominally idle lane can stall. Both a held gate and an
+/// undelivered ordinary build are visible before and after the move.
+#[tokio::test]
+async fn queued_gate_reoffer_beats_routine_work_despite_a_free_source_slot() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    use hgl_ai_build_client::fleet_health::{self, Finding};
+    use hgl_ai_proto::build::reply_seat;
+    let Some(r) = GateRig::start(false).await else {
+        return;
     };
+    let b = &r.b;
+    let sender = settings().coord_seat;
+    let source = idle_holder(&r, &[]).await;
+    let peer = idle_peer(&r, &source, "spare").await;
+    let stamp = "20261201T120000Z";
+    let offered = hgl_ai_proto::parse_stamp(stamp).unwrap();
+    let gate = queued_gate_job(&r);
     let routine = BuildJob {
         id: "20261201-120000-bbbbbb".into(),
         reply_to: reply_seat("20261201-120000-bbbbbb").unwrap(),
@@ -1723,6 +1728,158 @@ async fn queued_shutdown_gate_ages_from_requeue_across_builder_versions() {
         !request::owns_delivery(&r.b, &q.job, &old.label, q.seq)
             .await
             .unwrap()
+    );
+    r.stop().await;
+}
+
+async fn dispatch_aged_gate(
+    r: &GateRig,
+    lane: &hgl_ai_proto::build::BuilderRecord,
+) -> (BuildJob, i64) {
+    use hgl_ai_build::request;
+    let gate = queued_gate_job(r);
+    let at =
+        r.b.build_get(&hgl_ai_proto::build::recipe_key("demo"))
+            .await
+            .unwrap()
+            .unwrap()
+            .created;
+    let mut note = request::note(settings().coord_seat, lane, &gate).unwrap();
+    note.created_at =
+        hgl_ai_proto::utc_stamp(chrono::DateTime::from_timestamp(at - 1200, 0).unwrap());
+    r.b.send_with_id(&note, &format!("train-build-{}", gate.id))
+        .await
+        .unwrap();
+    (gate, at)
+}
+
+#[tokio::test]
+async fn queued_fenced_gate_gets_a_fresh_offer_window() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildStatus, run_key};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let source = idle_holder(&r, &[]).await;
+    let peer = idle_peer(&r, &source, "spare").await;
+    let (job, _) = dispatch_aged_gate(&r, &source).await;
+    let mut run = request::queued(&job, &source);
+    run.status = BuildStatus::Running;
+    store::run_put(&r.b, &run).await.unwrap();
+    run.status = BuildStatus::Queued;
+    run.reason = Some("builder step profile fenced: incomplete census".into());
+    run.queue_position = Some(1);
+    store::run_put(&r.b, &run).await.unwrap();
+    let at =
+        r.b.build_get(&run_key(&job.id))
+            .await
+            .unwrap()
+            .unwrap()
+            .created;
+    let sender = settings().coord_seat;
+    reoffer::sweep_at(&r.b, &sender, at + 60).await.unwrap();
+    assert_eq!(
+        store::run_get(&r.b, &job.id).await.unwrap().unwrap().host,
+        source.label
+    );
+    reoffer::sweep_at(&r.b, &sender, at + 360).await.unwrap();
+    assert_eq!(
+        store::run_get(&r.b, &job.id).await.unwrap().unwrap().host,
+        peer.label
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_preserves_one_incident_across_history_trimming() {
+    use crate::coord::fleet_health::{BusHub, KEY_FLEET_HEALTH, check_now};
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::run_key;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let lane = idle_holder(&r, &[]).await;
+    let (job, now) = dispatch_aged_gate(&r, &lane).await;
+    let s = settings();
+    let mut fleet = hgl_ai_config::Fleet::default();
+    fleet
+        .bridge_hosts
+        .insert("fixture".into(), Default::default());
+    let hub = BusHub {
+        bus: &r.b,
+        settings: &s,
+        fleet: &fleet,
+        turn_timeout: Duration::from_secs(3600),
+    };
+    let incident = async || {
+        let entry = r.b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+        let ledger: serde_json::Value = serde_json::from_str(&entry.value).unwrap();
+        ledger["active"][format!("queued-build:{}", job.id)].clone()
+    };
+    check_now(&hub, now).await.unwrap();
+    let first = incident().await;
+    assert!(!first.is_null());
+    let mut run = request::queued(&job, &lane);
+    for rank in 1..=hgl_ai_bus::BUILD_HISTORY + 1 {
+        run.queue_position = Some(rank as u32);
+        store::run_put(&r.b, &run).await.unwrap();
+    }
+    let history = r.b.build_history(&run_key(&job.id)).await.unwrap();
+    assert_eq!(history.len(), hgl_ai_bus::BUILD_HISTORY as usize);
+    let lower = history[0].created;
+    check_now(&hub, lower + 240).await.unwrap();
+    assert_eq!(incident().await, first);
+    check_now(&hub, lower + 960).await.unwrap();
+    assert_eq!(incident().await, first);
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_finds_first_intake_after_heartbeat_expiry() {
+    use hgl_ai_build::fleet_health::{self, Finding};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let lane = idle_holder(&r, &[]).await;
+    let (job, note) = unrecorded_iteration(&r, &lane).await;
+    r.b.builder_del(&lane.label).await.unwrap();
+    let now = hgl_ai_proto::parse_stamp(&note.created_at).unwrap() + chrono::TimeDelta::minutes(16);
+    let snapshot = fleet_health::read(&r.b, now).await.unwrap();
+    assert!(snapshot.builders.is_empty());
+    assert!(
+        matches!(fleet_health::evaluate(&Default::default(), Duration::from_secs(3600), &snapshot, now).as_slice(),
+        [Finding::QueuedBuild { build_id, builder, .. }] if build_id == &job.id && builder == &lane.label)
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_ignores_terminated_wrong_platform_gate_above_ack_floor() {
+    use hgl_ai_build::{
+        fleet_health::{self, Finding},
+        request,
+    };
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let lane = idle_holder(&r, &[]).await;
+    let (job, note) = unrecorded_iteration(&r, &lane).await;
+    let mut gate = queued_gate_job(&r);
+    gate.verdict = Some(if r.name == "linux" { "mac" } else { "linux" }.into());
+    let wrong = request::note(settings().coord_seat, &lane, &gate).unwrap();
+    r.b.send_with_id(&wrong, &format!("train-build-{}", gate.id))
+        .await
+        .unwrap();
+    let mut inbox = r.b.inbox(&lane.inbox).await.unwrap();
+    let held = inbox.fetch(2, Duration::ZERO).await.unwrap();
+    held[1].term().await.unwrap();
+    assert_eq!(r.b.builder_deliveries(&lane.inbox).await.unwrap().len(), 2);
+    let now = hgl_ai_proto::parse_stamp(&note.created_at).unwrap() + chrono::TimeDelta::minutes(16);
+    let snapshot = fleet_health::read(&r.b, now).await.unwrap();
+    assert!(
+        matches!(fleet_health::evaluate(&Default::default(), Duration::from_secs(3600), &snapshot, now).as_slice(),
+        [Finding::QueuedBuild { build_id, .. }] if build_id == &job.id)
     );
     r.stop().await;
 }

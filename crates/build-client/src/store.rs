@@ -306,13 +306,15 @@ pub fn cancelled(reason: &str) -> bool {
 pub enum QueueOrigin {
     Dispatch,
     Requeue(String),
+    /// The oldest retained queue write, with no preceding start in history.
+    LowerBound(String),
 }
 
 impl QueueOrigin {
     pub fn stamp<'a>(&'a self, dispatched: &'a str) -> &'a str {
         match self {
             Self::Dispatch => dispatched,
-            Self::Requeue(at) => at,
+            Self::Requeue(at) | Self::LowerBound(at) => at,
         }
     }
 }
@@ -336,7 +338,8 @@ pub fn queue_origin(revision: u64, history: &[hgl_ai_bus::BuildEntry]) -> Option
         return None;
     }
     let mut since = None;
-    let mut retry = history.len() >= hgl_ai_bus::BUILD_HISTORY as usize;
+    let mut truncated = history.len() >= hgl_ai_bus::BUILD_HISTORY as usize;
+    let mut retry = false;
     let mut rollback = None;
     for entry in entries {
         let state: State = serde_json::from_slice(&entry.value).ok()?;
@@ -346,6 +349,7 @@ pub fn queue_origin(revision: u64, history: &[hgl_ai_bus::BuildEntry]) -> Option
             continue;
         }
         if state.status != BuildStatus::Queued {
+            truncated = false;
             retry = true;
             break;
         }
@@ -354,14 +358,15 @@ pub fn queue_origin(revision: u64, history: &[hgl_ai_bus::BuildEntry]) -> Option
         since = Some(entry.created);
     }
     let since = since?;
-    if retry {
-        // When history was trimmed this is a safe lower bound on the wait.
-        chrono::DateTime::from_timestamp(since, 0)
-            .map(hgl_ai_proto::utc_stamp)
-            .map(QueueOrigin::Requeue)
-    } else {
-        Some(QueueOrigin::Dispatch)
+    if !truncated && !retry {
+        return Some(QueueOrigin::Dispatch);
     }
+    let at = hgl_ai_proto::utc_stamp(chrono::DateTime::from_timestamp(since, 0)?);
+    Some(if truncated {
+        QueueOrigin::LowerBound(at)
+    } else {
+        QueueOrigin::Requeue(at)
+    })
 }
 
 /// The queued run revision written when a builder stops an unfinished job on shutdown.

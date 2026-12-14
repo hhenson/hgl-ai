@@ -81,11 +81,9 @@ pub async fn load(bus: &Bus, mut lane: BuilderRecord) -> Result<Load, StoreError
                 let automatic = automatic(&job.id, msg);
                 let mut offered_at =
                     offer_time(msg, &delivery.dispatched_at, delivery.published_at);
-                if automatic
-                    && job.verdict.is_some()
-                    && run.reason.as_deref() == Some(store::SHUTDOWN_REQUEUE)
-                {
-                    // Old shutdown writers kept the prior execution's start.
+                if automatic && job.verdict.is_some() && rev != 0 {
+                    // Any return from execution starts a new wait, including
+                    // step fences. A later move also resets the lane's offer.
                     let history = bus.build_history(&run_key(&job.id)).await?;
                     offered_at = store::queue_origin(rev, &history)
                         .and_then(|origin| {

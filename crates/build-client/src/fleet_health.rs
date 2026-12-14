@@ -9,7 +9,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Fleet;
 use hgl_ai_proto::build::{
-    BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id, run_key,
+    BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id, run_key, verdict_platform,
 };
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{HostRecord, Seat, TaskKey, parse_stamp, utc_stamp};
@@ -215,6 +215,10 @@ pub struct Snapshot {
     pub bridges: Vec<HostRecord>,
     pub builders: Vec<BuilderRecord>,
     pub runs: Vec<Summary>,
+    /// Build ID to (builder, dispatch stamp) before a first run exists.
+    pub awaiting_intake: BTreeMap<String, (String, String)>,
+    /// Live waits whose start may have fallen out of retained history.
+    pub truncated_waits: BTreeSet<String>,
     pub shutdown_requeues: Vec<ShutdownRequeue>,
     /// Current owner-priority assignments, joined by a reader with Forge access.
     pub priority: Vec<PriorityAssignment>,
@@ -243,6 +247,8 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
     let (_, cursor_revision) = bus.state_last(REOFFER_PENDING).await?;
     let mut keys = run_keys(bus).await?;
     let mut runs = Vec::new();
+    let mut awaiting_intake = BTreeMap::new();
+    let mut truncated_waits = BTreeSet::new();
     let mut running = Vec::new();
     let mut requeues = BTreeMap::new();
     // Bracket the cursor and inbox observations with the run revision.
@@ -265,8 +271,8 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
         }
         drop(reads);
         // Discover jobs without a record on the first pass only.
-        let lanes = if pass == 0 { builders.as_slice() } else { &[] };
-        match_deliveries(bus, lanes, &keys, &mut queued).await?;
+        let pending =
+            match_deliveries(bus, &builders, (pass == 0).then_some(&keys), &mut queued).await?;
         // A move installs the first run before reserving the cursor. The
         // source can then acknowledge before we scan it, even while the peer
         // has no delivery. Include new keys if any move crossed discovery,
@@ -276,11 +282,22 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
         } else {
             keys.clear();
         }
+        for (id, wait) in pending {
+            let key = run_key(&id);
+            if bus.build_revision(&key).await? == 0 {
+                awaiting_intake.insert(id, wait);
+            } else {
+                keys.insert(key);
+            }
+        }
         for (id, mut q) in queued {
             let key = run_key(&id);
             if bus.build_revision(&key).await? != q.revision {
                 keys.insert(key);
             } else if let (Some(stamp), Some(origin)) = (q.dispatch, q.origin) {
+                if matches!(origin, store::QueueOrigin::LowerBound(_)) {
+                    truncated_waits.insert(id);
+                }
                 q.run.started_at = origin.stamp(&stamp).to_owned();
                 runs.push(q.run);
             }
@@ -315,6 +332,8 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
                 bridges,
                 builders,
                 runs,
+                awaiting_intake,
+                truncated_waits,
                 shutdown_requeues: requeues.into_values().flatten().collect(),
                 ..Snapshot::default()
             });
@@ -337,23 +356,41 @@ struct QueuedRun {
 async fn match_deliveries(
     bus: &Bus,
     builders: &[BuilderRecord],
-    known: &BTreeSet<String>,
+    discover: Option<&BTreeSet<String>>,
     queued: &mut BTreeMap<String, QueuedRun>,
-) -> Result<(), StoreError> {
-    // A delivery can outlive the builder's heartbeat. Scan each inbox once,
-    // including those known only from a queued summary.
-    let mut inboxes: BTreeMap<_, _> = builders
+) -> Result<BTreeMap<String, (String, String)>, StoreError> {
+    // A first delivery can outlive its heartbeat without any run record.
+    // On retries only the changed runs need their inboxes scanned again.
+    let mut inboxes = if discover.is_some() {
+        bus.retained_builder_inboxes().await?
+    } else {
+        BTreeMap::new()
+    };
+    let mut platforms: BTreeMap<_, _> = builders
         .iter()
-        .map(|b| (b.label.clone(), (b.inbox.clone(), Some(b))))
+        .map(|b| (b.label.clone(), b.platform))
         .collect();
     for q in queued.values() {
         if let Ok(inbox) = hgl_ai_proto::build::builder_inbox(&q.run.host) {
-            inboxes.entry(q.run.host.clone()).or_insert((inbox, None));
+            inboxes.insert(q.run.host.clone(), inbox);
+            platforms
+                .entry(q.run.host.clone())
+                .or_insert(q.run.platform);
         }
     }
-    for (label, (inbox, lane)) in inboxes {
+    let mut pending = BTreeMap::new();
+    for (label, inbox) in inboxes {
         for d in bus.builder_deliveries(&inbox).await? {
             let job = &d.job;
+            // A terminated request can still sit above a held ACK floor.
+            if let Some(platform) = platforms.get(label.as_str())
+                && job
+                    .verdict
+                    .as_deref()
+                    .is_some_and(|v| verdict_platform(v) != Some(*platform))
+            {
+                continue;
+            }
             if let Some(q) = queued.get_mut(&job.id) {
                 if q.dispatch.is_none()
                     && request::matches_queued(&q.run, job, &label)
@@ -361,23 +398,17 @@ async fn match_deliveries(
                 {
                     q.dispatch = Some(d.dispatched_at);
                 }
-            } else if let Some(lane) = lane
+            } else if let Some(known) = discover
                 && !known.contains(&run_key(&job.id))
+                && request::owns_delivery(bus, job, &label, d.seq).await?
             {
-                let owned = request::owns_delivery(bus, job, &label, d.seq).await?;
-                queued.insert(
-                    job.id.clone(),
-                    QueuedRun {
-                        run: request::queued(job, lane),
-                        revision: 0,
-                        origin: Some(store::QueueOrigin::Dispatch),
-                        dispatch: owned.then_some(d.dispatched_at),
-                    },
-                );
+                pending
+                    .entry(job.id.clone())
+                    .or_insert((label.clone(), d.dispatched_at));
             }
         }
     }
-    Ok(())
+    Ok(pending)
 }
 
 fn decode_run(key: &str, bytes: &[u8]) -> Result<Summary, StoreError> {
@@ -488,21 +519,29 @@ pub fn evaluate(
             });
         }
     }
-    for run in &snapshot.runs {
-        let Some(started) = parse_stamp(&run.started_at) else {
+    let recorded = snapshot
+        .runs
+        .iter()
+        .map(|r| (&r.id, &r.host, &r.started_at, r.status));
+    let pending = snapshot
+        .awaiting_intake
+        .iter()
+        .map(|(id, (host, stamp))| (id, host, stamp, BuildStatus::Queued));
+    for (id, host, stamp, status) in recorded.chain(pending) {
+        let Some(started) = parse_stamp(stamp) else {
             continue;
         };
         let age = now - started;
-        match run.status {
+        match status {
             BuildStatus::Queued if age > QUEUE_LIMIT => findings.push(Finding::QueuedBuild {
-                builder: run.host.clone(),
-                build_id: run.id.clone(),
+                builder: host.clone(),
+                build_id: id.clone(),
                 elapsed_secs: age.num_seconds() as u64,
             }),
             BuildStatus::Running if age.to_std().is_ok_and(|d| d > turn_timeout) => {
                 findings.push(Finding::OverdueBuild {
-                    builder: run.host.clone(),
-                    build_id: run.id.clone(),
+                    builder: host.clone(),
+                    build_id: id.clone(),
                     elapsed_secs: age.num_seconds() as u64,
                     timeout_secs: turn_timeout.as_secs(),
                 });

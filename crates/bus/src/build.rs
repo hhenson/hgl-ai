@@ -445,6 +445,38 @@ impl Bus {
             .collect())
     }
 
+    /// Builder inboxes with retained notes, even after their heartbeats expire.
+    pub async fn retained_builder_inboxes(&self) -> Result<BTreeMap<String, Seat>> {
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| nats("opening the notes stream", e))?;
+        let prefix = format!("{}.", hgl_ai_proto::SUBJECT_PREFIX);
+        let info = self.api_subject(&format!("STREAM.INFO.{STREAM_NOTES}"));
+        self.guarded(&info, async {
+            let mut subjects = stream
+                .info_with_subjects(format!("{prefix}*"))
+                .await
+                .map_err(|e| nats("listing builder inboxes", e))?;
+            let mut inboxes = BTreeMap::new();
+            while let Some((subject, _)) = subjects
+                .try_next()
+                .await
+                .map_err(|e| nats("listing builder inboxes", e))?
+            {
+                if let Some(name) = subject.strip_prefix(&prefix)
+                    && let Ok(inbox) = Seat::new(name)
+                    && let Some(label) = hgl_ai_proto::build::builder_label(&inbox)
+                {
+                    inboxes.insert(label.to_owned(), inbox);
+                }
+            }
+            Ok(inboxes)
+        })
+        .await
+    }
+
     /// Pending and delivered requests, excluding expired notes. The ACK
     /// floor is conservative, so callers must reconcile with run records.
     pub async fn builder_deliveries(&self, inbox: &Seat) -> Result<Vec<BuildDelivery>> {
