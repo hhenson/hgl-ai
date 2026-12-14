@@ -736,6 +736,7 @@ fn the_identity_holds_what_the_result_depends_on() {
     // Not admitted: gate builds, a projected train base, a base that can move.
     for f in [
         |j: &mut BuildJob| j.verdict = Some("linux".into()),
+        |j: &mut BuildJob| j.measurement = true,
         |j: &mut BuildJob| j.full = true,
         |j: &mut BuildJob| j.train_base = vec![BASE.into()],
         |j: &mut BuildJob| j.base = Some("main".into()),

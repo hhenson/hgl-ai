@@ -1590,7 +1590,9 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         worktree_trigger: a.steps.is_some().then_some(Trigger::Manual),
         at_ready: false,
         train_base: Vec::new(),
-        v: if a.steps.is_some() {
+        v: if a.measurement {
+            hgl_ai_proto::build::MEASUREMENT_BUILD_VERSION
+        } else if a.steps.is_some() {
             hgl_ai_proto::build::EXPLICIT_BUILD_VERSION
         } else if a.cold {
             COLD_BUILD_VERSION

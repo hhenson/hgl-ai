@@ -30,6 +30,8 @@ pub const TRIGGER_BUILD_VERSION: u32 = 4;
 pub const EXPLICIT_BUILD_VERSION: u32 = 5;
 /// Full release build of a pushed commit, with a protected reply.
 pub const RELEASE_BUILD_VERSION: u32 = EXPLICIT_BUILD_VERSION;
+/// Older movers and builders must reject jobs whose protection they would lose.
+pub const MEASUREMENT_BUILD_VERSION: u32 = 6;
 /// Longest host-local worktree source path a job may carry.
 pub const MAX_WORKTREE_SOURCE: usize = 1024;
 /// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
@@ -1585,6 +1587,14 @@ impl BuildJob {
         } else {
             BUILD_VERSION
         };
+        let version = if self.measurement {
+            if self.worktree || self.verdict.is_some() || self.is_full_suite() {
+                return Err("a measurement needs an ordinary pushed build".into());
+            }
+            MEASUREMENT_BUILD_VERSION
+        } else {
+            version
+        };
         if self.v != version {
             return Err(format!("job version {}", self.v));
         }
@@ -2155,6 +2165,14 @@ mod tests {
         n.head = Some(head.into());
         n.base = Some("main".into());
         job.check(&n).unwrap();
+        let mut measured = job.clone();
+        measured.measurement = true;
+        assert!(measured.check(&n).is_err());
+        measured.v = MEASUREMENT_BUILD_VERSION;
+        measured.check(&n).unwrap();
+        // Stripping an unknown field in transit cannot produce an ordinary job.
+        measured.measurement = false;
+        assert!(measured.check(&n).is_err());
         let bad = |f: &dyn Fn(&mut BuildJob)| {
             let mut j = job.clone();
             f(&mut j);
