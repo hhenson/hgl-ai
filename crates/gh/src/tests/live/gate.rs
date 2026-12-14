@@ -1004,6 +1004,13 @@ async fn a_spent_sdk_retry_reporting_a_cache_miss_without_its_run_record_is_fina
 
 const TOOL: &str = "needs tool:cmake: not on PATH";
 
+#[tokio::test]
+async fn a_requested_stop_can_be_replaced_even_on_the_sdk_retry() {
+    let reason = "cancelled by w1";
+    missing_sdk_retry(Some(TOOL), Some((Gone::Absent, reason))).await;
+    missing_sdk_retry(Some(TOOL), Some((Gone::Stopped, reason))).await;
+}
+
 /// How a build's final summary is unavailable to the gate (review 8256).
 #[derive(Clone, Copy, PartialEq)]
 enum Gone {
@@ -1011,11 +1018,23 @@ enum Gone {
     Stale,
     /// Its run record is gone.
     Absent,
+    /// Only a stopped attempt remains, with a missing SDK in its steps.
+    Stopped,
 }
 
 /// Make `run`'s final summary unavailable as `gone` says.
 async fn lose_summary(r: &GateRig, run: &hgl_ai_proto::build::Summary, gone: Gone) {
     match gone {
+        Gone::Stopped => {
+            use hgl_ai_proto::build::{BuildStatus, StepStatus, StepSummary};
+            let mut stopped = run.clone();
+            stopped.status = BuildStatus::Stopped;
+            stopped.reason = Some("cancelled by w1".into());
+            let mut step = StepSummary::new("check", StepStatus::NotRun);
+            step.reason = Some(hgl_ai_build::request::missing_sdk_reason("hgraph-sdks"));
+            stopped.steps.push(step);
+            hgl_ai_build::store::run_put(&r.b, &stopped).await.unwrap();
+        }
         Gone::Stale => r.b.builder_del(&run.host).await.unwrap(),
         Gone::Absent => {
             r.b.build_del(&hgl_ai_proto::build::run_key(&run.id))
@@ -1142,7 +1161,7 @@ async fn missing_sdk_retry(first: Option<&str>, gone: Option<(Gone, &str)>) {
     r.b.builder_put(&unknown).await.unwrap();
     r.b.builder_put(&spare).await.unwrap();
     assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of spare (")));
-    // The retry did not run either: no third ask.
+    // Only a requested stop permits replacing the spent retry here.
     let mut runs = 2;
     match gone {
         None => not_run("spare").await,
@@ -1155,6 +1174,10 @@ async fn missing_sdk_retry(first: Option<&str>, gone: Option<(Gone, &str)>) {
         }
     }
     let state = request().await;
+    if store::requested_stop(verdict) {
+        assert!(matches!(state, VerdictState::Building(_)), "{state:?}");
+        return;
+    }
     assert!(
         matches!(&state, VerdictState::NotRun(s) if s.contains(verdict)),
         "{state:?}"

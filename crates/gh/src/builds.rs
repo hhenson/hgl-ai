@@ -90,6 +90,10 @@ struct Dispatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tree: Option<String>,
     sent: bool,
+    /// Cancellation fenced an unsent Ready job against landing adoption.
+    /// Until the run is cancelled a Ready retry must still verify delivery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recover_send: bool,
     #[serde(default)]
     exhausted: bool,
     #[serde(default)]
@@ -249,9 +253,7 @@ impl GateBuilds {
             issue: w.pr,
             steps: None,
             recipe_rev: None,
-            // A gate build keeps going (hgl-ai#992): a failure still fails the verdict,
-            // and the independent steps after it still report why they passed or broke.
-            keep_going: true,
+            keep_going: false,
             cold: false,
             worktree: false,
             source: None,
@@ -750,6 +752,7 @@ pub(crate) async fn observe(
                 .is_some_and(|r| !request::summary_missing_sdks(r).is_empty());
         let sdk_retry = sdk_missing && !dispatch.as_ref().is_some_and(|d| d.asked.sdk_retried);
         return Ok(match reason.as_deref() {
+            Some(why) if store::requested_stop(why) => Observed::missing(),
             Some(reason)
                 if matches!(reason, store::CARGO_CACHE_MISS | store::ABANDONED)
                     || store::cancelled(reason) =>
@@ -1009,6 +1012,7 @@ async fn pending_legacy(
                         why: String::new(),
                     },
                     sent: true,
+                    recover_send: false,
                     exhausted: false,
                     pr: Some(job.issue),
                     name: job.verdict,
@@ -1207,7 +1211,7 @@ async fn resolve(
         }
         let reason = run
             .as_ref()
-            .filter(|s| s.status == BuildStatus::NotRun || s.status == BuildStatus::Stopped)
+            .filter(|s| matches!(s.status, BuildStatus::NotRun | BuildStatus::Stopped))
             .and_then(|s| s.not_run_reason())
             .or_else(|| {
                 ours.filter(|v| v.word == VerdictWord::NotRun)
@@ -1222,7 +1226,7 @@ async fn resolve(
             // The final step data, when written: a stale builder's `Running` record or an
             // absent one shows neither which steps ran nor which lacked what (r22).
             let done = run.as_ref().filter(|s| s.status.is_final());
-            // Every step's, not only the first reason's: a gate build keeps going, so an
+            // Every step's, not only the first reason's: in a legacy result an
             // earlier missing tool can come first (hgl-ai#1690 r22).
             let sdk_missing: std::collections::BTreeSet<String> = done
                 .into_iter()
@@ -1230,13 +1234,16 @@ async fn resolve(
                 .chain(request::missing_sdk(&reason).map(str::to_owned))
                 .collect();
             match reason.as_str() {
+                // A requested stop loses one attempt, regardless of any
+                // SDK information left by that attempt or a prior one.
+                why if store::requested_stop(why) => {}
                 // A spent retry without its final summary cannot show it lacked no SDK,
                 // whatever its first reason, a cache miss included (r22).
                 _ if sdk_retried && done.is_none() => {
                     return Ok(VerdictState::NotRun(reason));
                 }
-                // A recorded missing SDK wins over cache recovery: a gate build keeps
-                // going, so a cache miss can come first (r6).
+                // A recorded missing SDK wins over cache recovery: a cache miss
+                // can come first in a legacy result (r6).
                 _ if !sdk_retried && !sdk_missing.is_empty() => {
                     avoid = Some(label);
                     sdk_retried = true;
@@ -1335,12 +1342,19 @@ async fn resolve(
                     expected: revision,
                 }));
             }
-            if !d.sent && !moved && matches!(requests, Requests::InspectAhead) {
+            // A running job already proves delivery. A landing waits for
+            // it without taking over the coordinator's dispatch.
+            let unsent = !d.sent
+                || d.recover_send
+                    && run
+                        .as_ref()
+                        .is_some_and(|s| s.status == BuildStatus::Queued);
+            if unsent && !moved && matches!(requests, Requests::InspectAhead) {
                 // Recover by the same ID even if the builder is still live.
                 // dispatch() checks whether the publish actually made it.
                 return Ok(VerdictState::Missing(None));
             }
-            if !d.sent
+            if unsent
                 && !moved
                 && let Some(builds) = builds
             {
@@ -1388,6 +1402,7 @@ async fn resolve(
                     d.ahead_priority = job.at_ready;
                 }
                 d.sent = true;
+                d.recover_send = false;
                 save_dispatch(bus, pair, &d, revision, lock).await?;
                 return Ok(VerdictState::Building(d.asked.report()));
             }
@@ -1399,6 +1414,7 @@ async fn resolve(
                         tree: d.tree.clone(),
                         asked: d.asked.clone(),
                         sent: true,
+                        recover_send: false,
                         exhausted: false,
                         pr: Some(origin.pr),
                         name: Some(origin.name.into()),
@@ -1551,6 +1567,7 @@ async fn resolve(
         pr: Some(w.pr),
         name: Some(w.name.into()),
         sent: false,
+        recover_send: false,
         exhausted: false,
         at_ready: builds.at_ready && !matches!(requests, Requests::Ahead(..)),
         asked_ahead: matches!(requests, Requests::Ahead(..)),
@@ -1682,10 +1699,8 @@ mod tests {
         assert_eq!(reuse(&[fail], &t), None);
     }
 
-    /// hgl-ai#992: the gate asks for every step and lets the builder keep going, so one
-    /// failure does not hide the verdicts of the steps after it.
     #[test]
-    fn gate_jobs_keep_going() {
+    fn gate_jobs_fail_fast() {
         let builds = GateBuilds::new(Seat::new("controller").unwrap(), "test");
         let (head, main) = ("1".repeat(40), "2".repeat(40));
         let w = Want {
@@ -1697,7 +1712,7 @@ mod tests {
             recipe: 3,
         };
         let job = builds.job(&w, "20261204-180000-abcdef").unwrap();
-        assert!(job.keep_going);
+        assert!(!job.keep_going);
         assert!(job.steps.is_none());
         assert_eq!(job.verdict.as_deref(), Some("linux"));
         assert_eq!(job.base.as_deref(), Some(main.as_str()));

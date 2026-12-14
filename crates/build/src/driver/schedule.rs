@@ -127,7 +127,7 @@ impl<'a> Schedule<'a> {
                 (Err(HostError::Failed(why)), _) => {
                     st.status = StepStatus::NotRun;
                     st.reason = Some(why);
-                    if !ctx.opts.keep_going {
+                    if !ctx.opts.keep_going || ctx.opts.gate {
                         self.stop_after(format!("{} did not run", step.name), child);
                     }
                 }
@@ -217,7 +217,7 @@ impl<'a> Schedule<'a> {
                     bytes, policy.host.total
                 ));
                 self.slots[i].summary = Some(st);
-                if !ctx.opts.keep_going {
+                if !ctx.opts.keep_going || ctx.opts.gate {
                     self.stop_after(format!("{} did not run", step.name), child);
                 }
                 return Err(Idle::Retry);
@@ -266,12 +266,14 @@ impl<'a> Schedule<'a> {
         cancel.cancel();
     }
 
-    fn finished(&mut self, index: usize, done: Completion, keep_going: bool, cancel: &Cancel) {
+    fn finished(&mut self, index: usize, done: Completion, opts: &super::Options, cancel: &Cancel) {
         let mut st = done.summary;
         if done.unreachable {
             self.unreachable = true;
             cancel.cancel();
-        } else if !keep_going && st.status != StepStatus::Pass {
+        } else if opts.gate && st.status == StepStatus::Fail {
+            self.stop_after("earlier failure".into(), cancel);
+        } else if (!opts.keep_going || opts.gate) && st.status != StepStatus::Pass {
             self.stop_after(format!("{} did not pass", st.name), cancel);
         }
         (st.errors, st.warnings) = self.findings[index].add(&st.name, done.parsed);
@@ -361,7 +363,7 @@ pub(super) fn run(
             if let Some((index, result)) = event {
                 running -= 1;
                 let done = result.unwrap_or_else(|panic| resume_unwind(panic));
-                state.finished(index, done, ctx.opts.keep_going, child);
+                state.finished(index, done, ctx.opts, child);
                 if !state.unreachable {
                     state.publish(progress);
                 }
@@ -388,7 +390,7 @@ pub(super) fn run(
             if width == 1 {
                 let done = ctx.execute(step, spec, st, child);
                 drop(permit);
-                state.finished(index, done, ctx.opts.keep_going, child);
+                state.finished(index, done, ctx.opts, child);
                 if !state.unreachable {
                     state.publish(progress);
                 }

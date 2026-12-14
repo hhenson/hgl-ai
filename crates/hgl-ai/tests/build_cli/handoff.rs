@@ -441,20 +441,35 @@ async fn remote_run_drains_displaced_receipts_before_judging_the_current_deliver
 
 #[tokio::test]
 async fn builder_commits_final_run_before_publishing_reply_or_notify() {
-    use super::Proc;
+    // Simulate a restart after the publication fence, so the refusal
+    // exercises the final write even with the earlier fence in place.
+    resume_with_run_writes_refused(true).await;
+}
+
+#[tokio::test]
+async fn builder_retries_the_publication_fence_before_publishing_reply_or_notify() {
+    resume_with_run_writes_refused(false).await;
+}
+
+async fn resume_with_run_writes_refused(sealed: bool) {
     use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, BufReader};
     let (hub, bus, mut job) = setup("commit-before-receipt").await;
     let notify = Seat::new("w5").unwrap();
     job.notify = Some(notify.clone());
     let lane = builder("lab1");
     let mut s = request::queued(&job, &lane);
     s.status = BuildStatus::Running;
+    if sealed {
+        s.reason = Some("publishing build result".into());
+    }
     store::run_put(&bus, &s).await.unwrap();
 
     // Resume a locally completed delivery. Reject writes in the run bucket
     // while keeping reads of the run, the handoff journal and receipt publishes available.
     let dir = hub.dir.0.join("work/builder/logs/lab1").join(&job.id);
     s.status = BuildStatus::Pass;
+    s.reason = None;
     store::write_final(&dir, &s).unwrap();
     std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
     let cfg = Config::load(&hub.config).unwrap();
@@ -470,39 +485,38 @@ async fn builder_commits_final_run_before_publishing_reply_or_notify() {
     limited.max_message_size = 64;
     js.update_stream(&limited).await.unwrap();
     let seq = deliver(&bus, &job, &lane).await;
-    let log = hub.dir.0.join("builder.log");
-    let start_builder = || {
-        Proc(
-            hub.cmd(&["builder", "run"])
-                .env("HGL_AI_LOG", "warn")
-                .stdout(Stdio::null())
-                .stderr(
-                    std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&log)
-                        .unwrap(),
-                )
-                .spawn()
-                .unwrap(),
-        )
+    let start_builder = |stderr| {
+        tokio::process::Command::from(hub.cmd(&["builder", "run"]))
+            .env("HGL_AI_LOG", "warn")
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
     };
-    let mut builder = start_builder();
-    let failure = format!("writing run {}:", job.id);
+    let mut builder = start_builder(Stdio::piped());
+    let mut events = BufReader::new(builder.stderr.take().unwrap()).lines();
+    let failure = if sealed {
+        format!("writing run {}:", job.id)
+    } else {
+        format!("checking the stop request of {}:", job.id)
+    };
     // A watchdog, not a deadline: a macOS session lane provisions its own rustup home at
     // its start before it takes the job (BUILD-19).
     tokio::time::timeout(Duration::from_secs(120), async {
-        while std::fs::read_to_string(&log)
-            .unwrap()
-            .matches(&failure)
-            .count()
-            < 2
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut attempts = 0;
+        while let Some(line) = events.next_line().await.unwrap() {
+            if line.contains(&failure) {
+                attempts += 1;
+                if attempts == 2 {
+                    return;
+                }
+            }
         }
+        panic!("builder exited before retrying {failure}");
     })
     .await
-    .expect("builder tried the final run write twice");
+    .unwrap_or_else(|_| panic!("builder did not retry {failure}"));
     let recipients = [job.reply_to.clone(), notify];
     assert_eq!(
         store::run_get(&bus, &job.id).await.unwrap().unwrap().status,
@@ -520,22 +534,16 @@ async fn builder_commits_final_run_before_publishing_reply_or_notify() {
     // same sequence to a fresh builder, which resumes the saved result.
     // SAFETY: the PID belongs to this test's live builder child.
     assert_eq!(
-        unsafe { libc::kill(builder.0.id() as i32, libc::SIGTERM) },
+        unsafe { libc::kill(builder.id().unwrap() as i32, libc::SIGTERM) },
         0
     );
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if let Some(status) = builder.0.try_wait().unwrap() {
-                assert!(status.success());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("builder stopped");
+    let status = tokio::time::timeout(Duration::from_secs(15), builder.wait())
+        .await
+        .expect("builder stopped")
+        .unwrap();
+    assert!(status.success());
     js.update_stream(&normal).await.unwrap();
-    let _restarted = start_builder();
+    let mut restarted = start_builder(Stdio::inherit());
     for seat in &recipients {
         let (reply, msg_id) = bus
             .next_build_reply(seat, seq, Duration::from_secs(30))
@@ -556,11 +564,19 @@ async fn builder_commits_final_run_before_publishing_reply_or_notify() {
         .build_history(&hgl_ai_proto::build::run_key(&job.id))
         .await
         .unwrap();
-    let statuses: Vec<_> = revisions
+    let runs: Vec<_> = revisions
         .iter()
-        .map(|e| serde_json::from_slice::<Summary>(&e.value).unwrap().status)
+        .map(|e| serde_json::from_slice::<Summary>(&e.value).unwrap())
         .collect();
-    assert_eq!(statuses, [BuildStatus::Running, BuildStatus::Pass]);
+    let (last, pending) = runs.split_last().unwrap();
+    assert_eq!(last.status, BuildStatus::Pass);
+    assert_eq!(last.reason, None);
+    assert_eq!(pending.len(), if sealed { 1 } else { 2 });
+    assert!(pending.iter().all(|r| r.status == BuildStatus::Running));
+    assert_eq!(
+        pending.last().unwrap().reason.as_deref(),
+        Some("publishing build result")
+    );
     assert_eq!(
         bus.read_notes(&recipients, seq, 10, Duration::ZERO)
             .await
@@ -568,6 +584,7 @@ async fn builder_commits_final_run_before_publishing_reply_or_notify() {
             .len(),
         2
     );
+    restarted.kill().await.unwrap();
 }
 
 #[tokio::test]

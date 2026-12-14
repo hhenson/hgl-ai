@@ -330,15 +330,248 @@ pub(crate) async fn run_update_revision(
         .await?)
 }
 
-/// Competes with the builder's queued-to-running transition at the same revision.
-/// Cancel a queued build, retrying transient CAS conflicts while it remains `Queued`.
+// Advertise support on the exact running revision. A registry entry may
+// already name a new builder while the outgoing one still owns the job.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LiveRun {
+    #[serde(flatten)]
+    summary: Summary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_delivery: Option<u64>,
+}
+
+fn progress_bytes(summary: Summary, seq: u64) -> Result<Vec<u8>, StoreError> {
+    serde_json::to_vec(&LiveRun {
+        stop_delivery: (summary.status == BuildStatus::Running).then_some(seq),
+        summary,
+    })
+    .map_err(|e| StoreError::Other(e.to_string()))
+}
+
+pub(crate) async fn claim_running(
+    bus: &Bus,
+    s: &Summary,
+    revision: u64,
+    seq: u64,
+) -> Result<u64, StoreError> {
+    let bytes = progress_bytes(bounded(s), seq)?;
+    Ok(bus
+        .build_update_revision(&run_key(&s.id), &bytes, revision)
+        .await?)
+}
+
+/// Internal queue management must never interrupt a job that won the claim.
 pub async fn cancel_queued(bus: &Bus, id: &str) -> Result<Summary, StoreError> {
+    cancel(bus, id, None, |_| true).await
+}
+
+const CANCELLING: &str = "cancellation requested: ";
+const FINISHING: &str = "publishing build result";
+
+pub fn finishing(s: &Summary) -> bool {
+    s.status == BuildStatus::Running && s.reason.as_deref() == Some(FINISHING)
+}
+
+// If the local save failed, put a bounded candidate in the builder-only
+// namespace before fencing the run. Like a saved local summary it is
+// subject to any stop that won the fence. It is never a completion proof.
+fn candidate_key(seq: u64) -> String {
+    format!("completion.pending.{seq}")
+}
+
+/// A delivery-bound backup only. A later stop still applies to these steps.
+pub(crate) async fn stage_candidate(
+    bus: &Bus,
+    job: &BuildJob,
+    seq: u64,
+    result: &Summary,
+) -> Result<(), StoreError> {
+    let candidate = BuildCompletion {
+        v: BUILD_COMPLETION_VERSION,
+        delivery: seq,
+        job: job.clone(),
+        summary: bounded(result),
+    };
+    candidate.check().map_err(StoreError::Other)?;
+    let bytes = serde_json::to_vec(&candidate).map_err(|e| StoreError::Other(e.to_string()))?;
+    bus.build_put(&candidate_key(seq), &bytes).await?;
+    Ok(())
+}
+
+/// Retire the temporary copy before acknowledging the delivery, including
+/// a replay that recovered a local summary or an already terminal run.
+pub(crate) async fn retire_candidate(bus: &Bus, seq: u64) -> Result<(), StoreError> {
+    let key = candidate_key(seq);
+    if let Some(entry) = bus.build_get(&key).await? {
+        bus.build_del_revision(&key, entry.revision).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn saved_candidate(
+    bus: &Bus,
+    host: &str,
+    job: &BuildJob,
+    seq: u64,
+) -> Result<Option<Summary>, StoreError> {
+    let Some(entry) = bus.build_get(&candidate_key(seq)).await? else {
+        return Ok(None);
+    };
+    let (s, _) = parse_completion_entry(&entry.value, entry.revision, host, job, seq)?;
+    Ok(crate::request::owns_delivery(bus, job, host, seq)
+        .await?
+        .then_some(s))
+}
+
+/// Serialize a stop with the start of final publication. No verdict, admission
+/// result or completion may escape before this CAS. A pending stop wins even
+/// when the watcher lost the race to the last step or the builder restarted.
+pub async fn begin_publication(
+    bus: &Bus,
+    job: &BuildJob,
+    seq: u64,
+    result: &Summary,
+    saved: bool,
+) -> Result<Option<Summary>, StoreError> {
+    let Some((mut run, revision)) = run_revision(bus, &job.id)
+        .await?
+        .filter(|(run, _)| !run.status.is_final())
+    else {
+        // The stop may have won after the local save, and rewriting that
+        // file may have failed. The delivery's completion survives run
+        // trimming. Keep the full local summary when the outcome agrees.
+        return Ok(completion_result(bus, &result.host, job, seq)
+            .await?
+            .map(|(committed, _)| committed)
+            .filter(|s| s.status != result.status || s.reason != result.reason));
+    };
+    if run.status != BuildStatus::Running
+        || run.host != result.host
+        || run.reason.as_deref() == Some(FINISHING)
+    {
+        return Ok(None);
+    }
+    let resolved = if let Some(reason) = stop_reason(&run) {
+        // A previous publisher's durable completion always wins on replay.
+        if let Some((committed, _)) = completion_result(bus, &result.host, job, seq).await? {
+            return Ok(Some(committed));
+        }
+        Some(crate::driver::cancelled(result.clone(), reason))
+    } else {
+        None
+    };
+    if crate::request::owns_delivery(bus, job, &result.host, seq).await? {
+        // A stop already owns the run revision. It needs the same durable
+        // fallback as an ordinary publication if the local save failed.
+        if !saved {
+            stage_candidate(bus, job, seq, resolved.as_ref().unwrap_or(result)).await?;
+        }
+        if resolved.is_none() {
+            run.reason = Some(FINISHING.into());
+            run_update_revision(bus, &run, revision).await?;
+        }
+    }
+    Ok(resolved)
+}
+
+pub use hgl_ai_proto::build::requested_stop;
+
+pub fn stop_reason(s: &Summary) -> Option<&str> {
+    let reason = s.reason.as_deref()?.strip_prefix(CANCELLING)?;
+    (s.status == BuildStatus::Running && requested_stop(reason)).then_some(reason)
+}
+
+pub fn cancelling(s: &Summary) -> bool {
+    stop_reason(s).is_some()
+}
+
+/// Wait for the execution to unwind after signalling it. Dropping a
+/// spawn_blocking handle would leave the process tree and its slot live.
+pub async fn cancellable<T>(
+    bus: &Bus,
+    id: &str,
+    stop: &crate::exec::Cancel,
+    renew: &tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
+    execution: impl Future<Output = T>,
+) -> (T, Option<String>) {
+    tokio::pin!(execution);
+    // Ask the job's keepalive for an early renewal on a broken subscription.
+    // The first event includes the latest value.
+    let requested = async {
+        loop {
+            match bus.wait_run(id, cancelling).await {
+                Ok(s) => break stop_reason(&s).map(str::to_owned),
+                Err(e) => {
+                    tracing::warn!(id, "watching cancellation: {e}");
+                    let (resume, ready) = tokio::sync::oneshot::channel();
+                    if renew.send(resume).await.is_err() || ready.await.is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        reason = Box::pin(requested) => {
+            if reason.is_some() {
+                stop.cancel();
+            }
+            (execution.await, reason)
+        }
+        result = &mut execution => (result, None),
+    }
+}
+
+/// Cancel queued work immediately. For a claimed run, the execution owner
+/// stops the process tree and publishes the final summary and receipt.
+/// Recheck authority on every revision, including a concurrent claim.
+pub async fn cancel(
+    bus: &Bus,
+    id: &str,
+    running_reason: Option<&str>,
+    allowed: impl Fn(&Summary) -> bool,
+) -> Result<Summary, StoreError> {
     const CONFLICTS: usize = 16;
     for attempt in 0..CONFLICTS {
-        let Some((s, revision)) = run_revision(bus, id).await? else {
+        let Some((live, revision)) = live_revision(bus, id).await? else {
             return Err(StoreError::Other(format!("no build {id}")));
         };
-        match cancel_queued_revision(bus, s, revision).await {
+        let s = live.summary;
+        if !allowed(&s) {
+            return Err(StoreError::Other(format!(
+                "not allowed to cancel build {id}"
+            )));
+        }
+        if cancelling(&s) {
+            return Ok(s);
+        }
+        if s.status == BuildStatus::Running {
+            if !s.builder_job {
+                return Err(StoreError::Other(format!("build {id} is a foreground run")));
+            }
+            if s.reason.as_deref() == Some(FINISHING) {
+                return Err(StoreError::Other(format!("build {id} has already ended")));
+            }
+        }
+        let result = if s.status == BuildStatus::Running
+            && let Some(reason) = running_reason
+        {
+            if live.stop_delivery.is_none_or(|seq| seq == 0) {
+                return Err(StoreError::Other(format!(
+                    "the builder running {id} does not support running stops"
+                )));
+            }
+            if !requested_stop(reason) {
+                return Err(StoreError::Other("invalid build stop reason".into()));
+            }
+            let mut pending = s;
+            pending.reason = Some(format!("{CANCELLING}{reason}"));
+            run_update(bus, &pending, revision).await.map(|()| pending)
+        } else {
+            cancel_queued_revision(bus, s, revision).await
+        };
+        match result {
             Err(StoreError::Bus(hgl_ai_bus::BusError::Conflict { .. }))
                 if attempt + 1 < CONFLICTS => {}
             other => return other,
@@ -395,17 +628,37 @@ pub async fn cancel_queued_revision_for(
 }
 
 pub async fn run_revision(bus: &Bus, id: &str) -> Result<Option<(Summary, u64)>, StoreError> {
+    Ok(live_revision(bus, id)
+        .await?
+        .map(|(s, revision)| (s.summary, revision)))
+}
+
+async fn live_revision(bus: &Bus, id: &str) -> Result<Option<(LiveRun, u64)>, StoreError> {
     let Some(e) = bus.build_get(&run_key(id)).await? else {
         return Ok(None);
     };
-    let s: Summary = serde_json::from_slice(&e.value)
+    let s: LiveRun = serde_json::from_slice(&e.value)
         .map_err(|e| StoreError::Other(format!("run.{id}: {e}")))?;
-    if s.id != id {
+    if s.summary.id != id {
         return Err(StoreError::Other(
             "build summary id differs from its key".into(),
         ));
     }
     Ok(Some((s, e.revision)))
+}
+
+/// A progress or requeue write must never erase the stop request before
+/// the execution owner sees it. The CAS also covers a request in flight.
+async fn progress_revision(bus: &Bus, id: &str) -> Result<Option<u64>, StoreError> {
+    match run_revision(bus, id).await? {
+        Some((s, _))
+            if cancelling(&s) || s.status.is_final() || s.reason.as_deref() == Some(FINISHING) =>
+        {
+            Ok(None)
+        }
+        Some((_, revision)) => Ok(Some(revision)),
+        None => Ok(Some(0)),
+    }
 }
 
 /// Put `run.<id>` (the bounded copy); a final one also trims to [`RUN_RETENTION`].
@@ -544,13 +797,18 @@ pub async fn run_put_claimed(
         serde_json::to_vec(&record)
             .map_err(|_| StoreError::Other("encoding build run record".into()))?
     } else {
-        serde_json::to_vec(&summary)
-            .map_err(|_| StoreError::Other("encoding build summary".into()))?
+        progress_bytes(summary, seq)?
     };
     let mut attempts_left = 16;
     loop {
         attempts_left -= 1;
-        let revision = bus.build_revision(&key).await?;
+        let revision = if s.status.is_final() {
+            bus.build_revision(&key).await?
+        } else if let Some(revision) = progress_revision(bus, &s.id).await? {
+            revision
+        } else {
+            return Ok(false);
+        };
         if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
             return Ok(false);
         }
@@ -1075,6 +1333,33 @@ pub(crate) fn write_builder_final(dir: &Path, s: &Summary, seq: u64) -> std::io:
             delivery: Some(seq),
         },
     )
+}
+
+pub(crate) fn write_builder_progress(dir: &Path, s: &Summary, seq: u64) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(&BuilderResult {
+        summary: s,
+        delivery: Some(seq),
+    })
+    .map_err(std::io::Error::other)?;
+    write_atomic(&dir.join(STATUS_FILE), &bytes)
+}
+
+/// The claim already checked request.json against this exact envelope.
+/// Only this delivery's own local steps can turn a requested stop into a fail.
+pub(crate) fn saved_progress(dir: &Path, job: &BuildJob, host: &str, seq: u64) -> Option<Summary> {
+    let bytes = std::fs::read(dir.join(STATUS_FILE)).ok()?;
+    let saved: BuilderResult<Summary> = serde_json::from_slice(&bytes).ok()?;
+    let s = saved.summary;
+    (saved.delivery == Some(seq)
+        && s.id == job.id
+        && s.host == host
+        && s.repo == job.repo
+        && s.head.as_ref() == Some(&job.head)
+        && s.base == job.base
+        && s.worktree == job.worktree
+        && s.status == BuildStatus::Running
+        && s.reused.is_none())
+    .then_some(s)
 }
 
 pub(crate) fn saved_builder_result(
