@@ -786,12 +786,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   hosted checks). The recipe runs on Linux and macOS.
   - **On the forge.** `hgl-ai build gate REPO PR` (and `hgl-ai build gate REPO --ahead PR...`
     for queued clean pull requests on successive projected bases) reads the repository
-    through its configured `[forge]` profile with no GitHub sign-in (hgl-ai#1894), asks
-    builders for every applicable verdict named in `[github.gate.<repo>] verdicts` on
-    current forge `main` under the active recipe (skipping all verdicts when every changed
-    path matches `verdicts_skip_paths`), and judges the resulting `HGL_VERDICTS` keys
-    (reusing a passing verdict for an identical landing merge-tree under the same recipe);
-    with no hosted checks on Forgejo, those configured verdicts are the pull request's
+    through its configured `[forge]` profile with no GitHub sign-in (hgl-ai#1894).
+    It checks `[github.gate.<repo>] verdicts` under the active recipe, skips them when
+    every changed path matches `verdicts_skip_paths`, and reuses a passing verdict
+    for an identical landing tree under the same recipe. With no hosted checks on
+    Forgejo, those configured verdicts are the pull request's
     checks (`docs/roles.md` ROLE-20). `hgl-ai build recipe check` verifies that the active
     hub recipe matches forge `main`.
   - The builder refuses a verdict for another platform, a job without a pull request, a
@@ -881,17 +880,26 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     with the summary, at once. What a landing requires does not change: the verdict is keyed by
     head, `main` and recipe revision, and a pass counts only by that key or by the same
     tree (hgl-ai#600).
-  - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` does the same by hand. It prints
-    each verdict for the head on the present `main` and asks for the missing or lost ones.
-    `--wait` asks again each 30 s round, up to `--timeout` (default 2h). Exit 0 all pass,
-    1 one failed or did not run, 3 still building or missing.
-    `hgl-ai build gate REPO --ahead PR... [--wait]` asks in landing order on successive
-    projected bases up to the first conflict or invalid PR (optionally pinned as `PR@HEAD`),
-    behind landing jobs, and on replacement cancels obsolete queued jobs and names
-    running ones left to finish (hgl-ai#1755).
-  - **Clean queue** (hgl-ai#1848). Unless `[github.gate.<repo>] ahead = false`, the
-    coordinator orders PRs passing Land items 1–4 and 6–7 by clean receipt. With two
-    or more it asks as `--ahead` does. Replacements include a lone survivor.
+  - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` and
+    `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
+    order and cite its builds. A subset must follow that order. A reversed list
+    asks for nothing. Each PR outside the queue gets a reason and an independent
+    check on current `main`. Pin a PR as `PR@HEAD` with `--ahead`. `--wait` checks
+    every 30 s up to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
+    not run, 3 building, blocked or missing.
+    With `[github.gate.<repo>] ahead = false`, a single request asks on `main`
+    and `--ahead` projects the supplied order up to the first conflict or invalid PR,
+    cancelling obsolete queued jobs and listing superseded running ones.
+  - **Clean queue** (hgl-ai#2057). With `ahead` enabled, only the coordinator
+    projects PRs passing Land items 1–4 and 6–7. It follows clean receipt order
+    among unblocked PRs. Ancestors precede descendants. For shared unlanded
+    history, projection and landing break cycles by fewest open tips contained,
+    then lowest PR number. On each Ready watcher pass the coordinator fills
+    free builder slots in that order, even for one clean PR or an unchanged
+    queue (hgl-ai#2111). Queued deliveries count against capacity before the
+    next heartbeat. Trains and clean queues share a lease per platform.
+    Before the queue activates, a manual gate can still request a missing or
+    lost build for the first clean PR on current `main`.
     The coordinator follows live queued and running jobs across builders.
     A changed base can reuse a job for the same PR, tree, verdict and recipe.
     Different PRs can share an exact head, base, platform and recipe. Lost or

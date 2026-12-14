@@ -85,6 +85,10 @@ impl Asked {
 #[derive(Clone, Serialize, Deserialize)]
 struct Dispatch {
     asked: Asked,
+    /// Main-only manual requests have no queue record to hold the tree
+    /// before checkout. This is a scheduling hint, never a verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree: Option<String>,
     sent: bool,
     /// Cancellation fenced an unsent Ready job against landing adoption.
     /// Until the run is cancelled a Ready retry must still verify delivery.
@@ -137,6 +141,8 @@ pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
     Ahead(&'a GateBuilds, &'a LandLock),
+    /// Main-only request outside the active queue. Never take over an ahead job.
+    Manual(&'a GateBuilds, &'a LandLock, &'a str),
     /// Read-only ahead poll. An unfinished dispatch needs the writer back.
     InspectAhead,
 }
@@ -152,6 +158,8 @@ pub struct GateBuilds {
     pub requester: String,
     asked: Arc<Mutex<BTreeMap<String, Asked>>>,
     ahead: Option<Vec<String>>,
+    /// Automatic projections share the last free slot across repositories.
+    spare_only: bool,
     /// Queue behind landing builds, at Ready or on an explicit --ahead list.
     at_ready: bool,
 }
@@ -205,6 +213,7 @@ impl GateBuilds {
             requester: requester.into(),
             asked: Arc::default(),
             ahead: None,
+            spare_only: false,
             at_ready: false,
         }
     }
@@ -221,6 +230,7 @@ impl GateBuilds {
     pub(crate) fn ahead(&self, parts: &[String]) -> Self {
         let mut builds = Self::new(self.sender.clone(), &self.requester);
         builds.ahead = Some(parts.to_vec());
+        builds.spare_only = true;
         builds
     }
 
@@ -296,7 +306,7 @@ impl GateBuilds {
             && self.ahead.is_some()
             && (self.ahead.as_ref().is_some_and(|parts| !parts.is_empty())
                 && !builder.projected_bases
-                || !self.at_ready
+                || self.spare_only
                     && Box::pin(spare_builders(bus, vec![builder.clone()], builder.platform))
                         .await?
                         .is_empty())
@@ -747,7 +757,10 @@ pub(crate) async fn observe(
         let sdk_retry = sdk_missing && !dispatch.as_ref().is_some_and(|d| d.asked.sdk_retried);
         return Ok(match reason.as_deref() {
             Some(why) if store::requested_stop(why) => Observed::missing(),
-            Some(store::CARGO_CACHE_MISS | store::ABANDONED | store::CANCELLED) => {
+            Some(reason)
+                if matches!(reason, store::CARGO_CACHE_MISS | store::ABANDONED)
+                    || store::cancelled(reason) =>
+            {
                 Observed::missing()
             }
             _ if sdk_retry => Observed::missing(),
@@ -875,29 +888,45 @@ async fn verdict_for(
     trees: Option<&LandingTrees>,
     w: &Want<'_>,
 ) -> Result<VerdictState> {
+    Ok(try_verdict_for(bus, requests, trees, w)
+        .await?
+        .unwrap_or_else(|| {
+            VerdictState::Missing(Some("another queue is scheduling builds".into()))
+        }))
+}
+
+/// None means another queue held the platform lease. A refill must defer
+/// the rest of that platform even if the lease is released mid-pass.
+async fn try_verdict_for(
+    bus: &Bus,
+    requests: Requests<'_>,
+    trees: Option<&LandingTrees>,
+    w: &Want<'_>,
+) -> Result<Option<VerdictState>> {
     // Losing the compare-and-set means another requester chose the build first.
     // Re-read its intent, including the original PR whose builder verdict we need.
     for _ in 0..16 {
         let (raw, value) = read(bus, &w.key(), w).await?;
         if let Some(j) = judged(&raw, &value, w) {
-            return Ok(j);
+            return Ok(Some(j));
         }
         if let Some(trees) = trees
             && let Some(reused) = same_tree(bus, trees, w).await?
         {
-            return Ok(reused);
+            return Ok(Some(reused));
         }
         let Some(platform) = verdict_platform(w.name) else {
-            return Ok(VerdictState::Missing(Some(format!(
+            return Ok(Some(VerdictState::Missing(Some(format!(
                 "{} is not a builder platform",
                 w.name
-            ))));
+            )))));
         };
         let pair = w.pair(platform);
-        // Repository leases serialize each train, but separate trains can
-        // compete for the same last slot before the builder's next heartbeat.
-        let capacity = if let Requests::Train(Some((builds, _))) = requests
-            && builds.ahead.is_some()
+        // Trains and clean queues can compete for the same last slot
+        // before the next heartbeat, even under separate repository leases.
+        let capacity = if let Requests::Train(Some((builds, _))) | Requests::Ahead(builds, _) =
+            requests
+            && builds.spare_only
         {
             match Box::pin(LandLock::acquire_named(
                 bus,
@@ -908,11 +937,7 @@ async fn verdict_for(
             .await
             {
                 Ok(lease) => Some(lease),
-                Err(Error::Locked(_)) => {
-                    return Ok(VerdictState::Missing(Some(
-                        "another train is scheduling builds".into(),
-                    )));
-                }
+                Err(Error::Locked(_)) => return Ok(None),
                 Err(error) => return Err(error),
             }
         } else {
@@ -932,7 +957,7 @@ async fn verdict_for(
         }
         match result {
             Err(Error::Bus(BusError::Conflict { .. })) => continue,
-            result => return result,
+            result => return result.map(Some),
         }
     }
     Err(Error::Invalid("gate build request kept changing".into()))
@@ -991,6 +1016,7 @@ async fn pending_legacy(
                     continue;
                 }
                 return Ok(Some(Dispatch {
+                    tree: None,
                     asked: Asked {
                         head: w.head.into(),
                         main: w.main.into(),
@@ -1101,9 +1127,9 @@ async fn resolve(
 ) -> Result<VerdictState> {
     let (builds, lock) = match requests {
         Requests::Landing(builds) => (builds, None),
-        Requests::Train(Some((builds, lock))) | Requests::Ahead(builds, lock) => {
-            (Some(builds), Some(lock))
-        }
+        Requests::Train(Some((builds, lock)))
+        | Requests::Ahead(builds, lock)
+        | Requests::Manual(builds, lock, _) => (Some(builds), Some(lock)),
         Requests::Train(None) | Requests::InspectAhead => (None, None),
     };
     let train = matches!(requests, Requests::Train(_));
@@ -1151,7 +1177,6 @@ async fn resolve(
         return Ok(VerdictState::NotRun(format!("asked {MAX_ASKS} times")));
     }
     let value = value.as_ref();
-    let memory = builds.and_then(|b| b.asked(w));
     let a = dispatch.as_ref().map(|d| &d.asked);
     let observed = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
     let moved = observed.as_ref().is_some_and(|(_, _, moved)| *moved);
@@ -1170,6 +1195,14 @@ async fn resolve(
             }),
         None => None,
     };
+    let builds = builds.filter(|_| {
+        !matches!(requests, Requests::Manual(..))
+            || run.as_ref().is_some_and(|r| r.status.is_final())
+            || !dispatch
+                .as_ref()
+                .is_some_and(|d| d.asked_ahead || d.ahead_priority)
+    });
+    let memory = builds.and_then(|b| b.asked(w));
     let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
     let now = utc_now_stamp();
     let mut avoid = None;
@@ -1239,7 +1272,7 @@ async fn resolve(
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
-                store::ABANDONED | store::CANCELLED => {}
+                reason if reason == store::ABANDONED || store::cancelled(reason) => {}
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
                 }
@@ -1287,6 +1320,10 @@ async fn resolve(
                 "{id} is queued again with builder {label}, which takes no jobs"
             ));
         } else if let Some(d) = dispatch.as_ref() {
+            // A manual gate leaves a sent Ready job alone. Before publication
+            // it can finish the original dispatch with its ID and priority.
+            let manual_ready = d.at_ready && matches!(requests, Requests::Manual(..));
+            let builds = builds.filter(|_| !(manual_ready && d.sent));
             // A landing never waits behind a build asked at Ready (hgl-ai#1741): one not yet
             // started is cancelled and asked again as the landing's, ahead of them in the
             // builder's queue. One that has started is waited for as it is.
@@ -1342,7 +1379,7 @@ async fn resolve(
                     .find(|b| b.label == label)
                     .expect("live builder");
                 // Request landing priority when recovering a landing's intent.
-                let at_ready = (d.at_ready || d.asked_ahead) && builds.at_ready;
+                let at_ready = manual_ready || (d.at_ready || d.asked_ahead) && builds.at_ready;
                 let mut d = d.clone();
                 let took_over = d.at_ready && !at_ready;
                 d.at_ready &= at_ready;
@@ -1390,6 +1427,7 @@ async fn resolve(
                     // Promote a legacy request before attaching. Its original PR
                     // remains the source of the builder-authored verdict.
                     let promoted = Dispatch {
+                        tree: d.tree.clone(),
                         asked: d.asked.clone(),
                         sent: true,
                         recover_send: false,
@@ -1454,7 +1492,7 @@ async fn resolve(
         .collect();
     // A burst of requests lands between heartbeats (hgl-ai#1928).
     let mut live = Box::pin(committed(bus, live, platform)).await?;
-    if train && builds.ahead.is_some() {
+    if capacity.is_some() {
         live.retain(BuilderRecord::ready);
         if live.is_empty() {
             return Ok(VerdictState::Missing(Some(format!(
@@ -1519,7 +1557,7 @@ async fn resolve(
         })));
     };
     if let Some(capacity) = capacity {
-        capacity.confirm("train build slot").await?;
+        capacity.confirm("ahead build slot").await?;
     }
     let why = request::why(&live, &builder, None, Some(&slot));
     let a = Asked {
@@ -1538,6 +1576,10 @@ async fn resolve(
     };
     let mut d = Dispatch {
         asked: a.clone(),
+        tree: match requests {
+            Requests::Manual(_, _, tree) => Some(tree.into()),
+            _ => None,
+        },
         pr: Some(w.pr),
         name: Some(w.name.into()),
         sent: false,

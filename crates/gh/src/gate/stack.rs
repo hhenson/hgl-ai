@@ -4,6 +4,17 @@ use std::collections::BTreeSet;
 use super::{Result, resp};
 use crate::forge::Forge;
 
+/// A strict descendant includes every open tip its parent contains, plus
+/// its own. Diverged branches sharing an older tip used to block each other.
+/// Break those cycles by the same total order at projection and landing.
+pub(crate) fn rank(
+    commits: &BTreeSet<String>,
+    open: &BTreeSet<String>,
+    number: u64,
+) -> (usize, u64) {
+    (commits.intersection(open).count(), number)
+}
+
 /// A speculative train position can include an open predecessor already ahead of it.
 /// Every landing, including the train front, checks against actual main.
 pub(crate) async fn predecessor(
@@ -31,17 +42,37 @@ pub(crate) async fn predecessor(
     if mine.is_empty() {
         return Ok(None);
     }
+    let mut open: BTreeSet<_> = others.iter().map(|p| p.head.clone()).collect();
+    open.insert(head.to_string());
+    let mine_rank = rank(&mine, &open, number);
     let mut ahead = None;
     for pr in others {
         let other = pr.head.as_str();
         if other == main {
             continue;
         }
-        if !mine.contains(other) {
-            let theirs = forge.unlanded_commits(repo, main, other).await?;
-            // A strict descendant consumes this PR. A diverged tip can still
-            // contribute an earlier unlanded commit to this PR.
-            if theirs.contains(head) || mine.is_disjoint(&theirs) {
+        if other == head || !mine.contains(other) {
+            let theirs = if other == head {
+                &mine
+            } else {
+                &forge.unlanded_commits(repo, main, other).await?
+            };
+            if theirs.contains(head) && other != head || mine.is_disjoint(theirs) {
+                continue;
+            }
+            let other_rank = rank(theirs, &open, pr.number);
+            let (first, second) = if mine_rank < other_rank {
+                (number, pr.number)
+            } else {
+                (pr.number, number)
+            };
+            tracing::warn!(
+                repo,
+                first,
+                second,
+                "shared unlanded history: breaking stack cycle"
+            );
+            if mine_rank < other_rank {
                 continue;
             }
         }
@@ -130,6 +161,12 @@ mod tests {
                     .await
                     .unwrap(),
                 Some(4)
+            );
+            assert_eq!(
+                predecessor(&forge, "r", 4, &peer, &main, None)
+                    .await
+                    .unwrap(),
+                None
             );
         })
         .await;
