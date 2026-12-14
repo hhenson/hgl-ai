@@ -418,6 +418,8 @@ pub struct Bus {
     denied: Arc<Mutex<Vec<String>>>,
     /// Woken on each violation, so a refused publish fails at once.
     denied_tick: Arc<tokio::sync::Notify>,
+    #[cfg(feature = "integration-tests")]
+    connected: tokio::sync::watch::Sender<u64>,
     scoped_api: OnceCell<&'static str>,
     // Allocate each store on first use. Futures that own a Bus carry all twelve cells.
     state: OnceCell<Box<kv::Store>>,
@@ -474,6 +476,12 @@ fn expected_precheck_probe_denial(message: &str) -> bool {
 }
 
 impl Bus {
+    /// Observe connections across a live test server restart.
+    #[cfg(feature = "integration-tests")]
+    pub fn connections(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.connected.subscribe()
+    }
+
     async fn open(url: &str, cred: Option<Credential>, name: String) -> Result<Bus> {
         let denied: Arc<Mutex<Vec<String>>> = Arc::default();
         let denied_tick = Arc::new(tokio::sync::Notify::new());
@@ -481,10 +489,18 @@ impl Bus {
         let tick = denied_tick.clone();
         let probe = format!("{HUB_API_PREFIX}.INFO");
         let quoted_probe = format!("\"{probe}\"");
+        #[cfg(feature = "integration-tests")]
+        let connected = tokio::sync::watch::channel(0_u64).0;
+        #[cfg(feature = "integration-tests")]
+        let connections = connected.clone();
         let mut opts = async_nats::ConnectOptions::new()
             .name(name)
             .connection_timeout(CONNECT_TIMEOUT)
             .event_callback(move |ev| {
+                #[cfg(feature = "integration-tests")]
+                if matches!(ev, async_nats::Event::Connected) {
+                    connections.send_modify(|n| *n += 1);
+                }
                 let seen = seen.clone();
                 let tick = tick.clone();
                 let quoted_probe = quoted_probe.clone();
@@ -572,6 +588,8 @@ impl Bus {
             who,
             denied,
             denied_tick,
+            #[cfg(feature = "integration-tests")]
+            connected,
             scoped_api: OnceCell::new(),
             state: OnceCell::new(),
             fence_checked: Mutex::new(None),

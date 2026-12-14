@@ -229,12 +229,12 @@ async fn short_duplicate_windows(js: &jetstream::Context) {
 }
 
 /// Wait until both duplicate windows have passed.
-async fn expire_duplicate_windows(js: &jetstream::Context) {
+async fn expire_duplicate_windows(js: &jetstream::Context, hub: &Hub) {
     for (stream, prefix) in [
         (hgl_ai_proto::STREAM_USAGE, hgl_ai_proto::USAGE_PREFIX),
         (hgl_ai_proto::STREAM_EVENTS, hgl_ai_proto::EVENTS_PREFIX),
     ] {
-        observe_duplicate_window_expiry(js, stream, format!("{prefix}.window-probe")).await;
+        observe_duplicate_window_expiry(js, hub, stream, format!("{prefix}.window-probe")).await;
     }
 }
 
@@ -268,7 +268,12 @@ async fn usage_events(bus: &Bus) -> Vec<hgl_ai_proto::Event> {
     .collect()
 }
 
-async fn observe_duplicate_window_expiry(js: &jetstream::Context, stream: &str, subject: String) {
+async fn observe_duplicate_window_expiry(
+    js: &jetstream::Context,
+    hub: &Hub,
+    stream: &str,
+    subject: String,
+) {
     let publish = || {
         let subject = subject.clone();
         let message_id = format!("window-probe.{stream}");
@@ -287,21 +292,10 @@ async fn observe_duplicate_window_expiry(js: &jetstream::Context, stream: &str, 
     };
     let first = publish().await;
     assert!(!first.duplicate);
-    within(
-        LONG.as_secs(),
-        "JetStream duplicate window expiry",
-        async || {
-            let next = publish().await;
-            if next.duplicate {
-                assert_eq!(next.sequence, first.sequence);
-                false
-            } else {
-                assert!(next.sequence > first.sequence);
-                true
-            }
-        },
-    )
-    .await;
+    redelivery_after(&hub.bus().await, Duration::from_secs(1)).await;
+    let next = publish().await;
+    assert!(!next.duplicate);
+    assert!(next.sequence > first.sequence);
 }
 
 /// Quota refusals share the observation's subject. Recollecting an equal observation
@@ -335,7 +329,7 @@ async fn usage_history_never_repeats_an_observation(layout: Layout) {
     bus.usage_quota_refusal(&refusal, "turn-b").await.unwrap();
     bus.usage_quota_refusal(&refusal, "turn-c").await.unwrap();
     assert_eq!(bus.usage().await.unwrap(), std::slice::from_ref(&rec));
-    expire_duplicate_windows(&js).await;
+    expire_duplicate_windows(&js, &hub).await;
     for _ in 0..2 {
         assert!(matches!(
             bus.usage_put(&rec).await.unwrap(),
@@ -524,7 +518,7 @@ async fn usage_a_stale_read_never_republishes_a_replaced_observation(layout: Lay
     short_duplicate_windows(&js).await;
     let a = usage("host-1", "20261127T100000Z");
     bus.usage_put(&a).await.unwrap();
-    expire_duplicate_windows(&js).await;
+    expire_duplicate_windows(&js, &hub).await;
 
     // The slow writer reads `a` from the KV, then stops before its history read.
     let proxy = SlowAck::start(&hub.url).await;
@@ -790,7 +784,7 @@ async fn usage_a_resumed_writer_never_duplicates_its_row(layout: Layout) {
         bus.usage_put(&newer_a).await.unwrap(),
         UsagePut::Written { .. }
     ));
-    expire_duplicate_windows(&js).await;
+    expire_duplicate_windows(&js, &hub).await;
     release.send(()).unwrap();
     let put = task.await.unwrap().unwrap();
     assert_eq!(
@@ -833,7 +827,7 @@ async fn usage_a_resumed_writer_never_duplicates_its_row(layout: Layout) {
         bus.usage_put(&eleven).await.unwrap(),
         UsagePut::Written { .. }
     ));
-    expire_duplicate_windows(&js).await;
+    expire_duplicate_windows(&js, &hub).await;
     release.send(()).unwrap();
     let put = task.await.unwrap().unwrap();
     assert_eq!(

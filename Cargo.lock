@@ -1718,6 +1718,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-util",
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
@@ -1794,6 +1795,7 @@ dependencies = [
  "libc",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -4046,6 +4048,7 @@ dependencies = [
  "futures-util",
  "libc",
  "pin-project-lite",
+ "slab",
  "tokio",
 ]
 

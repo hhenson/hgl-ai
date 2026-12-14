@@ -101,6 +101,8 @@ pub(crate) struct Host {
     ledger: Option<Ledger>,
     #[cfg(test)]
     queued: std::sync::Condvar,
+    #[cfg(feature = "integration-tests")]
+    pub(crate) blocked: tokio::sync::Notify,
 }
 
 impl Host {
@@ -219,6 +221,8 @@ impl Host {
             ledger,
             #[cfg(test)]
             queued: Default::default(),
+            #[cfg(feature = "integration-tests")]
+            blocked: Default::default(),
         })
     }
 
@@ -491,6 +495,8 @@ impl Client {
             }
         };
         if permit.is_none() {
+            #[cfg(feature = "integration-tests")]
+            self.host.blocked.notify_one();
             if let Some(waiter) = state.queue.iter_mut().find(|w| w.key == key) {
                 waiter.minimum = minimum;
             } else if queue {
