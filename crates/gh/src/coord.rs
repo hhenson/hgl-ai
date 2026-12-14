@@ -478,6 +478,9 @@ where
         // A round finishes before a stop for a replaced binary (hgl-ai#1136).
         let unit = hgl_ai_bus::upgrade::work().unit().await;
         let now = Utc::now();
+        // A one-shot run reports an operator-check failure only after the rest of its
+        // round (table publication, alerts) has run.
+        let mut operator_error = None;
         let mut hold = match bus {
             Some(b) => match b.state_get(state::KEY_HOLD).await {
                 Ok(e) => e.map(|e| e.value),
@@ -516,13 +519,11 @@ where
             })
             .await
             {
-                if o.once {
-                    return Err(e);
-                }
                 tracing::warn!("checking operator Land asks: {e}");
+                operator_error.get_or_insert(e);
             }
             if o.once {
-                return Ok(());
+                return operator_error.map_or(Ok(()), Err);
             }
             let until = table::parse_time(h.split_whitespace().next().unwrap_or(""))
                 .and_then(|t| (t - now).to_std().ok())
@@ -557,10 +558,8 @@ where
             })
             .await
         {
-            if o.once {
-                return Err(e);
-            }
             tracing::warn!("checking operator Land asks: {e}");
+            operator_error.get_or_insert(e);
         }
         let mut capacity_round = None;
         match read {
@@ -570,10 +569,8 @@ where
                 })
                 .await
                 {
-                    if o.once {
-                        return Err(e);
-                    }
                     tracing::warn!("checking operator Land asks: {e}");
+                    operator_error.get_or_insert(e);
                 }
                 for m in &missing {
                     tracing::warn!("{}: no answer for this repository", s.full(m));
@@ -830,7 +827,7 @@ where
         }
         meter::log_report(12);
         if o.once {
-            return Ok(());
+            return operator_error.map_or(Ok(()), Err);
         }
         drop(unit);
         tokio::time::sleep(o.interval).await;
