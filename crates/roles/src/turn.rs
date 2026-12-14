@@ -1260,6 +1260,7 @@ impl<B: BusApi> Execution<'_, B> {
             let (send_stop, send_stopped) = watch::channel(false);
             let handler = crate::note_send::TurnHandler {
                 context: &turn_send,
+                github: &self.cfg.github,
                 assignments: self.assignments.map(|publish| (self.cfg, publish)),
                 bus: self.bus,
                 review: self.review_importer.zip(file.as_ref().filter(|file| {

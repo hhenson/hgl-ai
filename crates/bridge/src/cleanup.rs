@@ -1,14 +1,16 @@
 //! Removals a seat still owes (PROTO-14): a tree whose removal on `landed` or `closed`
 //! failed (a salvage patch that could not be written, a directory that would not go). The
 //! end stays recorded in `HGL_ENDED`, so the task's older notes stay moot; the removal is
-//! kept here, apart from it, and tried again until it works, then reported.
+//! kept here, apart from it, and tried again. Invalid repository names are discarded
+//! with one report per task.
 //!
 //! Kept in `<data_dir>/bridge/cleanup/<seat>.json`, so a restarted bridge goes on trying.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use hgl_ai_proto::TaskKey;
+use hgl_ai_proto::{TaskKey, check_task_repo};
 use serde::{Deserialize, Serialize};
 
 /// Largest file read back; a larger one is ignored.
@@ -69,6 +71,23 @@ impl Cleanup {
 
     pub fn is_empty(&self) -> bool {
         self.owed.is_empty()
+    }
+
+    /// Retire invalid legacy entries together, including both tree types for a task.
+    pub fn discard_invalid(&mut self) -> BTreeMap<TaskKey, u64> {
+        let mut discarded = BTreeMap::<TaskKey, u64>::new();
+        self.owed.retain(|o| {
+            if check_task_repo(&o.repo).is_ok() {
+                return true;
+            }
+            let end = discarded.entry(o.task()).or_default();
+            *end = (*end).max(o.end);
+            false
+        });
+        if !discarded.is_empty() {
+            self.save_logged();
+        }
+        discarded
     }
 
     /// Record (or update) a failed removal of `task`'s tree.

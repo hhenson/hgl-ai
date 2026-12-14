@@ -198,6 +198,24 @@ pub fn repo_key(repo: &str) -> String {
     repo.to_ascii_lowercase()
 }
 
+/// A bare repository name usable in a task directory and a dot-separated hub key.
+pub fn check_task_repo(repo: &str) -> Result<(), crate::ProtoError> {
+    if repo.is_empty()
+        || repo.len() > 100
+        || repo.starts_with('.')
+        || repo.ends_with('.')
+        || repo.contains("..")
+        || !repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(crate::ProtoError::Note(
+            "invalid repository name: use a bare repository name such as hgl-ai".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Stable `Nats-Msg-Id` for a dead-letter notice about `seq` on `seat` (hgl-ai#764).
 pub fn dead_letter_notice_id(seat: &crate::Seat, seq: u64) -> String {
     format!("dead-letter/{seat}/{seq}")

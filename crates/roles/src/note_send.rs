@@ -460,6 +460,7 @@ fn set_member<'a>(body: &str, set: &'a [TaskFile]) -> Option<&'a TaskFile> {
 /// `TurnContext` plus the bridge's bus, as the endpoint's handler.
 pub struct TurnHandler<'a, B: BusApi> {
     pub context: &'a TurnContext,
+    pub github: &'a hgl_ai_config::Github,
     pub assignments: Option<(&'a hgl_ai_config::Config, AssignmentPublisher)>,
     pub bus: &'a B,
     pub review: Option<(&'a dyn ReviewImporter, &'a TaskFile)>,
@@ -480,6 +481,20 @@ impl<B: BusApi> Handler for TurnHandler<'_, B> {
         draft: Draft,
     ) -> Pin<Box<dyn Future<Output = Result<Sent, String>> + Send + 'a>> {
         Box::pin(async move {
+            if draft.kind == Kind::Ready
+                && self.context.coord.is_none()
+                && self
+                    .context
+                    .task
+                    .as_ref()
+                    .map(|task| task.repo.as_str())
+                    .or(draft.repo.as_deref())
+                    .is_some_and(|repo| self.github.routes_notes(repo))
+            {
+                return Err(refusal(
+                    "typed Ready requires a valid github.coord_seat for review routing",
+                ));
+            }
             self.context
                 .publish(self.bus, draft, self.assignments)
                 .await
@@ -598,6 +613,65 @@ mod tests {
             handed_on: AtomicBool::default(),
             ready_sent: Mutex::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_coordinator_refuses_typed_ready_but_accepts_forge_text() {
+        let controller = seat("controller");
+        let mut github = hgl_ai_config::Github {
+            controller: controller.to_string(),
+            coord_seat: "bad seat".into(),
+            repos: vec!["demo".into()],
+            ..Default::default()
+        };
+        github.review_pools.insert(
+            "demo".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![seat("reviewer")],
+                ..Default::default()
+            },
+        );
+        assert!(github.routes_notes("demo"));
+        let ctx = TurnContext {
+            seat: seat("w1"),
+            task: None,
+            set: Vec::new(),
+            checkout: PathBuf::new(),
+            git: Git::default(),
+            owner: "owner".into(),
+            repo_owners: Default::default(),
+            family: "gpt".into(),
+            model: "test".into(),
+            runtime: "codex".into(),
+            controller: controller.clone(),
+            coord: Seat::new(&github.coord_seat).ok(),
+            triage: false,
+            land_check: None,
+            handed_on: AtomicBool::default(),
+            ready_sent: Mutex::default(),
+        };
+        let bus = FakeBus::default();
+        let handler = TurnHandler {
+            context: &ctx,
+            github: &github,
+            assignments: None,
+            bus: &bus,
+            review: None,
+        };
+        let mut draft = ready_draft();
+        draft.repo = Some("demo".into());
+        draft.issue = Some(7);
+        let head = draft.head.clone().unwrap();
+        let error = handler.send(draft.clone()).await.unwrap_err();
+        assert!(error.contains("github.coord_seat"));
+        assert!(bus.sent().is_empty());
+
+        draft.kind = Kind::Note;
+        draft.body = "Ready: demo#7".into();
+        let sent = handler.send(draft).await.unwrap();
+        assert_eq!(sent.note.recipient, controller);
+        assert_eq!(bus.sent(), [sent.note]);
+        assert!(ctx.has_confirmed_ready_for("demo", 7, &head, &controller));
     }
 
     /// hgl-ai#1864: what counts as handing a task on.

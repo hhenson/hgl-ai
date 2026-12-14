@@ -1,6 +1,43 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
+async fn invalid_repository_cleanups_are_reported_once_and_forgotten() {
+    let h = harness();
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        r#"[
+            {"repo":"owner/demo","issue":7,"review":false,"end":12,"error":"invalid repo","tries":8},
+            {"repo":"owner/demo","issue":7,"review":true,"end":12,"error":"invalid repo","tries":8}
+        ]"#,
+    )
+    .unwrap();
+
+    let (tx, bridge) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("owner/demo#7").is_empty())
+        .await;
+    assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+    stop(tx, bridge).await;
+
+    h.bus.ended_down(true, true);
+    let mut close = note(Kind::Closed, "w1", 7, "closed");
+    close.repo = Some("owner/demo".into());
+    let (tx, bridge) = h.start(&["w1"]);
+    h.bus.redeliver("w1", 12, close.clone());
+    assert_eq!(h.bus.wait_settled(12).await, [Ev::Ack]);
+    close.issue = 8;
+    let seq = h.bus.push("w1", close);
+    assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+    assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
+    assert_eq!(h.bus.sent_containing("owner/demo#8").len(), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+    stop(tx, bridge).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_note_sent_before_its_task_ended_is_acked_without_a_turn() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));

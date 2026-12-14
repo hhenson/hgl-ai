@@ -785,14 +785,16 @@ impl Bus {
             ));
         }
         if reply.subject == note.recipient.build_recovery_subject() {
-            if note.sender != *self.coord_seat()
-                || note.sender.is_reserved()
-                || is_build_address(&note.sender)
+            let Some(coord) = self.coord_seat() else {
+                return Ok(ReceiptCheck::Invalid(
+                    "build-recovery notes require a valid github.coord_seat".into(),
+                ));
+            };
+            if note.sender != *coord || note.sender.is_reserved() || is_build_address(&note.sender)
             {
                 return Ok(ReceiptCheck::Invalid(format!(
                     "build-recovery sender {} is not coordinator {}",
-                    note.sender,
-                    self.coord_seat()
+                    note.sender, coord
                 )));
             }
             let recovery: BuildRecovery = match serde_json::from_str(note.body.trim()) {
@@ -812,7 +814,7 @@ impl Bus {
                     return Ok(validate_build_recovery_expired(
                         reply,
                         effective_msg_id,
-                        self.coord_seat(),
+                        coord,
                         expected_id,
                         movement.as_ref(),
                     ));
@@ -833,7 +835,7 @@ impl Bus {
                     return Ok(validate_build_recovery_completion_ref(
                         reply,
                         effective_msg_id,
-                        self.coord_seat(),
+                        coord,
                         expected_id,
                         movement.as_ref(),
                         run_at_rev.as_ref().map(|e| e.value.as_slice()),

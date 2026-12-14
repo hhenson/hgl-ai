@@ -683,8 +683,8 @@ impl Bus {
         self.note_sender.as_ref()
     }
 
-    /// The configured coordinator seat accepted on `hgl.notes.build-recovery.*`.
-    pub fn coord_seat(&self) -> &Seat {
+    /// The coordinator accepted on `hgl.notes.build-recovery.*`, if configured with valid syntax.
+    pub fn coord_seat(&self) -> Option<&Seat> {
         self.intake.coord()
     }
 
@@ -1357,7 +1357,11 @@ fn encode_note(note: &Note) -> Result<Vec<u8>> {
 ///   and a valid `BuildRecovery` envelope (hgl-ai#1383).
 /// - Ordinary `hgl.notes.<recipient>` rejects `owner` and `screen` and retains prior
 ///   compatibility behavior for other senders until B2c.5.
-fn parse_note(subject: &str, payload: &[u8], coord: &Seat) -> std::result::Result<Note, String> {
+fn parse_note(
+    subject: &str,
+    payload: &[u8],
+    coord: Option<&Seat>,
+) -> std::result::Result<Note, String> {
     parse_delivery_note(subject, payload, false, coord)
 }
 
@@ -1365,7 +1369,7 @@ fn parse_delivery_note(
     subject: &str,
     payload: &[u8],
     allow_unknown: bool,
-    coord: &Seat,
+    coord: Option<&Seat>,
 ) -> std::result::Result<Note, String> {
     if payload.len() > MAX_NOTE_BYTES {
         return Err(format!(
@@ -1422,6 +1426,7 @@ fn parse_delivery_note(
                 note.recipient
             ));
         }
+        let coord = coord.ok_or("build-recovery notes require a valid github.coord_seat")?;
         if note.sender != *coord
             || note.sender.is_reserved()
             || hgl_ai_proto::build::is_build_address(&note.sender)
@@ -1749,29 +1754,36 @@ mod tests {
         let got = parse_note(
             "hgl.notes.claude",
             &serde_json::to_vec(&n).unwrap(),
-            &coord(),
+            Some(&coord()),
         )
         .unwrap();
         assert_eq!(got, n);
         let b = note("all");
-        assert!(parse_note("hgl.notes.all", &serde_json::to_vec(&b).unwrap(), &coord()).is_ok());
+        assert!(
+            parse_note(
+                "hgl.notes.all",
+                &serde_json::to_vec(&b).unwrap(),
+                Some(&coord())
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn parse_rejects_malformed_payloads() {
         assert!(
-            parse_note("hgl.notes.claude", b"not json", &coord())
+            parse_note("hgl.notes.claude", b"not json", Some(&coord()))
                 .unwrap_err()
                 .starts_with("not a note")
         );
-        assert!(parse_note("hgl.notes.claude", br#"{"v":1}"#, &coord()).is_err());
+        assert!(parse_note("hgl.notes.claude", br#"{"v":1}"#, Some(&coord())).is_err());
         let mut n = note("claude");
         n.body = " \n".into();
         assert!(
             parse_note(
                 "hgl.notes.claude",
                 &serde_json::to_vec(&n).unwrap(),
-                &coord()
+                Some(&coord())
             )
             .unwrap_err()
             .contains("empty body")
@@ -1782,21 +1794,25 @@ mod tests {
             parse_note(
                 "hgl.notes.claude",
                 &serde_json::to_vec(&r).unwrap(),
-                &coord()
+                Some(&coord())
             )
             .unwrap_err()
             .contains("head")
         );
         let n = note("claude");
-        let err =
-            parse_note("hgl.notes.w2", &serde_json::to_vec(&n).unwrap(), &coord()).unwrap_err();
+        let err = parse_note(
+            "hgl.notes.w2",
+            &serde_json::to_vec(&n).unwrap(),
+            Some(&coord()),
+        )
+        .unwrap_err();
         assert!(err.contains("does not match"), "{err}");
         let mut big = note("claude");
         big.body = "x".repeat(MAX_NOTE_BYTES);
         let err = parse_note(
             "hgl.notes.claude",
             &serde_json::to_vec(&big).unwrap(),
-            &coord(),
+            Some(&coord()),
         )
         .unwrap_err();
         assert!(err.contains("byte limit"), "{err}");
@@ -1809,17 +1825,17 @@ mod tests {
         n.kind = Kind::Answer;
         let bytes = serde_json::to_vec(&n).unwrap();
         assert_eq!(
-            parse_note("hgl.notes.owner.claude", &bytes, &coord())
+            parse_note("hgl.notes.owner.claude", &bytes, Some(&coord()))
                 .unwrap()
                 .sender,
             Seat::owner()
         );
-        let err = parse_note("hgl.notes.claude", &bytes, &coord()).unwrap_err();
+        let err = parse_note("hgl.notes.claude", &bytes, Some(&coord())).unwrap_err();
         assert!(err.contains("only from the console"), "{err}");
         let agent = serde_json::to_vec(&note("claude")).unwrap();
-        let err = parse_note("hgl.notes.owner.claude", &agent, &coord()).unwrap_err();
+        let err = parse_note("hgl.notes.owner.claude", &agent, Some(&coord())).unwrap_err();
         assert!(err.contains("only from the console"), "{err}");
-        let err = parse_note("hgl.notes.owner.w2", &bytes, &coord()).unwrap_err();
+        let err = parse_note("hgl.notes.owner.w2", &bytes, Some(&coord())).unwrap_err();
         assert!(err.contains("only from the console"), "{err}");
     }
 

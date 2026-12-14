@@ -262,6 +262,11 @@ impl<B: BusApi> Bridge<B> {
         // Every note passes here before it can start a turn.
         let mut known_end = None;
         if let Some(task) = d.note().task() {
+            if d.note().kind.ends_task() && hgl_ai_proto::check_task_repo(&task.repo).is_err() {
+                self.report_invalid_cleanup(seat.name(), &task, seq).await;
+                self.ack_direct(seat, st, &d).await;
+                return;
+            }
             match self.known_end(seat, &task, seq).await {
                 Ok(Some(end)) if seq < end => {
                     // Sent before its task ended, delivered after (hgl-ai#2): moot.
@@ -1007,9 +1012,15 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Try again the removals the seat owes (a failed removal on `landed` or `closed`): each
-    /// whose tree no turn uses now. Reported when it works.
+    /// whose tree no turn uses now. Reported when it works or is invalid.
     pub(super) async fn retry_cleanup(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
-        let owed = lock(&seat.cleanup).list();
+        let (discarded, owed) = {
+            let mut cleanup = lock(&seat.cleanup);
+            (cleanup.discard_invalid(), cleanup.list())
+        };
+        for (task, end) in discarded {
+            self.report_invalid_cleanup(seat.name(), &task, end).await;
+        }
         for o in owed {
             let task = o.task();
             let target = Target::Tree {
@@ -1147,6 +1158,17 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
+    async fn report_invalid_cleanup(&self, seat: &Seat, task: &TaskKey, end: u64) {
+        let repo = hgl_ai_proto::redact::single_line(&task.repo, 100);
+        let body = format!(
+            "[bridge] {}/{seat}: Cleanup: {repo}#{} (seq {end}) dropped because the repository name is invalid.",
+            self.cfg.host, task.issue
+        );
+        let id = format!("invalid-cleanup/{seat}/{end}");
+        self.tell_with_id(seat, Kind::Done, None, body, Some(&id))
+            .await;
+    }
+
     /// `runtime family/model`.
     pub(super) fn describe(&self, b: &Binding) -> String {
         match self.cfg.resolve(b) {
@@ -1189,6 +1211,17 @@ impl<B: BusApi> Bridge<B> {
         task: Option<&TaskKey>,
         body: String,
     ) -> bool {
+        self.tell_with_id(from, kind, task, body, None).await
+    }
+
+    async fn tell_with_id(
+        &self,
+        from: &Seat,
+        kind: Kind,
+        task: Option<&TaskKey>,
+        body: String,
+        id: Option<&str>,
+    ) -> bool {
         let to = match self.cfg.controller() {
             Ok(s) => s,
             Err(e) => {
@@ -1201,7 +1234,11 @@ impl<B: BusApi> Bridge<B> {
             n.repo = Some(t.repo.clone());
             n.issue = t.issue;
         }
-        match self.bus.send(&n).await {
+        let sent = match id {
+            Some(id) => self.bus.send_with_id(&n, id).await,
+            None => self.bus.send(&n).await,
+        };
+        match sent {
             Ok(()) => {
                 if let Some(event) = hgl_ai_proto::Event::for_note(&n) {
                     self.bus.publish_event_best_effort(event).await;

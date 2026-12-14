@@ -113,6 +113,39 @@ async fn connect_with_config_reads_the_token_file(layout: Layout) {
     ));
 }
 
+async fn invalid_coordinator_keeps_ordinary_intake_connected(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    let sender = hub.ready().await;
+    let token_file = hub.dir().join("hub.token");
+    std::fs::write(&token_file, &hub.credentials[&HubRole::Seat]).unwrap();
+    let mut cfg = hgl_ai_config::Config::new("worker");
+    cfg.hub.url.clone_from(&hub.url);
+    cfg.hub.token_file = token_file.display().to_string();
+    cfg.github.coord_seat = "bad seat".into();
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.review_pools.insert(
+        "demo".into(),
+        hgl_ai_config::ReviewPool {
+            seats: vec![seat("reviewer")],
+            ..Default::default()
+        },
+    );
+    assert!(cfg.github.routes_notes("demo"));
+    let bus = Bus::connect(&cfg).await.unwrap();
+    assert!(bus.coord_seat().is_none());
+    let controller = cfg.controller().unwrap();
+    let mut inbox = bus.inbox(&controller).await.unwrap();
+    let mut ready = note("worker", controller.as_str(), "Ready: demo#1");
+    ready.repo = Some("demo".into());
+    ready.issue = 1;
+    let seq = sender.send(&ready).await.unwrap().seq;
+    let delivery = inbox.fetch(1, Duration::MAX).await.unwrap().pop().unwrap();
+    assert_eq!((delivery.seq, &delivery.note), (seq, &ready));
+    delivery.ack().await.unwrap();
+}
+
 async fn refused_or_absent_hub_is_unreachable(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -156,6 +189,7 @@ async fn unprovisioned_hub_says_to_run_init(layout: Layout) {
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     provision_is_idempotent_and_corrects_settings,
     connect_with_config_reads_the_token_file,
+    invalid_coordinator_keeps_ordinary_intake_connected,
     refused_or_absent_hub_is_unreachable,
     unprovisioned_hub_says_to_run_init,
 } }

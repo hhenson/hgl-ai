@@ -822,7 +822,7 @@ impl GhTitle {
         };
         GhTitle {
             gh,
-            settings: Settings::from_config(cfg).map_err(|e| e.to_string()),
+            settings: Settings::for_task_reads(cfg).map_err(|e| e.to_string()),
             rt: tokio::runtime::Handle::current(),
         }
     }
@@ -990,6 +990,25 @@ mod tests {
         std::fs::write(&journal, "switch b\n").unwrap();
         assert!(retired_launchd_slot(Slot::A, &journal));
         assert!(!retired_launchd_slot(Slot::B, &journal));
+    }
+
+    #[tokio::test]
+    async fn bridge_task_reads_load_with_invalid_coordinator_syntax() {
+        let mut cfg = Config::new("worker");
+        cfg.github.coord_seat = "bad seat".into();
+        cfg.github.repos = vec!["demo".into()];
+        cfg.github.review_pools.insert(
+            "demo".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![Seat::new("reviewer").unwrap()],
+                ..Default::default()
+            },
+        );
+        assert!(cfg.github.routes_notes("demo"));
+        assert!(Settings::from_config(&cfg).is_err());
+        let reads = GhTitle::new(&cfg).settings.unwrap();
+        assert!(reads.review_pools.is_empty());
+        assert_eq!(reads.owner_for("demo"), cfg.github.owner);
     }
 
     #[tokio::test(start_paused = true)]
