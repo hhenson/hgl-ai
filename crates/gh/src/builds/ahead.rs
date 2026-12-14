@@ -266,7 +266,12 @@ pub struct Queue {
 /// Only the coordinator has inspected both the original and live bases.
 struct Refill<'a> {
     active: &'a active::Active,
-    missing: BTreeMap<(u64, Platform), Position>,
+    missing: BTreeMap<(u64, Platform), RefillJob>,
+}
+
+struct RefillJob {
+    position: Position,
+    avoid: Option<String>,
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
@@ -353,7 +358,7 @@ impl Queue {
                 if let Some(platform) = verdict_platform(name) {
                     let position = refill
                         .and_then(|r| r.missing.get(&(pos.pr, platform)))
-                        .unwrap_or(pos);
+                        .map_or(pos, |job| &job.position);
                     let want = position.want(repo, name, recipe);
                     let mut pair = want.pair(platform);
                     if let Some((original, id)) =
@@ -422,12 +427,12 @@ impl Queue {
                         .push((name.clone(), super::VerdictState::Building(id.clone())));
                     continue;
                 }
-                let position = match refill {
+                let (position, avoid) = match refill {
                     Some(r) => match platform.and_then(|p| r.missing.get(&(pos.pr, p))) {
-                        Some(position) => position,
+                        Some(job) => (&job.position, job.avoid.as_deref()),
                         None => continue,
                     },
-                    None => &*pos,
+                    None => (&*pos, None),
                 };
                 let mut scoped = builds.ahead(&position.parts);
                 // An explicit --ahead without a coordinator can still queue.
@@ -437,7 +442,7 @@ impl Queue {
                 let trees = position.trees();
                 let state = Box::pin(super::try_verdict_for(
                     bus,
-                    Requests::Ahead(&scoped, lock),
+                    Requests::Ahead(&scoped, lock, avoid),
                     Some(&trees),
                     &position.want(repo, name, recipe),
                 ))

@@ -1069,6 +1069,64 @@ async fn refill_expired_projection_on_real_main_despite_the_old_intent() {
 }
 
 #[tokio::test]
+async fn refill_cache_miss_after_landing_uses_a_different_builder_on_real_main() {
+    let mut t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let follower = &t.jobs().await[1];
+    assert!(!follower.train_base.is_empty());
+    t.main = t.land(&t.main, &t.r.head);
+    t.reconcile(&mut coord, true).await.unwrap();
+
+    let cache_miss = async |job: &BuildJob| {
+        let mut run = t.run(job).await;
+        run.status = BuildStatus::NotRun;
+        run.reason = Some(runs::CARGO_CACHE_MISS.into());
+        runs::verdict_put(bus, job, &run, None).await.unwrap();
+        runs::run_put(bus, &run).await.unwrap();
+    };
+    cache_miss(follower).await;
+    // The original builder is free and would win on change affinity.
+    let mut first = Rig::idle_builder(&t.r).await;
+    first
+        .change_slots
+        .push(hgl_ai_proto::build::ChangeSlot::of("demo", 8, &t.b));
+    bus.builder_put(&first).await.unwrap();
+    t.reconcile(&mut coord, true).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 2);
+
+    let mut spare = first;
+    spare.change_slots.clear();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox("spare").unwrap();
+    spare.projected_bases = false;
+    bus.builder_put(&spare).await.unwrap();
+    t.reconcile(&mut Coordinator::default(), true)
+        .await
+        .unwrap();
+    assert_eq!(t.jobs().await.len(), 2);
+    let (notes, _) = bus.read_page(&[spare.inbox], 1, 10).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    let retry: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
+    assert_eq!(retry.issue, 8);
+    assert_eq!(retry.base.as_ref(), Some(&t.main));
+    assert!(retry.train_base.is_empty());
+
+    // A subsequent cache miss on main excludes the most recent builder.
+    cache_miss(&retry).await;
+    bus.builder_del(&spare.label).await.unwrap();
+    t.reconcile(&mut coord, true).await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].issue, 8);
+    assert_eq!(jobs[2].base.as_ref(), Some(&t.main));
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn refill_sdk_refusal_after_landing_keeps_the_projected_retry_budget() {
     use hgl_ai_proto::build::{StepStatus, StepSummary};
 

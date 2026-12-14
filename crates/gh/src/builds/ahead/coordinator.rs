@@ -454,8 +454,10 @@ impl Replacement<'_> {
                     .await?
                     .iter()
                     .any(|b| {
-                        refill.missing.iter().any(|((_, platform), p)| {
-                            *platform == b.platform && (p.parts.is_empty() || b.projected_bases)
+                        refill.missing.iter().any(|((_, platform), job)| {
+                            *platform == b.platform
+                                && job.avoid.as_ref() != Some(&b.label)
+                                && (job.position.parts.is_empty() || b.projected_bases)
                         })
                     });
             next.active = next.targets.len() >= 2
@@ -540,6 +542,7 @@ impl Replacement<'_> {
             let mut found = tree_verdicts(self.bus, &want, true).await?;
             let mut missing = true;
             let mut retry = RetryBase::Original;
+            let mut live_unasked = false;
             for base in std::iter::once(want.main).chain(live_base.filter(|b| *b != want.main)) {
                 let pair = Want { main: base, ..want };
                 let (exact, base_retry) = Box::pin(try_verdict_for(
@@ -553,6 +556,8 @@ impl Replacement<'_> {
                 missing &= matches!(exact, VerdictState::Missing(_));
                 if base == want.main {
                     retry = base_retry;
+                } else {
+                    live_unasked = matches!(base_retry, RetryBase::Unasked);
                 }
                 if let VerdictState::Fail(raw) = exact
                     && let Some(v) = VerdictValue::parse(&raw)
@@ -565,8 +570,22 @@ impl Replacement<'_> {
                 && refill.active.matching(&want, platform, &pos.tree).is_none()
                 && reuse(&found, &pos.tree).is_none()
             {
-                let position = live.filter(|_| retry == RetryBase::Live).unwrap_or(pos);
-                refill.missing.insert((pos.pr, platform), position.clone());
+                let (position, avoid) = match (live, retry) {
+                    // Once the live pair has an attempt, its own result
+                    // determines which builder to exclude.
+                    (Some(live), RetryBase::CacheMiss(builder)) => {
+                        (live, live_unasked.then_some(builder))
+                    }
+                    (Some(live), RetryBase::Unasked | RetryBase::Live) => (live, None),
+                    _ => (pos, None),
+                };
+                refill.missing.insert(
+                    (pos.pr, platform),
+                    RefillJob {
+                        position: position.clone(),
+                        avoid,
+                    },
+                );
             }
             for (raw, v) in found {
                 if v.word == VerdictWord::Fail

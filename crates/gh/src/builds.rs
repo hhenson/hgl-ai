@@ -140,7 +140,8 @@ pub(crate) async fn requested_bases_on_hold(
 pub(crate) enum Requests<'a> {
     Landing(Option<&'a GateBuilds>),
     Train(Option<(&'a GateBuilds, &'a LandLock)>),
-    Ahead(&'a GateBuilds, &'a LandLock),
+    /// A refill on live main can inherit a projected cache miss's builder exclusion.
+    Ahead(&'a GateBuilds, &'a LandLock, Option<&'a str>),
     /// Main-only request outside the active queue. Never take over an ahead job.
     Manual(&'a GateBuilds, &'a LandLock, &'a str),
     /// Read-only ahead poll. An unfinished dispatch needs the writer back.
@@ -907,11 +908,12 @@ async fn verdict_for(
         }))
 }
 
-/// Whether a missing build can start afresh on an equivalent landing tree.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Where a missing build can retry on an equivalent landing tree.
 enum RetryBase {
     Original,
+    Unasked,
     Live,
+    CacheMiss(String),
 }
 
 /// None means another queue held the platform lease. A refill must defer
@@ -943,7 +945,7 @@ async fn try_verdict_for(
         let pair = w.pair(platform);
         // Trains and clean queues can compete for the same last slot
         // before the next heartbeat, even under separate repository leases.
-        let capacity = if let Requests::Train(Some((builds, _))) | Requests::Ahead(builds, _) =
+        let capacity = if let Requests::Train(Some((builds, _))) | Requests::Ahead(builds, ..) =
             requests
             && builds.spare_only
         {
@@ -1150,7 +1152,7 @@ async fn resolve(
     let (builds, lock) = match requests {
         Requests::Landing(builds) => (builds, None),
         Requests::Train(Some((builds, lock)))
-        | Requests::Ahead(builds, lock)
+        | Requests::Ahead(builds, lock, _)
         | Requests::Manual(builds, lock, _) => (Some(builds), Some(lock)),
         Requests::Train(None) | Requests::InspectAhead => (None, None),
     };
@@ -1226,9 +1228,13 @@ async fn resolve(
     let memory = builds.and_then(|b| b.asked(w));
     let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
     let now = utc_now_stamp();
-    let mut avoid = None;
+    let unasked = dispatch.is_none() && value.is_none();
+    let mut avoid = match requests {
+        Requests::Ahead(_, _, avoid) if unasked => avoid,
+        _ => None,
+    };
     let mut lost = None;
-    let mut fresh = dispatch.is_none() && value.is_none();
+    let mut fresh = false;
     let mut attempts = a.map_or(0, |a| a.asks);
     let mut sdk_retried = a.is_some_and(|a| a.sdk_retried);
     // The keys of the steps a build that lacked an SDK selected, for its one retry.
@@ -1293,7 +1299,14 @@ async fn resolve(
                 _ if !sdk_missing.is_empty() => {
                     return Ok(VerdictState::NotRun(reason));
                 }
-                store::CARGO_CACHE_MISS => avoid = Some(label),
+                store::CARGO_CACHE_MISS => {
+                    avoid = Some(label);
+                    // A plain cache miss only needs a different builder.
+                    // A spent SDK retry still needs its original pair.
+                    if !sdk_retried && matches!(requests, Requests::InspectAhead) {
+                        *retry = RetryBase::CacheMiss(label.to_owned());
+                    }
+                }
                 reason if reason == store::ABANDONED || store::cancelled(reason) => fresh = true,
                 _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
@@ -1508,9 +1521,10 @@ async fn resolve(
         )));
     }
     let Some(builds) = builds else {
-        // Only an absent/expired intent or an ordinary loss can change
-        // pairs. Recovery and constrained retries need the original history.
-        if fresh && !sdk_retried {
+        // An absent/expired intent or an ordinary loss can start afresh.
+        if unasked {
+            *retry = RetryBase::Unasked;
+        } else if fresh && !sdk_retried {
             *retry = RetryBase::Live;
         }
         return Ok(VerdictState::Missing(lost));
