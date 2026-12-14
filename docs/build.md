@@ -297,6 +297,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   open writer cannot change them. If cloning fails it skips publication.
   Only active-recipe builds qualify. A worktree or `--recipe-rev` run,
   including a review import, cannot contribute a candidate.
+  A cache the supervisor does not take stays in the job for ordinary slot cleanup.
 
   Before steps start, the supervisor fetches forge `main` through the lane's
   checkout transport. A matching tree on its first-parent history advances

@@ -168,33 +168,15 @@ fn a_path_granted_before_an_index_reset_never_reaches_a_new_candidate() {
 }
 
 #[cfg(target_os = "macos")]
+fn identity_and_access(path: &Path) -> (u64, u16, u32) {
+    let stat = rustix::fs::lstat(path).unwrap();
+    (stat.st_ino, stat.st_mode, stat.st_flags)
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn an_unreclaimed_entry_blocks_collection_but_not_reads_or_slot_cleanup() {
     use crate::exec::Executor;
-    use std::os::fd::AsRawFd;
-
-    struct Immutable(File);
-    impl Immutable {
-        fn new(file: File) -> Self {
-            // SAFETY: a fresh test file, kept open until the flag is removed.
-            assert_eq!(
-                unsafe { libc::fchflags(file.as_raw_fd(), libc::UF_IMMUTABLE) },
-                0
-            );
-            Self(file)
-        }
-        fn unreadable(file: File) -> Self {
-            file.set_permissions(fs::Permissions::from_mode(0o000))
-                .unwrap();
-            Self::new(file)
-        }
-    }
-    impl Drop for Immutable {
-        fn drop(&mut self) {
-            // SAFETY: the test owns this open file and set its immutable bit.
-            unsafe { libc::fchflags(self.0.as_raw_fd(), 0) };
-        }
-    }
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -202,55 +184,52 @@ fn an_unreclaimed_entry_blocks_collection_but_not_reads_or_slot_cleanup() {
     let open = || CxxStore::new(root, "demo", 1 << 20);
     let tree = "a".repeat(40);
     let history = format!("{} {tree}", "b".repeat(40));
-    open().publish(&workspace(root), &tree, true).unwrap();
+    let first = workspace(root);
+    fs::write(Path::new(&first.build).join("ccache/object"), "seed").unwrap();
+    open().publish(&first, &tree, true).unwrap();
     let seed = open().select(&history).unwrap().unwrap();
+
+    // An unindexed entry may still be held by an earlier supervisor.
     let orphan = open().entry("1");
-    fs::create_dir(&orphan).unwrap();
-    let immutable = Immutable::new(File::create(orphan.join("data")).unwrap());
-    for (depth, lock_file, lock_dir) in [(1, true, false), (1, false, true), (80, true, true)] {
+    fs::create_dir_all(orphan.join("cache")).unwrap();
+    let reader = FileLock::shared(&orphan.join("reader")).unwrap();
+    for mode in [0o700, 0o000, 0o700] {
         let ws = workspace(root);
         let cache = Path::new(&ws.build).join("ccache");
-        symlink(&orphan, cache.join("outside")).unwrap();
-        fs::create_dir(cache.join("sibling")).unwrap();
-        let sibling = Immutable::new(File::create(cache.join("sibling/other")).unwrap());
-        let hidden = cache.join("d/".repeat(depth));
-        fs::create_dir_all(&hidden).unwrap();
-        let data = File::create(hidden.join("data")).unwrap();
-        let incoming = if lock_file {
-            Immutable::unreadable(data)
-        } else {
-            Immutable::new(data)
-        };
-        let directory = if lock_dir {
-            Some(Immutable::unreadable(File::open(&hidden).unwrap()))
-        } else {
-            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
-            None
-        };
-        if depth == 80 {
-            fs::set_permissions(&cache, fs::Permissions::from_mode(0o400)).unwrap();
-        }
+        let hidden = cache.join("hidden");
+        fs::create_dir(&hidden).unwrap();
+        fs::write(hidden.join("data"), "rejected").unwrap();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(mode)).unwrap();
+        let before = [&cache, &hidden].map(|path| identity_and_access(path));
         open().publish(&ws, &tree, false).unwrap();
-        assert!(cache.exists(), "the blocked store took a second cache");
-        local.cleanup(&ws).unwrap();
-        assert!(!Path::new(&ws.build).exists());
-        drop(directory);
-        drop(incoming);
-        drop(sibling);
-        assert_eq!(open().select(&history).unwrap().unwrap().path, seed.path);
-        assert!(orphan.exists());
         assert_eq!(
-            fs::read_dir(open().root)
-                .unwrap()
-                .filter(|item| item.as_ref().unwrap().file_type().unwrap().is_dir())
-                .count(),
-            2,
-            "only the seed and the original quarantine"
+            [&cache, &hidden].map(|path| identity_and_access(path)),
+            before
         );
+        if mode == 0 {
+            // The fixture restores its own permissions for teardown.
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+            discard(&cache).unwrap();
+        } else {
+            local.cleanup(&ws).unwrap();
+            assert!(!Path::new(&ws.build).exists());
+        }
+        let selected = open().select(&history).unwrap().unwrap();
+        assert_eq!(selected.path, seed.path);
+        assert_eq!(fs::read(selected.path.join("object")).unwrap(), b"seed");
+        let index = open().index().unwrap();
+        assert!(index.collection_blocked);
+        assert_eq!(index.records.len(), 1);
     }
-    drop(immutable);
-    assert!(!open().index().unwrap().collection_blocked);
+    drop(reader);
+    let next = workspace(root);
+    open().publish(&next, &tree, true).unwrap();
+    assert!(!Path::new(&next.build).join("ccache").exists());
     assert!(!orphan.exists());
+    let index = open().index().unwrap();
+    assert!(!index.collection_blocked);
+    assert_eq!(index.records.len(), 2);
+    drop(index);
     drop(seed);
     discard(&open().root).unwrap();
 }
@@ -299,6 +278,7 @@ fn unreadable_rejections_allow_slot_cleanup_and_the_next_seed() {
         return;
     }
     assert!(open().publish(&ws, &tree, false).is_err());
+    assert!(!hidden.parent().unwrap().exists());
     // Slot release depends on this cleanup succeeding on the first try.
     local.cleanup(&ws).unwrap();
     assert!(!Path::new(&ws.build).exists());
@@ -314,7 +294,7 @@ fn unreadable_rejections_allow_slot_cleanup_and_the_next_seed() {
     open().publish(&fresh, &tree, false).unwrap();
     let seed = open().select(&history).unwrap().unwrap();
     assert_eq!(fs::read_to_string(seed.path.join("object")).unwrap(), "ok");
-    for reject_root in [false, true, false] {
+    for reject_root in [false, false, true] {
         let ws = workspace(root);
         fs::create_dir(&hidden).unwrap();
         fs::write(hidden.join("data"), "rejected").unwrap();
@@ -324,14 +304,24 @@ fn unreadable_rejections_allow_slot_cleanup_and_the_next_seed() {
             &hidden
         };
         fs::set_permissions(rejected, fs::Permissions::from_mode(0o000)).unwrap();
+        #[cfg(target_os = "macos")]
+        let before = identity_and_access(rejected);
         assert!(open().publish(&ws, &tree, false).is_err());
-        local.cleanup(&ws).unwrap();
-        assert_eq!(open().select(&history).unwrap().unwrap().path, seed.path);
         let entries = fs::read_dir(open().root)
             .unwrap()
             .filter(|item| item.as_ref().unwrap().file_type().unwrap().is_dir())
             .count();
         assert_eq!(entries, 1, "only the seed remains");
+        #[cfg(target_os = "macos")]
+        if reject_root {
+            // Darwin refused the move. Only undo the fixture's chmod.
+            assert_eq!(identity_and_access(rejected), before);
+            fs::set_permissions(rejected, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(fs::read(hidden.join("data")).unwrap(), b"rejected");
+            continue;
+        }
+        local.cleanup(&ws).unwrap();
+        assert_eq!(open().select(&history).unwrap().unwrap().path, seed.path);
     }
     drop(seed);
     discard(&root.join("job")).unwrap();

@@ -320,9 +320,6 @@ impl CxxStore {
         let build = artifact_directory(ws, Path::new(&ws.build))?;
         let mut index = self.index()?;
         if index.collection_blocked {
-            drop(index);
-            #[cfg(target_os = "macos")]
-            macos::prepare_slot_cleanup(&build)?;
             return Ok(());
         }
         // A surviving macOS descendant can retain a pathname grant after
@@ -336,15 +333,7 @@ impl CxxStore {
             // cleanup alone cannot rule out a retained writable descriptor.
             let snapshot = cfg!(target_os = "macos") && !tracked_profiles;
             let source = if snapshot { "input" } else { "cache" };
-            if let Err(error) = renameat(&build, "ccache", &dir, source) {
-                // Darwin also needs write access to move a directory to
-                // another parent. A refused input still needs slot cleanup.
-                #[cfg(target_os = "macos")]
-                if error == rustix::io::Errno::ACCESS {
-                    macos::prepare_cleanup(&build, c"ccache")?;
-                }
-                return Err(error.into());
-            }
+            renameat(&build, "ccache", &dir, source)?;
             let cache = openat(
                 &dir,
                 source,
