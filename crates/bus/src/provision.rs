@@ -174,7 +174,27 @@ impl Bus {
             })
             .await
             .map_err(|e| nats(&format!("provisioning stream {STREAM_TURNS}"), e))?;
+        self.js
+            .create_or_update_stream(stream::Config {
+                name: hgl_ai_proto::host::ORDERS.into(),
+                subjects: [false, true]
+                    .map(|restart| hgl_ai_proto::host::subject("*", restart))
+                    .into(),
+                storage: stream::StorageType::File,
+                max_age: NOTES_MAX_AGE,
+                max_message_size: 16 * 1024,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats("provisioning host orders", e))?;
         let buckets = [
+            (
+                hgl_ai_proto::host::BUCKET,
+                "hgl-ai host management",
+                stream::StorageType::File,
+                1,
+                Duration::ZERO,
+            ),
             (
                 KV_STATE,
                 "hgl-ai shared state",
@@ -329,6 +349,29 @@ impl Bus {
         }
         self.provision_timer(&mut created).await?;
         self.provision_canary().await?;
+        Ok(())
+    }
+
+    /// Only the hub administrator creates or updates these filtered durables.
+    pub async fn provision_host(&self, label: &str) -> Result<()> {
+        use hgl_ai_proto::host::{ORDERS, consumer, subject};
+        let stream = self
+            .js
+            .get_stream(ORDERS)
+            .await
+            .map_err(|e| nats("opening host orders", e))?;
+        stream
+            .create_consumer(pull::Config {
+                durable_name: Some(consumer(label)),
+                // Verification and activation can outlast JetStream's default.
+                ack_wait: INBOX_ACK_WAIT,
+                filter_subjects: [false, true].map(|restart| subject(label, restart)).into(),
+                ack_policy: AckPolicy::Explicit,
+                max_ack_pending: 1,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats("provisioning host order consumer", e))?;
         Ok(())
     }
 

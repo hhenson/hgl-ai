@@ -150,6 +150,7 @@ pub struct Review {
     pub family: Family,
     pub head: String,
     pub clean: bool,
+    pub waiver_reason: Option<String>,
     pub review_base: Option<String>,
 }
 
@@ -303,6 +304,7 @@ pub fn evidence(
                         != Some(false) =>
                 {
                     entry.reviews.push(Review {
+                        waiver_reason: crate::gate::waiver::reason(&r).map(str::to_owned),
                         seq: crate::state::review_sequence(seq, msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
                         family: r.family,
@@ -1183,7 +1185,28 @@ fn decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
         Vec::new()
     };
     let signed = signers.last().copied();
-    let (receipt, clean) = receipt_line(f, &head, &signers);
+    let (mut receipt, clean) = receipt_line(f, &head, &signers);
+    // Report the latest GPT recommendation for manual review only. A later
+    // finding or a clean receipt without a reason supersedes an earlier one.
+    if receipt.status == Status::Missing
+        && let Some(review) = f
+            .evidence
+            .reviews
+            .iter()
+            .filter(|r| r.head == head && r.family == Family::Gpt)
+            .max_by_key(|r| r.seq)
+        && review.clean
+        && let Some(reason) = &review.waiver_reason
+    {
+        receipt = Line::new(
+            2,
+            Status::Missing,
+            format!(
+                "GPT waiver from {} not counted ({reason}). {}",
+                review.reviewer, receipt.record
+            ),
+        );
+    }
     (
         vec![
             first,

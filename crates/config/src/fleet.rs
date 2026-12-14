@@ -20,6 +20,9 @@ pub const MAX_ROWS: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Fleet {
+    /// Additional watched repositories to build on the nightly tick.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub nightly_repos: BTreeSet<String>,
     /// Most tasks and pull requests needing work per repository; a repository not listed has no cap.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub open_prs: BTreeMap<String, u32>,
@@ -54,6 +57,7 @@ pub struct Fleet {
 impl Default for Fleet {
     fn default() -> Self {
         Self {
+            nightly_repos: BTreeSet::new(),
             open_prs: BTreeMap::new(),
             idle_intake_minutes: std::num::NonZeroU32::new(30).unwrap(),
             intake_seats: BTreeMap::new(),
@@ -165,6 +169,13 @@ impl Fleet {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        for repo in &self.nightly_repos {
+            hgl_ai_proto::build::check_repo(repo)
+                .map_err(|e| format!("fleet.nightly_repos: {e}"))?;
+            if repo.contains("..") || repo.ends_with('.') || repo != &repo.to_ascii_lowercase() {
+                return Err("fleet.nightly_repos needs lowercase repository names with no empty key components".into());
+            }
+        }
         for (host, seats) in &self.bridge_hosts {
             hgl_ai_proto::dispatch_hold::check_host(host)
                 .map_err(|e| format!("fleet.bridge_hosts: {e}"))?;
@@ -705,6 +716,8 @@ mod tests {
     #[test]
     fn fleet_policy_rejects_bad_values() {
         for bad in [
+            "[fleet]\nnightly_repos = ['owner/repo']",
+            "[fleet]\nnightly_repos = ['one..two']",
             "[fleet.open_prs]\nDemo = 1\n",
             "[fleet.open_prs]\n\"o/demo\" = 1\n",
             "[[fleet.prefer]]\nclass = \"simple\"\n",

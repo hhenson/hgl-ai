@@ -1,13 +1,14 @@
-//! A scheduled slot owns one immutable pair of jobs. Commit the pair before
+//! Each repository in a scheduled slot owns one immutable pair of jobs. Commit the pair before
 //! dispatch, then checkpoint each publish and each observed builder result.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use hgl_ai_build::{
     fleet_health::{Finding, NightlyProblem},
     request, store,
 };
-use hgl_ai_bus::{Bus, TickClock, TickSource, TickSubscriber};
+use hgl_ai_bus::{Bus, TickClock, TickSource, TickSubscriber, UtcClock};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, EXPLICIT_BUILD_VERSION, Platform, ReceiptCheck, Summary,
     Trigger, builder_inbox, new_build_id, reply_seat,
@@ -26,8 +27,38 @@ use crate::{Result, Settings, invalid};
 const PLATFORMS: [Platform; 2] = [Platform::Linux, Platform::Macos];
 const DAY: i64 = 86_400;
 
-fn watches_repo(s: &Settings) -> bool {
-    s.repos.iter().any(|r| r.eq_ignore_ascii_case(REPO))
+fn repositories(s: &Settings) -> impl Iterator<Item = &str> {
+    std::iter::once(REPO)
+        .chain(
+            s.nightly_repos
+                .iter()
+                .map(String::as_str)
+                .filter(|r| *r != REPO),
+        )
+        .filter(|repo| s.repos.iter().any(|r| r.eq_ignore_ascii_case(repo)))
+}
+
+/// The original farm schedule dates from registration. Extra repositories
+/// can join later, even while an old farm job holds the health cursor back.
+async fn activations(bus: &Bus, s: &Settings, now: i64) -> Result<BTreeMap<String, i64>> {
+    const KEY: &str = "nightly.active";
+    let (previous, revision) = match bus.build_get(KEY).await? {
+        Some(entry) => (
+            serde_json::from_slice::<BTreeMap<String, i64>>(&entry.value)
+                .map_err(|_| invalid("invalid nightly activations"))?,
+            entry.revision,
+        ),
+        None => (BTreeMap::new(), 0),
+    };
+    let active = repositories(s)
+        .filter(|repo| *repo != REPO)
+        .map(|repo| (repo.to_owned(), previous.get(repo).copied().unwrap_or(now)))
+        .collect();
+    if active != previous {
+        let bytes = serde_json::to_vec(&active).expect("nightly activations encode");
+        bus.build_update_revision(KEY, &bytes, revision).await?;
+    }
+    Ok(active)
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,17 +83,25 @@ struct Request {
 }
 
 impl Batch {
-    fn key(due: i64) -> String {
-        format!("nightly.{due}")
+    fn key(repo: &str, due: i64) -> String {
+        // Keep existing reservations across coordinator upgrades.
+        if repo == REPO {
+            format!("nightly.{due}")
+        } else {
+            format!("nightly.{repo}.{due}")
+        }
     }
 
-    async fn load(bus: &Bus, due: i64) -> Result<Option<(Self, u64)>> {
-        let Some(entry) = bus.build_get(&Self::key(due)).await? else {
+    async fn load(bus: &Bus, repo: &str, due: i64) -> Result<Option<(Self, u64)>> {
+        let Some(entry) = bus.build_get(&Self::key(repo, due)).await? else {
             return Ok(None);
         };
         let batch: Self =
             serde_json::from_slice(&entry.value).map_err(|_| invalid("invalid nightly record"))?;
-        if batch.due != due || batch.requests.each_ref().map(|r| r.platform) != PLATFORMS {
+        if batch.due != due
+            || batch.requests.iter().any(|r| r.job.repo != repo)
+            || batch.requests.each_ref().map(|r| r.platform) != PLATFORMS
+        {
             return Err(invalid("nightly record differs from its slot"));
         }
         Ok(Some((batch, entry.revision)))
@@ -71,23 +110,42 @@ impl Batch {
     async fn save(&self, bus: &Bus, revision: u64) -> Result<u64> {
         let bytes = serde_json::to_vec(self).expect("nightly batch encodes");
         Ok(bus
-            .build_update_revision(&Self::key(self.due), &bytes, revision)
+            .build_update_revision(
+                &Self::key(&self.requests[0].job.repo, self.due),
+                &bytes,
+                revision,
+            )
             .await?)
     }
 
-    async fn pin(bus: &Bus, s: &Settings, due: i64, forge: &impl Forge) -> Result<Self> {
-        let head = forge.main_head(REPO).await?;
-        check_head(&head)?;
-        let file = forge
-            .file_at(REPO, &format!("recipes/{REPO}.toml"), &head)
+    async fn pin(bus: &Bus, s: &Settings, repo: &str, due: i64, guard: Guard<'_>) -> Result<Self> {
+        // The reviewed recipes live together, even for a target on another forge.
+        let gh = GhCli::for_repo(s, REPO, GhLaunch::Unattended)?;
+        let provider = forge::for_repo(&gh, s, REPO)?;
+        let source = forge::Guarded::new(&provider, guard);
+        let revision = source.main_head(REPO).await?;
+        check_head(&revision)?;
+        let head = if repo == REPO {
+            revision.clone()
+        } else {
+            let gh = GhCli::for_repo(s, repo, GhLaunch::Unattended)?;
+            let provider = forge::for_repo(&gh, s, repo)?;
+            let head = forge::Guarded::new(&provider, guard)
+                .main_head(repo)
+                .await?;
+            check_head(&head)?;
+            head
+        };
+        let file = source
+            .file_at(REPO, &format!("recipes/{repo}.toml"), &revision)
             .await?;
-        let stored = store::recipe_get(bus, REPO, None)
+        let stored = store::recipe_get(bus, repo, None)
             .await
             .map_err(|_| invalid("cannot read imported nightly recipe"))?;
         let builders = request::live_builders(bus).await?;
         let recipe_rev = stored.as_ref().map(|r| r.revision);
         let recipe = stored.as_ref().filter(|r| {
-            r.recipe.repo == REPO
+            r.recipe.repo == repo
                 && file
                     .as_ref()
                     .is_some_and(|f| f.content == r.text.as_bytes())
@@ -98,7 +156,7 @@ impl Batch {
                 v: EXPLICIT_BUILD_VERSION,
                 reply_to: reply_seat(&id).expect("valid build id"),
                 id,
-                repo: REPO.into(),
+                repo: repo.into(),
                 requester: s.coord_seat.to_string(),
                 head: head.clone(),
                 recipe_rev,
@@ -303,7 +361,9 @@ impl Request {
 }
 
 pub(super) async fn watch_ticks(bus: &Bus, s: &Settings) -> Result<()> {
-    if !watches_repo(s) {
+    // Record membership before waiting, even if the first tick never arrives.
+    activations(bus, s, UtcClock.now_secs()).await?;
+    if repositories(s).next().is_none() {
         std::future::pending::<()>().await;
     }
     let mut ticks = TickSubscriber::durable(bus, SCHEDULE_NIGHTLY, [SCHEDULE_NIGHTLY]).await?;
@@ -344,6 +404,15 @@ async fn round(bus: &Bus, s: &Settings, at: i64) -> Result<()> {
     else {
         return Ok(());
     };
+    dispatch(bus, s, due, repositories(s)).await
+}
+
+async fn dispatch<'a>(
+    bus: &Bus,
+    s: &Settings,
+    due: i64,
+    repos: impl Iterator<Item = &'a str>,
+) -> Result<()> {
     let lock = LandLock::acquire_named(bus, "lock.nightly", &s.host, Duration::ZERO).await?;
     let result = async {
         if bus
@@ -353,28 +422,43 @@ async fn round(bus: &Bus, s: &Settings, at: i64) -> Result<()> {
         {
             return Err(invalid("nightly deferred during drain"));
         }
-        let (mut batch, revision) = match Batch::load(bus, due).await? {
-            Some(saved) => saved,
-            None => {
-                let gh = GhCli::for_repo(s, REPO, GhLaunch::Unattended)?;
-                let provider = forge::for_repo(&gh, s, REPO)?;
-                let forge = forge::Guarded::new(&provider, Guard::new(Some(bus), Some(&lock)));
-                let batch = Batch::pin(bus, s, due, &forge)
-                    .await
-                    .map_err(crate::redacted_gh_error("pinning nightly main and recipe"))?;
-                lock.confirm("reserving nightly jobs").await?;
-                let rev = batch.save(bus, 0).await?;
-                (batch, rev)
+        // Retry a failed repository on redelivery without starving its siblings.
+        let mut result = Ok(());
+        for repo in repos {
+            if let Err(e) = dispatch_repo(bus, s, repo, due, &lock).await {
+                tracing::warn!("dispatching nightly for {repo}: {e}");
+                result = Err(e);
             }
-        };
-        batch.dispatch(bus, s, revision, &lock).await
+        }
+        result
     }
     .await;
     lock.release().await;
     result
 }
 
-fn findings(due: i64, now: i64, batch: Option<&Batch>) -> Vec<Finding> {
+async fn dispatch_repo(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    due: i64,
+    lock: &LandLock,
+) -> Result<()> {
+    let (mut batch, revision) = match Batch::load(bus, repo, due).await? {
+        Some(saved) => saved,
+        None => {
+            let batch = Batch::pin(bus, s, repo, due, Guard::new(Some(bus), Some(lock)))
+                .await
+                .map_err(crate::redacted_gh_error("pinning nightly main and recipe"))?;
+            lock.confirm("reserving nightly jobs").await?;
+            let rev = batch.save(bus, 0).await?;
+            (batch, rev)
+        }
+    };
+    batch.dispatch(bus, s, revision, lock).await
+}
+
+fn findings(repo: &str, due: i64, now: i64, batch: Option<&Batch>) -> Vec<Finding> {
     PLATFORMS
         .into_iter()
         .enumerate()
@@ -389,6 +473,7 @@ fn findings(due: i64, now: i64, batch: Option<&Batch>) -> Vec<Finding> {
                 _ => NightlyProblem::MissingResult,
             };
             Some(Finding::Nightly {
+                repo: repo.to_owned(),
                 due,
                 platform,
                 problem,
@@ -409,7 +494,8 @@ pub(super) async fn health(
     through: i64,
     out: &mut Vec<Finding>,
 ) -> Result<i64> {
-    if !watches_repo(s) {
+    let active = activations(bus, s, now).await?;
+    if repositories(s).next().is_none() {
         return Ok(through);
     }
     let Some(schedule) = bus
@@ -429,39 +515,66 @@ pub(super) async fn health(
         .filter(|d| *d <= now)
     {
         cursor = due;
-        let mut saved = Batch::load(bus, due).await?;
-        if let Some((batch, rev)) = &mut saved {
-            // Dispatch may have stopped after the reservation, even beyond
-            // the tick's freshness window. Resume only already reserved jobs.
-            if now - due < DAY
-                && batch
-                    .requests
-                    .iter()
-                    .any(|r| r.inbox.is_some() && r.delivery.is_none())
-            {
-                if let Err(e) = round(bus, s, due).await {
-                    tracing::warn!("resuming nightly batch: {e}");
-                }
-                (*batch, *rev) = Batch::load(bus, due)
-                    .await?
-                    .ok_or_else(|| invalid("nightly reservation disappeared"))?;
-            }
-            let mut changed = false;
-            for request in &mut batch.requests {
-                changed |= request.refresh(bus).await?;
-            }
-            if changed {
-                batch.save(bus, *rev).await?;
-            }
-            pending |= batch.requests.iter().any(|r| !r.status.is_final())
-                && now - due < hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+        for repo in repositories(s) {
+            let expected = active.get(repo).is_none_or(|since| due >= *since);
+            pending |= check_repo(bus, s, repo, due, now, expected, out).await?;
         }
-        out.extend(findings(due, now, saved.as_ref().map(|(batch, _)| batch)));
         if !pending && now - due >= DAY {
             retire = due;
         }
     }
     Ok(retire)
+}
+
+async fn check_repo(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    due: i64,
+    now: i64,
+    expected: bool,
+    out: &mut Vec<Finding>,
+) -> Result<bool> {
+    let mut pending = false;
+    let mut saved = Batch::load(bus, repo, due).await?;
+    // An actual reservation remains evidence even across a disable/re-enable
+    // or a manual retry of the previous period.
+    if !expected && saved.is_none() {
+        return Ok(false);
+    }
+    if let Some((batch, rev)) = &mut saved {
+        // Dispatch may have stopped after the reservation, even beyond
+        // the tick's freshness window. Resume only already reserved jobs.
+        if now - due < DAY
+            && batch
+                .requests
+                .iter()
+                .any(|r| r.inbox.is_some() && r.delivery.is_none())
+        {
+            if let Err(e) = dispatch(bus, s, due, std::iter::once(repo)).await {
+                tracing::warn!("resuming nightly batch: {e}");
+            }
+            (*batch, *rev) = Batch::load(bus, repo, due)
+                .await?
+                .ok_or_else(|| invalid("nightly reservation disappeared"))?;
+        }
+        let mut changed = false;
+        for request in &mut batch.requests {
+            changed |= request.refresh(bus).await?;
+        }
+        if changed {
+            batch.save(bus, *rev).await?;
+        }
+        pending = batch.requests.iter().any(|r| !r.status.is_final())
+            && now - due < hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+    }
+    out.extend(findings(
+        repo,
+        due,
+        now,
+        saved.as_ref().map(|(batch, _)| batch),
+    ));
+    Ok(pending)
 }
 
 #[cfg(all(test, feature = "integration-tests"))]

@@ -37,6 +37,27 @@ struct Ledger {
     active: BTreeMap<String, Fault>,
 }
 
+impl Ledger {
+    /// Before additional repositories, nightly keys were due:platform:class.
+    /// Move the whole fault so even a pending send retains its deduplication ID.
+    fn migrate_nightly_keys(&mut self) -> bool {
+        let mut renamed = Vec::new();
+        self.active.retain(|key, fault| {
+            if let Some(slot) = key.strip_prefix("nightly:")
+                && slot.matches(':').count() == 2
+            {
+                let repo = crate::tier::LANDING_REPO;
+                renamed.push((format!("nightly:{repo}:{slot}"), fault.clone()));
+                return false;
+            }
+            true
+        });
+        let changed = !renamed.is_empty();
+        self.active.extend(renamed);
+        changed
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fault {
@@ -165,9 +186,10 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
         current.entry(finding.incident_key()).or_insert(finding);
     }
     let since = utc_stamp(now);
+    let migrated = ledger.migrate_nightly_keys();
     let before = ledger.active.len();
     ledger.active.retain(|key, _| current.contains_key(key));
-    let mut changed = ledger.active.len() != before;
+    let mut changed = migrated || ledger.active.len() != before;
     for key in current.keys() {
         if !ledger.active.contains_key(key) {
             let note_id = format!("fleet-health-{since}-{}", ledger.next);

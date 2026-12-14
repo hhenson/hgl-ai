@@ -7,6 +7,11 @@ pub enum Role {
     /// A client host: its bridge, agents and command line. Notes to seats, agent traffic
     /// for the owner, the shared buckets; never the owner's subjects.
     Seat,
+    /// Dedicated host management agent. Its user name binds it to one label.
+    Host,
+    /// Operator credential for host restarts and management reads only.
+    #[serde(rename = "host-restart")]
+    HostRestart,
     /// The delegated landing service: a seat's rights and active repository configuration writes.
     Lander,
     /// A controller process's own credential on a shared host (hgl-ai#866): a seat's rights
@@ -57,8 +62,10 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 18] = [
+    pub const ALL: [Role; 20] = [
         Role::Seat,
+        Role::Host,
+        Role::HostRestart,
         Role::Lander,
         Role::Controller,
         Role::Coord,
@@ -81,6 +88,8 @@ impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Role::Seat => "seat",
+            Role::Host => "host",
+            Role::HostRestart => "host-restart",
             Role::Lander => "lander",
             Role::Controller => "controller",
             Role::Coord => "coord",
@@ -116,7 +125,7 @@ impl FromStr for Role {
             .find(|r| r.as_str() == s)
             .ok_or_else(|| {
                 format!(
-                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-adaptor, forge-backup, review-recipe or admin"
+                    "unknown hub role {s:?}: seat, host, host-restart, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge, scheduler, forge-adaptor, forge-backup, review-recipe or admin"
                 )
             })
     }
@@ -176,7 +185,7 @@ pub fn cred_path(config_dir: &Path, name: &str) -> PathBuf {
 /// User names: like host labels, `[a-z0-9][a-z0-9_-]{0,31}`.
 pub fn check_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
-        && name.len() <= 32
+        && (name.len() <= 32 || host_label(name).is_ok())
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
@@ -230,6 +239,9 @@ impl Registry {
     /// written here.
     pub fn register(&mut self, name: &str, role: Role, nkey: &str, rotate: bool) -> Result<()> {
         check_name(name)?;
+        if role == Role::Host {
+            host_label(name)?;
+        }
         check_public_key(nkey)?;
         if let Some(u) = self.get(name)
             && !rotate
@@ -317,4 +329,18 @@ pub fn write_cred(sys: &dyn System, path: &Path, text: &str) -> Result<()> {
     }
     sys.write(path, text.as_bytes(), token::MODE)
         .map_err(io_at(path))
+}
+
+pub fn host_label(name: &str) -> Result<&str> {
+    name.strip_suffix("-host")
+        .filter(|label| {
+            !label.is_empty()
+                && label.len() <= 32
+                && !matches!(*label, hgl_ai_proto::BROADCAST | hgl_ai_proto::SCREEN)
+                && !label.starts_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        .ok_or_else(|| other("host user must be LABEL-host"))
 }

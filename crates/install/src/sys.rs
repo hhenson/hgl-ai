@@ -1128,6 +1128,7 @@ pub(crate) mod fake {
             probe_credentials: hgl_ai_usage::auth::ProbeCredentials::new(Some(home), |_| None),
             home: home.to_path_buf(),
             config_path: home.join(".config/hgl-ai/config.toml"),
+            credential_override: None,
             account_paths: Default::default(),
             path_var: "/usr/local/bin:/usr/bin:/bin".into(),
             os,

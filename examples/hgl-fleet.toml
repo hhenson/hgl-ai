@@ -6,6 +6,8 @@
 # peaks) is a review-pool schedule, not a work preference: see hgl-ai#545.
 [fleet]
 status_post_every = "3h"
+# On the coordinator, add this repository to the farm nightly.
+nightly_repos = ["hgl-compiler"]
 
 # Install on the scheduler host alongside the five-minute fleet-health tick.
 [[scheduler.schedules]]

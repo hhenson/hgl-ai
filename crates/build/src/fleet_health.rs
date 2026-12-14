@@ -55,6 +55,7 @@ impl fmt::Display for NightlyProblem {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Finding {
     Nightly {
+        repo: String,
         due: i64,
         platform: hgl_ai_proto::build::Platform,
         head: Option<String>,
@@ -148,12 +149,17 @@ impl Finding {
         let clean = |s: &str| single_line(s, 100);
         match self {
             Self::Nightly {
+                repo,
                 due,
                 platform,
                 problem,
                 ..
             } => {
-                format!("nightly:{due}:{platform}:{}", problem.class())
+                format!(
+                    "nightly:{}:{due}:{platform}:{}",
+                    clean(repo),
+                    problem.class()
+                )
             }
             Self::MissingBridge { host, .. } => format!("missing-bridge:{}", clean(host)),
             Self::StaleBridge { host, .. } => format!("stale-bridge:{}", clean(host)),
@@ -476,6 +482,7 @@ impl fmt::Display for Finding {
         let clean = |s| single_line(s, 100);
         match self {
             Self::Nightly {
+                repo,
                 due,
                 platform,
                 head,
@@ -485,7 +492,8 @@ impl fmt::Display for Finding {
             } => {
                 write!(
                     f,
-                    "nightly {} {platform}: {problem}",
+                    "nightly {} {} {platform}: {problem}",
+                    clean(repo),
                     hgl_ai_proto::timer::secs_to_stamp(*due)
                 )?;
                 if let Some(head) = head {

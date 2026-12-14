@@ -186,6 +186,11 @@ pub struct SeatTurn {
 /// A bridge process's heartbeat metadata. Older bridges advertise only the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeInstance {
+    /// Running process, absent on older heartbeats.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub running_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
     pub id: String,
     pub pid: u32,
     pub upgrading: bool,

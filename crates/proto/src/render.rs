@@ -196,6 +196,12 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
                 "-".into()
             }
         );
+        if let Some(start) = st.start_offset_ms {
+            let _ = write!(line, " start +{start}ms");
+        }
+        if let Some(wait) = st.admission_wait_ms {
+            let _ = write!(line, " admission {wait}ms");
+        }
         if let Some(c) = st.cpu_ms {
             let _ = write!(line, " cpu {}", ms(c));
         }
