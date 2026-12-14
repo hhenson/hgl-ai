@@ -225,20 +225,17 @@ async fn publish(
 }
 
 /// Record operator inbox progress and page for silent Land asks (#2110).
-async fn operator_round<G: Gh>(
-    gh: &G,
+async fn operator_round<F: forge::Forge>(
     s: &Settings,
     bus: Option<&Bus>,
     prs: Option<&[PrInfo]>,
     history: &mut crate::land::queue::History,
+    forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
 ) -> Result<()> {
     let Some(b) = bus else {
         return Ok(());
     };
-    Box::pin(operator::check(b, s, prs, history, |repo| {
-        forge::for_repo(gh, s, repo).map_err(Box::new)
-    }))
-    .await
+    Box::pin(operator::check(b, s, prs, history, forge_for)).await
 }
 
 async fn retry_alerts(bus: Option<&Bus>, s: &Settings) -> Result<()> {
@@ -514,7 +511,11 @@ where
                 tracing::warn!("retrying coordinator alerts: {e}");
             }
             // A hold still records operator inbox progress; it never pages.
-            if let Err(e) = operator_round(gh, s, bus, None, &mut land_asks).await {
+            if let Err(e) = operator_round(s, bus, None, &mut land_asks, |repo| {
+                forge::for_repo(gh, s, repo).map_err(Box::new)
+            })
+            .await
+            {
                 if o.once {
                     return Err(e);
                 }
@@ -551,7 +552,10 @@ where
         }
         // A failed scan still records operator inbox progress.
         if read.is_err()
-            && let Err(e) = operator_round(gh, s, bus, None, &mut land_asks).await
+            && let Err(e) = operator_round(s, bus, None, &mut land_asks, |repo| {
+                forge::for_repo(gh, s, repo).map_err(Box::new)
+            })
+            .await
         {
             if o.once {
                 return Err(e);
@@ -561,7 +565,11 @@ where
         let mut capacity_round = None;
         match read {
             Ok((round, infos, rate, missing)) => {
-                if let Err(e) = operator_round(gh, s, bus, Some(&infos), &mut land_asks).await {
+                if let Err(e) = operator_round(s, bus, Some(&infos), &mut land_asks, |repo| {
+                    forge::for_repo(gh, s, repo).map_err(Box::new)
+                })
+                .await
+                {
                     if o.once {
                         return Err(e);
                     }
