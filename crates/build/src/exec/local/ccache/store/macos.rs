@@ -96,12 +96,61 @@ fn allow_removal(file: &impl AsFd, stat: &Stat) -> io::Result<()> {
     Ok(())
 }
 
+// A mode-000 immutable entry permits neither read-open nor chmod. Use
+// Darwin's descriptor-relative flag setter only for this fallback. The
+// lookup itself must reject multiple links and never follow symlinks,
+// even if the name changed after statat.
+fn allow_unreadable_removal(parent: &impl AsFd, name: &CStr, stat: &Stat) -> io::Result<()> {
+    const FSOPT_UNIQUE: u32 = 0x00002000; // <sys/attr.h>
+    let mut attrs = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_FLAGS,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut flags = stat.st_flags & !REMOVAL_FLAGS;
+    // SAFETY: parent and name remain live. ATTR_CMN_FLAGS takes one u32.
+    let result = unsafe {
+        libc::setattrlistat(
+            parent.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            (&raw mut attrs).cast(),
+            (&raw mut flags).cast(),
+            size_of_val(&flags),
+            libc::FSOPT_NOFOLLOW | libc::FSOPT_NOFOLLOW_ANY | FSOPT_UNIQUE,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_slot_directory(parent: &impl AsFd, name: &CStr) -> io::Result<File> {
+    match open_directory(parent, name) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+                || stat.st_flags & REMOVAL_FLAGS == 0
+            {
+                return Err(e);
+            }
+            allow_unreadable_removal(parent, name, &stat)?;
+            open_directory(parent, name)
+        }
+        result => result,
+    }
+}
+
 // A blocked store cannot take another quarantine. Prepare just the
 // incoming cache for the slot remover. Descend by descriptor and reopen
 // from the pinned root when backtracking. This needs no recursion, deep
 // path syscall or descriptor per level.
 pub(super) fn prepare_slot_cleanup(build: &impl AsFd) -> io::Result<()> {
-    let root = open_directory(build, c"ccache")?;
+    let root = open_slot_directory(build, c"ccache")?;
     let mut dir = root.try_clone()?;
     let mut path = Vec::<CString>::new();
     let mut pending = Vec::new();
@@ -121,7 +170,13 @@ pub(super) fn prepare_slot_cleanup(build: &impl AsFd) -> io::Result<()> {
             match FileType::from_raw_mode(entry.st_mode) {
                 FileType::Directory => pending.push((path.len(), name.to_owned())),
                 FileType::RegularFile if entry.st_flags & REMOVAL_FLAGS != 0 => {
-                    let file = openat(&dir, name, READ, Mode::empty())?;
+                    let file = match openat(&dir, name, READ, Mode::empty()) {
+                        Err(rustix::io::Errno::ACCESS) if entry.st_nlink == 1 => {
+                            allow_unreadable_removal(&dir, name, &entry)?;
+                            continue;
+                        }
+                        result => result?,
+                    };
                     let now = fstat(&file)?;
                     if now.st_nlink != 1
                         || now.st_dev != entry.st_dev
@@ -142,12 +197,31 @@ pub(super) fn prepare_slot_cleanup(build: &impl AsFd) -> io::Result<()> {
             path.truncate(depth);
             dir = root.try_clone()?;
             for component in &path {
-                dir = open_directory(&dir, component)?;
+                dir = open_slot_directory(&dir, component)?;
             }
         }
-        dir = open_directory(&dir, &name)?;
+        dir = open_slot_directory(&dir, &name)?;
         path.push(name);
     }
+}
+
+#[test]
+fn unreadable_flag_repair_leaves_substituted_link_targets_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let parent = File::open(root).unwrap();
+    let outside = root.join("outside");
+    let target = File::create(&outside).unwrap();
+    let original = fstat(&target).unwrap().st_flags;
+    // Model a replaced entry. A mistaken write would toggle the hidden flag.
+    let mut stale = fstat(&target).unwrap();
+    stale.st_flags = (original ^ libc::UF_HIDDEN) | libc::UF_IMMUTABLE;
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    let _ = allow_unreadable_removal(&parent, c"link", &stale);
+    assert_eq!(fstat(&target).unwrap().st_flags, original);
+    std::fs::hard_link(&outside, root.join("hard")).unwrap();
+    assert!(allow_unreadable_removal(&parent, c"hard", &stale).is_err());
+    assert_eq!(fstat(&target).unwrap().st_flags, original);
 }
 
 #[test]

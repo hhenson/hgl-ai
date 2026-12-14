@@ -183,6 +183,11 @@ fn an_unreclaimed_entry_blocks_collection_but_not_reads_or_slot_cleanup() {
             );
             Self(file)
         }
+        fn unreadable(file: File) -> Self {
+            file.set_permissions(fs::Permissions::from_mode(0o000))
+                .unwrap();
+            Self::new(file)
+        }
     }
     impl Drop for Immutable {
         fn drop(&mut self) {
@@ -202,7 +207,7 @@ fn an_unreclaimed_entry_blocks_collection_but_not_reads_or_slot_cleanup() {
     let orphan = open().entry("1");
     fs::create_dir(&orphan).unwrap();
     let immutable = Immutable::new(File::create(orphan.join("data")).unwrap());
-    for depth in [1, 80, 1] {
+    for (depth, lock_file, lock_dir) in [(1, true, false), (1, false, true), (80, true, true)] {
         let ws = workspace(root);
         let cache = Path::new(&ws.build).join("ccache");
         symlink(&orphan, cache.join("outside")).unwrap();
@@ -210,8 +215,18 @@ fn an_unreclaimed_entry_blocks_collection_but_not_reads_or_slot_cleanup() {
         let sibling = Immutable::new(File::create(cache.join("sibling/other")).unwrap());
         let hidden = cache.join("d/".repeat(depth));
         fs::create_dir_all(&hidden).unwrap();
-        let incoming = Immutable::new(File::create(hidden.join("data")).unwrap());
-        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+        let data = File::create(hidden.join("data")).unwrap();
+        let incoming = if lock_file {
+            Immutable::unreadable(data)
+        } else {
+            Immutable::new(data)
+        };
+        let directory = if lock_dir {
+            Some(Immutable::unreadable(File::open(&hidden).unwrap()))
+        } else {
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+            None
+        };
         if depth == 80 {
             fs::set_permissions(&cache, fs::Permissions::from_mode(0o400)).unwrap();
         }
@@ -219,6 +234,7 @@ fn an_unreclaimed_entry_blocks_collection_but_not_reads_or_slot_cleanup() {
         assert!(cache.exists(), "the blocked store took a second cache");
         local.cleanup(&ws).unwrap();
         assert!(!Path::new(&ws.build).exists());
+        drop(directory);
         drop(incoming);
         drop(sibling);
         assert_eq!(open().select(&history).unwrap().unwrap().path, seed.path);
