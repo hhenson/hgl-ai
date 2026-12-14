@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]
 pub(super) enum NoteFence<'a> {
@@ -141,6 +142,28 @@ impl Bus {
             info.created.unix_timestamp_nanos().to_string(),
             info.state.first_sequence,
             info.state.last_sequence,
+        ))
+    }
+
+    /// Retained bounds and interior deletions from the same broker snapshot.
+    /// Filtered readers cannot distinguish a deletion from another subject.
+    pub async fn notes_window_with_deletions(&self) -> Result<(String, u64, u64, BTreeSet<u64>)> {
+        let info = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?
+            .info_builder()
+            .with_deleted(true)
+            .fetch()
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?
+            .info;
+        Ok((
+            info.created.unix_timestamp_nanos().to_string(),
+            info.state.first_sequence,
+            info.state.last_sequence,
+            info.state.deleted.unwrap_or_default().into_iter().collect(),
         ))
     }
 
