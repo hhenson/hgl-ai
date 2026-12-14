@@ -43,6 +43,12 @@ impl Service {
         host: &Bridge<B>,
         stopped: Option<watch::Receiver<bool>>,
     ) {
+        // The bridge and its seats share a registry even when the builder has its own.
+        if let Some(bus) = host.bus().jetstream_hub()
+            && let Err(error) = hgl_ai_build::orphan::stop_registered_runs(bus, host.config()).await
+        {
+            tracing::warn!(%error, "checking seat builds");
+        }
         let hold_read = host.bus().state_get("hold").await;
         let hold = hold_read.as_ref().ok().cloned().flatten();
         let trees = self.trees.clone();

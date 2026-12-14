@@ -1,6 +1,7 @@
 //! Closed-issue checks and clean-only worktree removal for the host report.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use hgl_ai_tree::IsClosed;
 use hgl_ai_tree::clean::Clean;
@@ -9,8 +10,35 @@ use tokio::sync::watch;
 
 use hgl_ai_bridge::lock::FileLock;
 use hgl_ai_bridge::{Bridge, BusApi};
+use hgl_ai_proto::Seat;
 
 use crate::Service;
+
+pub(crate) async fn stop_tree_runs<B: BusApi>(
+    host: &Bridge<B>,
+    seat: &Seat,
+    tree: &Path,
+) -> Result<(), String> {
+    if let Some(bus) = host.bus().jetstream_hub() {
+        hgl_ai_build::orphan::stop_tree_runs(bus, host.config(), seat, tree)
+            .await
+            .map_err(|e| format!("closing local build records: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Keep this guard through the removal and any preceding reconciliation.
+pub(crate) async fn removal_lock(dir: &Path) -> Result<Option<FileLock>, String> {
+    if !dir.exists() {
+        return Ok(None);
+    }
+    let path = dir.join(hgl_ai_bridge::lock::TURN_LOCK);
+    match FileLock::turn_patiently(&path).await {
+        Ok(Some(guard)) => Ok(Some(guard)),
+        Ok(None) => Err("a process still holds the turn lock".into()),
+        Err(e) => Err(format!("checking the turn lock: {e}")),
+    }
+}
 
 /// Look up closed work only while the report is still running.
 pub(crate) fn issue_closed(
@@ -59,6 +87,10 @@ impl Service {
                     continue;
                 }
             };
+            if let Err(why) = stop_tree_runs(host, &t.record.seat, &t.dir).await {
+                kept.push(format!("- {key}: {why}"));
+                continue;
+            }
             let (trees, pr, dir, listed) = (
                 self.trees.clone(),
                 self.deps.pr.clone(),

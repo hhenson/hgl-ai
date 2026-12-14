@@ -909,8 +909,8 @@ impl<B: BusApi> Bridge<B> {
                 None
             };
             let (s, t) = (seat.name().clone(), task.clone());
-            let failed = match self.roles.remove(s, t, review).await {
-                Ok(Ok(Some(rm))) => {
+            let failed = match self.roles.remove(self, s, t, review).await {
+                Ok(Some(rm)) => {
                     let _reg = self.registry_lock(&rm.key).await;
                     if let Err(e) = self.bus.tree_del(&rm.key).await {
                         tracing::warn!(
@@ -921,9 +921,8 @@ impl<B: BusApi> Bridge<B> {
                     removed.push(rm);
                     None
                 }
-                Ok(Ok(None)) => None,
-                Ok(Err(e)) => Some(e.to_string()),
-                Err(e) => Some(format!("removal panicked: {e}")),
+                Ok(None) => None,
+                Err(e) => Some(e),
             };
             match failed {
                 // Owed apart from the end, which stands: tried again until it works.
@@ -1099,8 +1098,8 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
             let (s, t, review) = (seat.name().clone(), task.clone(), o.review);
-            match self.roles.remove(s, t, review).await {
-                Ok(Ok(rm)) => {
+            match self.roles.remove(self, s, t, review).await {
+                Ok(rm) => {
                     lock(&seat.cleanup).settle(&task, o.review);
                     if !o.review {
                         self.retire_assignment(seat, st, &task, o.end).await;
@@ -1140,17 +1139,9 @@ impl<B: BusApi> Bridge<B> {
                     );
                     self.tell(seat.name(), Kind::Done, Some(&task), body).await;
                 }
-                Ok(Err(e)) => {
-                    tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "the owed removal failed again: {e}");
-                    lock(&seat.cleanup).owe(&task, o.review, o.end, &e.to_string());
-                }
                 Err(e) => {
-                    lock(&seat.cleanup).owe(
-                        &task,
-                        o.review,
-                        o.end,
-                        &format!("removal panicked: {e}"),
-                    );
+                    tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), %task, "the owed removal failed again: {e}");
+                    lock(&seat.cleanup).owe(&task, o.review, o.end, &e);
                 }
             }
         }

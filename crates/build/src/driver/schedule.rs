@@ -183,6 +183,8 @@ impl<'a> Schedule<'a> {
             st.jobs = Some(permit.jobs);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
+            // Preparation can predate a lane's switch to serial steps.
+            spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
         }
         slot.summary = Some(st.clone());
@@ -282,11 +284,12 @@ impl<'a> Schedule<'a> {
                 }
                 return Err(Idle::Retry);
             }
-            let Some((_, client)) = admission else {
+            let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            match client.admit_ready(i, &ctx.recipe.repo, step, starting, &ready) {
+            match client.admit_ready(i, &ctx.recipe.repo, step, starting, &ready, width) {
                 Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
+                Ok(None) if policy.width() != width => return Err(Idle::Retry),
                 Ok(None) => blocked = true,
                 Err(HostError::Unreachable(reason)) => {
                     self.summary.reason = Some(reason);
@@ -440,9 +443,7 @@ pub(super) fn run(
         let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
         let mut running = 0;
         loop {
-            if let Some((_, client)) = admission {
-                client.check_width(running, width);
-            }
+            let width = admission.map_or(width, |(policy, _)| policy.width());
             let (work, event) = match rx.try_recv() {
                 Ok(event) => (None, event),
                 Err(_) => match state.choose(ctx, external, child, admission, running, width) {
