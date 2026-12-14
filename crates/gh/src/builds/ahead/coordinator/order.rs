@@ -40,31 +40,16 @@ impl<'a> Order<'a> {
         }
     }
 
-    /// Legacy queues kept failure IDs and sometimes an undelivered notice
-    /// after admission. Use the old receipt cutoff for those pinned cars.
+    /// Legacy queues kept failure IDs after admission. Pending notices
+    /// require separate evidence from the original checkpoint.
     /// For new checkpoints only a *later* H1 write can prove readmission.
-    pub fn recover(
-        &self,
-        failed: &mut BTreeMap<u64, Failure>,
-        old: &[Target],
-        revision: u64,
-        list: &[Candidate],
-        stream: &str,
-    ) {
+    pub fn recover(&self, failed: &mut BTreeMap<u64, Failure>, old: &[Target], revision: u64) {
         for (&pr, f) in failed {
             if f.readmitted {
                 continue;
             }
             f.readmitted = match f.ejected_at {
-                None => old.iter().any(|t| {
-                    t.pr == pr
-                        && (f.pending.is_empty()
-                            || list.iter().any(|c| {
-                                c.pr == pr
-                                    && t.expected.as_ref() == Some(&c.head)
-                                    && (f.stream != stream || c.seq > f.through)
-                            }))
-                }),
+                None => f.pending.is_empty() && old.iter().any(|t| t.pr == pr),
                 Some(at) => self.recovering && revision > at && self.places.contains_key(&pr),
             };
             f.ejected_at.get_or_insert(revision);
@@ -138,6 +123,59 @@ impl<'a> Order<'a> {
 }
 
 impl Snapshot {
+    /// Only on upgrade. A legacy ejection and a completed return can both
+    /// retain the pin and an undelivered failure. The clean receipt must
+    /// have reached JetStream before the dispatch that pinned the car.
+    /// A receipt racing the later ejection checkpoint cannot prove this.
+    pub(super) async fn migrate_returns(
+        &self,
+        bus: &Bus,
+        round: &Round<'_, impl Forge>,
+        failed: &mut BTreeMap<u64, Failure>,
+    ) -> Result<()> {
+        let Some(dispatched) = round.dispatched else {
+            return Ok(());
+        };
+        let pins = round.interrupted.map_or(&self.targets, |r| &r.targets);
+        let mut cutoff = None;
+        for c in round.list {
+            let Some(f) = failed.get_mut(&c.pr) else {
+                continue;
+            };
+            if f.readmitted
+                || f.ejected_at.is_some()
+                || f.pending.is_empty()
+                || f.stream != round.stream
+                || c.seq <= f.through
+                || !pins
+                    .iter()
+                    .any(|t| t.pr == c.pr && t.expected.as_ref() == Some(&c.head))
+            {
+                continue;
+            }
+            // Find the first note at or after this write once, even if
+            // several legacy cars have outstanding notices.
+            let first = if let Some(seq) = cutoff {
+                seq
+            } else {
+                let nanos =
+                    i64::try_from(dispatched).map_err(|_| invalid("invalid queue timestamp"))?;
+                let at = chrono::DateTime::from_timestamp_nanos(nanos);
+                let first = bus
+                    .history_find(hgl_ai_proto::STREAM_NOTES, "hgl.notes.>", at, |m| {
+                        m.time >= at
+                    })
+                    .await?
+                    .map_or(u64::MAX, |m| m.seq);
+                cutoff = Some(first);
+                first
+            };
+            f.readmitted =
+                c.seq < first || c.earlier_clean.iter().any(|&s| s > f.through && s < first);
+        }
+        Ok(())
+    }
+
     /// Only reuse a rejection on identical main, prefix and head. A policy
     /// change clears the rejection before this check.
     pub(super) fn rejected_follower<'a>(&self, next: &'a Snapshot) -> Option<&'a Position> {
@@ -297,18 +335,18 @@ mod tests {
             ..Record::default()
         };
         let order = Order::new(&old, &[], Some(&record));
-        order.recover(&mut failed, &old, 42, &[], "");
+        order.recover(&mut failed, &old, 42);
         assert!(failed[&7].readmitted);
         assert!(!failed[&8].readmitted);
         assert!(!failed[&9].readmitted);
-        Order::new(&old, &[], None).recover(&mut failed, &old, 43, &[], "");
+        Order::new(&old, &[], None).recover(&mut failed, &old, 43);
         assert!(!failed[&9].readmitted);
         // Only a replacement after the ejection can give #9 a new place.
         let later = Record {
             targets: vec![7.into(), 10.into(), 9.into()],
             ..Record::default()
         };
-        Order::new(&old, &[], Some(&later)).recover(&mut failed, &old, 43, &[], "");
+        Order::new(&old, &[], Some(&later)).recover(&mut failed, &old, 43);
         assert!(!failed[&8].readmitted);
         assert!(failed[&9].readmitted);
     }
