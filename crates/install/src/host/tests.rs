@@ -10,8 +10,19 @@ const NEW: &str = "2026.12.10";
 #[test]
 fn host_report_only_includes_a_known_running_commit() {
     let sha = "0123456789abcdef0123456789abcdef01234567";
+    let started_at = "19700101T000000Z";
+    let updated_at = "19700101T000030Z";
     for commit in [None, Some(sha)] {
-        let body = report_body(None, &Journal::default(), None, commit);
+        let body = report_body(
+            None,
+            &Journal::default(),
+            None,
+            commit,
+            started_at,
+            updated_at,
+        );
+        assert_eq!(body["started_at"], started_at);
+        assert_eq!(body["updated_at"], updated_at);
         assert_eq!(body["running_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(
             body.get("running_commit"),

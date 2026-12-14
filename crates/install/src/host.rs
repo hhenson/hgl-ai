@@ -126,7 +126,14 @@ async fn report(
     journal: &Journal,
     blocked: Option<&str>,
 ) -> Result<()> {
-    let body = report_body(status, journal, blocked, upgrade::BUILD_COMMIT);
+    let body = report_body(
+        status,
+        journal,
+        blocked,
+        upgrade::BUILD_COMMIT,
+        upgrade::started_at(),
+        &hgl_ai_proto::utc_now_stamp(),
+    );
     put(c, &record(label), &body).await
 }
 
@@ -135,6 +142,8 @@ fn report_body(
     journal: &Journal,
     blocked: Option<&str>,
     commit: Option<&str>,
+    started_at: &str,
+    updated_at: &str,
 ) -> serde_json::Value {
     let active: std::collections::BTreeMap<_, _> = journal
         .active()
@@ -142,7 +151,7 @@ fn report_body(
         .collect();
     let mut body = json!({
         "running_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
-        "started_at": upgrade::started_at(), "updated_at": hgl_ai_proto::utc_now_stamp(),
+        "started_at": started_at, "updated_at": updated_at,
         "status": status, "active": active, "blocked": blocked
     });
     if let Some(sha) = commit {
