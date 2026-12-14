@@ -40,6 +40,16 @@ const MAX_MERGE_ONLY_COMMITS: usize = 64;
 /// (hgl-ai#1769); a receipt may name any of them.
 pub fn redirect(g: &Github, note: &mut Note, review_tasks: &[TaskKey]) -> Result<()> {
     let to_controller = note.recipient.as_str() == g.controller;
+    let ready_coordinator = if note.kind == Kind::Ready
+        && note
+            .repo
+            .as_deref()
+            .is_some_and(|repo| g.routes_notes(repo))
+    {
+        Some(automatic_review_coordinator(g)?)
+    } else {
+        None
+    };
     let receipt = if note.kind == Kind::Receipt {
         let receipt = state::validate_receipt(&g.owner, note)?;
         if let Some(task) = review_tasks.first() {
@@ -102,17 +112,25 @@ pub fn redirect(g: &Github, note: &mut Note, review_tasks: &[TaskKey]) -> Result
         }
         return Ok(());
     }
-    let seat = Seat::new(&g.coord_seat)?;
-    if seat.is_reserved() || seat == note.recipient {
-        return Err(invalid(
-            "github.coord_seat must be a separate seat for review routing",
-        ));
-    }
+    let seat = match ready_coordinator {
+        Some(seat) => seat,
+        None => automatic_review_coordinator(g)?,
+    };
     check_note(&routed)?; // The coordinator may need to forward it to the controller.
     routed.recipient = seat;
     check_note(&routed)?;
     *note = routed;
     Ok(())
+}
+
+fn automatic_review_coordinator(g: &Github) -> Result<Seat> {
+    let seat = Seat::new(&g.coord_seat).map_err(|_| invalid("invalid github.coord_seat"))?;
+    if seat.is_reserved() || seat.as_str() == g.controller {
+        return Err(invalid(
+            "github.coord_seat must be a separate seat for review routing",
+        ));
+    }
+    Ok(seat)
 }
 
 struct Pull<'a> {

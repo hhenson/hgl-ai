@@ -790,6 +790,70 @@ fn init_retires_the_viewers_tree_consumers() {
 
 #[test]
 #[cfg(feature = "integration-tests")]
+fn automatic_ready_with_invalid_coordinator_is_never_published() {
+    let Some(hub) = Hub::start("invalid-ready-route") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.coord_seat = "bad seat".into();
+    cfg.github.repos = vec!["automatic".into(), "manual".into()];
+    cfg.github.review_pools.insert(
+        "automatic".into(),
+        hgl_ai_config::ReviewPool {
+            seats: vec![Seat::new("r1").unwrap()],
+            ..Default::default()
+        },
+    );
+    cfg.save(&hub.config).unwrap();
+    let head = "a".repeat(40);
+    let open_pr = serde_json::json!({
+        "number": 7, "state": "open", "merged": false, "draft": false,
+        "mergeable": true, "mergeable_state": "clean", "merge_commit_sha": null,
+        "head": { "sha": head, "ref": "work" }, "base": { "ref": "main" }
+    });
+    hub.install_configured_gh(&format!("#!/bin/sh\nprintf '%s\\n' '{open_pr}'\n"));
+
+    let send = |kind: &str, to: &str, repo: &str| {
+        hub.cmd(&[
+            "note",
+            "send",
+            "--from",
+            "w1",
+            "--to",
+            to,
+            "--kind",
+            kind,
+            "--repo",
+            repo,
+            "--issue",
+            "7",
+            "--head",
+            &head,
+            "--body",
+            &format!("Ready: {repo}#7"),
+        ])
+        .env("PATH", &hub.dir.0)
+        .env("HGL_AI_ROLE", "implementor")
+        .output()
+        .unwrap()
+    };
+    for to in ["coord", "all", "controller"] {
+        let refused = send("ready", to, "automatic");
+        assert_eq!(refused.status.code(), Some(1), "recipient {to}");
+        assert!(
+            err(&refused).contains("github.coord_seat"),
+            "{}",
+            err(&refused)
+        );
+    }
+    // The first broker sequence proves none of the refused notes was published.
+    assert_eq!(ok(&send("ready", "controller", "manual")), "seq 1\n");
+    assert_eq!(ok(&send("note", "controller", "automatic")), "seq 2\n");
+}
+
+#[test]
+#[cfg(feature = "integration-tests")]
 fn note_send_requires_proto19_review_receipts() {
     let Some(hub) = Hub::start("review-receipts") else {
         return;
