@@ -413,6 +413,14 @@ async fn author_ledger_writes_require_the_coord() {
             seat.state_get(caps).await.unwrap().unwrap().value,
             "observed"
         );
+        // The operator inbox snapshot suppresses owner pages (hgl-ai#2110).
+        let operator = hgl_ai_proto::KEY_COORD_OPERATOR;
+        coord.state_create(operator, "observed").await.unwrap();
+        assert!(seat.state_put(operator, "forged").await.is_err());
+        assert_eq!(
+            seat.state_get(operator).await.unwrap().unwrap().value,
+            "observed"
+        );
         let key = "authors.alpha.7";
         let first = coord.state_create(key, "family gpt\n").await.unwrap();
         let mut others = vec!["build-1", "lab2", "lab1-builder", "hub-lander"];
