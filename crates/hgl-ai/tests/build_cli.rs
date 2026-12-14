@@ -596,100 +596,9 @@ env = {{ HGL_TEST_RELEASE = {} }}
     let refused = hub.run(&["build", "stop", "--stale", id]);
     assert!(!refused.status.success(), "{}", text(&refused));
 
-    // Opening the writer synchronizes with the step, keeping the original
-    // invocation active while a different task tries the same build ID.
+    // Opening the writer synchronizes with the step. Closing it releases the
+    // step after the foreground supervisor has been killed and reaped.
     let release = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
-    let other = cfg.work_root().unwrap().join("w1/demo-43");
-    std::fs::create_dir_all(&other).unwrap();
-    let other_recipe = other.join("recipe.toml");
-    std::fs::write(
-        &other_recipe,
-        "repo = 'demo'\n[[step]]\nname = 'finish'\nrun = 'true'\n",
-    )
-    .unwrap();
-    let row = || {
-        runtime
-            .block_on(hgl_ai_build::store::run_revision(&bus, id))
-            .unwrap()
-            .unwrap()
-    };
-    let duplicate = || {
-        let output = hub
-            .cmd(&[
-                "build",
-                "run",
-                "demo",
-                "--id",
-                id,
-                "--dir",
-                other.to_str().unwrap(),
-                "--recipe",
-                other_recipe.to_str().unwrap(),
-                "--build-dir",
-                other.to_str().unwrap(),
-            ])
-            .env("HGL_AI_TASK_DIR", &other)
-            .env("HGL_AI_SEAT", "w1")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", text(&output));
-        assert!(
-            !other.join("build-logs/.live").join(id).exists(),
-            "{}",
-            text(&output)
-        );
-    };
-    let active = row();
-    duplicate();
-    assert_eq!(
-        row(),
-        active,
-        "the duplicate cannot write progress or a final row"
-    );
-
-    // Kill a second duplicate as soon as it learns it lost, while its step
-    // still waits for the same FIFO. Its marker must be harmless on reaping.
-    let mut losing = hub.cmd(&[
-        "build",
-        "run",
-        "demo",
-        "--id",
-        id,
-        "--recipe",
-        recipe.to_str().unwrap(),
-        "--dir",
-        other.to_str().unwrap(),
-        "--log-dir",
-        other.join("custom-logs").to_str().unwrap(),
-    ]);
-    losing
-        .env("HGL_AI_TASK_DIR", &other)
-        .env("HGL_AI_SEAT", "w1")
-        .env("HGL_AI_TURN", "duplicate")
-        .stderr(Stdio::piped());
-    let mut losing = {
-        let _runtime = runtime.enter();
-        tokio::process::Command::from(losing)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap()
-    };
-    runtime.block_on(async {
-        use tokio::io::AsyncBufReadExt as _;
-        let stderr = losing.stderr.take().unwrap();
-        let mut lines = tokio::io::BufReader::new(stderr).lines();
-        while let Some(line) = lines.next_line().await.unwrap() {
-            if line.contains("this invocation cannot publish build") {
-                return;
-            }
-        }
-        panic!("the duplicate exited without reporting its rejection");
-    });
-    let loser_marker = other.join("build-logs/.live").join(id);
-    assert_eq!(std::fs::read(loser_marker).unwrap(), b"");
-    runtime.block_on(losing.kill()).unwrap();
-
-    // Closing the writer releases the step after reaping its supervisor.
     runtime.block_on(child.kill()).unwrap();
     drop(release);
     runtime
@@ -706,13 +615,6 @@ env = {{ HGL_TEST_RELEASE = {} }}
         .unwrap();
     assert_eq!(stopped.status, BuildStatus::Stopped);
     assert!(tree.exists());
-    let finished = row();
-    duplicate();
-    assert_eq!(
-        row(),
-        finished,
-        "the duplicate cannot replace a terminal row"
-    );
 
     // If even the recovery registry is unavailable, the final summary and
     // explicit notification still reach the hub.

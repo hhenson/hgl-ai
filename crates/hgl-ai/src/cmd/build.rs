@@ -1225,10 +1225,6 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     let signal_state =
         cancel_on_signal(cancel.clone(), term_wait).context("setting up build signal handlers")?;
-    let mut publication = bus
-        .as_ref()
-        .map(|_| store::ForegroundPublication::new())
-        .transpose()?;
     let bus = bus.map(Arc::new);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
     let fwd = {
@@ -1251,30 +1247,14 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
                         }
                     }
                 }
-                if let (Some(b), Some(writer)) = (&bus, &mut publication) {
-                    match writer.write(b, &s).await {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            if let Some(run) = &foreground
-                                && let Err(e) = run.clear_start()
-                            {
-                                tracing::warn!("clearing the rejected build {}: {e}", s.id);
-                            }
-                            publication = None;
-                            eprintln!(
-                                "hgl-ai: this invocation cannot publish build {} on the hub",
-                                s.id
-                            );
-                        }
-                        Err(e) if !warned => {
-                            eprintln!("hgl-ai: keeping the run on the hub: {e}");
-                            warned = true;
-                        }
-                        Err(_) => {}
-                    }
+                if let Some(b) = &bus
+                    && let Err(e) = store::run_put_foreground_progress(b, &s).await
+                    && !warned
+                {
+                    eprintln!("hgl-ai: keeping the run on the hub: {e}");
+                    warned = true;
                 }
             }
-            publication
         })
     };
     let c2 = cancel.clone();
@@ -1293,56 +1273,32 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     })
     .await
     .context("the build stopped")?;
-    let publication = fwd.await;
+    let _ = fwd.await;
     let mut s = driven.summary;
     if in_turn {
         let state = signal_state.lock().unwrap_or_else(|e| e.into_inner());
         mark_turn_interruption(&mut s, &state);
     }
     store::write_final(&run_dir, &s)?;
-    if let (Some(b), Ok(publication)) = (&bus, publication) {
-        let outcome = match publication {
-            Some(mut writer) => {
-                publish_foreground_final(b, &mut writer, &s, a.notify.as_ref(), a.issue).await
-            }
-            None => Ok(false),
-        };
-        match outcome {
-            Ok(_) => {
+    if let Some(b) = &bus {
+        match store::run_put(b, &s).await {
+            Ok(()) => {
                 if let Some(run) = &foreground {
                     run.forget();
                 }
             }
             Err(e) => eprintln!("hgl-ai: keeping the run on the hub: {e}"),
         }
+        if let (Some(to), Some(c)) = (&a.notify, &cfg) {
+            let from = hgl_ai_proto::build::builder_inbox(&c.host)
+                .or_else(|_| Seat::new(c.host.clone()))?;
+            if let Err(e) = store::send_receipt(b, &from, to, &s, a.issue).await {
+                eprintln!("hgl-ai: {e}");
+            }
+        }
     }
     print_summary(ctx, &s);
     Ok(s.status.exit_code())
-}
-
-async fn publish_foreground_final(
-    bus: &Bus,
-    writer: &mut store::ForegroundPublication,
-    summary: &Summary,
-    notify: Option<&Seat>,
-    issue: u64,
-) -> anyhow::Result<bool> {
-    if !writer.write(bus, summary).await? {
-        return Ok(false);
-    }
-    if summary.status.is_final()
-        && let Err(e) = store::trim(bus, store::RUN_RETENTION).await
-    {
-        eprintln!("hgl-ai: trimming runs on the hub: {e}");
-    }
-    if let Some(to) = notify {
-        let from = hgl_ai_proto::build::builder_inbox(&summary.host)
-            .or_else(|_| Seat::new(summary.host.clone()))?;
-        if let Err(e) = store::send_receipt(bus, &from, to, summary, issue).await {
-            eprintln!("hgl-ai: {e}");
-        }
-    }
-    Ok(true)
 }
 
 use hgl_ai_build::request::choose;
@@ -3228,53 +3184,6 @@ mod tests {
     use super::*;
 
     use hgl_ai_proto::build::BuilderRecord;
-
-    #[cfg(feature = "integration-tests")]
-    #[tokio::test]
-    async fn foreground_recovers_lost_progress_and_final_acks_and_sends_the_receipt() {
-        let hub = hgl_ai_test_hub::TestHub::start();
-        let bus = Bus::connect_url(hub.url(), None).await.unwrap();
-        bus.provision().await.unwrap();
-        let mut summary: Summary = serde_json::from_value(serde_json::json!({
-            "v": 1, "id": "20261214-151010-aaaaaa", "repo": "demo", "head": "a".repeat(40),
-            "host": "lab1", "platform": Platform::current().unwrap(), "executor": "local",
-            "requester": "w1", "status": "running", "started_at": "20261214T151010Z",
-            "log_dir": "", "steps": []
-        }))
-        .unwrap();
-        let key = hgl_ai_proto::build::run_key(&summary.id);
-        let mut writer = store::ForegroundPublication::new().unwrap();
-        bus.lose_build_ack_fixture(&key);
-        assert!(writer.write(&bus, &summary).await.unwrap());
-        let current = store::run_revision(&bus, &summary.id).await.unwrap();
-        let mut duplicate = store::ForegroundPublication::new().unwrap();
-        assert!(!duplicate.write(&bus, &summary).await.unwrap());
-        assert_eq!(
-            store::run_revision(&bus, &summary.id).await.unwrap(),
-            current
-        );
-
-        summary.wall_ms = 42;
-        assert!(writer.write(&bus, &summary).await.unwrap());
-        summary.status = BuildStatus::Pass;
-        summary.ended_at = Some("20261214T151011Z".into());
-        let recipient = Seat::new("w2").unwrap();
-        bus.lose_build_ack_fixture(&key);
-        assert!(
-            publish_foreground_final(&bus, &mut writer, &summary, Some(&recipient), 7)
-                .await
-                .unwrap()
-        );
-        assert_eq!(
-            store::run_get(&bus, &summary.id).await.unwrap(),
-            Some(summary)
-        );
-        let receipts = bus
-            .read_notes(&[recipient], 1, 10, Duration::ZERO)
-            .await
-            .unwrap();
-        assert_eq!(receipts.len(), 1);
-    }
 
     #[test]
     fn only_the_requester_controller_and_console_can_cancel() {

@@ -48,11 +48,6 @@ impl ForegroundRun {
         self.lock.rewrite(run.started_at.as_bytes())
     }
 
-    /// Discard evidence of a definitively rejected invocation and keep its file locked.
-    pub fn clear_start(&self) -> io::Result<()> {
-        self.lock.rewrite(b"")
-    }
-
     pub fn forget(&self) {
         if self.lock.is_at(&self.path) {
             let _ = std::fs::remove_file(&self.path);
@@ -727,10 +722,9 @@ mod tests {
         let saved = store::run_get(&bus, &run.id).await.unwrap().unwrap();
         assert!(is_orphan_stop(&saved));
         assert_eq!(saved.wall_ms, 21);
-        assert!(matches!(
-            store::run_update_revision(&bus, &run, 0).await,
-            Err(StoreError::Bus(BusError::Conflict { .. }))
-        ));
+        store::run_put_foreground_progress(&bus, &run)
+            .await
+            .unwrap();
         assert_eq!(store::run_get(&bus, &run.id).await.unwrap(), Some(saved));
     }
 
@@ -759,7 +753,9 @@ mod tests {
         assert!(!tree_registry(&tree).join(empty).exists());
         assert!(tree_registry(&tree).join(&run.id).is_file());
 
-        store::run_update_revision(&bus, &run, 0).await.unwrap();
+        store::run_put_foreground_progress(&bus, &run)
+            .await
+            .unwrap();
         stop_tree_runs(&bus, &cfg, &seat, &tree).await.unwrap();
         assert!(!tree_registry(&tree).join(&run.id).exists());
         assert!(is_orphan_stop(

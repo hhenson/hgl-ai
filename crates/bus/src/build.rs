@@ -240,32 +240,24 @@ impl Bus {
         };
         #[cfg(feature = "integration-tests")]
         self.before_write(key).await;
-        let result = self
-            .guarded(&self.kv_subject(KV_BUILD, key), async {
-                let Some(expected) = revision else {
-                    return store.create(key, value.to_vec().into()).await.map_err(|e| {
-                        match e.kind() {
-                            kv::CreateErrorKind::AlreadyExists => conflict(),
-                            _ => nats(&format!("creating {key}"), e),
-                        }
-                    });
-                };
-                store
-                    .update(key, value.to_vec().into(), expected)
-                    .await
-                    .map_err(|e| match e.kind() {
-                        kv::UpdateErrorKind::WrongLastRevision => conflict(),
-                        _ => nats(&format!("updating {key}"), e),
-                    })
-            })
-            .await;
-        #[cfg(feature = "integration-tests")]
-        if result.is_ok() && self.lose_build_ack(key) {
-            return Err(BusError::Nats(
-                "fixture lost the build CAS acknowledgement".into(),
-            ));
-        }
-        result
+        self.guarded(&self.kv_subject(KV_BUILD, key), async {
+            let Some(expected) = revision else {
+                return store.create(key, value.to_vec().into()).await.map_err(|e| {
+                    match e.kind() {
+                        kv::CreateErrorKind::AlreadyExists => conflict(),
+                        _ => nats(&format!("creating {key}"), e),
+                    }
+                });
+            };
+            store
+                .update(key, value.to_vec().into(), expected)
+                .await
+                .map_err(|e| match e.kind() {
+                    kv::UpdateErrorKind::WrongLastRevision => conflict(),
+                    _ => nats(&format!("updating {key}"), e),
+                })
+        })
+        .await
     }
 
     /// Delete `key` and its history. A missing key is fine.
