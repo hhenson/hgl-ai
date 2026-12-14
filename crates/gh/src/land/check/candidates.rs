@@ -21,6 +21,7 @@ struct Checkout {
     commits: Vec<String>,
     dir: Arc<tempfile::TempDir>,
     histories: BTreeMap<String, BTreeSet<String>>,
+    landing_trees: BTreeMap<String, Option<String>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -28,6 +29,7 @@ pub(crate) struct Candidate {
     pub pr: u64,
     pub head: String,
     pub seq: u64,
+    pub predecessors: BTreeSet<u64>,
     author: Option<Seat>,
     branch: String,
 }
@@ -103,6 +105,21 @@ impl Candidates {
         &self.stream
     }
 
+    /// An ejected PR must pass on its own. The candidate checkout already
+    /// contains these pins and is invalidated whenever main or a head moves.
+    pub(crate) async fn landing_tree(&mut self, repo: &str, head: &str) -> Result<Option<String>> {
+        let git = self.git.get_mut(repo).expect("cached checkout");
+        if let Some(tree) = git.landing_trees.get(head) {
+            return Ok(tree.clone());
+        }
+        let tree = match history::merge_tree(git.dir.path(), &git.main, head).await? {
+            history::Prediction::Clean(tree) => Some(tree),
+            _ => None,
+        };
+        git.landing_trees.insert(head.to_owned(), tree.clone());
+        Ok(tree)
+    }
+
     async fn refresh(&mut self, bus: &Bus, s: &Settings) -> Result<()> {
         let (stream, first, last) = bus.notes_window().await?;
         if self.stream != stream {
@@ -170,6 +187,7 @@ impl Candidates {
                         commits,
                         dir: dir.clone(),
                         histories: BTreeMap::new(),
+                        landing_trees: BTreeMap::new(),
                     },
                 );
                 dir
@@ -219,16 +237,17 @@ impl Candidates {
                     branch: facts.pull.expect("read pull").branch,
                     head: p.head,
                     seq,
+                    predecessors: BTreeSet::new(),
                     author,
                 });
             }
         }
-        list.sort_by_key(|c| c.seq);
+        list.sort_by_key(|c| c.pr);
         if list.len() > 1 {
             self.git
                 .get_mut(repo)
                 .expect("cached checkout")
-                .order_stack(&mut list, &tips)
+                .mark_stack(&mut list, &tips)
                 .await?;
         }
         Ok(list)
@@ -236,9 +255,8 @@ impl Candidates {
 }
 
 impl Checkout {
-    /// Keep receipt order among unblocked candidates. A strict ancestor or
-    /// the winner of a shared-history tie must be projected first.
-    async fn order_stack(&mut self, list: &mut [Candidate], tips: &BTreeSet<String>) -> Result<()> {
+    /// Mark dependencies before the coordinator filters out failed cars.
+    async fn mark_stack(&mut self, list: &mut [Candidate], tips: &BTreeSet<String>) -> Result<()> {
         let mut ranks = BTreeMap::new();
         for c in list.iter() {
             if let std::collections::btree_map::Entry::Vacant(entry) =
@@ -259,18 +277,16 @@ impl Checkout {
             }
             ranks.insert(c.pr, stack::rank(&self.histories[&c.head], tips, c.pr));
         }
-        for start in 0..list.len() {
-            let rest = &mut list[start..];
-            let next = rest
+        for i in 0..list.len() {
+            let c = &list[i];
+            list[i].predecessors = list
                 .iter()
-                .position(|c| {
-                    !rest.iter().any(|p| {
-                        ranks[&p.pr] < ranks[&c.pr]
-                            && !self.histories[&c.head].is_disjoint(&self.histories[&p.head])
-                    })
+                .filter(|p| {
+                    ranks[&p.pr] < ranks[&c.pr]
+                        && !self.histories[&c.head].is_disjoint(&self.histories[&p.head])
                 })
-                .expect("minimum stack rank has no predecessor");
-            rest[..=next].rotate_right(1);
+                .map(|p| p.pr)
+                .collect();
         }
         Ok(())
     }

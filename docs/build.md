@@ -922,9 +922,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     With `[github.gate.<repo>] ahead = false`, a single request asks on `main`
     and `--ahead` projects the supplied order up to the first conflict or invalid PR,
     cancelling obsolete queued jobs and listing superseded running ones.
-  - **Clean queue** (hgl-ai#2057). With `ahead` enabled, only the coordinator
-    projects PRs passing Land items 1–4 and 6–7. It follows clean receipt order
-    among unblocked PRs. Ancestors precede descendants. For shared unlanded
+  - **Clean queue** (hgl-ai#2057, #2072). With `ahead` enabled, only the coordinator
+    projects PRs passing Land items 1–4 and 6–7. Unblocked PRs keep their
+    recorded places. A changed head keeps its place only for the same projected
+    tree. Holds remove a PR. New and returning PRs join at the back, breaking
+    simultaneous ties by PR number. Ancestors precede descendants. For shared unlanded
     history, projection and landing break cycles by fewest open tips contained,
     then lowest PR number. On each Ready watcher pass the coordinator fills
     free builder slots in that order, even for one clean PR or an unchanged
@@ -939,8 +941,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     confirms a PR landed or closed, the coordinator cancels its queued ahead
     jobs and asks builders to stop its running ones. Matching followers continue.
     A failure of the current projected tree goes to the Ready author and removes
-    that PR until a later clean receipt. Recompute the suffix before judging its
-    failures. This neither changes the landing gate nor sends a Land ask.
+    that PR. The failed head needs a later clean receipt. Reentry also requires
+    a pass on each platform for the current head merged onto main alone, under
+    the current recipe. The projected tree still needs its own gate. Recompute
+    the suffix before judging its failures.
   - `hgl-ai build compare REPO PR NAME --head SHA --base SHA [--builder LABEL] [--timeout
     DUR]` is the nightly stale-cache guard (hgl-ai#1066). It uses the current recipe,
     asks for either the warm or cold gate build that is missing or expired, follows one
