@@ -25,7 +25,7 @@ bypass() {
 }
 for arg in "$@"; do
     case "$arg" in
-        -include*|-imacros*|-Xclang|-Xpreprocessor|-Wp,*|@*|*.pch|*.gch|-B*|-specs*|--specs*|-wrapper)
+        -fdeps-*|-include*|-imacros*|-Xclang|-Xpreprocessor|-Wp,*|@*|*.pch|*.gch|-B*|-specs*|--specs*|-wrapper)
             bypass "$@" ;;
     esac
 done
@@ -49,7 +49,12 @@ if [[ $HGL_AI_CXX_HOST == linux ]]; then
             esac
             shift || return 1
         done
-        "$compiler" "${args[@]}" -E -fpch-preprocess 2>/dev/null |
+        # Without -MD, GCC can append dependency rules to files named in
+        # the environment. Only the real compilation may use those settings.
+        (
+            unset DEPENDENCIES_OUTPUT SUNPRO_DEPENDENCIES || exit 1
+            exec "$compiler" "${args[@]}" -E -fpch-preprocess
+        ) 2>/dev/null |
             LC_ALL=C grep -q '^#pragma GCC pch_preprocess'
         result=("${PIPESTATUS[@]}")
         [[ ${result[0]} == 0 && ${result[1]} == 1 ]]

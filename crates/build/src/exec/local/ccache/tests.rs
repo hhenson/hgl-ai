@@ -22,6 +22,8 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         esac
         case " $* " in
             *" -E "*)
+                [ -z "${DEPENDENCIES_OUTPUT+x}${SUNPRO_DEPENDENCIES+x}" ] || : > leaked-env
+                [ "$PROBE" != structured ] || : > unexpected-probe
                 [ "$*" = 'module.cpp -E -fpch-preprocess' ] || exit 1
                 case "$PROBE" in
                     pch) echo '#pragma GCC pch_preprocess "header.h.gch"' ;;
@@ -29,6 +31,10 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
                 esac
                 exit 0 ;;
         esac
+        [ "$DEPENDENCIES_OUTPUT" = env.d ] && [ "$SUNPRO_DEPENDENCIES" = sun.d ] || exit 1
+        if [ "$PROBE" = structured ]; then
+            [ "$1" = "-fdeps-file=structured.json" ] || exit 1
+        fi
         echo compile >> calls
         [ "$(wc -l < calls)" -gt 1 ] || exit 42
     "#,
@@ -46,6 +52,7 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         ("PROBE", "ordinary"),
         ("PROBE", "pch"),
         ("PROBE", "failed"),
+        ("PROBE", "structured"),
         ("GCC_EXEC_PREFIX", "other"),
         ("COMPILER_PATH", "other"),
     ] {
@@ -56,8 +63,11 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
             .env("HGL_AI_CXX_HOST", "linux")
             .env("CCACHE_STATSLOG", root.join(LOG))
             .env("HGL_AI_CCACHE", &ccache)
+            .env("DEPENDENCIES_OUTPUT", "env.d")
+            .env("SUNPRO_DEPENDENCIES", "sun.d")
             .env(key, value)
             .arg(&compiler)
+            .args((value == "structured").then_some("-fdeps-file=structured.json"))
             .args([
                 "-MD",
                 "-MF",
@@ -68,6 +78,8 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
                 "module.o",
             ]);
         assert_eq!(run.status().unwrap().code(), Some(42));
+        assert!(!root.join("leaked-env").exists());
+        assert!(!root.join("unexpected-probe").exists());
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "compile\n");
         fs::remove_file(root.join("calls")).unwrap();
         let key = root.join("key");
