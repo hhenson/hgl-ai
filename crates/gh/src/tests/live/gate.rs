@@ -1033,6 +1033,77 @@ async fn a_missing_sdk_tag_gate_retry_skips_other_read_only_tags() {
 }
 
 #[tokio::test]
+async fn sdk_retry_recovery_ignores_unrelated_traffic_during_the_retained_scan() {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    use hgl_ai_proto::{Kind, Note, Seat, build::builder_inbox};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let builds = controller_builds();
+    let mut peer = missing_tag_request(&r, &builds).await;
+    peer.label = "peer".into();
+    peer.inbox = builder_inbox("peer").unwrap();
+    peer.sdks.as_mut().unwrap().insert("runtime".into());
+    peer.hgraph_sdk_tags = Some(["1.2.4".into()].into());
+    r.b.builder_put(&peer).await.unwrap();
+    let request = async |client: &Bus| {
+        verdict_state(
+            Some(client),
+            Some(&builds),
+            "demo",
+            7,
+            r.name,
+            &r.head,
+            &r.m1,
+        )
+        .await
+        .unwrap()
+    };
+    // Drop the sender with a queued run and no delivery.
+    let pause = r.b.pause_write_fixture(&peer.inbox.subject(), 0);
+    tokio::select! {
+        _ = pause.wait() => {}
+        state = request(&r.b) => panic!("missed publish: {state:?}"),
+    }
+    let queued = store::runs(&r.b, None, false, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.host == peer.label)
+        .unwrap();
+    let msg_id = format!("sdk-retry-{}", queued.id);
+    let other = bus(&r.h).await;
+    let scan = other.pause_retained_note_fixture(&msg_id);
+    let mut recovery = Box::pin(request(&other));
+    tokio::select! {
+        _ = scan.wait() => {}
+        state = &mut recovery => panic!("missed retained scan: {state:?}"),
+    }
+    r.b.send(&Note::new(
+        Seat::new("w1").unwrap(),
+        Seat::new("w2").unwrap(),
+        Kind::Note,
+        "unrelated traffic",
+    ))
+    .await
+    .unwrap();
+    // Catch the first conflict even if a second attempt would eventually succeed.
+    let rescan = other.pause_retained_note_fixture(&msg_id);
+    let state = tokio::select! {
+        _ = async { scan.wait().await; rescan.wait().await; } => panic!("unrelated note forced a rescan"),
+        state = recovery => state,
+    };
+    assert!(matches!(state, VerdictState::Building(s) if s.contains(&queued.id)));
+    assert!(
+        r.b.retained_note(Some(&peer.inbox), 1, &msg_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn sdk_retry_recovery_fences_a_delayed_publisher_at_the_attempt_limit() {
     use crate::builds::{MAX_ASKS, VerdictState, verdict_state};
     use hgl_ai_build::store;

@@ -327,23 +327,21 @@ impl GateBuilds {
         let id = asked.id.as_str();
         hgl_ai_proto::build::check_build_id(id)?;
         let msg_id = asked.message_id();
-        // A tag sender and recovery compete on the same run revision. Reserve
-        // *after* reading it and *before* checking the broker for delivery.
-        // An earlier sender either reached the broker or loses its position.
-        // A later sender must win the run CAS against cancellation to publish.
         let run = store::run_revision(bus, id).await.map_err(store_err)?;
-        let tag_position = if asked.sdk_tag.is_some() {
-            Some(bus.reserve_note_position().await?)
-        } else {
-            None
-        };
-        if (recovering || tag_position.is_some() && run.is_some())
-            && bus
+        let tagged = asked.sdk_tag.is_some();
+        if recovering || tagged && run.is_some() {
+            if tagged {
+                // Close older senders' positions after reading the run revision.
+                // Any delivery that beat this marker is visible to the scan.
+                bus.reserve_note_position().await?;
+            }
+            if bus
                 .retained_note(Some(&builder.inbox), 1, &msg_id)
                 .await?
                 .is_some()
-        {
-            return Ok(true);
+            {
+                return Ok(true);
+            }
         }
         let mut job = self.job(w, id)?;
         job.at_ready = at_ready;
@@ -399,26 +397,27 @@ impl GateBuilds {
         {
             return Ok(false);
         }
-        if revision == 0 || tag_position.is_some() {
+        let mut position = None;
+        if revision == 0 || tagged {
             confirm_dispatch(bus, lock).await?;
+            if tagged {
+                // Reserve after the scan so unrelated traffic during it cannot
+                // force a rescan. We must still win the CAS against cancellation.
+                position = Some(bus.reserve_note_position().await?);
+            }
             match store::run_update(bus, &summary, revision).await {
                 Ok(()) => {}
-                Err(store::StoreError::Bus(BusError::Conflict { .. }))
-                    if asked.sdk_tag.is_none() => {}
+                Err(store::StoreError::Bus(BusError::Conflict { .. })) if !tagged => {}
                 Err(e) => return Err(store_err(e)),
             }
         }
-        let position = if tag_position.is_none()
-            && matches!(requests, Requests::Ready(..) | Requests::Manual(..))
-        {
+        if !tagged && matches!(requests, Requests::Ready(..) | Requests::Manual(..)) {
             // Reserve *before* confirming. The next owner's pre-scan marker
             // closes this position even if we stall inside the send. An
             // unrelated note also conflicts, so try_verdict_for re-reads
             // the intent and confirms the lease again on recovery.
-            Some(bus.reserve_note_position().await?)
-        } else {
-            tag_position
-        };
+            position = Some(bus.reserve_note_position().await?);
+        }
         confirm_dispatch(bus, lock).await?;
         if let Some(position) = position {
             bus.send_with_id_after(&note, &msg_id, &position).await?;
