@@ -222,13 +222,9 @@ pub struct Snapshot {
     pub priority_gaps: Vec<EvidenceGap>,
 }
 
-/// Read the hub without changing fleet state. Read retained revisions so a build
-/// that has already resumed or finished still contributes its shutdown requeue.
-pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError> {
-    let (bridges, builders) = tokio::try_join!(Box::pin(bus.hosts()), Box::pin(bus.builders()))?;
-    let cutoff = (now - REQUEUE_WINDOW).timestamp();
+async fn run_keys(bus: &Bus) -> Result<BTreeSet<String>, StoreError> {
     // The same prefix also contains run.e.<label> builder ownership records.
-    let mut keys: BTreeSet<_> = bus
+    Ok(bus
         .build_keys("run.")
         .await?
         .into_iter()
@@ -236,8 +232,18 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
             key.strip_prefix("run.")
                 .is_some_and(|id| check_build_id(id).is_ok())
         })
-        .collect();
+        .collect())
+}
+
+/// Read the hub without changing fleet state. Read retained revisions so a build
+/// that has already resumed or finished still contributes its shutdown requeue.
+pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError> {
+    let (bridges, builders) = tokio::try_join!(Box::pin(bus.hosts()), Box::pin(bus.builders()))?;
+    let cutoff = (now - REQUEUE_WINDOW).timestamp();
+    let (_, cursor_revision) = bus.state_last(REOFFER_PENDING).await?;
+    let mut keys = run_keys(bus).await?;
     let mut runs = Vec::new();
+    let mut running = Vec::new();
     let mut requeues = BTreeMap::new();
     // Bracket the cursor and inbox observations with the run revision.
     // A move can invalidate even a *missing* delivery. Revisit only changed
@@ -249,7 +255,7 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
             .buffered(16);
         while let Some((key, (activity, events))) = reads.try_next().await? {
             match activity {
-                Activity::Active(run) => runs.push(run),
+                Activity::Running(run, revision) => running.push((run, revision)),
                 Activity::Queued(q) => {
                     queued.insert(q.run.id.clone(), q);
                 }
@@ -261,7 +267,15 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
         // Discover jobs without a record on the first pass only.
         let lanes = if pass == 0 { builders.as_slice() } else { &[] };
         match_deliveries(bus, lanes, &keys, &mut queued).await?;
-        keys.clear();
+        // A move installs the first run before reserving the cursor. The
+        // source can then acknowledge before we scan it, even while the peer
+        // has no delivery. Include new keys if any move crossed discovery,
+        // including one whose cursor has already been cleared.
+        if pass == 0 && bus.state_last(REOFFER_PENDING).await?.1 != cursor_revision {
+            keys = run_keys(bus).await?.difference(&keys).cloned().collect();
+        } else {
+            keys.clear();
+        }
         for (id, mut q) in queued {
             let key = run_key(&id);
             if bus.build_revision(&key).await? != q.revision {
@@ -271,7 +285,32 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
                 runs.push(q.run);
             }
         }
+        // Running can still be a provisional claim, including on a retry.
+        // Confirm it after delivery reconciliation. Progress writes can
+        // change its revision without returning the job to the queue.
+        if !keys.is_empty() {
+            continue;
+        }
+        let mut confirmed = Vec::new();
+        for (mut run, revision) in running {
+            let key = run_key(&run.id);
+            let Some(latest) = bus.build_get(&key).await? else {
+                continue;
+            };
+            if latest.revision != revision {
+                run = decode_run(&key, &latest.value)?;
+            }
+            match run.status {
+                BuildStatus::Running => confirmed.push((run, latest.revision)),
+                BuildStatus::Queued => {
+                    keys.insert(key);
+                }
+                _ => {}
+            }
+        }
+        running = confirmed;
         if keys.is_empty() {
+            runs.extend(running.into_iter().map(|(run, _)| run));
             return Ok(Snapshot {
                 bridges,
                 builders,
@@ -349,7 +388,7 @@ fn decode_run(key: &str, bytes: &[u8]) -> Result<Summary, StoreError> {
 }
 
 enum Activity {
-    Active(Summary),
+    Running(Summary, u64),
     Queued(QueuedRun),
     Inactive,
 }
@@ -388,7 +427,7 @@ async fn read_run(
         }
     }
     if run.status == BuildStatus::Running {
-        return Ok((Activity::Active(run), requeues));
+        return Ok((Activity::Running(run, latest.revision), requeues));
     }
     if run.status == BuildStatus::Queued {
         // Even a revision that fell out of history needs reconciliation.

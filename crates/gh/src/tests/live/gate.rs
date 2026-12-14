@@ -1857,6 +1857,113 @@ async fn queued_health_does_not_pair_a_claimed_delivery_with_an_old_run() {
     r.stop().await;
 }
 
+#[tokio::test]
+async fn queued_health_retry_sees_a_rollback_after_reading_running() {
+    use hgl_ai_build::{fleet_health, request, store};
+    use hgl_ai_proto::build::{BuildStatus, run_key};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = idle_holder(&r, &[]).await;
+    let _ = building(&r, 7).await;
+    let source = request::load(&r.b, old).await.unwrap();
+    let q = &source.queued[0];
+    store::run_put(&r.b, &q.run).await.unwrap();
+    let key = run_key(&q.job.id);
+    let revision = r.b.build_revision(&key).await.unwrap();
+    let now = chrono::DateTime::from_timestamp(q.offered_at.unwrap() + 960, 0).unwrap();
+    let reader = bus(&r.h).await;
+    let target = format!("after-read:{key}");
+    let first = reader.pause_write_fixture(&target, 0);
+    let (snapshot, ()) = tokio::join!(fleet_health::read(&reader, now), async {
+        first.wait().await;
+        let mut running = q.run.clone();
+        running.status = BuildStatus::Running;
+        running.started_at = hgl_ai_proto::utc_stamp(now);
+        let claimed = store::claim_running(&r.b, &running, revision, q.seq)
+            .await
+            .unwrap();
+        // Skip the ownership lookup in the first inbox scan. Stop when
+        // the retry has read the provisional Running revision.
+        let retry = reader.pause_write_fixture(&target, 1);
+        first.wait().await;
+        retry.wait().await;
+        store::rollback_claim(&r.b, &q.run, claimed).await.unwrap();
+        retry.wait().await;
+    });
+    let snapshot = snapshot.unwrap();
+    let findings = fleet_health::evaluate(
+        &Default::default(),
+        Duration::from_secs(3600),
+        &snapshot,
+        now,
+    );
+    assert!(
+        matches!(findings.as_slice(),
+        [fleet_health::Finding::QueuedBuild { build_id, elapsed_secs: 960, .. }]
+        if build_id == &q.job.id),
+        "{findings:?}"
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_finds_a_first_record_move_after_source_ack() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{fleet_health, request, store};
+    use hgl_ai_proto::build::run_key;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = super::train::parked_builder(&r).await;
+    let mut peer = idle_peer(&r, &old, "spare").await;
+    peer.busy = 0;
+    r.b.builder_put(&peer).await.unwrap();
+    let (job, _) = unrecorded_iteration(&r, &old).await;
+    let source = request::load(&r.b, old.clone()).await.unwrap();
+    let q = &source.queued[0];
+    assert_eq!(q.revision, 0);
+    let mut inbox = r.b.inbox(&old.inbox).await.unwrap();
+    let delivery = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    assert_eq!(delivery.seq, q.seq);
+    let now = chrono::DateTime::from_timestamp(q.offered_at.unwrap() + 960, 0).unwrap();
+
+    // Reading an unrelated record places the cut after key enumeration
+    // and before the first inbox scan. Neither inbox will have the job.
+    let mut other = q.run.clone();
+    other.id = "20261201-120000-aabbcc".into();
+    store::run_put(&r.b, &other).await.unwrap();
+    let reader = bus(&r.h).await;
+    let pause = reader.pause_write_fixture(&format!("after-read:{}", run_key(&other.id)), 0);
+    let (snapshot, ()) = tokio::join!(fleet_health::read(&reader, now), async {
+        pause.wait().await;
+        assert!(reoffer::commit(&r.b, &source, q, &peer, 0).await.unwrap());
+        delivery.ack().await.unwrap();
+        assert!(r.b.builder_deliveries(&old.inbox).await.unwrap().is_empty());
+        assert!(
+            r.b.builder_deliveries(&peer.inbox)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        pause.wait().await;
+    });
+    let snapshot = snapshot.unwrap();
+    let findings = fleet_health::evaluate(
+        &Default::default(),
+        Duration::from_secs(3600),
+        &snapshot,
+        now,
+    );
+    assert!(
+        matches!(findings.as_slice(),
+        [fleet_health::Finding::QueuedBuild { builder, build_id, elapsed_secs: 960 }]
+        if builder == &peer.label && build_id == &job.id),
+        "{findings:?}"
+    );
+    r.stop().await;
+}
+
 /// A real destination lane and a full source. Restart with the source's
 /// delivery still outstanding, after winning the run CAS and before dispatch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2030,20 +2137,12 @@ async fn queued_reoffer_respects_drain_last_slot_pins_and_a_concurrent_claim() {
     r.stop().await;
 }
 
-#[tokio::test]
-async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain() {
-    use crate::power::reoffer;
-    use hgl_ai_build::{request, store};
+async fn unrecorded_iteration(
+    r: &GateRig,
+    first: &hgl_ai_proto::build::BuilderRecord,
+) -> (BuildJob, Note) {
+    use hgl_ai_build::request;
     use hgl_ai_proto::build::{new_build_id, reply_seat};
-    let Some(r) = GateRig::start(false).await else {
-        return;
-    };
-    let b = &r.b;
-    let sender = settings().coord_seat;
-    let mut first = super::train::parked_builder(&r).await;
-    let mut peer = idle_peer(&r, &first, "spare").await;
-    peer.busy = 0;
-    b.builder_put(&peer).await.unwrap();
     let id = new_build_id();
     let job = BuildJob {
         v: 1,
@@ -2067,10 +2166,28 @@ async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain(
         recipe_rev: Some(r.rev().await),
         steps: Some(vec!["check".into()]),
     };
-    let note = request::note(sender.clone(), &first, &job).unwrap();
-    b.send_with_id(&note, &format!("auto-build-{id}"))
+    let note = request::note(settings().coord_seat, first, &job).unwrap();
+    r.b.send_with_id(&note, &format!("auto-build-{id}"))
         .await
         .unwrap();
+    (job, note)
+}
+
+#[tokio::test]
+async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let b = &r.b;
+    let sender = settings().coord_seat;
+    let mut first = super::train::parked_builder(&r).await;
+    let mut peer = idle_peer(&r, &first, "spare").await;
+    peer.busy = 0;
+    b.builder_put(&peer).await.unwrap();
+    let (job, note) = unrecorded_iteration(&r, &first).await;
+    let id = job.id.clone();
     let source = request::load(b, first.clone()).await.unwrap();
     let q = &source.queued[0];
     assert_eq!(q.revision, 0);
