@@ -25,6 +25,8 @@ struct Slot<'a> {
     deps: Vec<usize>,
     summary: Option<StepSummary>,
     prepared: Option<(StepSpec, StepSummary)>,
+    // A sibling stopped the build after this grant was shown in progress.
+    unlaunched_wait_ms: Option<u64>,
 }
 
 impl<'a> Slot<'a> {
@@ -67,6 +69,7 @@ impl<'a> Schedule<'a> {
                     deps,
                     summary: None,
                     prepared: None,
+                    unlaunched_wait_ms: None,
                 }
             })
             .collect();
@@ -105,6 +108,7 @@ impl<'a> Schedule<'a> {
         let slot = &self.slots[index];
         let step = slot.step;
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
+        st.admission_wait_ms = slot.unlaunched_wait_ms;
         st.index = u32::try_from(index + 1).ok();
         st.selection = slot.plan.selection;
         st.trigger_skip = slot.plan.trigger_skip;
@@ -495,7 +499,9 @@ pub(super) fn run(
             }
             let guard = closing.lock().unwrap();
             if *guard {
-                // Let the queued completion choose the skip reason.
+                // Let the queued completion choose the skip reason. The
+                // grant already consumed the pool's record of this wait.
+                state.slots[index].unlaunched_wait_ms = st.admission_wait_ms;
                 state.slots[index].summary = None;
                 continue;
             }

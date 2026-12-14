@@ -1625,18 +1625,43 @@ fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
 
 #[test]
 fn failure_delivered_in_progress_prevents_the_next_launch() {
-    let mut build = Build::new(&[("fails", &[]), ("prepared", &[])]);
+    check_progress_rollback(
+        Build::new(&[("fails", &[]), ("prepared", &[])]),
+        None,
+        || {},
+    );
+}
+
+#[test]
+fn failure_delivered_in_progress_keeps_the_unlaunched_steps_wait() {
+    let mut host = super::admission::Host::new(2 << 30, 32, true);
+    let time = host.script_clock();
+    let held = host.build().client(|| {}).take(1 << 30, false).unwrap();
+    let build = pooled_build(&host, &[("fails", 1, None), ("prepared", 1, Some("other"))]);
+    check_progress_rollback(build, Some(7000), || {
+        host.wait_for_queued();
+        time(7);
+        drop(held);
+    });
+}
+
+fn check_progress_rollback(
+    mut build: Build,
+    expected_wait: Option<u64>,
+    on_start: impl FnOnce() + Send,
+) {
     build.opts.gate = true;
     let release = Gate::new();
     let delivered = Gate::new();
     let hook = std::sync::Mutex::new(None);
-    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let first = std::sync::Mutex::new(Some(on_start));
     let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
         assert_eq!(step.name, "fails");
         let tx = delivered.tx.clone();
         *hook.lock().unwrap() = Some(cancel.hook(move || tx.send(()).unwrap()));
         // Only the retry's failure is final; it fails at once.
-        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        if let Some(on_start) = first.lock().unwrap().take() {
+            on_start();
             release.wait();
         }
         StepRun {
@@ -1644,9 +1669,11 @@ fn failure_delivered_in_progress_prevents_the_next_launch() {
             ..Default::default()
         }
     });
+    let mut published_wait = None;
     let summary = build
         .run::<2>(&exec, &Cancel::default(), |s| {
             if statuses(s) == [StepStatus::Running; 2] {
+                published_wait = s.steps[1].admission_wait_ms;
                 release.open();
                 delivered.wait();
             }
@@ -1655,6 +1682,8 @@ fn failure_delivered_in_progress_prevents_the_next_launch() {
     assert_eq!(statuses(&summary), [StepStatus::Fail, StepStatus::Skipped]);
     assert_eq!(summary.steps[1].reason.as_deref(), Some("earlier failure"));
     assert!(summary.steps[1].start_offset_ms.is_none());
+    assert_eq!(published_wait, expected_wait);
+    assert_eq!(summary.steps[1].admission_wait_ms, published_wait);
 }
 
 #[test]
