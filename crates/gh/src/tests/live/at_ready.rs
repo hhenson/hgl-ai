@@ -105,6 +105,33 @@ struct Rig {
     cancel_fails: AtomicUsize,
 }
 
+/// Drive the Ready ledger on the ahead fixture's real Git histories.
+pub(super) async fn look_at_ready(fx: &Fixture, bus: &Bus, ready: Option<(u64, &str)>) {
+    let clock = Scripted::new();
+    if let Some((pr, head)) = ready {
+        let mut note = Note::new(
+            Seat::new("w1").unwrap(),
+            fx.s.controller.clone(),
+            Kind::Ready,
+            "[codex] Ready",
+        );
+        note.repo = Some("demo".into());
+        note.issue = pr;
+        note.head = Some(head.into());
+        note.created_at = hgl_ai_proto::utc_stamp(clock.now());
+        bus.send(&note).await.unwrap();
+    }
+    let ports = TestPorts {
+        fx,
+        s: &fx.s,
+        cancel_fails: &AtomicUsize::new(0),
+        before: Mutex::new(None),
+    };
+    at_ready::look(&ports, bus, &fx.s, &fx.s.coord_seat, &clock)
+        .await
+        .unwrap();
+}
+
 impl Rig {
     async fn start() -> Option<Rig> {
         let r = GateRig::start(false).await?;
