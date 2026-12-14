@@ -2,11 +2,11 @@
 //! Use the coordinator's open PR snapshot and the same note fold as `land pending`.
 use std::collections::BTreeSet;
 
-pub use crate::land::queue::{OpenAsk, OperatorInbox};
 use chrono::{DateTime, TimeDelta, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_owner::event::{EVENT_VERSION, LandAskId, OperatorAlert, Status, status_subject};
 use hgl_ai_proto::{Seat, parse_stamp, utc_stamp};
+use serde::{Deserialize, Serialize};
 
 use crate::forge::Forge;
 use crate::land::queue::{self, LandAsk};
@@ -15,6 +15,32 @@ use crate::{Error, Result, Settings, short};
 
 pub const KEY: &str = hgl_ai_proto::KEY_COORD_OPERATOR;
 const SILENT_AFTER: TimeDelta = TimeDelta::minutes(20);
+
+/// Check freshness and the current notes stream, inbox and PR before acting
+/// on this observation.
+#[derive(Serialize, Deserialize)]
+pub struct OperatorInbox {
+    pub stream: String,
+    pub checked_at: DateTime<Utc>,
+    pub ack_floor: u64,
+    pub last_ack_at: Option<DateTime<Utc>>,
+    pub open: Vec<OpenAsk>,
+    /// Asks an exact PR read found closed or at another head. A later scan
+    /// that omits their PR does not revive them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub resolved: BTreeSet<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct OpenAsk {
+    pub seq: u64,
+    pub repo: String,
+    pub pr: u64,
+    pub head: String,
+    pub asked_at: DateTime<Utc>,
+    pub acknowledged: bool,
+    pub alerted: bool,
+}
 
 /// What the scan says about an ask's PR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,9 +106,6 @@ impl OperatorInbox {
             last_ack_at,
             open,
             resolved,
-            through: 0,
-            unlisted: Default::default(),
-            replay_from: None,
         }
     }
 
@@ -139,17 +162,9 @@ impl OperatorInbox {
         }
     }
 
-    async fn save(
-        &mut self,
-        bus: &Bus,
-        revision: u64,
-        history: &mut queue::History,
-    ) -> Result<u64> {
-        history.checkpoint(self);
+    async fn save(&self, bus: &Bus, revision: u64) -> Result<u64> {
         let value = serde_json::to_string(self).expect("operator snapshot encodes");
-        let saved = bus.state_replace(KEY, &value, revision).await?;
-        history.committed = self.replay_from.is_none().then_some(saved);
-        Ok(saved)
+        Ok(bus.state_replace(KEY, &value, revision).await?)
     }
 
     /// Apply every control that arrived during replay or an exact read.
@@ -160,7 +175,7 @@ impl OperatorInbox {
         settings: &Settings,
         history: &mut queue::History,
     ) -> Result<Option<Vec<LandAsk>>> {
-        let notes = history.refresh(bus, settings, Some(self)).await?;
+        let notes = history.refresh(bus, settings).await?;
         if notes.stream != self.stream {
             return Ok(None);
         }
@@ -251,7 +266,7 @@ impl OperatorInbox {
                 .seq;
             self.mark_alerted(seq);
         }
-        self.save(bus, revision, history)
+        self.save(bus, revision)
             .await
             .map_err(|e| super::first_error(failed.take(), e))?;
         failed.map_or(Ok(()), Err)
@@ -269,13 +284,15 @@ pub(crate) async fn check<F: Forge>(
     now: impl FnOnce() -> DateTime<Utc>,
     forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
 ) -> Result<()> {
-    let (previous, revision) = OperatorInbox::load(bus).await?;
-    // Only reuse a fold published by this process at the revision just read.
-    // A failed CAS or interrupted round may have consumed uncommitted notes.
-    if history.committed != Some(revision) {
-        *history = queue::History::default();
-    }
-    let notes = history.refresh(bus, settings, previous.as_ref()).await?;
+    let (entry, revision) = bus.state_last_bytes(KEY).await?;
+    // An unreadable snapshot must not stop every later scan. Replay of the
+    // status subject recovers alerts already raised.
+    let previous = entry.and_then(|e| {
+        serde_json::from_slice::<OperatorInbox>(&e)
+            .inspect_err(|e| tracing::warn!("ignoring an invalid {KEY} snapshot: {e}"))
+            .ok()
+    });
+    let notes = history.refresh(bus, settings).await?;
     let ack = bus.inbox_ack(&Seat::new("operator")?).await?;
     let prior: BTreeSet<u64> = previous
         .iter()
@@ -302,7 +319,7 @@ pub(crate) async fn check<F: Forge>(
         },
         previous.as_ref(),
     );
-    let revision = snapshot.save(bus, revision, history).await?;
+    let revision = snapshot.save(bus, revision).await?;
     if prs.is_none() {
         return Ok(());
     }

@@ -1,6 +1,6 @@
 //! Open operator Land asks, folded from the retained notes and reconciled with the forge.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use hgl_ai_bus::StreamNote;
 use hgl_ai_proto::build::check_repo;
 use hgl_ai_proto::{Kind, Note, Seat, check_head, parse_stamp, repo_key, utc_stamp};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use super::forge::Forge;
 use super::{Bus, Error, Guard, Result, Settings, forge, hold_active, precheck, state};
@@ -184,152 +184,22 @@ pub fn fold(
     controller: &Seat,
     operator: &Seat,
 ) -> Vec<LandAsk> {
-    let mut fold = Fold::default();
-    apply(&mut fold, notes, controller, operator, 0);
-    sorted(fold.open)
-}
-
-/// Check freshness and the current notes stream, inbox and PR before acting
-/// on this observation.
-#[derive(Serialize, Deserialize)]
-pub struct OperatorInbox {
-    pub stream: String,
-    pub checked_at: DateTime<Utc>,
-    pub ack_floor: u64,
-    pub last_ack_at: Option<DateTime<Utc>>,
-    pub open: Vec<OpenAsk>,
-    /// Asks an exact PR read found closed or at another head. A later scan
-    /// that omits their PR does not revive them.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub resolved: BTreeSet<u64>,
-    /// Notes folded through this sequence. Zero on legacy snapshots.
-    #[serde(default)]
-    pub(crate) through: u64,
-    /// Live in the note fold, but omitted by the PR scan or exact read.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) unlisted: Origins,
-    /// First unlisted ask that did not fit. Replay the suffix from notes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) replay_from: Option<u64>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct OpenAsk {
-    pub seq: u64,
-    pub repo: String,
-    pub pr: u64,
-    pub head: String,
-    pub asked_at: DateTime<Utc>,
-    pub acknowledged: bool,
-    pub alerted: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Origin {
-    repo: String,
-    pr: u64,
-    head: String,
-    asked_at: String,
-}
-
-type Origins = BTreeMap<u64, Origin>;
-
-impl OperatorInbox {
-    fn covered(&self) -> u64 {
-        self.replay_from
-            .map_or(self.through, |seq| seq.saturating_sub(1))
-    }
-
-    pub(crate) async fn load(bus: &Bus) -> Result<(Option<Self>, u64)> {
-        let key = hgl_ai_proto::KEY_COORD_OPERATOR;
-        let (entry, revision) = bus.state_last_bytes(key).await?;
-        let Some(bytes) = entry else {
-            return Ok((None, revision));
-        };
-        let previous = match serde_json::from_slice(&bytes) {
-            Ok(snapshot) => Some(snapshot),
-            Err(error) => {
-                tracing::warn!("ignoring an invalid {key} snapshot: {error}");
-                bus.state_before(key, revision)
-                    .await?
-                    .iter()
-                    .rev()
-                    .find_map(|value| serde_json::from_slice(value).ok())
-            }
-        };
-        Ok((previous, revision))
-    }
-}
-
-#[derive(Clone, Default)]
-struct Fold {
-    open: BTreeMap<(String, u64), LandAsk>,
-    // The body of each ask must still have a retained source note.
-    latest: BTreeMap<(String, u64), u64>,
-    deleted: BTreeSet<u64>,
-}
-
-impl Fold {
-    fn resume(saved: &OperatorInbox) -> Self {
-        let mut fold = Self::default();
-        for a in &saved.open {
-            fold.seed(a.seq, &a.repo, a.pr, &a.head, utc_stamp(a.asked_at));
-        }
-        for (&seq, a) in &saved.unlisted {
-            fold.seed(seq, &a.repo, a.pr, &a.head, a.asked_at.clone());
-        }
-        fold
-    }
-
-    fn seed(&mut self, seq: u64, repo: &str, pr: u64, head: &str, asked_at: String) {
-        self.open.insert(
-            key(repo, pr),
-            LandAsk {
-                repo: repo.to_owned(),
-                pr,
-                head: head.to_owned(),
-                seq,
-                asked_at,
-                body: String::new(),
-            },
-        );
-    }
-
-    fn expire(&mut self, first: u64) {
-        self.latest
-            .retain(|k, last| *last >= first && self.open.contains_key(k));
-        self.open.retain(|k, _| self.latest.contains_key(k));
-    }
+    let mut open = BTreeMap::new();
+    apply(&mut open, notes, controller, operator);
+    sorted(open)
 }
 
 fn apply(
-    fold: &mut Fold,
+    open: &mut BTreeMap<(String, u64), LandAsk>,
     notes: impl IntoIterator<Item = StreamNote>,
     controller: &Seat,
     operator: &Seat,
-    covered: u64,
 ) {
-    let open = &mut fold.open;
     for StreamNote { seq, note, .. } in notes {
-        // The checkpoint already applied controls in this prefix, including
-        // scoped withdrawals of expired originals. Recover bodies only.
-        if seq <= covered {
-            if let Some(new) = ask(&note, controller, operator) {
-                let k = key(&new.repo, new.pr);
-                if let Some(current) = open.get_mut(&k)
-                    && seq >= current.seq
-                    && current.head == new.head
-                {
-                    current.body = new.body;
-                    fold.latest.insert(k, seq);
-                }
-            }
-            continue;
-        }
         if let Some((repo, pr, head)) = landed(&note, controller) {
             if open
                 .get(&(repo.clone(), pr))
-                .is_some_and(|ask| seq >= ask.seq && ask.head.eq_ignore_ascii_case(head))
+                .is_some_and(|ask| ask.head.eq_ignore_ascii_case(head))
             {
                 open.remove(&(repo, pr));
             }
@@ -338,8 +208,7 @@ fn apply(
         if let Some(update) = withdrawal(&note, controller, operator) {
             let key = (update.repo, update.pr);
             if open.get(&key).is_some_and(|ask| {
-                seq >= ask.seq
-                    && update.seq.is_none_or(|seq| ask.seq == seq)
+                update.seq.is_none_or(|seq| ask.seq == seq)
                     && update
                         .head
                         .is_none_or(|head| ask.head.eq_ignore_ascii_case(head))
@@ -352,26 +221,12 @@ fn apply(
             continue;
         };
         new.seq = seq;
-        let k = key(&new.repo, new.pr);
-        // A listed ask can be newer than the suffix we must replay.
-        if open.get(&k).is_some_and(|current| current.seq > seq) {
-            continue;
-        }
-        // A missing note between copies might have withdrawn the first one.
-        let prior = fold.latest.insert(k.clone(), seq);
-        match open.get_mut(&k) {
-            Some(current)
-                if current.head == new.head
-                    && fold
-                        .deleted
-                        .range(prior.unwrap_or(current.seq)..seq)
-                        .next()
-                        .is_none() =>
-            {
+        match open.get_mut(&key(&new.repo, new.pr)) {
+            Some(current) if current.head == new.head => {
                 current.body = new.body;
             }
             _ => {
-                open.insert(k, new);
+                open.insert(key(&new.repo, new.pr), new);
             }
         }
     }
@@ -387,113 +242,44 @@ fn sorted(open: BTreeMap<(String, u64), LandAsk>) -> Vec<LandAsk> {
 
 /// Read the retained operator and broadcast notes without spending an inbox delivery.
 pub async fn history(bus: &Bus, settings: &Settings) -> Result<Vec<LandAsk>> {
-    let (snapshot, _) = OperatorInbox::load(bus).await?;
-    Ok(History::default()
-        .refresh(bus, settings, snapshot.as_ref())
-        .await?
-        .asks)
+    let mut open = BTreeMap::new();
+    read_into(bus, settings, &mut open, 1, u64::MAX).await?;
+    Ok(sorted(open))
 }
 
-/// Repeated scans only read new pages. Apply controls before expiring an
-/// original so a retained duplicate keeps its sequence and replay boundary.
+/// Repeated coordinator scans only read new pages. Replay if retention has
+/// removed an original ask (a retained duplicate may now be the first ask).
 #[derive(Default)]
 pub(crate) struct History {
-    pub(crate) committed: Option<u64>,
     stream: String,
     through: u64,
-    fold: Fold,
+    open: BTreeMap<(String, u64), LandAsk>,
 }
 
+/// One refreshed view of the open asks.
 pub(crate) struct Refreshed {
     pub stream: String,
     pub asks: Vec<LandAsk>,
 }
 
 impl History {
-    /// Save only identities still live at the checkpoint. Closed groups
-    /// consume no space, and most identities are already in the inbox.
-    pub(crate) fn checkpoint(&self, inbox: &mut OperatorInbox) {
-        inbox.through = self.through;
-        inbox.replay_from = None;
-        let listed: BTreeSet<_> = inbox.open.iter().map(|a| a.seq).collect();
-        inbox.unlisted = self
-            .fold
-            .open
-            .values()
-            .filter(|a| !listed.contains(&a.seq))
-            .map(|a| {
-                (
-                    a.seq,
-                    Origin {
-                        repo: a.repo.clone(),
-                        pr: a.pr,
-                        head: a.head.clone(),
-                        asked_at: a.asked_at.clone(),
-                    },
-                )
-            })
-            .collect();
-        // Give the visible inbox priority. Remove newest origins first so
-        // the shortest possible suffix has to be rebuilt on restart.
-        if !inbox.unlisted.is_empty() {
-            let mut bytes = serde_json::to_vec(inbox).unwrap().len();
-            // Reserve room for replay_from and the KV write headers.
-            while bytes > hgl_ai_bus::MAX_VALUE_BYTES - 1024
-                && let Some((seq, origin)) = inbox.unlisted.pop_last()
-            {
-                bytes -= serde_json::to_vec(&origin).unwrap().len() + seq.to_string().len() + 3;
-                inbox.replay_from = Some(seq);
-            }
-        }
-    }
-
-    pub(crate) async fn refresh(
-        &mut self,
-        bus: &Bus,
-        settings: &Settings,
-        previous: Option<&OperatorInbox>,
-    ) -> Result<Refreshed> {
-        let (stream, mut first, last, deleted) = bus.notes_window_with_deletions().await?;
-        // A lost unread note could be a withdrawal or a change of head.
-        // Neither a warm cache nor a checkpoint can bridge that gap.
-        if self.stream != stream
-            || first > self.through.saturating_add(1)
-            || self.fold.deleted != deleted
-        {
-            *self = Self {
-                stream: stream.clone(),
-                ..Self::default()
-            };
+    pub(crate) async fn refresh(&mut self, bus: &Bus, settings: &Settings) -> Result<Refreshed> {
+        let (stream, first, last) = bus.notes_window().await?;
+        if self.stream != stream || self.open.values().any(|ask| ask.seq < first) {
+            self.open.clear();
+            self.through = 0;
+            self.stream = stream.clone();
         }
         if last > self.through {
-            let saved = previous.filter(|p| {
-                self.through == 0
-                    && first > 1
-                    && p.stream == stream
-                    && first <= p.through.saturating_add(1)
-                    && p.through <= last
-            });
-            let mut fold = saved.map_or_else(|| self.fold.clone(), Fold::resume);
-            fold.deleted = deleted;
-            let covered = saved.map_or(0, OperatorInbox::covered);
-            let from = first.max(self.through + 1);
-            read_into(bus, settings, &mut fold, from, last, covered).await?;
-            // Do not commit a partial page if retention raced the read.
-            let (current, retained, _, gaps) = bus.notes_window_with_deletions().await?;
-            if current != stream || retained > from || gaps != fold.deleted {
-                return Err(Error::Invalid(
-                    "Land note history changed during replay".into(),
-                ));
-            }
-            first = retained;
-            self.fold = fold;
+            // Commit only a complete read. A failed read must not apply a partial withdrawal.
+            let mut open = self.open.clone();
+            read_into(bus, settings, &mut open, self.through + 1, last).await?;
+            self.open = open;
             self.through = last;
         }
-        self.committed = None;
-        self.fold.expire(first);
         Ok(Refreshed {
             stream,
-            asks: sorted(self.fold.open.clone()),
+            asks: sorted(self.open.clone()),
         })
     }
 }
@@ -501,10 +287,9 @@ impl History {
 async fn read_into(
     bus: &Bus,
     settings: &Settings,
-    fold: &mut Fold,
+    open: &mut BTreeMap<(String, u64), LandAsk>,
     mut from: u64,
     through: u64,
-    covered: u64,
 ) -> Result<()> {
     let operator = Seat::new("operator").expect("valid operator seat");
     let subjects = vec![operator.subject(), Seat::broadcast().subject()];
@@ -513,11 +298,10 @@ async fn read_into(
             .read_subjects_page(subjects.clone(), from, PAGE, None)
             .await?;
         apply(
-            fold,
+            open,
             page.into_iter().take_while(|n| n.seq <= through),
             &settings.controller,
             &operator,
-            covered,
         );
         match last {
             Some(last) if last >= from && last < through => from = last + 1,
@@ -709,119 +493,6 @@ mod tests {
         assert_eq!(asks.len(), 1);
         assert_eq!(asks[0].seq, 1);
         assert_eq!(asks[0].asked_at, "20261206T000001Z");
-    }
-
-    #[test]
-    fn incremental_expiry_keeps_an_original_only_through_its_last_duplicate() {
-        let mut fold = Fold::default();
-        apply(&mut fold, [ask_note(10, A)], &controller(), &operator(), 0);
-        apply(&mut fold, [ask_note(15, A)], &controller(), &operator(), 0);
-        fold.expire(12);
-        let ask = &fold.open[&key("alpha", 7)];
-        assert_eq!(ask.seq, 10);
-        assert_eq!(ask.asked_at, "20261206T000010Z");
-        let mut expired = fold.clone();
-        expired.expire(16);
-        assert!(expired.open.is_empty() && expired.latest.is_empty());
-
-        let withdraw = note(16, Kind::Note, "Land update: alpha#7 Land ask 10 withdrawn");
-        apply(&mut fold, [withdraw], &controller(), &operator(), 0);
-        assert!(fold.open.is_empty());
-        fold.expire(16);
-        assert!(fold.latest.is_empty());
-    }
-
-    #[test]
-    fn closed_duplicate_groups_do_not_fill_the_operator_snapshot() {
-        // Ten thousand origin records would exceed the state value limit.
-        let group = [
-            ask_note(1, A),
-            ask_note(2, A),
-            note(3, Kind::Note, "Land update: alpha#7 withdrawn"),
-        ];
-        let notes = (0..10_000).flat_map(|i| {
-            group.clone().map(move |mut n| {
-                n.seq += 3 * i;
-                n
-            })
-        });
-        let mut live = ask_note(4, B);
-        live.seq = 30_001;
-        let mut history = History {
-            stream: "stream".into(),
-            through: live.seq,
-            ..History::default()
-        };
-        apply(
-            &mut history.fold,
-            notes.chain([live]),
-            &controller(),
-            &operator(),
-            0,
-        );
-        history.fold.expire(1);
-        let mut inbox = OperatorInbox {
-            stream: history.stream.clone(),
-            checked_at: DateTime::UNIX_EPOCH,
-            ack_floor: 0,
-            last_ack_at: None,
-            open: Vec::new(),
-            resolved: BTreeSet::new(),
-            through: 0,
-            unlisted: Origins::new(),
-            replay_from: None,
-        };
-        history.checkpoint(&mut inbox);
-        assert_eq!(inbox.unlisted.len(), 1);
-        assert_eq!(inbox.unlisted[&30_001].head, B);
-        assert!(serde_json::to_vec(&inbox).unwrap().len() < hgl_ai_bus::MAX_VALUE_BYTES);
-    }
-
-    #[test]
-    fn moved_asks_leave_space_for_paging_and_replay_from_retained_notes() {
-        let mut history = History {
-            stream: "stream".into(),
-            through: 12_002,
-            ..History::default()
-        };
-        let moved = (1..=12_000).map(|i| {
-            let mut n = note(1, Kind::Note, &format!("Land: alpha#{} head {A}", i + 10));
-            n.note.issue = i + 10;
-            n.seq = i;
-            n
-        });
-        let mut current = ask_note(2, B);
-        current.seq = history.through;
-        let notes = moved.chain([current]);
-        apply(
-            &mut history.fold,
-            notes.clone(),
-            &controller(),
-            &operator(),
-            0,
-        );
-        let mut inbox: OperatorInbox = serde_json::from_value(serde_json::json!({
-            "stream":"stream", "checked_at":DateTime::UNIX_EPOCH, "ack_floor":0,
-            "open":[{"seq": history.through, "repo":"alpha", "pr":7, "head":B,
-                "asked_at":"2026-12-06T00:00:02Z", "acknowledged":false, "alerted":false}]
-        }))
-        .unwrap();
-        history.checkpoint(&mut inbox);
-        let saved = serde_json::to_vec(&inbox).unwrap();
-        assert!(saved.len() < hgl_ai_bus::MAX_VALUE_BYTES);
-        let saved: OperatorInbox = serde_json::from_slice(&saved).unwrap();
-        assert!(saved.replay_from.is_some());
-        assert_eq!(saved.open[0].seq, history.through);
-        let mut resumed = Fold::resume(&saved);
-        apply(
-            &mut resumed,
-            notes,
-            &controller(),
-            &operator(),
-            saved.covered(),
-        );
-        resumed.expire(1);
-        assert_eq!(resumed.open, history.fold.open);
     }
 
     #[test]
