@@ -49,6 +49,11 @@ impl Candidate {
 }
 
 impl Candidates {
+    /// The current heads and main, already fetched for this look.
+    pub(crate) fn checkout(&self, repo: &str) -> Option<&std::path::Path> {
+        self.git.get(repo).map(|git| git.dir.path())
+    }
+
     /// Use the queue's own judgement for a manual gate's explanation, including
     /// carried receipts, owner questions and holds beyond the PR labels.
     pub(crate) async fn outside(

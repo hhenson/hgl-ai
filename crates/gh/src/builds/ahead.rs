@@ -91,13 +91,15 @@ pub struct Report {
     pub messages: Vec<String>,
     pub positions: Vec<Position>,
     pub stopped: Option<String>,
+    /// An active coordinator owns missing work and can refill it on a later look.
+    pub awaiting_refill: bool,
     pin_changed: bool,
     /// Obsolete builds that already started and will finish (hgl-ai#1755).
     pub still_running: Vec<String>,
 }
 
 enum Head {
-    Current(String),
+    Current { head: String, draft: bool },
     Blocked(String),
 }
 
@@ -108,14 +110,20 @@ async fn current_head(
     repo: &str,
     pr: u64,
     expected: Option<&str>,
+    allow_draft: bool,
 ) -> Result<Head> {
     let reason = match forge.fetch_pr(repo, pr).await {
         Err(e) if crate::land::queue::missing(&e) => "not found",
         Err(e) => return Err(e),
         Ok(p) if p.merged || p.state != "open" => "not open",
-        Ok(p) if p.draft => "draft",
+        Ok(p) if p.draft && !allow_draft => "draft",
         Ok(p) if expected.is_some_and(|h| h != p.head) => "head changed",
-        Ok(p) => return Ok(Head::Current(p.head)),
+        Ok(p) => {
+            return Ok(Head::Current {
+                head: p.head,
+                draft: p.draft,
+            });
+        }
     };
     Ok(Head::Blocked(format!("{repo} #{pr}: {reason}")))
 }
@@ -153,8 +161,8 @@ async fn project(
             report.stopped = Some(format!("{repo} #{pr}: listed twice"));
             break;
         }
-        match current_head(forge, repo, pr, target.expected.as_deref()).await? {
-            Head::Current(head) => heads.push((pr, head)),
+        match current_head(forge, repo, pr, target.expected.as_deref(), false).await? {
+            Head::Current { head, .. } => heads.push((pr, head)),
             Head::Blocked(reason) => {
                 report.pin_changed = true;
                 report.stopped = Some(reason);
@@ -224,13 +232,19 @@ async fn project(
 /// draft conversion. Even unpinned targets must still have the projected HEAD.
 async fn revalidate(forge: &impl Forge, repo: &str, main: &str, report: &mut Report) -> Result<()> {
     for (i, pos) in report.positions.iter().enumerate() {
-        if let Head::Blocked(reason) = current_head(forge, repo, pos.pr, Some(&pos.head)).await? {
+        if let Head::Blocked(reason) =
+            current_head(forge, repo, pos.pr, Some(&pos.head), false).await?
+        {
             report.pin_changed = true;
             report.positions.truncate(i);
             report.stopped = Some(reason);
             break;
         }
     }
+    confirm_main(forge, repo, main).await
+}
+
+async fn confirm_main(forge: &impl Forge, repo: &str, main: &str) -> Result<()> {
     if forge.main_head(repo).await? != main {
         return Err(Error::Locked(format!(
             "{repo}: main moved during projection"

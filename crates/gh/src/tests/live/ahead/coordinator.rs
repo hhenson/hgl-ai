@@ -500,6 +500,12 @@ async fn clean_receipts_drive_replacements_and_a_landing_preserves_running_work(
     t.r.b.builder_put(&builder).await.unwrap();
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.jobs().await.len(), 1);
+    let waiting = t.ask("8").await;
+    assert!(waiting.awaiting_refill);
+    assert!(matches!(
+        waiting.positions[0].states[0].1,
+        VerdictState::Missing(_)
+    ));
     let mut leader = t.run(&first[0]).await;
     leader.status = BuildStatus::Running;
     runs::run_put(&t.r.b, &leader).await.unwrap();
@@ -516,6 +522,11 @@ async fn clean_receipts_drive_replacements_and_a_landing_preserves_running_work(
     assert_eq!(jobs.iter().map(|j| j.issue).collect::<Vec<_>>(), [7, 8]);
     assert_eq!(jobs[0].id, first[0].id);
     assert_eq!(jobs[1].train_base, [t.main.clone(), t.r.head.clone()]);
+    let started = t.ask("8").await;
+    assert!(!started.awaiting_refill);
+    assert!(
+        matches!(&started.positions[0].states[0].1, VerdictState::Building(id) if id == &jobs[1].id)
+    );
     let two = t.snapshot().await;
     t.finish(&jobs[0], &two["positions"][0]["tree"], BuildStatus::Pass)
         .await;
@@ -769,12 +780,30 @@ async fn a_manual_gate_reuses_a_pass_but_rechecks_a_changed_tree() {
     let mut t = Rig::start(false).await;
     let report = t.ask("9").await;
     let job = &t.jobs().await[0];
+    // An outsider's Ready job has neither a queue projection nor a checkout.
+    let ready = crate::builds::GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
+    crate::builds::verdict_state(
+        Some(&t.r.b),
+        Some(&ready),
+        "demo",
+        8,
+        t.r.name,
+        &t.b,
+        &t.main,
+    )
+    .await
+    .unwrap();
+    let pending = &t.jobs().await[1];
+    assert!(pending.at_ready && t.run(pending).await.tree.is_none());
     let tree = json!(report.positions[0].tree);
     git(&t.r.seed, &["checkout", "main"]);
     git(&t.r.seed, &["commit", "--allow-empty", "-m", "advance"]);
     git(&t.r.seed, &["push", "origin", "main"]);
     t.main = git(&t.r.seed, &["rev-parse", "HEAD"]);
-    let queued = t.ask("9").await;
+    let queued = t.ask("9 8").await;
+    assert!(
+        matches!(&queued.positions[1].states[0].1, VerdictState::Building(id) if id == &pending.id)
+    );
     assert!(
         matches!(&queued.positions[0].states[0].1, VerdictState::Building(id) if id == &job.id)
     );
@@ -783,18 +812,18 @@ async fn a_manual_gate_reuses_a_pass_but_rechecks_a_changed_tree() {
     assert!(
         matches!(&joined.positions[0].states[0].1, VerdictState::Pass(raw) if raw.contains(&job.id))
     );
-    assert_eq!(t.jobs().await.len(), 1);
+    assert_eq!(t.jobs().await.len(), 2);
     t.main = commit_on(&t.r.seed, "main", &t.main, "change", "changed");
     let changed = t.ask("9").await;
     assert_ne!(changed.positions[0].tree, tree);
     let jobs = t.jobs().await;
-    assert_eq!(jobs.len(), 2);
-    runs::cancel_queued(&t.r.b, &jobs[1].id).await.unwrap();
+    assert_eq!(jobs.len(), 3);
+    runs::cancel_queued(&t.r.b, &jobs[2].id).await.unwrap();
     let retry = t.ask("9").await;
     let jobs = t.jobs().await;
-    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs.len(), 4);
     assert!(
-        matches!(&retry.positions[0].states[0].1, VerdictState::Building(id) if id.contains(&jobs[2].id))
+        matches!(&retry.positions[0].states[0].1, VerdictState::Building(id) if id.contains(&jobs[3].id))
     );
     assert!(t.r.b.state_get("gate.ahead.demo").await.unwrap().is_none());
     t.r.stop().await;
@@ -846,6 +875,15 @@ async fn manual_gate_dispatches_a_lone_candidate_but_leaves_an_active_survivor_t
         VerdictState::Missing(_)
     ));
     assert_eq!(t.jobs().await.len(), jobs.len());
+    let draft = t.queue_forge(false);
+    draft.api.set(|r| r.pulls.get_mut(&8).unwrap().draft = true);
+    let report = t.poll(&mut Queue::default(), &draft, "8").await.unwrap();
+    assert_eq!(report.stopped, None);
+    assert_eq!(report.positions[0].base, t.main);
+    assert_eq!(t.snapshot().await, survivor);
+    let independent = t.jobs().await;
+    assert_eq!(independent.len(), jobs.len() + 1);
+    assert!(!independent.last().unwrap().at_ready);
     t.r.stop().await;
 }
 
@@ -952,6 +990,16 @@ async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
     let bus = &t.r.b;
     let before = bus.state_last("gate.ahead.demo").await.unwrap().1;
     let jobs = t.jobs().await;
+    // Simulate a stop between publishing the follower and saving the first snapshot.
+    let snapshot = t.snapshot().await;
+    bus.state_del("coord.ahead.demo").await.unwrap();
+    let interrupted = t.ask("8").await;
+    assert!(interrupted.stopped.unwrap().contains("refresh"));
+    assert!(interrupted.positions.is_empty());
+    assert_eq!(t.jobs().await.len(), 2);
+    bus.state_put("coord.ahead.demo", &snapshot.to_string())
+        .await
+        .unwrap();
     let reversed = t.ask("9 8 7").await;
     assert!(reversed.messages[0].contains("#7 #8"));
     assert!(reversed.stopped.unwrap().contains("order differs"));
@@ -961,6 +1009,12 @@ async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
         .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.c));
     let follower = t.poll(&mut Queue::default(), &pushed, "8").await.unwrap();
     assert!(follower.stopped.unwrap().contains("#7: head changed"));
+    let late = t.queue_forge(false);
+    late.api
+        .change_on_read("pulls/7", 2, |r| r.pulls.get_mut(&7).unwrap().draft = true);
+    let follower = t.poll(&mut Queue::default(), &late, "8").await.unwrap();
+    assert!(follower.stopped.unwrap().contains("#7: draft"));
+    assert!(follower.positions.is_empty());
     let stale = t.ask(&format!("8@{}", t.c)).await;
     assert!(stale.stopped.unwrap().contains("head changed"));
     assert_eq!(t.jobs().await.len(), 2);
@@ -1085,8 +1139,14 @@ async fn refill_sdk_refusal_after_landing_keeps_the_projected_retry_budget() {
     assert_eq!(t.jobs().await.len(), 2);
     let inbox = [spare.inbox.clone()];
     assert!(bus.read_page(&inbox, 1, 10).await.unwrap().0.is_empty());
+    let blocked = t.ask("8").await;
+    assert!(!blocked.awaiting_refill);
+    assert!(
+        matches!(&blocked.positions[0].states[0].1, VerdictState::Missing(Some(why)) if why.contains("sdk:tools"))
+    );
     spare.sdks = builder.sdks;
     bus.builder_put(&spare).await.unwrap();
+    assert!(t.ask("8").await.awaiting_refill);
     t.reconcile(&mut coord, true).await.unwrap();
     let (notes, _) = bus.read_page(&inbox, 1, 10).await.unwrap();
     assert_eq!(notes.len(), 1);
@@ -1099,6 +1159,12 @@ async fn refill_sdk_refusal_after_landing_keeps_the_projected_retry_budget() {
         .unwrap();
     assert_eq!(t.jobs().await.len(), 2);
     assert_eq!(bus.read_page(&inbox, 1, 10).await.unwrap().0.len(), 1);
+    let terminal = t.ask("8").await;
+    assert!(!terminal.awaiting_refill);
+    assert!(matches!(
+        &terminal.positions[0].states[0].1,
+        VerdictState::NotRun(_)
+    ));
     t.r.stop().await;
 }
 
@@ -1179,6 +1245,21 @@ async fn refill_defers_the_platform_if_the_leader_loses_the_lease() {
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].issue, 7);
+    // An ordinary refusal must release the only slot even across a restart.
+    let tree = &t.snapshot().await["positions"][0]["tree"];
+    t.finish(&jobs[0], tree, BuildStatus::NotRun).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let refilled = t.jobs().await;
+    assert_eq!(refilled.len(), 2);
+    assert_eq!(refilled[1].issue, 8);
+    let refused = t.ask("7").await;
+    assert!(matches!(
+        refused.positions[0].states[0].1,
+        VerdictState::NotRun(_)
+    ));
+    assert!(!refused.awaiting_refill);
     t.r.stop().await;
 }
 
@@ -1258,6 +1339,8 @@ async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
         t.b, t.main
     );
     bus.state_put(&key, &raw).await.unwrap();
+    let report = t.ask("8").await;
+    assert!(matches!(&report.positions[0].states[0].1, VerdictState::Fail(v) if v == &raw));
     t.reconcile(&mut coord, true).await.unwrap();
     assert_eq!(t.snapshot().await["targets"], json!([]));
     t.r.stop().await;
