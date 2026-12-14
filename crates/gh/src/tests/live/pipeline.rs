@@ -680,6 +680,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         started_at: String::new(),
         pid: None,
         projected_bases: true,
+        recipe_schema: None,
         power: Default::default(),
         label: "linux-1".into(),
         inbox: builder_inbox("linux-1").unwrap(),

@@ -1,7 +1,7 @@
 //! Recipe compatibility with live builders.
 
 mod readers;
-pub use readers::{OldReader, check_readers, reader_diagnostics, reader_version};
+pub use readers::{OldReader, RECIPE_SCHEMA, check_readers, reader_diagnostics, reader_version};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -249,7 +249,11 @@ mod tests {
             assert_eq!(gaps[0].builder, "mac-a");
             assert_eq!(
                 gaps[0].fields,
-                ["job_budget_mib", "memory_per_job_mib", "parallel_safe"]
+                [
+                    "step.job_budget_mib",
+                    "step.memory_per_job_mib",
+                    "step.parallel_safe"
+                ]
             );
         }
         mac.running_version = "2026.12.9".into();
@@ -258,6 +262,23 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn reported_schema_distinguishes_builds_with_the_same_package_version() {
+        let mut reader = builder("new", Platform::Linux, &[]);
+        reader.running_version = "2026.12.8".into();
+        let old = reader.clone();
+        reader.recipe_schema = Some(RECIPE_SCHEMA);
+        let text = "repo='demo'\n[[step]]\nname='one'\nrun.linux='true'\nparallel_safe=false\nenv.free='yes'\npatterns.error=[]\n";
+        Recipe::parse(text).unwrap();
+        let gaps = check_readers("demo", text, &[old, reader.clone()], now(), true).unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].fields, ["step.parallel_safe"]);
+        // Model a writer adding keys to strict tables before recording their reader.
+        let future = format!("{text}patterns.future=[]\n[[git]]\nfuture=true\n");
+        let gaps = check_readers("demo", &future, &[reader], now(), true).unwrap();
+        assert_eq!(gaps[0].fields, ["git.future", "step.patterns.future"]);
     }
 
     #[test]

@@ -936,6 +936,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             started_at: String::new(),
             pid: None,
             projected_bases: false,
+            recipe_schema: None,
             power: Default::default(),
             label: "lab1".into(),
             inbox: hgl_ai_proto::build::builder_inbox("lab1").unwrap(),

@@ -8,11 +8,27 @@ use serde::Serialize;
 
 use super::live;
 
-type Version = (u32, u32, u32);
+// Bump independently of the package version when a strict table gains a key.
+// Old binaries report only their release, or nothing before 2026.12.9.
+const ORIGINAL: u32 = 1;
+const SOURCES: u32 = 2;
+const WORKSPACE: u32 = 3;
+const PARALLEL: u32 = 4;
+const FLAKES: u32 = 5;
+pub const RECIPE_SCHEMA: u32 = PARALLEL;
 
-// The last deployed schema before version reporting. Missing versions cannot
-// establish support for any addition since that release.
-const UNREPORTED: Version = (2026, 12, 8);
+fn schema(builder: &BuilderRecord) -> u32 {
+    let Some(version) = hgl_ai_config::parse_version(&builder.running_version) else {
+        // No proof of support beyond the last unversioned release, 2026.12.8.
+        return WORKSPACE;
+    };
+    builder.recipe_schema.unwrap_or(match version {
+        v if v < (2026, 12, 4) => ORIGINAL,
+        v if v < (2026, 12, 7) => SOURCES,
+        v if v < (2026, 12, 9) => WORKSPACE,
+        _ => FLAKES,
+    })
+}
 
 pub fn reader_version(builder: &BuilderRecord) -> String {
     if builder.running_version.trim().is_empty() {
@@ -27,27 +43,58 @@ pub struct OldReader {
     pub repo: String,
     pub builder: String,
     pub version: String,
+    pub schema: u32,
     pub fields: Vec<String>,
 }
 
-// The local parser has already validated types and nested tables. For each
-// document and step key, check the first reader that accepts it. A new key
-// without an entry must never be silently accepted by an older reader.
-fn first_reader(section: &str, key: &str) -> Option<Version> {
-    Some(match (section, key) {
-        ("recipe", "repo" | "env" | "step")
-        | (
-            "step",
-            "name" | "run" | "cwd" | "env" | "platforms" | "paths" | "memcap_gb" | "address_limit"
-            | "time" | "parser" | "needs" | "artifacts" | "patterns",
-        ) => (0, 0, 0),
-        ("recipe", "source") => (2026, 12, 4),
-        ("recipe", "git" | "generated" | "inert")
-        | ("step", "on" | "cargo_group" | "macos_debug") => (2026, 12, 7),
-        ("recipe", "flakes")
-        | ("step", "parallel_safe" | "memory_per_job_mib" | "job_budget_mib") => (2026, 12, 9),
+// The local parser has already checked types. Unregistered fields fail closed.
+fn first_reader(path: &str) -> Option<u32> {
+    Some(match path {
+        "repo"
+        | "env"
+        | "step"
+        | "step.name"
+        | "step.run"
+        | "step.cwd"
+        | "step.env"
+        | "step.platforms"
+        | "step.paths"
+        | "step.memcap_gb"
+        | "step.address_limit"
+        | "step.time"
+        | "step.parser"
+        | "step.needs"
+        | "step.artifacts"
+        | "step.patterns"
+        | "step.patterns.error"
+        | "step.patterns.warning" => ORIGINAL,
+        "source" | "source.name" | "source.url" | "source.sha256" => SOURCES,
+        "git" | "git.name" | "git.repo" | "git.rev" | "git.cargo" | "generated"
+        | "generated.step" | "generated.paths" | "inert" | "step.on" | "step.cargo_group"
+        | "step.macos_debug" => WORKSPACE,
+        "step.parallel_safe" | "step.memory_per_job_mib" | "step.job_budget_mib" => PARALLEL,
+        "flakes" | "flakes.percent" | "flakes.min_runs" => FLAKES,
         _ => return None,
     })
+}
+
+fn collect_fields(table: &toml::Table, prefix: &str, fields: &mut BTreeSet<String>) {
+    for (key, value) in table {
+        let path = format!("{prefix}{key}");
+        // Open maps contain user-chosen names or platform commands, not schema keys.
+        if !matches!(path.as_str(), "env" | "step.env" | "step.run") {
+            match value {
+                toml::Value::Table(t) => collect_fields(t, &format!("{path}."), fields),
+                toml::Value::Array(items) => {
+                    for t in items.iter().filter_map(toml::Value::as_table) {
+                        collect_fields(t, &format!("{path}."), fields);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fields.insert(path);
+    }
 }
 
 /// Check the original, already validated TOML. Re-serializing the typed recipe
@@ -61,35 +108,22 @@ pub fn check_readers(
 ) -> Result<Vec<OldReader>, String> {
     let document = toml::from_str::<toml::Table>(text)
         .map_err(|_| format!("cannot check recipe {repo} reader compatibility"))?;
-    let steps = document
-        .get("step")
-        .and_then(toml::Value::as_array)
-        .ok_or_else(|| format!("recipe {repo} has no steps"))?;
     let mut required = BTreeSet::new();
-    for field in document.keys() {
-        required.insert((field, first_reader("recipe", field)));
-    }
-    for step in steps {
-        let table = step
-            .as_table()
-            .ok_or_else(|| format!("invalid recipe {repo} step"))?;
-        for field in table.keys() {
-            required.insert((field, first_reader("step", field)));
-        }
-    }
+    collect_fields(&document, "", &mut required);
     let mut gaps = Vec::new();
     for builder in builders.iter().filter(|b| live(b, now)) {
-        let version = hgl_ai_config::parse_version(&builder.running_version).unwrap_or(UNREPORTED);
+        let schema = schema(builder);
         let fields: Vec<_> = required
             .iter()
-            .filter(|(_, since)| since.is_none_or(|min| version < min))
-            .map(|(field, _)| (*field).clone())
+            .filter(|field| first_reader(field).is_none_or(|min| schema < min))
+            .cloned()
             .collect();
         if !fields.is_empty() {
             gaps.push(OldReader {
                 repo: repo.into(),
                 builder: single_line(&builder.label, 80),
                 version: reader_version(builder),
+                schema,
                 fields,
             });
         }
@@ -107,9 +141,10 @@ pub fn reader_diagnostics(gaps: &[OldReader]) -> String {
     gaps.iter()
         .map(|gap| {
             format!(
-                "builder {} (version {}) cannot read recipe {} fields {}",
+                "builder {} (version {}, schema {}) cannot read recipe {} fields {}",
                 gap.builder,
                 gap.version,
+                gap.schema,
                 gap.repo,
                 gap.fields.join(", ")
             )

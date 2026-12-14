@@ -321,13 +321,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   with the lander or admin hub credential can invoke the same commit-scoped activation
   directly with `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA> [--json]` (printing
   each `recipe.<target> revision <rev>` and commit SHA, or `unchanged`). Admins can import
-  explicitly with `hgl-ai build recipe import FILE`. Before activation, both paths check the
-  original TOML fields against every live builder's binary version (`builder list`).
-  Builders parse the whole file before selecting steps. Unreported versions use the
+  explicitly with `hgl-ai build recipe import FILE`. Activation, import and `recipe edit`
+  check the original TOML fields against every live builder's reader schema.
+  `builder list` shows the binary version. New heartbeats also report `recipe_schema`
+  so development builds sharing a version can advertise different readers. For older
+  heartbeats the version determines the schema. Unreported versions use the
   2026.12.8 schema. The `flakes` table and step fields `parallel_safe`, `memory_per_job_mib`
-  and `job_budget_mib` require 2026.12.9, even when set to defaults. Upgrade the named
+  and `job_budget_mib` first ship in 2026.12.9. Builders parse even default values and
+  steps for other platforms. Upgrade the named
   builders first. `--allow-old-readers` overrides only this check and prints a warning.
-  Both paths also check every applicable step's `tool:` needs against every live
+  Activation and import also check every applicable step's `tool:` needs against every live
   builder's probe and name each
   confirmed missing tool, builder, step and platform install command (`apt`, `brew` or
   `choco`). Builders probe configured toolchains and tools required by active recipes

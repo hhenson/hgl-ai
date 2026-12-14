@@ -263,6 +263,9 @@ enum RecipeCmd {
     Edit {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
+        /// Activate even when a live builder cannot read the recipe fields.
+        #[arg(long)]
+        allow_old_readers: bool,
     },
     /// Store FILE as the recipe of the repository it names.
     Import {
@@ -2881,7 +2884,10 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             let kind = if review { "review-recipe" } else { "recipe" };
             println!("{kind}.{repo} revision {rev}");
         }
-        RecipeCmd::Edit { repo } => {
+        RecipeCmd::Edit {
+            repo,
+            allow_old_readers,
+        } => {
             let repo = repo_or(repo)?;
             let current = store::recipe_get(&bus, &repo, None).await?;
             let text = current.as_ref().map(|s| s.text.clone()).unwrap_or_else(|| {
@@ -2908,8 +2914,24 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                     println!("unchanged");
                     break;
                 }
+                if let Err(error) = Recipe::parse(&new) {
+                    eprintln!("hgl-ai: {error}; edit again (an unchanged file stops)");
+                    continue;
+                }
+                let readers = preflight::check_readers(
+                    &repo,
+                    &new,
+                    &bus.builders().await?,
+                    chrono::Utc::now().timestamp(),
+                    allow_old_readers,
+                )
+                .map_err(|error| {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    anyhow::Error::msg(error)
+                })?;
                 match store::recipe_put(&bus, &new, Some(&repo)).await {
                     Ok((repo, rev)) => {
+                        warn_old_readers(&readers);
                         println!("recipe.{repo} revision {rev}");
                         break;
                     }
@@ -3458,6 +3480,7 @@ mod tests {
             started_at: String::new(),
             pid: None,
             projected_bases: true,
+            recipe_schema: None,
             power: Default::default(),
             label: label.into(),
             inbox: Seat::new(format!("builder-{label}")).unwrap(),

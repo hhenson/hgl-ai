@@ -726,6 +726,9 @@ pub struct BuilderRecord {
     /// The builder can reconstruct and verify the ordered train_base of a job.
     #[serde(default)]
     pub projected_bases: bool,
+    /// Recipe reader revision, independent of the package version on development builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_schema: Option<u32>,
     #[serde(default, skip_serializing_if = "crate::Power::awake")]
     pub power: crate::Power,
     pub label: String,

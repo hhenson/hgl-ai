@@ -745,6 +745,10 @@ needs = ['tool:dirname', 'tool:hgl-missing-fixture']
 
     let initial = advertised(&rig.bus, "sh").await;
     assert_eq!(initial.running_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        initial.recipe_schema,
+        Some(hgl_ai_build::preflight::RECIPE_SCHEMA)
+    );
     assert!(initial.toolchains["git"].starts_with("git version"));
     for tool in [
         "hgl-windows-only-fixture",

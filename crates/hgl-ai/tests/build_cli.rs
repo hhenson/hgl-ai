@@ -746,6 +746,18 @@ needs = ["tool:node"]
 
     let incompatible = format!("{RECIPE}parallel_safe = false\n");
     std::fs::write(&recipe, &incompatible).unwrap();
+    let edited = hub
+        .cmd(&["build", "recipe", "edit", "demo"])
+        .env("VISUAL", "cp \"$RECIPE_FIXTURE\"")
+        .env("RECIPE_FIXTURE", path)
+        .output()
+        .unwrap();
+    assert!(!edited.status.success(), "{}", text(&edited));
+    assert!(
+        String::from_utf8_lossy(&edited.stderr).contains("step.parallel_safe"),
+        "{}",
+        text(&edited)
+    );
     let refused = hub.run(&["build", "recipe", "import", "--allow-missing", path]);
     assert!(!refused.status.success(), "{}", text(&refused));
     let error = String::from_utf8_lossy(&refused.stderr);
