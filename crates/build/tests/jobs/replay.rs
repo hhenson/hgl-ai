@@ -1,4 +1,5 @@
 use super::*;
+use hgl_ai_proto::build::Summary;
 
 /// Stop during publication, lose the former builder's logs and restart with
 /// another build already in the inbox. Its receipt is the settlement barrier.
@@ -369,6 +370,14 @@ async fn replay_stale_pass(trim: bool) {
         assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
     }
 
+    // On the same restart exercise a second gate with only a provisional
+    // hub result. An operator stale stop must leave the accepted cancel intact.
+    let pending = if trim {
+        None
+    } else {
+        Some(cancel_staged_gate(&r, &run).await)
+    };
+
     // Restart before the receipt and ack, with only the stale pass on disk.
     std::fs::remove_dir(dir.join("summary.json.tmp")).unwrap();
     d.nak(Duration::ZERO).await.unwrap();
@@ -376,6 +385,18 @@ async fn replay_stale_pass(trim: bool) {
     r.stop = stop;
     r.svc = Some(svc);
     let receipt = r.receipt(&job.id).await;
+    if let Some((gate, expected)) = pending {
+        assert_eq!(r.receipt(&gate.id).await, expected);
+        let key = gate.verdict_key(expected.recipe_rev.unwrap()).unwrap();
+        let raw = r.bus.state_get(&key).await.unwrap().unwrap();
+        let published = VerdictValue::parse(&raw.value).unwrap();
+        assert_eq!(published.word, VerdictWord::NotRun);
+        assert_eq!(published.reason, expected.reason);
+        assert_eq!(
+            store::run_get(&r.bus, &gate.id).await.unwrap(),
+            Some(expected)
+        );
+    }
     r.halt().await;
     let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let verdict = VerdictValue::parse(&raw.unwrap()).unwrap();
@@ -383,6 +404,47 @@ async fn replay_stale_pass(trim: bool) {
     assert_eq!(verdict.reason, stopped.reason);
     assert_eq!(receipt, stopped);
     assert_eq!(store::read_status(&dir), Some(stopped));
+}
+
+async fn cancel_staged_gate(r: &Rig, pass: &Summary) -> (BuildJob, Summary) {
+    let mut job = gate_job(r, "20261213-080009-bbbbbb", &r.heads[1], mine());
+    job.issue = 8;
+    send_pr(r, &job).await;
+    let delivery = take_as_former(r, &job.id).await;
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    let mut running = hgl_ai_build::request::queued(&job, &r.lane.record());
+    running.status = BuildStatus::Running;
+    assert!(
+        store::run_put_claimed(&r.bus, &running, &job, delivery.seq)
+            .await
+            .unwrap()
+    );
+    let mut saved = pass.clone();
+    saved.id.clone_from(&job.id);
+    saved.issue = Some(job.issue);
+    store::stage_candidate(&r.bus, &job, delivery.seq, &saved)
+        .await
+        .unwrap();
+    let reason = "cancelled by w1";
+    let pending = store::cancel(&r.bus, &job.id, Some(reason), |_| true)
+        .await
+        .unwrap();
+    assert!(store::cancelling(&pending));
+    let before = store::run_revision(&r.bus, &job.id).await.unwrap();
+    let error = hgl_ai_build::orphan::stop_stale(&r.bus, &r.cfg, &job.id, None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("awaiting publication"),
+        "{error}"
+    );
+    assert_eq!(store::run_revision(&r.bus, &job.id).await.unwrap(), before);
+    delivery.nak(Duration::ZERO).await.unwrap();
+    saved.status = BuildStatus::Stopped;
+    saved.reason = Some(reason.into());
+    (job, saved)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -704,16 +766,19 @@ async fn drain_retires_a_displaced_backup_before_acknowledging_redelivery() {
         .state_put(&service::gate_key("lab1"), "drain")
         .await
         .unwrap();
-    let deleted = r.bus.pause_write_fixture(&format!("deleted:{key}"), 0);
+    let (deleted, release) = r.bus.pause_delete_reply_fixture(&key);
     former.nak(Duration::ZERO).await.unwrap();
     let (lane, stop, svc) = lane_holding(&r, 1);
     observed(&lane, |e| e.deliveries.contains(&former.seq)).await;
     lane.renew_held
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    deleted.wait().await;
+    watchdog("displaced backup purge", deleted).await.unwrap();
     // The purge committed, but the builder has no confirmation yet.
     assert_eq!(r.inbox_counts().await.0, 1);
-    deleted.wait().await;
+    let _ = release.send(());
+    // If the first renewal dropped the reply, let the next one settle it.
+    lane.renew_held
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     recovery_passes(&lane).await;
     stop.send(true).unwrap();
     svc.await.unwrap().unwrap();

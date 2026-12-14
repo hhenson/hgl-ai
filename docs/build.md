@@ -769,8 +769,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Foreground builds stop with their turn or a signal.
     On the host that ran a foreground or native builder job, use
     `hgl-ai build stop --stale ID` to close a confirmed orphan without waiting for
-    a sweep. Pass `--log-dir DIR` for a legacy foreground run with retained custom
-    logs. Proxy lanes reconcile once they can establish ownership on the remote.
+    a sweep. Both paths leave an accepted cancellation or sealed result for the
+    builder to publish. Pass `--log-dir DIR` for a legacy foreground run with retained
+    custom logs. Proxy lanes reconcile once they can establish ownership on the remote.
   - A build slot (hgl-ai#1064) belongs to one change of one repository: `pr/<n>`, or
     `head/<sha>` for a job without a pull request. It is a directory in
     `cargo-cache/<platform>/` under the executor's work directory, with the change's
@@ -1017,8 +1018,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   shows `attached to build ID on LABEL`) and takes its pass or fail, or **answers** from
   the leader's pass if it ended within `[builder] reuse_pass_hours` (default 4, at most
   24; 0: attach only). The leader keeps its result under
-  `completion.admit.<digest>.<id>` and the follower its leader in its job directory. Once
-  another job holds the record, the follower takes its leader's failure but never its
+  `completion.admit.<digest>.<id>` and the follower its leader in its job directory.
+  The leader retries transient admission errors before publishing its final run.
+  Once another job holds the record, the follower takes its leader's failure but never its
   pass (later runs may have been judged): it is admitted afresh, as a new job would be.
 
   Guarantees:

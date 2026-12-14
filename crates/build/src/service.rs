@@ -1197,9 +1197,7 @@ async fn reconcile_runs(
         };
         let s = &record.summary;
         if !orphan::active(s.status)
-            // Redelivery publishes the requested stop, including its receipt.
-            || store::cancelling(s)
-            || store::finishing(s)
+            || orphan::awaiting_publication(s)
             || record.completion.is_some()
             || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
         {

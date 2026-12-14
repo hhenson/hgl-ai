@@ -147,6 +147,10 @@ impl Publisher for DeliveryStore {
         Ok(None)
     }
     async fn conclude(&self, key: &str, s: &Summary) -> Result<(), StoreError> {
+        if self.interrupt == Some("admission-error") {
+            self.writes.borrow_mut().push("admission-error");
+            return Err(hgl_ai_bus::BusError::Nats("admission unavailable".into()).into());
+        }
         admit::conclude(&mut self.hub.clone(), key, s).await?;
         self.written("admission").await;
         Ok(())
@@ -209,7 +213,15 @@ async fn replay_after_each_publication_and_ack_boundary() {
             "forget",
             "ack",
         ];
-        for (index, &step) in order.iter().enumerate() {
+        // Drop the publisher during its retry backoff too. No completion
+        // or terminal run can precede a successful admission retry.
+        let failed = ["backup", "seal", "admission-error"];
+        let cuts = order
+            .iter()
+            .enumerate()
+            .map(|(i, &step)| (step, &order[..=i]))
+            .chain((decision == "admission").then_some(("admission-error", failed.as_slice())));
+        for (step, prefix) in cuts {
             let mut hub = Fake::new();
             let mut job = job("a");
             job.notify = Some(Seat::new("w1").unwrap());
@@ -241,7 +253,7 @@ async fn replay_after_each_publication_and_ack_boundary() {
             };
             let out = JobOutcome::Publish(Box::new(result));
             assert!(store.attempt(out).now_or_never().is_none(), "{step}");
-            assert_eq!(*store.writes.borrow(), order[..=index]);
+            assert_eq!(*store.writes.borrow(), *prefix);
             let bytes = serde_json::to_vec(&store.records.into_inner()).unwrap();
             let fresh = DeliveryStore {
                 records: RefCell::new(serde_json::from_slice(&bytes).unwrap()),
@@ -250,7 +262,7 @@ async fn replay_after_each_publication_and_ack_boundary() {
                 ..store
             };
             let expected = crate::summary::bounded(&summary("a", "lab1", BuildStatus::Pass, now));
-            fresh.check(&expected, &order[..=index]);
+            fresh.check(&expected, prefix);
             if fresh.records.borrow().pending {
                 let previous = fresh.records.borrow().run.clone();
                 let out = resume(&fresh, Some(&previous), 1, true)

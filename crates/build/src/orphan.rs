@@ -270,6 +270,12 @@ pub(crate) async fn stop(
     }
 }
 
+/// Redelivery owns the accepted stop or sealed result and its receipts.
+/// Neither a sweep nor an operator stale stop may replace that revision.
+pub(crate) fn awaiting_publication(run: &Summary) -> bool {
+    store::cancelling(run) || store::finishing(run)
+}
+
 /// Stop a stale record on its owning machine. A remote lane needs its service's
 /// successful takeover and connectivity check, supplied by the scheduled sweep.
 pub async fn stop_stale(
@@ -288,6 +294,11 @@ pub async fn stop_stale(
     }
     if !active(run.status) {
         return Err(StoreError::Other(format!("build {id} is {}", run.status)));
+    }
+    if awaiting_publication(run) {
+        return Err(StoreError::Other(format!(
+            "build {id} is awaiting publication"
+        )));
     }
     if record.completion.is_some() {
         return Err(StoreError::Other(format!(

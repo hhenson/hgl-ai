@@ -430,7 +430,9 @@ async fn publish(publisher: &impl Publisher, s: &Summary, cancel: &Cancel) -> Se
                 }
             }
         }
-        if !run_kept && verdict_kept {
+        // Once the final run commits, a restart may only recover receipts.
+        // Finish the leader's admission while redelivery can still retry it.
+        if !run_kept && verdict_kept && concluded {
             match publisher.run(s).await {
                 Ok(true) => run_kept = true,
                 Ok(false) => return Settlement::Ack,
