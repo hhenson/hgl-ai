@@ -703,7 +703,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     until its subtree is empty. A pooled macOS daemon with `--require-seatbelt`
     first checks that two live profiles expose distinct process trees and
     readable RSS. Without this capability the lane stays serial. `doctor`
-    reads the running daemon's startup decision by PID and start token.
+    reads the running daemon's current mode by PID and start token.
     With an older daemon it still verifies Seatbelt and reports that
     the serving mode is unavailable.
     Serial sessions retain a fixed CPU share. If an estimated step's limit
@@ -718,13 +718,27 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     The ledger holds the full step cap until the leader exits and a complete
     sweep finds no live worker, including after cancellation or a limit.
     Before opening the launch gate the daemon records the nonce, leader
-    identity and cap. Admission checks every such record against live
+    identity and cap. It reserves the entire pool against other builder
+    processes before launch, so even a serial successor waits if a later
+    cleanup update fails. Local steps still share the pool by cap.
+    Admission checks every such record against live
     reservations under the pool gate. If a live peer's usage file is torn,
-    a missing profile mapping pauses admission until repair. Persistent
-    census or RSS failure stops the step, fences the lane and requeues
-    affected jobs with the reason. Restart for BUILD-19 takeover,
-    which signals the recorded gate and workers and requires a complete
-    empty sweep before it removes the record.
+    a missing profile mapping pauses admission until repair. The sweep
+    covers the builder UID, so a fork or exit in another build can
+    invalidate it. Eight consecutive incomplete process or RSS samples
+    stop the step and switch the lane to serial dispatch until restart.
+    The affected build retries in a fresh checkout. Other builds finish
+    their admitted steps under the original watchdogs. Until cleanup
+    finishes, the lane reserves the rest of the pool against new grants,
+    including from its successor. The step worker keeps signalling and
+    checking the profile through handover. After a complete empty sweep
+    it reaps the leader and retries record removal before releasing the
+    reservation. The worker retries failed ledger updates through handover.
+    The serving lane reports a published cleanup hold or an unreadable
+    charged record as unreachable. If
+    that persists, restore access to the original launch records so
+    the worker can retry. An uncovered record, a known survivor past
+    the KILL grace or a hard wait failure requires BUILD-19 takeover.
     Cargo, CMake and test jobs share idle cores from Darwin host CPU tick
     deltas across ready groups that fit in memory, bounded by the job
     estimate and step budget.
