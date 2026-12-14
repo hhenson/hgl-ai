@@ -380,6 +380,9 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
 
 pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
     let builder = BuilderRecord {
+        running_version: String::new(),
+        started_at: String::new(),
+        pid: None,
         projected_bases: true,
         power: Default::default(),
         label: "parked".into(),
@@ -400,6 +403,8 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         toolchains: Default::default(),
         missing_toolchains: Default::default(),
         sdks: None,
+        hgraph_sdk_tags: None,
+        provisions: Default::default(),
         updated_at: hgl_ai_proto::utc_now_stamp(),
         restarts: None,
         outgoing: None,

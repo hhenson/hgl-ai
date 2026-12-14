@@ -139,7 +139,17 @@ pub fn step_slices_supported() -> bool {
     crate::Method::detect() == crate::Method::Scope && slice_cgroup("app.slice").is_some()
 }
 
-/// A memory reservation covers the entire slice, including nested scopes. Its
+/// Anonymous resident bytes of this step and its nested scopes. The kernel
+/// accounts shared pages once and excludes reclaimable file cache.
+pub fn step_rss(name: &str) -> Option<u64> {
+    let dir = container_cgroup(name, None)?;
+    std::fs::read_to_string(dir.join("memory.stat"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("anon ")?.parse().ok())
+}
+
+/// A memory limit covers the entire slice, including nested scopes. Its
 /// limit stays installed until the kernel reports that the subtree is empty.
 pub struct StepSlice {
     name: String,
@@ -178,6 +188,25 @@ impl StepSlice {
             }
         }
         clear_step_limit(&self.name);
+    }
+
+    /// Read the enclosing slice before reap. The inner scope's reporter
+    /// can itself be killed, or finish before the kernel counts the kill.
+    pub(crate) fn memory(&self) -> (String, Option<u64>) {
+        let mut events = crate::read_limited(self.dir.join("memory.events"), crate::SMALL_READ)
+            .unwrap_or_default();
+        if let Ok(local) =
+            crate::read_limited(self.dir.join("memory.events.local"), crate::SMALL_READ)
+        {
+            for line in local.lines() {
+                events.push_str("\nlocal ");
+                events.push_str(line);
+            }
+        }
+        let peak = crate::read_limited(self.dir.join("memory.peak"), crate::SMALL_READ)
+            .ok()
+            .and_then(|s| s.trim().parse().ok());
+        (events, peak)
     }
 }
 

@@ -24,7 +24,7 @@ use hgl_ai_proto::build::Platform;
 
 /// A request to stop: hooks run once, at [`Cancel::cancel`] or at once when added after it.
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<Mutex<CancelState>>);
+pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
 
 #[derive(Default)]
 struct CancelState {
@@ -48,16 +48,22 @@ impl Drop for Hook {
 
 impl Cancel {
     pub fn cancel(&self) {
+        let run_hooks = self.begin_cancel();
+        run_hooks();
+    }
+
+    /// Close the launch gate before sending the verdict. Run hooks after
+    /// releasing the coordinator lock since a hook may block.
+    pub(crate) fn begin_cancel(&self) -> impl FnOnce() + use<> {
         let hooks = {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if s.cancelled {
-                return;
-            }
             s.cancelled = true;
             std::mem::take(&mut s.hooks)
         };
-        for (_, h) in hooks {
-            h();
+        move || {
+            for (_, h) in hooks {
+                h();
+            }
         }
     }
 
@@ -67,7 +73,49 @@ impl Cancel {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+        self.1
+            .as_ref()
+            .is_some_and(|build| build.lock().unwrap_or_else(|e| e.into_inner()).cancelled)
+            || self.0.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+    }
+
+    /// The scheduler forwards build stops to the child, but an earlier hook
+    /// may still be running. Consult the original decision at launch, too.
+    pub(crate) fn for_worker(&self, build: &Cancel) -> Self {
+        if self.same(build) {
+            self.clone()
+        } else {
+            Self(self.0.clone(), Some(build.0.clone()))
+        }
+    }
+
+    /// Serialize the final spawn and stop-hook registration with cancellation.
+    /// Do setup before this call and wait for the child only after it returns.
+    pub(crate) fn launch<T, E, F: Fn() + Send + 'static>(
+        &self,
+        start: impl FnOnce() -> Result<(T, F), E>,
+    ) -> Result<Option<(T, Hook)>, E> {
+        // Always take the build lock first. Both decisions stay fenced until
+        // the child is registered, even before the forwarding hook fires.
+        let build = self
+            .1
+            .as_ref()
+            .map(|b| b.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if s.cancelled || build.as_ref().is_some_and(|b| b.cancelled) {
+            return Ok(None);
+        }
+        let (child, stop) = start()?;
+        let id = s.next;
+        s.next += 1;
+        s.hooks.push((id, Box::new(stop)));
+        Ok(Some((
+            child,
+            Hook {
+                cancel: self.clone(),
+                id,
+            },
+        )))
     }
 
     pub fn hook(&self, f: impl Fn() + Send + 'static) -> Hook {
@@ -83,6 +131,69 @@ impl Cancel {
         Hook {
             cancel: self.clone(),
             id,
+        }
+    }
+}
+
+/// One bounded wait across cross-process file locks and step reservations.
+/// In-process releases and cancellation wake it immediately. An external
+/// holder has no channel here, so retry as for the scheduler's shared ledger.
+pub(crate) struct ResourceWait {
+    cancel: Cancel,
+    _hook: Hook,
+    tx: std::sync::mpsc::SyncSender<()>,
+    rx: std::sync::mpsc::Receiver<()>,
+    deadline: std::time::Instant,
+}
+
+impl ResourceWait {
+    pub fn new(cancel: &Cancel) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let wake = tx.clone();
+        let hook = cancel.hook(move || {
+            let _ = wake.try_send(());
+        });
+        Self {
+            cancel: cancel.clone(),
+            _hook: hook,
+            tx,
+            rx,
+            deadline: std::time::Instant::now() + crate::driver::SDK_WAIT,
+        }
+    }
+
+    pub fn wake(&self) -> std::sync::mpsc::SyncSender<()> {
+        self.tx.clone()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        self.remaining().map(drop)
+    }
+
+    pub fn remaining(&self) -> Result<Duration, String> {
+        if self.cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
+        self.deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "SDK preparation exceeded its wait budget".into())
+    }
+
+    pub fn again(&self) -> Result<(), String> {
+        let _ = self.rx.recv_timeout(Duration::from_millis(250));
+        self.check()
+    }
+
+    pub fn lock(&self, path: &Path) -> Result<crate::lock::FileLock, String> {
+        loop {
+            self.check()?;
+            if let Some(guard) =
+                crate::lock::FileLock::try_lock(path).map_err(|e| format!("SDK lock: {e}"))?
+            {
+                return Ok(guard);
+            }
+            self.again()?;
         }
     }
 }
@@ -149,8 +260,10 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
-    /// Apply the reserved cap to the recorded step slice and its nested scopes.
+    /// Apply the kill limit to the recorded step slice and its nested scopes.
     pub limit_slice: bool,
+    /// The native executor publishes the slice name here for live RSS accounting.
+    pub slice: Option<crate::driver::SliceRegistration>,
     /// A supervisor-prepared directory on the execution host. Internal preflight
     /// commands keep their executor's own temporary directory.
     pub scratch: Option<String>,
@@ -179,6 +292,8 @@ pub enum CargoPaths {
 /// How a step ended.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepRun {
+    /// Set only when the process launch succeeds.
+    pub launched: Option<std::time::Instant>,
     pub exit: Option<i32>,
     pub wall: Duration,
     pub cpu: Option<Duration>,
@@ -196,6 +311,7 @@ pub struct StepRun {
 /// Health of an executor's host, for its builder record.
 #[derive(Debug, Clone, Default)]
 pub struct Probe {
+    pub hgraph_sdk_tags: Option<std::collections::BTreeSet<String>>,
     pub free_gb: Option<u64>,
     pub toolchains: std::collections::BTreeMap<String, String>,
     pub missing_toolchains: std::collections::BTreeSet<String>,
@@ -276,6 +392,21 @@ pub trait Executor: Send + Sync {
     /// Every SDK configured on the executor's host, by name: steps see them all
     /// (`HGL_SDK_<NAME>`); `needs` only requires one.
     fn sdk_names(&self) -> Vec<String>;
+    /// Verified tag -> commit, when this lane can provision tagged SDKs.
+    fn hgraph_inventory(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        None
+    }
+    /// Return the selected (tag, commit) for revalidation before each use.
+    fn provision_hgraph_sdk(
+        &self,
+        _ws: &Workspace,
+        _recipe: &crate::Recipe,
+        _opts: &crate::driver::Options,
+        _compiler: Option<&str>,
+        _cancel: &Cancel,
+    ) -> Result<Option<(String, String)>, String> {
+        Ok(None)
+    }
     fn has_tool(&self, tool: &str) -> Result<bool, HostError>;
     /// Why an installed `tool:` cannot run where steps do, such as a sandbox that denies
     /// what it writes (hgl-ai#1842). Its step is not run; the other steps still are.

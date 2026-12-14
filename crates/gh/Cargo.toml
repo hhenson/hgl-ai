@@ -51,4 +51,4 @@ hmac = "0.12"
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
-integration-tests = []
+integration-tests = ["hgl-ai-bus/integration-tests"]

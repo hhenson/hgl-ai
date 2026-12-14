@@ -128,7 +128,7 @@ impl Bus {
                 continue;
             }
             if let power::ServiceRecord::Bridge(h) = entry.advertised(now) {
-                hosts.push(h);
+                hosts.push(*h);
             }
         }
         for node in Box::pin(self.main_nodes()).await? {

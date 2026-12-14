@@ -48,7 +48,7 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         log_dir: Option<PathBuf>,
     },
-    /// Cancel a queued build on the hub.
+    /// Cancel a queued or running builder job on the hub.
     Cancel { id: String },
     /// Close an orphaned running or paused record on its owning host.
     Stop {
@@ -349,8 +349,14 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Status { id, log_dir } => status(ctx, &id, log_dir).await,
         Cmd::Cancel { id } => {
             check_build_id(&id)?;
-            let (_, bus) = connect(ctx).await?;
-            print_summary(ctx, &store::cancel_queued(&bus, &id).await?);
+            let (cfg, bus) = connect(ctx).await?;
+            let caller = sender(&cfg)?;
+            let reason = format!("cancelled by {caller}");
+            let run = store::cancel(&bus, &id, Some(&reason), |s| {
+                may_cancel(bus.credential_role(), &caller, s.requester.as_deref())
+            })
+            .await?;
+            print_summary(ctx, &run);
             Ok(EXIT_OK)
         }
         Cmd::Stop { id, log_dir, .. } => {
@@ -564,6 +570,15 @@ fn requester(cfg: Option<&Config>) -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| host_label(cfg))
+}
+
+fn may_cancel(role: Option<&str>, caller: &Seat, requester: Option<&str>) -> bool {
+    use hgl_ai_install::users::Role;
+    requester == Some(caller.as_str())
+        || matches!(
+            role.and_then(|name| name.parse::<Role>().ok()),
+            Some(Role::Controller | Role::Console)
+        )
 }
 
 fn sender(cfg: &Config) -> anyhow::Result<Seat> {
@@ -1154,6 +1169,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         None
     };
     let opts = Options {
+        sdk_authority: Default::default(),
         admission: None,
         only: revision_steps(a.steps.clone(), a.recipe_rev, &recipe, Platform::current())?,
         keep_going: a.keep_going,
@@ -1856,7 +1872,9 @@ async fn wait_remote(
             && (matches!(
                 s.status,
                 BuildStatus::Pass | BuildStatus::Fail | BuildStatus::NotRun
-            ) || hgl_ai_build::orphan::is_orphan_stop(&s))
+            ) || hgl_ai_build::orphan::is_orphan_stop(&s)
+                || s.status == BuildStatus::Stopped
+                    && s.reason.as_deref().is_some_and(store::requested_stop))
         {
             return Ok(Some(s));
         }
@@ -1962,7 +1980,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
                     issue: a.pr,
                     steps: None,
                     recipe_rev: None,
-                    keep_going: true,
+                    keep_going: false,
                     cold,
                     worktree: false,
                     source: None,
@@ -3044,6 +3062,23 @@ mod tests {
     use hgl_ai_proto::build::BuilderRecord;
 
     #[test]
+    fn only_the_requester_controller_and_console_can_cancel() {
+        let allowed = |role, seat| may_cancel(role, &Seat::new(seat).unwrap(), Some("w1"));
+        assert!(allowed(Some("seat"), "w1"));
+        assert!(allowed(Some("controller"), "chief"));
+        assert!(allowed(Some("console"), "ops"));
+        for seat in ["w10", "controller", "operator", "console"] {
+            assert!(!allowed(Some("seat"), seat));
+            assert!(!allowed(None, seat));
+        }
+        assert!(!may_cancel(
+            Some("seat"),
+            &Seat::new("coord").unwrap(),
+            Some("coord, at Ready")
+        ));
+    }
+
+    #[test]
     fn a_turn_cannot_name_the_seat_its_review_import_records() {
         let refused = review_importer(Some("controller"), true).unwrap_err();
         assert!(
@@ -3391,6 +3426,9 @@ mod tests {
 
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
+            running_version: String::new(),
+            started_at: String::new(),
+            pid: None,
             projected_bases: true,
             power: Default::default(),
             label: label.into(),
@@ -3411,6 +3449,8 @@ mod tests {
             toolchains: Default::default(),
             missing_toolchains: Default::default(),
             sdks: None,
+            hgraph_sdk_tags: None,
+            provisions: Default::default(),
             updated_at: String::new(),
             restarts: None,
             outgoing: None,

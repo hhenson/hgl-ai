@@ -36,6 +36,7 @@ crates/roles/src/prompt.rs	GitHub	3	deployment	Operational guidance still names 
 crates/roles/src/prompt.rs	github	1	deployment	Operational guidance still names the old forge provider; generate provider-neutral instructions (#856)
 crates/build/src/exec/fetch.rs	win32	1	protocol	win32 is the Rust target OS identifier in toolchain selection, not a fleet host
 crates/build/src/recipe.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
+crates/build/src/exec/local/hgraph_sdk.rs	hgl-compiler	1	protocol	Only this repository may supply the pinned SDK installer and its helpers (#2034 A1)
 crates/build/src/recipe.rs	hgraph	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/ci/src/structure.rs	coord	1	protocol	coord names a module group of the structure ratchet (docs/design.md §13, CRATE-5), not a seat
 crates/config/src/builder.rs	hgraph	1	deployment	Reviewed audited deployment literal at crates/config/src/builder.rs; replacement is tracked through #839
@@ -373,7 +374,8 @@ docs/work.md	hgraph	1	deployment	Operator guidance embeds a deployment value; su
 docs/work.md	hhenson	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 packaging/hgl-ai.rb.tmpl	github.com	1	deployment	Release destination, package target or repository policy moves to the selected public profile (#825/#835/#836)
 recipes/hgl-ai.toml	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
-recipes/hgl-compiler.toml	codeload.github.com	1	provenance	Upstream archive host of the doctest v2.5.3 source tarball, pinned by its sha256 in a [[source]] entry (#636, #1104)
+recipes/hgl-compiler.toml	HowardHinnant	1	provenance	Upstream owner of the SHA-256 pinned date 3.0.4 archive for offline SDK provisioning (#2034)
+recipes/hgl-compiler.toml	codeload.github.com	2	provenance	Upstream archive host of the SHA-256 pinned doctest 2.5.3 and date 3.0.4 sources (#636, #1104, #2034)
 recipes/hgl-compiler.toml	doctest	1	provenance	Upstream owner of the doctest v2.5.3 source archive (codeload tarball), pinned by its sha256 in the [[source]] entry; the macOS runtime steps stage it (#636, #1104)
 recipes/hgl-compiler.toml	hgl-compiler	4	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	hgl_core	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
@@ -381,9 +383,13 @@ recipes/hgl-compiler.toml	hgl_spec	1	deployment	Artifact/image source or build r
 recipes/hgl-compiler.toml	hgraph	30	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	~/sdk	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl-compiler.toml	~/sdk/hgraph-deps	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl_core.toml	HowardHinnant	1	provenance	Upstream owner of the SHA-256 pinned date 3.0.4 archive for offline SDK provisioning (#2034)
+recipes/hgl_core.toml	codeload.github.com	1	provenance	Upstream archive host of the SHA-256 pinned date 3.0.4 source for offline SDK provisioning (#2034)
 recipes/hgl_core.toml	hgl-compiler	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl_core.toml	hgl_core	9	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 recipes/hgl_core.toml	hgraph	5	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
+recipes/hgl_std.toml	HowardHinnant	1	provenance	Upstream owner of the SHA-256 pinned date 3.0.4 archive for offline SDK provisioning (#2034)
+recipes/hgl_std.toml	codeload.github.com	1	provenance	Upstream archive host of the SHA-256 pinned date 3.0.4 source for offline SDK provisioning (#2034)
 recipes/hgl_std.toml	hgl-compiler	2	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 recipes/hgl_std.toml	hgl_core	8	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 recipes/hgl_std.toml	hgl_std	3	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)

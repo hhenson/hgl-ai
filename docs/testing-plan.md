@@ -182,11 +182,11 @@ build guide together. Verify activation on the fleet.
 
 ### 4. Parallelize within the available capacity
 
-* Run platforms independently. On Linux enable `builder.parallel_revisions`
+* Run platforms independently. On Linux set `parallel_safe` on each step
   after auditing outputs and dependencies. Overlap workspace tests (167s),
   Clippy (80s), web (23s) and formatting (5s) in separate output groups.
-  At unchanged speeds that saves at most 108s for these four. Reserve memory
-  and divide CPU first. Keep macOS steps serial until the builder can account
+  At unchanged speeds that saves at most 108s for these four. Size jobs from live memory
+  and free cores. Keep macOS steps serial until the builder can account
   for their children safely.
 * The workspace already runs up to four harnesses with up to eight threads each
   by default. Budget both together across simultaneous builds. Split slow

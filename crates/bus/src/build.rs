@@ -39,6 +39,14 @@ pub(crate) fn is_builder_key(k: &str) -> bool {
     k.starts_with(BUILDER_PREFIX)
 }
 
+// A run updated between LastPerSubject batches can appear again. Each
+// candidate gets one summary read and one contribution to the sample.
+fn distinct_run_keys(mut keys: Vec<String>) -> Vec<String> {
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// One revision of an `HGL_BUILD` key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildEntry {
@@ -68,6 +76,49 @@ impl Bus {
         check_kv_key(key)?;
         let store = self.build_store().await?;
         Ok(live_entry_at(store, &self.url, key).await?.map(entry))
+    }
+
+    /// Observe the current run and subsequent changes without a read/subscribe gap.
+    pub async fn wait_run(&self, id: &str, matches: impl Fn(&Summary) -> bool) -> Result<Summary> {
+        use crate::reader;
+        use async_nats::jetstream::consumer::{AckPolicy, pull};
+
+        let key = run_key(id);
+        check_kv_key(&key)?;
+        let store = self.build_store().await?;
+        // Role accounts import the consumer's pull service. A KV push
+        // consumer's delivery inbox would be on the hub account.
+        let config = pull::Config {
+            filter_subject: format!("{}{key}", store.prefix),
+            deliver_policy: DeliverPolicy::LastPerSubject,
+            ack_policy: AckPolicy::None,
+            inactive_threshold: reader::READER_IDLE,
+            memory_storage: true,
+            ..Default::default()
+        };
+        let consumer = reader::open(&store.stream, config)
+            .await
+            .map_err(|e| nats("opening build run reader", e))?;
+        let mut watch = consumer
+            .stream()
+            .max_messages_per_batch(8)
+            .heartbeat(Duration::from_secs(1))
+            .expires(Duration::from_secs(4))
+            .messages()
+            .await
+            .map_err(|e| nats("watching build run", e))?;
+        while let Some(change) = watch.next().await {
+            let entry = change.map_err(|e| nats("watching build run", e))?;
+            if !kv_read::is_put(entry.headers.as_ref()) {
+                break;
+            }
+            let run: Summary = serde_json::from_slice(&entry.payload)
+                .map_err(|_| BusError::Undecodable { key: key.clone() })?;
+            if run.id == id && matches(&run) {
+                return Ok(run);
+            }
+        }
+        Err(nats("watching build run", "watch ended"))
     }
 
     /// The value of `key` at `revision`, if that revision is still kept and is a write.
@@ -250,6 +301,70 @@ impl Bus {
             return kv_read::filtered_keys(self, store, &format!("{parent}.>"), |_| true).await;
         }
         keys(self, store, |key| key.starts_with(prefix)).await
+    }
+
+    /// Candidates only. Delayed publication and, on legacy grants, long runs
+    /// can fall outside this scan. Filter by ended_at and report incomplete
+    /// coverage until there is an index by completion time.
+    pub async fn build_run_keys_in(
+        &self,
+        include: impl Fn(chrono::DateTime<chrono::Utc>) -> bool,
+    ) -> Result<Vec<String>> {
+        let store = self.build_store().await?;
+        if self.uses_local_nkey_api() {
+            // Older single-account grants only allow subject names before
+            // the direct read. Include one day of carry-in by submission ID.
+            return kv_read::keys_by_subject(store, "run.*", |key| {
+                let Some(id) = key
+                    .strip_prefix("run.")
+                    .filter(|id| check_build_id(id).is_ok())
+                else {
+                    return false;
+                };
+                let Ok(submitted) =
+                    chrono::NaiveDateTime::parse_from_str(&id[..15], "%Y%m%d-%H%M%S")
+                else {
+                    return false;
+                };
+                [0, 12, 24]
+                    .into_iter()
+                    .any(|h| include(submitted.and_utc() + chrono::Duration::hours(h)))
+            })
+            .await
+            .map(distinct_run_keys);
+        }
+        let mut keys = Vec::new();
+        kv_read::read(
+            self,
+            store,
+            "run.*",
+            DeliverPolicy::LastPerSubject,
+            true,
+            |m| {
+                if !kv_read::is_put(m.headers.as_ref()) {
+                    return Ok(());
+                }
+                let info = m
+                    .info()
+                    .map_err(|e| nats("reading build run metadata", e))?;
+                let Some(at) = chrono::DateTime::from_timestamp(info.published.unix_timestamp(), 0)
+                else {
+                    return Ok(());
+                };
+                // Allow the final record to arrive just after the day boundary.
+                if (include(at) || include(at - chrono::Duration::minutes(5)))
+                    && let Some(key) = m.subject.strip_prefix(&store.prefix)
+                    && key
+                        .strip_prefix("run.")
+                        .is_some_and(|id| check_build_id(id).is_ok())
+                {
+                    keys.push(key.to_string());
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(distinct_run_keys(keys))
     }
 
     /// Write `HGL_HOSTS/builder.<label>`; it expires like a host record.
@@ -1178,6 +1293,16 @@ mod tests {
         CompletionProvenance, Platform, Tests, builder_inbox,
     };
     use std::collections::BTreeMap;
+
+    #[test]
+    fn updated_run_seen_across_batches_is_sampled_once() {
+        let a = "run.20261201-230000-aaaaaa";
+        let b = "run.20261201-230001-bbbbbb";
+        assert_eq!(
+            distinct_run_keys(vec![b.into(), a.into(), b.into()]),
+            [a, b]
+        );
+    }
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
         BuildJob {

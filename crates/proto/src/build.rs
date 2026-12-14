@@ -89,6 +89,16 @@ pub enum BuildStatus {
     Stopped,
 }
 
+/// The bounded, non-judging reasons a running build may be asked to stop for.
+pub fn requested_stop(reason: &str) -> bool {
+    reason
+        .strip_prefix("cancelled by ")
+        .is_some_and(|s| Seat::new(s).is_ok())
+        || reason
+            .strip_prefix("superseded by a Ready at ")
+            .is_some_and(|h| h.len() == 12 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
 impl BuildStatus {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -216,6 +226,12 @@ pub struct StepSummary {
     pub exit: Option<i32>,
     #[serde(default)]
     pub wall_ms: u64,
+    /// From the start of this build to launch, absent for unstarted steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_offset_ms: Option<u64>,
+    /// Time spent awaiting step admission after prerequisites were satisfied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_wait_ms: Option<u64>,
     /// User and system time of the step's process tree, where measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_ms: Option<u64>,
@@ -257,6 +273,8 @@ pub struct StepSummary {
     pub artifacts: Vec<String>,
 }
 
+pub const HOST_OOM: &str = "host out of memory";
+
 impl StepSummary {
     pub fn new(name: impl Into<String>, status: StepStatus) -> Self {
         StepSummary {
@@ -265,6 +283,8 @@ impl StepSummary {
             index: None,
             exit: None,
             wall_ms: 0,
+            admission_wait_ms: None,
+            start_offset_ms: None,
             cpu_ms: None,
             peak_bytes: None,
             cap_bytes: None,
@@ -696,6 +716,13 @@ pub struct BuildJob {
 /// `proxy` the proxy's host label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuilderRecord {
+    /// Running process, absent on older heartbeats.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub running_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
     /// The builder can reconstruct and verify the ordered train_base of a job.
     #[serde(default)]
     pub projected_bases: bool,
@@ -750,6 +777,12 @@ pub struct BuilderRecord {
     /// an older builder that does not report them, so its SDKs are unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdks: Option<BTreeSet<String>>,
+    /// Complete installations under `hgraph-sdks` at the last probe. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hgraph_sdk_tags: Option<BTreeSet<String>>,
+    /// SDK keys this builder can satisfy by provisioning on demand.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub provisions: BTreeSet<String>,
     pub updated_at: String,
     /// Service-manager counters for the process serving this lane, where available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2131,7 +2164,7 @@ mod tests {
         assert!(wire.contains("\"full\":true"), "{wire}");
         assert_eq!(serde_json::from_str::<BuildJob>(&wire).unwrap(), full);
         assert!(!serde_json::to_string(&gate).unwrap().contains("full"));
-        // A gate build keeps going after a failure (hgl-ai#992).
+        // Accept older gate envelopes. The driver enforces fail-fast.
         let mut going = gate.clone();
         going.keep_going = true;
         going.check(&n).unwrap();

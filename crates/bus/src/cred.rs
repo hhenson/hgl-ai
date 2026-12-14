@@ -75,6 +75,11 @@ impl Credential {
         }
     }
 
+    /// These roles have no fleet host or build bucket grants.
+    pub fn is_host_management(&self) -> bool {
+        matches!(self.role(), Some("host" | "host-restart"))
+    }
+
     pub fn is_token(&self) -> bool {
         matches!(self, Credential::Token(_))
     }

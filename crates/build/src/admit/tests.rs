@@ -135,6 +135,7 @@ fn facts() -> LaneFacts {
     LaneFacts {
         label: "lab1".into(),
         sdks: BTreeMap::new(),
+        sdk_commits: BTreeMap::new(),
         platform: "linux".into(),
         arch: "x86_64".into(),
         executor: "local".into(),
@@ -1086,6 +1087,11 @@ fn every_identity_stays_on_its_lane() {
     assert_ne!(of(&lane("lab1", &[])), of(&lane("lab2", &[])));
     assert_eq!(of(&lane("lab1", &[])), of(&lane("lab1", &[])));
     let sdk = [("hgraph-sdks", "/opt/sdks")];
+    let mut changed = lane("lab1", &sdk);
+    changed.sdk_commits.insert("1.2.3".into(), "a".repeat(40));
+    let before = of(&changed);
+    changed.sdk_commits.insert("1.2.3".into(), "b".repeat(40));
+    assert_ne!(before, of(&changed));
     assert_ne!(of(&lane("lab1", &sdk)), of(&lane("lab2", &[])));
     assert_ne!(of(&lane("lab1", &sdk)), of(&lane("lab2", &sdk)));
     // A remote lane that does not know its architecture is its own lane too.

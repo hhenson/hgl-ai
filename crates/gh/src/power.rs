@@ -51,7 +51,7 @@ pub async fn reconcile(bus: &Bus, settings: &Settings, now: i64) -> Result<()> {
     for node in bus.main_nodes().await? {
         bus.main_check(&node.host, now).await?;
         if node.last_seen().is_some() {
-            projection.push(ServiceRecord::Bridge(node.record()));
+            projection.push(ServiceRecord::Bridge(Box::new(node.record())));
         }
         if let Some(alarm) = node.alerts.first()
             && let Err(e) = report_main(bus, settings, &node.host, alarm).await
@@ -364,6 +364,16 @@ pub(crate) async fn prepare_handoff(
     });
     if original.first().is_some_and(|n| n.seq == active.seq) && !verified {
         return Err(invalid("displaced build differs from retained envelope"));
+    }
+    // Only the owning delivery can settle an accepted stop (including
+    // earlier failed steps) or a sealed result. Release the sleep lease,
+    // leaving the inbox and publication evidence intact for redelivery.
+    // A stop or seal after this read makes the handoff CAS below fail.
+    if run
+        .as_ref()
+        .is_some_and(|s| store::cancelling(s) || store::finishing(s))
+    {
+        return Ok(None);
     }
     if replay.is_none()
         && let Some(done) = run.filter(|s| s.status.is_final())

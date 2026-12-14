@@ -131,7 +131,7 @@ fn fake_ssh() -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn native_lane_applies_its_budget_to_sequential_revisions() {
+async fn native_lane_rejects_an_impossible_job_estimate() {
     let Some(r) = Rig::start_with(Opts {
         step_memory_gib: Some(1),
         ..Opts::default()
@@ -140,7 +140,7 @@ async fn native_lane_applies_its_budget_to_sequential_revisions() {
     else {
         return;
     };
-    let recipe = "repo='demo'\n[[step]]\nname='large'\nrun='exit 42'\nmemcap_gb=2\n";
+    let recipe = "repo='demo'\n[[step]]\nname='large'\nrun='exit 42'\nmemcap_gb=2\nmemory_per_job_mib=2048\n";
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
     let job = r.job(&hgl_ai_proto::build::new_build_id(), &r.heads[0]);
     r.send(&job).await;
@@ -155,6 +155,7 @@ async fn native_lane_applies_its_budget_to_sequential_revisions() {
             .contains("2147483648 bytes")
     );
     assert!(summary.steps[0].log.is_none());
+    assert!(summary.steps[0].start_offset_ms.is_none());
     r.stop().await;
 }
 
@@ -270,6 +271,7 @@ impl Rig {
         cfg.builder.rust = o.rust;
         cfg.builder.dedupe = o.dedupe;
         cfg.builder.step_memory_gib = o.step_memory_gib;
+        cfg.builder.step_reserve_gib = o.step_memory_gib.map(|_| 0);
         if let Some(concurrency) = o.concurrency {
             cfg.builder.concurrency = concurrency;
         }
@@ -1309,13 +1311,11 @@ fn a_slot_checkout_replaced_by_a_link_is_checked_out_again() {
     assert!(src.join("lib/a.txt").is_file());
 }
 
-/// A gate build of `head` merged onto `main` for pull request 7. As the gate dispatches
-/// it since hgl-ai#992, it keeps going after a failed step.
+/// A gate build of `head` merged onto `main` for pull request 7.
 fn gate_job(r: &Rig, id: &str, head: &str, name: &str) -> BuildJob {
     let mut j = r.job(id, head);
     j.base = Some(r.heads[0].clone());
     j.issue = 7;
-    j.keep_going = true;
     j.verdict = Some(name.into());
     j
 }
@@ -1647,11 +1647,9 @@ async fn a_gate_build_writes_its_own_platforms_verdict() {
     r.stop().await;
 }
 
-/// hgl-ai#992: a gate build keeps going after a failed step. Its declared dependent is
-/// skipped with the reason, a later independent step still passes, the summary counts all
-/// three outcomes, and the gate still reads a failed verdict.
+/// Even a pre-#2064 gate envelope stops after the first failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_gate_build_keeps_going_and_counts_each_step_outcome() {
+async fn a_gate_failure_skips_dependent_and_independent_steps() {
     use hgl_ai_proto::build::{StepStatus, VerdictValue, VerdictWord};
 
     let Some(r) = Rig::start().await else { return };
@@ -1675,33 +1673,32 @@ memcap_gb = 1
 time = "2m"
 "#;
     store::recipe_put(&r.bus, recipe, None).await.unwrap();
-    let job = gate_job(
+    let mut job = gate_job(
         &r,
         &hgl_ai_proto::build::new_build_id(),
         &r.heads[1],
         mine(),
     );
+    job.keep_going = true;
     send_pr(&r, &job).await;
     let s = r.receipt(&job.id).await;
     assert_eq!(s.status, BuildStatus::Fail, "{s:?}");
     let step = |name: &str| s.steps.iter().find(|x| x.name == name).unwrap();
     assert_eq!(step("break").status, StepStatus::Fail);
     assert_eq!(step("break").exit, Some(1));
-    assert_eq!(step("dependent").status, StepStatus::Skipped);
-    assert_eq!(
-        step("dependent").reason.as_deref(),
-        Some("needs step break, which did not pass")
-    );
-    assert_eq!(step("independent").status, StepStatus::Pass);
+    assert!(step("break").start_offset_ms.is_some());
+    for name in ["dependent", "independent"] {
+        assert!(step(name).start_offset_ms.is_none());
+        assert_eq!(step(name).status, StepStatus::Skipped);
+        assert_eq!(step(name).reason.as_deref(), Some("earlier failure"));
+        assert_eq!(step(name).exit, None);
+    }
     let text = hgl_ai_build::summary::render(&s);
     assert!(
-        text.contains("steps: 1 passed, 1 failed, 1 skipped"),
+        text.contains("steps: 0 passed, 1 failed, 2 skipped"),
         "{text}"
     );
-    assert!(
-        text.contains("needs step break, which did not pass"),
-        "{text}"
-    );
+    assert!(text.contains("earlier failure"), "{text}");
     let (_, v) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let v = VerdictValue::parse(&v.unwrap()).unwrap();
     assert_eq!(v.word, VerdictWord::Fail);
@@ -2715,6 +2712,181 @@ async fn reply_and_notify_share_one_verdict_event() {
     assert_eq!(event.pr, None);
     assert_eq!(event.progress.as_deref(), Some(job.id.as_str()));
     assert!(!event.id.contains("w5") && !event.id.contains("r-"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_follows_a_racing_claim_and_survives_progress_before_subscription() {
+    use hgl_ai_build::exec::Cancel;
+    let Some(r) = Rig::start().await else { return };
+    let job = r.job("20261213-080003-aaaaaa", &r.heads[1]);
+    let mut run = hgl_ai_build::request::queued(&job, &r.lane.record());
+    store::run_put(&r.bus, &run).await.unwrap();
+    let pause = r
+        .bus
+        .pause_write_fixture(&hgl_ai_proto::build::run_key(&job.id), 0);
+    let claim = async {
+        pause.wait().await;
+        run.status = BuildStatus::Running;
+        assert!(store::run_put_claimed(&r.bus, &run, &job, 1).await.unwrap());
+        pause.wait().await;
+    };
+    let (request, ()) = tokio::join!(
+        store::cancel(&r.bus, &job.id, Some("cancelled by w1"), |_| true),
+        claim
+    );
+    assert!(store::cancelling(&request.unwrap()));
+    assert!(!store::run_put_claimed(&r.bus, &run, &job, 1).await.unwrap());
+    let stop = Cancel::default();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let signal = wake.clone();
+    let _hook = stop.hook(move || signal.notify_one());
+    let (renew, _early) = tokio::sync::mpsc::channel(1);
+    let ((), requested) = store::cancellable(&r.bus, &job.id, &stop, &renew, wake.notified()).await;
+    assert_eq!(requested.as_deref(), Some("cancelled by w1"));
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_while_down_survives_restart_and_a_committed_result_refuses_a_late_stop() {
+    use hgl_ai_proto::build::{StepStatus, StepSummary, VerdictValue, VerdictWord};
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let stopped = r.job("20261213-080004-aaaaaa", &r.heads[1]);
+    let ended = r.job("20261213-080005-aaaaaa", &r.heads[1]);
+    let failed = gate_job(&r, "20261213-080006-aaaaaa", &r.heads[1], mine());
+    let rev = recipe_rev(&r).await;
+    let mut deliveries = Vec::new();
+    for job in [&stopped, &ended, &failed] {
+        let mut run = hgl_ai_build::request::queued(job, &r.lane.record());
+        run.status = BuildStatus::Running;
+        if job == &failed {
+            send_pr(&r, job).await;
+        } else {
+            r.send(job).await;
+        }
+        let delivery = take_as_former(&r, &job.id).await;
+        let seq = delivery.seq;
+        deliveries.push(delivery);
+        assert!(
+            store::run_put_claimed(&r.bus, &run, job, seq)
+                .await
+                .unwrap()
+        );
+        let dir = r.lane.logs.join(&job.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("request.json"), serde_json::to_vec(job).unwrap()).unwrap();
+        if job == &ended {
+            run.status = BuildStatus::Pass;
+            run.ended_at = Some("20261213T080006Z".into());
+            store::write_final(&dir, &run).unwrap();
+        } else {
+            run.steps = vec![
+                StepSummary::new("check", StepStatus::Fail),
+                StepSummary::new("busy", StepStatus::Running),
+            ];
+            run.recipe_rev = Some(rev);
+            run.base_sha = job.base.clone();
+            run.checkout_sha = Some(job.head.clone());
+            run.tree = Some("a".repeat(40));
+            let mut progress = serde_json::to_value(&run).unwrap();
+            // The first job has a leftover file from another delivery.
+            progress["delivery"] = (if job == &failed { seq } else { seq + 1 }).into();
+            std::fs::write(dir.join("status.json"), progress.to_string()).unwrap();
+        }
+    }
+    for delivery in deliveries {
+        delivery.nak(Duration::ZERO).await.unwrap();
+    }
+    let cancel = |id| store::cancel(&r.bus, id, Some("cancelled by w1"), |_| true);
+    assert!(store::cancelling(&cancel(&stopped.id).await.unwrap()));
+    assert!(store::cancelling(&cancel(&failed.id).await.unwrap()));
+    // The saved result seals the run, then writes its completion and final run.
+    let pause = r
+        .bus
+        .pause_write_fixture(&hgl_ai_proto::build::run_key(&ended.id), 1);
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    pause.wait().await;
+    let late = cancel(&ended.id).await.unwrap_err();
+    pause.wait().await;
+    assert!(late.to_string().contains("already ended"), "{late}");
+    assert_eq!(r.receipt(&ended.id).await.status, BuildStatus::Pass);
+    let result = r.receipt(&stopped.id).await;
+    assert_eq!(result.status, BuildStatus::Stopped);
+    assert_eq!(result.reason.as_deref(), Some("cancelled by w1"));
+    assert!(result.steps.is_empty());
+    let result = r.receipt(&failed.id).await;
+    assert_eq!(result.status, BuildStatus::Fail, "{result:?}");
+    assert_eq!(result.steps[1].status, StepStatus::Stopped);
+    assert_eq!(result.checkout_sha.as_ref(), Some(&failed.head));
+    let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert_eq!(
+        VerdictValue::parse(&raw.unwrap()).unwrap().word,
+        VerdictWord::Fail
+    );
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_live_gate_reaps_the_step_and_releases_the_only_slot() {
+    use hgl_ai_proto::build::{StepStatus, VerdictValue, VerdictWord};
+    let Some(r) = Rig::start_with(Opts {
+        concurrency: Some(1),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let recipe = r#"repo = "demo"
+[[step]]
+name = "block"
+run = "mkfifo wait && cat wait | cat"
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "quick"
+run = "true"
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let job = gate_job(&r, "20261213-080001-aaaaaa", &r.heads[1], mine());
+    let next = step_job(&r, "20261213-080002-aaaaaa", "quick");
+    let mut run = r.watch_run(&job.id).await;
+    send_pr(&r, &job).await;
+    run.step_running().await;
+    r.send(&next).await;
+    assert!(
+        store::cancel(&r.bus, &job.id, Some("cancelled by w1"), |_| false)
+            .await
+            .is_err()
+    );
+    assert!(store::cancel_queued(&r.bus, &job.id).await.is_err());
+    let pending = store::cancel(&r.bus, &job.id, Some("cancelled by w1"), |s| {
+        s.requester.as_deref() == Some("w1")
+    })
+    .await
+    .unwrap();
+    assert!(store::cancelling(&pending));
+    let done = r.receipt(&job.id).await;
+    assert_eq!(done.status, BuildStatus::Stopped, "{done:?}");
+    assert_eq!(done.reason.as_deref(), Some("cancelled by w1"));
+    assert_eq!(done.steps[0].status, StepStatus::Stopped);
+    assert_eq!(done.steps[1].status, StepStatus::Stopped);
+    assert_eq!(
+        store::run_get(&r.bus, &job.id).await.unwrap().unwrap(),
+        done
+    );
+    let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    let verdict = VerdictValue::parse(&raw.unwrap()).unwrap();
+    assert_eq!(verdict.word, VerdictWord::NotRun);
+    assert_eq!(verdict.reason, done.reason);
+    assert_eq!(r.receipt(&next.id).await.status, BuildStatus::Pass);
+    r.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5354,6 +5526,13 @@ async fn a_pooled_handover_admits_against_the_outgoing_reservations() {
     for id in [&long.id, &quick.id, &third.id] {
         let s = r.receipt(id).await;
         assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+        let launched = s
+            .steps
+            .iter()
+            .find(|step| step.status == hgl_ai_proto::build::StepStatus::Pass)
+            .unwrap();
+        assert!(launched.start_offset_ms.is_some());
+        assert!(launched.admission_wait_ms.is_some());
     }
     let m = marks(&r);
     let at = |line: String| {

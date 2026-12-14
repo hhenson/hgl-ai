@@ -581,7 +581,19 @@ impl Lane {
         let promoting = self.promoting.load(Ordering::SeqCst);
         let ready = self.conn.is_none()
             || (self.swept.load(Ordering::SeqCst) && (!promoting || self.busy() > 0));
+        let mut sdks: BTreeSet<_> = self.exec.sdk_names().into_iter().collect();
+        // Admission also considers configured keys. Suppress a broken local
+        // cache here as well as in the on-demand capabilities.
+        if self.exec.kind() == "local"
+            && probe.hgraph_sdk_tags.is_none()
+            && sdks.remove("hgraph-sdks")
+        {
+            sdks.remove("hgraph-deps");
+        }
         BuilderRecord {
+            running_version: env!("CARGO_PKG_VERSION").into(),
+            started_at: hgl_ai_bus::upgrade::started_at().into(),
+            pid: Some(std::process::id()),
             projected_bases: true,
             power: Default::default(),
             label: self.label.clone(),
@@ -627,7 +639,13 @@ impl Lane {
             free_gb: probe.free_gb,
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
-            sdks: Some(self.exec.sdk_names().into_iter().collect()),
+            sdks: Some(sdks),
+            provisions: if probe.hgraph_sdk_tags.is_some() {
+                ["hgraph-sdks".to_owned(), "hgraph-deps".to_owned()].into()
+            } else {
+                BTreeSet::new()
+            },
+            hgraph_sdk_tags: probe.hgraph_sdk_tags,
             updated_at: utc_now_stamp(),
             restarts: self.restarts.get().cloned(),
             outgoing: self
@@ -1510,6 +1528,15 @@ async fn lane_loop(
                         if let Ok(p) = result {
                             *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
                         }
+                    } else if lane.exec.sdk("hgraph-sdks").is_some() {
+                        // A successful install can precede the end of its build
+                        // by hours. Refresh just the markers on each heartbeat.
+                        let ex = lane.exec.clone();
+                        let inventory = blocking(move || ex.hgraph_inventory()).await;
+                        lane.probe
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .hgraph_sdk_tags = inventory.map(|m| m.into_keys().collect());
                     }
                 }
                 was_ready = ready;
@@ -1849,6 +1876,11 @@ async fn lane_loop(
         let required_delivery = match crate::request::movement(&bus, &job.id).await {
             Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
                 // The handoff may have followed an unconfirmed settlement.
+                if let Err(e) = store::retire_candidate(&bus, d.seq).await {
+                    tracing::warn!("retiring displaced result of {}: {e}", job.id);
+                    let _ = d.nak(Duration::from_secs(5)).await;
+                    continue;
+                }
                 if d.ack().await.is_ok() {
                     publication_ended(&lane, &job, d.seq, false);
                 }
@@ -1952,11 +1984,20 @@ async fn lane_loop(
             let snapshot =
                 crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
             let d = Arc::new(d);
+            let (renew, mut early) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
             let keep = {
                 let d = d.clone();
                 tokio::spawn(async move {
                     loop {
-                        tokio::time::sleep(KEEPALIVE).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(KEEPALIVE) => {}
+                            // A lost run subscription needs a fresh reader
+                            // sooner than the normal one-minute renewal.
+                            Some(resume) = early.recv() => {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                                let _ = resume.send(());
+                            }
+                        }
                         let _ = d.in_progress().await;
                     }
                 })
@@ -1987,13 +2028,14 @@ async fn lane_loop(
                             replay,
                             &run,
                             &at,
+                            &renew,
                             &mut submission,
                         ))
                         .await
                     }
                 }
             };
-            let settlement = match &out {
+            let mut settlement = match &out {
                 JobOutcome::Publish(s) => {
                     budget
                         .run(finish(&bus, &lane, &job, s, &cancel, d.seq))
@@ -2008,6 +2050,18 @@ async fn lane_loop(
                 JobOutcome::Retry => None,
             }
             .unwrap_or(Settlement::Retry);
+            if !matches!(settlement, Settlement::Retry) {
+                match budget.run(store::retire_candidate(&bus, d.seq)).await {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => {
+                        tracing::warn!("retiring staged result of {}: {e}", job.id);
+                        if transient(&e) {
+                            settlement = Settlement::Retry;
+                        }
+                    }
+                    None => settlement = Settlement::Retry,
+                }
+            }
             if let Settlement::Lost(why) = &settlement {
                 budget
                     .run(receipts::record_loss(&bus, &lane, &job, &d, why))
@@ -2252,6 +2306,9 @@ async fn reconcile_runs(
         };
         let s = &record.summary;
         if !orphan::active(s.status)
+            // Redelivery publishes the requested stop, including its receipt.
+            || store::cancelling(s)
+            || store::finishing(s)
             || record.completion.is_some()
             || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
         {
@@ -2600,6 +2657,7 @@ async fn run_job(
     replay: bool,
     run: &Arc<Mutex<live::Run>>,
     enqueued: &str,
+    renew: &mpsc::Sender<tokio::sync::oneshot::Sender<()>>,
     submission: &mut Submission,
 ) -> JobOutcome {
     let mut meta = Meta {
@@ -2673,6 +2731,17 @@ async fn run_job(
                     // active recipe read below can authorize a builder verdict.
                     s0.recipe_rev = previous.recipe_rev;
                 }
+                if let Some(reason) = store::stop_reason(previous) {
+                    // The request survived a shutdown or a lost claim response.
+                    let own = match store::saved_candidate(bus, &lane.label, job, seq).await {
+                        Ok(Some(saved)) => saved,
+                        Ok(None) => {
+                            store::saved_progress(&log_dir, job, &lane.label, seq).unwrap_or(s0)
+                        }
+                        Err(_) => return JobOutcome::Retry,
+                    };
+                    return JobOutcome::Publish(Box::new(driver::cancelled(own, reason)));
+                }
                 if previous.status.is_final() {
                     return JobOutcome::Recover;
                 }
@@ -2685,6 +2754,12 @@ async fn run_job(
                 Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
                 Ok(None) => {}
                 Err(_) => return JobOutcome::Retry,
+            }
+            if entry.as_ref().is_some_and(|(s, _)| store::finishing(s)) {
+                return match store::saved_candidate(bus, &lane.label, job, seq).await {
+                    Ok(Some(saved)) => JobOutcome::Publish(Box::new(saved)),
+                    _ => JobOutcome::Retry,
+                };
             }
             if replay {
                 // A non-final run needs normal admission before execution.
@@ -2711,7 +2786,7 @@ async fn run_job(
                             tracing::warn!("preparing the claim of {}: {e}", job.id);
                             return Err(JobOutcome::Retry);
                         }
-                        let rev = store::run_update_revision(bus, &s0, revision)
+                        let rev = store::claim_running(bus, &s0, revision, seq)
                             .await
                             .map_err(|e| {
                                 tracing::warn!("claiming build {}: {e}", job.id);
@@ -2762,11 +2837,36 @@ async fn run_job(
         lane.note_queue(ms);
     }
     let reoffered_from = meta.reoffered_from.clone();
-    match Box::pin(execute_job(
-        bus, lane, settings, job, cancel, budget, meta, s0, seq, run, submission,
-    ))
-    .await
-    {
+    // A client stop interrupts execution only. Shutdown still owns the
+    // publication budget and only shutdown can send an unfinished job back.
+    let execution = Cancel::default();
+    let steps = execution.clone();
+    let _shutdown = cancel.hook(move || steps.cancel());
+    let work = Box::pin(execute_job(
+        bus,
+        lane,
+        settings,
+        job,
+        &execution,
+        cancel,
+        budget,
+        meta,
+        s0.clone(),
+        seq,
+        run,
+        submission,
+    ));
+    let (result, requested) =
+        Box::pin(store::cancellable(bus, &job.id, &execution, renew, work)).await;
+    if let Some(reason) = requested {
+        // Concurrent shutdown may have returned an unfinished iteration
+        // for requeue. The accepted stop still owns its completed steps.
+        let own = result
+            .or_else(|| store::saved_progress(&log_dir, job, &lane.label, seq))
+            .unwrap_or(s0);
+        return JobOutcome::Publish(Box::new(driver::cancelled(own, &reason)));
+    }
+    match result {
         Some(summary) => JobOutcome::Publish(Box::new(summary)),
         None => {
             // Claimed, and handed back for its redelivery (a shutdown or a cancellation,
@@ -2796,6 +2896,7 @@ async fn execute_job(
     settings: &Settings,
     job: &BuildJob,
     cancel: &Cancel,
+    shutdown: &Cancel,
     budget: &StopBudget,
     meta: Meta,
     mut s0: Summary,
@@ -2960,11 +3061,9 @@ async fn execute_job(
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
         let fwd = {
             let job = job.clone();
-            let (bus, dir, lane, budget) =
-                (bus.clone(), log_dir.clone(), lane.clone(), budget.clone());
+            let (bus, lane, budget) = (bus.clone(), lane.clone(), budget.clone());
             tokio::spawn(async move {
                 while let Some(s) = rx.recv().await {
-                    let _ = store::write_status(&dir, &s);
                     let put = budget.run(async {
                         if lane.awake(&bus).await {
                             store::run_put_claimed(&bus, &s, &job, seq).await.err()
@@ -2996,7 +3095,7 @@ async fn execute_job(
             let limit: Duration = stored
                 .recipe
                 .plan(lane.exec.platform(), None)
-                .map(|p| p.iter().map(|st| st.time_limit()).sum::<Duration>())
+                .map(|p| driver::plan_budget(&p))
                 .unwrap_or_default()
                 + RUNNING_MARGIN;
             let until = hgl_ai_proto::utc_stamp(
@@ -3021,7 +3120,7 @@ async fn execute_job(
         }
         let mut env = driver::build_env(&job.id, &ws);
         // Native lanes without a memory pool still share CPUs between builds.
-        // Pooled lanes also divide by step width, after applying recipe settings.
+        // Pooled lanes size jobs at dispatch, after applying recipe settings.
         if lane.step_pool.is_none() && lane.exec.kind() == "local" {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             let threads = driver::admission::cores_per_build(cores, lane.slots);
@@ -3031,11 +3130,36 @@ async fn execute_job(
             "HGL_AI_BUILD_COLD".into(),
             if job.cold { "1" } else { "0" }.into(),
         ));
+        let urls =
+            |recipe: &crate::Recipe| driver::git_urls(recipe, |repo| (settings.clone_url)(repo));
+        let mut git_urls = urls(&stored.recipe);
+        // An explicit revision selects the steps, never the cache writer.
+        // The release and compiler repos may be absent from the review.
+        use driver::SdkAuthority;
+        let sdk_authority = if !stored.recipe.steps.iter().any(driver::needs_hgraph) {
+            SdkAuthority::ReadOnly
+        } else if job.recipe_rev.is_none() {
+            SdkAuthority::Current
+        } else {
+            match store::recipe_get(bus, &job.repo, None).await {
+                Ok(Some(active))
+                    if active.revision == stored.revision && active.key == stored.key =>
+                {
+                    SdkAuthority::Current
+                }
+                Ok(Some(active))
+                    if active.recipe.steps.iter().any(driver::needs_hgraph)
+                        && active.recipe.hgraph_repo().is_some() =>
+                {
+                    git_urls.extend(urls(&active.recipe));
+                    SdkAuthority::Active(Box::new(active.recipe))
+                }
+                _ => SdkAuthority::ReadOnly,
+            }
+        };
         let opts = Options {
-            admission: lane
-                .step_pool
-                .as_ref()
-                .map(|pool| pool.build(&job.repo, stored.revision)),
+            sdk_authority,
+            admission: lane.step_pool.as_ref().map(|pool| pool.build()),
             only: job.steps.clone(),
             keep_going: job.keep_going,
             // A full PR verdict still skips main/release-only steps while running every
@@ -3043,7 +3167,7 @@ async fn execute_job(
             trigger: crate::selection::job_trigger(job, ws.base_sha.clone()),
             gate: job.verdict.is_some(),
             env,
-            git_urls: driver::git_urls(&stored.recipe, |repo| (settings.clone_url)(repo)),
+            git_urls,
             cargo: lease
                 .as_ref()
                 .map(|lease| CargoPaths::BuilderLease((&lease.path).into())),
@@ -3073,11 +3197,15 @@ async fn execute_job(
                 lane.clone(),
                 bus.clone(),
                 budget.clone(),
-                cancel.clone(),
+                shutdown.clone(),
             )
         });
         let drive = blocking(move || {
             driver::drive(ex.as_ref(), &w, &recipe, &m, &opts, &c, &mut |s| {
+                // Persist the completed steps before waiting on wake or hub I/O.
+                if let Err(e) = store::write_builder_progress(&opts.log_dir, s, seq) {
+                    tracing::warn!("saving progress for {}: {e}", s.id);
+                }
                 if let Some((rt, lane, bus, budget, shutdown)) = &check
                     && !rt.block_on(budget.holds(lane.await_wake(bus, &c)))
                     && !c.is_cancelled()
@@ -3129,6 +3257,13 @@ async fn execute_job(
                     keep,
                 });
         }
+        // Fail-fast interrupts siblings too. A simultaneous shutdown
+        // must not return this established gate failure to the inbox.
+        if settle_failed_gate(job.verdict.is_some(), &mut driven.summary)
+            || (cancel.is_cancelled() && !shutdown.is_cancelled())
+        {
+            return Some(driven.summary);
+        }
         if closed && driven.unreachable {
             return Some(stopped_after_closure(driven.summary));
         }
@@ -3178,6 +3313,22 @@ async fn execute_job(
         }
         return Some(driven.summary);
     }
+}
+
+fn settle_failed_gate(gate: bool, summary: &mut Summary) -> bool {
+    if !gate || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
+        return false;
+    }
+    // A host OOM invalidates the gate even if a sibling already failed.
+    if summary.status == BuildStatus::NotRun
+        && summary.reason.as_deref() == Some(hgl_ai_proto::build::HOST_OOM)
+    {
+        return true;
+    }
+    // A sibling may have lost its connection and left a partial aggregate.
+    summary.status = BuildStatus::Fail;
+    summary.ended_at.get_or_insert_with(utc_now_stamp);
+    true
 }
 
 /// A dropped remote returns a partial summary. A closed PR never needs
@@ -3268,6 +3419,17 @@ fn identity(
         }
     }
     let facts = admit::LaneFacts {
+        // Admission precedes checkout, so bind the entire marked set. A
+        // changed commit under the same tag must invalidate a previous pass.
+        sdk_commits: if plan.iter().any(|s| driver::needs_hgraph(s)) {
+            let inventory = lane.exec.hgraph_inventory()?;
+            if inventory.is_empty() {
+                return None;
+            }
+            inventory
+        } else {
+            Default::default()
+        },
         label: lane.label.clone(),
         sdks: lane
             .exec
@@ -3290,7 +3452,7 @@ fn identity(
         has_slot: true,
         id: job.id.clone(),
         label: lane.label.clone(),
-        budget: plan.iter().map(|st| st.time_limit()).sum::<Duration>() + RUNNING_MARGIN,
+        budget: driver::plan_budget(&plan) + RUNNING_MARGIN,
     };
     Some((identity, me))
 }
@@ -3867,6 +4029,9 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
     }
     match store::run_revision(bus, &job.id).await {
         Ok(Some((s, rev))) => {
+            if s.status.is_final() || store::finishing(&s) || store::cancelling(&s) {
+                return Some(true);
+            }
             // A restart interrupted the gate check or rollback. Restore
             // queue visibility under the idle guard for this delivery only.
             if s.status == BuildStatus::Running
@@ -3882,7 +4047,7 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
                 queued.reoffered_from = s.reoffered_from;
                 store::run_update_revision(bus, &queued, rev).await.ok()?;
             }
-            Some(s.status.is_final())
+            Some(false)
         }
         Ok(None) => {
             // trim keeps active and queued runs while the job is retained.
@@ -4205,6 +4370,21 @@ const PUBLISHING: &str = "publishing";
 /// under the same retention limit as a run with a summary.
 const PUBLISHED: &str = "published";
 
+/// Run the real publication path with a lane that has lost its sleep lease.
+#[cfg(feature = "integration-tests")]
+pub async fn retry_after_expiry_fixture(
+    bus: &Bus,
+    lane: &Lane,
+    job: &BuildJob,
+    s: &Summary,
+    seq: u64,
+) -> bool {
+    matches!(
+        finish(bus, lane, job, s, &Cancel::default(), seq).await,
+        Settlement::Retry
+    )
+}
+
 /// Keep the summary (log directory first, then a gate build's verdict, then the hub) and
 /// send the receipts. A local save failure alone must not discard the in-memory
 /// result. After the first receipt the hub also has a copy for recovery.
@@ -4219,6 +4399,7 @@ async fn finish(
     let dir = lane.logs.join(&job.id);
     // A queued refusal or a concurrent prune can leave no log directory.
     // Never recreate one with just a summary and no binding to the request.
+    let mut saved = false;
     if !dir.exists()
         && let Err(e) = save_request(&dir, job)
     {
@@ -4229,6 +4410,8 @@ async fn finish(
         }
         if let Err(e) = store::write_builder_final(&dir, s, seq) {
             tracing::warn!("writing {}: {e}", dir.display());
+        } else {
+            saved = true;
         }
     }
     // The cancellation/recovery CAS already stored the full run. Preserve its steps
@@ -4241,13 +4424,55 @@ async fn finish(
     let mut concluded = admission.is_none();
     let mut to: Vec<_> = std::iter::once(&job.reply_to).chain(&job.notify).collect();
     let mut refused = Vec::new();
-    let mut pause = Duration::from_secs(1);
+    let mut pause = Duration::ZERO;
+    let mut sealed = run_kept;
+    let mut resolved = None;
     loop {
+        let deadline = std::time::Instant::now() + pause;
+        while std::time::Instant::now() < deadline {
+            if cancel.is_cancelled() {
+                return Settlement::Retry;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        pause = (pause * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+        // Expiry can make the wake check fail permanently. Save the steps
+        // before that wait, even when this incarnation can no longer publish.
+        // Redelivery rechecks ownership and applies any stop to the backup.
+        if !saved && !sealed && lane.sleep_grace.is_some() {
+            match store::stage_candidate(bus, job, seq, s).await {
+                Ok(()) => saved = true,
+                Err(e) if transient(&e) => {
+                    tracing::warn!("staging {} before wake: {e}; retrying", s.id);
+                    continue;
+                }
+                Err(e) => return Settlement::Lost(format!("staging result before wake: {e}")),
+            }
+        }
         // The verdict before the final run: a requester that sees the run ended finds its
         // verdict written (or refused).
         if !lane.await_wake(bus, cancel).await {
             return Settlement::Retry;
         }
+        if !sealed {
+            match Box::pin(store::begin_publication(bus, job, seq, s, saved)).await {
+                Ok(replacement) => {
+                    resolved = replacement;
+                    if let Some(result) = &resolved
+                        && let Err(e) = store::write_builder_final(&dir, result, seq)
+                    {
+                        tracing::warn!("updating the saved result of {}: {e}", s.id);
+                    }
+                    sealed = true;
+                }
+                Err(e) if transient(&e) => {
+                    tracing::warn!("checking the stop request of {}: {e}; retrying", s.id);
+                    continue;
+                }
+                Err(e) => return Settlement::Lost(format!("checking stop request: {e}")),
+            }
+        }
+        let s = resolved.as_ref().unwrap_or(s);
         if let Some(key) = admission.as_deref().filter(|_| !concluded) {
             let mut hub = crate::admit::BusHub {
                 bus,
@@ -4325,14 +4550,6 @@ async fn finish(
             }
             to = left;
         }
-        let deadline = std::time::Instant::now() + pause;
-        while std::time::Instant::now() < deadline {
-            if cancel.is_cancelled() {
-                return Settlement::Retry;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        pause = (pause * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -4503,13 +4720,9 @@ where
         .with_snapshots(cfg.snapshot_dir().map_err(|e| err(&e))?)
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         if let Some(gib) = cfg.builder.step_memory_gib {
-            let pool = driver::admission::Host::native(
-                gib,
-                cfg.builder.concurrency,
-                cfg.builder.parallel_revisions.clone(),
-                lane.runs.dir(),
-            )
-            .map_err(|e| err(&e))?;
+            let pool =
+                driver::admission::Host::native(gib, &cfg.builder, lane.runs.dir(), &lane.logs)
+                    .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));
@@ -5266,6 +5479,68 @@ mod tests {
     }
 
     #[test]
+    fn a_requested_stop_keeps_an_earlier_failure() {
+        let run = summary(vec![
+            step("failed", StepStatus::Fail, Some(1)),
+            step("busy", StepStatus::Running, None),
+        ]);
+        let end = driver::cancelled(run, "cancelled by w1");
+        assert_eq!(end.status, BuildStatus::Fail);
+        assert_eq!(end.steps[1].status, StepStatus::Stopped);
+        assert_eq!(end.reason.as_deref(), Some("cancelled by w1"));
+    }
+
+    #[test]
+    fn host_oom_keeps_a_gate_not_run_despite_a_failed_sibling() {
+        use hgl_ai_proto::build::{HOST_OOM, VerdictValue, VerdictWord};
+
+        let mut killed = step("killed", StepStatus::NotRun, Some(137));
+        killed.reason = Some(HOST_OOM.into());
+        let mut run = summary(vec![step("failed", StepStatus::Fail, Some(1)), killed]);
+        run.head = Some("a".repeat(40));
+        run.base_sha = Some("b".repeat(40));
+        run.status = BuildStatus::NotRun;
+        run.reason = Some(HOST_OOM.into());
+        run.ended_at = Some("20261213T120000Z".into());
+
+        assert!(settle_failed_gate(true, &mut run));
+        assert_eq!(run.status, BuildStatus::NotRun);
+        assert_eq!(run.reason.as_deref(), Some(HOST_OOM));
+        let verdict = VerdictValue::of(&run).unwrap();
+        assert_eq!(verdict.word, VerdictWord::NotRun);
+        assert_eq!(verdict.reason.as_deref(), Some(HOST_OOM));
+    }
+
+    #[test]
+    fn a_failed_gate_with_a_stopped_sibling_settles_before_shutdown_requeue() {
+        let mut run = summary(vec![
+            step("failed", StepStatus::Fail, Some(1)),
+            step("interrupted", StepStatus::Stopped, None),
+        ]);
+        assert!(!settle_failed_gate(false, &mut run));
+        assert!(settle_failed_gate(true, &mut run));
+        assert_eq!(run.status, BuildStatus::Fail);
+        assert!(run.ended_at.is_some());
+    }
+
+    #[test]
+    fn a_cancelled_follower_does_not_inherit_the_leaders_failure() {
+        let mut leader = summary(vec![step("bad", StepStatus::Fail, Some(1))]);
+        leader.status = BuildStatus::Fail;
+        let follower = crate::admit::answer(
+            summary(vec![]),
+            &leader,
+            hgl_ai_proto::build::ReuseKind::Attached,
+            hgl_ai_proto::parse_stamp("20261213T120000Z").unwrap(),
+        );
+        let end = driver::cancelled(follower, "cancelled by w1");
+        assert_eq!(end.status, BuildStatus::Stopped);
+        assert!(end.reused.is_none());
+        assert!(end.steps.is_empty());
+        assert_eq!(leader.steps[0].status, StepStatus::Fail);
+    }
+
+    #[test]
     fn deadline_keeps_an_earlier_failed_step() {
         let s = stop_at_deadline(summary(vec![
             step("fail", StepStatus::Fail, Some(1)),
@@ -5343,6 +5618,44 @@ mod tests {
         let again = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
         assert_eq!(again.path, path, "kept for the change's next build");
         assert!(again.warm());
+    }
+
+    #[test]
+    fn broken_sdk_prefixes_do_not_route_jobs_by_configured_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdk");
+        let deps = dir.path().join("external");
+        let ex = crate::exec::local::Local::new(
+            dir.path().join("builder"),
+            [
+                ("hgraph-sdks".into(), root.display().to_string()),
+                ("hgraph-deps".into(), deps.display().to_string()),
+            ]
+            .into(),
+            Default::default(),
+        );
+        let lane = Lane::new(
+            "lab1".into(),
+            hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
+            Arc::new(ex),
+            1,
+            dir.path().join("logs"),
+        );
+        let record = || {
+            *lane.probe.lock().unwrap() = lane.exec.probe(&[]).unwrap();
+            lane.record()
+        };
+        let keys = ["hgraph-sdks".to_string(), "hgraph-deps".to_string()].into();
+        assert_eq!(record().provisions, keys);
+        std::fs::write(&root, "broken").unwrap();
+        let broken = record();
+        assert!(broken.provisions.is_empty());
+        assert_eq!(crate::request::serves(&broken, &keys), Some(false));
+        std::fs::remove_file(root).unwrap();
+        std::fs::create_dir(deps).unwrap();
+        let unmarked = record();
+        assert!(unmarked.provisions.is_empty());
+        assert_eq!(crate::request::serves(&unmarked, &keys), Some(false));
     }
 
     /// hgl-ai#1321: a builder's record shows the wait of its last jobs and no more than a

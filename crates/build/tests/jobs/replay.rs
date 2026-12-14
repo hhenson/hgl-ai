@@ -20,7 +20,30 @@ async fn restart(trim: bool, replied: bool) {
     let mut result = hgl_ai_build::request::queued(&job, &r.lane.record());
     result.status = BuildStatus::Fail;
     result.reason = Some("original failure".into());
-    store::run_put(&r.bus, &result).await.unwrap();
+    let key = format!("completion.pending.{}", d.seq);
+    if !trim {
+        // Crash after the terminal run and first receipt, before retiring
+        // the staged copy or acknowledging the delivery.
+        let mut run = result.clone();
+        run.status = BuildStatus::Running;
+        run.reason = None;
+        assert!(
+            store::run_put_claimed(&r.bus, &run, &job, d.seq)
+                .await
+                .unwrap()
+        );
+        store::begin_publication(&r.bus, &job, d.seq, &result, false)
+            .await
+            .unwrap();
+        assert!(r.bus.build_get(&key).await.unwrap().is_some());
+        assert!(
+            store::run_put_claimed(&r.bus, &result, &job, d.seq)
+                .await
+                .unwrap()
+        );
+    } else {
+        store::run_put(&r.bus, &result).await.unwrap();
+    }
     let dir = r.lane.logs.join(&job.id);
     std::fs::create_dir_all(&dir).unwrap();
     store::write_final(&dir, &result).unwrap();
@@ -48,6 +71,7 @@ async fn restart(trim: bool, replied: bool) {
     svc.await.unwrap().unwrap();
 
     assert_eq!(marks(&r), [format!("quick {}", younger.id)]);
+    assert!(r.bus.build_get(&key).await.unwrap().is_none());
     assert!(!dir.exists());
     assert_eq!(r.inbox_counts().await.0, 0);
     assert_eq!(
@@ -179,9 +203,11 @@ async fn a_refused_reply_still_delivers_the_notification() {
 }
 
 async fn failed_save(block_marker: bool) {
+    use hgl_ai_proto::build::{BuildCompletion, completion_delivery_key};
     let Some(mut r) = Rig::start().await else {
         return;
     };
+    r.halt().await;
     let mut job = r.job("20261212-150005-eeeeee", &r.heads[0]);
     job.notify = Some(Seat::new("w5").unwrap());
     let dir = r.lane.logs.join(&job.id);
@@ -192,8 +218,34 @@ async fn failed_save(block_marker: bool) {
         std::fs::create_dir(dir.join("publishing")).unwrap();
     }
     r.send(&job).await;
+    let delivery = take_as_former(&r, &job.id).await;
+    let seq = delivery.seq;
+    let pause = r.bus.pause_write_fixture(&completion_delivery_key(seq), 0);
+    delivery.nak(Duration::ZERO).await.unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    // With no local summary, refusing a stop already owes a durable answer
+    // even though the completion write is still in flight.
+    pause.wait().await;
+    let candidate = r.bus.build_get(&format!("completion.pending.{seq}")).await;
+    let late = store::cancel(&r.bus, &job.id, Some("cancelled by w1"), |_| true).await;
+    pause.wait().await;
+    assert!(late.unwrap_err().to_string().contains("already ended"));
+    let candidate: BuildCompletion =
+        serde_json::from_slice(&candidate.unwrap().unwrap().value).unwrap();
+    assert_eq!(candidate.delivery, seq);
+    assert_eq!(candidate.job, job);
+    assert_eq!(candidate.summary.status, BuildStatus::Pass);
     assert_eq!(r.receipt(&job.id).await.status, BuildStatus::Pass);
     r.halt().await;
+    assert!(
+        r.bus
+            .build_get(&format!("completion.pending.{seq}"))
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(r.last_seq("w5").await.is_some());
     assert_eq!(r.inbox_counts().await.0, 0);
     assert!(dir.is_dir());
@@ -253,7 +305,199 @@ async fn a_handoff_during_publication_retires_the_old_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_stop_beats_a_stale_saved_pass_on_replay() {
+    replay_stale_pass(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn committed_stop_beats_a_stale_saved_pass_after_run_trimming() {
+    replay_stale_pass(true).await;
+}
+
+async fn replay_stale_pass(trim: bool) {
+    use hgl_ai_proto::build::{StepStatus, StepSummary, VerdictValue, VerdictWord};
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let job = gate_job(&r, "20261213-080008-aaaaaa", &r.heads[1], mine());
+    send_pr(&r, &job).await;
+    let d = take_as_former(&r, &job.id).await;
+    let mut run = hgl_ai_build::request::queued(&job, &r.lane.record());
+    run.status = BuildStatus::Running;
+    run.recipe_rev = Some(recipe_rev(&r).await);
+    run.base_sha = job.base.clone();
+    run.checkout_sha = Some(job.head.clone());
+    run.tree = Some("a".repeat(40));
+    assert!(
+        store::run_put_claimed(&r.bus, &run, &job, d.seq)
+            .await
+            .unwrap()
+    );
+
+    // The last step passed and finish saved it before checking for a stop.
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    run.status = BuildStatus::Pass;
+    run.ended_at = Some("20261213T080009Z".into());
+    run.steps.push(StepSummary::new("check", StepStatus::Pass));
+    store::write_final(&dir, &run).unwrap();
+    let reason = "cancelled by w1";
+    store::cancel(&r.bus, &job.id, Some(reason), |_| true)
+        .await
+        .unwrap();
+    let stopped = store::begin_publication(&r.bus, &job, d.seq, &run, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, BuildStatus::Stopped);
+    assert_eq!(stopped.reason.as_deref(), Some(reason));
+    std::fs::create_dir(dir.join("summary.json.tmp")).unwrap();
+    assert!(store::write_final(&dir, &stopped).is_err());
+    assert!(
+        store::verdict_put_claimed(&r.bus, &job, &stopped, None, d.seq)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store::run_put_claimed(&r.bus, &stopped, &job, d.seq)
+            .await
+            .unwrap()
+    );
+    if trim {
+        assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
+    }
+
+    // Restart before the receipt and ack, with only the stale pass on disk.
+    std::fs::remove_dir(dir.join("summary.json.tmp")).unwrap();
+    d.nak(Duration::ZERO).await.unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    let receipt = r.receipt(&job.id).await;
+    r.halt().await;
+    let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    let verdict = VerdictValue::parse(&raw.unwrap()).unwrap();
+    assert_eq!(verdict.word, VerdictWord::NotRun);
+    assert_eq!(verdict.reason, stopped.reason);
+    assert_eq!(receipt, stopped);
+    assert_eq!(store::read_status(&dir), Some(stopped));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_winning_with_no_local_progress_or_summary_replays_the_failed_gate() {
+    stopped_gate_replay(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_sleep_lease_and_refused_local_writes_preserve_the_failed_gate() {
+    stopped_gate_replay(true).await;
+}
+
+async fn stopped_gate_replay(expired: bool) {
+    use hgl_ai_proto::build::{
+        BuildCompletion, StepStatus, StepSummary, VerdictValue, VerdictWord,
+    };
+    let Some(mut r) = Rig::start_with(Opts {
+        can_sleep: expired,
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    r.halt().await;
+    let job = gate_job(&r, "20261213-080007-aaaaaa", &r.heads[1], mine());
+    send_pr(&r, &job).await;
+    let d = take_as_former(&r, &job.id).await;
+    let mut run = hgl_ai_build::request::queued(&job, &r.lane.record());
+    run.status = BuildStatus::Running;
+    assert!(
+        store::run_put_claimed(&r.bus, &run, &job, d.seq)
+            .await
+            .unwrap()
+    );
+    let reason = "cancelled by w1";
+    store::cancel(&r.bus, &job.id, Some(reason), |_| true)
+        .await
+        .unwrap();
+    run.status = BuildStatus::Fail;
+    run.recipe_rev = Some(recipe_rev(&r).await);
+    run.base_sha = job.base.clone();
+    run.checkout_sha = Some(job.head.clone());
+    run.tree = Some("a".repeat(40));
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    let dir = r.lane.logs.join(&job.id);
+    run.ended_at = Some("20261213T080008Z".into());
+    let result = hgl_ai_build::driver::cancelled(run.clone(), reason);
+    if expired {
+        // The old lane has lost its lease. Neither local write works.
+        use hgl_ai_bus::power::PowerEvent;
+        assert!(matches!(
+            r.lane.power_event(&r.bus, PowerEvent::Heartbeat).await,
+            Err(hgl_ai_bus::BusError::LeaseLost { .. })
+        ));
+        std::fs::create_dir_all(dir.join("summary.json.tmp")).unwrap();
+        std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+        std::fs::create_dir(dir.join("status.json.tmp")).unwrap();
+        assert!(store::write_status(&dir, &run).is_err());
+        assert!(service::retry_after_expiry_fixture(&r.bus, &r.lane, &job, &run, d.seq).await);
+        assert!(store::cancelling(
+            &store::run_get(&r.bus, &job.id).await.unwrap().unwrap()
+        ));
+        assert!(
+            store::completion_result(&r.bus, &r.lane.label, &job, d.seq)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir(dir.join("summary.json.tmp")).unwrap();
+        std::fs::remove_dir(dir.join("status.json.tmp")).unwrap();
+    } else {
+        assert_eq!(
+            store::begin_publication(&r.bus, &job, d.seq, &run, false)
+                .await
+                .unwrap()
+                .unwrap(),
+            result
+        );
+    }
+    let key = format!("completion.pending.{}", d.seq);
+    let staged: BuildCompletion =
+        serde_json::from_slice(&r.bus.build_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(staged.summary, if expired { run } else { result.clone() });
+    assert_eq!(result.reason.as_deref(), Some(reason));
+    assert_eq!(result.status, BuildStatus::Fail);
+    // Crash before the verdict. The restarted owner can save locally.
+    assert!(!dir.join(store::SUMMARY_FILE).exists());
+    assert!(!dir.join("status.json").exists());
+    d.nak(Duration::ZERO).await.unwrap();
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    assert_eq!(r.receipt(&job.id).await, result);
+    r.halt().await;
+    assert!(dir.join(store::SUMMARY_FILE).exists());
+    assert!(r.bus.build_get(&key).await.unwrap().is_none());
+    let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
+    assert_eq!(
+        VerdictValue::parse(&raw.unwrap()).unwrap().word,
+        VerdictWord::Fail
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_local_save_with_written_completion_recovers_after_restart() {
+    restart_after_failed_save(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_local_save_with_only_the_publication_fence_recovers_after_restart() {
+    restart_after_failed_save(true).await;
+}
+
+async fn restart_after_failed_save(pending: bool) {
     use hgl_ai_proto::build::{
         BUILD_COMPLETION_VERSION, BuildCompletion, RunRecord, completion_delivery_key,
         completion_digest, run_key,
@@ -274,16 +518,15 @@ async fn failed_local_save_with_written_completion_recovers_after_restart() {
     r.send(&job).await;
     let d = take_as_former(&r, &job.id).await;
 
-    // Simulate a crash after failed local final save and durable completion.<seq> create,
-    // before the terminal run.<id> CAS could run.
+    // Crash after the fence, either side of committing completion.<seq>.
     let dir = r.lane.logs.join(&job.id);
     std::fs::create_dir_all(dir.join("summary.json.tmp")).unwrap();
     std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
     let mut running = hgl_ai_build::request::queued(&job, &r.lane.record());
     running.status = BuildStatus::Running;
-    store::run_put(&r.bus, &running).await.unwrap();
-
     let mut saved = running.clone();
+    running.reason = Some("publishing build result".into());
+    store::run_put(&r.bus, &running).await.unwrap();
     saved.status = BuildStatus::Pass;
     saved.started_at = "20261213T060000Z".into();
     saved.ended_at = Some("20261213T060005Z".into());
@@ -295,7 +538,11 @@ async fn failed_local_save_with_written_completion_recovers_after_restart() {
         summary: saved.clone(),
     };
     let comp_bytes = serde_json::to_vec(&completion).unwrap();
-    let comp_key = completion_delivery_key(d.seq);
+    let comp_key = if pending {
+        format!("completion.pending.{}", d.seq)
+    } else {
+        completion_delivery_key(d.seq)
+    };
     let comp_rev = r
         .bus
         .build_update_revision(&comp_key, &comp_bytes, 0)
@@ -334,7 +581,11 @@ async fn failed_local_save_with_written_completion_recovers_after_restart() {
     assert_eq!(record.summary, saved);
     let proof = record.completion.expect("recovered completion provenance");
     assert_eq!(proof.delivery, d.seq);
-    assert_eq!(proof.completion_rev, comp_rev);
+    if pending {
+        assert!(proof.completion_rev > comp_rev);
+    } else {
+        assert_eq!(proof.completion_rev, comp_rev);
+    }
     assert_eq!(proof.digest, completion_digest(&comp_bytes));
     assert!(proof.completion_rev < run_entry.revision);
 

@@ -57,6 +57,8 @@ async fn fleet_health_cli_reports_an_idle_seat_holding_an_owner_priority_task() 
         power: Default::default(),
         host: "fixture-bridge".into(),
         bridge: Some(hgl_ai_proto::BridgeInstance {
+            running_version: String::new(),
+            started_at: String::new(),
             id: "fixture.instance".into(),
             pid: 42,
             upgrading: false,
@@ -188,6 +190,8 @@ async fn fleet_health_cli_exits_and_reports_requeues_after_builds_resume() {
             power: Default::default(),
             host: "fixture-bridge".into(),
             bridge: Some(hgl_ai_proto::BridgeInstance {
+                running_version: String::new(),
+                started_at: String::new(),
                 id: "fixture.instance".into(),
                 pid: 42,
                 upgrading: false,
