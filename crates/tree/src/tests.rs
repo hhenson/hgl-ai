@@ -495,6 +495,15 @@ fn guarded_removal_keeps_a_tree_whose_turn_lock_was_replaced() {
         .trees
         .remove_guarded(&worker, &task, false, (meta.dev(), meta.ino()));
     assert!(matches!(refused, Err(TreeError::Invalid(_))));
+    let file = tree.file;
+    let refused = e.trees.remove_guarded_generation(
+        &worker,
+        &task,
+        false,
+        (meta.dev(), meta.ino()),
+        (&file.created_at, file.seq, file.handoff_seq),
+    );
+    assert!(matches!(refused, Err(TreeError::Invalid(_))));
     assert!(tree.dir.join("src").is_dir());
 }
 

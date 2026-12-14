@@ -964,6 +964,18 @@ impl Trees {
         self.remove_checked(seat, task, review, None, Some(turn_lock))
     }
 
+    /// Salvage only the displaced generation whose turn lock the caller is holding.
+    pub fn remove_guarded_generation(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        review: bool,
+        turn_lock: (u64, u64),
+        generation: (&str, Option<u64>, Option<u64>),
+    ) -> Result<Option<Removed>> {
+        self.remove_checked(seat, task, review, Some(generation), Some(turn_lock))
+    }
+
     fn remove_checked(
         &self,
         seat: &Seat,

@@ -66,11 +66,46 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
             title: h.title.clone(),
         },
     );
+    let path = dir.join(hgl_ai_bridge::lock::TURN_LOCK);
+    let unrelated = h.root.join("unrelated");
+    std::fs::write(&unrelated, "keep this file").unwrap();
+    std::os::unix::fs::symlink(&unrelated, &path).unwrap();
+    let mut newer = generation.clone();
+    newer.seq = Some(generation.seq.unwrap_or(0) + 1);
+    roles.salvage(&bridge, &seat, &newer).await.unwrap();
+    let refused = roles
+        .salvage(&bridge, &seat, &generation)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("checking displaced turn"),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(unrelated).unwrap(),
+        "keep this file"
+    );
+    assert!(log(&proved).join("pid").is_file());
+    assert_eq!(
+        store::run_get(bus, &proved.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Running
+    );
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "previous turn input").unwrap();
     let error = roles
         .salvage(&bridge, &seat, &generation)
         .await
         .unwrap_err();
     assert!(error.to_string().contains(&unproved.id), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "previous turn input"
+    );
     assert!(log(&proved).join("pid").is_file());
     assert_eq!(
         store::run_get(bus, &proved.id)
@@ -82,6 +117,7 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     );
 
     std::fs::write(log(&unproved).join("pid"), i32::MAX.to_string()).unwrap();
+    std::fs::remove_file(&path).unwrap();
     roles.salvage(&bridge, &seat, &generation).await.unwrap();
     assert!(!dir.exists());
     assert_eq!(

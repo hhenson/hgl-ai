@@ -75,15 +75,8 @@ impl FileLock {
     pub fn existing_turn(path: &Path) -> std::io::Result<Option<FileLock>> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)?;
-            let held = file.metadata()?;
-            if !held.is_file() {
-                return Err(std::io::Error::other("the turn lock is not a regular file"));
-            }
+            let file = open_removal_turn(path, false)?;
+            verify_turn_file(&file, path)?;
             if !try_flock(&file)? {
                 return Ok(None);
             }
@@ -92,10 +85,7 @@ impl FileLock {
                 path: path.to_path_buf(),
                 unlock: true,
             };
-            let now = std::fs::symlink_metadata(path)?;
-            if !now.is_file() || (now.dev(), now.ino()) != (held.dev(), held.ino()) {
-                return Err(std::io::Error::other("the turn lock was replaced"));
-            }
+            verify_turn_file(&lock.file, path)?;
             Ok(Some(lock))
         }
         #[cfg(not(unix))]
@@ -103,6 +93,28 @@ impl FileLock {
             let _ = path;
             Err(std::io::Error::other("turn locks are taken on Unix only"))
         }
+    }
+
+    /// Lock a displaced tree before salvaging it. Create a missing lock without
+    /// writing to an existing file, and reap only after checking the lock's identity.
+    #[cfg(unix)]
+    pub async fn salvage_turn(path: &Path, grace: Duration) -> std::io::Result<Option<FileLock>> {
+        let file = open_removal_turn(path, true)?;
+        verify_turn_file(&file, path)?;
+        let acquire = || try_flock(&file).map(|locked| locked.then_some(()));
+        if patient_turn(acquire).await?.is_none() {
+            let id = verify_turn_file(&file, path)?;
+            if !reap_turn(path, id, grace).await || patient_turn(acquire).await?.is_none() {
+                return Ok(None);
+            }
+        }
+        let lock = FileLock {
+            file,
+            path: path.to_path_buf(),
+            unlock: true,
+        };
+        verify_turn_file(&lock.file, path)?;
+        Ok(Some(lock))
     }
 
     fn registry_path(work_root: &Path, key: &str) -> PathBuf {
@@ -158,13 +170,7 @@ impl FileLock {
     /// [`FileLock::turn`], retried a few times over a quarter second: a fork elsewhere
     /// in this process holds a copy of a just-closed descriptor until its exec.
     pub async fn turn_patiently(path: &Path) -> std::io::Result<Option<FileLock>> {
-        for _ in 0..5 {
-            if let Some(l) = Self::turn(path)? {
-                return Ok(Some(l));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        Self::turn(path)
+        patient_turn(|| Self::turn(path)).await
     }
 
     /// A second descriptor of the same open file (and so of the lock), for a child.
@@ -210,6 +216,45 @@ impl FileLock {
         use std::os::unix::fs::MetadataExt;
         self.file.metadata().ok().map(|m| (m.dev(), m.ino()))
     }
+}
+
+async fn patient_turn<T>(
+    mut acquire: impl FnMut() -> std::io::Result<Option<T>>,
+) -> std::io::Result<Option<T>> {
+    for _ in 0..5 {
+        if let Some(lock) = acquire()? {
+            return Ok(Some(lock));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    acquire()
+}
+
+#[cfg(unix)]
+fn open_removal_turn(path: &Path, create: bool) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    OpenOptions::new()
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn verify_turn_file(file: &File, path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let held = file.metadata()?;
+    if !held.is_file() {
+        return Err(std::io::Error::other("the turn lock is not a regular file"));
+    }
+    let id = (held.dev(), held.ino());
+    let now = std::fs::symlink_metadata(path)?;
+    if !now.is_file() || (now.dev(), now.ino()) != id {
+        return Err(std::io::Error::other("the turn lock was replaced"));
+    }
+    Ok(id)
 }
 
 #[cfg(unix)]
@@ -285,19 +330,24 @@ pub async fn reap_lock_holders(path: &Path, grace: Duration) -> bool {
         let Ok(m) = std::fs::metadata(path) else {
             return true;
         };
-        let t = TreeId {
-            lock: Some((m.dev(), m.ino())),
-            lock_path: Some(path.to_path_buf()),
-            ..TreeId::default()
-        };
-        tracing::warn!(lock = %path.display(), holders = ?proc::members(&t), "killing the holders of a turn lock");
-        proc::reap(&t, grace, Duration::from_secs(10)).await
+        reap_turn(path, (m.dev(), m.ino()), grace).await
     }
     #[cfg(not(unix))]
     {
         let _ = (path, grace);
         true
     }
+}
+
+#[cfg(unix)]
+async fn reap_turn(path: &Path, id: (u64, u64), grace: Duration) -> bool {
+    let t = TreeId {
+        lock: Some(id),
+        lock_path: Some(path.to_path_buf()),
+        ..TreeId::default()
+    };
+    tracing::warn!(lock = %path.display(), holders = ?proc::members(&t), "killing the holders of a turn lock");
+    proc::reap(&t, grace, Duration::from_secs(10)).await
 }
 
 #[cfg(test)]
