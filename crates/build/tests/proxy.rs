@@ -1660,7 +1660,17 @@ time = "2m"
     // master closed, the record gone, and the job back in the inbox.
     // With --keep-going and a failed step before it, so the aggregate is `fail`. The
     // checkout is the build slot's, `cargo-cache/<platform>/<slot>/src`.
-    let long = "repo = \"demo\"\n[[step]]\nname = \"lint\"\nrun = \"false\"\n[[step]]\nname = \"build\"\nrun = \"sleep 60 & echo $! > ../../../../long.pid; wait\"\ntime = \"5m\"\n";
+    // Publish the ready file only once the complete PID has been written.
+    let long = r#"
+repo = "demo"
+[[step]]
+name = "lint"
+run = "false"
+[[step]]
+name = "build"
+run = 'sleep 60 & pidfile=../../../../long.pid; echo $! > "$pidfile.tmp" && mv "$pidfile.tmp" "$pidfile"; wait'
+time = "5m"
+"#;
     store::recipe_put(&bus, long, None).await.unwrap();
     let (mut note, reply) = job("20261127-090000-cccccc", &w.head);
     let mut j: BuildJob = serde_json::from_str(note.body.trim()).unwrap();

@@ -2356,8 +2356,13 @@ mod tests {
     #[test]
     #[cfg(feature = "integration-tests")]
     fn the_printed_prompt_restores_echo_on_a_signal() {
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        for (name, signal) in [
+            ("SIGINT", libc::SIGINT),
+            ("SIGTERM", libc::SIGTERM),
+            ("SIGHUP", libc::SIGHUP),
+        ] {
             prompt::check(
+                name,
                 |_, group| {
                     // SAFETY: only the foreground group of our private terminal.
                     assert_eq!(unsafe { libc::kill(-group, signal) }, 0);
@@ -2371,14 +2376,14 @@ mod tests {
     #[cfg(feature = "integration-tests")]
     fn the_printed_prompt_stops_on_eof() {
         use std::io::Write as _;
-        prompt::check(|tty, _| tty.write_all(b"\x04").unwrap(), false);
+        prompt::check("EOF", |tty, _| tty.write_all(b"\x04").unwrap(), false);
     }
 
     #[test]
     #[cfg(feature = "integration-tests")]
     fn the_printed_prompt_keeps_the_current_secret_on_enter() {
         use std::io::Write as _;
-        prompt::check(|tty, _| tty.write_all(b"\n").unwrap(), true);
+        prompt::check("Enter", |tty, _| tty.write_all(b"\n").unwrap(), true);
     }
 
     /// The system domain of a scripted `launchctl`, answering as the real one does:
