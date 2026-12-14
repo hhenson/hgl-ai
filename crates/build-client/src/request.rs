@@ -16,6 +16,49 @@ use hgl_ai_proto::{Kind, Note, Seat, utc_now_stamp};
 use crate::recipe::{Need, Recipe};
 use crate::store::{self, StoreError};
 
+/// Recovery cursor saved before the run CAS. Only a matching committed
+/// handoff makes this envelope evidence of an outstanding replacement.
+pub const REOFFER_PENDING: &str = "reoffer.pending";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PendingReoffer {
+    pub id: String,
+    pub revision: u64,
+    pub through: u64,
+    pub from: String,
+    pub note: Note,
+}
+
+impl PendingReoffer {
+    pub fn matches(&self, m: &BuildMove) -> bool {
+        self.id == m.job.id
+            && self.through == m.through
+            && m.from.as_ref() == Some(&self.from)
+            && m.to
+                .as_deref()
+                .and_then(|to| hgl_ai_proto::build::builder_inbox(to).ok())
+                .as_ref()
+                == Some(&self.note.recipient)
+            && self.note.kind == Kind::Build
+            && !m.job.worktree
+            && m.job.check(&self.note).is_ok()
+            && serde_json::from_str(&self.note.body).ok().as_ref() == Some(&m.job)
+    }
+}
+
+/// A delivery must describe the same queued request on its current owner.
+pub fn matches_queued(s: &Summary, job: &BuildJob, label: &str) -> bool {
+    s.builder_job
+        && s.status == BuildStatus::Queued
+        && s.id == job.id
+        && s.host == label
+        && s.repo == job.repo
+        && s.head.as_ref() == Some(&job.head)
+        && s.base == job.base
+        && s.requester.as_ref() == Some(&job.requester)
+        && s.issue == (job.issue > 0).then_some(job.issue)
+}
+
 /// The run CAS fences the old writer and records the destination before it can
 /// be dispatched. The journal keeps that fence when later summaries are trimmed.
 pub async fn movement(bus: &Bus, id: &str) -> Result<Option<BuildMove>, StoreError> {

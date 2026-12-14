@@ -303,6 +303,59 @@ pub fn cancelled(reason: &str) -> bool {
     matches!(reason, CANCELLED | SUPERSEDED | CLOSED | LOST)
 }
 
+pub enum QueueOrigin {
+    Dispatch,
+    Requeue(String),
+}
+
+impl QueueOrigin {
+    pub fn stamp<'a>(&'a self, dispatched: &'a str) -> &'a str {
+        match self {
+            Self::Dispatch => dispatched,
+            Self::Requeue(at) => at,
+        }
+    }
+}
+
+/// Queue origin at the observed revision. Older builders stamped first intake
+/// late and kept the previous execution start on shutdown. Only a transition
+/// back to queued resets the dispatch clock, never rank updates or handoffs.
+pub fn queue_origin(revision: u64, history: &[hgl_ai_bus::BuildEntry]) -> Option<QueueOrigin> {
+    #[derive(serde::Deserialize)]
+    struct State {
+        status: BuildStatus,
+        reason: Option<String>,
+    }
+    let mut entries = history
+        .iter()
+        .rev()
+        .skip_while(|e| e.revision > revision)
+        .peekable();
+    if entries.peek()?.revision != revision {
+        return None;
+    }
+    let mut since = None;
+    let mut retry = history.len() >= hgl_ai_bus::BUILD_HISTORY as usize;
+    for entry in entries {
+        let state: State = serde_json::from_slice(&entry.value).ok()?;
+        if state.status != BuildStatus::Queued {
+            retry = true;
+            break;
+        }
+        retry |= state.reason.as_deref() == Some(SHUTDOWN_REQUEUE);
+        since = Some(entry.created);
+    }
+    let since = since?;
+    if retry {
+        // When history was trimmed this is a safe lower bound on the wait.
+        chrono::DateTime::from_timestamp(since, 0)
+            .map(hgl_ai_proto::utc_stamp)
+            .map(QueueOrigin::Requeue)
+    } else {
+        Some(QueueOrigin::Dispatch)
+    }
+}
+
 /// The queued run revision written when a builder stops an unfinished job on shutdown.
 pub const SHUTDOWN_REQUEUE: &str = "stopped by the builder's shutdown; the job is queued again";
 pub const CARGO_CACHE_MISS: &str =

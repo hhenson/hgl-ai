@@ -56,6 +56,15 @@ pub struct BuildEntry {
     pub created: i64,
 }
 
+/// A replacement preserves the dispatch stamp but has its own JetStream publication time.
+pub struct BuildDelivery {
+    pub seq: u64,
+    pub job: BuildJob,
+    pub dispatched_at: String,
+    pub published_at: i64,
+    pub msg_id: Option<String>,
+}
+
 /// Queue and running work for both the CLI and console. A recorded build
 /// supersedes every delivery of the same ID, including during a handoff.
 #[derive(Default)]
@@ -427,8 +436,14 @@ impl Bus {
             .builder_inbox_jobs(inbox, false)
             .await?
             .into_iter()
-            .map(|(_, job, stamp)| (job, stamp))
+            .map(|d| (d.job, d.dispatched_at))
             .collect())
+    }
+
+    /// Pending and delivered requests, excluding expired notes. The ACK
+    /// floor is conservative, so callers must reconcile with run records.
+    pub async fn builder_deliveries(&self, inbox: &Seat) -> Result<Vec<BuildDelivery>> {
+        self.builder_inbox_jobs(inbox, true).await
     }
 
     /// Include pulled jobs waiting for their first record. A trimmed run keeps
@@ -440,7 +455,13 @@ impl Bus {
     ) -> Result<BTreeMap<String, (String, BuildJob, String)>> {
         let mut pending = BTreeMap::new();
         for b in builders {
-            for (seq, job, stamp) in self.builder_inbox_jobs(&b.inbox, true).await? {
+            for BuildDelivery {
+                seq,
+                job,
+                dispatched_at: stamp,
+                ..
+            } in self.builder_deliveries(&b.inbox).await?
+            {
                 if self.build_revision(&run_key(&job.id)).await? == 0
                     && self
                         .build_movement(&job.id)
@@ -499,7 +520,7 @@ impl Bus {
             .builder_inbox_jobs(inbox, true)
             .await?
             .into_iter()
-            .filter_map(|(_, job, _)| job.worktree.then_some(job.id))
+            .filter_map(|d| d.job.worktree.then_some(d.job.id))
             .collect())
     }
 
@@ -507,7 +528,7 @@ impl Bus {
         &self,
         inbox: &Seat,
         include_delivered: bool,
-    ) -> Result<Vec<(u64, BuildJob, String)>> {
+    ) -> Result<Vec<BuildDelivery>> {
         let (stream, info) = self.inbox_consumer(inbox).await?;
         let mut seq = match info {
             Some(i) if include_delivered && i.num_ack_pending > 0 => {
@@ -551,7 +572,16 @@ impl Bus {
                 && let Ok(job) = serde_json::from_str::<BuildJob>(&note.body)
                 && job.check(&note).is_ok()
             {
-                jobs.push((msg.sequence, job, note.created_at));
+                jobs.push(BuildDelivery {
+                    seq: msg.sequence,
+                    job,
+                    dispatched_at: note.created_at,
+                    published_at: msg.time.unix_timestamp(),
+                    msg_id: msg
+                        .headers
+                        .get(async_nats::header::NATS_MESSAGE_ID)
+                        .map(|v| v.as_str().to_owned()),
+                });
             }
         }
         Ok(jobs)

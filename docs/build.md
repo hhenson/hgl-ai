@@ -495,8 +495,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     It considers landing gates first, then Ready and ahead gates, then ordinary
     jobs, in publication order within each class. After five minutes on a lane,
     a queued gate can move even if its rank fits the advertised free slots.
-    A retry keeps the offer's age. A move starts a new five-minute interval
-    on the destination. A free peer of the same platform must meet the recipe,
+    A shutdown retry ages from the recorded requeue. A replacement gets
+    five minutes from its JetStream publication, including after recovery.
+    A peer starting held jobs can still accept work in its remaining slots.
+    A free peer of the same platform must meet the recipe,
     SDK, tool and projected-base constraints. The coordinator leaves shared
     admission ranks together. Explicit pins, host-local snapshots and unmarked
     older CLI requests stay on their builder.
@@ -515,7 +517,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     show queue depth by platform. Each queued ID counts once, including
     requests awaiting intake. `builder list --json` reports `platform_queued`
     on each row. Fleet health reports each build queued over 15 minutes,
-    including requests awaiting intake. A move keeps the same incident and wait.
+    including requests awaiting intake. It requires an outstanding delivery
+    or a committed handoff with a matching recovery record. A move keeps
+    the same incident and wait.
   - Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them and the installed SDK tags at the last probe).
     The sender, `build compare` and the gate place a job only
@@ -636,7 +640,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   once the lane pulls it. The coordinator/lander comparison path still records
   its queued run before sending.
   A builder job's `queued_ms` measures the wait from dispatch or the latest
-  requeue to this start. Recovery without a recorded requeue omits the wait.
+  requeue to this start. The hub's transition back to queued establishes
+  the retry time even when an older builder kept the previous start stamp.
+  Trimmed history gives a lower bound. An unknown wait is omitted.
   The builder record's `queue` and `hgl-ai builder list` show the last, mean and
   longest wait of the last 32 measured starts.
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`

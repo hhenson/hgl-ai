@@ -1580,8 +1580,16 @@ async fn run_job(
     };
     match store::run_revision(bus, &job.id).await {
         Ok(entry) => {
-            meta.queued_ms =
-                attempt_wait(enqueued, entry.as_ref().map(|(s, _)| s), chrono::Utc::now());
+            // The metric must not block recovery if history is unavailable.
+            let history = if entry
+                .as_ref()
+                .is_some_and(|(s, _)| s.status == BuildStatus::Queued)
+            {
+                bus.build_history(&key).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            meta.queued_ms = attempt_wait(enqueued, entry.as_ref(), &history, chrono::Utc::now());
             s0.queued_ms = meta.queued_ms;
             let publisher = publication::Hub {
                 bus,
@@ -2447,12 +2455,15 @@ async fn admit(
 /// Count only the current wait. A lost requeue write leaves no start for it.
 fn attempt_wait(
     enqueued: &str,
-    previous: Option<&Summary>,
+    previous: Option<&(Summary, u64)>,
+    history: &[hgl_ai_bus::BuildEntry],
     now: DateTime<chrono::Utc>,
 ) -> Option<u64> {
     match previous {
         None => queued_ms(enqueued, now),
-        Some(s) if s.status == BuildStatus::Queued => queued_ms(&s.started_at, now),
+        Some((s, rev)) if s.status == BuildStatus::Queued => {
+            queued_ms(store::queue_origin(*rev, history)?.stamp(enqueued), now)
+        }
         Some(_) => None,
     }
 }
@@ -3791,13 +3802,44 @@ time = "2m"
     fn redelivery_does_not_count_previous_execution_as_queue_time() {
         let note = "20261207T101500Z";
         let now = hgl_ai_proto::parse_stamp("20261207T111530Z").unwrap();
+        let entry = |s: &Summary, revision, ago| hgl_ai_bus::BuildEntry {
+            revision,
+            created: now.timestamp() - ago,
+            value: serde_json::to_vec(s).unwrap(),
+        };
         let mut run = summary(vec![]);
         run.status = BuildStatus::Running;
-        assert_eq!(attempt_wait(note, Some(&run), now), None);
+        run.started_at = note.into();
+        let running = entry(&run, 1, 3600);
+        assert_eq!(attempt_wait(note, Some(&(run.clone(), 1)), &[], now), None);
+        run.status = BuildStatus::Queued;
+        // Old shutdown writers retained the execution's started_at.
+        run.reason = Some(store::SHUTDOWN_REQUEUE.into());
+        let history = [running, entry(&run, 2, 30), entry(&run, 3, 5)];
+        let previous = (run, 3);
+        assert_eq!(
+            attempt_wait(note, Some(&previous), &history, now),
+            Some(30_000)
+        );
+        assert_eq!(attempt_wait(note, Some(&previous), &[], now), None);
+        assert_eq!(attempt_wait(note, None, &[], now), Some(3_630_000));
+    }
+
+    #[test]
+    fn late_first_intake_keeps_the_dispatch_wait() {
+        let now = hgl_ai_proto::parse_stamp("20261207T111530Z").unwrap();
+        let mut run = summary(vec![]);
         run.status = BuildStatus::Queued;
         run.started_at = "20261207T111500Z".into();
-        assert_eq!(attempt_wait(note, Some(&run), now), Some(30_000));
-        assert_eq!(attempt_wait(note, None, now), Some(3_630_000));
+        let history = [hgl_ai_bus::BuildEntry {
+            revision: 5,
+            created: now.timestamp() - 30,
+            value: serde_json::to_vec(&run).unwrap(),
+        }];
+        assert_eq!(
+            attempt_wait("20261207T101500Z", Some(&(run, 5)), &history, now),
+            Some(3_630_000)
+        );
     }
 
     /// A scripted hub for admission: its answers (`None`: no answer), a hook run while it

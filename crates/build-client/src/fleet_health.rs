@@ -13,7 +13,8 @@ use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{HostRecord, Seat, TaskKey, parse_stamp, utc_stamp};
 use serde::Serialize;
 
-use crate::store::{SHUTDOWN_REQUEUE, StoreError};
+use crate::request::{self, PendingReoffer, REOFFER_PENDING};
+use crate::store::{self, SHUTDOWN_REQUEUE, StoreError};
 
 mod priority;
 pub use priority::{EvidenceGap, PriorityAssignment, assigned_idle_incident};
@@ -223,7 +224,10 @@ pub struct Snapshot {
 /// that has already resumed or finished still contributes its shutdown requeue.
 pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError> {
     let (bridges, builders) = tokio::try_join!(Box::pin(bus.hosts()), Box::pin(bus.builders()))?;
-    let mut pending = bus.unrecorded_builds(&builders).await?;
+    let cursor = bus
+        .state_get(REOFFER_PENDING)
+        .await?
+        .and_then(|e| serde_json::from_str::<PendingReoffer>(&e.value).ok());
     let keys = bus.build_keys("run.").await?;
     let cutoff = (now - REQUEUE_WINDOW).timestamp();
     // The same prefix also contains run.e.<label> builder ownership records.
@@ -232,30 +236,67 @@ pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError>
             .is_some_and(|id| check_build_id(id).is_ok())
     });
     let mut reads = stream::iter(run_keys)
-        .map(|key| async move { read_run(bus, key, cutoff).await })
+        .map(|key| read_run(bus, key, cutoff, cursor.as_ref()))
         .buffered(16);
-    let mut runs = Vec::new();
+    let mut runs = BTreeMap::new();
+    let mut queued = BTreeMap::new();
     let mut shutdown_requeues = Vec::new();
-    while let Some(read) = reads.try_next().await? {
-        if let Some((run, events)) = read {
-            pending.remove(&run.id);
-            if matches!(run.status, BuildStatus::Running | BuildStatus::Queued) {
-                runs.push(run);
+    while let Some((activity, events)) = reads.try_next().await? {
+        match activity {
+            Activity::Active(run) => {
+                runs.insert(run.id.clone(), run);
             }
-            shutdown_requeues.extend(events);
+            Activity::NeedsDelivery(run, origin) => {
+                queued.insert(run.id.clone(), (run, origin));
+            }
+            Activity::Inactive => {}
+        }
+        shutdown_requeues.extend(events);
+    }
+    // A delivery can outlive the builder's heartbeat. Scan each inbox once,
+    // including those known only from a queued summary.
+    let mut inboxes: BTreeMap<_, _> = builders
+        .iter()
+        .map(|b| (b.label.clone(), (b.inbox.clone(), Some(b))))
+        .collect();
+    for (run, _) in queued.values() {
+        if let Ok(inbox) = hgl_ai_proto::build::builder_inbox(&run.host) {
+            inboxes.entry(run.host.clone()).or_insert((inbox, None));
         }
     }
-    for (label, job, stamp) in pending.into_values() {
-        if let Some(lane) = builders.iter().find(|lane| lane.label == label) {
-            let mut run = crate::request::queued(&job, lane);
-            run.started_at = stamp;
-            runs.push(run);
+    for (label, (inbox, lane)) in inboxes {
+        for d in bus.builder_deliveries(&inbox).await? {
+            let job = &d.job;
+            if runs.contains_key(&job.id) {
+                continue;
+            }
+            if let std::collections::btree_map::Entry::Occupied(entry) =
+                queued.entry(job.id.clone())
+            {
+                if request::matches_queued(&entry.get().0, job, &label)
+                    && request::owns_delivery(bus, job, &label, d.seq).await?
+                {
+                    let (mut run, origin) = entry.remove();
+                    run.started_at = origin.stamp(&d.dispatched_at).to_owned();
+                    runs.insert(job.id.clone(), run);
+                }
+            } else if let Some(lane) = lane
+                && bus
+                    .build_revision(&hgl_ai_proto::build::run_key(&job.id))
+                    .await?
+                    == 0
+                && request::owns_delivery(bus, job, &label, d.seq).await?
+            {
+                let mut run = request::queued(job, lane);
+                run.started_at = d.dispatched_at;
+                runs.insert(job.id.clone(), run);
+            }
         }
     }
     Ok(Snapshot {
         bridges,
         builders,
-        runs,
+        runs: runs.into_values().collect(),
         shutdown_requeues,
         ..Snapshot::default()
     })
@@ -268,18 +309,30 @@ fn decode_run(key: &str, bytes: &[u8]) -> Result<Summary, StoreError> {
         .ok_or_else(|| StoreError::Other(format!("unreadable run {}", single_line(key, 80))))
 }
 
+enum Activity {
+    Active(Summary),
+    NeedsDelivery(Summary, store::QueueOrigin),
+    Inactive,
+}
+
 async fn read_run(
     bus: &Bus,
     key: &str,
     cutoff: i64,
-) -> Result<Option<(Summary, Vec<ShutdownRequeue>)>, StoreError> {
+    cursor: Option<&PendingReoffer>,
+) -> Result<(Activity, Vec<ShutdownRequeue>), StoreError> {
     let Some(latest) = bus.build_get(key).await? else {
-        return Ok(None);
+        return Ok((Activity::Inactive, vec![]));
     };
-    let run = decode_run(key, &latest.value)?;
+    let mut run = decode_run(key, &latest.value)?;
     let mut requeues = Vec::new();
+    let history = if latest.created >= cutoff || run.status == BuildStatus::Queued {
+        bus.build_history(key).await?
+    } else {
+        vec![]
+    };
     if latest.created >= cutoff {
-        for entry in bus.build_history(key).await? {
+        for entry in &history {
             if entry.created < cutoff || entry.revision > latest.revision {
                 continue;
             }
@@ -296,7 +349,28 @@ async fn read_run(
             }
         }
     }
-    Ok(Some((run, requeues)))
+    if run.status == BuildStatus::Running {
+        return Ok((Activity::Active(run), requeues));
+    }
+    if run.status == BuildStatus::Queued
+        && let Some(origin) = store::queue_origin(latest.revision, &history)
+    {
+        // Between the CAS and publication the old delivery is fenced.
+        // The saved envelope and matching handoff together prove recovery.
+        if let Some(p) = cursor.filter(|p| p.id == run.id)
+            && let Ok(record) =
+                serde_json::from_slice::<hgl_ai_proto::build::RunRecord>(&latest.value)
+            && let Some(m) = record.handoff
+            && m.to.as_ref() == Some(&run.host)
+            && p.matches(&m)
+            && request::matches_queued(&run, &m.job, &run.host)
+        {
+            run.started_at = origin.stamp(&p.note.created_at).to_owned();
+            return Ok((Activity::Active(run), requeues));
+        }
+        return Ok((Activity::NeedsDelivery(run, origin), requeues));
+    }
+    Ok((Activity::Inactive, requeues))
 }
 
 /// Evaluate one snapshot against the fleet policy at an injected time.

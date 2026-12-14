@@ -3,10 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{BuildJob, BuildStatus, BuilderRecord, StoreError, Summary, store};
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::{
-    Kind,
-    build::{Platform, run_key},
-};
+use hgl_ai_proto::build::{Platform, run_key};
 
 pub struct Queued {
     pub seq: u64,
@@ -14,8 +11,7 @@ pub struct Queued {
     pub run: Summary,
     pub revision: u64,
     pub automatic: bool,
-    /// Unix seconds of the offer to this lane. A retry keeps its age, but
-    /// a move gives the destination its own chance to start the job.
+    /// Unix seconds when this lane could start the current attempt.
     pub offered_at: Option<i64>,
 }
 
@@ -45,71 +41,68 @@ pub fn automatic(id: &str, msg_id: Option<&str>) -> bool {
     })
 }
 
+fn offer_time(msg: Option<&str>, dispatched: &str, published: i64) -> Option<i64> {
+    if msg.is_some_and(|id| id.starts_with("reoffer-")) {
+        // Recovery can publish long after the move journal was written.
+        Some(published)
+    } else {
+        hgl_ai_proto::parse_stamp(dispatched).map(|at| at.timestamp())
+    }
+}
+
 pub async fn load(bus: &Bus, mut lane: BuilderRecord) -> Result<Load, StoreError> {
     let mut queued = BTreeMap::new();
     let mut running = BTreeSet::new();
-    if matches!(lane.state.as_str(), "active" | "draining")
-        && lane.power.awake()
-        && let Some(first) = bus.oldest_inbox_note(&lane.inbox).await?
-    {
-        let mut from = first.seq;
-        loop {
-            let (notes, last) = bus
-                .read_page_with_ids(std::slice::from_ref(&lane.inbox), from, 64)
-                .await?;
-            for (item, msg) in notes {
-                let n = item.note;
-                if n.kind != Kind::Build || n.recipient != lane.inbox {
+    if matches!(lane.state.as_str(), "active" | "draining") && lane.power.awake() {
+        for delivery in bus.builder_deliveries(&lane.inbox).await? {
+            let job = delivery.job;
+            // A trimmed record retains a revision. Read before the record
+            // so a writer between these two reads is never taken for none.
+            let revision = bus.build_revision(&run_key(&job.id)).await?;
+            let (run, rev) = match store::run_revision(bus, &job.id).await? {
+                Some((run, _)) if run.host != lane.label => continue,
+                Some((run, _)) if run.status == BuildStatus::Running => {
+                    running.insert(job.id);
                     continue;
                 }
-                let Ok(job) = serde_json::from_str::<BuildJob>(&n.body) else {
-                    continue;
-                };
-                if job.check(&n).is_err() {
-                    continue;
+                Some((run, rev)) if run.status == BuildStatus::Queued => (run, rev),
+                None if revision == 0 => {
+                    let mut s = super::queued(&job, &lane);
+                    s.recipe_rev = job.recipe_rev;
+                    s.started_at.clone_from(&delivery.dispatched_at);
+                    (s, 0)
                 }
-                // A trimmed record retains a revision. Read before the record
-                // so a writer between these two reads is never taken for none.
-                let revision = bus.build_revision(&run_key(&job.id)).await?;
-                let (run, rev) = match store::run_revision(bus, &job.id).await? {
-                    Some((run, _)) if run.host != lane.label => continue,
-                    Some((run, _)) if run.status == BuildStatus::Running => {
-                        running.insert(job.id);
-                        continue;
-                    }
-                    Some((run, rev)) if run.status == BuildStatus::Queued => (run, rev),
-                    None if revision == 0 => {
-                        let mut s = super::queued(&job, &lane);
-                        s.recipe_rev = job.recipe_rev;
-                        s.started_at.clone_from(&n.created_at);
-                        (s, 0)
-                    }
-                    _ => continue,
-                };
-                // A job can return to this label. Ignore its retired
-                // generations, even those still above the ACK floor.
-                if super::owns_delivery(bus, &job, &lane.label, item.seq).await? {
-                    let automatic = automatic(&job.id, msg.as_deref());
-                    let offered_at = if run.reoffered_from.is_some() {
-                        // The replacement note preserves the original timestamp.
-                        bus.state_get(&super::move_key(&job.id))
-                            .await?
-                            .map(|e| e.created)
-                    } else {
-                        hgl_ai_proto::parse_stamp(&n.created_at).map(|at| at.timestamp())
-                    };
-                    queued.entry(job.id.clone()).or_insert(Queued {
-                        offered_at,
-                        seq: item.seq,
-                        job,
-                        run,
-                        revision: rev,
-                        automatic,
-                    });
+                _ => continue,
+            };
+            // A job can return to this label. Ignore its retired
+            // generations, even those still above the ACK floor.
+            if super::owns_delivery(bus, &job, &lane.label, delivery.seq).await? {
+                let msg = delivery.msg_id.as_deref();
+                let automatic = automatic(&job.id, msg);
+                let mut offered_at =
+                    offer_time(msg, &delivery.dispatched_at, delivery.published_at);
+                if automatic
+                    && job.verdict.is_some()
+                    && run.reason.as_deref() == Some(store::SHUTDOWN_REQUEUE)
+                {
+                    // Old shutdown writers kept the prior execution's start.
+                    let history = bus.build_history(&run_key(&job.id)).await?;
+                    offered_at = store::queue_origin(rev, &history)
+                        .and_then(|origin| {
+                            hgl_ai_proto::parse_stamp(origin.stamp(&delivery.dispatched_at))
+                        })
+                        .zip(offered_at)
+                        .map(|(at, offer)| at.timestamp().max(offer));
                 }
+                queued.entry(job.id.clone()).or_insert(Queued {
+                    offered_at,
+                    seq: delivery.seq,
+                    job,
+                    run,
+                    revision: rev,
+                    automatic,
+                });
             }
-            let Some(seq) = last else { break };
-            from = seq + 1;
         }
     }
     lane.busy = lane.busy.max(running.len() as u32);
@@ -164,4 +157,26 @@ pub async fn live_builders(bus: &Bus) -> Result<Vec<BuilderRecord>, hgl_ai_bus::
         .into_iter()
         .filter(|b| !b.power.awake() || b.updated_at >= cutoff)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_publication_starts_a_new_offer_window() {
+        let dispatch = "20261207T101500Z";
+        let journal = hgl_ai_proto::parse_stamp("20261207T102100Z")
+            .unwrap()
+            .timestamp();
+        let published = journal + 6 * 60;
+        assert_eq!(
+            offer_time(
+                Some("reoffer-20261207-101500-aabbcc-9"),
+                dispatch,
+                published
+            ),
+            Some(published)
+        );
+    }
 }
