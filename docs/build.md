@@ -317,8 +317,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     builds its own targets with the requested features and filters. No
     command needs an earlier step's output. Live fixtures keep private servers,
     ports, accounts and stores. Only `build_cli` redirects both Cargo directories
-    to the ignored checkout target for the nested plain-directory regressions.
-    The complete CLI suite runs in the default group.
+    to the ignored checkout target. Both layouts run every `build_cli` case.
   - Only the musl step writes the release directory. No other step consumes it.
     All steps retain their individual names for `--steps`.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the

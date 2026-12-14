@@ -1846,15 +1846,21 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
         );
     }
     for platform in [Platform::Linux, Platform::Macos] {
-        let nested = step_of(&recipe, "build_cli").run_for(platform).unwrap();
-        assert!(
-            nested.contains("--test build_cli -- ")
-                && nested.contains("a_report_range_reads_the_report")
-        );
-        let full = step_of(&recipe, "hgl-ai-cli-integration")
-            .run_for(platform)
-            .unwrap();
-        assert!(!full.contains(" -- "), "keep all CLI cases");
+        // Every build_cli case can observe the enclosing checkout via CARGO_TARGET_TMPDIR.
+        for (name, targets) in [
+            ("build_cli", "--test build_cli"),
+            (
+                "hgl-ai-cli-integration",
+                "--test bridge_cli --test build_cli --test bus_cli",
+            ),
+        ] {
+            let run = step_of(&recipe, name).run_for(platform).unwrap();
+            assert_eq!(
+                run.split_once("cargo test ").unwrap().1.trim(),
+                format!("-p hgl-ai --locked --features integration-tests {targets}"),
+                "keep {name} unfiltered on {platform:?}"
+            );
+        }
         let live = step_of(&recipe, "gh-live-integration");
         let gate = step_of(&recipe, "gh-gate-integration");
         assert_eq!(live.paths, gate.paths);

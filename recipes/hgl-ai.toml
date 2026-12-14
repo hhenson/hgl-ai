@@ -1198,14 +1198,14 @@ needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "build_cli"
-# Retain the nested plain-directory regressions (#887, #1196, #1202).
-# Both directories must be inside the checkout to put CARGO_TARGET_TMPDIR
-# under its Git root. hgl-ai-cli-integration runs the complete suite.
-run = """
-CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- \
-  local_run_isolates_environment_without_a_task local_task_builds_ turn_term_ \
-  turn_sigint_then_term_stops_a_local_build a_report_range_reads_the_report
-"""
+# GitHub CI's target-dir layout on the builder (hgl-ai#1202): the runs above keep
+# CARGO_TARGET_DIR in the build workspace, but GitHub runs build_cli with it inside the
+# checkout, where a fixture directory under target/tmp sits in the enclosing hgl-ai
+# repository. hgl-ai#887's regression passed here and failed only on GitHub; this step
+# is the suite under GitHub's layout. The build dir goes with the target dir: the
+# driver's CARGO_BUILD_BUILD_DIR would otherwise move the test binary (and with it
+# CARGO_TARGET_TMPDIR) back outside the checkout.
+run = "CARGO_TARGET_DIR=target CARGO_BUILD_BUILD_DIR=target cargo test -p hgl-ai --locked --features integration-tests --test build_cli"
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/build/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "checkout-target"
