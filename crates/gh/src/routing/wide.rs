@@ -1,15 +1,14 @@
 //! Post-landing Astra reviews. The operator and the lander both append to
 //! landed.log. Only the forge can bind an operator's merge to its reviewed head.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::{HostRecord, Kind, Note, Seat, check_head, repo_key};
+use hgl_ai_proto::{HostRecord, Kind, Note, Seat, check_head};
 use serde::{Deserialize, Serialize};
 
 use crate::forge::Forge;
-use crate::gate::land_check::{Evidence, Seats, read_evidence};
-use crate::gate::policy::Model;
+use crate::gate::policy::{Model, SolApproval};
 use crate::{Error, Result, Settings, invalid, state, table};
 
 const GROUP: usize = 5;
@@ -129,15 +128,32 @@ impl Count {
             let group = &self.pending[..GROUP];
             let last = &group[GROUP - 1];
             let id = format!("wide/{repo}/{}", last.merge);
+            let coverage = format!("review.wide.{repo}.{}", last.merge);
             let sent = if let Some(r) = &self.sending {
-                // Resolve a lost ack even after broker deduplication expires.
-                match bus
-                    .close_note_position(Some(&r.stream), r.after, &r.to, &id)
-                    .await?
-                {
-                    Some(true) => Some(r.after + 1),
-                    Some(false) => None,
-                    None => return Err(invalid("wide review publication cannot be verified")),
+                if let Some(record) = bus.state_get(&coverage).await? {
+                    let prior: serde_json::Value = serde_json::from_str(&record.value)
+                        .map_err(|_| invalid("invalid wide review coverage"))?;
+                    if prior["landings"] != serde_json::json!(group)
+                        || prior["reviewer"] != r.to.as_str()
+                        || prior["seq"] != r.after + 1
+                    {
+                        return Err(invalid("conflicting wide review coverage"));
+                    }
+                    Some(r.after + 1)
+                } else {
+                    // Resolve a lost ack even after broker deduplication expires.
+                    match bus
+                        .close_note_position(Some(&r.stream), r.after, &r.to, &id)
+                        .await?
+                    {
+                        Some(true) => Some(r.after + 1),
+                        Some(false) => None,
+                        None => match recover(bus, s, repo, last, r).await? {
+                            Some(true) => Some(r.after + 1),
+                            Some(false) => None,
+                            None => return Ok(()),
+                        },
+                    }
                 }
             } else {
                 None
@@ -145,8 +161,9 @@ impl Count {
             let seq = if let Some(seq) = sent {
                 seq
             } else {
-                let to = reviewer(hosts)
-                    .ok_or_else(|| invalid("wide review waiting for an Astra reviewer"))?;
+                let Some(to) = reviewer(bus, hosts).await? else {
+                    return Ok(());
+                };
                 let note = request(s, repo, group, to.clone());
                 let position = bus.reserve_note_position().await?;
                 self.sending = Some(Reservation {
@@ -161,7 +178,6 @@ impl Count {
                 "landings": group, "seq": seq,
                 "reviewer": self.sending.as_ref().unwrap().to
             });
-            let coverage = format!("review.wide.{repo}.{}", last.merge);
             let value = record.to_string();
             match bus.state_get(&coverage).await? {
                 None => {
@@ -178,17 +194,65 @@ impl Count {
     }
 }
 
-fn reviewer(hosts: &[HostRecord]) -> Option<Seat> {
-    hosts
+/// Unknown broker history cannot justify a second publication. Keep the
+/// reservation until the controller has checked with the assigned reviewer.
+async fn recover(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    last: &Landing,
+    r: &Reservation,
+) -> Result<Option<bool>> {
+    let key = format!("review.recover.{repo}.{}.{}", last.merge, r.after);
+    if let Some(state) = bus.state_get(&key).await? {
+        return match state.value.trim() {
+            "sent" => Ok(Some(true)),
+            "retry" => Ok(Some(false)),
+            "pending" => Ok(None),
+            _ => Err(invalid("invalid wide review recovery instruction")),
+        };
+    }
+    let note = Note::new(
+        s.coord_seat.clone(),
+        s.controller.clone(),
+        Kind::Note,
+        format!(
+            "Wide Astra review publication unknown for {repo}#{} at {}. Check with {} about note {}. If delivered, run `hgl-ai state put {key} sent`. If absent, run `hgl-ai state put {key} retry`. Later groups wait for this decision.",
+            last.pr,
+            last.merge,
+            r.to,
+            r.after + 1
+        ),
+    );
+    bus.send_with_id(&note, &key).await?;
+    bus.state_create(&key, "pending").await?;
+    Ok(None)
+}
+
+/// Review rounds have priority. Re-read each durable floor between groups
+/// so an audit just sent by this or another coordinator also occupies its seat.
+async fn reviewer(bus: &Bus, hosts: &[HostRecord]) -> Result<Option<Seat>> {
+    let candidates: BTreeSet<_> = hosts
         .iter()
         .flat_map(|h| &h.seats)
         .filter(|r| {
             r.held.is_none()
+                && r.turn.is_none()
                 && !HostRecord::sleeping_seat(hosts, &r.seat)
                 && Model::Astra.serves(hosts, &r.seat)
         })
-        .min_by_key(|r| (r.turn.is_some(), &r.seat))
-        .map(|r| r.seat.clone())
+        .map(|r| &r.seat)
+        .collect();
+    for seat in candidates {
+        let (floor, _) = bus.inbox_ack(seat).await?;
+        let (pending, _) = bus
+            .read_page(std::slice::from_ref(seat), floor + 1, 1)
+            .await?;
+        if pending.is_empty() {
+            return Ok(Some(seat.clone()));
+        }
+    }
+    Ok(None)
 }
 
 fn request(s: &Settings, repo: &str, group: &[Landing], to: Seat) -> Note {
@@ -205,37 +269,39 @@ fn request(s: &Settings, repo: &str, group: &[Landing], to: Seat) -> Note {
     );
     let mut note = Note::new(s.coord_seat.clone(), to, Kind::Review, body);
     note.repo = Some(repo.into());
-    note.issue = last.pr;
+    // Keep the repository for checkout but use a separate task namespace
+    // from forge PRs. A late Landed must never retire the audit.
+    note.issue = (1 << 52) | last.pr;
     note.head = Some(last.merge.clone());
     note
 }
 
 async fn collect(
+    bus: &Bus,
     forge: &impl Forge,
     repo: &str,
     count: &mut Count,
     rows: &[(Landing, DateTime<Utc>)],
-    evidence: &BTreeMap<(String, u64), Evidence>,
 ) -> Result<()> {
     for (landing, at) in rows {
-        if let Some(ev) = evidence.get(&(repo_key(repo), landing.pr)) {
-            let clean = || {
-                ev.reviews
-                    .iter()
-                    .filter(|r| r.clean && r.at.is_some_and(|t| t <= *at))
-            };
-            let sol = |r: &crate::gate::land_check::Review| {
-                Model::parse(r.family, &r.model) == Some(Model::Sol)
-            };
-            if clean().any(sol) {
-                let pr = forge.fetch_pr(repo, landing.pr).await?;
-                if !pr.merged || pr.merge_commit.as_ref() != Some(&landing.merge) {
-                    return Err(invalid("wide review landing disagrees with the forge"));
-                }
-                let mut reviews = clean().filter(|r| r.head == pr.head).peekable();
-                if reviews.peek().is_some() && reviews.all(sol) {
-                    count.pending.push(landing.clone());
-                }
+        let key = SolApproval::key(repo, landing.pr);
+        if let Some(record) = bus.state_get(&key).await?
+            && let Some(approval) = serde_json::from_str::<Option<SolApproval>>(&record.value)
+                .map_err(|_| invalid("invalid Sol approval"))?
+        {
+            let pr = forge.fetch_pr(repo, landing.pr).await?;
+            if !pr.merged || pr.merge_commit.as_ref() != Some(&landing.merge) {
+                return Err(invalid("wide review landing disagrees with the forge"));
+            }
+            let merge = forge
+                .commit_meta(repo, &landing.merge)
+                .await?
+                .ok_or_else(|| invalid("wide review merge unavailable"))?;
+            if pr.head == approval.head
+                && merge.sha == landing.merge
+                && merge.parents.first() == Some(&approval.main)
+            {
+                count.pending.push(landing.clone());
             }
         }
         count.through = Some((landing.clone(), *at));
@@ -246,43 +312,49 @@ async fn collect(
 pub(crate) async fn round<F: Forge>(
     bus: &Bus,
     s: &Settings,
+    infos: &[crate::table::PrInfo],
     forge_for: impl Fn(&str) -> Result<F>,
 ) -> Result<()> {
     let Some(log) = bus.state_get(state::KEY_LANDED).await? else {
         return Ok(());
     };
-    let hosts = bus.hosts().await?;
-    let mut evidence = None;
+    let mut available = None;
     for repo in &s.repos {
         let rows = log_rows(&log.value, repo);
-        if rows.is_empty() {
-            continue;
-        }
         let key = format!("review.sol-only.{repo}");
         let (value, mut rev) = bus
             .state_get(&key)
             .await?
             .map_or_else(Default::default, |e| (e.value, e.revision));
+        if rows.is_empty() && value.is_empty() {
+            continue;
+        }
         let result: Result<()> = async {
             let mut count = Count::load(&value, repo, &rows)?;
             let unseen = count.unseen(&rows)?;
             if !unseen.is_empty() {
-                if evidence.is_none() {
-                    evidence = Some(read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?);
-                }
-                collect(
-                    &forge_for(repo)?,
-                    repo,
-                    &mut count,
-                    unseen,
-                    evidence.as_ref().unwrap(),
-                )
-                .await?;
+                collect(bus, &forge_for(repo)?, repo, &mut count, unseen).await?;
             }
             if !unseen.is_empty() || !value.trim_start().starts_with('{') {
                 rev = count.save(bus, &key, rev).await?;
             }
-            count.deliver(bus, s, &hosts, repo, &key, rev).await
+            if count.pending.len() < GROUP {
+                return Ok(());
+            }
+            if available.is_none() {
+                // An acknowledged request still occupies its reviewer until
+                // answered. Reuse the routing history for current open PRs.
+                let facts = super::Facts::load(bus, s, infos).await?;
+                let mut hosts = facts.hosts;
+                for host in &mut hosts {
+                    host.seats
+                        .retain(|r| facts.history.load(&r.seat, "", 0) == 0);
+                }
+                available = Some(hosts);
+            }
+            count
+                .deliver(bus, s, available.as_deref().unwrap(), repo, &key, rev)
+                .await
         }
         .await;
         match result {
@@ -365,34 +437,44 @@ mod live {
             let merge = format!("{:040x}", 100 + pr);
             fx.api.repo(&s.full(repo)).pull(pr, &head).merged = Some(merge.clone());
             log.push_str(&format!("20261214T120000Z {repo} #{pr} {merge}\n"));
-            for (reviewer, model) in [("r22", "gpt-6.2-sol"), ("r5", "gpt-6.3-astra")] {
-                if reviewer == "r5" && pr != 2 {
-                    continue;
-                }
-                let reviewed = if pr == 4 {
-                    "a".repeat(40)
-                } else {
-                    head.clone()
-                };
-                let body = json!({
-                    "repo": repo, "pr": pr, "head": reviewed, "main": "f".repeat(40),
-                    "family": "gpt", "model": model, "verdict": "clean",
-                    "reviewer": reviewer, "evidence": "ok", "limitations": "none"
-                });
+            let main = "c".repeat(40);
+            fx.api.repo(&s.full(repo)).commit(&merge, &main);
+            if pr == 2 {
+                // A raw independent Sol receipt is not a gate approval.
+                let body = json!({"repo": repo, "pr": pr, "head": head, "main": main, "family": "gpt",
+                    "model": "gpt-6.2-sol","verdict":"clean","reviewer":"r22","evidence":"ok","limitations":"none"});
                 let mut note = Note::new(
-                    Seat::new(reviewer).unwrap(),
+                    Seat::new("r22").unwrap(),
                     s.controller.clone(),
                     Kind::Receipt,
                     body.to_string(),
                 );
                 note.repo = Some(repo.into());
                 note.issue = pr;
-                note.head = Some(reviewed);
-                note.created_at = "20261214T110000Z".into();
+                note.head = Some(head);
+                note.receipt_identity = Some((
+                    hgl_ai_proto::Role::Reviewer,
+                    "gpt".into(),
+                    "gpt-6.2-sol".into(),
+                ));
                 b.send(&note).await.unwrap();
+                continue;
             }
+            let approval = SolApproval {
+                main,
+                head: if pr == 4 { "a".repeat(40) } else { head },
+                reviewer: "r22".into(),
+                model: "gpt-6.2-sol".into(),
+            };
+            SolApproval::record(&b, repo, pr, Some(approval))
+                .await
+                .unwrap();
         }
-        let run = || fx.run(round(&b, s, |repo| crate::forge::for_repo(&fx.gh, s, repo)));
+        let run = || {
+            fx.run(round(&b, s, &[], |repo| {
+                crate::forge::for_repo(&fx.gh, s, repo)
+            }))
+        };
         let seat = Seat::new("r5").unwrap();
         let notes = async || {
             b.read_page(std::slice::from_ref(&seat), 1, 10)
@@ -417,6 +499,7 @@ mod live {
         assert_eq!(sent.len(), 1);
         let n = &sent[0].note;
         assert_eq!(n.kind, Kind::Review);
+        assert_ne!(n.issue, 8);
         assert!(n.body.contains(&format!("{:040x}^1..{:040x}", 101, 108)));
         let record = b
             .state_get(&format!("review.wide.alpha.{:040x}", 108))
@@ -484,5 +567,83 @@ mod live {
             .unwrap();
         assert!(count.pending.is_empty());
         assert_eq!(next.read_page(&[to], 1, 10).await.unwrap().0.len(), 1);
+    }
+    #[tokio::test]
+    async fn expired_position_needs_one_controller_decision_then_resumes() {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let s = crate::testutil::settings();
+        let key = "review.sol-only.demo";
+        let mut count = Count {
+            pending: (1..=10)
+                .map(|pr| Landing {
+                    pr,
+                    merge: format!("{pr:040x}"),
+                })
+                .collect(),
+            sending: Some(Reservation {
+                to: Seat::new("r5").unwrap(),
+                stream: "lost".into(),
+                after: 100,
+            }),
+            ..Count::default()
+        };
+        let rev = count.save(&b, key, 0).await.unwrap();
+        for _ in 0..2 {
+            count
+                .deliver(&b, &s, &[astra()], "demo", key, rev)
+                .await
+                .unwrap();
+        }
+        let alerts = b
+            .read_page(std::slice::from_ref(&s.controller), 1, 10)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(alerts.len(), 1);
+        let action = format!("review.recover.demo.{:040x}.100", 5);
+        assert!(alerts[0].note.body.contains(&action));
+        b.state_put(&action, "sent").await.unwrap();
+        count
+            .deliver(&b, &s, &[astra()], "demo", key, rev)
+            .await
+            .unwrap();
+        assert!(count.pending.is_empty());
+        let notes = b
+            .read_page(&[Seat::new("r5").unwrap()], 1, 10)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].note.head, Some(format!("{:040x}", 10)));
+    }
+
+    #[tokio::test]
+    async fn final_reviews_and_queued_audits_take_priority() {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let s = crate::testutil::settings();
+        let mut host = astra();
+        let mut other = host.seats[0].clone();
+        other.seat = Seat::new("r6").unwrap();
+        host.seats.push(other);
+        let hosts = &[host];
+        let first = reviewer(&b, hosts).await.unwrap().unwrap();
+        assert_eq!(first.as_str(), "r5");
+        let mut note = Note::new(s.coord_seat.clone(), first, Kind::Review, "Astra final");
+        note.issue = 7;
+        note.repo = Some("demo".into());
+        note.head = Some("a".repeat(40));
+        b.send(&note).await.unwrap();
+        let second = reviewer(&b, hosts).await.unwrap().unwrap();
+        assert_eq!(second.as_str(), "r6");
+        let group: Vec<_> = (1..=5)
+            .map(|pr| Landing {
+                pr,
+                merge: format!("{pr:040x}"),
+            })
+            .collect();
+        b.send(&request(&s, "demo", &group, second)).await.unwrap();
+        assert!(reviewer(&b, hosts).await.unwrap().is_none());
     }
 }

@@ -1115,7 +1115,7 @@ impl<B: BusApi> Execution<'_, B> {
             controller: controller_seat,
             coord,
             land_check: self.land_check.clone(),
-            triage: seat.config().role == Role::Triage,
+            role: seat.config().role,
             handed_on: Default::default(),
             ready_sent: Default::default(),
         };

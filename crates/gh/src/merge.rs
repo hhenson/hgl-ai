@@ -82,6 +82,7 @@ struct GateLandingChecks<'a, F> {
     main: &'a str,
     guard: Guard<'a>,
     dispatch: Option<(&'a crate::lock::LandLock, &'a crate::progress::Progress)>,
+    review: Option<crate::gate::DispatchReview<'a>>,
     automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
     /// The review bot's login, for the gate's rule on which threads block.
     review_bot: &'a str,
@@ -159,6 +160,11 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
     }
 
     async fn before_dispatch(&self) -> Result<()> {
+        if let (Some(bus), Some(review)) = (self.guard.bus(), &self.review) {
+            let checked = Guarded::new(self.forge, self.guard);
+            Box::pin(review.confirm(&checked, bus, &self.target.repo, self.main)).await?;
+            self.guard.check("confirming review at dispatch").await?;
+        }
         if let (Some(bus), Some((lock, record))) = (self.guard.bus(), self.dispatch) {
             crate::intent::change(
                 bus,
@@ -195,6 +201,7 @@ pub(crate) async fn approved_request<F: Forge>(
         bus,
         lock,
         None,
+        None,
         automatic,
         review_bot,
         &[],
@@ -211,6 +218,7 @@ pub(crate) async fn approved_request_with<F: Forge>(
     bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
     record: Option<&crate::progress::Progress>,
+    review: Option<crate::gate::DispatchReview<'_>>,
     automatic: Option<(&Settings, &str, Option<u64>)>,
     review_bot: &str,
     carried: &[String],
@@ -230,6 +238,7 @@ pub(crate) async fn approved_request_with<F: Forge>(
         main,
         guard,
         dispatch,
+        review,
         automatic,
         review_bot,
         carried,
@@ -770,6 +779,7 @@ mod tests {
             main: OTHER,
             guard: Guard::new(None, None),
             dispatch: None,
+            review: None,
             automatic: None,
             review_bot: "reviewer",
             carried: &[],

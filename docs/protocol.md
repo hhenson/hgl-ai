@@ -905,7 +905,10 @@ standing Ready while it is retained.
   The merge gate reads receipts from the controller's and coordinator's notes in `HGL_NOTES`
   (14 days): `receipt` notes whose body holds this JSON (alone, or inside text or
   a fenced block) for the pull request, whose `reviewer` is the seat that sent
-  the note. The authors' families are those the bridges record in the task's
+  the note. The bridge stamps the sender's role, family and model in the
+  envelope's `receipt_identity` field. A Sol or Astra clean must match this
+  stamp. Older unstamped receipts need a matching live reviewer record.
+  The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
 
   Architect sign-off uses the same JSON with `"kind":"signoff"` and

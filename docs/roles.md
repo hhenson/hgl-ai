@@ -202,7 +202,8 @@ In practice:
 - **ROLE-11 — Review at landing (hgl-ai#2167).** When all implementation
   families are GPT, require clean Sol at the exact head. For a task labelled
   `complexity:simple` or a small diff (Small pull requests below), that suffices.
-  Otherwise require a later clean Astra final at the same head. Same-model reviews
+  Otherwise require a later clean Astra final from another reviewer at that head.
+  A later Sol finding requires a fresh clean Sol before that final. Same-model reviews
   count. A new head starts with Sol again. A second-family recommendation is advisory.
   Other work, including mixed-family work, requires a clean receipt from a family
   outside the authors' families at that head or by the carry rules below.
@@ -444,7 +445,9 @@ In practice:
     reading from round 1 alongside the first, not after it (Review rounds); never a
     seat run through Antigravity.
 - **Wide review (hgl-ai#2167).** The coordinator counts Sol-only landings in
-  `review.sol-only.<repo>`. Each five trigger one Astra review of
+  `review.sol-only.<repo>`. The Land ask or merge dispatch records the selected
+  Sol approval in `review.approved.<repo>.<pr>`. The merged head and first
+  parent must match. Each five trigger one Astra review of
   `<first-merge>^1..<last-merge>`. Only the five listed first-parent changes
   are in scope. `review.wide.<repo>.<last-merge>` records them, the reviewer
   and the note sequence. Report findings to the controller and open follow-up

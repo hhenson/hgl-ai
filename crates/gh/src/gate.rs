@@ -1398,24 +1398,39 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
         .as_ref()
         .and_then(|r| r.as_deref().ok())
         .unwrap_or_default();
-    let mut reviews = policy::Reviews::new(policy::Rule::for_authors(authors, f.simple));
+    let receipts = f
+        .receipts
+        .as_ref()
+        .and_then(|r| r.as_deref().ok())
+        .unwrap_or_default();
+    judge_reviews(authors, f.simple, f.signoff.as_ref(), receipts)
+}
+
+fn judge_reviews<'a>(
+    authors: &[Family],
+    simple: bool,
+    signoff: Option<&signoff::Signoff>,
+    receipts: &'a [SeenReceipt],
+) -> policy::Reviews<'a> {
+    let mut reviews = policy::Reviews::new(policy::Rule::for_authors(authors, simple));
     let mut excluded = policy::exclusions(authors);
-    if let Some(signoff::Signoff::Architect(signers)) = &f.signoff {
+    if let Some(signoff::Signoff::Architect(signers)) = signoff {
         excluded.extend(signers);
     }
-    if let Some(Ok(receipts)) = &f.receipts {
-        for (index, r) in receipts.iter().enumerate() {
-            let head = r.receipt.head.as_str();
-            if r.receipt.reviewer.as_str() == r.sender && hgl_ai_proto::check_head(head).is_ok() {
-                reviews.record(
-                    head,
-                    index as u64,
-                    index,
-                    r.receipt.verdict,
-                    !authors.is_empty() && policy::independent(r.receipt.family, &excluded),
+    for (index, r) in receipts.iter().enumerate() {
+        let head = r.receipt.head.as_str();
+        if r.receipt.reviewer.as_str() == r.sender && hgl_ai_proto::check_head(head).is_ok() {
+            reviews.record(
+                head,
+                index as u64,
+                index,
+                r.receipt.verdict,
+                !authors.is_empty() && policy::independent(r.receipt.family, &excluded),
+                (
                     policy::Model::parse(r.receipt.family, &r.receipt.model),
-                );
-            }
+                    &r.sender,
+                ),
+            );
         }
     }
     reviews
@@ -1797,7 +1812,7 @@ fn explain_receipt<'a>(
     authors: &std::result::Result<Vec<Family>, String>,
     receipts: &'a std::result::Result<Vec<SeenReceipt>, String>,
     head: &str,
-    review: policy::Review,
+    review: policy::Review<'_>,
 ) -> std::result::Result<&'a SeenReceipt, (String, bool)> {
     let authors = match authors {
         Ok(a) if a.is_empty() => {
@@ -2028,7 +2043,7 @@ const RECEIPT_WINDOW: usize = 1000;
 pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Vec<SeenReceipt>> {
     let seats = land_check::Seats::from_hosts(&bus.hosts().await?);
     let owner = s.owner_for(repo);
-    let mut out = read_receipts_for_owner(bus, s, owner, |r| seats.accepts_review(r)).await?;
+    let mut out = read_receipts_for_owner(bus, s, owner, |n, r| seats.accepts_review(n, r)).await?;
     out.retain(|r| r.receipt.repo == repo && r.receipt.pr == pr);
     Ok(out)
 }
@@ -2062,13 +2077,13 @@ async fn receipts_on_main_with_forge<F: Forge>(
 /// The review receipts of every pull request, as [`receipts`] reads them.
 pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenReceipt>> {
     let seats = land_check::Seats::from_hosts(&bus.hosts().await?);
-    read_receipts(bus, s, |r| seats.accepts_review(r)).await
+    read_receipts(bus, s, |n, r| seats.accepts_review(n, r)).await
 }
 
 async fn read_receipts(
     bus: &Bus,
     s: &Settings,
-    eligible: impl Fn(&ReviewReceipt) -> bool + Send,
+    eligible: impl Fn(&hgl_ai_proto::Note, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
     read_receipts_for_owner(bus, s, &s.owner, eligible).await
 }
@@ -2077,7 +2092,7 @@ async fn read_receipts_for_owner(
     bus: &Bus,
     s: &Settings,
     owner: &str,
-    eligible: impl Fn(&ReviewReceipt) -> bool + Send,
+    eligible: impl Fn(&hgl_ai_proto::Note, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
     let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
     let mut from = 1;
@@ -2095,7 +2110,7 @@ async fn read_receipts_for_owner(
         from = last + 1;
         for sn in got {
             let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
-            if let Some(r) = receipt.filter(&eligible) {
+            if let Some(r) = receipt.filter(|r| eligible(&sn.note, r)) {
                 let seq = if r.kind == ReceiptKind::Review {
                     state::review_sequence(sn.seq, sn.msg_id.as_deref())
                 } else {
@@ -3091,6 +3106,11 @@ async fn evaluate_with<F: Forge>(
                     opts,
                     lock,
                     f.declared_closing.as_deref().unwrap_or(&[]),
+                    DispatchReview {
+                        settings: s,
+                        facts: &f,
+                        closes: opts.closes,
+                    },
                 ));
                 let r = crate::land::report_wait(
                     merging,
@@ -3170,6 +3190,65 @@ pub async fn interruptible<T, S>(
         .await
 }
 
+/// Bind the fresh ROLE-11 decision to the last forge dispatch check.
+pub(crate) struct DispatchReview<'a> {
+    pub settings: &'a Settings,
+    pub facts: &'a Facts,
+    pub closes: Option<u64>,
+}
+
+impl DispatchReview<'_> {
+    pub async fn confirm(
+        &self,
+        forge: &impl Forge,
+        bus: &Bus,
+        repo: &str,
+        main: &str,
+    ) -> Result<()> {
+        let f = self.facts;
+        let Some(Ok(authors)) = &f.authors else {
+            return Ok(());
+        };
+        let pr = f.pr.number;
+        let bound = crate::authors::bound(bus, repo, pr, &f.pr.branch, self.closes).await?;
+        if bound.families != *authors {
+            return Err(crate::invalid("ROLE-11 authors changed before dispatch"));
+        }
+        let mut approval = None;
+        if policy::gpt(authors) {
+            let head = &f.pr.head;
+            let simple = policy::simple(
+                forge,
+                self.settings,
+                repo,
+                pr,
+                &bound.tasks,
+                Some(main),
+                head,
+            )
+            .await?;
+            let seen = receipts(bus, self.settings, repo, pr).await?;
+            let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
+            let review = judge_reviews(authors, simple, f.signoff.as_ref(), &eligible).at(head);
+            if review.verdict() != Some(Verdict::Clean) {
+                return Err(crate::invalid(
+                    "ROLE-11 review requirement or receipts changed before dispatch",
+                ));
+            }
+            if let Some(i) = review.sol_only() {
+                let clean = &eligible[i];
+                approval = Some(policy::SolApproval {
+                    main: main.to_owned(),
+                    head: head.clone(),
+                    reviewer: clean.sender.clone(),
+                    model: clean.receipt.model.clone(),
+                });
+            }
+        }
+        policy::SolApproval::record(bus, repo, pr, approval).await
+    }
+}
+
 /// The gate's merge, from read point 2 to the record of what it came to (hgl-ai#123, the
 /// fencing design). Every record change is fenced by the landing lock: once another holder
 /// has written its epoch, it fails ([`Error::LeaseLost`]) and nothing more is written. The
@@ -3192,6 +3271,7 @@ async fn merge_step<F: Forge>(
     opts: &Opts,
     lock: Option<&LandLock>,
     declared_closing: &[IssueRef],
+    review: DispatchReview<'_>,
 ) -> Result<Outcome> {
     let head = pr.head.as_str();
     let g = Guard::new(bus, lock.map(|l| l as _));
@@ -3336,6 +3416,7 @@ async fn merge_step<F: Forge>(
         bus,
         lock,
         rec.as_ref(),
+        Some(review),
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
         &s.review_bot,
         carried,
@@ -4137,6 +4218,19 @@ mod tests {
         assert!(!passes(false, vec![sol.clone()]));
         assert!(!passes(false, vec![astra.clone(), sol.clone()]));
         assert!(!passes(false, vec![sol.clone(), seen("r2", stale)]));
+        let mut sol_finding = sol.clone();
+        sol_finding.receipt.verdict = Verdict::Findings;
+        assert!(!passes(
+            false,
+            vec![sol.clone(), sol_finding.clone(), astra.clone()]
+        ));
+        assert!(passes(
+            false,
+            vec![sol.clone(), sol_finding, sol.clone(), astra.clone()]
+        ));
+        let mut switched = sol.clone();
+        switched.receipt.model = astra.receipt.model.clone();
+        assert!(!passes(false, vec![sol.clone(), switched]));
         assert!(passes(false, vec![sol.clone(), astra.clone()]));
         assert!(!passes(false, vec![sol, astra, seen("r2", findings)]));
     }

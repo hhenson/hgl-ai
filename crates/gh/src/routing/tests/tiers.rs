@@ -456,3 +456,20 @@ async fn tiered_review_refuses_an_intervening_push_main_move_or_risk_raise() {
         }
     }
 }
+
+#[tokio::test]
+async fn sol_cannot_bypass_an_empty_tier_or_risk_escalation() {
+    for labels in [vec!["tier-3"], vec!["risk-high"]] {
+        let fx = Fixture::new(&["alpha"]);
+        let (mut s, mut infos) = (settings(&fx), Vec::new());
+        s.review_pools.get_mut("alpha").unwrap().tier3 = Some(Vec::new());
+        script(&fx, FIRST, "docs/readme.md", &labels);
+        let mut f = facts(&mut s, &mut infos, &[(7, FIRST, BRANCH)], &[(980, BRANCH)]);
+        f.trees[0].families = vec![Family::Gpt];
+        let seat = &mut f.hosts[0].seats[0];
+        seat.family = Family::Gpt;
+        seat.model = "gpt-6.2-sol".into();
+        let action = fx.run(f.plan(&fx.gh, &ready(980, FIRST))).await.unwrap();
+        assert!(matches!(action, Action::Forward { .. }), "{action:?}");
+    }
+}

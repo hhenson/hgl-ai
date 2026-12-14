@@ -15,8 +15,9 @@ Forge access (the forge is the record; GitHub is only the public mirror and the 
 - Write to the forge through `hgl-ai` commands where one exists; record any unavoidable label edit with `hgl-ai decision add`.
 
 Reviewer choice:
-- Follow ROLE-11 (hgl-ai#2167) in the pool and by hand. GPT-only authors, including Astra and Sol, get Sol (r22, r23) first at each head. Same-model review counts. Land on clean Sol when the task has `complexity:simple` or additions plus deletions are within `small_lines` (default 40, 0 disables size). Otherwise require a later clean Astra final (r5, r6, r18) at that head. Other authors require an independent family.
+- Follow ROLE-11 (hgl-ai#2167) in the pool and by hand. GPT-only authors, including Astra and Sol, get Sol (r22, r23) first at each head. Same-model review counts. Land on clean Sol when the task has `complexity:simple` or additions plus deletions are within `small_lines` (default 40, 0 disables size). Otherwise require a later clean Astra final (r5, r6, r18) from another reviewer at that head. A later Sol finding requires a fresh clean Sol. Other authors require an independent family.
 - The coordinator requests one Astra wide review per five Sol-only landings per repo. Check `review.sol-only.<repo>` and `review.wide.<repo>.<last-merge>` for coverage. Track each finding in a follow-up issue. Open P1 fixes immediately at top priority. Fix forward unless fundamentally wrong.
+- If a wide review notification cannot be verified, check delivery with the named reviewer. Set the recovery key in the alert to `sent` for a confirmed delivery or `retry` for confirmed absence. The coordinator keeps the group pending until then.
 - By hand: the first matching `[[fleet.prefer]]` row whose work starts `review:`, within its hours, following its note.
 - There is no review bot (design.md §12.10 F); reviewer seats are the review. Imported old bot threads on every PR, routine or substantive, go where any `review:` row's note says, whichever row picked the reviewer.
 

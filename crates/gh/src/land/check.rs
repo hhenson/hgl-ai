@@ -129,6 +129,8 @@ pub struct Report {
     /// Other pull requests of the repository that pass 1 to 7.
     pub ready_too: Vec<u64>,
     pub lines: Vec<Line>,
+    #[serde(skip)]
+    sol: Option<policy::SolApproval>,
 }
 
 impl Report {
@@ -145,7 +147,6 @@ impl Report {
 /// A typed review receipt, as the gate reads it (PROTO-19), with its stream sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
-    pub at: Option<chrono::DateTime<chrono::Utc>>,
     pub seq: u64,
     pub reviewer: String,
     pub family: Family,
@@ -221,17 +222,33 @@ impl Seats {
         Some(records.iter().all(|r| *r == (role, family)))
     }
 
-    /// A live seat contradicting a claimed Sol/Astra clean cannot supply
-    /// that stage. Preserve findings and the absent-seat rule.
-    pub(crate) fn accepts_review(&self, r: &hgl_ai_proto::ReviewReceipt) -> bool {
-        r.kind == ReceiptKind::Review
-            && self.matches(r.reviewer.as_str(), Role::Reviewer, r.family) != Some(false)
-            && (r.verdict == Verdict::Findings
-                || policy::Model::parse(r.family, &r.model).is_none()
-                || self
-                    .models
-                    .get(r.reviewer.as_str())
-                    .is_none_or(|models| models.iter().all(|m| m == &r.model)))
+    /// The bridge stamps the actual reviewer identity. For pre-upgrade
+    /// receipts require a matching live advertisement for a GPT stage.
+    pub(crate) fn accepts_review(
+        &self,
+        note: &hgl_ai_proto::Note,
+        r: &hgl_ai_proto::ReviewReceipt,
+    ) -> bool {
+        if r.kind != ReceiptKind::Review {
+            return false;
+        }
+        let seat = r.reviewer.as_str();
+        let live = self.matches(seat, Role::Reviewer, r.family);
+        if r.verdict == Verdict::Findings || policy::Model::parse(r.family, &r.model).is_none() {
+            return live != Some(false);
+        }
+        match &note.receipt_identity {
+            Some((role, family, model)) => {
+                *role == Role::Reviewer && family == r.family.as_str() && model == &r.model
+            }
+            None => {
+                live == Some(true)
+                    && self
+                        .models
+                        .get(seat)
+                        .is_some_and(|ms| ms.iter().all(|m| m == &r.model))
+            }
+        }
     }
 
     /// The seat's family when every record of it is an architect of one family.
@@ -322,9 +339,8 @@ pub fn evidence(
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
             match r.kind {
-                ReceiptKind::Review if seats.accepts_review(&r) => {
+                ReceiptKind::Review if seats.accepts_review(&note, &r) => {
                     entry.reviews.push(Review {
-                        at: crate::table::parse_time(&note.created_at),
                         waiver_reason: crate::gate::waiver::reason(&r).map(str::to_owned),
                         seq: crate::state::review_sequence(seq, msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
@@ -678,7 +694,7 @@ fn review_evidence<'a>(
             index,
             verdict,
             eligible,
-            policy::Model::parse(r.family, &r.model),
+            (policy::Model::parse(r.family, &r.model), &r.reviewer),
         );
     }
     reviews
@@ -913,7 +929,7 @@ fn signoff_line(
 fn open_findings(
     ev: &Evidence,
     head: &str,
-    review: policy::Review,
+    review: policy::Review<'_>,
     needs_receipt: bool,
 ) -> (Vec<String>, usize) {
     let mut open = Vec::new();
@@ -1308,18 +1324,23 @@ pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
 
 /// Capacity and ahead admission require an eligible review even for exempt landings.
 pub(crate) fn reviewed_decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
-    decision(f, shared, true)
+    let (lines, seq, _) = decision(f, shared, true);
+    (lines, seq)
 }
 
 /// The sequence belongs to the receipt item 2 actually selected, including carry.
-fn decision(f: &Facts, shared: &Shared, needs_receipt: bool) -> (Vec<Line>, Option<u64>) {
+fn decision(
+    f: &Facts,
+    shared: &Shared,
+    needs_receipt: bool,
+) -> (Vec<Line>, Option<u64>, Option<usize>) {
     let first = pull_line(f);
     let Some(head) = f.head().map(str::to_owned) else {
         let mut lines = vec![first];
         for item in 2..=8 {
             lines.push(Line::new(item, Status::Missing, "no head to judge"));
         }
-        return (lines, None);
+        return (lines, None, None);
     };
     let need = sign_off_need(f, shared);
     let signers = if need.required() {
@@ -1377,6 +1398,7 @@ fn decision(f: &Facts, shared: &Shared, needs_receipt: bool) -> (Vec<Line>, Opti
             ask_line(f, &head, shared),
         ],
         clean.map(|r| r.seq),
+        snapshot.at_head().sol_only(),
     )
 }
 
@@ -1399,7 +1421,8 @@ pub fn ready(f: &Facts, shared: &Shared) -> bool {
 
 /// The full report: 1 to 8 for `f`, and 9 over the repository's other open pull requests.
 pub fn report(f: &Facts, others: &Read<Vec<Facts>>, shared: &Shared) -> Report {
-    let mut lines = judge(f, shared);
+    let required = f.rest.needs_receipt(shared.receipt);
+    let (mut lines, _, selected) = decision(f, shared, required);
     let mut ready_too = Vec::new();
     lines.push(match others {
         Err(e) => Line::new(
@@ -1482,7 +1505,19 @@ pub fn report(f: &Facts, others: &Read<Vec<Facts>>, shared: &Shared) -> Report {
         ),
         Outcome::NotReady => format!("{at}: missing: {}", missing.join(", ")),
     };
+    let sol = selected
+        .filter(|_| required && outcome == Outcome::Ready)
+        .and_then(|index| {
+            let r = &f.evidence.reviews[index];
+            Some(policy::SolApproval {
+                main: f.main.as_ref().ok()?.clone(),
+                head: r.head.clone(),
+                reviewer: r.reviewer.clone(),
+                model: r.model.clone(),
+            })
+        });
     Report {
+        sol,
         repo: f.repo.clone(),
         pr: f.pr,
         head,
@@ -2238,6 +2273,33 @@ async fn shared_facts(
 
 mod candidates;
 pub(crate) use candidates::{Candidate, Candidates};
+
+/// The operator logs the merge without receipts. Save the Land decision
+/// when publishing its ask, never when merely displaying a read-only check.
+pub async fn record_ask_review(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    ask: &LandAsk,
+) -> Result<()> {
+    let LandAsk { repo, pr, head, .. } = ask;
+    let mut approval = None;
+    if s.gate_rules(repo).receipt
+        && crate::gate::receipts(bus, s, repo, *pr)
+            .await?
+            .iter()
+            .any(|r| {
+                r.receipt.head == *head
+                    && r.receipt.verdict == Verdict::Clean
+                    && policy::Model::parse(r.receipt.family, &r.receipt.model)
+                        == Some(policy::Model::Sol)
+            })
+    {
+        let report = Box::pin(check(forge, s, bus, repo, *pr, Some(head))).await?;
+        approval = report.sol;
+    }
+    policy::SolApproval::record(bus, repo, *pr, approval).await
+}
 
 /// Read every fact of `repo#pr` at `asked` (else its present head) and of the repository's
 /// other open pull requests, and report. Writes nothing. A failed read of the pull request

@@ -485,3 +485,84 @@ async fn manual_routing_still_records_ready_stamps(coord: Option<Seat>) {
     );
     assert_claude_blocked(&gate(&b).await);
 }
+
+#[tokio::test]
+async fn both_gates_refuse_an_unreadable_contributor_tree() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    let kv = js.get_key_value(hgl_ai_proto::KV_TREES).await.unwrap();
+    kv.put("contributor", "{".into()).await.unwrap();
+    for result in [
+        crate::authors::bound(&b, "alpha", 7, "branch", None).await,
+        crate::authors::authors_or_branch_tasks(&b, "alpha", 7, "branch").await,
+    ] {
+        assert!(
+            matches!(result, Err(crate::Error::Invalid(why)) if why.contains("tree records not read whole"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let main = "c".repeat(40);
+    fx.api.set(|r| {
+        r.main = main.clone();
+        r.pull(7, HEAD);
+        r.change_file(7, "code", "", &"added\n".repeat(41));
+        r.labels.insert(1, "complexity:simple".into());
+        r.issue(980).labels.push(1);
+    });
+    crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    let mut body = crate::testutil::json("receipt.json");
+    body["family"] = "gpt".into();
+    body["model"] = "gpt-6.2-sol".into();
+    let mut n = Note::new(
+        Seat::new("r1").unwrap(),
+        fx.s.controller.clone(),
+        Kind::Receipt,
+        body.to_string(),
+    );
+    n.repo = Some("alpha".into());
+    n.issue = 7;
+    n.head = Some(HEAD.into());
+    n.receipt_identity = Some((
+        hgl_ai_proto::Role::Reviewer,
+        "gpt".into(),
+        "gpt-6.2-sol".into(),
+    ));
+    b.send(&n).await.unwrap();
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+        let f = crate::gate::Facts {
+            pr: crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
+                .await
+                .unwrap(),
+            simple: true,
+            authors: Some(Ok(vec![Family::Gpt])),
+            ..Default::default()
+        };
+        let dispatch = crate::gate::DispatchReview {
+            settings: &fx.s,
+            facts: &f,
+            closes: None,
+        };
+        dispatch.confirm(&forge, &b, "alpha", &main).await.unwrap();
+        fx.api.set(|r| r.issue(980).labels.clear());
+        assert!(dispatch.confirm(&forge, &b, "alpha", &main).await.is_err());
+        fx.api.set(|r| r.issue(980).labels.push(1));
+        body["verdict"] = "findings".into();
+        n.body = body.to_string();
+        b.send(&n).await.unwrap();
+        assert!(dispatch.confirm(&forge, &b, "alpha", &main).await.is_err());
+    })
+    .await;
+}

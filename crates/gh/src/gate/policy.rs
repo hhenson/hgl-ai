@@ -33,7 +33,7 @@ pub(crate) struct Snapshot<'a> {
 }
 
 impl<'a> Snapshot<'a> {
-    pub fn at_head(&self) -> Review {
+    pub fn at_head(&self) -> Review<'a> {
         self.reviews.at(self.head)
     }
 
@@ -160,6 +160,27 @@ impl Model {
     }
 }
 
+/// Choose a re-review path for moved train cars, including older cars
+/// without a bound ledger. The landing decision still requires the ledger.
+pub(crate) async fn review_authors(
+    bus: &hgl_ai_bus::Bus,
+    repo: &str,
+    pr: u64,
+    branch: &str,
+) -> crate::Result<Vec<Family>> {
+    Ok(
+        match crate::authors::authors_or_branch_tasks(bus, repo, pr, branch).await {
+            Ok(bound) => bound.families,
+            Err(crate::Error::Invalid(e)) if e == crate::authors::TASK_UNKNOWN => {
+                let trees = bus.trees_strict().await?;
+                let issue = crate::state::pr_task(&trees, repo, branch, pr);
+                crate::state::author_families(&trees, repo, issue)
+            }
+            Err(e) => return Err(e),
+        },
+    )
+}
+
 pub(crate) fn gpt(authors: &[Family]) -> bool {
     !authors.is_empty() && authors.iter().all(|f| *f == Family::Gpt)
 }
@@ -248,18 +269,52 @@ impl Rule {
     }
 }
 
+/// The selected ROLE-11 evidence, pinned to both inputs to the merge.
+/// A later dispatch replaces the earlier decision, even if Sol no longer suffices.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SolApproval {
+    pub main: String,
+    pub head: String,
+    pub reviewer: String,
+    pub model: String,
+}
+
+impl SolApproval {
+    pub fn key(repo: &str, pr: u64) -> String {
+        format!("review.approved.{repo}.{pr}")
+    }
+
+    pub async fn record(
+        bus: &hgl_ai_bus::Bus,
+        repo: &str,
+        pr: u64,
+        approval: Option<Self>,
+    ) -> crate::Result<()> {
+        let key = Self::key(repo, pr);
+        if approval.is_some() || bus.state_get(&key).await?.is_some() {
+            bus.state_put(
+                &key,
+                &serde_json::to_string(&approval).expect("approval encodes"),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Keep the receipt for item 2 even when item 4 blocks it. The index
 /// identifies the original record, independent of delivery order.
 #[derive(Default, Clone, Copy)]
-pub(crate) struct Review {
+pub(crate) struct Review<'a> {
     rule: Rule,
-    sol: Option<(u64, usize)>,
-    astra: Option<(u64, usize)>,
+    sol: Option<(u64, usize, &'a str)>,
+    sol_finding: Option<u64>,
+    astra: Option<(u64, usize, &'a str)>,
     clean: Option<(u64, usize)>,
     finding: Option<u64>,
 }
 
-impl Review {
+impl Review<'_> {
     pub fn missing(self) -> Option<&'static str> {
         match self.rule {
             Rule::Independent => None,
@@ -268,6 +323,12 @@ impl Review {
             }
             Rule::Sol | Rule::Final => Some("need a clean Sol review at this head"),
         }
+    }
+
+    pub fn sol_only(self) -> Option<usize> {
+        self.clean().filter(|_| {
+            self.rule == Rule::Sol && self.astra.is_none() && self.verdict() == Some(Verdict::Clean)
+        })
     }
 
     pub fn clean(self) -> Option<usize> {
@@ -290,7 +351,7 @@ impl Review {
 #[derive(Default)]
 pub(crate) struct Reviews<'a> {
     rule: Rule,
-    by_head: BTreeMap<&'a str, Review>,
+    by_head: BTreeMap<&'a str, Review<'a>>,
 }
 
 impl<'a> Reviews<'a> {
@@ -308,31 +369,41 @@ impl<'a> Reviews<'a> {
         index: usize,
         verdict: Verdict,
         eligible: bool,
-        model: Option<Model>,
+        (model, reviewer): (Option<Model>, &'a str),
     ) {
         let r = self.by_head.entry(head).or_default();
         let at = Some((seq, index));
         if verdict == Verdict::Findings {
             r.finding = r.finding.max(Some(seq));
+            if model == Some(Model::Sol) {
+                r.sol_finding = r.sol_finding.max(Some(seq));
+            }
         } else if eligible {
             match (self.rule, model) {
                 (Rule::Independent, _) => r.clean = r.clean.max(at),
-                (_, Some(Model::Sol)) => r.sol = r.sol.max(at),
-                (_, Some(Model::Astra)) => r.astra = r.astra.max(at),
+                (_, Some(Model::Sol)) => r.sol = r.sol.max(Some((seq, index, reviewer))),
+                (_, Some(Model::Astra)) => r.astra = r.astra.max(Some((seq, index, reviewer))),
                 (_, None) => {}
             }
         }
     }
 
-    pub fn at(&self, head: &str) -> Review {
+    pub fn at(&self, head: &str) -> Review<'a> {
         let mut r = self.by_head.get(head).copied().unwrap_or_default();
         r.rule = self.rule;
+        r.sol = r
+            .sol
+            .filter(|(seq, ..)| r.sol_finding.is_none_or(|f| f < *seq));
         r.clean = match self.rule {
             Rule::Independent => r.clean,
-            Rule::Sol => r.sol,
+            Rule::Sol => r.sol.map(|(seq, i, _)| (seq, i)),
             Rule::Final => r
                 .astra
-                .filter(|(seq, _)| r.sol.is_some_and(|(sol, _)| sol < *seq)),
+                .filter(|(seq, _, seat)| {
+                    r.sol
+                        .is_some_and(|(sol, _, other)| sol < *seq && other != *seat)
+                })
+                .map(|(seq, i, _)| (seq, i)),
         };
         r
     }

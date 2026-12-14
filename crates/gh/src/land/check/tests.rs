@@ -99,10 +99,16 @@ fn pass(case: &Case) -> VerdictState {
 
 fn facts(r: &Recorded, case: &Case) -> Facts {
     let controller = Seat::new(&r.controller).unwrap();
-    let notes = case
-        .notes
-        .iter()
-        .map(|n| StreamNote::new(n.seq, n.note.clone()));
+    let notes = case.notes.iter().map(|n| {
+        let mut note = n.note.clone();
+        // The historical fixture predates bridge-stamped receipt identities.
+        if let Some((role_name, family)) = case.seats.get(note.sender.as_str())
+            && let Some(r) = crate::state::parse_receipt(&note.body)
+        {
+            note.receipt_identity = Some((role(role_name), family.clone(), r.model));
+        }
+        StreamNote::new(n.seq, note)
+    });
     let evidence = evidence(notes, &r.owner, &controller, &seats(case))
         .remove(&(repo_key(&case.repo), case.pr))
         .unwrap_or_default();
@@ -257,7 +263,11 @@ fn a_gpt_waiver_is_reported_only_when_item_two_is_missing_and_never_counts() {
     f.evidence.reviews[0].head.clone_from(&c.head);
     assert_eq!(line(&alone(&f), 2), line(&baseline, 2));
     f.evidence.reviews[0].clean = false;
-    assert_eq!(line(&alone(&f), 2), line(&baseline, 2));
+    // A later Sol finding also invalidates the Sol stage.
+    assert_eq!(
+        line(&alone(&f), 2).record,
+        "need a clean Sol review at this head"
+    );
 }
 
 #[test]
@@ -341,7 +351,6 @@ fn each_removed_prerequisite_is_named() {
         let mut f = base.clone();
         let head = f.head().unwrap().to_owned();
         f.evidence.reviews.push(Review {
-            at: None,
             seq: u64::MAX,
             reviewer: "r99".into(),
             family: Family::Gpt,
@@ -601,7 +610,6 @@ fn two_ready_in_one_repository() {
     // Another one with findings is not ready, so this one is alone.
     let head = b.head().unwrap().to_owned();
     b.evidence.reviews.push(Review {
-        at: None,
         seq: u64::MAX,
         reviewer: "r5".into(),
         family: Family::Gpt,
@@ -844,7 +852,6 @@ fn findings_are_judged_by_their_order() {
         .max()
         .unwrap();
     f.evidence.reviews.push(Review {
-        at: None,
         seq: clean - 1,
         reviewer: "r5".into(),
         family: Family::Gpt,
@@ -1347,7 +1354,6 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
     assert!(counts(&f));
     let mut f = base.clone();
     f.evidence.reviews.push(Review {
-        at: None,
         seq: u64::MAX,
         reviewer: "reviewer".into(),
         family: Family::Gpt,
@@ -1411,7 +1417,6 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
         // while land check still carries the eligible parent receipt.
         let mut ineligible_delta = f.clone();
         ineligible_delta.evidence.reviews.push(Review {
-            at: None,
             seq: u64::MAX,
             reviewer: parent_review.reviewer.clone(),
             family: parent_review.family,
@@ -1431,7 +1436,6 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
         // An ineligible clean receipt from an author family at H also counts.
         let mut ineligible_family = f.clone();
         ineligible_family.evidence.reviews.push(Review {
-            at: None,
             seq: u64::MAX,
             reviewer: "author-seat".into(),
             family: *f.authors.as_ref().unwrap().first().unwrap(),
@@ -1467,7 +1471,6 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
         // An eligible clean receipt at H frees the slot.
         let mut eligible = f.clone();
         eligible.evidence.reviews.push(Review {
-            at: None,
             seq: u64::MAX,
             reviewer: parent_review.reviewer,
             family: parent_review.family,
@@ -1961,10 +1964,42 @@ fn gpt_land_check_needs_sol_then_astra_unless_simple() {
     let report = refused(&f, 2, Status::Missing, "Sol alone");
     assert!(line(&report, 2).record.contains("Astra final"));
     f.simple = true;
-    assert_eq!(alone(&f).outcome, Outcome::Ready);
+    let report = alone(&f);
+    assert_eq!(report.outcome, Outcome::Ready);
+    assert_eq!(report.sol.unwrap().head, f.head().unwrap());
+    for r in &mut f.evidence.reviews {
+        r.review_base = Some(OTHER.into());
+    }
+    assert!(
+        alone(&f).sol.is_none(),
+        "off-main deltas do not enter a wide review"
+    );
     f.evidence.reviews = reviews;
+    assert!(alone(&f).sol.is_none(), "Astra already reviewed this head");
     f.evidence.reviews.retain(|r| !r.model.ends_with("-sol"));
     refused(&f, 2, Status::Missing, "no Sol");
     f.simple = false;
     refused(&f, 2, Status::Missing, "no pre-review");
+}
+
+#[test]
+fn an_absent_reviewer_needs_a_matching_send_time_identity() {
+    let mut note = Note::new(
+        Seat::new("r5").unwrap(),
+        Seat::new("controller").unwrap(),
+        hgl_ai_proto::Kind::Receipt,
+        "",
+    );
+    let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+    r.reviewer = note.sender.clone();
+    r.family = Family::Gpt;
+    r.model = "gpt-6.3-astra".into();
+    let seats = Seats::default();
+    assert!(!seats.accepts_review(&note, &r));
+    note.receipt_identity = Some((Role::Implementor, "gpt".into(), r.model.clone()));
+    assert!(!seats.accepts_review(&note, &r));
+    note.receipt_identity = Some((Role::Reviewer, "gpt".into(), r.model.clone()));
+    assert!(seats.accepts_review(&note, &r));
+    r.model = "gpt-6.2-sol".into();
+    assert!(!seats.accepts_review(&note, &r));
 }

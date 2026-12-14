@@ -8600,3 +8600,46 @@ async fn offline_reviewer_author_merged_car_across_compatible_advance_hands_off_
         lock.release().await;
     }
 }
+
+#[tokio::test]
+async fn moved_gpt_car_requests_full_sol_even_with_a_legacy_clean() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let head = "b".repeat(40);
+    fx.api.set(|r| {
+        r.pull(7, &head);
+    });
+    reviewed(&b, true, hgl_ai_proto::Family::Gpt).await;
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    let mut car = test_car(7, &head);
+    car.own = HEAD.to_string();
+    car.merge = Some(train::MergeKind::Author);
+    snapshot.train.cars.push(car);
+    fx.run(train::request_review(
+        &fx.gh,
+        &fx.s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snapshot,
+        0,
+    ))
+    .await
+    .unwrap();
+    let notes = b
+        .read_page(std::slice::from_ref(&fx.s.controller), 1, 100)
+        .await
+        .unwrap()
+        .0;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.note.head.as_deref() == Some(&head)
+                && n.note.body.contains("Full Sol review"))
+    );
+    lock.release().await;
+}

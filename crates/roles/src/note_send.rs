@@ -50,8 +50,8 @@ pub struct TurnContext {
     pub controller: Seat,
     /// Configured coordinator seat for routed `ready` and `receipt` handoffs.
     pub coord: Option<Seat>,
-    /// Whether the turn's seat is triage (high-priority assignments).
-    pub triage: bool,
+    /// The configured role, for priority checks and receipt identity.
+    pub role: hgl_ai_proto::Role,
     pub land_check: Option<std::sync::Arc<dyn LandCheck>>,
     /// Set once the turn publishes a note that [`hands_on`] its task (hgl-ai#1864).
     pub handed_on: AtomicBool,
@@ -99,6 +99,9 @@ impl TurnContext {
             draft.kind,
             draft.body.clone(),
         );
+        if draft.kind == Kind::Receipt {
+            note.receipt_identity = Some((self.role, self.family.clone(), self.model.clone()));
+        }
         note.priority = draft.priority;
         note.class = draft.class;
         note.branch = draft.branch.clone();
@@ -154,7 +157,11 @@ impl TurnContext {
         }
         if note.priority == NotePriority::High
             && (note.sender == note.recipient
-                || !note.may_prioritize(&self.controller, self.triage, &note.recipient))
+                || !note.may_prioritize(
+                    &self.controller,
+                    self.role == hgl_ai_proto::Role::Triage,
+                    &note.recipient,
+                ))
         {
             return Err(refusal(
                 "high priority is reserved for the controller and triage assignments, never self-sent",
@@ -593,7 +600,7 @@ mod tests {
             runtime: "codex".into(),
             controller: seat("controller"),
             coord: None,
-            triage: false,
+            role: hgl_ai_proto::Role::Reviewer,
             land_check: None,
             handed_on: AtomicBool::default(),
             ready_sent: Mutex::default(),
@@ -724,7 +731,7 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             coord: None,
-            triage: false,
+            role: hgl_ai_proto::Role::Reviewer,
             land_check: None,
             handed_on: AtomicBool::default(),
             ready_sent: Mutex::default(),
@@ -773,7 +780,7 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             coord: None,
-            triage: false,
+            role: hgl_ai_proto::Role::Reviewer,
             land_check: None,
             handed_on: AtomicBool::default(),
             ready_sent: Mutex::default(),
@@ -816,7 +823,7 @@ mod tests {
             runtime: "codex".into(),
             controller: seat("controller"),
             coord: None,
-            triage: false,
+            role: hgl_ai_proto::Role::Reviewer,
             land_check: Some(std::sync::Arc::new(Stale)),
             handed_on: AtomicBool::default(),
             ready_sent: Mutex::default(),
@@ -858,7 +865,7 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             coord: None,
-            triage: false,
+            role: hgl_ai_proto::Role::Reviewer,
             land_check: None,
             handed_on: AtomicBool::default(),
             ready_sent: Mutex::default(),
@@ -899,7 +906,7 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             coord: None,
-            triage: false,
+            role: hgl_ai_proto::Role::Reviewer,
             land_check: None,
             handed_on: AtomicBool::default(),
             ready_sent: Mutex::default(),
@@ -979,7 +986,7 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             coord: None,
-            triage: false,
+            role: hgl_ai_proto::Role::Reviewer,
             land_check: None,
             handed_on: AtomicBool::default(),
             ready_sent: Mutex::default(),
@@ -1032,7 +1039,7 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             coord: None,
-            triage: false,
+            role: hgl_ai_proto::Role::Reviewer,
             land_check: None,
             handed_on: AtomicBool::default(),
             ready_sent: Mutex::default(),
@@ -1060,6 +1067,10 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(
+            sent.note.receipt_identity,
+            Some((ctx.role, ctx.family.clone(), ctx.model.clone()))
+        );
         assert_eq!(sent.note.issue, 2);
         assert_eq!(sent.note.head, Some("e".repeat(40)));
         assert_eq!(sent.main, Some("b".repeat(40)));
@@ -1149,7 +1160,7 @@ mod tests {
             runtime: "claude".into(),
             controller: seat("controller"),
             coord: None,
-            triage: false,
+            role: hgl_ai_proto::Role::Reviewer,
             land_check: None,
             handed_on: AtomicBool::default(),
             ready_sent: Mutex::default(),

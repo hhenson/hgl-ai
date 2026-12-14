@@ -192,6 +192,12 @@ pub(crate) struct Authorship {
     pub tasks: BTreeSet<u64>,
 }
 
+async fn author_trees(bus: &Bus) -> Result<Vec<TreeRecord>> {
+    bus.trees_strict()
+        .await
+        .map_err(|e| invalid(format!("tree records not read whole: {e}")))
+}
+
 pub(crate) async fn bound(
     bus: &Bus,
     repo: &str,
@@ -203,7 +209,7 @@ pub(crate) async fn bound(
     if ledger.tasks.is_empty() {
         return Err(invalid(TASK_UNKNOWN));
     }
-    let trees = bus.trees().await?;
+    let trees = author_trees(bus).await?;
     from_ledger(bus, repo, branch, closes, ledger, &trees).await
 }
 
@@ -257,10 +263,7 @@ pub(crate) async fn authors_or_branch_tasks(
     branch: &str,
 ) -> Result<Authorship> {
     let ledger = read(bus, repo, pr).await?;
-    let trees = bus
-        .trees_strict()
-        .await
-        .map_err(|e| invalid(format!("tree records not read whole: {e}")))?;
+    let trees = author_trees(bus).await?;
     if !ledger.tasks.is_empty() {
         return from_ledger(bus, repo, branch, None, ledger, &trees).await;
     }

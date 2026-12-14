@@ -788,6 +788,46 @@ impl Facts<'_> {
         let empty = PullHistory::default();
         let past = self.history.pulls.get(&key).unwrap_or(&empty);
 
+        let pick_for_tier = async |requirement: Option<class::Requirement>,
+                                   stage: Option<Model>|
+               -> Result<Action> {
+            let seats = if pool.has_tiers() {
+                match crate::tier::for_routing(gh, self.settings, pull.pr, pull.issue).await {
+                    Ok(Some(tier)) if tier.risk_high => {
+                        return Ok(self.handoff(past.handoff(pr, head, ReadyReason::RiskHigh)));
+                    }
+                    Ok(Some(tier)) => pool.seats_for(
+                        requirement.map_or(tier.tier, |class| class.review_tier(tier.tier)),
+                    ),
+                    Err(Error::RateLimited(_)) => {
+                        return Err(Error::RateLimited("reading the review pool tier".into()));
+                    }
+                    _ => return Ok(self.forward()),
+                }
+            } else {
+                &pool.seats
+            };
+            let Some(model) = stage else {
+                return Ok(self.pick_reviewer(pull, seats, &authors, past, requirement));
+            };
+            let seats: Vec<_> = seats
+                .iter()
+                .filter(|seat| model.serves(&self.hosts, seat))
+                .cloned()
+                .collect();
+            // Same-family eligibility is confined to the requested stage. The
+            // usual role, implementor, capability, sleep and load checks still apply.
+            let mut action = self.pick_reviewer(pull, &seats, &[], past, requirement);
+            if let Action::Review { first, .. } = &mut action {
+                if model == Model::Astra {
+                    *first = None;
+                } else if let Some(first) = first {
+                    first.authors = vec![Family::Gpt];
+                }
+            }
+            Ok(action)
+        };
+
         Ok(match n.kind {
             // A reviewer seat closing a review it was asked for (hgl-ai#695): the receipt
             // is the verdict, so this is neither an author's Ready nor an escalation.
@@ -819,18 +859,8 @@ impl Facts<'_> {
                         Err(_) => return Ok(self.forward()),
                     }
                 };
-                if policy::gpt(&authors) {
-                    if past
-                        .reviews
-                        .keys()
-                        .any(|(sha, seat)| sha == head && Model::Sol.serves(&self.hosts, seat))
-                    {
-                        return Ok(Action::AlreadyRouted);
-                    }
-                    return Ok(self.pick_model(pull, pool, past, requirement, Model::Sol));
-                }
                 let mut blocking_threads = Vec::new();
-                if !pull.pr.risk_high {
+                if !pull.pr.risk_high && !policy::gpt(&authors) {
                     if past.merge_reviews.contains(head) {
                         return Ok(Action::AlreadyRouted);
                     }
@@ -919,29 +949,14 @@ impl Facts<'_> {
                 if let Some(handoff) = Self::escalation(pull, past) {
                     return Ok(self.handoff(handoff));
                 }
-                if past.reviews.keys().any(|(sha, _)| sha == head) {
+                let gpt = policy::gpt(&authors);
+                if past.reviews.keys().any(|(sha, seat)| {
+                    sha == head && (!gpt || Model::Sol.serves(&self.hosts, seat))
+                }) {
                     return Ok(Action::AlreadyRouted);
                 }
-                let seats = if pool.has_tiers() {
-                    match crate::tier::for_routing(gh, self.settings, pull.pr, pull.issue).await {
-                        Ok(Some(tier)) if tier.risk_high => {
-                            return Ok(self.handoff(past.handoff(pr, head, ReadyReason::RiskHigh)));
-                        }
-                        Ok(Some(tier)) => pool.seats_for(
-                            requirement.map_or(tier.tier, |class| class.review_tier(tier.tier)),
-                        ),
-                        Err(Error::RateLimited(_)) => {
-                            return Err(Error::RateLimited("reading the review pool tier".into()));
-                        }
-                        _ => return Ok(self.forward()),
-                    }
-                } else {
-                    &pool.seats
-                };
-                attach_blocking_threads(
-                    self.pick_reviewer(pull, seats, &authors, past, requirement),
-                    blocking_threads,
-                )
+                let action = pick_for_tier(requirement, gpt.then_some(Model::Sol)).await?;
+                attach_blocking_threads(action, blocking_threads)
             }
             Kind::Receipt => {
                 let Some(receipt) = state::routed_receipt(&self.settings.owner, n) else {
@@ -964,7 +979,7 @@ impl Facts<'_> {
                         let Some(model) =
                             Model::parse(receipt.family, &receipt.model).filter(|_| {
                                 crate::gate::land_check::Seats::from_hosts(&self.hosts)
-                                    .accepts_review(&receipt)
+                                    .accepts_review(n, &receipt)
                             })
                         else {
                             return Ok(self.forward());
@@ -1002,7 +1017,10 @@ impl Facts<'_> {
                                 .filter(|issue| !issue.is_pull_request)
                                 .and_then(|issue| class::Requirement::parse(&issue.labels))
                         };
-                        match self.pick_model(pull, pool, past, requirement, Model::Astra) {
+                        if Self::escalation(pull, past).is_some() {
+                            return Ok(self.forward());
+                        }
+                        match pick_for_tier(requirement, Some(Model::Astra)).await? {
                             review @ Action::Review { .. } => review,
                             _ => self.forward(),
                         }
@@ -1169,32 +1187,6 @@ impl Facts<'_> {
             seat,
             authors,
         )
-    }
-
-    fn pick_model(
-        &self,
-        pull: &Pull<'_>,
-        pool: &hgl_ai_config::ReviewPool,
-        past: &PullHistory,
-        requirement: Option<class::Requirement>,
-        model: Model,
-    ) -> Action {
-        let seats: Vec<_> = pool
-            .all_seats()
-            .filter(|seat| model.serves(&self.hosts, seat))
-            .cloned()
-            .collect();
-        // Same-family eligibility is confined to the requested stage. The
-        // usual role, implementor, capability, sleep and load checks still apply.
-        let mut action = self.pick_reviewer(pull, &seats, &[], past, requirement);
-        if let Action::Review { first, .. } = &mut action {
-            if model == Model::Astra {
-                *first = None;
-            } else if let Some(first) = first {
-                first.authors = vec![Family::Gpt];
-            }
-        }
-        action
     }
 
     fn pick_reviewer(
@@ -2010,7 +2002,7 @@ async fn run<G: Gh>(
             match notes.first().filter(|item| item.seq == seq) {
                 Some(item) => {
                     if matches!(pending.action, Action::MergeReview { .. })
-                        && let Some(pr) = screen_review(bus, &pending.action).await?
+                        && let Some(pr) = screen_review(bus, &item.note, &pending.action).await?
                     {
                         c.waiting.insert(seq, pr);
                         c.finish(seq, None);
@@ -2023,7 +2015,7 @@ async fn run<G: Gh>(
                     ) {
                         let facts = Facts::load(bus, settings, infos).await?;
                         let action = facts.plan(gh, &item.note).await?;
-                        if let Some(pr) = screen_review(bus, &action).await? {
+                        if let Some(pr) = screen_review(bus, &item.note, &action).await? {
                             c.waiting.insert(seq, pr);
                             c.finish(seq, None);
                             c.save(bus, lease, &mut revision).await?;
@@ -2174,7 +2166,7 @@ impl<'r, G: Gh> Route<'r, G> {
         join: bool,
     ) -> Result<()> {
         let (bus, lease) = (self.bus, self.lease);
-        if let Some(pr) = screen_review(bus, &action).await? {
+        if let Some(pr) = screen_review(bus, &item.note, &action).await? {
             c.waiting.insert(item.seq, pr);
             c.finish(item.seq, None);
             return c.save(bus, lease, revision).await;
@@ -2595,7 +2587,12 @@ fn check_incoming_receipt(settings: &Settings, item: &StreamNote) -> Result<()> 
 }
 
 /// Park a routed Ready when a pre-check rule list is installed.
-async fn screen_review(bus: &Bus, action: &Action) -> Result<Option<u64>> {
+async fn screen_review(bus: &Bus, source: &Note, action: &Action) -> Result<Option<u64>> {
+    // A final is triggered by a reviewer receipt. Only the original Ready
+    // can be screened against its implementor's standing Ready comment.
+    if source.kind != Kind::Ready {
+        return Ok(None);
+    }
     let pr = match action {
         Action::Review { pr, .. } | Action::MergeReview { pr, .. } => *pr,
         _ => return Ok(None),
@@ -4698,6 +4695,34 @@ mod tests {
         assert!(forwarded.body.contains("HGL_NOTES sequence 42"));
         assert_eq!(forwarded.sender, item.note.sender);
         assert_eq!(forwarded.head, item.note.head);
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn only_ready_waits_for_implementor_screening() {
+        let Some(h) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&h).await;
+        bus.precheck_rules_set(r#"{"reason":"test","rules":[]}"#, 0)
+            .await
+            .unwrap();
+        let action = Action::Review {
+            pr: 7,
+            to: Seat::new("r5").unwrap(),
+            stamp: None,
+            url: String::new(),
+            retargets: None,
+            first: None,
+            blocking_threads: Vec::new(),
+        };
+        let mut source = ready(7, &"a".repeat(40));
+        assert_eq!(
+            screen_review(&bus, &source, &action).await.unwrap(),
+            Some(7)
+        );
+        source.kind = Kind::Receipt;
+        assert_eq!(screen_review(&bus, &source, &action).await.unwrap(), None);
     }
 
     #[tokio::test]

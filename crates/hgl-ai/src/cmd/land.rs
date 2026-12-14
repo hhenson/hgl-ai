@@ -210,6 +210,14 @@ pub(super) async fn check_note(
     {
         tracing::info!("{}", report.text());
     }
+    Box::pin(land_check::record_ask_review(
+        &forge,
+        &settings,
+        bus,
+        &parsed.ask,
+    ))
+    .await
+    .map_err(super::gh::lift)?;
     Ok(())
 }
 
