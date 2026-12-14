@@ -1908,6 +1908,92 @@ async fn queued_health_retry_sees_a_rollback_after_reading_running() {
 }
 
 #[tokio::test]
+async fn queued_health_keeps_an_incident_if_a_claim_rolls_back_during_another_confirmation() {
+    use crate::coord::fleet_health::{BusHub, check_now};
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildStatus, run_key};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let lane = idle_holder(&r, &[]).await;
+    unrecorded_iteration(&r, &lane).await;
+    unrecorded_iteration(&r, &lane).await;
+    let source = request::load(&r.b, lane).await.unwrap();
+    let [a, b] = source.queued.as_slice() else {
+        panic!("expected two jobs")
+    };
+    store::run_put(&r.b, &a.run).await.unwrap();
+    store::run_put(&r.b, &b.run).await.unwrap();
+    let now = a.offered_at.unwrap() + 960;
+    let reader = bus(&r.h).await;
+    let s = settings();
+    let mut fleet = hgl_ai_config::Fleet::default();
+    fleet
+        .bridge_hosts
+        .insert("fixture".into(), Default::default());
+    let hub = BusHub {
+        bus: &reader,
+        settings: &s,
+        fleet: &fleet,
+        turn_timeout: Duration::from_secs(3600),
+    };
+    let pages = async || {
+        r.b.read_page(std::slice::from_ref(&s.controller), 1, 50)
+            .await
+            .unwrap()
+            .0
+            .iter()
+            .filter(|n| n.note.body.contains(&a.job.id))
+            .count()
+    };
+    check_now(&hub, now).await.unwrap();
+    assert_eq!(pages().await, 1);
+
+    // Both queued summaries have been read when B's ownership is checked.
+    // Claim both so the retry confirms them in build ID order, A then B.
+    let key = run_key(&b.job.id);
+    let first = reader.pause_write_fixture(&format!("after-read:{key}"), 1);
+    let claim = async |q: &request::Queued| {
+        let mut running = q.run.clone();
+        running.status = BuildStatus::Running;
+        let rev = r.b.build_revision(&run_key(&running.id)).await.unwrap();
+        store::claim_running(&r.b, &running, rev, q.seq)
+            .await
+            .unwrap()
+    };
+    let (result, ()) = tokio::join!(check_now(&hub, now + 1), async {
+        first.wait().await;
+        let claimed = claim(a).await;
+        claim(b).await;
+        // Skip B's retry read. A has been confirmed by B's next read.
+        let second = reader.pause_write_fixture(&format!("before-read:{key}"), 1);
+        first.wait().await;
+        second.wait().await;
+        store::rollback_claim(&r.b, &a.run, claimed).await.unwrap();
+        second.wait().await;
+    });
+    result.unwrap();
+    check_now(&hub, now + 2).await.unwrap();
+    assert_eq!(
+        pages().await,
+        1,
+        "A never started, so its wait is continuous"
+    );
+    store::cancel_queued(&r.b, &a.job.id).await.unwrap();
+    check_now(&hub, now + 3).await.unwrap();
+    let ledger = reader
+        .state_get(crate::coord::fleet_health::KEY_FLEET_HEALTH)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !ledger.value.contains(&a.job.id),
+        "cancellation clears the incident"
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
 async fn queued_health_finds_a_first_record_move_after_source_ack() {
     use crate::power::reoffer;
     use hgl_ai_build::{fleet_health, request, store};
