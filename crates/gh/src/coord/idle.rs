@@ -4,8 +4,8 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::{
-    DISPATCH_IDLE_STATE_KEY, HostRecord, Kind, Note, Role, Seat, TreeRecord, dispatch_hold,
-    parse_stamp, utc_stamp,
+    DISPATCH_IDLE_STATE_KEY, HostRecord, Kind, Note, Role, STREAM_NOTES, Seat, TreeRecord,
+    dispatch_hold, parse_stamp, utc_stamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -27,8 +27,9 @@ struct Snapshot {
 struct Idle {
     since: String,
     owner_alerted: bool,
-    #[serde(default, rename = "controller_alerted", skip_serializing)]
-    legacy_controller_alerted: bool,
+    // Retained for coordinators that still read per-seat controller delivery.
+    #[serde(default)]
+    controller_alerted: bool,
 }
 
 impl Idle {
@@ -43,6 +44,20 @@ struct ControllerAlert {
     // Revision preceding this batch's reservation. Retries retain its identity.
     generation: u64,
     sent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<PublishPosition>,
+}
+
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
+struct PublishPosition {
+    stream_created: String,
+    after: u64,
+}
+
+impl ControllerAlert {
+    fn id(&self) -> String {
+        format!("dispatch-idle/controller/{}", self.generation)
+    }
 }
 
 impl Snapshot {
@@ -95,7 +110,7 @@ impl Snapshot {
             self.seats.entry(seat.clone()).or_insert_with(|| Idle {
                 since: self.checked_at.clone(),
                 owner_alerted: false,
-                legacy_controller_alerted: false,
+                controller_alerted: false,
             });
         }
     }
@@ -105,7 +120,7 @@ impl Snapshot {
             let seats: BTreeSet<_> = self
                 .seats
                 .iter()
-                .filter(|(_, idle)| idle.legacy_controller_alerted)
+                .filter(|(_, idle)| idle.controller_alerted)
                 .map(|(seat, _)| seat.clone())
                 .collect();
             if !seats.is_empty() {
@@ -113,6 +128,7 @@ impl Snapshot {
                     seats,
                     generation: revision,
                     sent: true,
+                    position: None,
                 });
             }
         }
@@ -136,7 +152,86 @@ impl Snapshot {
             seats,
             generation: revision,
             sent: false,
+            position: None,
         });
+    }
+
+    async fn reconcile_controller(&mut self, bus: &Bus, recipient: &Seat) -> Result<()> {
+        let Some(alert) = self.controller.as_mut() else {
+            return Ok(());
+        };
+        let Some(position) = &alert.position else {
+            return Ok(());
+        };
+        // Close the old broker position before saving any superseding observation.
+        // A delayed publisher can no longer send there once the position is closed.
+        match bus
+            .close_note_position(
+                Some(&position.stream_created),
+                position.after,
+                recipient,
+                &alert.id(),
+            )
+            .await?
+        {
+            Some(true) => self.controller_sent(),
+            Some(false) => alert.position = None,
+            // The history is inconclusive. Keep the position until the set changes.
+            None => {}
+        }
+        Ok(())
+    }
+
+    fn controller_sent(&mut self) {
+        let alert = self.controller.as_mut().expect("reserved controller alert");
+        alert.sent = true;
+        alert.position = None;
+        for seat in &alert.seats {
+            if let Some(idle) = self.seats.get_mut(seat) {
+                idle.controller_alerted = true;
+            }
+        }
+    }
+
+    async fn send_controller(
+        &mut self,
+        bus: &Bus,
+        settings: &Settings,
+        listed: &str,
+        revision: u64,
+    ) -> Result<u64> {
+        let Some(alert) = self
+            .controller
+            .as_mut()
+            .filter(|alert| !alert.sent && alert.position.is_none())
+        else {
+            return Ok(revision);
+        };
+        let seats = alert
+            .seats
+            .iter()
+            .map(Seat::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = format!(
+            "[coord] Dispatch idle: {seats} idle for at least 30 minutes. Open unassigned issues: {listed}."
+        );
+        let note = Note::new(
+            settings.coord_seat.clone(),
+            settings.controller.clone(),
+            Kind::Note,
+            body,
+        );
+        let id = alert.id();
+        let position = bus.reserve_note_position().await?;
+        alert.position = Some(PublishPosition {
+            stream_created: position.stream_created.clone(),
+            after: position.after,
+        });
+        let revision = self.save(bus, revision).await?;
+        bus.send_with_id_after(&note, &id, &position).await?;
+        self.controller_sent();
+        self.save(bus, revision).await
     }
 
     async fn save(&self, bus: &Bus, revision: u64) -> Result<u64> {
@@ -156,7 +251,11 @@ pub(super) async fn round(
     alerts_allowed: bool,
 ) -> Result<()> {
     match check(bus, settings, now, interval, alerts_allowed).await {
-        Err(Error::Bus(BusError::Conflict { key, .. })) if key == DISPATCH_IDLE_STATE_KEY => Ok(()),
+        Err(Error::Bus(BusError::Conflict { key, .. }))
+            if key == DISPATCH_IDLE_STATE_KEY || key == STREAM_NOTES =>
+        {
+            Ok(())
+        }
         result => result,
     }
 }
@@ -177,10 +276,27 @@ async fn check(
     if parse_stamp(&snapshot.checked_at).is_some_and(|previous| previous > now) {
         return Ok(());
     }
+    snapshot.restore_controller(previous_revision);
+    snapshot
+        .reconcile_controller(bus, &settings.controller)
+        .await?;
     let (hosts, trees, holds) =
-        tokio::try_join!(bus.hosts(), bus.trees(), bus.state_get(dispatch_hold::KEY))?;
-    let holds = dispatch_hold::Holds::parse(holds.as_ref().map(|entry| entry.value.as_str()))
-        .map_err(invalid)?;
+        tokio::join!(bus.hosts(), bus.trees(), bus.state_get(dispatch_hold::KEY));
+    let holds = holds.map_err(Error::from).and_then(|entry| {
+        dispatch_hold::Holds::parse(entry.as_ref().map(|entry| entry.value.as_str()))
+            .map_err(invalid)
+    });
+    let holds = match holds {
+        Ok(holds) => holds,
+        Err(error) => {
+            snapshot.checked_at = utc_stamp(now);
+            snapshot.seats.clear();
+            snapshot.controller = None;
+            snapshot.save(bus, previous_revision).await?;
+            return Err(error);
+        }
+    };
+    let (hosts, trees) = (hosts?, trees?);
     let mut excluded = settings.implementor_pool.exclude.clone();
     for host in &hosts {
         excluded.extend(
@@ -194,11 +310,9 @@ async fn check(
                 .map(|seat| seat.seat.clone()),
         );
     }
-    snapshot.restore_controller(previous_revision);
     snapshot.observe(now, interval.saturating_mul(2), &hosts, &trees, &excluded);
     snapshot.observe_controller(now, previous_revision);
-    // Persist the observation and reservation before publishing, so retries use
-    // the same message ID for the batch and the same start times for owner reports.
+    // Persist idle start times and the controller batch before considering delivery.
     let mut revision = snapshot.save(bus, previous_revision).await?;
     if !alerts_allowed
         || bus
@@ -236,35 +350,9 @@ async fn check(
     if issues.len() > 10 {
         listed.push_str(&format!(" and {} more", issues.len() - 10));
     }
-    if let Some(alert) = snapshot.controller.as_mut().filter(|alert| !alert.sent) {
-        let seats = alert
-            .seats
-            .iter()
-            .map(Seat::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let body = format!(
-            "[coord] Dispatch idle: {seats} idle for at least 30 minutes. Open unassigned issues: {listed}."
-        );
-        let note = Note::new(
-            settings.coord_seat.clone(),
-            settings.controller.clone(),
-            Kind::Note,
-            body,
-        );
-        let id = format!("dispatch-idle/controller/{}", alert.generation);
-        // A retry may fall outside JetStream's message ID deduplication window.
-        if alert.generation == previous_revision
-            || bus
-                .retained_note_on(&note.subject(), 1, &id)
-                .await?
-                .is_none()
-        {
-            bus.send_with_id(&note, &id).await?;
-        }
-        alert.sent = true;
-        revision = snapshot.save(bus, revision).await?;
-    }
+    revision = snapshot
+        .send_controller(bus, settings, &listed, revision)
+        .await?;
     // Save each completed owner report so a later delivery failure leaves progress intact.
     let seats: Vec<_> = snapshot.seats.keys().cloned().collect();
     for seat in seats {
@@ -432,33 +520,106 @@ mod tests {
         let now = parse_stamp("20260401T083000Z").unwrap();
         let mut snapshot: Snapshot = serde_json::from_str(
             r#"{"checked_at":"20260401T082500Z","seats":{
-                "w1":{"since":"20260401T080000Z","controller_alerted":true,"owner_alerted":false}
+                "w1":{"since":"20260401T080000Z","controller_alerted":true,"owner_alerted":false},
+                "w2":{"since":"20260401T082500Z","controller_alerted":false,"owner_alerted":false}
             }}"#,
         )
         .unwrap();
         snapshot.restore_controller(1);
         snapshot.observe_controller(now, 2);
+        let wire = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(wire["seats"]["w2"]["controller_alerted"], false);
         let alert = snapshot.controller.unwrap();
         assert!(alert.sent);
         assert_eq!(alert.seats, BTreeSet::from([Seat::new("w1").unwrap()]));
     }
 
     #[cfg(feature = "integration-tests")]
-    mod live_tests {
+    mod integration {
         use super::*;
         use crate::live_tests::{bus, hub};
         use crate::testutil::settings;
-        use hgl_ai_proto::{STREAM_NOTES, SeatHeld};
+        use hgl_ai_proto::SeatHeld;
+
+        struct Script {
+            bus: Bus,
+            settings: Settings,
+            start: DateTime<Utc>,
+        }
+
+        impl Script {
+            fn new(bus: Bus) -> Self {
+                let mut settings = settings();
+                settings.repos = vec!["alpha".into()];
+                Self {
+                    bus,
+                    settings,
+                    start: parse_stamp("20260401T080000Z").unwrap(),
+                }
+            }
+
+            async fn scan(&self, minute: i64) -> Result<()> {
+                let now = self.start + TimeDelta::minutes(minute);
+                let backlog = format!("# read {}\n# unassigned alpha 12\n", utc_stamp(now));
+                self.bus.state_put(state::KEY_BACKLOG, &backlog).await?;
+                round(
+                    &self.bus,
+                    &self.settings,
+                    now,
+                    Duration::from_secs(300),
+                    true,
+                )
+                .await
+            }
+
+            async fn qualify(&self) {
+                self.bus.host_put(&host(self.start)).await.unwrap();
+                for minute in [0, 5, 10, 15, 20, 25] {
+                    self.scan(minute).await.unwrap();
+                }
+            }
+
+            async fn notes(&self) -> Vec<String> {
+                self.bus
+                    .history(
+                        STREAM_NOTES,
+                        &self.settings.controller.subject(),
+                        DateTime::UNIX_EPOCH,
+                        10,
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|msg| serde_json::from_slice::<Note>(&msg.payload).unwrap().body)
+                    .collect()
+            }
+
+            fn hold(&self, host: Option<&str>, seats: &[&str]) -> dispatch_hold::Hold {
+                dispatch_hold::Hold {
+                    id: 0,
+                    host: host.map(String::from),
+                    seats: seats.iter().map(|name| Seat::new(*name).unwrap()).collect(),
+                    reason: "maintenance".into(),
+                    by: self.settings.controller.to_string(),
+                    at: utc_stamp(self.start),
+                }
+            }
+
+            async fn save_holds(&self, holds: &dispatch_hold::Holds) {
+                self.bus
+                    .state_put(dispatch_hold::KEY, &serde_json::to_string(holds).unwrap())
+                    .await
+                    .unwrap();
+            }
+        }
 
         #[tokio::test]
         async fn batches_eligible_dispatch_idle_seats_on_set_changes() {
             let Some(hub) = hub() else { return };
-            let bus = bus(&hub).await;
-            let mut settings = settings();
-            settings.repos = vec!["alpha".into()];
-            settings.implementor_pool.exclude = vec![Seat::new("w7").unwrap()];
-            let start = parse_stamp("20260401T080000Z").unwrap();
-            let mut awake = host(start);
+            let mut script = Script::new(bus(&hub).await);
+            script.settings.implementor_pool.exclude = vec![Seat::new("w7").unwrap()];
+            let bus = &script.bus;
+            let mut awake = host(script.start);
             for name in ["w3", "w4", "w7"] {
                 awake.seats.push(seat(name, Role::Implementor));
             }
@@ -470,78 +631,43 @@ mod tests {
             });
             awake.seats.push(bridge_held);
             bus.host_put(&awake).await.unwrap();
-            let mut held = host(start);
+            let mut held = host(script.start);
             held.host = "held-host".into();
             held.seats = vec![seat("w5", Role::Implementor)];
             bus.host_put(&held).await.unwrap();
             bus.tree_put(&tree("w2", 1)).await.unwrap();
 
-            let hold = |host: Option<&str>, seats: &[&str]| dispatch_hold::Hold {
-                id: 0,
-                host: host.map(String::from),
-                seats: seats.iter().map(|name| Seat::new(*name).unwrap()).collect(),
-                reason: "maintenance".into(),
-                by: settings.controller.to_string(),
-                at: utc_stamp(start),
-            };
             let mut holds = dispatch_hold::Holds::default();
-            holds.add(hold(None, &["w4"])).unwrap();
-            holds.add(hold(Some("held-host"), &[])).unwrap();
-            let save_holds = async |holds: &dispatch_hold::Holds| {
-                bus.state_put(dispatch_hold::KEY, &serde_json::to_string(holds).unwrap())
-                    .await
-                    .unwrap();
-            };
-            save_holds(&holds).await;
-
-            let scan = async |minute| {
-                let now = start + TimeDelta::minutes(minute);
-                let backlog = format!("# read {}\n# unassigned alpha 12\n", utc_stamp(now));
-                bus.state_put(state::KEY_BACKLOG, &backlog).await.unwrap();
-                round(&bus, &settings, now, Duration::from_secs(300), true)
-                    .await
-                    .unwrap();
-            };
-            let notes = async || {
-                bus.history(
-                    STREAM_NOTES,
-                    &settings.controller.subject(),
-                    DateTime::UNIX_EPOCH,
-                    10,
-                )
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|msg| serde_json::from_slice::<Note>(&msg.payload).unwrap().body)
-                .collect::<Vec<_>>()
-            };
+            holds.add(script.hold(None, &["w4"])).unwrap();
+            holds.add(script.hold(Some("held-host"), &[])).unwrap();
+            script.save_holds(&holds).await;
             let reports = async || {
-                hgl_ai_owner::statuses(&bus, DateTime::UNIX_EPOCH, 10)
+                hgl_ai_owner::statuses(bus, DateTime::UNIX_EPOCH, 10)
                     .await
                     .unwrap()
             };
             // Each scan completes after its writes and publishes are acknowledged.
             for minute in [0, 5, 10, 15, 20, 25, 29] {
-                scan(minute).await;
+                script.scan(minute).await.unwrap();
             }
-            assert!(notes().await.is_empty());
+            assert!(script.notes().await.is_empty());
             let first = "[coord] Dispatch idle: w1, w3 idle for at least 30 minutes. Open unassigned issues: alpha#12.\n";
-            scan(30).await;
-            assert_eq!(notes().await, [first]);
-            scan(35).await;
-            assert_eq!(notes().await, [first]);
+            script.scan(30).await.unwrap();
+            assert_eq!(script.notes().await, [first]);
+            script.scan(35).await.unwrap();
+            assert_eq!(script.notes().await, [first]);
 
-            holds.add(hold(None, &["w3"])).unwrap();
-            save_holds(&holds).await;
+            holds.add(script.hold(None, &["w3"])).unwrap();
+            script.save_holds(&holds).await;
             let updated = "[coord] Dispatch idle: w1 idle for at least 30 minutes. Open unassigned issues: alpha#12.\n";
-            scan(40).await;
-            assert_eq!(notes().await, [first, updated]);
+            script.scan(40).await.unwrap();
+            assert_eq!(script.notes().await, [first, updated]);
             for minute in [45, 50, 55, 59] {
-                scan(minute).await;
+                script.scan(minute).await.unwrap();
             }
             assert!(reports().await.is_empty());
-            scan(60).await;
-            assert_eq!(notes().await, [first, updated]);
+            script.scan(60).await.unwrap();
+            assert_eq!(script.notes().await, [first, updated]);
             let owner_reports = reports().await;
             assert_eq!(owner_reports.len(), 1);
             assert_eq!(
@@ -549,32 +675,127 @@ mod tests {
                 "Dispatch idle: w1 has had no task for at least 60 minutes. Open unassigned issues: alpha#12."
             );
 
-            // Replay a batch and owner report published before their delivery flags were saved.
+            // Replay an owner report published before its delivery flag was saved.
             let (saved, revision) = bus.state_last(DISPATCH_IDLE_STATE_KEY).await.unwrap();
             let mut snapshot: Snapshot = serde_json::from_str(&saved.unwrap().value).unwrap();
-            snapshot.controller.as_mut().unwrap().sent = false;
             snapshot
                 .seats
                 .get_mut(&Seat::new("w1").unwrap())
                 .unwrap()
                 .owner_alerted = false;
-            snapshot.save(&bus, revision).await.unwrap();
-            scan(65).await;
-            assert_eq!(notes().await, [first, updated]);
+            snapshot.save(bus, revision).await.unwrap();
+            script.scan(65).await.unwrap();
+            assert_eq!(script.notes().await, [first, updated]);
             assert_eq!(reports().await.len(), 1);
 
-            let all = holds.add(hold(None, &[])).unwrap();
-            save_holds(&holds).await;
-            scan(70).await;
-            assert_eq!(notes().await, [first, updated]);
+            let all = holds.add(script.hold(None, &[])).unwrap();
+            script.save_holds(&holds).await;
+            script.scan(70).await.unwrap();
+            assert_eq!(script.notes().await, [first, updated]);
             holds.remove(|hold| hold.id == all);
-            save_holds(&holds).await;
+            script.save_holds(&holds).await;
             for minute in [75, 80, 85, 90, 95, 100] {
-                scan(minute).await;
+                script.scan(minute).await.unwrap();
             }
-            assert_eq!(notes().await, [first, updated]);
-            scan(105).await;
-            assert_eq!(notes().await, [first, updated, updated]);
+            assert_eq!(script.notes().await, [first, updated]);
+            script.scan(105).await.unwrap();
+            assert_eq!(script.notes().await, [first, updated, updated]);
+        }
+
+        #[tokio::test]
+        async fn superseded_batch_cannot_publish_after_the_new_batch() {
+            let Some(hub) = hub() else { return };
+            let script = Script::new(bus(&hub).await);
+            script.qualify().await;
+            let pause = script
+                .bus
+                .pause_write_fixture(&script.settings.controller.subject(), 0);
+            let older = script.scan(30);
+            tokio::pin!(older);
+            tokio::select! {
+                _ = pause.wait() => {}
+                result = &mut older => panic!("publish did not reach the barrier: {result:?}"),
+            }
+            let mut holds = dispatch_hold::Holds::default();
+            holds.add(script.hold(None, &["w2"])).unwrap();
+            script.save_holds(&holds).await;
+            script.scan(31).await.unwrap();
+            pause.wait().await;
+            older.await.unwrap();
+            assert_eq!(
+                script.notes().await,
+                [
+                    "[coord] Dispatch idle: w1 idle for at least 30 minutes. Open unassigned issues: alpha#12.\n"
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn recovers_a_published_batch_without_attempting_another_publish() {
+            let Some(hub) = hub() else { return };
+            let script = Script::new(bus(&hub).await);
+            script.qualify().await;
+            // Cancel after the publish is acknowledged and before its delivery CAS.
+            {
+                let pause = script.bus.pause_write_fixture(DISPATCH_IDLE_STATE_KEY, 2);
+                let interrupted = script.scan(30);
+                tokio::pin!(interrupted);
+                tokio::select! {
+                    _ = pause.wait() => {}
+                    result = &mut interrupted => panic!("delivery CAS did not reach the barrier: {result:?}"),
+                }
+            }
+            assert_eq!(script.notes().await.len(), 1);
+            let unexpected = script
+                .bus
+                .pause_write_fixture(&script.settings.controller.subject(), 0);
+            tokio::select! {
+                result = script.scan(35) => result.unwrap(),
+                _ = unexpected.wait() => panic!("recovery attempted to publish again"),
+            }
+            let saved = script
+                .bus
+                .state_get(DISPATCH_IDLE_STATE_KEY)
+                .await
+                .unwrap()
+                .unwrap();
+            // Read the fields an older coordinator needs with a schema that requires the flag.
+            #[derive(Deserialize)]
+            struct LegacySnapshot {
+                seats: BTreeMap<Seat, LegacyIdle>,
+            }
+            #[derive(Deserialize)]
+            struct LegacyIdle {
+                controller_alerted: bool,
+            }
+            let old: LegacySnapshot = serde_json::from_str(&saved.value).unwrap();
+            assert_eq!(old.seats.len(), 2);
+            assert!(old.seats.values().all(|idle| idle.controller_alerted));
+        }
+
+        #[tokio::test]
+        async fn unreadable_holds_break_the_observed_idle_period() {
+            let Some(hub) = hub() else { return };
+            let script = Script::new(bus(&hub).await);
+            script.qualify().await;
+            script
+                .bus
+                .state_put(dispatch_hold::KEY, "bad")
+                .await
+                .unwrap();
+            assert!(script.scan(30).await.is_err());
+            let saved = script
+                .bus
+                .state_get(DISPATCH_IDLE_STATE_KEY)
+                .await
+                .unwrap()
+                .unwrap();
+            let snapshot: Snapshot = serde_json::from_str(&saved.value).unwrap();
+            assert!(snapshot.seats.is_empty());
+            assert!(snapshot.controller.is_none());
+            script.save_holds(&dispatch_hold::Holds::default()).await;
+            script.scan(35).await.unwrap();
+            assert!(script.notes().await.is_empty());
         }
     }
 }
