@@ -341,16 +341,17 @@ impl Service {
 /// Remove a seat's review tree of `task` and its record, so a new request starts fresh.
 async fn clear_review<B: BusApi>(
     host: &Bridge<B>,
-    bus: &B,
     trees: &Arc<hgl_ai_tree::Trees>,
     seat: &Seat,
     task: &TaskKey,
+    dir: &Path,
 ) -> Result<(), String> {
+    crate::cleanup::stop_tree_runs(host, seat, dir).await?;
     let (trees, s, t) = (trees.clone(), seat.clone(), task.clone());
     match tokio::task::spawn_blocking(move || trees.remove(&s, &t, true)).await {
         Ok(Ok(Some(rm))) => {
             let _reg = host.registry_lock(&rm.key).await;
-            let _ = bus.tree_del(&rm.key).await;
+            let _ = host.bus().tree_del(&rm.key).await;
             Ok(())
         }
         Ok(Ok(None)) => Ok(()),
@@ -407,7 +408,11 @@ impl<B: BusApi> Execution<'_, B> {
         let mut made = Vec::with_capacity(job.set_trees.len());
         for ((seq, task, create), dir) in job.set_trees.iter().zip(&dirs) {
             if dir.join(TASK_FILE).exists() {
-                clear_review(self.host, self.bus, self.trees, seat, task)
+                clear_review(self.host, self.trees, seat, task, dir)
+                    .await
+                    .map_err(Outcome::PrepFailed)?;
+            } else if dir.exists() {
+                crate::cleanup::stop_tree_runs(self.host, seat, dir)
                     .await
                     .map_err(Outcome::PrepFailed)?;
             }
@@ -511,21 +516,15 @@ impl<B: BusApi> Execution<'_, B> {
                     && dir.join(TASK_FILE).exists()
                 {
                     // Each review starts from a fresh tree and session.
-                    let trees = self.trees.clone();
-                    let (s, t) = (name.clone(), task.clone());
-                    match tokio::task::spawn_blocking(move || trees.remove(&s, &t, true)).await {
-                        Ok(Ok(Some(rm))) => {
-                            let _reg = self.host.registry_lock(&rm.key).await;
-                            let _ = self.bus.tree_del(&rm.key).await;
-                        }
-                        Ok(Ok(None)) => {}
-                        Ok(Err(e)) => {
-                            return Outcome::PrepFailed(format!(
-                                "removing the previous review tree: {e}"
-                            ));
-                        }
-                        Err(e) => return Outcome::PrepFailed(e.to_string()),
+                    if let Err(why) = clear_review(self.host, self.trees, &name, task, &dir).await {
+                        return Outcome::PrepFailed(why);
                     }
+                } else if held.is_some()
+                    && job.create.is_some()
+                    && !dir.join(TASK_FILE).exists()
+                    && let Err(why) = crate::cleanup::stop_tree_runs(self.host, &name, &dir).await
+                {
+                    return Outcome::PrepFailed(why);
                 }
                 // A tree made anew may continue a task begun on another host or seat: its
                 // class is in that tree's record (PROTO-21). With the note that made it.
@@ -1462,7 +1461,11 @@ impl<B: BusApi> Execution<'_, B> {
         } else {
             None
         };
-        if !run.reaped {
+        if run.reaped {
+            if let Err(error) = crate::cleanup::stop_tree_runs(self.host, &name, &dir).await {
+                tracing::warn!(seat = %name, %error, "reconciling turn builds");
+            }
+        } else {
             tracing::error!(seat = %name, "a process of the turn survived; the turn lock stays held by it");
         }
         drop(held);

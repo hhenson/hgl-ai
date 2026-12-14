@@ -48,7 +48,11 @@ impl FileLock {
     /// [`FileLock::try_lock`] on a file that exists: `None` also when there is none. A
     /// file listed a moment ago and removed since is not made again.
     pub fn try_lock_existing(path: &Path) -> std::io::Result<Option<FileLock>> {
-        let f = match std::fs::OpenOptions::new().write(true).open(path) {
+        let f = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+        {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),

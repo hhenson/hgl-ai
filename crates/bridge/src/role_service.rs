@@ -29,12 +29,13 @@ pub trait RoleService<B: BusApi>: Send + Sync + 'static {
         dir: &'a Path,
         file: &'a TaskFile,
     ) -> BoxFuture<'a, Result<bool, ()>>;
-    fn remove(
-        &self,
+    fn remove<'a>(
+        &'a self,
+        host: &'a Bridge<B>,
         seat: Seat,
         task: TaskKey,
         review: bool,
-    ) -> JoinHandle<Result<Option<Removed>, String>>;
+    ) -> BoxFuture<'a, Result<Option<Removed>, String>>;
     fn salvage_generation<'a>(
         &'a self,
         host: &'a Bridge<B>,
