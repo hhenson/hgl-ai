@@ -1521,8 +1521,21 @@ async fn evaluate_baseline(
 }
 
 /// Choose target fork commit `M`: bound unreleased version commit if present (FORGE-17), else fork `main`.
+trait TargetHistory: Sync {
+    fn is_ancestor(&self, from: &str, to: &str) -> impl Future<Output = Result<bool>> + Send;
+    fn tree_of(&self, commit: &str) -> impl Future<Output = Result<String>> + Send;
+}
+impl TargetHistory for ReleaseWorkspace {
+    async fn is_ancestor(&self, from: &str, to: &str) -> Result<bool> {
+        ReleaseWorkspace::is_ancestor(self, from, to).await
+    }
+    async fn tree_of(&self, commit: &str) -> Result<String> {
+        ReleaseWorkspace::tree_of(self, commit).await
+    }
+}
+
 async fn choose_target_commit(
-    ws: &ReleaseWorkspace,
+    ws: &impl TargetHistory,
     base_fork_commit: &str,
     fork_main: &str,
     bump: Option<&store::BumpBinding>,
@@ -2044,4 +2057,52 @@ pub fn new_attempt_id(now: DateTime<Utc>) -> String {
         now.format("%Y%m%dT%H%M%SZ"),
         hex::encode(rand)
     )
+}
+
+#[tokio::test]
+async fn prepare_binds_the_landed_version_until_public_confirmation() {
+    struct HistoryReads {
+        released: bool,
+        reachable: bool,
+    }
+    impl TargetHistory for HistoryReads {
+        async fn is_ancestor(&self, from: &str, to: &str) -> Result<bool> {
+            Ok(match (from, to) {
+                ("version", "previous") => self.released,
+                ("version", "main") => self.reachable,
+                ("previous", "version") => true,
+                _ => panic!("unexpected ancestry query"),
+            })
+        }
+        async fn tree_of(&self, commit: &str) -> Result<String> {
+            assert_eq!(commit, "version");
+            Ok("tree".into())
+        }
+    }
+    let mut bump: store::BumpBinding = serde_json::from_value(serde_json::json!({
+        "next":"1.2.3","tag":"v1.2.3","pr":7,"release_commit":"candidate"
+    }))
+    .unwrap();
+    let pick = async |history: &HistoryReads, b: &store::BumpBinding| {
+        choose_target_commit(history, "previous", "main", Some(b)).await
+    };
+    let mut history = HistoryReads {
+        released: false,
+        reachable: true,
+    };
+    assert!(pick(&history, &bump).await.is_err());
+    bump.landed = Some("version".into());
+    let (target, binding) = pick(&history, &bump).await.unwrap();
+    assert_eq!(target, "version");
+    assert_eq!(binding.unwrap().tree, "tree");
+    bump.tree = Some("different".into());
+    assert!(pick(&history, &bump).await.is_err());
+    bump.tree = None;
+    history.reachable = false;
+    assert!(pick(&history, &bump).await.is_err());
+    history.released = true;
+    assert_eq!(pick(&history, &bump).await.unwrap(), ("main".into(), None));
+    history.released = false;
+    bump.superseded = true;
+    assert_eq!(pick(&history, &bump).await.unwrap(), ("main".into(), None));
 }

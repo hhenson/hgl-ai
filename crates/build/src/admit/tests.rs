@@ -408,12 +408,15 @@ async fn a_handover_attachment_cannot_inherit_a_replacements_failure() {
 }
 
 #[test]
-fn release_builds_neither_attach_nor_reuse_a_pass() {
+fn unchanged_nightlies_and_releases_cannot_attach_to_a_previous_pass() {
+    use hgl_ai_proto::build::Trigger;
     let mut j = job("a");
-    j.worktree_trigger = Some(hgl_ai_proto::build::Trigger::ReleaseTag);
     j.issue = 0;
     j.recipe_rev = Some(5);
-    assert!(Identity::of(&j, 5, &["test"], &facts()).is_none());
+    for trigger in [Trigger::Nightly, Trigger::ReleaseTag] {
+        j.worktree_trigger = Some(trigger);
+        assert!(Identity::of(&j, 5, &["test"], &facts()).is_none());
+    }
 }
 
 #[test]

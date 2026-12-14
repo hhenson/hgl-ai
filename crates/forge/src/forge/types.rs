@@ -308,6 +308,19 @@ pub fn landing_read_error(error: Error) -> Error {
     }
 }
 
+/// Read the landing hold from either provider's pull request response.
+pub(super) fn pull_held(pr: &Value) -> Result<bool> {
+    let Some(labels) = pr.get("labels") else {
+        return Ok(false);
+    };
+    let unreadable = || invalid("unreadable landing labels");
+    let mut held = false;
+    for label in labels.as_array().ok_or_else(unreadable)? {
+        held |= super::is_landing_hold(label["name"].as_str().ok_or_else(unreadable)?);
+    }
+    Ok(held)
+}
+
 pub fn label_tier(pr: &Value) -> Option<u8> {
     pr.get("labels")?
         .as_array()?

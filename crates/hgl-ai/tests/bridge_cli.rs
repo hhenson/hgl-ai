@@ -3,6 +3,8 @@
 //! tier when absent from `PATH`) with a fake `codex` first on `PATH` and a local bare
 //! "remote".
 
+#![cfg(feature = "integration-tests")]
+
 use std::path::{Path, PathBuf};
 #[cfg(feature = "integration-tests")]
 use std::process::Child;

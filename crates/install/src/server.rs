@@ -405,7 +405,12 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
                 "auth: single shared token; any client can publish as the owner. \
                  `hgl-ai server install --users` gives each client its own hub user (docs/install.md)",
             );
-            nats::render_conf(&srv.listen, srv.port, &store, &nats::Auth::Token(&tok))
+            Ok(nats::render_conf(
+                &srv.listen,
+                srv.port,
+                &store,
+                &nats::Auth::Token(&tok),
+            ))
         }
         HubAuth::Users => {
             let mut reg = Registry::load(sys, &data_dir)?;
@@ -486,13 +491,15 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
                     users::fingerprint(&r.nkey)
                 ));
             }
-            nats::render_conf_ws(
-                &srv.listen,
-                srv.port,
-                &store,
-                &nats::Auth::Users(&reg),
-                nats::websocket_of(&cfg).as_ref(),
-            )
+            user_layout(sys, &conf, &reg).map(|auth| {
+                nats::render_conf_ws(
+                    &srv.listen,
+                    srv.port,
+                    &store,
+                    &auth,
+                    nats::websocket_of(&cfg).as_ref(),
+                )
+            })
         }
     };
 
@@ -501,6 +508,8 @@ pub async fn install(sys: &dyn System, hub: &impl Hub, o: &ServerOpts) -> Result
     save_config(sys, env, &cfg)?;
     let verb = if created { "created" } else { "updated" };
     sys.say(&format!("config: {} ({verb})", env.config_path.display()));
+    // A layout read failure belongs to the nats.conf step too.
+    let text = text?;
     sys.mkdir(&store).map_err(io_at(&store))?;
     sys.write(&conf, text.as_bytes(), token::MODE)
         .map_err(io_at(&conf))?;
@@ -671,7 +680,7 @@ pub(crate) fn proxy_steps(console: &hgl_ai_config::Console, websocket_port: u16)
     }
     steps.push_str(&format!(
         "\n  tailscale serve --bg --https={https} --set-path {route} http://{}",
-        nats::websocket_listen(websocket_port)
+        nats::loopback(websocket_port)
     ));
     Ok(steps)
 }
@@ -959,6 +968,20 @@ enum UsersApplied {
     NotApplied,
 }
 
+/// Adding a host must never turn a role-account hub back into a single
+/// account. Changing layouts and migrating the store are separate (#147).
+fn user_layout<'a>(sys: &dyn System, conf: &Path, reg: &'a Registry) -> Result<nats::Auth<'a>> {
+    if sys.exists(conf) {
+        let text = sys.read_to_string(conf).map_err(io_at(conf))?;
+        let parsed = crate::conf::parse(&text)
+            .map_err(|_| other("cannot determine existing hub account layout"))?;
+        if parsed.get("accounts").is_some() {
+            return Ok(nats::Auth::Accounts(reg));
+        }
+    }
+    Ok(nats::Auth::Users(reg))
+}
+
 /// Rewrite `nats.conf` from the registry and reload or restart the hub when it is
 /// installed. Only in users mode; a token hub keeps its file.
 fn apply_users(
@@ -990,7 +1013,7 @@ fn apply_users(
         &srv.listen,
         srv.port,
         &env.expand(&srv.store_dir),
-        &nats::Auth::Users(&live),
+        &user_layout(sys, &conf, &live)?,
         nats::websocket_of(cfg).as_ref(),
     );
     sys.write(&conf, text.as_bytes(), token::MODE)
@@ -1096,6 +1119,9 @@ pub async fn user_add(
                 sys.say(&format!(
                     "copy {shown} to host {name}, then there: hgl-ai client install --hub <hub url> --token-file <copied file> --host {name}"
                 ));
+            }
+            if role == Role::Host {
+                sys.say("keep this credential private to the host agent and run `hgl-ai init` as admin on the hub to provision its consumer");
             }
             if role == Role::Builder {
                 sys.say(&format!(
@@ -2023,6 +2049,28 @@ mod tests {
         ] {
             assert!(!rendered.contains(&seed), "credential seed was exposed");
         }
+    }
+
+    #[tokio::test]
+    async fn adding_a_host_preserves_the_existing_account_layout() {
+        let d = tempfile::tempdir().unwrap();
+        let sys = fake(d.path(), Os::Linux);
+        let hub = FakeHub::up();
+        let cfg = install(&sys, &hub, &ServerOpts::default()).await.unwrap();
+        let data = sys.env.expand(&cfg.paths.data_dir);
+        let conf = data.join("nats.conf");
+        let reg = Registry::load(&sys, &data).unwrap();
+        sys.write(&conf, users::render_accounts(&reg).as_bytes(), token::MODE)
+            .unwrap();
+        user_add(&sys, &hub, "lab-host", Role::Host, None, false)
+            .await
+            .unwrap();
+        let reg = Registry::load(&sys, &data).unwrap();
+        let text = sys.read_to_string(&conf).unwrap();
+        let audit = users::audit(&text, &reg).unwrap();
+        assert_eq!(audit.layout, users::Layout::Accounts);
+        assert!(audit.problems.is_empty(), "{audit:?}");
+        assert!(text.contains("HGL_ORDERS.host-lab"));
     }
 
     #[tokio::test]

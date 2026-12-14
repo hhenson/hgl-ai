@@ -345,6 +345,11 @@ verdict to `clean` or `findings` and report the checks and validation scope in
 {"repo":"hgl-ai","pr":365,"head":"1f461fa77bba922fe81383df4c475feb58b7c233","main":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","reviewer":"r9","family":"kimi","model":"kimi-code/k3.1-pro","verdict":"clean","evidence":"Scripted tests passed","limitations":"Linux unit tests"}
 ```
 
+For a clean GPT review of GPT-written work, end `evidence` with a separate
+line, `second family: needed` or `second family: not needed (reason)`. Give
+a nonempty reason in parentheses for the latter. The receipt records your
+recommendation for manual review. It does not count toward landing.
+
 The same JSON fields apply in every runtime.
 
 | Runtime | Example `family` | Example `model` |

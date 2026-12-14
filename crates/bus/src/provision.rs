@@ -90,31 +90,33 @@ impl Bus {
             .await
             .map_err(|e| nats("provisioning stream HGL_EVENTS", e))?;
         for responder in hgl_ai_proto::EVENT_RESPONDERS {
-            let release_back = responder == hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK;
-            let fleet_health = responder == hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH;
+            let serial_ticks = matches!(
+                responder,
+                hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK
+                    | hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH
+                    | hgl_ai_proto::timer::SCHEDULE_NIGHTLY
+            );
             let forge_doctor = responder == hgl_ai_proto::timer::SCHEDULE_FORGE_DOCTOR;
-            let filter = if responder == hgl_ai_proto::FORGE_BACKUP_SCHEDULE
-                || release_back
-                || fleet_health
-                || forge_doctor
-            {
-                hgl_ai_proto::EventKind::Tick.subject()
-            } else {
-                format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)
-            };
+            let filter =
+                if responder == hgl_ai_proto::FORGE_BACKUP_SCHEDULE || serial_ticks || forge_doctor
+                {
+                    hgl_ai_proto::EventKind::Tick.subject()
+                } else {
+                    format!("{}.>", hgl_ai_proto::EVENTS_PREFIX)
+                };
             events
                 .create_consumer(pull::Config {
                     durable_name: Some(hgl_ai_proto::responder_consumer(responder)),
                     description: Some(format!("events for the {responder} responder")),
                     deliver_policy: DeliverPolicy::All,
                     ack_policy: AckPolicy::Explicit,
-                    ack_wait: if release_back || fleet_health {
+                    ack_wait: if serial_ticks {
                         Duration::from_secs(30)
                     } else {
                         INBOX_ACK_WAIT
                     },
                     // A later tick cannot replace the persisted pass for an unacked one.
-                    max_ack_pending: if release_back || fleet_health { 1 } else { 0 },
+                    max_ack_pending: if serial_ticks { 1 } else { 0 },
                     filter_subjects: vec![filter],
                     ..Default::default()
                 })
@@ -172,7 +174,27 @@ impl Bus {
             })
             .await
             .map_err(|e| nats(&format!("provisioning stream {STREAM_TURNS}"), e))?;
+        self.js
+            .create_or_update_stream(stream::Config {
+                name: hgl_ai_proto::host::ORDERS.into(),
+                subjects: [false, true]
+                    .map(|restart| hgl_ai_proto::host::subject("*", restart))
+                    .into(),
+                storage: stream::StorageType::File,
+                max_age: NOTES_MAX_AGE,
+                max_message_size: 16 * 1024,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats("provisioning host orders", e))?;
         let buckets = [
+            (
+                hgl_ai_proto::host::BUCKET,
+                "hgl-ai host management",
+                stream::StorageType::File,
+                1,
+                Duration::ZERO,
+            ),
             (
                 KV_STATE,
                 "hgl-ai shared state",
@@ -327,6 +349,29 @@ impl Bus {
         }
         self.provision_timer(&mut created).await?;
         self.provision_canary().await?;
+        Ok(())
+    }
+
+    /// Only the hub administrator creates or updates these filtered durables.
+    pub async fn provision_host(&self, label: &str) -> Result<()> {
+        use hgl_ai_proto::host::{ORDERS, consumer, subject};
+        let stream = self
+            .js
+            .get_stream(ORDERS)
+            .await
+            .map_err(|e| nats("opening host orders", e))?;
+        stream
+            .create_consumer(pull::Config {
+                durable_name: Some(consumer(label)),
+                // Verification and activation can outlast JetStream's default.
+                ack_wait: INBOX_ACK_WAIT,
+                filter_subjects: [false, true].map(|restart| subject(label, restart)).into(),
+                ack_policy: AckPolicy::Explicit,
+                max_ack_pending: 1,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats("provisioning host order consumer", e))?;
         Ok(())
     }
 

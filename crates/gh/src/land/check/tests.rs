@@ -210,6 +210,53 @@ fn every_recorded_land_ask_is_eligible() {
 }
 
 #[test]
+fn a_gpt_waiver_is_reported_only_when_item_two_is_missing_and_never_counts() {
+    let r = recorded();
+    let mut c = case(&r, "hgl_core", 406).clone();
+    let mut receipt = crate::gate::bound_receipt(&r.owner, &c.notes[0].note, true).unwrap();
+    let mut same_family = |evidence: &str| {
+        receipt.evidence = evidence.into();
+        c.notes[0].note.body = serde_json::to_string(&receipt).unwrap();
+        let mut f = facts(&r, &c);
+        // Even a malformed recommendation leaves this independent review valid.
+        let independent = alone(&f);
+        assert_eq!(independent.outcome.exit_code(), 0, "{evidence}");
+        assert!(!line(&independent, 2).record.contains("not counted"));
+        f.authors = Ok(vec![Family::Gpt]);
+        f
+    };
+    let baseline = alone(&same_family("checked the pin"));
+    assert_eq!(baseline.outcome.exit_code(), 3);
+    for evidence in [
+        "second family: needed",
+        "second family: not needed ( )",
+        "second family: needed\nsecond family: not needed (pin only)",
+        "second family: not needed (pin only)\nextra",
+    ] {
+        assert_eq!(line(&alone(&same_family(evidence)), 2), line(&baseline, 2));
+    }
+    let mut f = same_family("checked the pin\nsecond family: not needed (pin only)\n");
+    let report = refused(&f, 2, Status::Missing, "waiver is advisory");
+    assert_eq!(report.outcome, baseline.outcome);
+    assert!(
+        line(&report, 2)
+            .record
+            .contains("GPT waiver from r23 not counted (pin only)")
+    );
+    assert_eq!(ahead_sequence(&f, &shared(&c.repo)), None);
+    let mut newer = f.evidence.reviews[0].clone();
+    newer.seq += 1;
+    newer.waiver_reason = None;
+    newer.head = OTHER.into();
+    f.evidence.reviews.insert(0, newer);
+    assert_eq!(line(&alone(&f), 2), line(&report, 2));
+    f.evidence.reviews[0].head.clone_from(&c.head);
+    assert_eq!(line(&alone(&f), 2), line(&baseline, 2));
+    f.evidence.reviews[0].clean = false;
+    assert_eq!(line(&alone(&f), 2), line(&baseline, 2));
+}
+
+#[test]
 fn ahead_matches_the_land_report_except_for_the_gate_and_asks() {
     let r = recorded();
     let mut cases = 0;
@@ -294,6 +341,7 @@ fn each_removed_prerequisite_is_named() {
             family: Family::Gpt,
             head,
             clean: false,
+            waiver_reason: None,
             review_base: None,
         });
         refused(&f, 4, Status::Fails, &format!("{at} newer findings"));
@@ -551,6 +599,7 @@ fn two_ready_in_one_repository() {
         family: Family::Gpt,
         head,
         clean: false,
+        waiver_reason: None,
         review_base: None,
     });
     let report = super::report(&a, &Ok(vec![b]), &shared("hgl-ai"));
@@ -791,6 +840,7 @@ fn findings_are_judged_by_their_order() {
         family: Family::Gpt,
         head: head.clone(),
         clean: false,
+        waiver_reason: None,
         review_base: None,
     });
     assert_eq!(alone(&f).outcome, Outcome::Ready);
@@ -1291,6 +1341,7 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
         family: Family::Gpt,
         head: f.head().unwrap().into(),
         clean: false,
+        waiver_reason: None,
         review_base: None,
     });
     assert!(counts(&f));
@@ -1349,6 +1400,7 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
             family: parent_review.family,
             head: OTHER.into(),
             clean: true,
+            waiver_reason: None,
             review_base: Some(c.head.clone()),
         });
         let (counts, reason) = crate::cap::counted(&ineligible_delta, &shared);
@@ -1366,6 +1418,7 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
             family: *f.authors.as_ref().unwrap().first().unwrap(),
             head: OTHER.into(),
             clean: true,
+            waiver_reason: None,
             review_base: None,
         });
         assert!(crate::cap::counted(&ineligible_family, &shared).0);
@@ -1399,6 +1452,7 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
             family: parent_review.family,
             head: OTHER.into(),
             clean: true,
+            waiver_reason: None,
             review_base: None,
         });
         let (counts, reason) = crate::cap::counted(&eligible, &shared);

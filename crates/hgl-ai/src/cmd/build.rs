@@ -450,9 +450,14 @@ fn initialize_task_submodules(src: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn local_trigger(base: Option<String>, clean: bool) -> Trigger {
+fn local_trigger(base: Option<String>, clean: bool, named: bool) -> Trigger {
     let event = std::env::var("GITHUB_EVENT_NAME").ok();
-    if std::env::var("GITHUB_REF").is_ok_and(|r| r.starts_with("refs/tags/")) {
+    let git_ref = std::env::var("GITHUB_REF").ok();
+    // Hosted jobs use --steps to partition the recipe across CI workers.
+    if named && base.is_none() && event.is_none() && git_ref.is_none() {
+        return Trigger::Manual;
+    }
+    if git_ref.is_some_and(|r| r.starts_with("refs/tags/")) {
         return Trigger::ReleaseTag;
     }
     match event.as_deref() {
@@ -1169,9 +1174,13 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         only: revision_steps(a.steps.clone(), a.recipe_rev, &recipe, Platform::current())?,
         keep_going: a.keep_going,
         trigger: if a.recipe_rev.is_some() {
-            Trigger::Full
+            if a.steps.is_some() {
+                Trigger::Manual
+            } else {
+                Trigger::Full
+            }
         } else {
-            local_trigger(a.pr_base, status.as_deref() == Some(""))
+            local_trigger(a.pr_base, status.as_deref() == Some(""), a.steps.is_some())
         },
         gate: false,
         env: driver::build_env(&id, &ws),
@@ -1338,9 +1347,15 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     // same snapshot could otherwise acknowledge a different step plan.
     let id = new_build_id();
     // Staged once a builder is chosen; `head` and `source` are the snapshot's.
-    let worktree_trigger = a.recipe_rev.map(|_| Trigger::Full);
+    let worktree_trigger = if a.steps.is_some() {
+        Some(Trigger::Manual)
+    } else {
+        a.recipe_rev.map(|_| Trigger::Full)
+    };
     let mut job = BuildJob {
-        v: if worktree_trigger.is_some() {
+        v: if a.steps.is_some() {
+            hgl_ai_proto::build::EXPLICIT_BUILD_VERSION
+        } else if worktree_trigger.is_some() {
             TRIGGER_BUILD_VERSION
         } else {
             WORKTREE_BUILD_VERSION
@@ -1534,10 +1549,12 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let mut job = BuildJob {
-        worktree_trigger: None,
+        worktree_trigger: a.steps.is_some().then_some(Trigger::Manual),
         at_ready: false,
         train_base: Vec::new(),
-        v: if a.cold {
+        v: if a.steps.is_some() {
+            hgl_ai_proto::build::EXPLICIT_BUILD_VERSION
+        } else if a.cold {
             COLD_BUILD_VERSION
         } else {
             BUILD_VERSION
@@ -3191,6 +3208,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn step_reaped_before_turn_signal_task_runs() {
         const CHILD: &str = "HGL_AI_TEST_LATE_TURN_SIGNAL";
         if std::env::var_os(CHILD).is_none() {
@@ -3243,6 +3261,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn exit_143_without_parent_signal_stays_failed() {
         let mut s = signal_summary();
         let mut state = TurnSignal {
@@ -3407,6 +3426,9 @@ mod tests {
 
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
+            running_version: String::new(),
+            started_at: String::new(),
+            pid: None,
             projected_bases: true,
             power: Default::default(),
             label: label.into(),

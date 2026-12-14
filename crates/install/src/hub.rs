@@ -292,11 +292,12 @@ pub async fn retire_viewer_consumers_as(cfg: &Config) -> Result<Vec<String>, Str
 
 /// A plain connection as `cfg`'s credential (no bus, whose permission warnings would
 /// print in `doctor`), with the JetStream API where the hub serves it to this user.
-struct Plain {
-    client: async_nats::Client,
-    js: async_nats::jetstream::Context,
+#[derive(Clone)]
+pub(crate) struct Plain {
+    pub(crate) client: async_nats::Client,
+    pub(crate) js: async_nats::jetstream::Context,
     /// The hub answered at [`HUB_API_PREFIX`]: this user is in a role account (hgl-ai#141).
-    accounts: bool,
+    pub(crate) accounts: bool,
     who: Who,
 }
 
@@ -325,7 +326,10 @@ async fn connect(cfg: &Config) -> Result<Plain, String> {
     connect_as(cfg, config_credential(cfg).map_err(|e| e.to_string())?).await
 }
 
-async fn connect_as(cfg: &Config, cred: Option<hgl_ai_bus::Credential>) -> Result<Plain, String> {
+pub(crate) async fn connect_as(
+    cfg: &Config,
+    cred: Option<hgl_ai_bus::Credential>,
+) -> Result<Plain, String> {
     use async_nats::jetstream;
     // A hub user may subscribe to its own inbox prefix only (hgl-ai#111).
     let inbox = cred.as_ref().and_then(hgl_ai_bus::Credential::inbox_prefix);
@@ -395,7 +399,8 @@ async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, St
 }
 
 /// Every stream `doctor` looks for, and every bucket.
-const STREAMS: [&str; 6] = [
+const STREAMS: [&str; 7] = [
+    hgl_ai_proto::host::ORDERS,
     STREAM_NOTES,
     STREAM_OWNER,
     STREAM_TURNS,
@@ -403,7 +408,8 @@ const STREAMS: [&str; 6] = [
     hgl_ai_proto::STREAM_ROUTING,
     STREAM_EVENTS,
 ];
-const BUCKETS: [&str; 19] = [
+const BUCKETS: [&str; 20] = [
+    hgl_ai_proto::host::BUCKET,
     KV_STATE,
     KV_HOSTS,
     KV_TREES,
@@ -558,10 +564,9 @@ pub struct BusHub;
 /// Three writes at keys of this run's own, `doctor.<random>.<route>`, which no role may
 /// make, then read back in up to five rounds, stopping once both routes are seen:
 /// - directly, on `$KV.HGL_CANARY.<k>` and on its name under the hub API prefix;
-/// - by the reply route: a lookup every role may make, `STREAM.MSG.GET` of a key that
-///   is not there, with the key as its reply subject, which one account lets JetStream
-///   answer onto (hgl-ai#141). The answer, "no message found", carries no hub metadata.
-async fn probe_boundary(c: Plain) -> Result<Option<Boundary>, String> {
+/// - by the reply route with a canary key as reply subject (hgl-ai#141).
+///   Host uses canary stream info. Other roles request a missing canary key.
+pub(crate) async fn probe_boundary(c: Plain) -> Result<Option<Boundary>, String> {
     match c.who {
         Who::Role(Role::Admin) => return Ok(None),
         // A bare admin seed would write as the admin may: a false breach. In a role
@@ -601,13 +606,16 @@ async fn probe_boundary(c: Plain) -> Result<Option<Boundary>, String> {
     }
     let k = format!("doctor.{tag}.reply");
     let body = format!(r#"{{"last_by_subj":"$KV.{KV_CANARY}.doctor.{tag}.none"}}"#);
+    // Host users have no MSG.GET. STREAM.INFO is a permitted request with
+    // a non-empty reply even on an empty canary.
+    let (request, body) = if c.who == Who::Role(Role::Host) {
+        (format!("{api}.STREAM.INFO.KV_{KV_CANARY}"), "{}".to_owned())
+    } else {
+        (format!("{api}.STREAM.MSG.GET.KV_{KV_CANARY}"), body)
+    };
     let sent = c
         .client
-        .publish_with_reply(
-            format!("{api}.STREAM.MSG.GET.KV_{KV_CANARY}"),
-            local(&k, false),
-            body.into(),
-        )
+        .publish_with_reply(request, local(&k, false), body.into())
         .await
         .map_err(|e| e.to_string());
     tries.push((REPLY_ROUTE, k, sent));
@@ -628,16 +636,30 @@ async fn probe_boundary(c: Plain) -> Result<Option<Boundary>, String> {
     read_boundary(c.accounts, &tries, read).await.map(Some)
 }
 
+pub async fn provision_hosts(bus: &Bus, cfg: &Config, sys: &dyn System) -> Result<(), BusError> {
+    use crate::users::{Registry, host_label};
+    if cfg.server.is_some() {
+        let reg = Registry::load(sys, &sys.env().expand(&cfg.paths.data_dir))
+            .map_err(|e| BusError::Nats(e.to_string()))?;
+        for user in reg.users.iter().filter(|u| u.role == Role::Host) {
+            let label = host_label(&user.name).map_err(|e| BusError::Nats(e.to_string()))?;
+            bus.provision_host(label).await?;
+        }
+    }
+    Ok(())
+}
+
 /// [`Hub::provision`] as `cred` (the configuration's own when called from the trait's
 /// plain method): create the streams and buckets, then [`upgrade_cleanup_as`].
 async fn provision_as(
     cfg: &Config,
-    _sys: &dyn System,
+    sys: &dyn System,
     cred: Option<hgl_ai_bus::Credential>,
 ) -> Result<(), BusError> {
     let bus = Bus::connect_configured(cfg, cred.clone()).await?;
     bus.provision_for(Default::default(), cfg.screen_controller()?.as_ref())
         .await?;
+    provision_hosts(&bus, cfg, sys).await?;
     for line in upgrade_cleanup_as(cfg, cred)
         .await
         .map_err(BusError::Nats)?
@@ -647,15 +669,34 @@ async fn provision_as(
     Ok(())
 }
 
+// Host requirements reported by health and paired with remedies in doctor.
+pub(crate) const HOST_CREDENTIAL: &str = "matching host credential";
+pub(crate) const HOST_ACCOUNTS: &str = "one account per role";
+
+pub(crate) fn host_feed_requirement(label: &str) -> String {
+    use hgl_ai_proto::host::{ORDERS, consumer};
+    format!("{ORDERS}/{} with both host filters", consumer(label))
+}
+
 /// [`Hub::health`] as `cred`.
 async fn health_as(
     cfg: &Config,
     cred: Option<hgl_ai_bus::Credential>,
 ) -> Result<Vec<String>, String> {
+    let matches_host = crate::host::matches_host(cfg, cred.as_ref());
     let c = connect_as(cfg, cred).await?;
     let (streams, buckets) = health_scope(c.who);
     let durables = durable_scope(c.who);
     let mut missing = Vec::new();
+    if c.who == Who::Role(Role::Host) {
+        if !matches_host {
+            missing.push(HOST_CREDENTIAL.into());
+        } else if !c.accounts {
+            missing.push(HOST_ACCOUNTS.into());
+        } else if crate::host::feed(&c, &cfg.host).await.is_err() {
+            missing.push(host_feed_requirement(&cfg.host));
+        }
+    }
     // The event responders' durables (hgl-ai#1006) are checked through the handle
     // of the scoped stream lookup itself: a role whose scope has no `HGL_EVENTS`
     // (the viewer) makes no request for it, a failed lookup is the one missing
@@ -747,6 +788,13 @@ async fn hosts_as(
     cfg: &Config,
     cred: Option<hgl_ai_bus::Credential>,
 ) -> Result<Vec<HostRecord>, String> {
+    // The process credential override can differ from the installed file.
+    if cred
+        .as_ref()
+        .is_some_and(hgl_ai_bus::Credential::is_host_management)
+    {
+        return Err("host management credentials cannot list fleet hosts".into());
+    }
     let bus = Bus::connect_configured(cfg, cred)
         .await
         .map_err(|e| e.to_string())?;
@@ -1171,7 +1219,7 @@ mod scope {
 
 /// [`BusHub::shared_inbox`] against a scripted broker: a late denial and a silent hub
 /// (r6 on #119).
-#[cfg(test)]
+#[cfg(all(test, feature = "integration-tests"))]
 mod probe {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

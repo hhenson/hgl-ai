@@ -277,6 +277,104 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "git-fixtures-integration"
+# The subordinate UID cases need native rootless Podman and live_scratch needs
+# an owner-provisioned repository. The other skips have dedicated steps.
+run = """
+cargo test --locked -p hgl-ai-tree --features integration-tests --lib -- tests:: \
+  --skip clean:: --skip layout:: --skip remove:: --skip slug:: --skip stale:: --skip scripted:: \
+  --skip failed_lock_probe --skip a_staged_copy_keeps --skip added_lines_are_numbered \
+  --skip removal_uses_rootless_podman --skip deep_rename_retries \
+  --skip a_stale_index_lock_does_not_stop_the_removal --skip a_turn_end_registers_only_the_tasks_clean_pushed_branch --skip detached_recovery &&
+cargo test --locked -p hgl-ai-roles --features integration-tests --lib -- \
+  note_send::tests::a_task_turn_stamps note_send::tests::an_event_publish_failure \
+  note_send::tests::confirmed_ready_requires_positive_pr_binding note_send::tests::ready_refuses &&
+cargo test --locked -p hgl-ai-gh --features integration-tests --lib -- \
+  batch::draft_title_tests::a_forgejo_rebuild batch::tests::batch_open_names_each \
+  batch::tests::batch_small_count_follows batch::tests::batch_counts_deleted_lines \
+  sequence::dispatch::tests::publication_judges gate::tests::github_lagging_base \
+  gate::carry::tests:: train::history::tests:: batch::git::tests:: \
+  batch::tests::batch_orders_two_parent batch::tests::batch_rejects_stacked \
+  coord::tests::dry_run_once coord::tests::a_failed_backlog_round_fails_once \
+  no_gh::no_repository_on_github_means_no_gh_process precheck::tests::merge_shape_ \
+  forge::tests::real_cli_launches forge::tests::forgejo_land:: \
+  exec::controller_merge::tests::only_exact_head --skip gate::carry::tests::land_check_ \
+  --skip a_forge_git_read_carries --skip classifies_push_failures --skip conflict_paths_escape \
+  --skip a_change_lands_through_forgejo --skip a_second_host_failure_alerts \
+  --skip a_thread_its_record_resolved --skip an_owner_thread_without_a_record \
+  --skip the_landing_adapter_keeps --skip the_second_host_alert_is_one &&
+cargo test --locked -p hgl-ai-forge --features integration-tests,test-util --lib -- \
+  forge::forgejo::numstat::tests::attribute_lines_agree forge::forgejo::numstat::tests::given_counts_equal \
+  exec::controller_merge::tests::controller_diagnostics exec::conditional::tests::rounds_over_ \
+  exec::conditional::tests::failures_are_classified &&
+cargo test --locked -p hgl-ai-release --features integration-tests,test-util --lib -- \
+  release_back::tests:: bump::publish::tests::the_release_host_check \
+  --skip supersession_requires_both --skip resume_publication_ \
+  --skip api_profile_without --skip clone_url_override --skip expired_claim_fork_push \
+  --skip fence_before_transfer --skip fenced_inflight_record --skip forgejo_and_github_pagination \
+  --skip forgejo_fallback_after --skip fork_bound_lease --skip fork_identity_preserves \
+  --skip link_header_commas --skip live_nats_bus --skip live_release_lease --skip multiple_link_headers \
+  --skip per_repo_profile --skip release_git_and_public --skip release_back::tests::public:: \
+  --skip virtual_lease_clock --skip release_back::tests::live_scratch:: --skip release_back::tests::promote::live_
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "process-fixtures-integration"
+run = """
+if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
+cargo test --locked -p hgl-ai-cap --features integration-tests --test cap -- \
+  --skip time_limit_terms_then_kills --skip stopper_ends_the_tree \
+  --skip the_process_group_reaches_an_orphan --skip a_forwarded_signal_before_start_is_not_rerun &&
+cargo test --locked -p hgl-ai-bridge --features integration-tests,test-util --lib -- holder::tests::dead_holders note_send::tests::assignment_finishes &&
+cargo test --locked -p hgl-ai-console --features integration-tests --test tls &&
+cargo test --locked -p hgl-ai-build --features integration-tests --lib -- \
+  orphan::tests::a_concurrent_run_update_wins \
+  exec::ssh::tests::a_direct_connection exec::ssh::tests::a_stalled_artifact \
+  exec::local::tests::a_cleanup_prunes exec::local::tests::confined_steps_drop &&
+cargo test --locked -p hgl-ai-build --features integration-tests --test remove &&
+cargo test --locked -p hgl-ai-build --features integration-tests --test recipes --test local -- \
+  unnamed_files_are_listed a_clone_whose_core a_plain_directory_inside a_recipe_is_not_run \
+  a_step_reads_the_sources concurrent_checkouts_share every_configured_sdk local_merge_uses_builder &&
+cargo test --locked -p hgl-ai-install --features integration-tests --lib -- \
+  system::tests::a_planted_symlink system::tests::a_separate_client_user \
+  system::tests::the_printed_token_step system::tests::the_secret_writer \
+  sys::tests::exec_ hub::probe:: \
+  doctor::macos::tests::checks_running_uids forge::reconcile::tests::push_create_only_branch &&
+cargo test --locked -p hgl-ai --features integration-tests --bin hgl-ai -- \
+  cmd::bridge::tests::a_failed_gh cmd::bridge::tests::a_gh_that_hangs cmd::bridge::tests::bad_json \
+  cmd::bridge::tests::graphql_closing cmd::bridge::tests::merged_branch cmd::bridge::tests::open_branch \
+  cmd::bridge::tests::reused_branch cmd::bridge::tests::task_branch \
+  cmd::bridge::tests::task_pr_identifies cmd::bridge::tests::task_pr_tells \
+  cmd::bridge::tests::the_blocking_lookup cmd::bridge::tests::the_title_from \
+  cmd::gh::crossing::tests::client_sends_term cmd::gh::crossing::tests::installed_helper_executes \
+  cmd::gh::crossing::tests::stale_recovery_requires cmd::gh::bump::tests::owner_client_binds \
+  cmd::build::tests::step_reaped cmd::build::tests::exit_143_without_parent &&
+cargo test --locked -p hgl-ai --features integration-tests --test non_utf8_args --test server_install_args
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "recipes/**", "ci/**"]
+memcap_gb = 32
+time = "40m"
+parser = "lines"
+needs = ["tool:cargo", "tool:git", "tool:nats-server"]
+
+[[step]]
+name = "server-install-pty-integration"
+run = "cargo test --locked -p hgl-ai --features integration-tests --test server_install_pty"
+platforms = ["linux"]
+paths = ["crates/**", "Cargo.*", ".cargo/**", "recipes/hgl-ai.toml"]
+memcap_gb = 16
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "tree-integration"
 run = "cargo test -p hgl-ai-tree --locked --features integration-tests -- a_stale_index_lock_does_not_stop_the_removal a_turn_end_registers_only_the_tasks_clean_pushed_branch"
 platforms = ["linux", "macos"]
@@ -433,7 +531,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "hub-health-integration"
-run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib hub::live::"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib -- hub::live:: host::live::"
 platforms = ["linux", "macos"]
 paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "crates/test-hub/**", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 cargo_group = "hub"
@@ -1062,7 +1160,10 @@ name = "hgl-ai-cli-integration"
 # (hgl-ai#938, hgl-ai#305). The narrower steps above still select individual cases for
 # a quick rerun; this runs every CLI integration target in full. Fails without
 # nats-server.
-run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --test build_cli --test bus_cli"
+run = """
+if [ "$(uname -s)" = Linux ]; then export HGL_AI_OOM_TESTS=1; fi
+cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli --test build_cli --test bus_cli
+"""
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/roles/**", "crates/seats/**", "crates/watchers/**", "crates/build/**", "crates/bus/**", "crates/cap/**", "crates/config/**", "crates/forge/**", "crates/release/**", "crates/gh/**", "crates/install/**", "crates/owner/**", "crates/proto/**", "crates/seatbelt/**", "crates/test-hub/**", "crates/tree/**", "crates/usage/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "crates/ci/**", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 parallel_safe = true
@@ -1114,7 +1215,7 @@ artifacts = [
 [[step]]
 name = "gh-live-integration"
 # Live nats-server tests for hgl-ai-gh (hgl-ai#908, hgl-ai#305). Fails without nats-server.
-run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests:: gate::tests::tier_gate_refuses_a_push_moved_main_or_relabel_before_the_merge gate::tests::a_lagging_pr_base_uses_current_main_for_tier_and_can_update coord::harvest::tests::harvest_two_coordinators_share_one_schedule_and_follow_period_changes coord::harvest::tests::harvest_restarts_after_reservation_and_after_publish batch::tests::batch_on_a_second_github_profile_writes_through_its_provider routing::tests::a_routing_write_reaches_each_repositorys_provider batch::tests::batch_hold_preserves_until_before_github_access batch::tests::batch_restarts_and_carries_only_with_green_ci gate::carry::tests::land_check_ batch::tests::clean_member_ batch::tests::batch_refuses_push_between_member_checks_and_publication batch::tests::batch_can_drop_several_findings_and_review_an_undrafted_tip batch::tests::batch_replays_a_commented_drop_after_member_moves_and_old_head_is_pruned batch::tests::batch_checks_the_account_that_writes forge::conformance_2b::an_unserved_fleet_alerts_the_controller_once forge::tests::forgejo::forgejo_conformance_unsupported_refusals_and_alerts_in_jetstream forge::tests::forgejo_write::a_fence_revoked_during_the_post_claim_read_posts_nothing forge::tests::forgejo_land::a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landing_finishes_once forge::tests::forgejo_land::a_second_host_failure_alerts_the_controller_once_across_attempts forge::tests::forgejo_land::an_owner_thread_without_a_record_blocks_the_landing forge::tests::forgejo_land::the_landing_adapter_keeps_finding_records_in_the_hub forge::tests::forgejo_land::a_thread_its_record_resolved_does_not_block_the_landing forge::tests::bot_request_binds_host_owner_and_credentials_in_real_cli_launches forge::tests::bump_execute_and_tag_push_bind_resolved_host_owner_and_credentials forge::tests::bump_resume_revalidates_changed_tap_target_before_publication forge::tests::conformance_unsupported_refusals_and_alerts_in_jetstream && cargo test -p hgl-ai-release --locked --features integration-tests --lib -- release_back::tests::live_nats_bus_store_round_trips_records_bumps_and_intake release_back::tests::live_release_lease_renews_past_max_age_and_fences_displaced_writer release_back::tests::fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holder_on_empty_dest release_back::tests::fence_before_transfer_blocks_empty_and_existing_writes_before_lock_moves_and_disjoint_e_repo release_back::tests::expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl release_back::tests::fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry release_back::tests::fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_across_bucket_recreation"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests:: gate::tests::tier_gate_refuses_a_push_moved_main_or_relabel_before_the_merge gate::tests::a_lagging_pr_base_uses_current_main_for_tier_and_can_update coord::harvest::tests::harvest_two_coordinators_share_a_tick_and_accept_early_manual_triggers coord::harvest::tests::harvest_restarts_after_reservation_and_after_publish batch::tests::batch_on_a_second_github_profile_writes_through_its_provider routing::tests::a_routing_write_reaches_each_repositorys_provider batch::tests::batch_hold_preserves_until_before_github_access batch::tests::batch_restarts_and_carries_only_with_green_ci gate::carry::tests::land_check_ batch::tests::clean_member_ batch::tests::batch_refuses_push_between_member_checks_and_publication batch::tests::batch_can_drop_several_findings_and_review_an_undrafted_tip batch::tests::batch_replays_a_commented_drop_after_member_moves_and_old_head_is_pruned batch::tests::batch_checks_the_account_that_writes forge::conformance_2b::an_unserved_fleet_alerts_the_controller_once forge::tests::forgejo::forgejo_conformance_unsupported_refusals_and_alerts_in_jetstream forge::tests::forgejo_write::a_fence_revoked_during_the_post_claim_read_posts_nothing forge::tests::forgejo_land::a_change_lands_through_forgejo_with_github_failing_and_a_stopped_landing_finishes_once forge::tests::forgejo_land::a_second_host_failure_alerts_the_controller_once_across_attempts forge::tests::forgejo_land::an_owner_thread_without_a_record_blocks_the_landing forge::tests::forgejo_land::the_landing_adapter_keeps_finding_records_in_the_hub forge::tests::forgejo_land::a_thread_its_record_resolved_does_not_block_the_landing forge::tests::bot_request_binds_host_owner_and_credentials_in_real_cli_launches forge::tests::bump_execute_and_tag_push_bind_resolved_host_owner_and_credentials forge::tests::bump_resume_revalidates_changed_tap_target_before_publication forge::tests::conformance_unsupported_refusals_and_alerts_in_jetstream && cargo test -p hgl-ai-release --locked --features integration-tests --lib -- release_back::tests::live_nats_bus_store_round_trips_records_bumps_and_intake release_back::tests::live_release_lease_renews_past_max_age_and_fences_displaced_writer release_back::tests::fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holder_on_empty_dest release_back::tests::fence_before_transfer_blocks_empty_and_existing_writes_before_lock_moves_and_disjoint_e_repo release_back::tests::expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl release_back::tests::fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry release_back::tests::fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_across_bucket_recreation"
 platforms = ["linux", "macos"]
 paths = [
     "release.toml",

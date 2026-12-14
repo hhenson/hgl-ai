@@ -20,6 +20,8 @@ impl Role {
     pub fn account(self) -> &'static str {
         match self {
             Role::Seat => "SEAT",
+            Role::Host => "HOST",
+            Role::HostRestart => "HOST_RESTART",
             Role::Lander => "LANDER",
             Role::Controller => "CONTROLLER",
             Role::Coord => "COORD",
@@ -176,6 +178,10 @@ pub const WRITE_NARROWED: &[&str] = &[
 /// The local subjects `role`'s users may not publish although an import allows them:
 /// each [`WRITE_NARROWED`] key of `HGL_STATE` that its row does not let the role write.
 pub fn publish_deny(role: Role) -> Vec<String> {
+    if role == Role::Host {
+        // No HGL_STATE import. This role has exact per-user allows.
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for row in access_table() {
         if let Target::Keys { bucket, keys } = &row.target
@@ -212,6 +218,14 @@ pub fn exports() -> BTreeMap<Service, Vec<Role>> {
 pub fn render_accounts(reg: &Registry) -> String {
     let used: std::collections::BTreeSet<Role> = reg.users.iter().map(|u| u.role).collect();
     let user_line = |u: &User, perms: Option<&str>| match perms {
+        Some(_) if u.role == Role::Host => format!(
+            "      {{ nkey: \"{}\", permissions: {{ publish: {}, subscribe: {{ allow: {} }} }} }}  # {} ({})\n",
+            u.nkey,
+            access_host::permissions(u, true),
+            conf_list(&subscribe_allow(u.role, &u.nkey)),
+            u.name,
+            u.role
+        ),
         Some(v) => format!(
             "      {{ nkey: \"{}\", permissions: {{ publish: ${v}, subscribe: {{ allow: {} }} }} }}  # {} ({})\n",
             u.nkey,
@@ -225,7 +239,10 @@ pub fn render_accounts(reg: &Registry) -> String {
         ),
     };
     let mut s = String::new();
-    for role in ACCOUNT_ROLES.iter().filter(|r| used.contains(r)) {
+    for role in ACCOUNT_ROLES
+        .iter()
+        .filter(|r| **r != Role::Host && used.contains(r))
+    {
         let local: Vec<String> = role_services(*role)
             .iter()
             .map(|x| local_subject(&x.subject))
@@ -287,6 +304,9 @@ pub fn render_accounts(reg: &Registry) -> String {
             ));
         }
         s.push_str("    ]\n  }\n");
+    }
+    if let Some(key) = &reg.probe {
+        s.push_str(&format!("  RELOAD {{ users: [{{ nkey: \"{key}\", permissions: {{ publish: {{ deny: [\">\"] }}, subscribe: {{ deny: [\">\"] }} }} }}] }}\n"));
     }
     s.push_str("}\n");
     s

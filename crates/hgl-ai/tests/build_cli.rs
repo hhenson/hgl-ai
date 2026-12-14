@@ -492,7 +492,10 @@ fn recipe_import_checks_fixture_builders_and_reports_active_gaps() {
     assert!(o.status.success(), "{}", text(&o));
     let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let fixture = hgl_ai_bus::read_credential(Path::new(&cfg.hub.token_file)).unwrap();
+    let bus = runtime
+        .block_on(hgl_ai_bus::Bus::connect_configured(&cfg, fixture))
+        .unwrap();
     let builder = |label: &str, platform: Platform, tools: &[&str]| {
         serde_json::from_value::<BuilderRecord>(serde_json::json!({
             "label": label,
@@ -677,7 +680,17 @@ needs = ["tool:node"]
     builder_only.hub.token_file = hub.dir.0.join("no-seat-token").display().to_string();
     builder_only.save(&hub.config).unwrap();
     let doctor = hub.run(&["--json", "doctor"]);
+    builder_only.host = "linux-a".into();
+    builder_only.save(&hub.config).unwrap();
+    let local = hub.run(&["--json", "doctor", "--local"]);
     cfg.save(&hub.config).unwrap();
+    let local: Vec<serde_json::Value> = serde_json::from_slice(&local.stdout).unwrap();
+    let gaps: Vec<_> = local
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .filter(|name| name.ends_with("recipe demo tools"))
+        .collect();
+    assert_eq!(gaps, ["builder linux-a recipe demo tools"]);
     let checks: Vec<serde_json::Value> = serde_json::from_slice(&doctor.stdout)
         .unwrap_or_else(|e| panic!("doctor JSON: {e}\n{}", text(&doctor)));
     for (label, install) in [
@@ -2235,7 +2248,7 @@ fn explicit_review_step_runs_despite_unrelated_pr_paths() {
     assert!(!text(&bad).contains("fixture-sensitive-data"));
     std::fs::write(
         &file,
-        "repo='demo'\n[[step]]\nname='new-step'\npaths=['tests/**']\nrun='true'\n",
+        "repo='demo'\n[[step]]\nname='new-step'\non=['nightly']\npaths=['tests/**']\nrun='true'\n",
     )
     .unwrap();
     // A review import records its seat: the host name is no substitute (hgl-ai#866).
@@ -2506,6 +2519,7 @@ run = 'test -f "$HGL_AI_BUILD_DIR/prepared" && rm "$HGL_AI_BUILD_DIR/prepared"'
         let mut cmd = hgl_ai();
         cmd.args(["--json", "build", "run", "demo", "--recipe"])
             .arg(&recipe)
+            .args(["--steps", "prepare,integration"])
             .arg("--build-dir")
             .arg(dir.0.join("build"))
             .arg("--log-dir")
@@ -2514,9 +2528,15 @@ run = 'test -f "$HGL_AI_BUILD_DIR/prepared" && rm "$HGL_AI_BUILD_DIR/prepared"'
             .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
             .env_remove("HGL_AI_TASK_DIR")
             .env_remove("HGL_AI_TURN")
-            .env("GITHUB_EVENT_NAME", event)
-            .env("GITHUB_REF", git_ref)
+            .env_remove("GITHUB_EVENT_NAME")
+            .env_remove("GITHUB_REF")
             .env("GIT_LITERAL_PATHSPECS", "1");
+        if !event.is_empty() {
+            cmd.env("GITHUB_EVENT_NAME", event);
+        }
+        if !git_ref.is_empty() {
+            cmd.env("GITHUB_REF", git_ref);
+        }
         if let Some(base) = base {
             cmd.args(["--pr-base", base]);
         }
@@ -2531,9 +2551,12 @@ run = 'test -f "$HGL_AI_BUILD_DIR/prepared" && rm "$HGL_AI_BUILD_DIR/prepared"'
     assert_eq!(step["selection"], "unrelated");
     assert!(step.get("log").is_none());
     assert_eq!(unrelated["steps"][0]["status"], "skipped");
+    let explicit_base = run("", "", Some(&base));
+    assert_eq!(explicit_base["steps"][1]["selection"], "unrelated");
 
     let missing = "0".repeat(40);
     for (event, git_ref, pr_base, reason) in [
+        ("", "refs/tags/v1.0", None, "release-tag"),
         ("push", "refs/tags/v1.0", Some(base.as_str()), "release-tag"),
         ("push", "refs/heads/main", Some(base.as_str()), "full"),
         (

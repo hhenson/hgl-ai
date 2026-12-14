@@ -2,6 +2,8 @@
 //! against a live `nats-server -js`. The hub cases compile only in the integration tier
 //! (`--features integration-tests`), where a missing `nats-server` fails.
 
+#![cfg(feature = "integration-tests")]
+
 #[cfg(feature = "integration-tests")]
 #[path = "bus_cli/forge_backup.rs"]
 mod forge_backup;
@@ -142,6 +144,14 @@ impl Hub {
             .auth_token(&token)
             .log_file(dir.0.join("nats.log"));
         Some(Self::finish(dir, &token, opts))
+    }
+
+    fn start_users(tag: &str, credential: &str, auth: &Auth<'_>) -> Option<Hub> {
+        Self::start_conf(tag, credential, |dir| {
+            let store = dir.join("store");
+            std::fs::create_dir_all(&store).unwrap();
+            render_conf("127.0.0.1", 0, &store, auth)
+        })
     }
 
     fn start_conf(
@@ -305,6 +315,142 @@ fn ok(o: &Output) -> String {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_doctor_with_host_credential_skips_fleet_buckets() {
+    use hgl_ai_proto::host::{ORDERS, consumer, subject};
+    use std::os::unix::fs::PermissionsExt;
+
+    let label = "test-host";
+    let durable = consumer(label);
+    let mut registry = Registry::default();
+    let admin = registry.issue("test-admin", HubRole::Admin, false).unwrap();
+    let host = registry
+        .issue("test-host-host", HubRole::Host, false)
+        .unwrap();
+    let hub = Hub::start_users("host-doctor", &admin, &Auth::Accounts(&registry)).unwrap();
+    ok(&hub.run(&["init"]));
+    // The installed path is missing. Only the process override identifies this user.
+    let installed = hub.dir.0.join("hub.token");
+    std::fs::remove_file(&installed).unwrap();
+    let override_path = hub.dir.0.join("agent.cred");
+    std::fs::write(&override_path, &host).unwrap();
+    std::fs::set_permissions(&override_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let doctor = |hub: &Hub, use_override: bool| {
+        let mut cmd = hub.cmd(&["--json", "doctor", "--local"]);
+        if use_override {
+            cmd.env(hgl_ai_config::CREDENTIAL_ENV, "~/agent.cred");
+        }
+        let output = cmd.env("HOME", &hub.dir.0).output().unwrap();
+        let checks: Vec<serde_json::Value> =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", err(&output)));
+        let check = |name: &str| checks.iter().find(|c| c["name"] == name).unwrap();
+        assert_eq!(check("token")["level"], "ok", "{checks:?}");
+        assert!(
+            check("token")["detail"]
+                .as_str()
+                .unwrap()
+                .contains("test-host-host (host)")
+        );
+        assert!(
+            !checks.iter().any(|c| c["name"] == "builder recipe tools"),
+            "{checks:?}"
+        );
+        check("hub").clone()
+    };
+
+    let missing = doctor(&hub, true);
+    assert_eq!(missing["level"], "fail", "{missing}");
+    assert!(missing["detail"].as_str().unwrap().contains(&durable));
+    let fix = missing["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("hub admin")
+            && fix.contains("hgl-ai init")
+            && fix.contains("on the hub with its server configuration"),
+        "{fix}"
+    );
+
+    let js = nats_for(&hub, &admin).await;
+    let stream = js.get_stream(ORDERS).await.unwrap();
+    // The right name and filter count are insufficient if one route is wrong.
+    stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            durable_name: Some(durable.clone()),
+            filter_subjects: vec![subject(label, false), subject("other", true)],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let wrong = doctor(&hub, true);
+    assert_eq!(wrong["level"], "fail", "{wrong}");
+    assert!(wrong["detail"].as_str().unwrap().contains(&durable));
+    assert_eq!(wrong["fix"], missing["fix"]);
+    stream.delete_consumer(&durable).await.unwrap();
+
+    let bus = Bus::connect_with(&hub.url, parse_credential(&admin).unwrap())
+        .await
+        .unwrap();
+    bus.provision_host(label).await.unwrap();
+    for restart in [false, true] {
+        js.publish(subject(label, restart), "pending".into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    assert_eq!(doctor(&hub, true)["level"], "ok");
+    std::fs::rename(&override_path, &installed).unwrap();
+    assert_eq!(doctor(&hub, false)["level"], "ok");
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.host = "other".into();
+    cfg.save(&hub.config).unwrap();
+    let mismatch = doctor(&hub, false);
+    assert_eq!(mismatch["level"], "fail");
+    assert!(
+        mismatch["fix"]
+            .as_str()
+            .unwrap()
+            .contains("other-host credential")
+    );
+
+    let single = Hub::start_users("host-single", &host, &Auth::Users(&registry)).unwrap();
+    std::fs::set_permissions(
+        single.dir.0.join("hub.token"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let layout = doctor(&single, false);
+    assert_eq!(layout["level"], "fail");
+    assert!(
+        layout["fix"]
+            .as_str()
+            .unwrap()
+            .contains("one account per role")
+    );
+    for check in [mismatch, layout] {
+        assert!(!check["fix"].as_str().unwrap().contains("hgl-ai init"));
+    }
+    let info = stream.consumer_info(&durable).await.unwrap();
+    assert_eq!(
+        (
+            info.num_pending,
+            info.num_ack_pending,
+            info.delivered.consumer_sequence
+        ),
+        (2, 0, 0)
+    );
+    let log = std::fs::read_to_string(hub.inner.log_path().unwrap()).unwrap();
+    for line in log
+        .lines()
+        .filter(|s| s.to_ascii_lowercase().contains("permission"))
+    {
+        assert!(
+            !line.contains("HGL_HOSTS") && !line.contains("HGL_BUILD"),
+            "{line}"
+        );
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
     use hgl_ai_proto::{Seat, TaskKey, TreeRecord};
     use hgl_ai_tree::testing::{git, remote};
@@ -319,11 +465,7 @@ async fn tree_remove_deregisters_missing_and_forget_is_admin_scoped() {
         } else {
             Auth::Users(&registry)
         };
-        let Some(hub) = Hub::start_conf("tree-remove", &seat_credential, |dir| {
-            let store = dir.join("store");
-            std::fs::create_dir_all(&store).unwrap();
-            render_conf("127.0.0.1", 0, &store, &auth)
-        }) else {
+        let Some(hub) = Hub::start_users("tree-remove", &seat_credential, &auth) else {
             return;
         };
         let write = |name: &str, credential: &str| {
@@ -779,6 +921,8 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             free_measured: false,
             updated_at: "20261204T090000Z".into(),
             bridge: Some(hgl_ai_proto::BridgeInstance {
+                running_version: String::new(),
+                started_at: String::new(),
                 id: "machine.instance".into(),
                 pid: 1234,
                 upgrading: false,
@@ -788,6 +932,9 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             seat_builds: None,
         };
         let builder_record = hgl_ai_proto::build::BuilderRecord {
+            running_version: String::new(),
+            started_at: String::new(),
+            pid: None,
             projected_bases: false,
             power: Default::default(),
             label: "lab1".into(),
@@ -924,7 +1071,7 @@ fn notes_send_wait_peek() {
     };
     assert_eq!(
         ok(&hub.run(&["init"])),
-        "provisioned HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_CAPS HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS HGL_TIMERS\n"
+        "provisioned HGL_ORDERS HGL_MANAGEMENT HGL_NOTES HGL_ROUTING HGL_OWNER HGL_USAGE_LOG HGL_STATE HGL_HOSTS HGL_TREES HGL_LOCKS HGL_ENDED HGL_THREADS HGL_METRICS HGL_CONSOLE HGL_SLACK HGL_SCREEN HGL_CAPS HGL_PRECHECK HGL_PRECHECK_REQUESTS HGL_PRECHECK_RUNS HGL_USAGE HGL_BUILD HGL_VERDICTS HGL_TIMERS\n"
     );
     let json: serde_json::Value = serde_json::from_str(&ok(&hub.run(&["--json", "init"]))).unwrap();
     assert!(

@@ -35,6 +35,7 @@ pub(crate) mod generated;
 pub(crate) mod owner_questions;
 pub(crate) mod signoff;
 pub(crate) mod stack;
+pub(crate) mod waiver;
 
 use std::collections::BTreeMap;
 
@@ -741,6 +742,13 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         return done(
             Kind::Blocked,
             format!("{prefix} {} closed BLOCKED", pr.state),
+            false,
+        );
+    }
+    if pr.held {
+        return done(
+            Kind::Blocked,
+            format!("{prefix} {} BLOCKED", crate::forge::LANDING_HOLD),
             false,
         );
     }
@@ -3715,6 +3723,13 @@ mod tests {
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
         assert!(o.line.contains(word), "{}", o.line);
         assert!(o.line.ends_with("BLOCKED"));
+    }
+
+    #[test]
+    fn a_held_pr_cannot_pass_the_gate_even_in_a_dry_run() {
+        let mut f = allowed();
+        f.pr.held = true;
+        blocked(&f, "hold label");
     }
 
     #[test]

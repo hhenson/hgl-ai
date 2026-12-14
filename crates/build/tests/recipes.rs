@@ -390,11 +390,13 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             "fmt",
             "clippy",
             "test",
+            "test-full",
             "runtime-plain",
             "runtime-plain-test",
             "runtime-sanitize",
             "runtime-sanitize-test",
             "sdk-plain",
+            "sdk-full",
             "sdk-sanitize",
             "build-tool-test",
             "core-cases",
@@ -419,11 +421,13 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             "fmt",
             "clippy",
             "test",
+            "test-full",
             "macos-runtime-plain",
             "macos-runtime-plain-test",
             "macos-runtime-sanitize",
             "macos-runtime-sanitize-test",
             "macos-sdk-plain",
+            "macos-sdk-full",
             "macos-core-cases",
             "macos-sdk-sanitize",
             "macos-core-cases-sanitize"
@@ -448,11 +452,12 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         "macos-runtime-plain",
         "macos-runtime-sanitize",
         "macos-sdk-plain",
+        "macos-sdk-full",
         "macos-core-cases",
         "macos-sdk-sanitize",
         "macos-core-cases-sanitize",
     ];
-    for s in &mac[3..] {
+    for s in &mac[4..] {
         assert_eq!(
             s.platforms.as_deref(),
             Some(&[Platform::Macos][..]),
@@ -556,20 +561,30 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
     assert!(doctest.url.contains("/refs/tags/v2.5.3"), "{}", doctest.url);
     assert!(plain.needs().contains(&Need::Source("doctest".into())));
 
-    // The SDK tests (--test hgraph, before hgl-compiler#1262 --test cpp;
-    // -- --ignored with a share of the job budget) and core's cases, plain and sanitized;
-    // the sanitized run has its own native cache.
-    let sdk_plain = mac.iter().find(|s| s.name == "macos-sdk-plain").unwrap();
-    let sdk_san = mac.iter().find(|s| s.name == "macos-sdk-sanitize").unwrap();
-    for (s, sanitized) in [(sdk_plain, false), (sdk_san, true)] {
+    // The gate and full plain runs share the SDK script. Sanitizers use
+    // the full ignored list and their own native cache.
+    let sdk_plain = step_of(&r, "macos-sdk-plain");
+    let sdk_san = step_of(&r, "macos-sdk-sanitize");
+    let sdk_full = step_of(&r, "macos-sdk-full");
+    for (s, sanitized) in [(sdk_plain, false), (sdk_full, false), (sdk_san, true)] {
         let run = s.run_for(Platform::Macos).unwrap();
         assert!(
-            run.contains(
-                "--test $([ -f crates/hgl_cli/tests/hgraph.rs ] && echo hgraph || echo cpp) \
-                 --message-format=json -- --ignored --test-threads=\"$cases\""
-            ),
+            run.contains("jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}"),
             "{run}"
         );
+        assert!(run.contains("cases=$((jobs < 8 ? jobs : 8))"), "{run}");
+        if sanitized {
+            assert!(
+                run.contains(
+                    "--test $([ -f crates/hgl_cli/tests/hgraph.rs ] && echo hgraph || echo cpp) \
+                     --message-format=json -- --ignored --test-threads=\"$cases\""
+                ),
+                "{run}"
+            );
+        } else {
+            assert!(run.contains("scripts/check-hgraph-sdk.sh"), "{run}");
+            assert!(run.contains(r#""$script" "$jobs" "$cases""#), "{run}");
+        }
         assert!(
             run.contains(r#"--config "profile.dev.package.'*'.opt-level=3""#),
             "{run}"
@@ -984,6 +999,7 @@ fn hgraph_core_wheel_tests_run_the_installed_consumers() {
 }
 
 /// Run git in `dir`: its exit status (0 or 1) and standard output.
+#[cfg(feature = "integration-tests")]
 fn git_in(dir: &std::path::Path, args: &[&str]) -> (i32, Vec<u8>) {
     let out = std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
@@ -999,6 +1015,7 @@ fn git_in(dir: &std::path::Path, args: &[&str]) -> (i32, Vec<u8>) {
 /// `unnamed_files_args`, and a change to one is found by the pathspecs the planner
 /// uses; a file a step's `paths` or an `inert` pattern names is in neither.
 #[test]
+#[cfg(feature = "integration-tests")]
 fn unnamed_files_are_listed_and_found_by_git() {
     let recipe = |inert: &str| {
         Recipe::parse(&format!(
@@ -1101,25 +1118,37 @@ fn unnamed_files_are_listed_and_found_by_git() {
 /// the base and the head touches them, or when a selected later step needs it.
 fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> Vec<String> {
     use hgl_ai_build::recipe::Need;
+    #[cfg(feature = "integration-tests")]
     let dir = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| git_in(dir.path(), args).0;
-    git(&["init", "-q"]);
-    std::fs::write(dir.path().join("README.md"), "base").unwrap();
-    git(&["add", "."]);
-    git(&["commit", "-q", "-m", "base"]);
-    for c in changed {
-        let f = dir.path().join(c);
-        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        std::fs::write(f, "change").unwrap();
-    }
-    git(&["add", "."]);
-    git(&["commit", "-q", "-m", "head"]);
+    #[cfg(feature = "integration-tests")]
+    let git = {
+        let git = |args: &[&str]| git_in(dir.path(), args).0;
+        git(&["init", "-q"]);
+        std::fs::write(dir.path().join("README.md"), "base").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "base"]);
+        for c in changed {
+            let f = dir.path().join(c);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "change").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "head"]);
+        git
+    };
+    let touched = |args: &[&str]| {
+        let specs = &args[args.iter().position(|s| *s == "--").unwrap() + 1..];
+        let scripted = changed.iter().any(|p| pathspec::pathspecs_match(specs, p));
+        #[cfg(feature = "integration-tests")]
+        assert_eq!(scripted, git(args) == 1, "{args:?} for {changed:?}");
+        scripted
+    };
     // hgl-ai#1742: with an `inert` list, a change nothing names runs every step.
     let unnamed = r.named_patterns().is_some() && {
         let specs = hgl_ai_build::recipe::unnamed_pathspecs(&r.every_named_pattern());
         let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
         args.extend(specs.iter().map(String::as_str));
-        git(&args) == 1
+        touched(&args)
     };
     let mut needed = std::collections::BTreeSet::new();
     let mut picked = Vec::new();
@@ -1131,7 +1160,7 @@ fn selected(r: &Recipe, p: hgl_ai_proto::build::Platform, changed: &[&str]) -> V
                 let specs: Vec<_> = paths.iter().map(|x| format!(":(top,glob){x}")).collect();
                 let mut args = vec!["diff", "--quiet", "--no-renames", "HEAD~1", "HEAD", "--"];
                 args.extend(specs.iter().map(String::as_str));
-                git(&args) == 1 || needed.contains(&s.name)
+                touched(&args) || needed.contains(&s.name)
             }
         };
         if on {
@@ -1263,7 +1292,7 @@ fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
     let p =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-compiler.toml");
     let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
-    let choose = r#"export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }"#;
+    let choose = r#"export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }"#;
     let mut seen = 0;
     for platform in [Platform::Linux, Platform::Macos] {
         for s in r.plan(platform, None).unwrap() {
@@ -1289,7 +1318,7 @@ fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
             }
         }
     }
-    assert_eq!(seen, 12, "the six Linux and six macOS SDK steps");
+    assert_eq!(seen, 14, "the seven Linux and seven macOS SDK steps");
 }
 
 /// hgl-ai#1213: hgl_core runs the rule-head check, body check, both
@@ -2308,8 +2337,8 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
     let linux_plan = r.plan(Platform::Linux, None).unwrap();
     assert_eq!(
         linux_plan.len(),
-        68,
-        "68 Linux steps in recipes/hgl-ai.toml"
+        71,
+        "71 Linux steps in recipes/hgl-ai.toml"
     );
     let pr_applicable: Vec<_> = linux_plan
         .iter()
@@ -2321,15 +2350,20 @@ fn hgl_ai_recipe_builds_the_x86_64_linux_release_package() {
         .collect();
     assert_eq!(
         pr_applicable.len(),
-        67,
-        "67 applicable Linux steps for PR builds (excluding main/release-only musl)"
+        70,
+        "70 applicable Linux steps for PR builds (excluding main/release-only musl)"
     );
-    assert!(
-        pr_applicable
-            .iter()
-            .any(|step| step.name == "release-back-credentials"),
-        "Linux PR builds include the release-back credential fixtures"
-    );
+    for name in [
+        "release-back-credentials",
+        "git-fixtures-integration",
+        "process-fixtures-integration",
+        "server-install-pty-integration",
+    ] {
+        assert!(
+            pr_applicable.iter().any(|step| step.name == name),
+            "missing {name} in the Linux PR plan"
+        );
+    }
     let s = step_of(&r, "package-x86_64-unknown-linux-musl");
     assert_eq!(s.platforms.as_deref(), Some(&[Platform::Linux][..]));
     assert_eq!(
@@ -2452,11 +2486,13 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("fmt", Some("lint")),
         ("clippy", Some("lint")),
         ("test", None),
+        ("test-full", None),
         ("runtime-plain", Some("cpp-plain")),
         ("runtime-plain-test", Some("cpp-plain")),
         ("runtime-sanitize", Some("cpp-sanitize")),
         ("runtime-sanitize-test", Some("cpp-sanitize")),
         ("sdk-plain", Some("sdk")),
+        ("sdk-full", Some("sdk")),
         ("sdk-sanitize", Some("sdk-sanitize")),
         ("build-tool-test", Some("core")),
         ("core-cases", Some("core")),
@@ -2466,6 +2502,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("macos-runtime-sanitize", Some("cpp-sanitize")),
         ("macos-runtime-sanitize-test", Some("cpp-sanitize")),
         ("macos-sdk-plain", Some("sdk")),
+        ("macos-sdk-full", Some("sdk")),
         ("macos-core-cases", Some("core")),
         ("macos-sdk-sanitize", Some("sdk-sanitize")),
         ("macos-core-cases-sanitize", Some("core")),
@@ -2604,7 +2641,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ] {
             assert!(!s.env.contains_key(key), "{} pins {key}", s.name);
         }
-        if s.name.starts_with("macos-sdk-") {
+        if s.name == "macos-sdk-sanitize" {
             let script = s.run_for(Platform::Macos).unwrap();
             assert!(script.contains("CMAKE_BUILD_PARALLEL_LEVEL=$((jobs / cases))"));
         }
@@ -2625,3 +2662,6 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         5
     );
 }
+
+#[path = "support/pathspec.rs"]
+mod pathspec;

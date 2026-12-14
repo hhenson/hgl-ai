@@ -48,6 +48,8 @@ fn host(name: &str, at: DateTime<Utc>, seats: Vec<SeatRecord>) -> HostRecord {
     HostRecord {
         host: name.into(),
         bridge: Some(BridgeInstance {
+            running_version: String::new(),
+            started_at: String::new(),
             id: format!("{name}.1"),
             pid: 42,
             upgrading: false,

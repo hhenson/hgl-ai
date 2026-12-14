@@ -45,12 +45,15 @@ if [[ -n $release ]]; then
   jq -e 'type == "array"' <<< "$assets" >/dev/null || fail 'Unexpected release assets from GitHub.'
 fi
 
-# Published, with every archive's digest equal to its published sidecar.
+# Published, with each archive's matching sidecar and uploaded bundle.
 published() {
   local target archive digest sidecar_id sidecar
   jq -e '.isDraft == false' <<< "$release" >/dev/null || return 1
   for target in "${targets[@]}"; do
     archive="hgl-ai-$VERSION-$target.tar.gz"
+    jq -e --arg n "$archive.sigstore.json" \
+      'any(.[]; .name == $n and .state == "uploaded" and (.size | type == "number" and . > 0))' \
+      <<< "$assets" >/dev/null || return 1
     digest=$(jq -r --arg n "$archive" '.[] | select(.name == $n and .state == "uploaded") | .digest' <<< "$assets")
     sidecar_id=$(jq -r --arg n "$archive.sha256" '.[] | select(.name == $n and .state == "uploaded") | .id' <<< "$assets")
     [[ $digest =~ ^sha256:[0-9a-f]{64}$ && $sidecar_id =~ ^[0-9]+$ ]] || return 1

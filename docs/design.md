@@ -548,7 +548,10 @@ and its complete platform step lists.
 
 For tag-triggered releases, the monitor checks each named workflow on the tag
 and merge SHA. The GitHub release target verifies uploaded asset and sidecar
-digests. A workflow-created tap PR must contain the exact rendered formula
+digests. Each optional `companions` extension in a GitHub release target
+requires a nonempty uploaded file named `ARCHIVE.EXTENSION` for every archive.
+Companions have no checksum sidecars and do not enter the tap formula.
+A workflow-created tap PR must contain the exact rendered formula
 from the tagged repository's `packaging/<formula>.rb.tmpl`, optionally with
 a verified bottle stanza from the release workflow. A target declaring a
 bottle requires that stanza. The default tap
@@ -3498,21 +3501,27 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
     the same tag never overlap.
   - The archives are built once per tag, and a run decides that from GitHub alone,
     since it cannot read the hub. Every run, by push or by hand, first asks GitHub
-    about its tag and R. When the release is published and its assets match their
-    sidecars, building and publishing are skipped as done; the tap step below still
-    runs. Otherwise it lists this
+    about its tag and R. A published hgl-ai release with matching sidecars and
+    all three nonempty uploaded provenance bundles skips building and publishing.
+    The tap step below still runs. Otherwise it lists this
     workflow's earlier runs on the tag's ref at R; the earliest whose build job
     succeeded and whose artifacts remain is the build run. The run takes the
-    archives, the sidecars and the formula from that run's artifacts and builds
+    archives, sidecars and bundles from that run's artifacts and builds
     nothing: a second build of one tag can give another digest. It builds only when
     there is no build run and the draft holds no asset. With assets and no build run
     it fails, and the owner decides whether to discard the draft. The concurrency
     group makes every earlier run finished when this is asked, so two starts queued
     before either is visible, with no id recorded anywhere, still build once. The
     publication intent keeps the build run's id as a copy; no run depends on it.
+  - Only the hgl-ai build job attests an archive. Its Sigstore bundle
+    `hgl-ai-VERSION-TARGET.tar.gz.sigstore.json` travels with it across retries.
+    Before executing an archive or publishing, `verify` checks the digest, repository,
+    Release workflow identity at the full ref, source ref and GitHub Actions issuer.
+    The Mac helper requires the version tag, so a same-named branch cannot supply
+    the tag's artifacts. Publication checks its download against the verified manifest.
   - Its publishing jobs keep what `ci/publish-release.sh` does today, in this order:
     first a preflight that changes nothing classes every asset already in the draft,
-    archive or sidecar, as matching the originals, conflicting, or an empty starter
+    archive, sidecar or bundle, as matching the originals, conflicting, or an empty starter
     left by a failed upload. One conflict fails the run with an alert, and the draft,
     starters included, is as it was. Only when every uploaded asset has passed are
     starters deleted and replaced and the missing ones added. A draft holding part of

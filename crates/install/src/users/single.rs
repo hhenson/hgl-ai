@@ -71,8 +71,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     match role {
         Role::Admin => return None,
         Role::Viewer => return Some(viewer()),
-        // Delegated recipe writes require isolated JetStream replies.
-        Role::ReviewRecipe => {
+        // Host operations and delegated recipe writes require isolated replies.
+        Role::Host | Role::HostRestart | Role::ReviewRecipe => {
             return Some(Permissions {
                 publish_allow: Vec::new(),
                 publish_deny: vec![">".into()],
@@ -227,6 +227,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 allow.push(format!("$KV.{KV_BUILD}.{COMPLETION_KEYS}"));
             }
             if role == Role::Coord {
+                allow.push(format!("$KV.{KV_BUILD}.nightly.>"));
                 allow.push(format!("{}.>", hgl_ai_proto::ROUTING_PREFIX));
                 allow.push(format!("$KV.{KV_METRICS}.>"));
                 allow.push(format!("$KV.{KV_PRECHECK}.counter.>"));
@@ -358,6 +359,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::ForgeAdaptor
         | Role::ForgeBackup
         | Role::ReviewRecipe
+        | Role::Host
+        | Role::HostRestart
         | Role::Admin => {
             unreachable!()
         }
@@ -394,6 +397,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             "coordinator",
             "watcher",
             hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
+            hgl_ai_proto::timer::SCHEDULE_NIGHTLY,
         ])),
         Role::Lander => allow.extend(events_feeds(&[
             "pin-updater",
@@ -476,7 +480,7 @@ pub fn render_authorization(reg: &Registry) -> String {
     let mut s = String::from("authorization {\n");
     let used: std::collections::BTreeSet<Role> = reg.users.iter().map(|u| u.role).collect();
     let mut vars = BTreeMap::new();
-    for role in used {
+    for role in used.into_iter().filter(|r| *r != Role::Host) {
         let Some(p) = permissions(role) else { continue };
         let var = format!("{}_PUBLISH", role.account());
         let mut publish = format!("allow = {}", conf_list(&p.publish_allow));
@@ -488,6 +492,13 @@ pub fn render_authorization(reg: &Registry) -> String {
     }
     s.push_str("  users = [\n");
     for u in &reg.users {
+        if u.role == Role::Host {
+            s.push_str(&format!(
+                "    {{ nkey: \"{}\", permissions: {{ publish: {}, subscribe: {{ allow: {} }} }} }}  # {} ({})\n",
+                u.nkey, access_host::permissions(u, false), conf_list(&subscribe_allow(u.role, &u.nkey)), u.name, u.role
+            ));
+            continue;
+        }
         match vars.get(&u.role) {
             Some(v) => s.push_str(&format!(
                 "    {{ nkey: \"{}\", permissions: {{ publish: ${v}, subscribe: {{ allow: {} }} }} }}  # {} ({})\n",

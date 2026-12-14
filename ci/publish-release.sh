@@ -12,8 +12,11 @@ files=()
 for target in "${targets[@]}"; do
   archive="hgl-ai-$VERSION-$target.tar.gz"
   [[ -f $archive && -f $archive.sha256 ]] || fail "Missing archive or SHA-256 sidecar for $target."
-  files+=("$archive" "$archive.sha256")
+  [[ -s $archive.sigstore.json ]] || fail "Missing or empty attestation bundle for $target."
+  files+=("$archive" "$archive.sha256" "$archive.sigstore.json")
 done
+manifest=$(sha256sum "${files[@]}")
+[[ $manifest == "${VERIFIED_MANIFEST:-}" ]] || fail 'Release files differ from the verified build.'
 tag=$VERSION
 api="repos/$GITHUB_REPOSITORY"
 check_tag() {

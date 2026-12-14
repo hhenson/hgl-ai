@@ -119,6 +119,7 @@ pub(super) fn rows() -> Vec<Row> {
         pull_one(1, "watcher"),
         // The coordinator's own fleet-health tick durable (hgl-ai#1423).
         pull_one(1, SCHEDULE_FLEET_HEALTH),
+        pull_one(1, hgl_ai_proto::timer::SCHEDULE_NIGHTLY),
         pull_one(3, "console"),
         Row {
             controller: R,

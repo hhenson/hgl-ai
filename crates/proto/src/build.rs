@@ -26,8 +26,10 @@ pub const COLD_BUILD_VERSION: u32 = 2;
 pub const WORKTREE_BUILD_VERSION: u32 = 3;
 /// An older builder must refuse an explicit trigger it would otherwise ignore.
 pub const TRIGGER_BUILD_VERSION: u32 = 4;
+/// Explicit full-suite or named-step jobs. Older builders must refuse these.
+pub const EXPLICIT_BUILD_VERSION: u32 = 5;
 /// Full release build of a pushed commit, with a protected reply.
-pub const RELEASE_BUILD_VERSION: u32 = 5;
+pub const RELEASE_BUILD_VERSION: u32 = EXPLICIT_BUILD_VERSION;
 /// Longest host-local worktree source path a job may carry.
 pub const MAX_WORKTREE_SOURCE: usize = 1024;
 /// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
@@ -637,6 +639,8 @@ pub enum Trigger {
     ReleaseTag,
     WorkflowDispatch,
     Nightly,
+    /// Only explicitly named steps, independent of event and changed paths.
+    Manual,
 }
 
 /// The body of a `build` note to `builder-<label>` (BUILD-6).
@@ -664,16 +668,17 @@ pub struct BuildJob {
     #[serde(default)]
     pub keep_going: bool,
     /// Check out and build from scratch, leaving the change's warm slot untouched. Cold
-    /// jobs use [`COLD_BUILD_VERSION`] so an older builder cannot ignore this request.
+    /// jobs use at least [`COLD_BUILD_VERSION`] so an older builder cannot ignore this request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cold: bool,
     /// A worktree build (hgl-ai#1321): `head` is a commit object made of the requester's
     /// worktree as it stands, not on `origin` and on no branch. The builder fetches it from
-    /// [`BuildJob::source`]. Never with a `verdict` or `full`; such a job uses
-    /// [`WORKTREE_BUILD_VERSION`] or [`TRIGGER_BUILD_VERSION`].
+    /// [`BuildJob::source`]. Never with a `verdict` or `full`. Such a job uses
+    /// at least [`WORKTREE_BUILD_VERSION`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worktree: bool,
-    /// Explicit worktree trigger (version 4) or remote release (version 5).
+    /// Explicit trigger independent of the task number. The wire name predates
+    /// version 5, when only worktree jobs could specify a trigger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_trigger: Option<Trigger>,
     /// Where on the builder's host the worktree's `head` commit object is read from: the
@@ -711,6 +716,13 @@ pub struct BuildJob {
 /// `proxy` the proxy's host label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuilderRecord {
+    /// Running process, absent on older heartbeats.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub running_version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
     /// The builder can reconstruct and verify the ordered train_base of a job.
     #[serde(default)]
     pub projected_bases: bool,
@@ -1462,7 +1474,7 @@ impl BuildJob {
     /// that is no gate build.
     pub fn verdict_key(&self, recipe: u64) -> Option<String> {
         // A worktree build gives no verdict, whatever else it asks.
-        if self.worktree {
+        if self.worktree || self.worktree_trigger.is_some() {
             return None;
         }
         let (name, base) = (self.verdict.as_deref()?, self.base.as_deref()?);
@@ -1475,6 +1487,15 @@ impl BuildJob {
         Some(key(&self.repo, self.issue, name, &self.head, base, recipe))
     }
 
+    /// A pinned full suite reports only to its protected reply address.
+    pub fn is_full_suite(&self) -> bool {
+        !self.worktree
+            && matches!(
+                self.worktree_trigger,
+                Some(Trigger::Nightly | Trigger::ReleaseTag)
+            )
+    }
+
     pub fn is_release(&self) -> bool {
         !self.worktree && self.worktree_trigger == Some(Trigger::ReleaseTag)
     }
@@ -1483,19 +1504,25 @@ impl BuildJob {
     /// id, head, repository or base of the wrong form, a disagreement with the note, a
     /// reply address other than its own, or a `notify` seat that may not get receipts.
     pub fn check(&self, n: &super::Note) -> Result<(), String> {
-        let version = if self.is_release() {
+        let version = if self.worktree_trigger == Some(Trigger::Manual) {
+            if self.verdict.is_some() || self.steps.as_ref().is_none_or(Vec::is_empty) {
+                return Err("a manual build needs named steps and gives no verdict".into());
+            }
+            EXPLICIT_BUILD_VERSION
+        } else if self.is_full_suite() {
             if self.issue != 0
                 || self.base.is_some()
+                || self.notify.is_some()
+                || self.verdict.is_some()
                 || self.steps.is_some()
                 || self.recipe_rev.unwrap_or_default() == 0
-                || self.notify.is_some()
             {
                 return Err(
-                    "a release requires a pinned recipe, every step and no PR or notify seat"
+                    "a full suite needs a pinned recipe, every step and no PR or notify seat"
                         .into(),
                 );
             }
-            RELEASE_BUILD_VERSION
+            EXPLICIT_BUILD_VERSION
         } else if let Some(trigger) = &self.worktree_trigger {
             if !self.worktree
                 || self.base.is_some()

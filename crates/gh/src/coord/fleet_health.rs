@@ -30,9 +30,32 @@ const WAIT: Duration = Duration::from_secs(30);
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ledger {
+    #[serde(default)]
+    nightly_through: i64,
     /// Makes each fault's note id unique, even after the ledger is lost.
     next: u64,
     active: BTreeMap<String, Fault>,
+}
+
+impl Ledger {
+    /// Before additional repositories, nightly keys were due:platform:class.
+    /// Move the whole fault so even a pending send retains its deduplication ID.
+    fn migrate_nightly_keys(&mut self) -> bool {
+        let mut renamed = Vec::new();
+        self.active.retain(|key, fault| {
+            if let Some(slot) = key.strip_prefix("nightly:")
+                && slot.matches(':').count() == 2
+            {
+                let repo = crate::tier::LANDING_REPO;
+                renamed.push((format!("nightly:{repo}:{slot}"), fault.clone()));
+                return false;
+            }
+            true
+        });
+        let changed = !renamed.is_empty();
+        self.active.extend(renamed);
+        changed
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +71,9 @@ struct Fault {
 /// What a round needs of the hub, so scripted ticks and fixtures run without one.
 #[allow(async_fn_in_trait)]
 trait Hub {
+    async fn nightlies(&self, _now: i64, through: i64, _out: &mut Vec<Finding>) -> Result<i64> {
+        Ok(through)
+    }
     /// The shared evaluator's findings at `now`.
     async fn findings(&self, now: DateTime<Utc>) -> Result<Vec<Finding>>;
     /// The ledger and its revision (0: none yet).
@@ -78,7 +104,14 @@ impl BusHub<'_> {
 }
 
 impl Hub for BusHub<'_> {
+    async fn nightlies(&self, now: i64, through: i64, out: &mut Vec<Finding>) -> Result<i64> {
+        super::nightly::health(self.bus, self.settings, now, through, out).await
+    }
+
     async fn findings(&self, now: DateTime<Utc>) -> Result<Vec<Finding>> {
+        if self.fleet.bridge_hosts.is_empty() {
+            return Ok(Vec::new());
+        }
         let snapshot = fleet_health::read(self.bus, now)
             .await
             .map_err(|e| invalid(format!("reading fleet health: {e}")))?;
@@ -129,6 +162,11 @@ impl Hub for BusHub<'_> {
 
 /// The controller's note: the fault, its evidence and when it was first seen.
 fn body(finding: &Finding, since: &str) -> String {
+    if matches!(finding, Finding::Nightly { .. }) {
+        return format!(
+            "[coord] Priority: fleet-health fault: {finding}\n\nFirst seen {since}. Route missing runs and builder faults to the operator. Triage test failures and hold affected PRs for confirmed serious regressions."
+        );
+    }
     format!(
         "[coord] Priority: fleet-health fault: {finding}\n\n\
          First seen {since}. Not repeated while it lasts; a new note follows only if it clears \
@@ -138,16 +176,20 @@ fn body(finding: &Finding, since: &str) -> String {
 
 /// One tick's comparison of the findings with the ledger.
 async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
-    let findings = hub.findings(now).await?;
+    let (mut ledger, mut revision) = hub.load().await?;
+    let mut findings = hub.findings(now).await?;
+    let through = hub
+        .nightlies(now.timestamp(), ledger.nightly_through, &mut findings)
+        .await?;
     let mut current = BTreeMap::new();
     for finding in &findings {
         current.entry(finding.incident_key()).or_insert(finding);
     }
-    let (mut ledger, mut revision) = hub.load().await?;
     let since = utc_stamp(now);
+    let migrated = ledger.migrate_nightly_keys();
     let before = ledger.active.len();
     ledger.active.retain(|key, _| current.contains_key(key));
-    let mut changed = ledger.active.len() != before;
+    let mut changed = migrated || ledger.active.len() != before;
     for key in current.keys() {
         if !ledger.active.contains_key(key) {
             let note_id = format!("fleet-health-{since}-{}", ledger.next);
@@ -192,7 +234,11 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
             }
         }
     }
-    if delivered {
+    let advanced = failure.is_none() && through > ledger.nightly_through;
+    if advanced {
+        ledger.nightly_through = through;
+    }
+    if delivered || advanced {
         hub.save(&ledger, revision).await?;
     }
     failure.map_or(Ok(()), Err)
@@ -202,7 +248,6 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
 pub async fn watch(b: &Bus, s: &Settings, fleet: &Fleet, turn_timeout: Duration) {
     if fleet.bridge_hosts.is_empty() {
         tracing::warn!("fleet-health delivery needs the expected hosts in [fleet.bridge_hosts]");
-        std::future::pending::<()>().await;
     }
     let hub = BusHub {
         bus: b,
@@ -210,12 +255,22 @@ pub async fn watch(b: &Bus, s: &Settings, fleet: &Fleet, turn_timeout: Duration)
         fleet,
         turn_timeout,
     };
-    loop {
-        if let Err(e) = watch_ticks(b, &hub).await {
-            tracing::warn!("reading fleet-health ticks: {e}");
-            tokio::time::sleep(RETRY).await;
+    // Independent durables and reconnects: the health check must keep
+    // working when nightly dispatch cannot start.
+    let serve_ticks = async |nightly: bool| {
+        loop {
+            let result = if nightly {
+                super::nightly::watch_ticks(b, s).await
+            } else {
+                watch_ticks(b, &hub).await
+            };
+            if let Err(e) = result {
+                tracing::warn!("reading coordinator ticks (nightly={nightly}): {e}");
+                tokio::time::sleep(RETRY).await;
+            }
         }
-    }
+    };
+    tokio::join!(serve_ticks(false), serve_ticks(true));
 }
 
 async fn watch_ticks(b: &Bus, hub: &BusHub<'_>) -> Result<()> {
@@ -255,6 +310,11 @@ async fn step(
 }
 
 /// [`step`] on the hub, for the live tests.
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) async fn check_now(hub: &BusHub<'_>, now: i64) -> Result<()> {
+    round(hub, DateTime::from_timestamp(now, 0).unwrap()).await
+}
+
 #[cfg(all(test, feature = "integration-tests"))]
 pub(crate) async fn handle_tick(
     tick: &hgl_ai_bus::TickDelivery<impl TickMessage>,

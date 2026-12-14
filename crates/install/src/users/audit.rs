@@ -81,6 +81,55 @@ pub fn audit(text: &str, reg: &Registry) -> std::result::Result<Audit, String> {
             match by_key.get(nkey) {
                 Some(user) => {
                     placed.entry(&user.nkey).or_default().push(name);
+                    let permissions = u.get("permissions");
+                    let allows = |kind| {
+                        permissions
+                            .and_then(|p| p.get(kind))
+                            .and_then(|p| p.get("allow"))
+                            .map(Value::items)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect::<std::collections::BTreeSet<_>>()
+                    };
+                    let publish = allows("publish");
+                    if user.role == Role::Host {
+                        let expected = access_host::allow(user, true);
+                        if expected.is_empty()
+                            || publish != expected.into_iter().collect()
+                            || allows("subscribe")
+                                != subscribe_allow(user.role, nkey).into_iter().collect()
+                            || permissions
+                                .and_then(|p| p.get("publish"))
+                                .and_then(|p| p.get("deny"))
+                                .is_some()
+                        {
+                            problems.push(format!(
+                                "{} lacks its exact host label and inbox grants",
+                                user.name
+                            ));
+                        }
+                    } else if matches!(
+                        user.role,
+                        Role::Seat
+                            | Role::Lander
+                            | Role::Builder
+                            | Role::Controller
+                            | Role::Coord
+                            | Role::HostRestart
+                    ) {
+                        let want = role_services(user.role);
+                        if publish.is_empty()
+                            || publish.iter().any(|p| {
+                                !want
+                                    .iter()
+                                    .any(|s| subject_covered(&local_subject(&s.subject), p))
+                            })
+                        {
+                            problems.push(format!("{} may publish beyond its role", user.name));
+                        }
+                    }
                     // Effective publish permissions: the narrowed keys its role's rows do
                     // not write must be denied, or an import covers them (hgl-ai#736). A
                     // file rendered before the deny existed has none.
@@ -105,6 +154,15 @@ pub fn audit(text: &str, reg: &Registry) -> std::result::Result<Audit, String> {
                         }
                     }
                 }
+                // A transient reload challenge has no registry entry and no
+                // imports. Both directions must be completely denied.
+                None if name == "RELOAD"
+                    && ["publish", "subscribe"].iter().all(|kind| {
+                        u.get("permissions")
+                            .and_then(|v| v.get(kind))
+                            .and_then(|v| v.get("deny"))
+                            .is_some_and(|v| v.items().iter().any(|s| s.as_str() == Some(">")))
+                    }) => {}
                 None => problems.push(format!(
                     "{name} has a user the registry lacks ({})",
                     fingerprint(nkey)

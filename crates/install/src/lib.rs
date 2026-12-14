@@ -5,6 +5,8 @@
 //! Every filesystem and process action goes through [`sys::System`], so a dry
 //! run ([`sys::DryRun`]) or a test fake never touches the host.
 
+// Let libtest capture diagnostics. Direct stdout writes can split result lines.
+#[cfg(not(test))]
 #[macro_use]
 extern crate hgl_ai_output;
 
@@ -14,6 +16,7 @@ pub mod conf;
 pub mod doctor;
 pub mod env;
 pub mod forge;
+pub mod host;
 pub mod hub;
 pub mod nats;
 pub mod server;

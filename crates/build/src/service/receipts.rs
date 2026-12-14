@@ -52,7 +52,7 @@ async fn retained(
     to: &Seat,
 ) -> Result<Option<Summary>, StoreError> {
     let id = ReceiptGeneration::Delivery(seq).message_id(to);
-    let retained = if job.is_release() {
+    let retained = if job.is_full_suite() {
         bus.retained_note_on(&to.builder_subject(), seq, &id)
             .await?
     } else {

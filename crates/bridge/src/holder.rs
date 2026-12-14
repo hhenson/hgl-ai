@@ -129,6 +129,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn dead_holders_of_this_host_only() {
         let me = std::process::id();
         let mut child = std::process::Command::new("true").spawn().unwrap();

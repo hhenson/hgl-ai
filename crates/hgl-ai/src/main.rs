@@ -1,11 +1,14 @@
 //! The `hgl-ai` command line (docs/design.md §2). Each command group lives in
 //! `cmd/<group>.rs` with its own arguments; this file only dispatches.
 
+// Let libtest capture diagnostics. Direct stdout writes can split result lines.
+#[cfg(not(test))]
 #[macro_use]
 extern crate hgl_ai_output;
 
 mod cmd;
 
+#[cfg(feature = "integration-tests")]
 use std::io::{self, Write as _};
 
 use clap::{Parser, Subcommand};
@@ -80,6 +83,9 @@ enum Command {
     Init,
     /// Check configuration, hub, agent CLIs, skills, services and disk.
     Doctor {
+        /// Check readiness here, omitting remote builders and release preflight.
+        #[arg(long, conflicts_with_all = ["builder_runtime", "fix"])]
+        local: bool,
         /// Check the Linux Podman builder as hgl_build.
         #[arg(long, value_parser = ["podman"])]
         builder_runtime: Option<String>,
@@ -159,6 +165,8 @@ enum Command {
     Fleet(cmd::fleet::Args),
     /// List live hosts.
     Hosts,
+    /// Run or probe the local host management agent.
+    Host(cmd::host::Args),
     /// The dispatch hold: seats that get no notes and start no turns until it clears.
     Hold(cmd::hold::Args),
     /// List and remove task worktrees.
@@ -204,6 +212,7 @@ enum Command {
 }
 
 fn main() {
+    hgl_ai_bus::upgrade::started_at();
     // Internal entry points, before the command line is parsed and before any runtime
     // starts (hgl-ai#1445): the helper a proxy stages on a POSIX remote, and the probe
     // doctor runs inside the Podman builder; and (hgl-ai#1449) the lock a macOS install
@@ -456,10 +465,17 @@ fn dispatch(
             Ok(0)
         }),
         Command::Doctor {
+            local,
             builder_runtime,
             fix,
             watch,
-        } => Box::pin(cmd::doctor::run(ctx, builder_runtime.is_some(), fix, watch)),
+        } => Box::pin(cmd::doctor::run(
+            ctx,
+            builder_runtime.is_some(),
+            fix,
+            watch,
+            local,
+        )),
         Command::Event(a) => Box::pin(cmd::event::run(ctx, a)),
         Command::Scheduler(a) => Box::pin(cmd::scheduler::run(ctx, a)),
         Command::Schedule(a) => Box::pin(cmd::schedule::run(ctx, a)),
@@ -470,6 +486,7 @@ fn dispatch(
         Command::State(a) => Box::pin(cmd::state::run(ctx, a)),
         Command::Sequence(a) => Box::pin(cmd::sequence::run(ctx, a)),
         Command::Fleet(a) => Box::pin(cmd::fleet::run(ctx, a)),
+        Command::Host(a) => Box::pin(cmd::host::run(ctx, a)),
         Command::Hosts => Box::pin(cmd::state::hosts(ctx)),
         Command::Hold(a) => Box::pin(cmd::hold::run(ctx, a)),
         Command::Tree(a) => Box::pin(cmd::tree::run(ctx, a)),

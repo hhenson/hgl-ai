@@ -341,7 +341,7 @@ async fn an_account_seat_confirms_its_reserved_generation_after_a_jetstream_rest
         "can_sleep":true,"seats":[{"seat":"w1","role":"implementor","runtime":"codex","family":"gpt","model":"worker"}],
         "memcap_gb":1,"work_root_free_gb":1,"updated_at":"now"})).unwrap();
     let p = Presence {
-        member: ServiceRecord::Bridge(rec),
+        member: ServiceRecord::Bridge(Box::new(rec)),
         claims: vec![lease.claim()],
         grace_secs: 2700,
         power: Default::default(),
