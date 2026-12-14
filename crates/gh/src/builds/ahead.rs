@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use hgl_ai_bus::{Bus, BusError};
-use hgl_ai_proto::build::{BuildStatus, MAX_TRAIN_BASE, check_build_id, verdict_platform};
+use hgl_ai_proto::build::{
+    BuildStatus, MAX_TRAIN_BASE, Platform, check_build_id, verdict_platform,
+};
 
 use super::{Dispatch, GateBuilds, LandingTrees, Requests, Want, store, store_err, verdict_for};
 use crate::forge::{self, Forge};
@@ -261,6 +263,12 @@ pub struct Queue {
     revision: Option<u64>,
 }
 
+/// Only the coordinator has inspected both the original and live bases.
+struct Refill<'a> {
+    active: &'a active::Active,
+    missing: BTreeMap<(u64, Platform), Position>,
+}
+
 impl Queue {
     pub async fn poll(
         &mut self,
@@ -312,7 +320,7 @@ impl Queue {
         request: &Replacement<'_>,
         targets: &[Target],
         report: &mut Report,
-        active: Option<&active::Active>,
+        refill: Option<&Refill<'_>>,
     ) -> Result<()> {
         let Replacement {
             bus,
@@ -338,10 +346,13 @@ impl Queue {
         for pos in report.positions.iter().filter(|p| !p.skip) {
             for name in names {
                 if let Some(platform) = verdict_platform(name) {
-                    let want = pos.want(repo, name, recipe);
+                    let position = refill
+                        .and_then(|r| r.missing.get(&(pos.pr, platform)))
+                        .unwrap_or(pos);
+                    let want = position.want(repo, name, recipe);
                     let mut pair = want.pair(platform);
                     if let Some((original, id)) =
-                        active.and_then(|a| a.matching(&want, platform, &pos.tree))
+                        refill.and_then(|r| r.active.matching(&want, platform, &pos.tree))
                     {
                         building.insert((pos.pr, platform, pos.tree.clone()), id.to_string());
                         pair = original.to_owned();
@@ -394,26 +405,35 @@ impl Queue {
             },
         );
         for pos in report.positions.iter_mut().filter(|p| !p.skip) {
-            let mut scoped = builds.ahead(&pos.parts);
-            scoped.at_ready = true;
-            scoped.asked = builds.asked.clone();
-            let trees = pos.trees();
             for name in names {
-                let key =
-                    verdict_platform(name).map(|platform| (pos.pr, platform, pos.tree.clone()));
+                let platform = verdict_platform(name);
+                let key = platform.map(|platform| (pos.pr, platform, pos.tree.clone()));
                 if let Some(id) = key.as_ref().and_then(|k| building.get(k)) {
                     pos.states
                         .push((name.clone(), super::VerdictState::Building(id.clone())));
                     continue;
                 }
+                let position = match refill {
+                    Some(r) => match platform.and_then(|p| r.missing.get(&(pos.pr, p))) {
+                        Some(position) => position,
+                        None => continue,
+                    },
+                    None => &*pos,
+                };
+                let mut scoped = builds.ahead(&position.parts);
+                // An explicit --ahead without a coordinator can still queue.
+                scoped.spare_only = refill.is_some();
+                scoped.at_ready = true;
+                scoped.asked = builds.asked.clone();
+                let trees = position.trees();
                 let state = Box::pin(verdict_for(
                     bus,
                     Requests::Ahead(&scoped, lock),
                     Some(&trees),
-                    &pos.want(repo, name, recipe),
+                    &position.want(repo, name, recipe),
                 ))
                 .await?;
-                if active.is_some()
+                if refill.is_some()
                     && let Some(key) = key
                     && let super::VerdictState::Building(id) = &state
                 {

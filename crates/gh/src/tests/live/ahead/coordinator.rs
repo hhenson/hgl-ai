@@ -103,9 +103,7 @@ async fn full_first_builder_keeps_queued_and_running_trees_on_the_second_tick() 
     use hgl_ai_proto::build::Platform;
     let mut t = Rig::start(false).await;
     let bus = &t.r.b;
-    let mut first = super::super::train::parked_builder(&t.r).await;
-    first.busy = 0;
-    bus.builder_put(&first).await.unwrap();
+    let mut first = Rig::idle_builder(&t.r).await;
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.review(8, &t.b, Verdict::Clean).await;
     t.reconcile(&mut Coordinator::default(), false)
@@ -225,7 +223,7 @@ async fn an_unreachable_queue_and_expired_run_fail_over_to_a_spare() {
     runs::verdict_put(bus, &jobs[1], &run, Some("20000101T000000Z".into()))
         .await
         .unwrap();
-    let mut first = super::super::train::parked_builder(&t.r).await;
+    let mut first = Rig::idle_builder(&t.r).await;
     let mut spare = first.clone();
     first.reachable = false;
     bus.builder_put(&first).await.unwrap();
@@ -269,7 +267,7 @@ async fn stale_and_retired_builders_release_ready_and_ahead_jobs() {
     t.reconcile(&mut coord, false).await.unwrap();
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 2);
-    let mut first = super::super::train::parked_builder(&t.r).await;
+    let mut first = Rig::idle_builder(&t.r).await;
     let mut spare = first.clone();
     first.updated_at = "20000101T000000Z".into();
     bus.builder_put(&first).await.unwrap();
@@ -290,7 +288,7 @@ async fn stale_and_retired_builders_release_ready_and_ahead_jobs() {
     }
     spare.state = "retired".into();
     bus.builder_put(&spare).await.unwrap();
-    super::super::train::parked_builder(&t.r).await;
+    Rig::idle_builder(&t.r).await;
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.jobs().await.len(), 4);
     t.r.stop().await;
@@ -428,6 +426,9 @@ async fn landing_cancels_the_queued_leader_and_closure_stops_the_running_survivo
 #[tokio::test]
 async fn same_patch_review_admits_the_leader_and_builds_its_follower_only_after_a_pass() {
     let mut t = Rig::start(false).await;
+    let mut builder = super::super::train::parked_builder(&t.r).await;
+    builder.busy = 0;
+    t.r.b.builder_put(&builder).await.unwrap();
     let seed = &t.r.seed;
     // Main and the reviewed branch touch opposite ends of the same file.
     let base = commit_on(
@@ -492,10 +493,32 @@ async fn same_patch_review_admits_the_leader_and_builds_its_follower_only_after_
 async fn clean_receipts_drive_replacements_and_a_landing_preserves_running_work() {
     let mut t = Rig::start(false).await;
     let mut coord = Coordinator::default();
+    let mut builder = super::super::train::parked_builder(&t.r).await;
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
     assert!(t.jobs().await.is_empty());
+    // Same receipt and main. The first free slot must suffice even before
+    // there's a second candidate or a manual gate.
+    builder.busy = 0;
+    t.r.b.builder_put(&builder).await.unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    let first = t.jobs().await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].issue, 7);
+    assert_eq!(first[0].base.as_ref(), Some(&t.main));
+    assert!(first[0].at_ready);
     t.review(8, &t.b, Verdict::Clean).await;
+    // The queued request already owns the advertised slot. A repeated
+    // idle heartbeat cannot spend it again, even after a restart.
+    t.r.b.builder_put(&builder).await.unwrap();
+    t.reconcile(&mut coord, false).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 1);
+    let mut leader = t.run(&first[0]).await;
+    leader.status = BuildStatus::Running;
+    runs::run_put(&t.r.b, &leader).await.unwrap();
+    builder.slots = 2;
+    builder.busy = 1;
+    t.r.b.builder_put(&builder).await.unwrap();
     let mut other = Coordinator::default();
     let (a, b) = tokio::join!(
         t.reconcile(&mut coord, false),
@@ -504,7 +527,13 @@ async fn clean_receipts_drive_replacements_and_a_landing_preserves_running_work(
     assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
     let jobs = t.jobs().await;
     assert_eq!(jobs.iter().map(|j| j.issue).collect::<Vec<_>>(), [7, 8]);
+    assert_eq!(jobs[0].id, first[0].id);
+    assert_eq!(jobs[1].train_base, [t.main.clone(), t.r.head.clone()]);
     let two = t.snapshot().await;
+    t.finish(&jobs[0], &two["positions"][0]["tree"], BuildStatus::Pass)
+        .await;
+    builder.busy = 0;
+    t.r.b.builder_put(&builder).await.unwrap();
     t.review(9, &t.c, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
     let jobs = t.jobs().await;
@@ -625,7 +654,7 @@ async fn retry_incomplete_projections_and_reconcile_an_interrupted_replacement()
     let mut t = Rig::start(false).await;
     let mut coord = Coordinator::default();
     let bus = &t.r.b;
-    let mut builder = super::super::train::parked_builder(&t.r).await;
+    let mut builder = Rig::idle_builder(&t.r).await;
     builder.projected_bases = false;
     bus.builder_put(&builder).await.unwrap();
     t.review(7, &t.r.head, Verdict::Clean).await;
@@ -665,7 +694,7 @@ async fn retry_incomplete_projections_and_reconcile_an_interrupted_replacement()
 async fn restart_finishes_an_unsent_follower_with_the_same_online_builder_and_id() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;
-    let mut builder = super::super::train::parked_builder(&t.r).await;
+    let mut builder = Rig::idle_builder(&t.r).await;
     builder.projected_bases = false;
     bus.builder_put(&builder).await.unwrap();
     t.review(7, &t.r.head, Verdict::Clean).await;
@@ -782,6 +811,7 @@ async fn a_manual_gate_reuses_a_pass_but_rechecks_a_changed_tree() {
 #[tokio::test]
 async fn manual_gate_dispatches_a_lone_candidate_but_leaves_an_active_survivor_to_the_queue() {
     let t = Rig::start(false).await;
+    super::super::train::parked_builder(&t.r).await;
     let mut coord = Coordinator::default();
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
@@ -806,6 +836,7 @@ async fn manual_gate_dispatches_a_lone_candidate_but_leaves_an_active_survivor_t
     assert_eq!(t.snapshot().await, lone);
     assert!(t.r.b.state_get("gate.ahead.demo").await.unwrap().is_none());
 
+    Rig::idle_builder(&t.r).await;
     t.review(8, &t.b, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
     t.review(7, &t.r.head, Verdict::Findings).await;
@@ -831,6 +862,7 @@ async fn manual_gate_publishes_a_lone_candidates_unsent_ready_intent_once_at_rea
     use sha2::{Digest, Sha256};
 
     let t = Rig::start(false).await;
+    super::super::train::parked_builder(&t.r).await;
     let bus = &t.r.b;
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.reconcile(&mut Coordinator::default(), false)
@@ -1024,21 +1056,37 @@ async fn a_clean_reply_after_a_failure_notice_survives_interrupted_eviction() {
 
 #[tokio::test]
 async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
-    use hgl_ai_proto::build::verdict_key;
+    use hgl_ai_proto::build::{Platform, verdict_key};
     let mut t = Rig::start(false).await;
     let mut coord = Coordinator::default();
     let bus = &t.r.b;
+    let mut other = Rig::idle_builder(&t.r).await;
+    other.label = "other".into();
+    other.inbox = builder_inbox("other").unwrap();
+    other.platform = if other.platform == Platform::Linux {
+        Platform::Macos
+    } else {
+        Platform::Linux
+    };
+    other.projected_bases = false;
+    t.s.gates
+        .get_mut("demo")
+        .unwrap()
+        .verdicts
+        .push(other.platform.to_string());
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.review(8, &t.b, Verdict::Clean).await;
     t.reconcile(&mut coord, false).await.unwrap();
     let original = t.snapshot().await;
     let tree = original["positions"][1]["tree"].as_str().unwrap();
     t.main = t.land(&t.main, &t.r.head);
+    // The missing platform can build the follower now, on actual main.
+    bus.builder_put(&other).await.unwrap();
     t.reconcile(&mut coord, true).await.unwrap();
     assert_eq!(t.jobs().await.len(), 2);
 
     // The original builder disappears. Recover B alone, once.
-    let mut spare = super::super::train::parked_builder(&t.r).await;
+    let mut spare = Rig::idle_builder(&t.r).await;
     bus.builder_del(&spare.label).await.unwrap();
     spare.label = "spare".into();
     spare.inbox = builder_inbox("spare").unwrap();
@@ -1052,6 +1100,12 @@ async fn after_landing_follow_the_original_dispatch_and_the_new_gate_pair() {
     assert_eq!(notes.len(), 1);
     let job: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
     assert_eq!(job.issue, 8);
+    let (notes, _) = bus.read_page(&[other.inbox], 1, 10).await.unwrap();
+    assert_eq!(notes.len(), 1);
+    let refill: BuildJob = serde_json::from_str(&notes[0].note.body).unwrap();
+    assert_eq!(refill.issue, 8);
+    assert_eq!(refill.base.as_ref(), Some(&t.main));
+    assert!(refill.train_base.is_empty());
 
     // A gate on real main now finds a failure outside the verdict bucket.
     let recipe = t.r.rev().await;

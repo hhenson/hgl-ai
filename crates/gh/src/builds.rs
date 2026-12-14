@@ -158,6 +158,8 @@ pub struct GateBuilds {
     pub requester: String,
     asked: Arc<Mutex<BTreeMap<String, Asked>>>,
     ahead: Option<Vec<String>>,
+    /// Automatic projections share the last free slot across repositories.
+    spare_only: bool,
     /// Queue behind landing builds, at Ready or on an explicit --ahead list.
     at_ready: bool,
 }
@@ -211,6 +213,7 @@ impl GateBuilds {
             requester: requester.into(),
             asked: Arc::default(),
             ahead: None,
+            spare_only: false,
             at_ready: false,
         }
     }
@@ -227,6 +230,7 @@ impl GateBuilds {
     pub(crate) fn ahead(&self, parts: &[String]) -> Self {
         let mut builds = Self::new(self.sender.clone(), &self.requester);
         builds.ahead = Some(parts.to_vec());
+        builds.spare_only = true;
         builds
     }
 
@@ -302,7 +306,7 @@ impl GateBuilds {
             && self.ahead.is_some()
             && (self.ahead.as_ref().is_some_and(|parts| !parts.is_empty())
                 && !builder.projected_bases
-                || !self.at_ready
+                || self.spare_only
                     && Box::pin(spare_builders(bus, vec![builder.clone()], builder.platform))
                         .await?
                         .is_empty())
@@ -903,10 +907,11 @@ async fn verdict_for(
             ))));
         };
         let pair = w.pair(platform);
-        // Repository leases serialize each train, but separate trains can
-        // compete for the same last slot before the builder's next heartbeat.
-        let capacity = if let Requests::Train(Some((builds, _))) = requests
-            && builds.ahead.is_some()
+        // Trains and clean queues can compete for the same last slot
+        // before the next heartbeat, even under separate repository leases.
+        let capacity = if let Requests::Train(Some((builds, _))) | Requests::Ahead(builds, _) =
+            requests
+            && builds.spare_only
         {
             match Box::pin(LandLock::acquire_named(
                 bus,
@@ -919,7 +924,7 @@ async fn verdict_for(
                 Ok(lease) => Some(lease),
                 Err(Error::Locked(_)) => {
                     return Ok(VerdictState::Missing(Some(
-                        "another train is scheduling builds".into(),
+                        "another queue is scheduling builds".into(),
                     )));
                 }
                 Err(error) => return Err(error),
@@ -1476,7 +1481,7 @@ async fn resolve(
         .collect();
     // A burst of requests lands between heartbeats (hgl-ai#1928).
     let mut live = Box::pin(committed(bus, live, platform)).await?;
-    if train && builds.ahead.is_some() {
+    if capacity.is_some() {
         live.retain(BuilderRecord::ready);
         if live.is_empty() {
             return Ok(VerdictState::Missing(Some(format!(
@@ -1541,7 +1546,7 @@ async fn resolve(
         })));
     };
     if let Some(capacity) = capacity {
-        capacity.confirm("train build slot").await?;
+        capacity.confirm("ahead build slot").await?;
     }
     let why = request::why(&live, &builder, None, Some(&slot));
     let a = Asked {

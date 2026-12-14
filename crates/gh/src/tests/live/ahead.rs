@@ -24,6 +24,14 @@ struct Rig {
 }
 
 impl Rig {
+    async fn idle_builder(r: &GateRig) -> hgl_ai_proto::build::BuilderRecord {
+        let mut builder = super::train::parked_builder(r).await;
+        builder.busy = 0;
+        builder.slots = 3;
+        r.b.builder_put(&builder).await.unwrap();
+        builder
+    }
+
     async fn manual(live: bool) -> Self {
         let mut rig = Self::start(live).await;
         rig.s.gates.get_mut("demo").unwrap().ahead = false;
@@ -35,7 +43,7 @@ impl Rig {
             .await
             .unwrap();
         if !live {
-            super::train::parked_builder(&r).await;
+            Self::idle_builder(&r).await;
         }
         let mut s = settings();
         s.gates.entry("demo".into()).or_default().verdicts = vec![r.name.into()];

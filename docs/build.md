@@ -866,9 +866,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     projects PRs passing Land items 1–4 and 6–7. It follows clean receipt order
     among unblocked PRs. Ancestors precede descendants. For shared unlanded
     history, projection and landing break cycles by fewest open tips contained,
-    then lowest PR number. Projection starts with two PRs and keeps a lone survivor.
-    Before the queue activates, a manual gate can request missing or lost builds
-    for the first clean PR on current `main`.
+    then lowest PR number. On each Ready watcher pass the coordinator fills
+    free builder slots in that order, even for one clean PR or an unchanged
+    queue (hgl-ai#2111). Queued deliveries count against capacity before the
+    next heartbeat. Trains and clean queues share a lease per platform.
+    Before the queue activates, a manual gate can still request a missing or
+    lost build for the first clean PR on current `main`.
     The coordinator follows live queued and running jobs across builders.
     A changed base can reuse a job for the same PR, tree, verdict and recipe.
     Different PRs can share an exact head, base, platform and recipe. Lost or

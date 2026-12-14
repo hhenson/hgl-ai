@@ -43,8 +43,8 @@ struct Snapshot {
     failed: BTreeMap<u64, Failure>,
     /// Only the builder can stop its steps and publish the terminal result.
     stopping: BTreeSet<String>,
-    /// A single initial candidate needs no ahead build. A single survivor
-    /// of a replacement can need one on a different base.
+    /// A lone candidate joins when it needs a build and capacity is available.
+    /// Once active the queue owns all survivors until it empties.
     active: bool,
 }
 
@@ -204,7 +204,7 @@ impl Coordinator {
                 list: &list,
                 stream: self.candidates.stream().to_owned(),
                 candidates: &mut self.candidates,
-                active,
+                active: &active,
                 follow_running,
             };
             let next = Box::pin(request.reconcile(&mut round, main, &mut old, drift)).await?;
@@ -226,7 +226,7 @@ struct Round<'a, F> {
     list: &'a [Candidate],
     stream: String,
     candidates: &'a mut Candidates,
-    active: active::Active,
+    active: &'a active::Active,
     follow_running: bool,
 }
 
@@ -359,7 +359,10 @@ impl Replacement<'_> {
             }
             record_bases(&mut next.bases, &report.positions);
             record_bases(&mut next.bases, &next.live_positions);
-            let mut retry = false;
+            let mut refill = Refill {
+                active: round.active,
+                missing: BTreeMap::new(),
+            };
             let mut evict = None;
             for target in &next.targets {
                 let pr = target.pr;
@@ -376,8 +379,7 @@ impl Replacement<'_> {
                         next.live_bases.get(&pr).map(String::as_str),
                         live,
                         &next.bases,
-                        &round.active,
-                        &mut retry,
+                        &mut refill,
                     ))
                     .await?
                 } else {
@@ -442,11 +444,24 @@ impl Replacement<'_> {
                 next.targets.retain(|t| t.pr != pr);
                 continue;
             }
-            next.active =
-                next.targets.len() >= 2 || ((old.active || drift) && !next.targets.is_empty());
+            // Each coordinator look samples capacity even without a new
+            // receipt. Recheck under the platform lease at dispatch. Never
+            // delay replacing obsolete jobs while the builders are full.
+            let available = !refill.missing.is_empty()
+                && crate::builds::free_builders(self.bus, &self.names)
+                    .await?
+                    .iter()
+                    .any(|b| {
+                        refill.missing.iter().any(|((_, platform), p)| {
+                            *platform == b.platform && (p.parts.is_empty() || b.projected_bases)
+                        })
+                    });
+            next.active = available
+                || next.targets.len() >= 2
+                || ((old.active || drift) && !next.targets.is_empty());
             // Even an empty queue must forget completed superseded IDs.
             let cleanup = round.follow_running && next.targets.is_empty();
-            if drift || cleanup || ((old.active || next.active) && ((changed && !landing) || retry))
+            if drift || cleanup || available || ((old.active || next.active) && changed && !landing)
             {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
                 revalidate(forge, repo, &next.main, &mut report).await?;
@@ -454,8 +469,7 @@ impl Replacement<'_> {
                     return Err(Error::Locked(report.stopped.unwrap_or_default()));
                 }
                 let mut queue = Queue::default();
-                Box::pin(queue.replace(self, &next.targets, &mut report, Some(&round.active)))
-                    .await?;
+                Box::pin(queue.replace(self, &next.targets, &mut report, Some(&refill))).await?;
                 next.queue_revision = queue.revision.expect("replaced queue");
                 for id in report.still_running {
                     tracing::info!(repo, id, "superseded ahead build still running");
@@ -487,8 +501,7 @@ impl Replacement<'_> {
         live_base: Option<&str>,
         live: Option<&Position>,
         bases: &BTreeMap<String, BaseParts>,
-        active: &active::Active,
-        retry: &mut bool,
+        refill: &mut Refill<'_>,
     ) -> Result<BTreeMap<String, Notice>> {
         let mut notices = BTreeMap::new();
         for name in &self.names {
@@ -506,9 +519,23 @@ impl Replacement<'_> {
                     found.push((raw, v));
                 }
             }
-            let building = verdict_platform(name)
-                .is_some_and(|platform| active.matching(&want, platform, &pos.tree).is_some());
-            *retry |= missing && !building && reuse(&found, &pos.tree).is_none();
+            if missing
+                && let Some(platform) = verdict_platform(name)
+                && refill.active.matching(&want, platform, &pos.tree).is_none()
+                && reuse(&found, &pos.tree).is_none()
+            {
+                // A landing can turn a synthetic base into real main while
+                // the builder is full. Start unasked work on the live base,
+                // but recover any prior intent with its original pair and ID.
+                let position = if let Some(live) = live
+                    && self.bus.state_get(&want.pair(platform)).await?.is_none()
+                {
+                    live
+                } else {
+                    pos
+                };
+                refill.missing.insert((pos.pr, platform), position.clone());
+            }
             for (raw, v) in found {
                 if v.word == VerdictWord::Fail
                     && v.head == pos.head
