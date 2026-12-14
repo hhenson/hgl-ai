@@ -215,8 +215,11 @@ impl TriggerSkip {
 }
 
 /// Per-step ccache outcomes, independent of Cargo freshness.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CxxStats {
+    /// First-parent main commit supplying the read-only backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
     pub hits: u32,
     pub misses: u32,
     pub uncacheable: u32,

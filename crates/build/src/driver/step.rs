@@ -12,6 +12,7 @@ use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
 use hgl_ai_proto::build::{FailedAttempt, StepStatus, StepSummary};
 
 pub(super) struct StepContext<'a> {
+    pub seed: Option<&'a ccache::Seed>,
     pub cxx_tools: BTreeMap<String, crate::exec::CxxTools>,
     pub started: std::time::Instant,
     pub selected_sdk: Option<(String, String)>,
@@ -187,6 +188,7 @@ impl StepContext<'_> {
             ccache::configure(
                 config,
                 tools,
+                self.seed,
                 self.ws,
                 &self.recipe.repo,
                 &scratch,
@@ -453,6 +455,9 @@ impl StepContext<'_> {
             && let Some(scratch) = &spec.scratch
         {
             st.cxx_cache = ccache::stats(ws, scratch);
+            if let Some(counts) = &mut st.cxx_cache {
+                counts.seed = self.seed.map(|seed| seed.commit.clone());
+            }
         }
         Completion {
             summary: st,

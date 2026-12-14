@@ -1649,6 +1649,79 @@ async fn an_explicit_cold_gate_verdict_sits_beside_the_warm_one() {
     );
 }
 
+/// Exercise the recorded lane, active recipe lookup, main fetch and receipt
+/// end to end. Pinning even the active revision cannot populate the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires HGL_AI_TEST_CCACHE_ARCHIVE and the recipe compiler"]
+async fn a_pinned_build_cannot_seed_the_next_active_build() {
+    use hgl_ai_proto::build::{EXPLICIT_BUILD_VERSION, Trigger, new_build_id};
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.builder_when("lab1", "builder startup", |_| true).await;
+    let lane = r.root.join("work/builder");
+    let generation =
+        std::fs::read_to_string(lane.join("generation")).unwrap_or_else(|_| "1".into());
+    let archives = lane.join(format!("sources.{}/archives", generation.trim()));
+    std::fs::create_dir_all(&archives).unwrap();
+    let pins = include_str!("fixtures/ccache.toml")
+        .split("[[step]]")
+        .next()
+        .unwrap();
+    let (source, compiler) = if cfg!(target_os = "macos") {
+        ("ccache-macos", "/usr/bin/clang++")
+    } else {
+        ("ccache-linux", "g++-15")
+    };
+    let text = format!(
+        r#"{pins}
+[[step]]
+name = "compile"
+run = '''
+set -e
+echo 'int f() {{return 1;}}' > unit.cpp
+"$CXX" -MD -MF unit.d -c unit.cpp -o unit.o
+test -s unit.o
+'''
+env = {{ CXX = "{compiler}" }}
+cxx_cache = {{ source = "{source}", mode = "plain", direct = true }}
+"#
+    );
+    let recipe = hgl_ai_build::Recipe::parse(&text).unwrap();
+    let hash = &recipe
+        .sources
+        .iter()
+        .find(|s| s.name == source)
+        .unwrap()
+        .sha256;
+    std::fs::copy(
+        std::env::var_os("HGL_AI_TEST_CCACHE_ARCHIVE").unwrap(),
+        archives.join(hash),
+    )
+    .unwrap();
+    let (_, rev) = store::recipe_put(&r.bus, &text, None).await.unwrap();
+    let main = &r.heads[1];
+    for (pinned, hits) in [(true, 0), (false, 0), (false, 1)] {
+        let mut job = r.job(&new_build_id(), main);
+        if pinned {
+            job.v = EXPLICIT_BUILD_VERSION;
+            job.worktree_trigger = Some(Trigger::Manual);
+            job.steps = Some(vec!["compile".into()]);
+            job.recipe_rev = Some(rev);
+        }
+        r.send(&job).await;
+        let summary = r.receipt(&job.id).await;
+        assert_eq!(summary.status, BuildStatus::Pass, "{summary:?}");
+        let stats = summary.steps[0].cxx_cache.as_ref().expect("ccache stats");
+        assert_eq!((stats.hits, stats.misses), (hits, 1 - hits));
+        assert_eq!(stats.seed.as_ref(), (hits == 1).then_some(main));
+    }
+    r.halt().await;
+    // TempDir cannot remove the sealed payload by itself.
+    let parent = std::fs::File::open(lane).unwrap();
+    hgl_ai_seatbelt::remove_at(&parent, c"cxx-store").unwrap();
+}
+
 /// A proposed recipe removes the required check and claims success. Only an exact
 /// admin import can select the new step. The gate still judges the active recipe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

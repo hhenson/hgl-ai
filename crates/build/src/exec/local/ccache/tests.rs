@@ -176,6 +176,7 @@ fn cross_job_objects_follow_compiler_inputs() {
     let archive = std::env::var_os("HGL_AI_TEST_CCACHE_ARCHIVE").unwrap();
     let archives = crate::exec::source::archive_dir(&local.sources_dir()).unwrap();
     fs::copy(archive, archives.join(&source.sha256)).unwrap();
+    three_builds(&local, &root, source, &config, cxx);
     for (i, (mode, header, flag, hits)) in [
         ("plain", 1, 1, 0),
         ("plain", 1, 1, 0), // the prior checkout cannot populate this cache
@@ -206,7 +207,15 @@ fn cross_job_objects_follow_compiler_inputs() {
             .unwrap();
         config.mode = mode.into();
         let mut env = vec![("CXX".into(), cxx.into())];
-        configure(&config, Some(&tools), &ws, &recipe.repo, &path, &mut env);
+        configure(
+            &config,
+            Some(&tools),
+            None,
+            &ws,
+            &recipe.repo,
+            &path,
+            &mut env,
+        );
         if i > 1 {
             fs::remove_file(job.join(LOG)).unwrap();
         }
@@ -281,4 +290,106 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
             fs::read_to_string(job.join(LOG)).unwrap()
         );
     }
+}
+
+// Two successive first-parent commits have the same tree. Give the third
+// build only the second cache, which contains no locally compiled results.
+fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, cxx: &str) {
+    let lane = root.join("seed #1 %");
+    let tree = "c".repeat(40);
+    let mut history = String::new();
+    let mut previous = None;
+    for i in 1..=3 {
+        let job = root.join(format!("replay {i}"));
+        fs::create_dir(&job).unwrap();
+        let path = job.display().to_string();
+        let ws = Workspace {
+            src: path.clone(),
+            build: path.clone(),
+            tmp: path.clone(),
+            job: Some(path.clone()),
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let tools = local
+            .ccache_tools(&ws, source, &job, &Cancel::default())
+            .unwrap();
+        let mut store = CxxStore::new(&lane, "demo", 1 << 30);
+        store.seed = store.select(&history).unwrap();
+        if i > 1 {
+            let seed = store.seed.as_ref().unwrap();
+            assert_eq!(seed.commit, (i - 1).to_string().repeat(40));
+            assert_ne!(previous.as_ref(), Some(&seed.path));
+            previous = Some(seed.path.clone());
+        }
+        let mut env = vec![("CXX".into(), cxx.into())];
+        configure(
+            config,
+            Some(&tools),
+            store.seed.as_ref(),
+            &ws,
+            "demo",
+            &path,
+            &mut env,
+        );
+        let apple = if cfg!(target_os = "macos") {
+            APPLE_COMPILER
+        } else {
+            ""
+        };
+        let out = replay_shell()
+            .current_dir(&job)
+            .envs(env)
+            .arg("-ec")
+            .arg(format!(
+                "{CHECK_TOOL}{apple}{}",
+                r#"
+                for n in 1 2 3; do
+                    echo "int f$n(){ return $n; }" > "$n.cpp"
+                    "$CXX" -g -MD -MF "$n.d" -c "$n.cpp" -o "$n.o"
+                    test -s "$n.o"
+                    test -s "$n.d"
+                done
+            "#
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let counts = stats(&ws, &path).unwrap();
+        let log = fs::read_to_string(job.join(LOG)).unwrap();
+        let hits = if i == 1 { 0 } else { 3 };
+        assert_eq!(
+            (counts.hits, counts.misses, counts.uncacheable),
+            (hits, 3 - hits, 0),
+            "build {i}: {log}"
+        );
+        assert_eq!(log.matches("remote_storage_hit").count(), hits as usize);
+        if i == 3 {
+            // Even on a passing build, automatic cleanup would make
+            // this cache incomplete. Force the same counter to advance.
+            let cleanup = replay_shell()
+                .env("CCACHE_CONFIGPATH", "/dev/null")
+                .env("CCACHE_DIR", job.join("ccache"))
+                .env("CCACHE_MAXSIZE", "1Ki")
+                .arg("-ec")
+                .arg(r#"exec "$1" --cleanup"#)
+                .arg("cleanup")
+                .arg(&tools.ccache)
+                .output()
+                .unwrap();
+            assert!(cleanup.status.success());
+            let error = store.publish(&ws, &tree).unwrap_err();
+            assert!(error.to_string().contains("after cleanup"), "{error}");
+        } else {
+            store.publish(&ws, &tree).unwrap();
+        }
+        assert!(!job.join("ccache").exists());
+        history = format!("{} {tree}\n{history}", i.to_string().repeat(40));
+    }
+    super::super::remove_dir(&lane).unwrap();
 }

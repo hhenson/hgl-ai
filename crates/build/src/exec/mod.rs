@@ -8,6 +8,7 @@
 pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
+pub use local::ccache::CxxStore;
 pub mod record;
 pub use hgl_ai_cap::remote_helper;
 pub(crate) mod remote_owner;
@@ -471,6 +472,16 @@ pub trait Executor: Send + Sync {
         _cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+    /// Only a native builder lane has a supervisor-owned cache store.
+    fn cxx_store(
+        &self,
+        _ws: &Workspace,
+        _repo: &str,
+        _url: &str,
+        _cancel: &Cancel,
+    ) -> Option<CxxStore> {
+        None
     }
     /// Optional compiler cache. Foreground and remote executors default to off.
     fn stage_ccache(

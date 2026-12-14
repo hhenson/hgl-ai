@@ -26,6 +26,7 @@ pub struct Local {
     platform: Platform,
     /// `<work_root>/builder`: clones and job directories.
     root: PathBuf,
+    cxx_cache_bytes: u64,
     sdk: BTreeMap<String, String>,
     git: Git,
     require_seatbelt: bool,
@@ -66,6 +67,7 @@ impl Local {
         Local {
             platform: Platform::current().unwrap_or(Platform::Linux),
             root,
+            cxx_cache_bytes: 0,
             sdk,
             git,
             require_seatbelt: false,
@@ -79,6 +81,11 @@ impl Local {
             toolchain_host: None,
             probe_observer: None,
         }
+    }
+
+    pub(crate) fn cxx_cache_gib(mut self, gib: u32) -> Self {
+        self.cxx_cache_bytes = u64::from(gib) << 30;
+        self
     }
 
     pub fn proxy_port(mut self, port: std::num::NonZeroU16) -> Self {
@@ -1551,6 +1558,16 @@ cargo fetch --offline --locked --target "$host""#;
             }
         }
         self.plain_sources(ws, sources, log_dir, cancel)
+    }
+
+    fn cxx_store(
+        &self,
+        ws: &Workspace,
+        repo: &str,
+        url: &str,
+        cancel: &Cancel,
+    ) -> Option<super::CxxStore> {
+        self.open_store(ws, repo, url, cancel)
     }
 
     fn stage_ccache(

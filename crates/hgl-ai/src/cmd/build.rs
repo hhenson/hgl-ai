@@ -1189,6 +1189,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     let opts = Options {
         sdk_authority: Default::default(),
+        cxx_origin: None,
         admission: None,
         only: revision_steps(a.steps.clone(), a.recipe_rev, &recipe, Platform::current())?,
         keep_going: a.keep_going,

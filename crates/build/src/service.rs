@@ -3256,6 +3256,11 @@ async fn execute_job(
         };
         let opts = Options {
             sdk_authority,
+            // Only the unpinned lookup above selects the active recipe.
+            cxx_origin: Some(driver::CxxOrigin {
+                url: checkout.url.clone(),
+                active: job.recipe_rev.is_none(),
+            }),
             admission: lane.step_pool.as_ref().map(|pool| pool.build()),
             only: job.steps.clone(),
             keep_going: job.keep_going,
@@ -4798,6 +4803,7 @@ where
                     hgl_ai_tree::Git::default(),
                 )
                 .proxy_port(cfg.egress.proxy_port)
+                .cxx_cache_gib(cfg.builder.cxx_cache_gib)
                 .require_seatbelt(require_seatbelt)
                 .rust_default(cfg.builder.rust_default.clone())
                 .rust(cfg.builder.rust)

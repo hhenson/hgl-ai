@@ -287,6 +287,26 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   even when they use different tool archives. Repository and mode namespaces
   separate their objects. Each build starts fresh, including in a warm slot.
 
+  A native lane also keeps up to `[builder] cxx_cache_gib` GiB of seeds and
+  candidates (default 96, zero disables reads and collection). After all
+  selected cache steps pass, the supervisor moves the build's cache out of
+  the job and records the pre-step tree. It rejects links, special files
+  and caches that ccache trimmed during the build.
+  Only active-recipe builds qualify. A worktree or `--recipe-rev` run,
+  including a review import, cannot contribute a candidate.
+
+  Before steps start, the supervisor fetches forge `main` through the lane's
+  checkout transport. A matching tree on its first-parent history advances
+  the seed only to a newer commit. The step summary names that commit.
+  ccache reads this seed through its read-only file backend and stores hits
+  in the fresh cache too. A failed lookup leaves ordinary compilation available.
+  Eviction starts with the oldest candidates and skips all active readers.
+
+  Profiled macOS steps have read-only access under the lane's fetch sources,
+  outside their work and cache grants. Elsewhere the store is under the builder
+  root. On native Linux, steps run as the store owner, so another change's step
+  can write the store as it can the SDK prefix (hgl-ai#2175).
+
   CMake uses `CMAKE_CXX_COMPILER_LAUNCHER`. Add `direct = true` for drivers
   invoking the step's `CXX` directly. GCC keys also cover the resolved
   front end and assembler.
