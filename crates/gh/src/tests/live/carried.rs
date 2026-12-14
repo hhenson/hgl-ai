@@ -77,9 +77,7 @@ async fn scenarios() {
     let delay = write("delay.rs", &lines("delay = 2ms", "unit = ms"));
     olds.insert("semantic", delay);
     git(path, &["switch", "--quiet", "main"]);
-    // `main` gains a version bump, which no pull request here touches, and changes the unit
-    // of the delay on the last line of a file the pull request changed.
-    write("Cargo.toml", "bump");
+    // Only the semantic case shares this file with main.
     write("delay.rs", &lines("delay = 0ms", "unit = s"));
 
     let mut heads: std::collections::BTreeMap<&str, String> = names
@@ -122,8 +120,14 @@ async fn scenarios() {
     heads.insert("delta", merge("delta", "main", &[]));
     // `main` changes the line the pull request changed: the merge needs a resolution.
     git(path, &["switch", "--quiet", "main"]);
-    let main = write("code.rs", "main's version");
+    write("code.rs", "main's version");
     heads.insert("conflict", merge("conflict", "main", &["-Xours"]));
+    // A manifest bump alone blocks carry even across a clean, disjoint merge.
+    git(path, &["switch", "--quiet", "-c", "global", "main"]);
+    olds.insert("global", write("code.rs", "global"));
+    git(path, &["switch", "--quiet", "main"]);
+    let main = write("Cargo.toml", "bump");
+    heads.insert("global", merge("global", "main", &[]));
 
     let mut s = settings();
     s.repos = vec![REPO.into()];
@@ -306,7 +310,11 @@ async fn scenarios() {
     let only_digest = |notes: &[hgl_ai_bus::StreamNote], line: String| {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].note.kind, Kind::Note);
-        assert!(notes[0].note.body.contains(&line), "{}", notes[0].note.body);
+        assert!(
+            notes[0].note.body.contains(&line),
+            "expected {line:?} in {}",
+            notes[0].note.body
+        );
     };
     let forwarded = |notes: &[hgl_ai_bus::StreamNote], name: &str| {
         assert_eq!(notes.len(), 2, "{notes:?}");
@@ -327,20 +335,20 @@ async fn scenarios() {
             ("receipt-carried", "candidate")
         );
 
-        // A clean merge of main's change into a file the pull request changed is no evidence
-        // either (hgl-ai#606, r6).
-        for name in ["conflict", "changed", "followed", "semantic"] {
+        // Even a clean merge cannot carry across a shared file or a global path.
+        for name in ["conflict", "changed", "followed", "semantic", "global"] {
             let (_, notes) = route(name, Verdict::Clean).await;
             only_digest(&notes, dropped(name));
         }
 
-        // The gate counts the same receipt at the clean merge's head, and at no other.
+        // The gate counts the same receipt only at the disjoint, non-global merge.
         for (name, counts) in [
             ("clean", true),
             ("conflict", false),
             ("changed", false),
             ("followed", false),
             ("semantic", false),
+            ("global", false),
         ] {
             let gh = github(&heads[name]);
             let carried =
