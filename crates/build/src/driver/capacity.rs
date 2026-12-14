@@ -3,39 +3,70 @@ use crate::recipe::Step;
 use std::io;
 use std::time::Duration;
 
-/// Both endpoints belong to the tick delta, even when several dispatches
-/// reuse it. Time since the last reading is not part of the observation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CpuInterval {
-    pub start: Duration,
-    pub end: Duration,
+/// Ignore tiny tick deltas when several builds dispatch together.
+const BURST: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct TickDelta<T> {
+    baseline: Option<(Duration, T)>,
+    idle: Option<(usize, Duration)>,
 }
 
-impl CpuInterval {
-    /// Idle cores are an interval average. Subtract the grant only for
-    /// the fraction before launch, rounding the reservation up (#2147).
-    pub fn unmeasured(self, jobs: usize, launch: Duration) -> usize {
-        if launch >= self.end {
-            return jobs;
+impl<T: Copy> TickDelta<T> {
+    fn observe(
+        &mut self,
+        now: Duration,
+        ticks: T,
+        minimum: Duration,
+        idle: impl Fn(T, T) -> Option<usize>,
+    ) {
+        if let Some((since, before)) = self.baseline {
+            if now.saturating_sub(since) < minimum {
+                return;
+            }
+            self.idle = idle(before, ticks).map(|n| (n, since));
         }
-        if launch <= self.start {
-            return 0;
-        }
-        let missing = (launch - self.start).as_nanos();
-        let span = (self.end - self.start).as_nanos();
-        (jobs as u128 * missing).div_ceil(span) as usize
+        self.baseline = Some((now, ticks));
     }
 }
 
 #[derive(Default)]
-pub(super) struct CpuWindow {
-    sample: Option<(Duration, u64, u64)>,
-    idle: Option<usize>,
-    pub interval: Option<CpuInterval>,
+pub(super) struct CpuWindow<T = (u64, u64)> {
+    average: TickDelta<T>,
+    recent: TickDelta<T>,
+    pub since: Option<Duration>,
+}
+
+impl<T: Copy> CpuWindow<T> {
+    /// A step can spend most of the interval in setup before using its
+    /// grant. Cap the average by the latest delta and keep the full grant
+    /// until that delta starts after launch. Dispatch bursts reuse both
+    /// the reading and its actual start, including across handover (#2147).
+    pub fn observe(
+        &mut self,
+        cores: usize,
+        now: Duration,
+        ticks: T,
+        minimum: Duration,
+        idle: impl Fn(T, T) -> Option<usize>,
+    ) -> usize {
+        self.average.observe(now, ticks, minimum, &idle);
+        // Missing the ledger wake can leave only a long average, even if
+        // that average starts at launch. Require a recent observation
+        // before releasing any grants. Allow one burst of coalesced reads.
+        self.recent.observe(now, ticks, BURST, idle);
+        self.since = self
+            .recent
+            .idle
+            .map(|(_, since)| since)
+            .filter(|&since| now.saturating_sub(since) <= super::schedule::LEDGER_POLL + BURST);
+        let average = self.average.idle.map_or(cores, |(n, _)| n);
+        self.recent.idle.map_or(average, |(n, _)| n.min(average))
+    }
 }
 
 impl CpuWindow {
-    /// Ignore sub-second bursts and the guest counters already included in user/nice.
+    /// Ignore guest counters already included in user/nice.
     pub fn update(&mut self, cores: usize, now: Duration, stat: &str) -> io::Result<usize> {
         let values = stat
             .lines()
@@ -51,22 +82,18 @@ impl CpuWindow {
             .get(3)
             .ok_or_else(|| io::Error::other("missing cpu idle ticks"))?;
         let total = values.into_iter().sum::<u64>();
-        if let Some((since, before, prev_idle)) = self.sample {
-            if now.saturating_sub(since) < Duration::from_secs(2) {
-                return Ok(self.idle.unwrap_or(cores));
-            }
-            if total > before {
-                let fraction = u128::from(idle.saturating_sub(prev_idle)) * cores as u128
-                    / u128::from(total - before);
-                self.idle = Some((fraction as usize).min(cores));
-                self.interval = Some(CpuInterval {
-                    start: since,
-                    end: now,
-                });
-            }
-        }
-        self.sample = Some((now, total, idle));
-        Ok(self.idle.unwrap_or(cores))
+        Ok(self.observe(
+            cores,
+            now,
+            (total, idle),
+            Duration::from_secs(2),
+            |(before, prev_idle), (total, idle)| {
+                let elapsed = total.checked_sub(before)?;
+                let free = idle.checked_sub(prev_idle)?;
+                (elapsed > 0 && free <= elapsed)
+                    .then(|| (u128::from(free) * cores as u128 / u128::from(elapsed)) as usize)
+            },
+        ))
     }
 }
 
@@ -74,7 +101,8 @@ impl CpuWindow {
 pub(super) struct Capacity {
     pub bytes: u64,
     pub cores: usize,
-    pub cpu_interval: Option<CpuInterval>,
+    /// Only grants launched by this tick are covered by the recent delta.
+    pub since: Option<Duration>,
 }
 
 impl Capacity {
@@ -89,7 +117,7 @@ impl Capacity {
         Ok(Self {
             bytes: available.saturating_sub(reserve),
             cores,
-            cpu_interval: None,
+            since: None,
         })
     }
 
@@ -166,30 +194,29 @@ mod tests {
             cpu.update(128, Duration::from_secs(sec), line).unwrap()
         };
         assert_eq!(read(&mut cpu, 0, "cpu  20 0 0 80"), 128);
-        assert_eq!(read(&mut cpu, 1, "cpu  120 0 0 80"), 128);
+        assert_eq!(read(&mut cpu, 1, "cpu  120 0 0 80"), 0);
         assert_eq!(read(&mut cpu, 3, "cpu  170 0 0 130 0 0 0 0 200"), 32);
-        let interval = CpuInterval {
-            start: Duration::ZERO,
-            end: Duration::from_secs(3),
-        };
-        assert_eq!(cpu.interval, Some(interval));
+        assert_eq!(cpu.since, None);
         assert_eq!(read(&mut cpu, 4, "cpu  170 0 0 230"), 32);
-        assert_eq!(cpu.interval, Some(interval));
+        assert_eq!(cpu.since, Some(Duration::from_secs(3)));
     }
 
     #[test]
-    fn charge_only_the_unmeasured_fraction_of_a_grant() {
-        let interval = CpuInterval {
-            start: Duration::from_secs(10),
-            end: Duration::from_secs(14),
+    fn bursts_keep_the_recent_delta_and_its_launch_cutoff() {
+        let mut cpu = CpuWindow::default();
+        let mut read = |ms, line| {
+            let idle = cpu.update(32, Duration::from_millis(ms), line).unwrap();
+            (idle, cpu.since)
         };
-        let charge = |sec| interval.unmeasured(10, Duration::from_secs(sec));
-        assert_eq!(charge(9), 0);
-        assert_eq!(charge(10), 0);
-        assert_eq!(charge(11), 3);
-        assert_eq!(charge(12), 5);
-        assert_eq!(charge(14), 10);
-        assert_eq!(charge(15), 10);
+        assert_eq!(read(0, "cpu 0 0 0 0"), (32, None));
+        assert_eq!(read(2000, "cpu 0 0 0 64"), (32, None));
+        let busy = (0, Some(Duration::from_secs(2)));
+        assert_eq!(read(3000, "cpu 32 0 0 64"), busy);
+        assert_eq!(read(3100, "cpu 32 0 0 67"), busy);
+        assert_eq!(
+            read(4000, "cpu 32 0 0 96"),
+            (16, Some(Duration::from_secs(3)))
+        );
     }
 
     #[test]

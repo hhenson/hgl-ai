@@ -700,10 +700,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     the leader waited for.
     Local CLI, container and SSH builds also run sequentially.
     At dispatch Linux shares idle cores measured from host CPU counters
-    over at least two seconds among ready groups. On both platforms an
-    unobserved launch reserves its full grant. For a launch during the
-    sample, deduct only the fraction of the grant preceding launch, rounded
-    up. The idle count already reflects CPU use from launch to sample end.
+    over at least two seconds among ready groups. On both platforms the
+    scheduler also samples on its one-second ledger wake while steps run.
+    The latest idle count caps the longer average so that a slow startup
+    cannot hide a busy host. Dispatches within 250 ms share that reading.
+    Each grant stays fully charged until the latest sample starts at or
+    after launch. If its start is over 1.25 seconds old, all grants count.
     Each group gets at least two jobs when memory allows. A job estimate
     limits `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
     `RUST_TEST_THREADS` to what fits in free memory and the step limit.

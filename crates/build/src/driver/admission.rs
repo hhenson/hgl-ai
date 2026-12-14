@@ -1,7 +1,7 @@
 //! One pool for the native builder service on the execution host. During a handover
 //! each builder process's pool also counts the steps the lane's other processes on the
 //! host hold, through their [`Ledger`]s (hgl-ai#1530), instead of waiting for them to end.
-use super::capacity::{Capacity, CpuInterval, CpuWindow};
+use super::capacity::{Capacity, CpuWindow};
 use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
@@ -74,12 +74,16 @@ impl Running {
         self.slice.as_deref().and_then(read).unwrap_or(0)
     }
 
-    fn starting_jobs(&self, interval: Option<CpuInterval>) -> usize {
-        self.launched
-            .zip(interval)
-            .map_or(self.jobs, |(launch, interval)| {
-                interval.unmeasured(self.jobs, launch)
-            })
+    fn starting_jobs(&self, since: Option<Duration>) -> usize {
+        if self
+            .launched
+            .zip(since)
+            .is_some_and(|(launch, start)| launch <= start)
+        {
+            0
+        } else {
+            self.jobs
+        }
     }
 }
 
@@ -145,16 +149,16 @@ impl Host {
         let sample = move || {
             #[cfg(target_os = "macos")]
             if profiles {
-                let (cores, cpu_interval) = super::mac_cpu::free(cores, monotonic())?;
+                let (cores, since) = super::mac_cpu::free(cores, monotonic())?;
                 return Ok(Capacity {
-                    cpu_interval,
+                    since,
                     bytes: total,
                     cores,
                 });
             }
             if let Some(share) = session {
                 return Ok(Capacity {
-                    cpu_interval: None,
+                    since: None,
                     bytes: total,
                     cores: share,
                 });
@@ -164,7 +168,7 @@ impl Host {
                 window.update(cores, monotonic(), &std::fs::read_to_string("/proc/stat")?)?;
             let mut free =
                 Capacity::linux(idle, reserve, &std::fs::read_to_string("/proc/meminfo")?)?;
-            free.cpu_interval = window.interval;
+            free.since = window.since;
             Ok(free)
         };
         sample()?;
@@ -196,7 +200,7 @@ impl Host {
             total,
             move || {
                 Ok(Capacity {
-                    cpu_interval: None,
+                    since: None,
                     bytes: total,
                     cores,
                 })
@@ -280,7 +284,7 @@ impl Host {
                 r.bytes,
                 first,
                 r.rss(self.rss),
-                r.starting_jobs(free.cpu_interval),
+                r.starting_jobs(free.since),
             );
         }
         #[cfg(target_os = "macos")]
@@ -307,6 +311,12 @@ impl Host {
     /// wakes no waiter here.
     pub(crate) fn shared(&self) -> bool {
         self.ledger.is_some()
+    }
+
+    /// Use the existing ledger wake to keep a recent CPU baseline even
+    /// when all steps are running. Admission still samples under the gate.
+    pub(super) fn refresh_capacity(&self) {
+        let _ = (self.sample)();
     }
 
     /// Rewrite this pool's record if its last write failed (hgl-ai#1530 r23): a pool that
@@ -1126,7 +1136,7 @@ mod tests {
                 32 << 30,
                 || {
                     Ok(Capacity {
-                        cpu_interval: None,
+                        since: None,
                         bytes: 32 << 30,
                         cores: 32,
                     })
@@ -1166,7 +1176,7 @@ mod tests {
             100,
             || {
                 Ok(Capacity {
-                    cpu_interval: None,
+                    since: None,
                     bytes: 50,
                     cores: 16,
                 })
@@ -1223,7 +1233,7 @@ mod tests {
                 80 << 30,
                 || {
                     Ok(Capacity {
-                        cpu_interval: None,
+                        since: None,
                         bytes: 80 << 30,
                         cores: 12,
                     })
@@ -1378,7 +1388,7 @@ mod tests {
                 || {
                     RSS.store(20, Ordering::SeqCst);
                     Ok(Capacity {
-                        cpu_interval: None,
+                        since: None,
                         bytes: 32,
                         cores: 32,
                     })
@@ -1479,6 +1489,65 @@ mod tests {
     }
 
     #[test]
+    fn late_cpu_ramp_limits_local_and_handover_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let measured = Arc::new(Mutex::new(Capacity {
+            bytes: 128 << 30,
+            cores: 32,
+            since: None,
+        }));
+        let pool = || {
+            let reading = measured.clone();
+            Host::with_ledger(
+                128 << 30,
+                move || Ok(*reading.lock().unwrap()),
+                true,
+                Some(Ledger::open(dir.path()).unwrap()),
+            )
+        };
+        let (local, incoming) = (pool(), pool());
+        let client = local.build().client(|| {});
+        let step = step("memory_per_job_mib=512");
+        let first = client.admit(0, "demo", &step, 2).unwrap().unwrap();
+        let second = client.admit(1, "demo", &step, 1).unwrap().unwrap();
+        for held in [&first, &second] {
+            assert_eq!(held.jobs, 16);
+            held.registration()
+                .record_start(None, Duration::from_secs(1));
+        }
+        let check = |window: &mut CpuWindow, at, ticks, expected| {
+            let cores = window.update(32, Duration::from_secs(at), ticks).unwrap();
+            *measured.lock().unwrap() = Capacity {
+                bytes: 128 << 30,
+                cores,
+                since: window.since,
+            };
+            for pool in [&local, &incoming] {
+                let c = pool.build().client(|| {});
+                assert_eq!(
+                    c.admit(0, "demo", &step, 1).unwrap().unwrap().jobs,
+                    expected
+                );
+            }
+        };
+        // Two one-core setups from seconds 1 to 3, then all 32 cores busy.
+        // The four-second average still shows 23 idle cores.
+        let mut sparse = CpuWindow::default();
+        check(&mut sparse, 0, "cpu 0 0 0 0", 2);
+        check(&mut sparse, 4, "cpu 36 0 0 92", 2);
+        let mut delayed = CpuWindow::default();
+        check(&mut delayed, 0, "cpu 0 0 0 0", 2);
+        check(&mut delayed, 1, "cpu 0 0 0 32", 2);
+        check(&mut delayed, 4, "cpu 36 0 0 92", 2);
+        let mut sampled = CpuWindow::default();
+        check(&mut sampled, 0, "cpu 0 0 0 0", 2);
+        check(&mut sampled, 1, "cpu 0 0 0 32", 2);
+        check(&mut sampled, 2, "cpu 2 0 0 62", 30);
+        check(&mut sampled, 3, "cpu 4 0 0 92", 30);
+        check(&mut sampled, 4, "cpu 36 0 0 92", 2);
+    }
+
+    #[test]
     fn staggered_legacy_steps_keep_the_sdk_job_budget() {
         let mut window = CpuWindow::default();
         let mut read = |ms, stat| {
@@ -1486,7 +1555,7 @@ mod tests {
             Capacity {
                 bytes: 128 << 30,
                 cores,
-                cpu_interval: window.interval,
+                since: window.since,
             }
         };
         let measured = Arc::new(Mutex::new(read(0, "cpu 0 0 0 0")));
@@ -1506,7 +1575,9 @@ mod tests {
             super::super::capacity::bound_jobs(permit.jobs, &mut env)
         };
         assert_eq!(sdk_jobs(), 2); // No ticks yet, keep the whole starting grant.
-        *measured.lock().unwrap() = read(5000, "cpu 28 0 0 100");
+        *measured.lock().unwrap() = read(4000, "cpu 112 0 0 400");
+        assert_eq!(sdk_jobs(), 2); // The only delta straddles launch.
+        *measured.lock().unwrap() = read(5000, "cpu 140 0 0 500");
         assert_eq!(sdk_jobs(), 16);
     }
 
@@ -1516,7 +1587,7 @@ mod tests {
         let measured = Arc::new(Mutex::new(Capacity {
             bytes: 64 << 30,
             cores: 32,
-            cpu_interval: None,
+            since: None,
         }));
         let pool = || {
             let reading = measured.clone();
@@ -1541,25 +1612,10 @@ mod tests {
         check(&b);
         held.registration()
             .record_start(None, Duration::from_secs(1));
-        // Half the 16-job launch is visible in the average. Both pools
-        // should subtract the remaining eight from the 24 idle cores.
-        *measured.lock().unwrap() = Capacity {
-            bytes: 64 << 30,
-            cores: 24,
-            cpu_interval: Some(CpuInterval {
-                start: Duration::ZERO,
-                end: Duration::from_secs(2),
-            }),
-        };
-        check(&a);
-        check(&b);
         *measured.lock().unwrap() = Capacity {
             bytes: 64 << 30,
             cores: 16,
-            cpu_interval: Some(CpuInterval {
-                start: Duration::from_secs(2),
-                end: Duration::from_secs(4),
-            }),
+            since: Some(Duration::from_secs(2)),
         };
         check(&a);
         check(&b);
@@ -1582,7 +1638,7 @@ mod tests {
     #[test]
     fn waiting_steps_sample_again_at_dispatch() {
         let available = Arc::new(Mutex::new(Capacity {
-            cpu_interval: None,
+            since: None,
             bytes: 5,
             cores: 2,
         }));
@@ -1595,13 +1651,13 @@ mod tests {
         assert_eq!(
             small.free,
             Capacity {
-                cpu_interval: None,
+                since: None,
                 bytes: 5,
                 cores: 2
             }
         );
         *available.lock().unwrap() = Capacity {
-            cpu_interval: None,
+            since: None,
             bytes: 89,
             cores: 42,
         };
@@ -1609,7 +1665,7 @@ mod tests {
         assert_eq!(
             admitted.free,
             Capacity {
-                cpu_interval: None,
+                since: None,
                 bytes: 88,
                 cores: 42
             }
@@ -1672,7 +1728,7 @@ mod tests {
                 100,
                 || {
                     Ok(Capacity {
-                        cpu_interval: None,
+                        since: None,
                         bytes: 100,
                         cores: 8,
                     })
@@ -1726,7 +1782,7 @@ mod tests {
             100,
             || {
                 Ok(Capacity {
-                    cpu_interval: None,
+                    since: None,
                     bytes: 100,
                     cores: 8,
                 })
