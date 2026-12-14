@@ -815,6 +815,11 @@ needs = ['tool:dirname', 'tool:hgl-missing-fixture']
 
     let mut presence = rig.watch(hgl_ai_proto::KV_STATE, "power.*").await;
     let initial = advertised(&rig, &mut presence, "sh").await;
+    assert_eq!(initial.running_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        initial.recipe_schema,
+        Some(hgl_ai_build::preflight::RECIPE_SCHEMA)
+    );
     assert!(initial.toolchains["git"].starts_with("git version"));
     for tool in [
         "hgl-windows-only-fixture",
