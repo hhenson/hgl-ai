@@ -261,8 +261,12 @@ fn an_immutable_unindexed_entry_blocks_collection_until_removal_succeeds() {
 
     // No reader holds this entry. Each sweep attempts to remove it.
     let orphan = open().entry("1");
-    fs::create_dir_all(orphan.join("cache")).unwrap();
-    let object = orphan.join("cache/object");
+    let outer = orphan.join("cache");
+    let inner = outer.join("objects");
+    let unreadable = inner.join("unreadable");
+    let readable = unreadable.join("readable");
+    fs::create_dir_all(&readable).unwrap();
+    let object = readable.join("object");
     let file = File::create_new(&object).unwrap();
     let flags = rustix::fs::fstat(&file).unwrap().st_flags;
     // SAFETY: the fixture created and holds this file through flag restoration.
@@ -271,6 +275,17 @@ fn an_immutable_unindexed_entry_blocks_collection_until_removal_succeeds() {
         0
     );
     let immutable = Immutable(file, flags);
+    // Force the initial discard to stop at the outer directory. Exercise
+    // both repair paths with group, other and sticky bits to preserve.
+    let modes = [
+        (&readable, 0o1555),
+        (&unreadable, 0o1055),
+        (&inner, 0o0555),
+        (&outer, 0o0000),
+    ];
+    for (dir, mode) in modes {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
     for _ in 0..3 {
         let ws = workspace(root);
         let incoming = Path::new(&ws.build).join("ccache/object");
@@ -286,6 +301,13 @@ fn an_immutable_unindexed_entry_blocks_collection_until_removal_succeeds() {
         assert!(index.collection_blocked);
         assert_eq!(index.records.len(), 1);
         assert!(orphan.is_dir());
+        for (dir, mode) in modes {
+            assert_eq!(
+                fs::metadata(dir).unwrap().mode() & 0o7777,
+                mode | 0o700,
+                "{dir:?}"
+            );
+        }
         assert_eq!(identity_and_access(&object).2, flags | libc::UF_IMMUTABLE);
     }
     drop(immutable);

@@ -1,10 +1,9 @@
 use std::ffi::{CStr, CString};
-use std::fs::{File, Permissions};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
-use std::os::unix::fs::PermissionsExt;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, RawMode, fchmod, fstat, openat, statat};
 
 const READ: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
@@ -22,11 +21,15 @@ pub(super) fn snapshot(source: &File, target: &File, name: &CStr) -> io::Result<
     Ok(File::from(openat(target, name, READ, Mode::empty())?))
 }
 
+fn owner_rwx(mode: RawMode) -> Mode {
+    Mode::from_raw_mode(mode & 0o7777) | Mode::RWXU
+}
+
 // The ordinary remover cannot enter a mode-000 directory on Darwin.
 // Require a directory (trailing slash) and reject symlinks in *every*
 // component in the same lookup. AT_SYMLINK_NOFOLLOW alone follows a link
 // before a slash. A substituted file, including a hard link, fails ENOTDIR.
-fn grant_directory(parent: &impl AsFd, name: &CStr) -> io::Result<()> {
+fn grant_directory(parent: &impl AsFd, name: &CStr, mode: RawMode) -> io::Result<()> {
     const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
     let mut bytes = name.to_bytes().to_vec();
     bytes.push(b'/');
@@ -36,7 +39,7 @@ fn grant_directory(parent: &impl AsFd, name: &CStr) -> io::Result<()> {
         libc::fchmodat(
             parent.as_fd().as_raw_fd(),
             directory.as_ptr(),
-            0o700,
+            owner_rwx(mode).bits(),
             AT_SYMLINK_NOFOLLOW_ANY,
         )
     } != 0
@@ -57,13 +60,19 @@ fn repair(parent: &impl AsFd, name: &CStr, depth: usize) -> io::Result<()> {
     let open = || openat(parent, name, READ | OFlags::DIRECTORY, Mode::empty());
     let dir = File::from(match open() {
         Err(rustix::io::Errno::ACCESS) => {
-            grant_directory(parent, name)?;
+            // Only unindexed store entries are repaired, under the store lock.
+            let mode = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode;
+            if FileType::from_raw_mode(mode) != FileType::Directory {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            grant_directory(parent, name, mode)?;
             open()?
         }
         result => result?,
     });
-    if dir.metadata()?.permissions().mode() & 0o700 != 0o700 {
-        dir.set_permissions(Permissions::from_mode(0o700))?;
+    let mode = fstat(&dir)?.st_mode;
+    if mode & 0o700 != 0o700 {
+        fchmod(&dir, owner_rwx(mode))?;
     }
     for child in Dir::read_from(&dir)? {
         let child = child?;
@@ -81,7 +90,8 @@ fn repair(parent: &impl AsFd, name: &CStr, depth: usize) -> io::Result<()> {
 
 #[test]
 fn cleanup_grant_refuses_link_and_file_substitutions() {
-    use std::fs;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let parent = File::open(root).unwrap();
@@ -94,8 +104,11 @@ fn cleanup_grant_refuses_link_and_file_substitutions() {
     for path in [&dir, &file] {
         fs::set_permissions(path, Permissions::from_mode(0o500)).unwrap();
     }
-    assert!(grant_directory(&parent, c"link").is_err());
-    assert!(grant_directory(&parent, c"hard").is_err());
+    let mode = statat(&parent, c"dir", AtFlags::SYMLINK_NOFOLLOW)
+        .unwrap()
+        .st_mode;
+    assert!(grant_directory(&parent, c"link", mode).is_err());
+    assert!(grant_directory(&parent, c"hard", mode).is_err());
     for path in [&dir, &file] {
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
