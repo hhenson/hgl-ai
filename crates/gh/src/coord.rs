@@ -35,6 +35,7 @@ mod idle;
 pub(crate) mod nightly;
 pub mod operator;
 mod repo_idle;
+pub(crate) mod superseded;
 mod tiers;
 mod unread_ready;
 
@@ -659,7 +660,7 @@ where
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                     && let Err(e) =
-                        Box::pin(crate::builds::superseded::tasks(gh, s, b, &infos)).await
+                        Box::pin(superseded::tasks(forge::by_repo(gh, s, b), s, b, &infos)).await
                 {
                     if matches!(e, Error::RateLimited(_)) {
                         scan_error = Some(e);

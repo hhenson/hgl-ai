@@ -494,7 +494,10 @@ impl Bus {
             .collect())
     }
 
-    async fn builder_inbox_jobs(
+    /// Read build deliveries with their sequence and submission time. Including
+    /// delivered jobs starts at the acknowledgement floor, so check the run
+    /// and delivery owner before acting on a job.
+    pub async fn builder_inbox_jobs(
         &self,
         inbox: &Seat,
         include_delivered: bool,

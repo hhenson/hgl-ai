@@ -23,9 +23,8 @@ use sha2::{Digest, Sha256};
 
 pub mod ahead;
 pub mod at_ready;
-pub(crate) mod superseded;
 
-use crate::{Error, Result, lock::LandLock};
+use crate::{Error, Result, lock::LandLock, store_err};
 
 /// One local build verdict as the gate reads it, for this head on this `main` under the
 /// current recipe.
@@ -382,13 +381,6 @@ async fn confirm_dispatch(bus: &Bus, lock: Option<&LandLock>) -> Result<()> {
         ));
     }
     lock.confirm("train build request").await
-}
-
-fn store_err(e: hgl_ai_build_client::store::StoreError) -> Error {
-    match e {
-        hgl_ai_build_client::store::StoreError::Bus(b) => Error::Bus(b),
-        other => Error::Invalid(other.to_string()),
-    }
 }
 
 /// Builder `label` serves: its record is on the hub (it expires two minutes after its last

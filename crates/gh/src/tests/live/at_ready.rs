@@ -356,7 +356,14 @@ async fn replaced_task_head_stops_only_the_authors_unmarked_jobs_on_its_branch()
     });
     let (infos, _, _) = fx.run(crate::coord::round(&fx.gh, &fx.s)).await.unwrap();
     assert_eq!(infos.len(), 1);
-    let sweep = || fx.run(crate::builds::superseded::tasks(&fx.gh, &fx.s, b, &infos));
+    let sweep = || {
+        fx.run(crate::coord::superseded::tasks(
+            crate::forge::by_repo(&fx.gh, &fx.s, b),
+            &fx.s,
+            b,
+            &infos,
+        ))
+    };
     // A head restored after the round invalidates the cancellation.
     fx.api
         .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head));
