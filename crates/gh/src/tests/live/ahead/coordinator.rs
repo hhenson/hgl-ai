@@ -948,6 +948,32 @@ async fn a_later_review_of_the_winning_sibling_keeps_the_independent_base() {
 }
 
 #[tokio::test]
+async fn equal_heads_wait_for_the_lower_pr_without_rebasing_the_independent_car() {
+    let mut t = Rig::start(false).await;
+    t.b.clone_from(&t.r.head);
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.review(9, &t.c, Verdict::Clean).await;
+    let mut coord = Coordinator::default();
+    t.reconcile(&mut coord, false).await.unwrap();
+    let before = t.snapshot().await;
+    assert_eq!(before["targets"], json!([{"pr":9,"expected":t.c}]));
+
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut coord, false).await.unwrap();
+    let after = t.snapshot().await;
+    assert_eq!(
+        after["targets"],
+        json!([
+            {"pr":9,"expected":t.c},
+            {"pr":7,"expected":t.r.head},
+            {"pr":8,"expected":t.b}
+        ])
+    );
+    assert_eq!(after["positions"][0], before["positions"][0]);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn identical_dispatch_pins_still_checkpoint_a_return_before_the_next_join() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;
