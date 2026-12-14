@@ -2645,6 +2645,194 @@ async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() 
 }
 
 #[tokio::test]
+async fn a_complete_rerun_supersedes_only_its_failed_gate() {
+    use crate::land::check::{Status, check};
+    use hgl_ai_proto::build::{
+        COLD_BUILD_VERSION, StepSelection, StepStatus, StepSummary, TriggerSkip, reply_seat,
+    };
+
+    let t = Rig::manual(false).await;
+    let recipe = format!(
+        "{GATE_RECIPE}
+[[step]]
+name = 'docs'
+paths = ['docs/**']
+run = 'true'
+[[step]]
+name = 'package'
+on = ['main']
+run = 'true'
+"
+    );
+    runs::recipe_put(&t.r.b, &recipe, None).await.unwrap();
+    let report = t.ask("7").await;
+    let bus = &t.r.b;
+    let mut job = t.jobs().await.remove(0);
+    let mut run = t.run(&job).await;
+    run.tree = Some(report.positions[0].tree.clone());
+    run.base_sha.clone_from(&job.base);
+    run.status = BuildStatus::Fail;
+    run.total_steps = Some(3);
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    let mut docs = StepSummary::new("docs", StepStatus::Skipped);
+    docs.selection = Some(StepSelection::Unrelated);
+    let mut package = StepSummary::new("package", StepStatus::Skipped);
+    package.trigger_skip = Some(TriggerSkip::MainOnly);
+    run.steps.extend([docs, package]);
+    assert!(
+        runs::verdict_put_claimed(bus, &job, &run, None, 41)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, &run, &job, 41).await.unwrap());
+    let failed = job.id.clone();
+    let mut fx = t.queue_forge(false);
+    let other = second_platform(&mut fx.s, Rig::idle_builder(&t.r).await);
+    fx.s.gates.get_mut("demo").unwrap().verdicts.reverse();
+    let mut peer = job.clone();
+    peer.verdict = Some(other.platform.to_string());
+    peer.id = "20261214-121253-dd178f".into();
+    peer.reply_to = reply_seat(&peer.id).unwrap();
+    let mut passed = run.clone();
+    passed.id.clone_from(&peer.id);
+    passed.host = other.label;
+    passed.platform = other.platform;
+    passed.status = BuildStatus::Pass;
+    passed.steps[0].status = StepStatus::Pass;
+    runs::verdict_put(bus, &peer, &passed, None).await.unwrap();
+    runs::run_put(bus, &passed).await.unwrap();
+    let gate_line = async || {
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+            Box::pin(check(&forge, &fx.s, bus, "demo", 7, Some(&t.r.head)))
+                .await
+                .unwrap()
+                .lines
+                .remove(4)
+        })
+        .await
+    };
+    let line = gate_line().await;
+    assert_eq!(line.status, Status::Fails, "{line:?}");
+    assert!(line.record.contains(&failed));
+
+    // Ordinary cold build run, with no right to overwrite the gate key.
+    job.verdict = None;
+    job.at_ready = false;
+    job.cold = true;
+    job.v = COLD_BUILD_VERSION;
+    job.recipe_rev = run.recipe_rev;
+    job.id = "20261214-124615-cfc8ae".into();
+    job.reply_to = reply_seat(&job.id).unwrap();
+    run.id.clone_from(&job.id);
+    run.status = BuildStatus::Pass;
+    run.steps[0].status = StepStatus::Pass;
+    let hint = runs::rerun::key("demo", 7, &failed);
+    for (i, case) in [
+        "earlier",
+        "head",
+        "base",
+        "resolved base",
+        "tree",
+        "recipe",
+        "platform",
+        "steps",
+        "omitted",
+        "narrowed",
+        "skipped",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut other = job.clone();
+        let mut result = run.clone();
+        other.id = format!("20261214-130000-{i:06x}");
+        other.reply_to = reply_seat(&other.id).unwrap();
+        result.id.clone_from(&other.id);
+        let seq = 40 + i as u64 * 2;
+        match *case {
+            "earlier" => (),
+            "head" => {
+                other.head.clone_from(&t.b);
+                result.head = Some(t.b.clone());
+            }
+            "base" => {
+                other.base = Some(t.b.clone());
+                result.base.clone_from(&other.base);
+                result.base_sha.clone_from(&other.base);
+            }
+            "resolved base" => result.base_sha = Some(t.b.clone()),
+            "tree" => result.tree = Some("f".repeat(40)),
+            "recipe" => {
+                other.recipe_rev = Some(123456);
+                result.recipe_rev = other.recipe_rev;
+            }
+            "platform" => result.platform = hgl_ai_proto::build::Platform::Windows,
+            "steps" => other.steps = Some(vec!["check".into()]),
+            "omitted" => result.steps.clear(),
+            "narrowed" => result.steps[0].changed_paths = Some(12),
+            "skipped" => result.steps[0].status = StepStatus::Skipped,
+            _ => unreachable!(),
+        }
+        assert!(
+            runs::run_put_claimed(bus, &result, &other, seq)
+                .await
+                .unwrap()
+        );
+        assert!(bus.verdict_get(&hint).await.unwrap().is_none(), "{case}");
+        // Even a stale index must never substitute for checking the completion.
+        bus.verdict_put(&hint, &other.id).await.unwrap();
+        assert!(
+            matches!(
+                t.r.state(None, &t.r.head, &t.main).await,
+                VerdictState::Fail(_)
+            ),
+            "{case}"
+        );
+        bus.verdict_del(&hint).await.unwrap();
+    }
+    let ask = format!(
+        "Land: demo#7 head {}\nBuilds: {} {}, {} {}\n",
+        t.r.head, t.r.name, job.id, passed.platform, peer.id
+    );
+    runs::run_put(bus, &run).await.unwrap();
+    bus.verdict_put(&hint, &run.id).await.unwrap();
+    assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Fail(_)));
+    assert!(
+        verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+            .await
+            .is_err()
+    );
+    bus.verdict_del(&hint).await.unwrap();
+    assert!(runs::run_put_claimed(bus, &run, &job, 65).await.unwrap());
+    let state = t.gate(&t.main, 7).await;
+    assert!(
+        matches!(&state, VerdictState::Pass(raw) if raw.contains(&failed) && raw.contains(&job.id)),
+        "{state:?}"
+    );
+    let line = gate_line().await;
+    assert_eq!(line.status, Status::Holds, "{line:?}");
+    assert!(line.record.contains(&failed) && line.record.contains(&job.id));
+    let verified = verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(verified.text().contains(&failed) && verified.text().contains(&job.id));
+    verify_ask(
+        &fx,
+        bus,
+        7,
+        &t.r.head,
+        format!("{ask}Earlier failure {failed}"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     use hgl_ai_proto::build::{BuildMove, RunRecord, move_key, run_key};
 

@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 pub mod ahead;
 pub mod at_ready;
+pub(crate) mod rerun;
 
 use crate::{Error, Result, lock::LandLock};
 
@@ -571,7 +572,20 @@ async fn tree_verdicts(
             && v.tree.is_some()
             && verdict_key(w.repo, w.pr, w.name, &v.head, &v.main, w.recipe) == key
         {
-            found.push((raw, v));
+            let pair = Want {
+                head: &v.head,
+                main: &v.main,
+                ..*w
+            };
+            if let Some(r) = Box::pin(rerun::replacement(bus, &pair, &v)).await? {
+                // An ordinary rerun clears its own failure only. It cannot
+                // supply a gate verdict for another projection of this tree.
+                if key == own {
+                    found.push((r.pass.render(), r.pass));
+                }
+            } else {
+                found.push((raw, v));
+            }
         }
     }
     Ok(found)
@@ -592,6 +606,20 @@ fn reuse(found: &[(String, VerdictValue)], tree: &str) -> Option<VerdictState> {
 
 /// The value in `key`: its text and what it says.
 async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<VerdictValue>)> {
+    let (raw, value) = Box::pin(read_recorded(bus, key, w)).await?;
+    if let Some(v) = &value
+        && let Some(r) = Box::pin(rerun::replacement(bus, w, v)).await?
+    {
+        return Ok((r.pass.render(), Some(r.pass)));
+    }
+    Ok((raw, value))
+}
+
+async fn read_recorded(
+    bus: &Bus,
+    key: &str,
+    w: &Want<'_>,
+) -> Result<(String, Option<VerdictValue>)> {
     let current = bus.verdict_get(key).await?;
     let raw = current
         .as_ref()

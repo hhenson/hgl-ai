@@ -77,6 +77,8 @@ pub struct Options {
     /// A gate build: its result is a verdict, so the executor's gate preflight runs first,
     /// whatever chose its steps (a full verdict runs every step, hgl-ai#1073).
     pub gate: bool,
+    /// A build run retrying a failed gate needs each selected step's whole suite.
+    pub gate_rerun: bool,
     /// Environment of every step, before the recipe's (the caller's build variables).
     pub env: Vec<(String, String)>,
     /// Cargo paths selected by the caller, independently of the recipe environment.
@@ -576,7 +578,7 @@ fn drive_at_width<const WIDTH: usize>(
         recipe.named_patterns().as_deref(),
     );
     // A gate step always runs its whole suite (hgl-ai#1698).
-    let changed = if opts.gate {
+    let changed = if opts.gate || opts.gate_rerun {
         BTreeMap::new()
     } else {
         selection::changed_paths(exec, ws, &planned, &opts.trigger)
@@ -693,7 +695,7 @@ fn drive_at_width<const WIDTH: usize>(
     if runs_a_step
         && !cancel.is_cancelled()
         && meta.builder_job
-        && opts.gate
+        && (opts.gate || opts.gate_rerun)
         && let Some(why) = exec.gate_preflight(ws, &log_dir.join("cargo-preflight.log"), cancel)
     {
         return Driven {

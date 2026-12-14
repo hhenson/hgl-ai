@@ -1834,6 +1834,25 @@ async fn execute_job(
             };
         }
     }
+    let gate_rerun = match Box::pin(store::rerun::failure(
+        bus,
+        job,
+        lane.exec.platform(),
+        stored.revision,
+        seq,
+    ))
+    .await
+    {
+        Ok(failed) => failed.is_some(),
+        Err(e) => {
+            tracing::warn!("checking for a failed gate for {}: {e}", job.id);
+            return if retryable_read(&e) {
+                None
+            } else {
+                Some(driver::not_run(s0, "could not read gate failure"))
+            };
+        }
+    };
     // BUILD-26: an identical job running or recently passed answers this one.
     if let Some(Share::Starting(rx)) = &mut submission.share {
         // The claim either names the leader it follows or drops its sender.
@@ -1845,10 +1864,15 @@ async fn execute_job(
             return None;
         }
     }
-    let decision = admit(
-        bus, lane, settings, job, &stored, &s0, cancel, seq, submission,
-    )
-    .await;
+    let decision = if gate_rerun {
+        // A cached iteration pass cannot supply a new execution.
+        Admitted::Run
+    } else {
+        admit(
+            bus, lane, settings, job, &stored, &s0, cancel, seq, submission,
+        )
+        .await
+    };
     submission.starting.take();
     match decision {
         // A changed plan, expired pass or missing leader needs a fresh queue
@@ -2038,6 +2062,7 @@ async fn execute_job(
             }
         };
         let opts = Options {
+            gate_rerun,
             sdk_authority,
             admission: lane.step_pool.as_ref().map(|pool| pool.build()),
             only: job.steps.clone(),
@@ -2732,6 +2757,7 @@ async fn submit(
     settings: &Settings,
     job: &BuildJob,
     starting: &Starting,
+    seq: u64,
     retries_left: u8,
 ) -> Submission {
     use crate::admit;
@@ -2750,6 +2776,19 @@ async fn submit(
         }
         Err(_) => return Submission::default(),
     };
+    if !matches!(
+        Box::pin(store::rerun::failure(
+            bus,
+            job,
+            lane.exec.platform(),
+            stored.revision,
+            seq
+        ))
+        .await,
+        Ok(None)
+    ) {
+        return Submission::default();
+    }
     let Some((identity, me)) = identity(lane, settings, job, &stored) else {
         return Submission::default();
     };

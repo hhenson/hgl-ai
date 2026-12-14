@@ -8,9 +8,8 @@ use hgl_ai_bus::Bus;
 use hgl_ai_proto::{
     Kind, Note, Seat,
     build::{
-        BuildCompletion, BuildStatus, Platform, RunRecord, Summary, VerdictWord, check_build_id,
-        cold_full_verdict_key, cold_verdict_key, completion_delivery_key, completion_digest,
-        full_verdict_key, run_key, verdict_key,
+        BuildStatus, Platform, RunRecord, Summary, VerdictWord, check_build_id,
+        cold_full_verdict_key, cold_verdict_key, full_verdict_key, run_key, verdict_key,
     },
     check_head,
 };
@@ -18,6 +17,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::queue;
+use crate::builds::rerun::{Failures, completion_confirms, failures};
 use crate::forge::{self, Forge};
 use crate::land::history::{self, Prediction};
 use crate::{Result, Settings, invalid};
@@ -224,7 +224,11 @@ fn sha(value: Option<&str>) -> &str {
 /// A seat may write run summaries. Use the summary to find the builder's
 /// protected verdict and bind the pass, tree and build ID to that evidence.
 /// The job can originate on another PR or a projected base.
-async fn confirmed_verdicts(bus: &Bus, run: &Summary) -> Result<BTreeSet<String>> {
+async fn confirmed_verdicts(
+    bus: &Bus,
+    run: &Summary,
+    failed: &Failures,
+) -> Result<BTreeSet<String>> {
     let mut confirmed = BTreeSet::new();
     let (Some(pr), Some(head), Some(base), Some(recipe)) =
         (run.issue, &run.head, &run.base, run.recipe_rev)
@@ -233,6 +237,9 @@ async fn confirmed_verdicts(bus: &Bus, run: &Summary) -> Result<BTreeSet<String>
     };
     let alias = (run.platform == Platform::Macos).then_some("mac");
     for name in std::iter::once(run.platform.as_str()).chain(alias) {
+        if failed.contains_key(name) {
+            continue;
+        }
         for key_for in [
             verdict_key,
             full_verdict_key,
@@ -255,70 +262,6 @@ async fn confirmed_verdicts(bus: &Bus, run: &Summary) -> Result<BTreeSet<String>
         }
     }
     Ok(confirmed)
-}
-
-/// Non-gate jobs need no verdict. Follow the winning run's provenance to
-/// the exact builder-written bytes and reject displaced deliveries.
-async fn completion_confirms(
-    bus: &Bus,
-    record: &RunRecord,
-    revision: u64,
-) -> Result<std::result::Result<(), String>> {
-    let Some(proof) = &record.completion else {
-        return Ok(Err("no completion proof".into()));
-    };
-    if record.handoff.is_some() {
-        return Ok(Err("run record has a pending handoff".into()));
-    }
-    if proof.completion_rev == 0 {
-        return Ok(Err("completion_rev is 0".into()));
-    }
-    if proof.completion_rev >= revision {
-        return Ok(Err(format!(
-            "completion_rev {} is not below run revision {revision}",
-            proof.completion_rev
-        )));
-    }
-    let key = completion_delivery_key(proof.delivery);
-    let Some(entry) = bus.build_get_revision(&key, proof.completion_rev).await? else {
-        return Ok(Err(format!(
-            "missing completion proof at {key} rev {}",
-            proof.completion_rev
-        )));
-    };
-    if completion_digest(&entry.value) != proof.digest {
-        return Ok(Err("completion digest mismatch".into()));
-    }
-    let Ok(completion) = serde_json::from_slice::<BuildCompletion>(&entry.value) else {
-        return Ok(Err("invalid completion record JSON".into()));
-    };
-    // A gate job can finish successfully after losing the verdict write.
-    // Only the recorded verdict can confirm such a job.
-    if completion.job.verdict.is_some() {
-        return Ok(Err("completion carries a job verdict".into()));
-    }
-    if let Err(why) = completion.check() {
-        return Ok(Err(format!("invalid completion record: {why}")));
-    }
-    if completion.delivery != proof.delivery {
-        return Ok(Err("completion delivery mismatch".into()));
-    }
-    if completion.summary != record.summary {
-        return Ok(Err("completion summary differs from run record".into()));
-    }
-    let run = &completion.summary;
-    if let Some(movement) = bus.build_movement(&run.id).await?
-        && !movement.owns_delivery(&completion.job, &run.host, completion.delivery)
-    {
-        return Ok(Err("movement does not own delivery".into()));
-    }
-    let current = bus.build_revision(&run_key(&run.id)).await?;
-    if current != revision {
-        return Ok(Err(format!(
-            "run record revised after completion proof ({revision} -> {current})"
-        )));
-    }
-    Ok(Ok(()))
 }
 
 pub async fn verify(
@@ -384,6 +327,14 @@ async fn verify_inner(
     let mut errors = Vec::new();
     let mut confirmed = BTreeSet::new();
     let mut foreground_needs_gate = None;
+    let names = s.gate_rules(repo).verdicts;
+    let failed = if builds_none || names.is_empty() || ids.is_empty() {
+        Failures::new()
+    } else {
+        Box::pin(failures(bus, repo, pr, head, &main, &names)).await?
+    };
+    let mut history = Vec::new();
+    let mut superseded = BTreeSet::new();
     for raw_id in ids {
         let id = match resolve(raw_id, &keys) {
             Ok(full) => full,
@@ -403,7 +354,7 @@ async fn verify_inner(
             errors.push(format!("{id} build summary ID differs from its key"));
             continue;
         }
-        let detail = format!(
+        let mut detail = format!(
             "{id} tree {} base_sha {} {}",
             sha(run.tree.as_deref()),
             sha(run.base_sha.as_deref()),
@@ -411,15 +362,31 @@ async fn verify_inner(
         );
         if run.repo != repo {
             errors.push(format!("{detail} wrong repository"));
+        } else if run.status == BuildStatus::Fail && run.tree.as_ref() == Some(&tree) {
+            // A note may name both runs. Only a confirmed pass on Builds:
+            // can account for the historical failure.
+            history.push((id, detail));
         } else {
             let clean_pass = run.tree.as_deref() == Some(tree.as_str())
                 && run.status == BuildStatus::Pass
                 && !run.dirty;
-            let verdicts = if clean_pass {
-                Box::pin(confirmed_verdicts(bus, run)).await?
+            let mut verdicts = if clean_pass {
+                Box::pin(confirmed_verdicts(bus, run, &failed)).await?
             } else {
                 BTreeSet::new()
             };
+            for (name, replacement) in &failed {
+                if clean_pass
+                    && let Some(r) = replacement
+                    && r.confirms(&id, entry.revision)
+                {
+                    verdicts.insert(name.clone());
+                    detail.push_str(&format!(" supersedes {}", r.failed));
+                    if builds_ids.is_none_or(|cited| cited.contains(raw_id)) {
+                        superseded.insert(&r.failed);
+                    }
+                }
+            }
             if !verdicts.is_empty() {
                 if builds_ids.is_none_or(|cited| cited.contains(raw_id)) {
                     confirmed.extend(verdicts);
@@ -458,12 +425,17 @@ async fn verify_inner(
                 errors.push(detail);
             } else {
                 match Box::pin(completion_confirms(bus, &record, entry.revision)).await? {
-                    Ok(()) => builds.push(detail),
+                    Ok(_) => builds.push(detail),
                     Err(why) => errors.push(format!(
                         "{detail} no matching builder verdict or completion: {why}"
                     )),
                 }
             }
+        }
+    }
+    for (id, detail) in history {
+        if !superseded.contains(&id) {
+            errors.push(detail);
         }
     }
     if !errors.is_empty() {

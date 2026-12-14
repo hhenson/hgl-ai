@@ -896,6 +896,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `running` or `not-run` (compare-and-set on the key's revision). A build of anything
     else, a bogus head or a skewed clock writes another key, so nothing displaces a
     verdict the gate reads. Build ids order nothing; they only need to be unique.
+  - After a failed gate, rerun with `build run REPO --platform PLATFORM --issue PR
+    --head HEAD --base MAIN`, optionally `--cold` (hgl-ai#2190). The builder runs
+    each selected step's whole suite. A later request can supersede the failure
+    only with a verified passing completion for the same head, base, tree, recipe
+    revision and platform. Explicit step lists, narrowed tests and cached answers
+    cannot count. The original verdict stays in its key. Cite the passing ID on
+    `Builds:`. The gate and Land report both IDs.
   - A recipe update needs new verdicts: the gate reads the current revision's key, so a
     pass under an older recipe no longer counts.
   - The same tree keeps its verdict (hgl-ai#600). With the exact key empty, the gate,
@@ -918,7 +925,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     missed two minutes of heartbeats. A macOS builder using the builder-step profile
     checks its Cargo cache offline before running a gate checkout with a root
     `Cargo.lock`. A cache miss or a network-denied dependency fetch yields `not-run`.
-    The gate retries on another builder. A code failure remains final for its pair.
+    The gate retries on another builder. A code failure needs an explicit rerun.
   - Verdict keys go on facts, never on a note's word (notes are not authenticated,
     hgl-ai#16). On a `landed` or `closed` note, a builder asks the forge for the pull
     request's state. Once the forge confirms a merge or closure, the builder purges the PR's

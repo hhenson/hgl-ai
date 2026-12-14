@@ -15,6 +15,8 @@ use hgl_ai_proto::{Kind, Note, Seat};
 use crate::recipe::{Recipe, RecipeError};
 use crate::summary::bounded;
 
+pub mod rerun;
+
 /// Run summaries kept on the hub (BUILD-7); the oldest go first.
 pub const RUN_RETENTION: usize = 1000;
 /// Largest receipt body; a larger summary is sent bounded.
@@ -804,6 +806,7 @@ pub async fn run_put_claimed(
         let Some((summary, proof)) = completion_proof(bus, &summary, job, seq).await? else {
             return Ok(false);
         };
+        Box::pin(rerun::index(bus, job, &summary, seq)).await?;
         let record = RunRecord {
             summary,
             completion: Some(proof),

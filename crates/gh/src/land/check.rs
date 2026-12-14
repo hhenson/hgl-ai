@@ -1035,10 +1035,12 @@ fn verdicts_found(f: &Facts, main: &str, snapshot: &policy::Snapshot<'_>, out: &
             detail.map(|d| format!(": {d}")).unwrap_or_default()
         ));
     }
+    // Leave room for both IDs on a rerun in the bounded gate line.
+    let exact = format!("{} {main} pass ", snapshot.head);
     let passed = builds
         .passes
         .into_iter()
-        .map(|(name, v)| format!("{name} pass {v}"))
+        .map(|(name, v)| format!("{name} pass {}", v.strip_prefix(&exact).unwrap_or(v)))
         .collect::<Vec<_>>();
     out.held
         .push(format!("on main {main}: {}", passed.join("; ")));
