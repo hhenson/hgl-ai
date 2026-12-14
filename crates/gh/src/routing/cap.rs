@@ -74,7 +74,7 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
     };
     let lines = check::judge(f, shared);
     let head = f.head().unwrap_or_default();
-    let reason = if let Some(why) = mutable_failure(f, shared, &lines) {
+    let reason = if let Some(why) = mutable_failure(f, &lines) {
         why
     } else if f
         .evidence
@@ -111,7 +111,7 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
     (true, format!("{reason} at {head}"))
 }
 
-fn mutable_failure(f: &Facts, shared: &Shared, lines: &[check::Line]) -> Option<&'static str> {
+fn mutable_failure(f: &Facts, lines: &[check::Line]) -> Option<&'static str> {
     let head = f.head().unwrap_or_default();
     Some(
         if lines[0].status != Status::Holds || check_head(head).is_err() {
@@ -128,8 +128,7 @@ fn mutable_failure(f: &Facts, shared: &Shared, lines: &[check::Line]) -> Option<
                 &f.rest.tier,
                 Some(Err(_) | Ok(crate::tier::LandingTier::Moved))
             )
-            || (f.rest.checks.is_err()
-                && (!shared.hosted.advisory || matches!(f.verdicts, Ok(check::Verdicts::Skipped))))
+            || f.rest.checks.is_err()
         {
             "record not read"
         } else {
@@ -774,7 +773,7 @@ async fn refresh_inventory<F: Forge>(
             if facts.authors.as_ref().ok() != Some(&release.authors) {
                 Some("authors changed or unread")
             } else {
-                let failure = mutable_failure(&facts, &shared, &check::judge(&facts, &shared));
+                let failure = mutable_failure(&facts, &check::judge(&facts, &shared));
                 if failure.is_none()
                     && let Ok(pull) = facts.pull
                 {

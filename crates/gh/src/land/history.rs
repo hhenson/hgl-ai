@@ -1,0 +1,318 @@
+//! Shared read-only Git facts for landing, projection and conflict checks.
+pub(crate) use crate::forge::git::{GitRead, run, run_as, success};
+use crate::{Error, Result};
+use std::path::Path;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Prediction {
+    Contained,
+    Clean(String),
+    Conflict(Vec<String>),
+}
+
+pub(crate) async fn fetch_commits(
+    url: &str,
+    shas: &[&str],
+    token: Option<&str>,
+) -> Result<tempfile::TempDir> {
+    fetch_commits_as(url, shas, GitRead::Github(token)).await
+}
+
+pub(crate) async fn fetch_commits_as(
+    url: &str,
+    shas: &[&str],
+    auth: GitRead<'_>,
+) -> Result<tempfile::TempDir> {
+    for sha in shas {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    success(
+        dir.path(),
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    let mut args = vec![
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-gc",
+        "--",
+        url,
+    ];
+    args.extend_from_slice(shas);
+    if !run_as(dir.path(), None, &args, None, auth)
+        .await?
+        .status
+        .success()
+    {
+        return Err(Error::Invalid("git fetch failed".into()));
+    }
+    Ok(dir)
+}
+
+pub(crate) async fn merge_tree(path: &Path, head: &str, ahead: &str) -> Result<Prediction> {
+    let merged = run(
+        path,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            head,
+            ahead,
+        ],
+        Some(head),
+    )
+    .await?;
+    let mut fields = merged.stdout.split(|&byte| byte == 0);
+    match merged.status.code() {
+        Some(0) => {
+            let tree = std::str::from_utf8(fields.next().unwrap_or_default())
+                .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+            hgl_ai_proto::check_head(tree)
+                .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+            Ok(Prediction::Clean(tree.to_string()))
+        }
+        Some(1) => Ok(Prediction::Conflict(
+            fields
+                .skip(1)
+                .take_while(|path| !path.is_empty())
+                .take(16)
+                .map(display_conflict_path)
+                .collect(),
+        )),
+        _ => Err(Error::Invalid("git merge-tree failed".into())),
+    }
+}
+
+pub(crate) fn display_conflict_path(path: &[u8]) -> String {
+    let Ok(path) = std::str::from_utf8(path) else {
+        return "[non-UTF-8 path]".into();
+    };
+    if path.len() > 160 || crate::precheck::sensitive(path) || crate::precheck::redact(path) != path
+    {
+        return "[redacted path]".into();
+    }
+    format!("{path:?}")
+}
+
+/// Check every supplied PR independently against the same exact main snapshot.
+pub(crate) async fn conflicting_heads(
+    url: &str,
+    main: &str,
+    heads: &[&str],
+    auth: GitRead<'_>,
+) -> Result<std::collections::BTreeSet<String>> {
+    if heads.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut shas = vec![main];
+    shas.extend_from_slice(heads);
+    shas.sort_unstable();
+    shas.dedup();
+    let dir = fetch_commits_as(url, &shas, auth).await?;
+    let mut conflicts = std::collections::BTreeSet::new();
+    for head in heads {
+        let output = run(
+            dir.path(),
+            &["merge-tree", "--write-tree", "--no-messages", head, main],
+            Some(head),
+        )
+        .await?;
+        match output.status.code() {
+            Some(0) => {}
+            Some(1) => {
+                conflicts.insert((*head).to_owned());
+            }
+            _ => return Err(Error::Invalid("git merge-tree failed".into())),
+        }
+    }
+    Ok(conflicts)
+}
+
+pub(crate) async fn is_ancestor(path: &Path, ancestor: &str, head: &str) -> Result<bool> {
+    match run(path, &["merge-base", "--is-ancestor", ancestor, head], None)
+        .await?
+        .status
+        .code()
+    {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Invalid("git merge-base failed".into())),
+    }
+}
+
+/// Fetch the two exact commits into a disposable bare repository and predict their merge.
+/// Git's stderr and the remote URL are deliberately omitted from errors.
+pub async fn predict(url: &str, head: &str, ahead: &str) -> Result<Prediction> {
+    predict_with_token(url, head, ahead, None).await
+}
+
+pub(crate) async fn predict_with_token(
+    url: &str,
+    head: &str,
+    ahead: &str,
+    token: Option<&str>,
+) -> Result<Prediction> {
+    predict_position(url, head, ahead, token).await
+}
+
+/// The tree of `head` merged onto `base` (hgl-ai#600): `head`'s own tree when it already
+/// contains `base`, else the clean merge's; `None` when they conflict. Merged as the
+/// builder does (base checked out, head merged in): order-sensitive attributes such as
+/// `merge=union` give another tree the other way round.
+/// Read with `auth`: a forge's profile header, or GitHub's credential.
+pub(crate) async fn merged_tree_as(
+    url: &str,
+    head: &str,
+    base: &str,
+    auth: GitRead<'_>,
+) -> Result<Option<String>> {
+    let dir = fetch_commits_as(url, &[head, base], auth).await?;
+    match merge_tree(dir.path(), base, head).await? {
+        Prediction::Clean(tree) => Ok(Some(tree)),
+        _ => Ok(None),
+    }
+}
+
+/// A position is contained only when its exact base is an ancestor of its head.
+pub(crate) async fn predict_position(
+    url: &str,
+    head: &str,
+    ahead: &str,
+    token: Option<&str>,
+) -> Result<Prediction> {
+    let dir = fetch_commits(url, &[head, ahead], token).await?;
+    predict_in(dir.path(), head, ahead).await
+}
+
+/// As `predict_position` for a scratch repository that already has both commits.
+pub(crate) async fn predict_in(path: &Path, head: &str, ahead: &str) -> Result<Prediction> {
+    if is_ancestor(path, ahead, head).await? {
+        return Ok(Prediction::Contained);
+    }
+    merge_tree(path, head, ahead).await
+}
+
+/// A scratch repository containing each fetchable head and the clean merges
+/// before the next car. Only source SHAs travel to the builder.
+pub(crate) struct Projection {
+    dir: tempfile::TempDir,
+    pub base: String,
+    pub parts: Vec<String>,
+}
+
+impl Projection {
+    pub async fn fetch(
+        url: &str,
+        main: &str,
+        cars: &[(u64, String)],
+        token: Option<&str>,
+    ) -> Result<Self> {
+        Self::fetch_as(url, main, cars, GitRead::Github(token)).await
+    }
+
+    pub(crate) async fn fetch_as(
+        url: &str,
+        main: &str,
+        cars: &[(u64, String)],
+        auth: GitRead<'_>,
+    ) -> Result<Self> {
+        let mut shas = vec![main];
+        shas.extend(cars.iter().map(|(_, head)| head.as_str()));
+        Ok(Self {
+            dir: fetch_commits_as(url, &shas, auth).await?,
+            base: main.into(),
+            parts: Vec::new(),
+        })
+    }
+
+    /// The builder merges head into base. The train makes the next synthetic
+    /// commit in the opposite order, which can differ for merge=union.
+    pub(crate) async fn landing_tree(&self, head: &str) -> Result<Option<String>> {
+        match merge_tree(self.dir.path(), &self.base, head).await? {
+            Prediction::Clean(tree) => Ok(Some(tree)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn url(&self) -> Result<&str> {
+        self.dir
+            .path()
+            .to_str()
+            .ok_or_else(|| crate::invalid("invalid Git scratch path"))
+    }
+
+    pub async fn advance(&mut self, head: &str) -> Result<Prediction> {
+        let path = self.dir.path();
+        if is_ancestor(path, &self.base, head).await? {
+            self.base = head.into();
+            self.parts.clear();
+            return Ok(Prediction::Contained);
+        }
+        let prediction = merge_tree(path, head, &self.base).await?;
+        if let Prediction::Clean(tree) = &prediction {
+            let commit = run(
+                path,
+                &hgl_ai_proto::build::train_commit_args(tree, head, &self.base),
+                None,
+            )
+            .await?;
+            if !commit.status.success() {
+                return Err(crate::invalid("could not create projected train commit"));
+            }
+            let sha = std::str::from_utf8(commit.stdout.trim_ascii())
+                .map_err(|_| crate::invalid("invalid projected train commit"))?;
+            hgl_ai_proto::check_head(sha)?;
+            if self.parts.is_empty() {
+                self.parts.push(self.base.clone());
+            }
+            self.parts.push(head.to_owned());
+            self.base = sha.into();
+        }
+        Ok(prediction)
+    }
+}
+
+/// GitHub cannot compare a scratch commit. Check both names of renames and
+/// require every path to match, as for a hosted comparison.
+pub(crate) async fn skips_paths(
+    url: &str,
+    base: &str,
+    head: &str,
+    patterns: &[regex::Regex],
+) -> Result<bool> {
+    if patterns.is_empty() {
+        return Ok(false);
+    }
+    let diff = run(
+        Path::new(url),
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &format!("{base}...{head}"),
+            "--",
+        ],
+        None,
+    )
+    .await?;
+    let paths = diff.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
+    Ok(diff.status.success()
+        && !diff.stdout.is_empty()
+        && paths.clone().count() < crate::forge::github::COMPARE_FILE_LIMIT
+        && paths
+            .into_iter()
+            .all(|p| std::str::from_utf8(p).is_ok_and(|p| patterns.iter().any(|r| r.is_match(p)))))
+}

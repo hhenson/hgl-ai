@@ -3,7 +3,7 @@ use super::{
     BuildPosition, Car, GateAdapter, Inspect, Operation, history, predecessor_head,
     predecessor_head_with_forge,
 };
-use crate::{Result, exec::Gh};
+use crate::{Result, exec::Gh, gate::Position};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy)]
@@ -144,7 +144,7 @@ pub(super) async fn fixed_build_prefix(
     if names.is_empty() {
         return Ok(fixed);
     }
-    if super::hold_now(gate.bus).await?.is_some() {
+    if crate::guard::hold_now(gate.bus).await?.is_some() {
         return held_build_prefix(gate, cars, fixed, &names).await;
     }
     let main = crate::gate::main_head(gate.gh, gate.settings, gate.repo).await?;

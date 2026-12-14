@@ -6,12 +6,12 @@ use std::path::Path;
 use hgl_ai_proto::Verdict;
 
 use super::{FileList, RECEIPT_CARRY_REPO, matches_update, moved_in};
-use crate::train::history::{GitRead, Prediction, fetch_commits_as, predict_in, run};
+use crate::land::history::{GitRead, Prediction, fetch_commits_as, predict_in, run};
 
 type Proof<T> = Result<T, String>;
 
 mod patch;
-pub(crate) use patch::{SamePatch, latest_verdicts, same_patch};
+pub(crate) use patch::{SamePatch, same_patch};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Policy {
@@ -219,7 +219,7 @@ impl HistoryRead for Path {
         predict_in(self, head, main).await
     }
     async fn merge_tree(&self, head: &str, main: &str) -> crate::Result<Prediction> {
-        crate::train::history::merge_tree(self, head, main).await
+        crate::land::history::merge_tree(self, head, main).await
     }
     async fn patch_id(&self, diff: &[u8]) -> Proof<String> {
         crate::forge::git::patch_id(self, diff)

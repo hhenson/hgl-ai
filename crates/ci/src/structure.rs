@@ -571,6 +571,14 @@ fn judge(
         }
         let old = base.counts.get(kind).unwrap_or(&empty);
         let new = current.counts.get(kind).unwrap_or(&empty);
+        if kind == "edge" {
+            for (pair, &count) in found.counts.get(kind).into_iter().flatten() {
+                let previous = old.get(pair).copied().unwrap_or_default();
+                if count > previous {
+                    errors.push(format!("edge {pair}: {count} rises above {previous} at the merge base; each direction is capped separately"));
+                }
+            }
+        }
         let fallen = old
             .iter()
             .filter(|&(key, was)| new.get(key).unwrap_or(&0) < was)
@@ -703,4 +711,37 @@ pub(crate) fn run(root: &Path, reference: Option<&str>, print: bool) -> Result<u
         eprintln!("{error}");
     }
     Ok(report("structure", &errors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fewer_forward_edges_cannot_pay_for_a_reverse_edge() {
+        for reverse in [0, 1] {
+            let mut base = Baseline::default();
+            let mut current = Baseline::default();
+            let mut old = Values::from([("train>gate".into(), 2)]);
+            if reverse > 0 {
+                old.insert("gate>train".into(), reverse);
+            }
+            base.counts.insert("edge", old);
+            current.counts.insert(
+                "edge",
+                Values::from([("train>gate".into(), 1), ("gate>train".into(), reverse + 1)]),
+            );
+            current
+                .reasons
+                .insert(("edge", "gate>train".into()), "replaces train>gate".into());
+            let found = Scan {
+                counts: current.counts.clone(),
+                ..Default::default()
+            };
+            let mut errors = Vec::new();
+            judge(&current, &base, &found, &Diff::default(), &mut errors);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].starts_with("edge gate>train:"), "{errors:?}");
+        }
+    }
 }

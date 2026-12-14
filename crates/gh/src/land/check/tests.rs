@@ -1460,3 +1460,189 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
         assert!(reason.contains(&format!("clean at {OTHER}")), "{reason}");
     }
 }
+
+/// Exercise both public decisions, including the gate's on-demand read
+/// boundary. Only Land's common prerequisites are under comparison.
+#[test]
+fn gate_and_land_agree_on_the_same_evidence() {
+    use crate::gate::{self, Opts, SeenReceipt, Step};
+    use hgl_ai_config::github::HostedChecks;
+    let recording = recorded();
+    let c = case(&recording, "hgl-ai", 1749);
+    let original = c
+        .notes
+        .iter()
+        .find_map(|n| {
+            let r = gate::bound_receipt(&recording.owner, &n.note, true)?;
+            (r.head == c.head).then_some(r)
+        })
+        .unwrap();
+    for (scenario, ready) in [
+        ("complete", true),
+        ("missing receipt", false),
+        ("missing authors", false),
+        ("author review", false),
+        ("newer finding", false),
+        ("excluded clean after finding", false),
+        ("later independent clean", true),
+        ("absent platform", false),
+        ("missing build", false),
+        ("failed build", false),
+        ("not run", false),
+        ("unread checks", false),
+        ("advisory failure", true),
+        ("skip without check", false),
+        ("skip with failure", false),
+        ("skip with pass", true),
+        ("same patch", true),
+        ("moved main", false),
+    ] {
+        let mut land = facts(&recording, c);
+        land.evidence.reviews.retain(|r| r.head == c.head);
+        let mut rules = crate::testutil::settings().gate_rules(&c.repo);
+        rules.verdicts.clone_from(&c.verdicts);
+        rules.owner_bar = false;
+        rules.receipt = true;
+        rules.carry_same_patch = true;
+        rules.hosted = HostedChecks::Advisory;
+        rules.required_checks.clear();
+        rules.relax_required = vec!["ci".into()];
+        let mut context = shared(&c.repo);
+        context.hosted = Hosted::of(&rules);
+        let mut gate = gate::Facts {
+            pr: gate::Pr {
+                mergeable: Some(true),
+                ..gate_pr(land.pull.as_ref().unwrap())
+            },
+            tier: Some(LandingTier::Labeled(3)),
+            behind: Some(0),
+            predecessor: Some(None),
+            parents: Some(Vec::new()),
+            threads: Some(Default::default()),
+            pr_files: Some(Vec::new()),
+            diff: Some(Ok(String::new())),
+            closing_block: Some(None),
+            ..Default::default()
+        };
+        land.rest.tier = gate.tier.map(Ok);
+        match scenario {
+            "missing receipt" => land.evidence.reviews.clear(),
+            "missing authors" => land.authors = Err("unread".into()),
+            "author review" => land.authors = Ok(vec![original.family]),
+            "unread checks" => land.rest.checks = Err("not read".into()),
+            "newer finding" | "later independent clean" | "excluded clean after finding" => {
+                let mut review = land.evidence.reviews[0].clone();
+                review.clean = false;
+                review.seq += 1;
+                land.evidence.reviews.push(review.clone());
+                if scenario != "newer finding" {
+                    review.seq += 1;
+                    review.clean = true;
+                    if scenario == "excluded clean after finding" {
+                        review.family = land.authors.as_ref().unwrap()[0];
+                    }
+                    land.evidence.reviews.push(review);
+                }
+            }
+            "absent platform" | "missing build" | "failed build" | "not run" => {
+                let Ok(Verdicts::States(states)) = &mut land.verdicts else {
+                    unreachable!()
+                };
+                match scenario {
+                    "absent platform" => {
+                        states.pop();
+                    }
+                    "missing build" => states[0].1 = VerdictState::Missing(None),
+                    "not run" => states[0].1 = VerdictState::NotRun("refused".into()),
+                    _ => states[0].1 = VerdictState::Fail("failed".into()),
+                }
+            }
+            "skip without check" | "skip with failure" | "skip with pass" | "advisory failure" => {
+                if scenario.starts_with("skip") {
+                    land.verdicts = Ok(Verdicts::Skipped);
+                    rules.verdicts_skipped = true;
+                    rules.verdicts.clear();
+                }
+                if scenario != "skip without check" {
+                    let result = if scenario == "skip with pass" {
+                        "success"
+                    } else {
+                        "failure"
+                    };
+                    land.rest.checks = Ok(vec![check("ci", "completed", Some(result))]);
+                }
+            }
+            "same patch" | "moved main" => {
+                let tree = "a".repeat(40);
+                land.evidence.reviews[0].head = OTHER.into();
+                gate.parents = Some(vec![OTHER.into(), c.main.clone()]);
+                gate.receipt_carry = Some(Ok(None));
+                land.same_patch = Ok(Some(carry::SamePatch {
+                    head: c.head.clone(),
+                    main: c.main.clone(),
+                    ancestors: vec![OTHER.into()],
+                    shared: "rule".into(),
+                    tree: tree.clone(),
+                }));
+                let Ok(Verdicts::States(states)) = &mut land.verdicts else {
+                    unreachable!()
+                };
+                for (_, state) in states {
+                    *state = VerdictState::Pass(format!(
+                        "{} {} pass build host r1 tree={tree}",
+                        c.head, c.main
+                    ));
+                }
+                if scenario == "moved main" {
+                    land.main = Ok("b".repeat(40));
+                }
+            }
+            _ => {}
+        }
+        gate.main = land.main.clone().ok();
+        gate.authors = Some(land.authors.clone());
+        gate.same_patch = Some(land.same_patch.clone());
+        gate.checks = land.rest.checks.clone().ok();
+        gate.verdicts = Some(match land.verdicts.as_ref().unwrap() {
+            Verdicts::States(states) => states.clone(),
+            _ => Vec::new(),
+        });
+        gate.receipts = Some(Ok(land
+            .evidence
+            .reviews
+            .iter()
+            .map(|review| {
+                let mut receipt = original.clone();
+                receipt.family = review.family;
+                receipt.head.clone_from(&review.head);
+                receipt.verdict = if review.clean {
+                    Verdict::Clean
+                } else {
+                    Verdict::Findings
+                };
+                SeenReceipt {
+                    sender: review.reviewer.clone(),
+                    receipt,
+                }
+            })
+            .collect()));
+        let step = gate::decide(&gate, &c.repo, &c.head, &rules, &Opts::default());
+        let items = judge(&land, &context);
+        let holds = items[..7].iter().all(|line| line.status == Status::Holds);
+        assert_eq!(holds, ready, "{scenario}: {items:?}");
+        if scenario == "unread checks" {
+            assert_eq!(step, Step::NeedApproved(gate::Need::Checks));
+            assert!(crate::cap::counted(&land, &context).0);
+        } else {
+            assert!(
+                matches!(step, Step::Done(_) | Step::Merge(_)),
+                "{scenario}: {step:?}"
+            );
+        }
+        assert_eq!(
+            matches!(step, Step::Merge(_)),
+            holds,
+            "{scenario}: {step:?}"
+        );
+    }
+}

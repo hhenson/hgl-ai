@@ -191,9 +191,9 @@ pub(crate) async fn read_changes(
     url: &str,
     main: &str,
     head: &str,
-    auth: crate::train::history::GitRead<'_>,
+    auth: crate::land::history::GitRead<'_>,
 ) -> Result<Vec<crate::forge::ChangedPath>> {
-    let scratch = crate::train::history::fetch_commits_as(url, &[main, head], auth).await?;
+    let scratch = crate::land::history::fetch_commits_as(url, &[main, head], auth).await?;
     changes_in(scratch.path(), main, head).await
 }
 
@@ -203,7 +203,7 @@ pub(crate) async fn changes_in(
     main: &str,
     head: &str,
 ) -> Result<Vec<crate::forge::ChangedPath>> {
-    use crate::train::history::run;
+    use crate::land::history::run;
     let invalid = |what: &str| crate::Error::Invalid(what.into());
     let base = run(git, &["merge-base", main, head], Some(head)).await?;
     if !base.status.success() {

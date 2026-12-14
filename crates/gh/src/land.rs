@@ -12,6 +12,7 @@
 
 pub mod check;
 pub mod citations;
+pub(crate) mod history;
 pub mod queue;
 
 use std::time::{Duration, Instant};
@@ -28,7 +29,7 @@ use crate::intent::{self, Lander};
 use crate::landing::{self, Found, Verdict};
 use crate::lock::{LandLock, holder};
 use crate::progress::{self, Progress};
-use crate::table::{self, TableWord, hold_active};
+use crate::table::{self, TableWord};
 use crate::{
     Error, Result, Settings, pins, precheck, repo_config, review_record, short, state, store,
 };
@@ -181,16 +182,13 @@ const TABLE_POLL: Duration = Duration::from_secs(60);
 /// when the hold is still active at the deadline.
 async fn wait_for_hold(bus: &Bus, deadline: Instant) -> Result<Option<String>> {
     loop {
-        let Some(h) = bus.state_get(state::KEY_HOLD).await? else {
+        let Some(until) = crate::guard::hold_now(bus).await? else {
             return Ok(None);
         };
-        if !hold_active(&h.value, chrono::Utc::now()) {
-            return Ok(None);
-        }
         if Instant::now() >= deadline {
-            return Ok(Some(h.value.trim().to_string()));
+            return Ok(Some(until));
         }
-        eprintln!("hold until {}: waiting", status_line(h.value.trim()));
+        eprintln!("hold until {}: waiting", status_line(&until));
         tokio::time::sleep(
             Duration::from_secs(60).min(deadline.saturating_duration_since(Instant::now())),
         )
@@ -217,6 +215,17 @@ pub async fn land<G: Gh>(
     land_acquired(gh, s, bus, repo, number, head, o, lock, None).await
 }
 
+/// The caller that selected a front revalidates it under the landing lock
+/// on every open-PR attempt, after reconciliation and before the gate.
+pub(crate) trait FrontCheck: Sync {
+    fn current<'a>(
+        &'a self,
+        lock: &'a LandLock,
+        pr: &'a gate::Pr,
+        main: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<bool>>;
+}
+
 /// Complete gh land with the lock under which the target was selected.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn land_acquired<G: Gh>(
@@ -228,7 +237,7 @@ pub(crate) async fn land_acquired<G: Gh>(
     head: &str,
     o: &LandOpts,
     lock: LandLock,
-    front: Option<&crate::train::Car>,
+    front: Option<&dyn FrontCheck>,
 ) -> Result<Landing> {
     let held = land_locked(gh, s, bus, repo, number, head, o, &lock, front).await;
     // Row 15 under this lock: the record goes when it says it may (a pin source's owes its
@@ -401,7 +410,7 @@ async fn land_locked<G: Gh>(
     head: &str,
     o: &LandOpts,
     lock: &LandLock,
-    front: Option<&crate::train::Car>,
+    front: Option<&dyn FrontCheck>,
 ) -> Result<(Landing, String)> {
     let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
     let forge = match landing_forge(gh, s, repo, Some(bus)) {
@@ -426,7 +435,7 @@ pub(crate) async fn land_locked_with_forge<F: Forge, G: Gh>(
     head: &str,
     o: &LandOpts,
     lock: &LandLock,
-    front: Option<&crate::train::Car>,
+    front: Option<&dyn FrontCheck>,
 ) -> Result<(Landing, String)> {
     let result = land_locked_inner(forge, gh, s, bus, repo, number, head, o, lock, front).await;
     if let Err(Error::Unsupported(ref op)) = result {
@@ -446,7 +455,7 @@ async fn land_locked_inner<F: Forge, G: Gh>(
     head: &str,
     o: &LandOpts,
     lock: &LandLock,
-    front: Option<&crate::train::Car>,
+    front: Option<&dyn FrontCheck>,
 ) -> Result<(Landing, String)> {
     let deadline = o.retry_deadline();
     let gate_opts = gate_options(s, repo, o);
@@ -610,10 +619,10 @@ async fn land_locked_inner<F: Forge, G: Gh>(
             // gate decides on a read just made.
             continue;
         }
-        if let Some(car) = front {
+        if let Some(front) = front {
             let pin = gate_opts.pinned_main.as_ref().expect("train main pinned");
             let main = std::str::from_utf8(pin).expect("validated SHA");
-            if !crate::train::can_land_open(gh, s, bus, repo, car, &pr, main).await? {
+            if !front.current(lock, &pr, main).await? {
                 break Outcome::new(
                     Kind::Blocked,
                     "train front changed before landing BLOCKED".into(),

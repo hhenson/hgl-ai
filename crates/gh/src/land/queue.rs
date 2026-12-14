@@ -12,7 +12,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::forge::Forge;
-use super::{Bus, Error, Guard, Result, Settings, forge, hold_active, precheck, state};
+use super::{Bus, Error, Guard, Result, Settings, forge, precheck, state};
+use crate::forge::hold_active;
 
 const PAGE: usize = 256;
 pub const OVERDUE_AFTER: Duration = Duration::from_secs(30 * 60);

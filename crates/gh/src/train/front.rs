@@ -79,39 +79,53 @@ pub(super) async fn resume_merged(bus: &Bus, repo: &str, car: &Car, pr: &Pr) -> 
     !matches!(verdict, Verdict::Confirmed(_, Found::Unrecorded))
 }
 
-/// Checked on the PR read for which the intent table permits running the gate.
-/// A resumed record alone is never permission to merge an open branch.
-pub(crate) async fn can_land_open<G: Gh>(
-    gh: &G,
-    s: &Settings,
-    bus: &Bus,
-    repo: &str,
-    car: &Car,
-    pr: &Pr,
-    main: &str,
-) -> Result<bool> {
-    if car.rebuild
-        || car.asked.is_some()
-        || pr.head != car.head
-        || pr.base != "main"
-        || pr.draft
-        || !pr.head_is_on(&s.full(repo))
-        || gate::main_head(gh, s, repo).await? != main
-        || external_departure(gh, s, repo, car).await?
-    {
-        return Ok(false);
-    }
-    if car.merge == Some(MergeKind::Author)
-        && car.review_asked.as_ref() != Some(&car.head)
-        && !gate::has_carried_receipt(gh, s, bus, repo, car.pr, &car.head, main).await?
-    {
-        return Ok(false);
-    }
-    Ok(
-        history::predict_position(&s.clone_url_for(repo), &car.head, main, gh.git_read_token())
+struct Recheck<'a, G> {
+    gh: &'a G,
+    settings: &'a Settings,
+    bus: &'a Bus,
+    repo: &'a str,
+    car: &'a Car,
+}
+
+impl<G: Gh> land::FrontCheck for Recheck<'_, G> {
+    fn current<'a>(
+        &'a self,
+        lock: &'a LandLock,
+        pr: &'a Pr,
+        main: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let guard = crate::guard::Guard::new(Some(self.bus), Some(lock));
+            let gh = &crate::guard::Checked::new(self.gh, guard);
+            let (s, bus, repo, car) = (self.settings, self.bus, self.repo, self.car);
+            // A resumed record alone never permits merging an open branch.
+            if car.rebuild
+                || car.asked.is_some()
+                || pr.head != car.head
+                || pr.base != "main"
+                || pr.draft
+                || !pr.head_is_on(&s.full(repo))
+                || gate::main_head(gh, s, repo).await? != main
+                || external_departure(gh, s, repo, car).await?
+            {
+                return Ok(false);
+            }
+            if car.merge == Some(MergeKind::Author)
+                && car.review_asked.as_ref() != Some(&car.head)
+                && !gate::has_carried_receipt(gh, s, bus, repo, car.pr, &car.head, main).await?
+            {
+                return Ok(false);
+            }
+            Ok(history::predict_position(
+                &s.clone_url_for(repo),
+                &car.head,
+                main,
+                gh.git_read_token(),
+            )
             .await?
-            == history::Prediction::Contained,
-    )
+                == history::Prediction::Contained)
+        })
+    }
 }
 
 /// Execute in the landing user's configuration. Acquire the repository lock before
@@ -173,7 +187,13 @@ pub async fn land_front<G: Gh>(
         &car.head,
         &opts,
         lock,
-        Some(car),
+        Some(&Recheck {
+            gh,
+            settings: s,
+            bus,
+            repo,
+            car,
+        }),
     ))
     .await?;
     let kind = landing.outcome.kind();

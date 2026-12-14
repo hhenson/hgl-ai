@@ -10,7 +10,7 @@ use hgl_ai_proto::build::{
 
 use super::{Dispatch, GateBuilds, LandingTrees, Requests, Want, store, store_err, verdict_for};
 use crate::forge::{self, Forge};
-use crate::train::history::{self, GitRead, Prediction, Projection};
+use crate::land::history::{self, GitRead, Prediction, Projection};
 use crate::{Error, Result, Settings, gate::VerdictResult, invalid, lock::LandLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

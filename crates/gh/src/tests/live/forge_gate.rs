@@ -440,8 +440,8 @@ async fn the_forge_remote_refuses_a_git_read_without_the_profile_header() {
     let bare = r._tmp.path().join("origin.git");
     git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
     let remote = GitHttp::serve(&bare, "acme/demo.git", "Basic right".into()).await;
-    let read = |auth| crate::train::history::merged_tree_as(&remote.url, &r.head, &r.m1, auth);
-    use crate::train::history::GitRead;
+    let read = |auth| crate::land::history::merged_tree_as(&remote.url, &r.head, &r.m1, auth);
+    use crate::land::history::GitRead;
     assert!(read(GitRead::Github(None)).await.is_err());
     assert!(read(GitRead::Header("Basic wrong")).await.is_err());
     assert_eq!(
