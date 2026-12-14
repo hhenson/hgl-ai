@@ -47,6 +47,11 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         unreachable!()
     }
     fn run_step(&self, _: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
+        if step.name.ends_with("@verify") {
+            assert!(step.script.contains(&"c".repeat(40)));
+            assert!(step.script.contains("read-tree"));
+            return pass();
+        }
         (self.0)(step, log, cancel)
     }
     fn collect(
@@ -55,7 +60,7 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         _: &str,
         _: &[String],
         _: &[(String, String)],
-        _: &Path,
+        _: crate::exec::ArtifactTarget<'_>,
         _: &Cancel,
     ) -> Vec<PathBuf> {
         Vec::new()
@@ -195,6 +200,7 @@ impl Build {
             &self.recipe,
             &Meta {
                 builder_job: matches!(self.opts.sdk_authority, super::SdkAuthority::Current),
+                head: self.opts.gate.then(|| "a".repeat(40)),
                 ..Default::default()
             },
             &self.opts,
@@ -211,6 +217,7 @@ async fn deps_only_steps_recheck_the_selected_sdk() {
     let ctx = super::StepContext {
         started: tokio::time::Instant::now().into_std(),
         build_stop: &Cancel::default(),
+        tree: None,
         selected_sdk: Some(("1.2.3".into(), "a".repeat(40))),
         exec: &ex,
         ws: &Workspace {
@@ -404,6 +411,239 @@ fn statuses(s: &Summary) -> Vec<StepStatus> {
 }
 
 #[test]
+fn gate_retries_before_fail_fast_and_keeps_both_logs() {
+    use hgl_ai_proto::build::{VerdictValue, VerdictWord};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for keep_going in [false, true] {
+        for second in [0, 2] {
+            let mut build = Build::new(&[("unit", &[]), ("next", &["unit"])]);
+            build.opts.gate = true;
+            build.opts.keep_going = keep_going;
+            let calls = AtomicUsize::new(0);
+            let exec = Script(|step: &StepSpec, log: &Path, _: &Cancel| {
+                let exit = match (calls.fetch_add(1, Ordering::SeqCst), step.name.as_str()) {
+                    (0, "unit") => 1,
+                    (1, "unit") => second,
+                    (2, "next") if second == 0 => 0,
+                    _ => panic!("unexpected dispatch"),
+                };
+                let line = if exit == 0 {
+                    "ok".into()
+                } else {
+                    format!("error: {exit}")
+                };
+                std::fs::write(log, line).unwrap();
+                StepRun {
+                    exit: Some(exit),
+                    ..Default::default()
+                }
+            });
+            let mut s = build
+                .run::<2>(&exec, &Cancel::default(), |s| {
+                    if second == 0 {
+                        assert!(!statuses(s).contains(&StepStatus::Fail));
+                    }
+                })
+                .summary;
+            let pass = second == 0;
+            assert_eq!(calls.load(Ordering::SeqCst), if pass { 3 } else { 2 });
+            assert_eq!(
+                s.steps[1].status,
+                if pass {
+                    StepStatus::Pass
+                } else {
+                    StepStatus::Skipped
+                }
+            );
+            let unit = &s.steps[0];
+            assert_eq!(unit.flaky, pass);
+            assert_eq!(unit.exit, Some(second));
+            let first = unit.first_attempt.as_ref().unwrap();
+            assert_eq!((first.exit, first.errors), (Some(1), 1));
+            assert_eq!(s.errors_total, u64::from(!pass));
+            let read = |name| crate::log::read(&build.opts.log_dir, &s, Some(name), None).unwrap();
+            assert_eq!(read("unit@first"), b"error: 1");
+            assert_eq!(
+                read("unit"),
+                if pass { "ok" } else { "error: 2" }.as_bytes()
+            );
+            let label = if pass { "flaky" } else { "retried" };
+            assert!(crate::summary::render(&s).contains(label));
+            s.head = Some("a".repeat(40));
+            s.base_sha = Some("b".repeat(40));
+            s.id = "20261201-123456-aaaaaa".into();
+            s.host = "builder".into();
+            let v = VerdictValue::parse(&VerdictValue::of(&s).unwrap().render()).unwrap();
+            assert_eq!(
+                v.word,
+                if pass {
+                    VerdictWord::Pass
+                } else {
+                    VerdictWord::Fail
+                }
+            );
+            assert!(v.reason.unwrap().contains(&format!("{label}: unit")));
+        }
+    }
+}
+
+#[test]
+fn replay_matching_tree_platform_and_step_outcomes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // hgl-ai#2068, 2026-12-13 through 17:08 UTC. Each failure had a pass
+    // on the same tree and platform. One failure hit its cap.
+    let mut recovered = 0;
+    for (name, exit, limit, count) in [
+        ("bridge-live-integration", 101, None, 1),
+        ("build-jobs-integration", 101, None, 5),
+        ("build-signal-integration", 101, None, 1),
+        ("build_cli", 101, None, 4),
+        ("bus-integration", 101, None, 2),
+        ("clippy", 101, None, 1),
+        ("controller-delivery-integration", 101, None, 1),
+        ("gh-gate-integration", 101, None, 2),
+        ("gh-live-integration", 101, None, 6),
+        ("hgl-ai-cli-integration", 101, None, 8),
+        ("install-hub-integration", 101, None, 4),
+        ("precheck-worker-integration", 101, None, 2),
+        ("roles-fixtures-integration", 143, Some("time"), 1),
+        ("structure", 1, None, 1),
+        ("test", 1, None, 1),
+        ("test-workspace", 101, None, 1),
+        ("timer-loops", 1, None, 1),
+    ] {
+        for _ in 0..count {
+            let build = Build::new(&[(name, &[])]);
+            let calls = AtomicUsize::new(0);
+            let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
+                match calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => StepRun {
+                        exit: Some(exit),
+                        limit,
+                        ..Default::default()
+                    },
+                    1 if limit.is_none() => pass(),
+                    _ => panic!("unexpected retry of {name}"),
+                }
+            });
+            let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+            assert_eq!(s.steps[0].flaky, limit.is_none());
+            if s.status == BuildStatus::Pass {
+                recovered += 1;
+            }
+        }
+    }
+    assert_eq!(recovered, 41);
+}
+
+#[test]
+fn passes_limits_stops_and_cancellation_do_not_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (result, stop) in [
+        (pass(), false),
+        (
+            StepRun {
+                limit: Some("memory"),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            StepRun {
+                limit: Some("time"),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            StepRun {
+                stopped: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            StepRun {
+                exit: Some(1),
+                ..Default::default()
+            },
+            true,
+        ),
+    ] {
+        let build = Build::new(&[("unit", &[])]);
+        let calls = AtomicUsize::new(0);
+        let cancel = Cancel::default();
+        let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if stop {
+                cancel.cancel();
+            }
+            result.clone()
+        });
+        let s = build.run::<1>(&exec, &cancel, |_| {}).summary;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(s.steps[0].first_attempt.is_none());
+        assert!(!s.steps[0].flaky);
+    }
+}
+
+#[test]
+fn build_stop_before_forwarding_prevents_retry_launch() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut build = Build::new(&[("unit", &[])]);
+    build.opts.gate = true;
+    let first = AtomicBool::new(true);
+    let (setup, decided) = (Gate::new(), Gate::new());
+    let release = Arc::new(Gate::new());
+    let external = Cancel::default();
+    // Registered before the scheduler's forwarding hook. The worker tries
+    // to launch while the build has stopped but the child hasn't heard yet.
+    let _block = external.hook({
+        let tx = decided.tx.clone();
+        let release = release.clone();
+        move || {
+            tx.send(()).unwrap();
+            release.wait();
+        }
+    });
+    let exec = Script(|_: &StepSpec, log: &Path, cancel: &Cancel| {
+        if first.swap(false, Ordering::SeqCst) {
+            std::fs::write(log, "original failure").unwrap();
+            return StepRun {
+                exit: Some(1),
+                ..Default::default()
+            };
+        }
+        std::fs::write(log, "").unwrap();
+        setup.open();
+        decided.wait();
+        let child = cancel.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+        release.open();
+        assert!(child.is_none());
+        StepRun {
+            stopped: true,
+            ..Default::default()
+        }
+    });
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            setup.wait();
+            external.cancel();
+        });
+        let s = build.run::<1>(&exec, &external, |_| {}).summary;
+        assert_eq!(s.steps[0].status, StepStatus::Stopped);
+        assert!(s.steps[0].first_attempt.is_none());
+        assert!(!crate::summary::render(&s).contains("retried"));
+        assert_eq!(
+            std::fs::read(build.opts.log_dir.join("unit.log")).unwrap(),
+            b"original failure"
+        );
+    });
+}
+
+#[test]
 fn dependency_dispatch_and_log_ranges_survive_reversed_completion() {
     use StepStatus::{Pass, Running};
     let build = Build::new(&[
@@ -478,11 +718,14 @@ fn fail_fast_joins_interrupted_siblings_and_keeps_genuine_completions() {
     let finished = Gate::new();
     let external = Cancel::default();
     let reaped = std::sync::atomic::AtomicBool::new(false);
+    let first = std::sync::atomic::AtomicBool::new(true);
     let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
         match step.name.as_str() {
             "failure" => {
-                busy.wait();
-                finished.wait();
+                if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    busy.wait();
+                    finished.wait();
+                }
                 StepRun {
                     exit: Some(1),
                     ..Default::default()
@@ -1021,6 +1264,7 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
     build.opts.gate = true;
     build.opts.keep_going = true;
     let started = Gate::new();
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
     let exec = Script(
         |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
             "busy" => {
@@ -1035,7 +1279,10 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
                 }
             }
             "failure" => {
-                started.wait();
+                // The retry fails at once: only its final failure stops `busy`.
+                if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    started.wait();
+                }
                 StepRun {
                     exit: Some(1),
                     ..Default::default()
@@ -1046,6 +1293,8 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
     );
     let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
     assert_eq!(statuses(&summary), [Stopped, Fail, Skipped]);
+    assert_eq!(attempts.into_inner(), 2);
+    assert!(summary.steps[1].first_attempt.is_some());
     assert_eq!(summary.steps[2].reason.as_deref(), Some("earlier failure"));
     assert_eq!(summary.status, BuildStatus::Fail);
 }
@@ -1158,11 +1407,15 @@ fn failure_delivered_in_progress_prevents_the_next_launch() {
     let release = Gate::new();
     let delivered = Gate::new();
     let hook = std::sync::Mutex::new(None);
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
     let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
         assert_eq!(step.name, "fails");
         let tx = delivered.tx.clone();
         *hook.lock().unwrap() = Some(cancel.hook(move || tx.send(()).unwrap()));
-        release.wait();
+        // Only the retry's failure is final; it fails at once.
+        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            release.wait();
+        }
         StepRun {
             exit: Some(1),
             ..Default::default()

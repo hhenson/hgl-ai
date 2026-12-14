@@ -382,6 +382,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   its change kept on that builder, `cold` when it started from scratch; the text says
   which (hgl-ai#1065, hgl-ai#1066).
   Shared summaries omit host-local log paths; local status files retain them.
+  A failed step gets one retry before dependency and fail-fast decisions, on
+  the same builder in the same checkout under the same caps. Time or memory
+  limits, stops and unavailable steps get no retry. Before a gate retry,
+  the worker checks the index and tracked files against the recorded tree,
+  using a fresh Git index for the files. If verification fails, the first
+  failure stands. The check shares the retry's time limit. Steps can run
+  concurrently in the writable checkout. Unchanged artifacts from the first
+  attempt stay with that attempt. A recovered step passes as `flaky`. The verdict names
+  up to two flaky and two other retried steps and counts the rest. The summary
+  keeps the failure in `first_attempt`, combines resource use, reports the first
+  attempt's `cache` and counts diagnostics and tests from the final attempt. Read the earlier log with
+  `hgl-ai build log ID STEP@first` and the final one with `STEP`.
   A local run compares the checkout's `origin` repository with the repository the
   build is for and the one its recipe names. A checkout of another repository is
   `not-run` before any step, naming both, so a missing manifest is not recorded as
@@ -769,6 +781,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   run, rewritten as steps finish, and the newest 1000 runs; `hgl-ai build list [--repo R]
   [--failed]`.
 
+  `hgl-ai build list --flaky [--repo R] [--json]` reports flaky passes over
+  completed step runs by repository, platform and step for the last seven
+  days. A passed or failed step counts once, excluding reused builds.
+  Before trimming, the hub retains those outcomes by build ID in nine days
+  of rotating hourly slots (`HGL_STATE/build.flakes.*`), split across keys
+  as they fill. The daily landing table uses seven local dates through the
+  reported day. It flags incomplete or unavailable data and omits recommendations
+  in that case. It recommends moving a step to the integration tier above 5%
+  with at least 20 runs.
+
+  Upgrade all recipe readers, including builders, landers and clients, before
+  activating a recipe with `flakes`. Older readers reject the unknown field.
+  Override either default in the active recipe with the top-level setting
+  `flakes = { percent = 5, min_runs = 20 }`.
+
 - **BUILD-15 — Gate builds.** Where `[github.gate.<repo>] verdicts` names local build
   verdicts, `gh land`, `gh merge-if-clean` and `gh train` ask for each one that has no `pass` or
   `fail` for the pull request's head on the current `main` under the current recipe: a
@@ -791,12 +818,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   hosted checks). The recipe runs on Linux and macOS.
   - **On the forge.** `hgl-ai build gate REPO PR` (and `hgl-ai build gate REPO --ahead PR...`
     for queued clean pull requests on successive projected bases) reads the repository
-    through its configured `[forge]` profile with no GitHub sign-in (hgl-ai#1894), asks
-    builders for every applicable verdict named in `[github.gate.<repo>] verdicts` on
-    current forge `main` under the active recipe (skipping all verdicts when every changed
-    path matches `verdicts_skip_paths`), and judges the resulting `HGL_VERDICTS` keys
-    (reusing a passing verdict for an identical landing merge-tree under the same recipe);
-    with no hosted checks on Forgejo, those configured verdicts are the pull request's
+    through its configured `[forge]` profile with no GitHub sign-in (hgl-ai#1894).
+    It checks `[github.gate.<repo>] verdicts` under the active recipe, skips them when
+    every changed path matches `verdicts_skip_paths`, and reuses a passing verdict
+    for an identical landing tree under the same recipe. With no hosted checks on
+    Forgejo, those configured verdicts are the pull request's
     checks (`docs/roles.md` ROLE-20). `hgl-ai build recipe check` verifies that the active
     hub recipe matches forge `main`.
   - The builder refuses a verdict for another platform, a job without a pull request, a
@@ -804,8 +830,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     revision. It merges the head onto `base`, runs the current recipe with its path
     filters, and records the commit it merged onto (`base_sha` in the summary). A job
     with a final verdict for the exact pair and recipe skips checkout and all steps.
-    The first failed step ends the gate with `fail`. The driver interrupts
-    active siblings and reports unstarted selected steps as `skipped: earlier failure`.
+    The first step still failing after its one retry ends the gate with `fail`. The
+    driver interrupts active siblings and reports unstarted selected steps as
+    `skipped: earlier failure`.
     This applies even to older gate requests carrying `keep_going`.
   - A full verdict (hgl-ai#1073): a gate job with `full` runs every step of the recipe
     for its platform, none left out by path. It writes its verdict in the full key
@@ -885,17 +912,26 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     with the summary, at once. What a landing requires does not change: the verdict is keyed by
     head, `main` and recipe revision, and a pass counts only by that key or by the same
     tree (hgl-ai#600).
-  - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` does the same by hand. It prints
-    each verdict for the head on the present `main` and asks for the missing or lost ones.
-    `--wait` asks again each 30 s round, up to `--timeout` (default 2h). Exit 0 all pass,
-    1 one failed or did not run, 3 still building or missing.
-    `hgl-ai build gate REPO --ahead PR... [--wait]` asks in landing order on successive
-    projected bases up to the first conflict or invalid PR (optionally pinned as `PR@HEAD`),
-    behind landing jobs, and on replacement cancels obsolete queued jobs and names
-    running ones left to finish (hgl-ai#1755).
-  - **Clean queue** (hgl-ai#1848). Unless `[github.gate.<repo>] ahead = false`, the
-    coordinator orders PRs passing Land items 1–4 and 6–7 by clean receipt. With two
-    or more it asks as `--ahead` does. Replacements include a lone survivor.
+  - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` and
+    `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
+    order and cite its builds. A subset must follow that order. A reversed list
+    asks for nothing. Each PR outside the queue gets a reason and an independent
+    check on current `main`. Pin a PR as `PR@HEAD` with `--ahead`. `--wait` checks
+    every 30 s up to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
+    not run, 3 building, blocked or missing.
+    With `[github.gate.<repo>] ahead = false`, a single request asks on `main`
+    and `--ahead` projects the supplied order up to the first conflict or invalid PR,
+    cancelling obsolete queued jobs and listing superseded running ones.
+  - **Clean queue** (hgl-ai#2057). With `ahead` enabled, only the coordinator
+    projects PRs passing Land items 1–4 and 6–7. It follows clean receipt order
+    among unblocked PRs. Ancestors precede descendants. For shared unlanded
+    history, projection and landing break cycles by fewest open tips contained,
+    then lowest PR number. On each Ready watcher pass the coordinator fills
+    free builder slots in that order, even for one clean PR or an unchanged
+    queue (hgl-ai#2111). Queued deliveries count against capacity before the
+    next heartbeat. Trains and clean queues share a lease per platform.
+    Before the queue activates, a manual gate can still request a missing or
+    lost build for the first clean PR on current `main`.
     The coordinator follows live queued and running jobs across builders.
     A changed base can reuse a job for the same PR, tree, verdict and recipe.
     Different PRs can share an exact head, base, platform and recipe. Lost or

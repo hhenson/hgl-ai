@@ -184,7 +184,17 @@ pub fn fold(
     controller: &Seat,
     operator: &Seat,
 ) -> Vec<LandAsk> {
-    let mut open: BTreeMap<(String, u64), LandAsk> = BTreeMap::new();
+    let mut open = BTreeMap::new();
+    apply(&mut open, notes, controller, operator);
+    sorted(open)
+}
+
+fn apply(
+    open: &mut BTreeMap<(String, u64), LandAsk>,
+    notes: impl IntoIterator<Item = StreamNote>,
+    controller: &Seat,
+    operator: &Seat,
+) {
     for StreamNote { seq, note, .. } in notes {
         if let Some((repo, pr, head)) = landed(&note, controller) {
             if open
@@ -220,6 +230,9 @@ pub fn fold(
             }
         }
     }
+}
+
+fn sorted(open: BTreeMap<(String, u64), LandAsk>) -> Vec<LandAsk> {
     let mut asks: Vec<_> = open.into_values().collect();
     asks.sort_by(|a, b| {
         (&a.asked_at, &a.repo, a.pr, a.seq).cmp(&(&b.asked_at, &b.repo, b.pr, b.seq))
@@ -229,21 +242,76 @@ pub fn fold(
 
 /// Read the retained operator and broadcast notes without spending an inbox delivery.
 pub async fn history(bus: &Bus, settings: &Settings) -> Result<Vec<LandAsk>> {
+    let mut open = BTreeMap::new();
+    read_into(bus, settings, &mut open, 1, u64::MAX).await?;
+    Ok(sorted(open))
+}
+
+/// Repeated coordinator scans only read new pages. Replay if retention has
+/// removed an original ask (a retained duplicate may now be the first ask).
+#[derive(Default)]
+pub(crate) struct History {
+    stream: String,
+    through: u64,
+    open: BTreeMap<(String, u64), LandAsk>,
+}
+
+/// One refreshed view of the open asks. `first` is the stream's first retained
+/// sequence: an ask identity below it can only survive through a duplicate.
+pub(crate) struct Refreshed {
+    pub stream: String,
+    pub first: u64,
+    pub asks: Vec<LandAsk>,
+}
+
+impl History {
+    pub(crate) async fn refresh(&mut self, bus: &Bus, settings: &Settings) -> Result<Refreshed> {
+        let (stream, first, last) = bus.notes_window().await?;
+        if self.stream != stream || self.open.values().any(|ask| ask.seq < first) {
+            self.open.clear();
+            self.through = 0;
+            self.stream = stream.clone();
+        }
+        if last > self.through {
+            // Commit only a complete read. A failed read must not apply a partial withdrawal.
+            let mut open = self.open.clone();
+            read_into(bus, settings, &mut open, self.through + 1, last).await?;
+            self.open = open;
+            self.through = last;
+        }
+        Ok(Refreshed {
+            stream,
+            first,
+            asks: sorted(self.open.clone()),
+        })
+    }
+}
+
+async fn read_into(
+    bus: &Bus,
+    settings: &Settings,
+    open: &mut BTreeMap<(String, u64), LandAsk>,
+    mut from: u64,
+    through: u64,
+) -> Result<()> {
     let operator = Seat::new("operator").expect("valid operator seat");
     let subjects = vec![operator.subject(), Seat::broadcast().subject()];
-    let mut notes = Vec::new();
-    let mut from = 1;
     loop {
         let (page, last) = bus
             .read_subjects_page(subjects.clone(), from, PAGE, None)
             .await?;
-        notes.extend(page);
+        apply(
+            open,
+            page.into_iter().take_while(|n| n.seq <= through),
+            &settings.controller,
+            &operator,
+        );
         match last {
-            Some(last) if last >= from => from = last.saturating_add(1),
+            Some(last) if last >= from && last < through => from = last + 1,
             _ => break,
         }
     }
-    Ok(fold(notes, &settings.controller, &operator))
+    Ok(())
 }
 
 fn current(ask: &LandAsk, pr: &forge::PullSource) -> bool {

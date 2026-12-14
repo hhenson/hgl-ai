@@ -111,38 +111,27 @@ async fn a_refreshed_lease_outlives_max_age_and_an_abandoned_one_expires(layout:
     let bus = hub.bus().await;
     let other = hub.bus().await;
 
-    // Refreshed well within max_age, it is kept for several times max_age.
+    hub.observe_expiry().await;
     let mut held = bus.lock_acquire(LAND, "build-1 pid 1").await.unwrap();
-    let start = Instant::now();
-    while start.elapsed() < max_age * 3 {
-        tokio::time::sleep(max_age / 4).await;
+    // A delayed NAK on another consumer gives each refresh a server event.
+    let mut beats = other.inbox(&seat("clock")).await.unwrap();
+    let seq = other.send(&note("w1", "clock", "beat")).await.unwrap().seq;
+    let mut beat = beats.fetch(1, LONG).await.unwrap().pop().unwrap();
+    for _ in 0..12 {
+        beat.nak(max_age / 4).await.unwrap();
+        beat = beats.fetch(1, LONG).await.unwrap().pop().unwrap();
+        assert_eq!(beat.seq, seq);
         let before = held.revision();
         held.refresh().await.unwrap();
         assert!(held.revision() > before);
-        assert!(
-            matches!(
-                other.lock_acquire(LAND, "build-2 pid 2").await,
-                Err(BusError::Held { .. })
-            ),
-            "taken at {:?} despite refreshes",
-            start.elapsed()
-        );
+        assert!(matches!(
+            other.lock_acquire(LAND, "build-2 pid 2").await,
+            Err(BusError::Held { .. })
+        ));
     }
-
-    // Abandoned (a dead holder), it expires and another host takes it.
-    let mut taken = None;
-    within(15, "the abandoned lease expires", async || {
-        match other.lock_acquire(LAND, "build-2 pid 2").await {
-            Ok(l) => {
-                taken = Some(l);
-                true
-            }
-            Err(BusError::Held { .. }) => false,
-            Err(e) => panic!("{e}"),
-        }
-    })
-    .await;
-    let taken = taken.unwrap();
+    beat.ack().await.unwrap();
+    hub.expired(LAND).await;
+    let taken = other.lock_acquire(LAND, "build-2 pid 2").await.unwrap();
     assert_eq!(taken.record().holder, "build-2 pid 2");
     // The old holder can neither keep it nor delete the new holder's lease.
     assert!(matches!(
@@ -174,17 +163,12 @@ async fn a_refresh_whose_answer_came_late_keeps_the_lease(layout: Layout) {
 
     // The caller gives up on the refresh; the hub commits it and answers late.
     let before = lease.revision();
-    proxy.delay_next_lease_write(layout, name, Duration::from_millis(1500));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), lease.refresh())
-            .await
-            .is_err(),
-        "the refresh was answered in time"
-    );
-    within(10, "the late answer is passed on", async || {
-        proxy.late() == 1
-    })
-    .await;
+    proxy.delay_next_kv_write(layout, KV_LOCKS, name);
+    tokio::select! {
+        r=lease.refresh()=>panic!("refresh answered before release: {r:?}"),
+        ()=proxy.intercepted()=>{}
+    }
+    proxy.release_reply();
     assert_eq!(
         on_hub().await,
         before + 1,
@@ -232,17 +216,12 @@ async fn a_release_after_a_refresh_whose_answer_came_late_deletes_the_lease(layo
     let name = "seat.slow-release";
     let mut lease = bus.lock_acquire(name, "bridge-1 pid 1").await.unwrap();
     let before = lease.revision();
-    proxy.delay_next_lease_write(layout, name, Duration::from_millis(1500));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(300), lease.refresh())
-            .await
-            .is_err(),
-        "the refresh was answered in time"
-    );
-    within(10, "the late answer is passed on", async || {
-        proxy.late() == 1
-    })
-    .await;
+    proxy.delay_next_kv_write(layout, KV_LOCKS, name);
+    tokio::select! {
+        r=lease.refresh()=>panic!("refresh answered before release: {r:?}"),
+        ()=proxy.intercepted()=>{}
+    }
+    proxy.release_reply();
     let kv = hub.raw().await.get_key_value("HGL_LOCKS").await.unwrap();
     assert_eq!(
         kv.entry(name).await.unwrap().unwrap().revision,

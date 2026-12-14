@@ -4,6 +4,11 @@
 //! probing `127.0.0.1:0` and releasing the socket before spawning, preventing the
 //! port-steal race tracked in `hgl-ai#196`.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod exit;
+#[cfg(unix)]
+pub mod signal;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};

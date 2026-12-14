@@ -21,7 +21,7 @@ async fn tracked_send_distinguishes_a_rejected_note() {
     let proxy = SlowAck::start(&hub.url).await;
     let sender = hub.connect_at(&proxy.url, HubRole::Seat).await;
     let n = note("w1", "w2", "delayed ack");
-    proxy.delay_next_subject(n.subject(), Duration::from_secs(30));
+    proxy.delay_next_subject(n.subject());
     let delayed = sender.send_tracked(&n).await.unwrap_err();
     assert!(
         matches!(delayed, hgl_ai_bus::NoteSendError::Unconfirmed(_)),

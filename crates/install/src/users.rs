@@ -464,6 +464,11 @@ mod tests {
             assert!(
                 p.publish_deny
                     .iter()
+                    .any(|d| d == "$KV.HGL_STATE.coord.operator")
+            );
+            assert!(
+                p.publish_deny
+                    .iter()
                     .any(|d| d == "$KV.HGL_STATE.authors.>")
             );
         }
@@ -1015,6 +1020,12 @@ mod tests {
                 role != Role::Coord,
                 "{account}"
             );
+            assert_eq!(
+                deny.iter()
+                    .any(|d| d.ends_with("$KV.HGL_STATE.coord.operator")),
+                role != Role::Coord,
+                "{account}"
+            );
             let writes_runbook = role == Role::Lander;
             assert_eq!(
                 deny.iter().any(|d| d.ends_with("controller.runbook")),
@@ -1202,6 +1213,8 @@ mod tests {
             "$KV.HGL_BUILD.nightly.>".into(),
             "$KV.HGL_STATE.idle-intake.>".into(),
             "$KV.HGL_STATE.caps".into(),
+            // The operator inbox snapshot suppresses owner pages (hgl-ai#2110).
+            "$KV.HGL_STATE.coord.operator".into(),
             "hgl.events.decision-routing".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),

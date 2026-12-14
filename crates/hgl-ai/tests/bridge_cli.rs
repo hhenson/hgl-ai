@@ -27,6 +27,10 @@ use hgl_ai_tree::{Create, Trees};
 mod handover;
 
 #[cfg(feature = "integration-tests")]
+#[path = "bridge_cli/isolation.rs"]
+mod isolation;
+
+#[cfg(feature = "integration-tests")]
 #[path = "bridge_cli/precheck.rs"]
 mod precheck;
 
@@ -78,6 +82,7 @@ fn hgl(config: &Path, args: &[&str]) -> Command {
     c.arg("--config")
         .arg(config)
         .args(args)
+        .env("XDG_CONFIG_HOME", config.parent().unwrap().join("xdg"))
         .env("OPENAI_API_KEY", "fixture")
         .env("ANTHROPIC_API_KEY", "fixture")
         .env("GH_TOKEN", "fixture")

@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use hgl_ai_bus::{Bus, BusError};
-use hgl_ai_proto::build::{BuildStatus, MAX_TRAIN_BASE, check_build_id, verdict_platform};
+use hgl_ai_proto::build::{
+    BuildStatus, MAX_TRAIN_BASE, Platform, check_build_id, verdict_platform,
+};
 
 use super::{Dispatch, GateBuilds, LandingTrees, Requests, Want, store, store_err, verdict_for};
 use crate::forge::{self, Forge};
@@ -15,6 +17,12 @@ use crate::{Error, Result, Settings, gate::VerdictResult, invalid, lock::LandLoc
 pub struct Target {
     pr: u64,
     expected: Option<String>,
+}
+
+impl From<u64> for Target {
+    fn from(pr: u64) -> Self {
+        Self { pr, expected: None }
+    }
 }
 
 impl std::str::FromStr for Target {
@@ -57,6 +65,15 @@ pub struct Position {
 }
 
 impl Position {
+    fn trees(&self) -> LandingTrees {
+        let trees = LandingTrees::local(String::new());
+        trees.seen.lock().unwrap().insert(
+            (self.head.clone(), self.base.clone()),
+            Some(self.tree.clone()),
+        );
+        trees
+    }
+
     fn want<'a>(&'a self, repo: &'a str, name: &'a str, recipe: u64) -> Want<'a> {
         Want {
             repo,
@@ -71,6 +88,7 @@ impl Position {
 
 #[derive(Default, Debug)]
 pub struct Report {
+    pub messages: Vec<String>,
     pub positions: Vec<Position>,
     pub stopped: Option<String>,
     pin_changed: bool,
@@ -102,6 +120,23 @@ async fn current_head(
     Ok(Head::Blocked(format!("{repo} #{pr}: {reason}")))
 }
 
+async fn fetch_projection(
+    forge: &impl Forge,
+    s: &Settings,
+    repo: &str,
+    main: &str,
+    heads: &[(u64, String)],
+) -> Result<Projection> {
+    let header;
+    let auth = if s.github_serves(repo) {
+        GitRead::Github(forge.git_read_token())
+    } else {
+        header = forge::git_read_header(s, repo)?;
+        GitRead::Header(&header)
+    };
+    Projection::fetch_as(&s.clone_url_for(repo), main, heads, auth).await
+}
+
 async fn project(
     forge: &impl Forge,
     s: &Settings,
@@ -130,14 +165,7 @@ async fn project(
     if heads.is_empty() {
         return Ok(report);
     }
-    let header;
-    let auth = if s.github_serves(repo) {
-        GitRead::Github(forge.git_read_token())
-    } else {
-        header = forge::git_read_header(s, repo)?;
-        GitRead::Header(&header)
-    };
-    let mut projection = Projection::fetch_as(&s.clone_url_for(repo), main, &heads, auth).await?;
+    let mut projection = fetch_projection(forge, s, repo, main, &heads).await?;
     let patterns = s.gate_rules(repo).verdicts_skip_paths;
     let mut ahead: Vec<Part> = Vec::new();
     let mut heads = heads.into_iter().peekable();
@@ -235,6 +263,17 @@ pub struct Queue {
     revision: Option<u64>,
 }
 
+/// Only the coordinator has inspected both the original and live bases.
+struct Refill<'a> {
+    active: &'a active::Active,
+    missing: BTreeMap<(u64, Platform), Position>,
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    pub(crate) static RELEASE_AFTER_LEADER: std::cell::Cell<Option<hgl_ai_bus::Lease>>;
+}
+
 impl Queue {
     pub async fn poll(
         &mut self,
@@ -259,9 +298,7 @@ impl Queue {
         .await?;
         let result = async {
             let main = forge.main_head(repo).await?;
-            let mut report = project(forge, s, repo, &main, targets).await?;
             let recipe = recipe(bus, repo).await?;
-            revalidate(forge, repo, &main, &mut report).await?;
             let request = Replacement {
                 bus,
                 repo,
@@ -270,6 +307,11 @@ impl Queue {
                 names,
                 recipe,
             };
+            if s.gate_ahead(repo) {
+                return Box::pin(request.join(forge, s, &main, targets)).await;
+            }
+            let mut report = project(forge, s, repo, &main, targets).await?;
+            revalidate(forge, repo, &main, &mut report).await?;
             self.replace(&request, targets, &mut report, None).await?;
             Ok(report)
         }
@@ -283,7 +325,7 @@ impl Queue {
         request: &Replacement<'_>,
         targets: &[Target],
         report: &mut Report,
-        active: Option<&active::Active>,
+        refill: Option<&Refill<'_>>,
     ) -> Result<()> {
         let Replacement {
             bus,
@@ -309,10 +351,13 @@ impl Queue {
         for pos in report.positions.iter().filter(|p| !p.skip) {
             for name in names {
                 if let Some(platform) = verdict_platform(name) {
-                    let want = pos.want(repo, name, recipe);
+                    let position = refill
+                        .and_then(|r| r.missing.get(&(pos.pr, platform)))
+                        .unwrap_or(pos);
+                    let want = position.want(repo, name, recipe);
                     let mut pair = want.pair(platform);
                     if let Some((original, id)) =
-                        active.and_then(|a| a.matching(&want, platform, &pos.tree))
+                        refill.and_then(|r| r.active.matching(&want, platform, &pos.tree))
                     {
                         building.insert((pos.pr, platform, pos.tree.clone()), id.to_string());
                         pair = original.to_owned();
@@ -332,7 +377,9 @@ impl Queue {
             .map(|(pair, id)| (pair, Some(id.as_str())));
         let mut running = BTreeMap::new();
         for (pair, expected) in removed.chain(pending) {
-            if let Some(id) = cancel_obsolete(bus, repo, pair, expected, lock).await? {
+            if let Some(id) =
+                cancel_obsolete(bus, repo, pair, expected, lock, builds.at_ready).await?
+            {
                 report.still_running.push(id.clone());
                 running.insert(pair.clone(), id);
             }
@@ -362,32 +409,48 @@ impl Queue {
                 .await?
             },
         );
+        let mut deferred = BTreeSet::new();
         for pos in report.positions.iter_mut().filter(|p| !p.skip) {
-            let mut scoped = builds.ahead(&pos.parts);
-            scoped.at_ready = true;
-            scoped.asked = builds.asked.clone();
-            let trees = LandingTrees::local(String::new());
-            trees
-                .seen
-                .lock()
-                .unwrap()
-                .insert((pos.head.clone(), pos.base.clone()), Some(pos.tree.clone()));
             for name in names {
-                let key =
-                    verdict_platform(name).map(|platform| (pos.pr, platform, pos.tree.clone()));
+                let platform = verdict_platform(name);
+                if platform.is_some_and(|p| deferred.contains(&p)) {
+                    continue;
+                }
+                let key = platform.map(|platform| (pos.pr, platform, pos.tree.clone()));
                 if let Some(id) = key.as_ref().and_then(|k| building.get(k)) {
                     pos.states
                         .push((name.clone(), super::VerdictState::Building(id.clone())));
                     continue;
                 }
-                let state = Box::pin(verdict_for(
+                let position = match refill {
+                    Some(r) => match platform.and_then(|p| r.missing.get(&(pos.pr, p))) {
+                        Some(position) => position,
+                        None => continue,
+                    },
+                    None => &*pos,
+                };
+                let mut scoped = builds.ahead(&position.parts);
+                // An explicit --ahead without a coordinator can still queue.
+                scoped.spare_only = refill.is_some();
+                scoped.at_ready = true;
+                scoped.asked = builds.asked.clone();
+                let trees = position.trees();
+                let state = Box::pin(super::try_verdict_for(
                     bus,
                     Requests::Ahead(&scoped, lock),
                     Some(&trees),
-                    &pos.want(repo, name, recipe),
+                    &position.want(repo, name, recipe),
                 ))
                 .await?;
-                if active.is_some()
+                #[cfg(all(test, feature = "integration-tests"))]
+                if let Ok(Some(lease)) = RELEASE_AFTER_LEADER.try_with(std::cell::Cell::take) {
+                    assert!(lease.release().await.unwrap());
+                }
+                let Some(state) = state else {
+                    deferred.insert(platform.expect("platform lease"));
+                    continue;
+                };
+                if refill.is_some()
                     && let Some(key) = key
                     && let super::VerdictState::Building(id) = &state
                 {
@@ -430,6 +493,7 @@ async fn cancel_obsolete(
     pair: &str,
     expected_id: Option<&str>,
     lock: &LandLock,
+    coordinator: bool,
 ) -> Result<Option<String>> {
     for _ in 0..16 {
         let Some(entry) = bus.state_get(pair).await? else {
@@ -471,7 +535,12 @@ async fn cancel_obsolete(
             return Ok(Some(id));
         }
         lock.confirm("cancel obsolete queued build").await?;
-        match store::cancel_queued_revision(bus, run, revision).await {
+        let reason = if coordinator {
+            store::SUPERSEDED
+        } else {
+            store::CANCELLED
+        };
+        match store::cancel_queued_revision_for(bus, run, revision, reason).await {
             Ok(_) => return Ok(None),
             Err(store::StoreError::Bus(BusError::Conflict { .. })) => continue,
             Err(e) => return Err(store_err(e)),

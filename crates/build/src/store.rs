@@ -287,6 +287,14 @@ pub async fn recipe_history(bus: &Bus, repo: &str) -> Result<Vec<(u64, i64)>, St
 
 pub const ABANDONED: &str = "abandoned after builder restart";
 pub const CANCELLED: &str = "cancelled while queued";
+pub const SUPERSEDED: &str = "cancelled while queued by coordinator: left the projected stack";
+pub const CLOSED: &str = "cancelled while queued by coordinator: pull request landed or closed";
+pub const LOST: &str = "cancelled while queued by coordinator: builder unavailable or job expired";
+
+pub fn cancelled(reason: &str) -> bool {
+    matches!(reason, CANCELLED | SUPERSEDED | CLOSED | LOST)
+}
+
 /// The queued run revision written when a builder stops an unfinished job on shutdown.
 pub const SHUTDOWN_REQUEUE: &str = "stopped by the builder's shutdown; the job is queued again";
 pub const CARGO_CACHE_MISS: &str =
@@ -296,10 +304,11 @@ pub(crate) fn recorded_refusal(run: &Summary) -> Option<&str> {
     let reason = run.reason.as_deref()?;
     (crate::orphan::is_orphan_stop(run)
         || run.status == BuildStatus::NotRun
-            && matches!(
-                reason,
-                CANCELLED | ABANDONED | crate::orphan::RESTARTED | crate::orphan::STALE
-            ))
+            && (cancelled(reason)
+                || matches!(
+                    reason,
+                    ABANDONED | crate::orphan::RESTARTED | crate::orphan::STALE
+                )))
     .then_some(reason)
 }
 
@@ -578,13 +587,28 @@ pub async fn cancel_queued_revision(
     s: Summary,
     revision: u64,
 ) -> Result<Summary, StoreError> {
-    if s.status == BuildStatus::NotRun && s.reason.as_deref() == Some(CANCELLED) {
+    cancel_queued_revision_for(bus, s, revision, CANCELLED).await
+}
+
+/// Retain the coordinator's reason in the same CAS that retires the delivery.
+pub async fn cancel_queued_revision_for(
+    bus: &Bus,
+    s: Summary,
+    revision: u64,
+    reason: &'static str,
+) -> Result<Summary, StoreError> {
+    if !cancelled(reason) {
+        return Err(StoreError::Other(
+            "invalid queue cancellation reason".into(),
+        ));
+    }
+    if s.status == BuildStatus::NotRun && s.reason.as_deref().is_some_and(cancelled) {
         return Ok(s);
     }
     if s.status != BuildStatus::Queued {
         return Err(StoreError::Other(format!("build {} is {}", s.id, s.status)));
     }
-    let cancelled = crate::driver::not_run(s, CANCELLED);
+    let cancelled = crate::driver::not_run(s, reason);
     // A move can be committed but not yet republished. Keep its fence
     // through cancellation so recovery sends the winning delivery to
     // publish the cancellation receipt.
@@ -1215,19 +1239,28 @@ pub async fn verdict_write_denial(bus: &Bus, host: &str) -> Result<Option<String
 pub async fn trim(bus: &Bus, keep: usize) -> Result<usize, StoreError> {
     let keys = bus.build_keys("run.").await?;
     let n = keys.len().saturating_sub(keep);
-    let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+    let now = chrono::Utc::now().timestamp();
+    let cutoff = now - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
     let mut removed = 0;
     for key in &keys[..n] {
         let Some(e) = bus.build_get(key).await? else {
             continue;
         };
-        if let Ok(s) = serde_json::from_slice::<Summary>(&e.value)
-            && (crate::orphan::active(s.status)
+        if let Ok(s) = serde_json::from_slice::<Summary>(&e.value) {
+            if crate::orphan::active(s.status)
                 || e.created > cutoff
-                    && (s.status == BuildStatus::Queued || recorded_refusal(&s).is_some()))
-        {
-            // Keep active runs for their owner and refusals while a delivery can still arrive.
-            continue;
+                    && (s.status == BuildStatus::Queued || recorded_refusal(&s).is_some())
+            {
+                // Keep active runs for their owner and refusals while a delivery can still arrive.
+                continue;
+            }
+            if run_key(&s.id) == *key
+                && let Err(error) = crate::flakes::archive(bus, &s, now).await
+            {
+                // Keep the original for the next trim. Metrics must not delay a verdict.
+                tracing::warn!(%error, "deferring build trim for step rates");
+                continue;
+            }
         }
         match bus.build_del_revision(key, e.revision).await {
             Ok(()) => removed += 1,
