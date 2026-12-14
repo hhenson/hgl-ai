@@ -12,6 +12,7 @@ use hgl_ai_cap::{CapSpec, Method};
 use hgl_ai_proto::build::Platform;
 use hgl_ai_tree::Git;
 
+pub(crate) mod ccache;
 mod hgraph_sdk;
 
 use super::launch::Launcher;
@@ -543,7 +544,12 @@ impl Local {
         log: &Path,
         cancel: &Cancel,
     ) -> std::io::Result<StepRun> {
-        let roots = Self::step_roots(ws, step.cargo.as_ref());
+        let mut roots = Self::step_roots(ws, step.cargo.as_ref());
+        if step.env.iter().any(|(k, _)| k == "CCACHE_DIR")
+            && let Some(cache) = self.generation_dir("stepcache")
+        {
+            roots.push(cache);
+        }
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         let mut launch = self.launcher.start("step", &roots)?;
         if step.limit_slice {
@@ -1547,6 +1553,23 @@ cargo fetch --offline --locked --target "$host""#;
             }
         }
         self.plain_sources(ws, sources, log_dir, cancel)
+    }
+
+    fn stage_ccache(
+        &self,
+        ws: &Workspace,
+        source: &crate::recipe::Source,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Option<super::CxxTools> {
+        let cache = self.generation_dir("stepcache")?.join("ccache");
+        match self.ccache_tools(ws, source, log_dir, cancel, cache) {
+            Ok(tools) => Some(tools),
+            Err(error) => {
+                tracing::warn!(%error, "ccache unavailable, compiling normally");
+                None
+            }
+        }
     }
 
     fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {

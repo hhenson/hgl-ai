@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::{Options, read_log};
+use crate::exec::local::ccache;
 use crate::exec::{Cancel, Executor, HostError, StepSpec, Workspace, expand_vars};
 use crate::parse::{self, Parsed, Reports};
 use crate::recipe::{Need, Recipe, Step, sdk_var};
@@ -10,6 +11,7 @@ use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
 use hgl_ai_proto::build::{StepStatus, StepSummary};
 
 pub(super) struct StepContext<'a> {
+    pub cxx_tools: BTreeMap<String, crate::exec::CxxTools>,
     pub started: std::time::Instant,
     pub selected_sdk: Option<(String, String)>,
     pub exec: &'a dyn Executor,
@@ -153,6 +155,24 @@ impl StepContext<'_> {
         if self.opts.admission.is_none() {
             super::capacity::unpooled(step, exec.kind() == "local", &mut env);
         }
+        let mut script = step
+            .run_for(exec.platform())
+            .expect("planned steps run here")
+            .to_owned();
+        if let Some(config) = &step.cxx_cache {
+            let tools = self.cxx_tools.get(&config.source);
+            if tools.is_some() && exec.platform() == hgl_ai_proto::build::Platform::Macos {
+                script.insert_str(0, ccache::APPLE_COMPILER);
+            }
+            ccache::configure(
+                config,
+                tools,
+                self.ws,
+                &self.recipe.repo,
+                &scratch,
+                &mut env,
+            );
+        }
         Ok(StepSpec {
             slice: Default::default(),
             limit_slice: self
@@ -168,10 +188,7 @@ impl StepContext<'_> {
             scratch: Some(scratch),
             cargo: self.opts.cargo.clone(),
             name: step.name.clone(),
-            script: step
-                .run_for(exec.platform())
-                .expect("planned steps run here")
-                .to_string(),
+            script,
             cwd: step.cwd.clone(),
             env,
             mem_bytes: step.memcap_bytes(),
@@ -269,6 +286,12 @@ impl StepContext<'_> {
             },
         );
         st.cache = parsed.cache.map(String::from);
+        if let Some(config) = &step.cxx_cache
+            && self.cxx_tools.contains_key(&config.source)
+            && let Some(scratch) = &spec.scratch
+        {
+            st.cxx_cache = ccache::stats(ws, scratch);
+        }
         Completion {
             summary: st,
             parsed,

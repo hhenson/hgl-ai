@@ -22,6 +22,13 @@ use std::time::Duration;
 
 use hgl_ai_proto::build::Platform;
 
+/// Native builder paths. Only the step executes the staged program.
+pub struct CxxTools {
+    pub launcher: PathBuf,
+    pub ccache: PathBuf,
+    pub cache: PathBuf,
+}
+
 /// A request to stop: hooks run once, at [`Cancel::cancel`] or at once when added after it.
 #[derive(Clone, Default)]
 pub struct Cancel(Arc<Mutex<CancelState>>, Option<Arc<Mutex<CancelState>>>);
@@ -458,6 +465,16 @@ pub trait Executor: Send + Sync {
         _cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+    /// Optional compiler cache. Foreground and remote executors default to off.
+    fn stage_ccache(
+        &self,
+        _ws: &Workspace,
+        _source: &crate::recipe::Source,
+        _log_dir: &Path,
+        _cancel: &Cancel,
+    ) -> Option<CxxTools> {
+        None
     }
     /// Check a gate checkout for executor-specific prerequisites before its recipe starts.
     fn gate_preflight(&self, _ws: &Workspace, _log: &Path, _cancel: &Cancel) -> Option<String> {

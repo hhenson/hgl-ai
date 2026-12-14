@@ -46,6 +46,21 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
         unreachable!()
     }
+    fn stage_ccache(
+        &self,
+        ws: &Workspace,
+        source: &crate::recipe::Source,
+        _: &Path,
+        _: &Cancel,
+    ) -> Option<crate::exec::CxxTools> {
+        let root = Path::new(&ws.tmp);
+        std::fs::create_dir(root.join(&source.name)).unwrap();
+        (source.name != "unavailable").then(|| crate::exec::CxxTools {
+            launcher: root.join("launcher"),
+            ccache: root.join("ccache"),
+            cache: root.join("objects"),
+        })
+    }
     fn run_step(&self, _: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         (self.0)(step, log, cancel)
     }
@@ -180,11 +195,12 @@ impl Build {
         mut progress: impl FnMut(&Summary),
     ) -> Driven {
         let path = self.tmp.path().display().to_string();
+        let builder_job = matches!(self.opts.sdk_authority, super::SdkAuthority::Current);
         let ws = Workspace {
             src: path.clone(),
             build: path.clone(),
+            job: builder_job.then(|| path.clone()),
             tmp: path,
-            job: None,
             clone: None,
             base_sha: None,
             slot: false,
@@ -194,7 +210,7 @@ impl Build {
             &ws,
             &self.recipe,
             &Meta {
-                builder_job: matches!(self.opts.sdk_authority, super::SdkAuthority::Current),
+                builder_job,
                 ..Default::default()
             },
             &self.opts,
@@ -204,11 +220,102 @@ impl Build {
     }
 }
 
+#[test]
+fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
+    let mut recipe = super::compiler_recipe();
+    recipe
+        .steps
+        .retain(|s| matches!(s.name.as_str(), "runtime-plain" | "sdk-sanitize"));
+    for step in &mut recipe.steps {
+        step.needs.clear();
+        step.on = None;
+        step.paths = None;
+    }
+    for (trigger, cold, available) in [
+        (Trigger::Full, false, true),
+        (Trigger::Full, true, true),
+        (Trigger::Nightly, false, true),
+        (Trigger::ReleaseTag, false, true),
+        (Trigger::Full, false, false),
+    ] {
+        let mut b = Build::from_recipe(recipe.clone());
+        let root = b.tmp.path();
+        let source = if available {
+            "ccache-linux"
+        } else {
+            "unavailable"
+        };
+        if !available {
+            b.recipe
+                .sources
+                .iter_mut()
+                .find(|s| s.name == "ccache-linux")
+                .unwrap()
+                .name = source.into();
+            for step in &mut b.recipe.steps {
+                step.cxx_cache.as_mut().unwrap().source = source.into();
+            }
+        }
+        let stage = !cold && matches!(trigger, Trigger::Full);
+        b.opts.trigger = trigger;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        if cold {
+            b.opts.env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
+        }
+        let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            let var = |key: &str| {
+                step.env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            if stage && available {
+                assert_eq!(var("CCACHE_COMPILERCHECK"), Some("content"));
+                assert_eq!(var("CCACHE_BASEDIR"), root.to_str());
+                assert_eq!(var("CCACHE_DIR"), root.join("objects").to_str());
+                assert_eq!(var("CCACHE_MAXSIZE"), Some("32G"));
+                let log = Path::new(var("CCACHE_STATSLOG").unwrap());
+                std::fs::create_dir(log.parent().unwrap()).unwrap();
+                if step.name == "sdk-sanitize" {
+                    assert_eq!(var("CCACHE_NAMESPACE"), Some("hgl-compiler:sanitize"));
+                    assert_eq!(var("CXX"), root.join("launcher").to_str());
+                    assert_eq!(var("HGL_AI_REAL_CXX"), Some("g++-15"));
+                    std::fs::write(log, "# a\ndirect_cache_hit\n# b\npreprocessed_cache_hit\n# c\ncache_miss\ndirect_cache_miss\n# d\nunsupported_code_directive\n").unwrap();
+                } else {
+                    assert_eq!(var("CCACHE_NAMESPACE"), Some("hgl-compiler:plain"));
+                    assert_eq!(
+                        var("CMAKE_CXX_COMPILER_LAUNCHER"),
+                        root.join("launcher").to_str()
+                    );
+                    std::fs::write(log, "# a\ncache_miss\n").unwrap();
+                }
+            } else {
+                assert_eq!(var("CCACHE_DISABLE"), Some("1"));
+                assert_eq!(var("CXX"), Some("g++-15"));
+                assert_eq!(var("CCACHE_DIR"), None);
+            }
+            pass()
+        });
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass);
+        assert_eq!(root.join(source).exists(), stage);
+        assert!(!root.join("ccache-macos").exists());
+        let text = crate::summary::render(&s);
+        assert_eq!(text.contains("ccache 0/1 (0%)"), stage && available);
+        assert_eq!(
+            text.contains("ccache 2/3 (66%) 1 uncacheable"),
+            stage && available
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn deps_only_steps_recheck_the_selected_sdk() {
     let b = Build::new(&[("consumer", &["sdk:hgraph-deps"])]);
     let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
     let ctx = super::StepContext {
+        cxx_tools: Default::default(),
         started: tokio::time::Instant::now().into_std(),
         build_stop: &Cancel::default(),
         selected_sdk: Some(("1.2.3".into(), "a".repeat(40))),

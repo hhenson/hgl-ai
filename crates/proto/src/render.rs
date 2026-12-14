@@ -217,6 +217,17 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         if let Some(c) = &st.cache {
             let _ = write!(line, " cache {c}");
         }
+        if let Some(c) = st.cxx_cache {
+            let hits = u64::from(c.hits);
+            let total = hits + u64::from(c.misses);
+            let _ = write!(line, " ccache {hits}/{total}");
+            if let Some(percent) = (100 * hits).checked_div(total) {
+                let _ = write!(line, " ({percent}%)");
+            }
+            if c.uncacheable != 0 {
+                let _ = write!(line, " {} uncacheable", c.uncacheable);
+            }
+        }
         if let Some(e) = st.exit.filter(|e| *e != 0) {
             let _ = write!(line, " exit {e}");
         }

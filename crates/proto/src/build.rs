@@ -214,6 +214,14 @@ impl TriggerSkip {
     }
 }
 
+/// Per-step ccache outcomes, independent of Cargo freshness.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CxxStats {
+    pub hits: u32,
+    pub misses: u32,
+    pub uncacheable: u32,
+}
+
 /// One step of a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepSummary {
@@ -243,6 +251,8 @@ pub struct StepSummary {
     /// `hit`, `partial` or `miss`, where the parser can tell (cargo's fresh artifacts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cxx_cache: Option<CxxStats>,
     /// `memory` or `time` when a cap ended it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<String>,
@@ -289,6 +299,7 @@ impl StepSummary {
             peak_bytes: None,
             cap_bytes: None,
             cache: None,
+            cxx_cache: None,
             limit: None,
             reason: None,
             selection: None,

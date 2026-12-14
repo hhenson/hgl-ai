@@ -239,6 +239,16 @@ pub enum StepTrigger {
     Nightly,
 }
 
+/// Optional ccache archive and namespace. Direct drivers invoke CXX themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CxxCache {
+    pub source: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -270,6 +280,8 @@ pub struct Step {
     /// Cargo output group for an audited concurrent recipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cxx_cache: Option<CxxCache>,
     /// `false` for sanitizer builds (ASan, TSan): no per-process address-space limit
     /// where the cap falls back to one (`hgl-ai cap --no-address-limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,6 +519,17 @@ impl Recipe {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
             if !name_ok(&s.name) {
                 return Err(at("name: use [a-z0-9_.-], at most 40"));
+            }
+            if let Some(cache) = &s.cxx_cache {
+                if !self.sources.iter().any(|src| src.name == cache.source) {
+                    return Err(at("cxx_cache needs a declared source"));
+                }
+                if !source_name_ok(&cache.mode) {
+                    return Err(at("cxx_cache needs a lowercase mode name"));
+                }
+                if cache.direct && !s.env.contains_key("CXX") {
+                    return Err(at("direct cxx_cache needs a step CXX"));
+                }
             }
             if let Some(group) = &s.cargo_group
                 && !cargo_group_ok(group)
