@@ -327,68 +327,25 @@ impl GateBuilds {
         let id = asked.id.as_str();
         hgl_ai_proto::build::check_build_id(id)?;
         let msg_id = asked.message_id();
-        let run = store::run_revision(bus, id).await.map_err(store_err)?;
-        let tagged = asked.sdk_tag.is_some();
-        if recovering || tagged && run.is_some() {
-            if tagged {
-                // Close older senders' positions after reading the run revision.
-                // Any delivery that beat this marker is visible to the scan.
-                bus.reserve_note_position().await?;
-            }
-            if bus
+        if recovering
+            && bus
                 .retained_note(Some(&builder.inbox), 1, &msg_id)
                 .await?
                 .is_some()
-            {
-                return Ok(true);
-            }
+        {
+            return Ok(true);
         }
         let mut job = self.job(w, id)?;
         job.at_ready = at_ready;
         let note = request::note(self.sender.clone(), builder, &job).map_err(store_err)?;
-        let (summary, revision) = run.unwrap_or_else(|| {
-            let mut summary = request::queued(&job, builder);
-            summary.recipe_rev = Some(w.recipe);
-            (summary, 0)
-        });
-        let replaced = || {
-            Error::Bus(BusError::Conflict {
-                key: hgl_ai_proto::build::run_key(id),
-                expected: revision,
-            })
-        };
-        if summary.reason.as_deref() == Some(store::SDK_RETRY_REPLACED) {
-            return Err(replaced());
-        }
-        if summary.status != BuildStatus::Queued {
+        let run = hgl_ai_build::store::run_get(bus, id)
+            .await
+            .map_err(store_err)?;
+        if run
+            .as_ref()
+            .is_some_and(|s| s.status != BuildStatus::Queued)
+        {
             return Ok(true);
-        }
-        if recovering && let Some(tag) = &asked.sdk_tag {
-            let recipe = store::recipe_get(bus, w.repo, Some(w.recipe))
-                .await
-                .map_err(store_err)?;
-            let active = store::recipe_get(bus, w.repo, None)
-                .await
-                .map_err(store_err)?;
-            if !request::serves_hgraph_tag(builder, tag, active.as_ref().map(|r| &r.recipe))
-                || !recipe.is_some_and(|stored| {
-                    let keys = request::sdk_needs(&stored.recipe, builder.platform, &job).all();
-                    request::serves(builder, &keys) == Some(true)
-                })
-            {
-                // No retained delivery and no start. Fence even a delayed sender
-                // at the run revision, then re-read the intent for placement.
-                confirm_dispatch(bus, lock).await?;
-                store::cancel_queued_revision_for(
-                    bus,
-                    summary,
-                    revision,
-                    store::SDK_RETRY_REPLACED,
-                )
-                .await
-                .map_err(store_err)?;
-                return Err(replaced());
-            }
         }
         if recovering
             && self.ahead.is_some()
@@ -400,31 +357,26 @@ impl GateBuilds {
         {
             return Ok(false);
         }
-        let mut position = None;
-        if revision == 0 || tagged {
+        if run.is_none() {
             confirm_dispatch(bus, lock).await?;
-            if tagged {
-                // Reserve after the scan so unrelated traffic during it cannot
-                // force a rescan. We must still win the CAS against cancellation.
-                position = Some(bus.reserve_note_position().await?);
-            }
-            match store::run_update(bus, &summary, revision).await {
+            let mut summary = request::queued(&job, builder);
+            summary.recipe_rev = Some(w.recipe);
+            match store::run_update(bus, &summary, 0).await {
                 Ok(()) => {}
-                Err(store::StoreError::Bus(BusError::Conflict { .. })) if !tagged => {}
+                Err(store::StoreError::Bus(BusError::Conflict { .. })) => {}
                 Err(e) => return Err(store_err(e)),
             }
         }
-        if !tagged && matches!(requests, Requests::Ready(..) | Requests::Manual(..)) {
+        if matches!(requests, Requests::Ready(..) | Requests::Manual(..)) {
             // Reserve *before* confirming. The next owner's pre-scan marker
             // closes this position even if we stall inside the send. An
             // unrelated note also conflicts, so try_verdict_for re-reads
             // the intent and confirms the lease again on recovery.
-            position = Some(bus.reserve_note_position().await?);
-        }
-        confirm_dispatch(bus, lock).await?;
-        if let Some(position) = position {
+            let position = bus.reserve_note_position().await?;
+            confirm_dispatch(bus, lock).await?;
             bus.send_with_id_after(&note, &msg_id, &position).await?;
         } else {
+            confirm_dispatch(bus, lock).await?;
             bus.send_with_id(&note, &msg_id).await?;
         }
         Ok(true)
@@ -1382,11 +1334,6 @@ async fn resolve(
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
-                store::SDK_RETRY_REPLACED if sdk_tag.is_some() => {
-                    // Only our run CAS proves non-delivery. An interrupted
-                    // publisher's sent bit cannot charge this attempt.
-                    attempts = attempts.saturating_sub(1);
-                }
                 reason if reason == store::ABANDONED || store::cancelled(reason) => {}
                 _ if moved || train || refill || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
@@ -1647,10 +1594,7 @@ async fn resolve(
     };
     if let Some(tag) = &sdk_tag {
         lacked.insert("hgraph-sdks".into());
-        let active = store::recipe_get(bus, w.repo, None)
-            .await
-            .map_err(store_err)?;
-        live.retain(|b| request::serves_hgraph_tag(b, tag, active.as_ref().map(|r| &r.recipe)));
+        live.retain(|b| request::serves_hgraph_tag(b, tag));
     }
     let lacked_any = !lacked.is_empty();
     let live = if lacked.is_empty() {

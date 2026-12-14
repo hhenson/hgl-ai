@@ -287,17 +287,12 @@ pub async fn recipe_history(bus: &Bus, repo: &str) -> Result<Vec<(u64, i64)>, St
 
 pub const ABANDONED: &str = "abandoned after builder restart";
 pub const CANCELLED: &str = "cancelled while queued";
-/// SDK retry recovery retired an unpublished job after its peer lost coverage.
-pub const SDK_RETRY_REPLACED: &str = "cancelled while queued: SDK retry needs another builder";
 pub const SUPERSEDED: &str = "cancelled while queued by coordinator: left the projected stack";
 pub const CLOSED: &str = "cancelled while queued by coordinator: pull request landed or closed";
 pub const LOST: &str = "cancelled while queued by coordinator: builder unavailable or job expired";
 
 pub fn cancelled(reason: &str) -> bool {
-    matches!(
-        reason,
-        CANCELLED | SDK_RETRY_REPLACED | SUPERSEDED | CLOSED | LOST
-    )
+    matches!(reason, CANCELLED | SUPERSEDED | CLOSED | LOST)
 }
 
 /// The queued run revision written when a builder stops an unfinished job on shutdown.

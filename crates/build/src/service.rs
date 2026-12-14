@@ -5815,7 +5815,11 @@ time = "2m"
         let root = dir.path().canonicalize().unwrap().join("sdk");
         let deps = root.join("deps");
         let sdk = root.join("hgraph-sdk-1.2.3");
-        crate::exec::local::tests::sdk_files(&sdk, &deps);
+        fs::create_dir_all(deps.join("bin")).unwrap();
+        for tool in ["bin/cmake", "bin/ninja"] {
+            fs::write(deps.join(tool), "").unwrap();
+        }
+        fs::create_dir(&sdk).unwrap();
         let sha = "a".repeat(40);
         fs::write(
             sdk.join("hgl-sdk.txt"),
@@ -5835,10 +5839,6 @@ time = "2m"
         fs::set_permissions(&root, readonly).unwrap();
         *lane.probe.lock().unwrap() = lane.exec.probe(&[]).unwrap();
         let installed = lane.record();
-        fs::rename(sdk.join("lib"), sdk.join("removed")).unwrap();
-        lane.probe.lock().unwrap().hgraph_sdks = lane.exec.hgraph_sdks();
-        let missing_lib = lane.record();
-        fs::rename(sdk.join("removed"), sdk.join("lib")).unwrap();
         fs::remove_file(sdk.join(".hgl-ai-complete")).unwrap();
         lane.probe.lock().unwrap().hgraph_sdks = lane.exec.hgraph_sdks();
         let damaged = lane.record();
@@ -5846,8 +5846,6 @@ time = "2m"
         assert_eq!(crate::request::serves(&installed, &keys), Some(true));
         assert_eq!(installed.hgraph_sdk_tags, Some(["1.2.3".into()].into()));
         assert!(installed.provisions.is_empty());
-        assert_eq!(crate::request::serves(&missing_lib, &keys), Some(false));
-        assert!(missing_lib.hgraph_sdk_tags.is_none());
         assert_eq!(crate::request::serves(&damaged, &keys), Some(false));
         lane.probe.lock().unwrap().hgraph_sdks = lane.exec.hgraph_sdks();
         assert_eq!(lane.record().provisions, keys);

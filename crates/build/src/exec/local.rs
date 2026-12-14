@@ -2088,33 +2088,7 @@ pub fn free_gb(p: &Path) -> Option<u64> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    pub(crate) fn sdk_files(sdk: &std::path::Path, deps: &std::path::Path) {
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-        fs::create_dir_all(deps.join("bin")).unwrap();
-        for tool in ["bin/cmake", "bin/ninja"] {
-            let path = deps.join(tool);
-            fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let suffix = std::env::consts::DLL_SUFFIX;
-        for file in [
-            "include/hgraph/version.h",
-            &format!("lib/libhgraph_runtime{suffix}"),
-            &format!("lib/libhgraph_wiring{suffix}"),
-            "lib/cmake/hgraph/hgraphConfig.cmake",
-            "lib/cmake/hgraph/hgraphTargets.cmake",
-            "lib/cmake/hgraph/hgraphTargets-release.cmake",
-            "lib/cmake/hgraph/HgraphNativeDependencies.cmake",
-            "lib/cmake/hgraph/HgraphFetchDependencies.cmake",
-        ] {
-            let path = sdk.join(file);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "fixture").unwrap();
-        }
-    }
-
+mod tests {
     use super::*;
 
     /// A directory itself, not a link to one (hgl-ai#1160), as the remote dialects read

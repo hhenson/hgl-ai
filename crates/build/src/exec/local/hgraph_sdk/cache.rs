@@ -35,32 +35,6 @@ fn real_dir(dir: &Path) -> bool {
         && dir.canonicalize().is_ok_and(|resolved| resolved == dir)
 }
 
-// Follow package symlinks only within the same step read grant.
-fn usable_file(root: &Path, name: &str, access: rustix::fs::Access) -> bool {
-    let path = root.join(name);
-    path.canonicalize().is_ok_and(|p| p.starts_with(root))
-        && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
-        && rustix::fs::access(&path, access).is_ok()
-}
-
-// The shared, Arrow-off Release install used by the compiler and Core.
-fn installed(dir: &Path) -> bool {
-    use rustix::fs::Access;
-    const PACKAGE: &str = "hgraph";
-    let suffix = std::env::consts::DLL_SUFFIX;
-    let readable = |name: &str| usable_file(dir, name, Access::READ_OK);
-    readable(&format!("include/{PACKAGE}/version.h"))
-        && ["runtime", "wiring"]
-            .iter()
-            .all(|component| readable(&format!("lib/lib{PACKAGE}_{component}{suffix}")))
-        && ["Config", "Targets", "Targets-release"]
-            .iter()
-            .all(|file| readable(&format!("lib/cmake/{PACKAGE}/{PACKAGE}{file}.cmake")))
-        && ["HgraphNativeDependencies", "HgraphFetchDependencies"]
-            .iter()
-            .all(|file| readable(&format!("lib/cmake/{PACKAGE}/{file}.cmake")))
-}
-
 // Resolve OS aliases in the existing ancestors, preserving missing components
 // for first use. Never follow the final component of a configured prefix.
 fn existing_ancestor(path: &Path) -> io::Result<&Path> {
@@ -228,10 +202,10 @@ impl Cache {
 
     pub fn inspect(&self) -> Option<HgraphInventory> {
         let can_provision = self.validate_layout().ok()?;
-        if !can_provision && !self.usable_tools() {
+        if !can_provision && !self.existing_deps() {
             return None;
         }
-        let mut commits = if !can_provision && self.unmanaged() {
+        let commits = if !can_provision && self.unmanaged() {
             let adopted = self.adoption.0.get()?;
             if adopted.root != self.root || adopted.deps != self.deps {
                 return None;
@@ -245,9 +219,6 @@ impl Cache {
         } else {
             self.managed_inventory()?
         };
-        if !can_provision {
-            commits.retain(|tag, _| installed(&self.sdk(tag)));
-        }
         (can_provision || !commits.is_empty()).then_some(HgraphInventory {
             commits,
             can_provision,
@@ -291,10 +262,9 @@ impl Cache {
     /// later install that died between writing its stamp and publication.
     pub fn startup(&self) -> io::Result<()> {
         if !self.validate_layout()? {
-            if self.unmanaged() && self.usable_tools() {
+            if self.unmanaged() && self.existing_deps() {
                 let commits: BTreeMap<_, _> = entries(&self.root, PREFIX)?
                     .filter_map(|tag| self.legacy_stamp(&tag).map(|sha| (tag, sha)))
-                    .filter(|(tag, _)| installed(&self.sdk(tag)))
                     .collect();
                 if !commits.is_empty() {
                     let _ = self.adoption.0.set(Legacy {
@@ -343,14 +313,6 @@ impl Cache {
             && ["bin/cmake", "bin/ninja"]
                 .iter()
                 .all(|p| self.deps.join(p).is_file())
-    }
-
-    fn usable_tools(&self) -> bool {
-        use rustix::fs::Access;
-        real_dir(&self.deps)
-            && ["bin/cmake", "bin/ninja"]
-                .iter()
-                .all(|name| usable_file(&self.deps, name, Access::READ_OK | Access::EXEC_OK))
     }
 
     fn set_aside(&self, path: &Path) -> Result<(), String> {
@@ -649,10 +611,9 @@ mod tests {
 
     #[test]
     fn private_staging_disables_provisioning_but_keeps_marked_tags() {
-        use crate::exec::local::tests::sdk_files;
         use std::os::unix::fs::PermissionsExt;
         let (_tmp, c) = fixture();
-        sdk_files(&c.sdk(TAG), &c.deps);
+        tools(&c);
         write(&c, &c.sdk(TAG));
         c.startup().unwrap();
         let staging = c.stage_root().unwrap();
@@ -673,11 +634,9 @@ mod tests {
 
     #[test]
     fn read_only_startup_adopts_only_whole_legacy_stamps_and_rechecks_them() {
-        use crate::exec::local::tests::sdk_files;
-        use std::os::unix::fs::PermissionsExt;
         let (tmp, c) = fixture();
+        tools(&c);
         let sdk = c.sdk(TAG);
-        sdk_files(&sdk, &c.deps);
         write(&c, &sdk);
         let (local, ws) = step_fixture(&tmp, &c);
         let cache = Cache::configured(&local).unwrap();
@@ -712,28 +671,9 @@ mod tests {
         fs::write(&file, text.replace(SHA, &"b".repeat(40))).unwrap();
         assert!(local.hgraph_inventory().is_none());
         fs::write(file, text).unwrap();
-        for file in [
-            c.deps.join("bin/ninja"),
-            sdk.join(format!(
-                "lib/libhgraph_runtime{}",
-                std::env::consts::DLL_SUFFIX
-            )),
-            sdk.join("include/hgraph/version.h"),
-            sdk.join("lib/cmake/hgraph/hgraphTargets.cmake"),
-            sdk.join("lib/cmake/hgraph/HgraphNativeDependencies.cmake"),
-            sdk.join("lib/cmake/hgraph/HgraphFetchDependencies.cmake"),
-        ] {
-            fs::remove_file(file).unwrap();
-            assert!(local.hgraph_inventory().is_none());
-            assert!(select(TAG).unwrap_err().contains("read-only"));
-            sdk_files(&sdk, &c.deps);
-        }
-        fs::write(c.deps.join("bin/cmake"), "").unwrap();
+        fs::remove_file(c.deps.join("bin/ninja")).unwrap();
         assert!(local.hgraph_inventory().is_none());
-        sdk_files(&sdk, &c.deps);
-        fs::set_permissions(c.deps.join("bin/ninja"), fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(local.hgraph_inventory().is_none());
-        sdk_files(&sdk, &c.deps);
+        tools(&c);
         fs::set_permissions(&c.deps, original).unwrap();
         assert_eq!(select(TAG).unwrap(), Some((TAG.into(), SHA.into())));
         assert!(cache.prepare().is_err());

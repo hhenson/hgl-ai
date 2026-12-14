@@ -37,7 +37,6 @@ crates/roles/src/prompt.rs	github	1	deployment	Operational guidance still names 
 crates/build/src/exec/fetch.rs	win32	1	protocol	win32 is the Rust target OS identifier in toolchain selection, not a fleet host
 crates/build/src/recipe.rs	hgl-ai	1	deployment	Fleet repository, landing target or branch policy moves to the resolved fleet/release configuration (#442/#847/#835)
 crates/build/src/exec/local/hgraph_sdk.rs	hgl-compiler	1	protocol	Only this repository may supply the pinned SDK installer and its helpers (#2034 A1)
-crates/build/src/exec/local/hgraph_sdk/cache.rs	hgraph	1	protocol	Installed CMake package, header directory and shared library names in the SDK format (#2182)
 crates/build/src/recipe.rs	hgraph	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/ci/src/structure.rs	coord	1	protocol	coord names a module group of the structure ratchet (docs/design.md §13, CRATE-5), not a seat
 crates/config/src/builder.rs	hgraph	1	deployment	Reviewed audited deployment literal at crates/config/src/builder.rs; replacement is tracked through #839

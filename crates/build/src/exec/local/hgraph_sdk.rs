@@ -146,36 +146,6 @@ fn read_tag(
     Ok(tag.to_owned())
 }
 
-impl Recipe {
-    /// Installer inputs required both for retry placement and for a cache write.
-    /// Only the active recipe may supply them.
-    pub(crate) fn hgraph_installer(&self) -> Result<(&crate::recipe::GitDependency, &str), String> {
-        match self.env.get("HGL_HGRAPH_TAG_FILE").map(String::as_str) {
-            Some("HGRAPH_TAG" | "compiler:HGRAPH_TAG") => {}
-            Some(_) => return Err("invalid HGL_HGRAPH_TAG_FILE".into()),
-            None => return Err("missing HGL_HGRAPH_TAG_FILE in the active recipe".into()),
-        }
-        let pin = self
-            .git_dependencies
-            .iter()
-            .find(|dep| dep.name == "compiler")
-            .ok_or("missing compiler pin")?;
-        if pin.repo != COMPILER {
-            return Err(format!("expected installer repository {COMPILER}"));
-        }
-        let tree = self
-            .env
-            .get("HGL_HGRAPH_SCRIPTS_TREE")
-            .ok_or("missing scripts tree pin")?;
-        hgl_ai_proto::check_head(tree).map_err(|_| "invalid scripts tree pin")?;
-        self.hgraph_repo().ok_or("missing HGL_HGRAPH_REPO")?;
-        if !self.sources.iter().any(|s| s.name == "date") {
-            return Err("no date source pin".into());
-        }
-        Ok((pin, tree))
-    }
-}
-
 pub(super) fn ensure(
     local: &Local,
     ws: &Workspace,
@@ -213,8 +183,27 @@ pub(super) fn ensure(
     let recipe = active.ok_or_else(|| {
         format!("no marked SDK for {tag} and no active recipe authorizes installation")
     })?;
-    let (pin, tree) = recipe.hgraph_installer()?;
+    if !recipe.env.contains_key("HGL_HGRAPH_TAG_FILE") {
+        return Err("missing HGL_HGRAPH_TAG_FILE in the active recipe".into());
+    }
+    let pin = recipe
+        .git_dependencies
+        .iter()
+        .find(|dep| dep.name == "compiler")
+        .ok_or("missing compiler pin")?;
+    if pin.repo != COMPILER {
+        return Err(format!("expected installer repository {COMPILER}"));
+    }
+    let tree = recipe
+        .env
+        .get("HGL_HGRAPH_SCRIPTS_TREE")
+        .ok_or("missing scripts tree pin")?;
+    hgl_ai_proto::check_head(tree).map_err(|_| "invalid scripts tree pin")?;
     let tag = tag.as_str();
+    recipe.hgraph_repo().ok_or("missing HGL_HGRAPH_REPO")?;
+    if !recipe.sources.iter().any(|s| s.name == "date") {
+        return Err("no date source pin".into());
+    }
     let job = Provision {
         local,
         ws,

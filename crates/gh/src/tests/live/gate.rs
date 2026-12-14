@@ -958,47 +958,33 @@ async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
     missing_sdk_retry(None, None).await;
 }
 
-async fn missing_tag_request(
-    r: &GateRig,
-    builds: &crate::builds::GateBuilds,
-) -> hgl_ai_proto::build::BuilderRecord {
-    use crate::builds::{VerdictState, verdict_state};
-    use hgl_ai_build::store;
-    use hgl_ai_proto::build::BuildStatus;
-    let recipe = "repo = 'demo'\n[[step]]\nname = 'check'\nrun = 'true'\nneeds = ['sdk:hgraph-sdks', 'sdk:hgraph-deps']\n[[step]]\nname = 'runtime'\nrun = 'true'\npaths = ['src/**']\nneeds = ['sdk:runtime']";
-    store::recipe_put(&r.b, recipe, None).await.unwrap();
-    let mut lane = super::train::parked_builder(r).await;
-    lane.busy = 0;
-    lane.sdks = Some(["hgraph-sdks".into(), "hgraph-deps".into()].into());
-    lane.hgraph_sdk_tags = Some(["1.2.3".into()].into());
-    r.b.builder_put(&lane).await.unwrap();
-    let state = verdict_state(Some(&r.b), Some(builds), "demo", 7, r.name, &r.head, &r.m1)
-        .await
-        .unwrap();
-    assert!(matches!(state, VerdictState::Building(s) if s.contains(" of parked (")));
-    let reason = "sdk:hgraph-sdks: read-only SDK cache lacks tag 1.2.4";
-    let mut run = not_run_before_its_summary(r, builds, "parked", reason).await;
-    run.status = BuildStatus::NotRun;
-    run.reason = Some(reason.into());
-    store::run_put(&r.b, &run).await.unwrap();
-    lane
-}
-
 #[tokio::test]
 async fn a_missing_sdk_tag_gate_retry_skips_other_read_only_tags() {
     use crate::builds::{VerdictState, verdict_state};
     use hgl_ai_build::store;
-    use hgl_ai_proto::build::builder_inbox;
+    use hgl_ai_proto::build::{BuildStatus, builder_inbox};
     let Some(r) = GateRig::start(false).await else {
         return;
     };
+    let recipe = "repo = 'demo'\n[[step]]\nname = 'check'\nrun = 'true'\nneeds = ['sdk:hgraph-sdks', 'sdk:hgraph-deps']\n[[step]]\nname = 'runtime'\nrun = 'true'\npaths = ['src/**']\nneeds = ['sdk:runtime']";
+    store::recipe_put(&r.b, recipe, None).await.unwrap();
+    let mut lane = super::train::parked_builder(&r).await;
+    lane.busy = 0;
+    lane.sdks = Some(["hgraph-sdks".into(), "hgraph-deps".into()].into());
+    lane.hgraph_sdk_tags = Some(["1.2.3".into()].into());
+    r.b.builder_put(&lane).await.unwrap();
     let builds = controller_builds();
-    let mut lane = missing_tag_request(&r, &builds).await;
     let request = async || {
         verdict_state(Some(&r.b), Some(&builds), "demo", 7, r.name, &r.head, &r.m1)
             .await
             .unwrap()
     };
+    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of parked (")));
+    let reason = "sdk:hgraph-sdks: read-only SDK cache lacks tag 1.2.4";
+    let mut run = not_run_before_its_summary(&r, &builds, "parked", reason).await;
+    run.status = BuildStatus::NotRun;
+    run.reason = Some(reason.into());
+    store::run_put(&r.b, &run).await.unwrap();
     lane.label = "other".into();
     lane.inbox = builder_inbox("other").unwrap();
     r.b.builder_put(&lane).await.unwrap();
@@ -1008,23 +994,19 @@ async fn a_missing_sdk_tag_gate_retry_skips_other_read_only_tags() {
     lane.hgraph_sdk_tags = Some(["1.2.4".into()].into());
     r.b.builder_put(&lane).await.unwrap();
     assert!(matches!(request().await, VerdictState::Missing(Some(s)) if s.contains("tag 1.2.4")));
-    // The legacy recipe can reuse a tag but cannot install it. An idle
-    // writer must not displace the busy peer that already has the tag.
-    lane.sdks.as_mut().unwrap().insert("runtime".into());
-    let mut writer = lane.clone();
-    writer.label = "writer".into();
-    writer.inbox = builder_inbox("writer").unwrap();
-    writer.hgraph_sdk_tags = None;
-    writer.provisions = writer.sdks.clone().unwrap();
-    r.b.builder_put(&writer).await.unwrap();
+    lane.label = "writer".into();
+    lane.inbox = builder_inbox("writer").unwrap();
     lane.busy = lane.slots;
+    lane.hgraph_sdk_tags = None;
+    lane.provisions = lane.sdks.clone().unwrap();
+    lane.sdks.as_mut().unwrap().insert("runtime".into());
     r.b.builder_put(&lane).await.unwrap();
-    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of other (")));
+    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of writer (")));
     let retry = store::runs(&r.b, None, false, 10)
         .await
         .unwrap()
         .into_iter()
-        .find(|s| s.host == "other")
+        .find(|s| s.host == "writer")
         .unwrap();
     let id = format!("sdk-retry-{}", retry.id);
     assert!(
@@ -1034,248 +1016,6 @@ async fn a_missing_sdk_tag_gate_retry_skips_other_read_only_tags() {
             .is_some()
     );
     assert!(!hgl_ai_build::request::automatic(&retry.id, Some(&id)));
-}
-
-#[tokio::test]
-async fn sdk_retry_recovery_ignores_unrelated_traffic_during_the_retained_scan() {
-    use crate::builds::{VerdictState, verdict_state};
-    use hgl_ai_build::store;
-    use hgl_ai_proto::{Kind, Note, Seat, build::builder_inbox};
-    let Some(r) = GateRig::start(false).await else {
-        return;
-    };
-    let builds = controller_builds();
-    let mut peer = missing_tag_request(&r, &builds).await;
-    peer.label = "peer".into();
-    peer.inbox = builder_inbox("peer").unwrap();
-    peer.sdks.as_mut().unwrap().insert("runtime".into());
-    peer.hgraph_sdk_tags = Some(["1.2.4".into()].into());
-    r.b.builder_put(&peer).await.unwrap();
-    let request = async |client: &Bus| {
-        verdict_state(
-            Some(client),
-            Some(&builds),
-            "demo",
-            7,
-            r.name,
-            &r.head,
-            &r.m1,
-        )
-        .await
-        .unwrap()
-    };
-    // Drop the sender with a queued run and no delivery.
-    let pause = r.b.pause_write_fixture(&peer.inbox.subject(), 0);
-    tokio::select! {
-        _ = pause.wait() => {}
-        state = request(&r.b) => panic!("missed publish: {state:?}"),
-    }
-    let queued = store::runs(&r.b, None, false, 10)
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|s| s.host == peer.label)
-        .unwrap();
-    let msg_id = format!("sdk-retry-{}", queued.id);
-    let other = bus(&r.h).await;
-    let scan = other.pause_retained_note_fixture(&msg_id);
-    let mut recovery = Box::pin(request(&other));
-    tokio::select! {
-        _ = scan.wait() => {}
-        state = &mut recovery => panic!("missed retained scan: {state:?}"),
-    }
-    r.b.send(&Note::new(
-        Seat::new("w1").unwrap(),
-        Seat::new("w2").unwrap(),
-        Kind::Note,
-        "unrelated traffic",
-    ))
-    .await
-    .unwrap();
-    // Catch the first conflict even if a second attempt would eventually succeed.
-    let rescan = other.pause_retained_note_fixture(&msg_id);
-    let state = tokio::select! {
-        _ = async { scan.wait().await; rescan.wait().await; } => panic!("unrelated note forced a rescan"),
-        state = recovery => state,
-    };
-    assert!(matches!(state, VerdictState::Building(s) if s.contains(&queued.id)));
-    assert!(
-        r.b.retained_note(Some(&peer.inbox), 1, &msg_id)
-            .await
-            .unwrap()
-            .is_some()
-    );
-}
-
-#[tokio::test]
-async fn sdk_retry_recovery_fences_a_delayed_publisher_at_the_attempt_limit() {
-    use crate::builds::{MAX_ASKS, VerdictState, verdict_state};
-    use hgl_ai_build::store;
-    use hgl_ai_proto::build::{BuildStatus, builder_inbox};
-    use serde_json::{Value, json};
-    let Some(r) = GateRig::start(false).await else {
-        return;
-    };
-    let builds = controller_builds();
-    let mut lane = missing_tag_request(&r, &builds).await;
-    lane.label = "first".into();
-    lane.inbox = builder_inbox("first").unwrap();
-    lane.sdks.as_mut().unwrap().insert("runtime".into());
-    lane.hgraph_sdk_tags = Some(["1.2.4".into()].into());
-    r.b.builder_put(&lane).await.unwrap();
-    let other = bus(&r.h).await;
-    let key = other
-        .state_keys("gate.build.")
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-    let read = async || {
-        serde_json::from_str::<Value>(&other.state_get(&key).await.unwrap().unwrap().value).unwrap()
-    };
-    let mut intent = read().await;
-    intent["asked"]["asks"] = json!(MAX_ASKS - 1);
-    other.state_put(&key, &intent.to_string()).await.unwrap();
-    let request = async |client: &Bus, gate: &crate::builds::GateBuilds| {
-        verdict_state(Some(client), Some(gate), "demo", 7, r.name, &r.head, &r.m1)
-            .await
-            .unwrap()
-    };
-    let pause = r.b.pause_write_fixture(&lane.inbox.subject(), 0);
-    let mut publish = Box::pin(request(&r.b, &builds));
-    tokio::select! {
-        _ = pause.wait() => {}
-        result = &mut publish => panic!("retry did not reach publish: {result:?}"),
-    }
-    let mut retry = read().await;
-    assert_eq!(retry["asked"]["asks"], MAX_ASKS);
-    let id = retry["asked"]["id"].as_str().unwrap().to_owned();
-    let run = async || store::run_get(&other, &id).await.unwrap().unwrap();
-    assert_eq!(run().await.status, BuildStatus::Queued);
-    lane.hgraph_sdk_tags = Some(["1.2.3".into()].into());
-    other.builder_put(&lane).await.unwrap();
-    let recovery = request(&other, &controller_builds()).await;
-    assert!(matches!(recovery, VerdictState::Missing(_)), "{recovery:?}");
-    assert_eq!(
-        run().await.reason.as_deref(),
-        Some(store::SDK_RETRY_REPLACED)
-    );
-    let (state, _) = tokio::join!(publish, pause.wait());
-    assert!(matches!(state, VerdictState::Missing(_)), "{state:?}");
-    assert!(
-        other
-            .retained_note(Some(&lane.inbox), 1, &format!("sdk-retry-{id}"))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(read().await["sent"], false);
-
-    // Even a late sent bit from an older requester cannot spend the last ask.
-    retry["sent"] = json!(true);
-    other.state_put(&key, &retry.to_string()).await.unwrap();
-    lane.label = "peer".into();
-    lane.inbox = builder_inbox("peer").unwrap();
-    lane.hgraph_sdk_tags = Some(["1.2.4".into()].into());
-    other.builder_put(&lane).await.unwrap();
-    let replacement = request(&r.b, &builds).await;
-    assert!(
-        matches!(&replacement, VerdictState::Building(s) if s.contains(" of peer (")),
-        "{replacement:?}"
-    );
-    let saved = read().await;
-    assert_eq!(saved["asked"]["asks"], MAX_ASKS);
-    assert_eq!(saved["asked"]["sdk_retried"], true);
-    assert_ne!(saved["asked"]["id"], id);
-}
-
-#[tokio::test]
-async fn sdk_retry_recovery_rechecks_the_peer_until_delivery() {
-    use crate::builds::{VerdictState, verdict_state};
-    use hgl_ai_build::store;
-    use hgl_ai_proto::build::builder_inbox;
-    use serde_json::json;
-    let Some(r) = GateRig::start(false).await else {
-        return;
-    };
-    let mut lane = super::train::parked_builder(&r).await;
-    lane.busy = 0;
-    lane.sdks = Some(["hgraph-sdks".into(), "hgraph-deps".into()].into());
-    lane.hgraph_sdk_tags = Some(["1.2.4".into()].into());
-    let mut peer = lane.clone();
-    peer.label = "peer".into();
-    peer.inbox = builder_inbox("peer").unwrap();
-    let request = async || {
-        verdict_state(
-            Some(&r.b),
-            Some(&controller_builds()),
-            "demo",
-            7,
-            r.name,
-            &r.head,
-            &r.m1,
-        )
-        .await
-        .unwrap()
-    };
-    let recipe = "repo = 'demo'\n[[step]]\nname = 'check'\nrun = 'true'\nneeds = ['sdk:hgraph-sdks', 'sdk:hgraph-deps']";
-    store::recipe_put(&r.b, recipe, None).await.unwrap();
-    r.b.builder_put(&lane).await.unwrap();
-    assert!(matches!(request().await, VerdictState::Building(_)));
-    let key = r.b.state_keys("gate.build.").await.unwrap().pop().unwrap();
-    let mut intent: serde_json::Value =
-        serde_json::from_str(&r.b.state_get(&key).await.unwrap().unwrap().value).unwrap();
-    let mut queued = store::runs(&r.b, None, false, 10)
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-    intent["sent"] = json!(false);
-    intent["asked"]["sdk_tag"] = json!("1.2.4");
-    intent["asked"]["sdk_retried"] = json!(true);
-    intent["asked"]["asks"] = json!(2);
-    // Recreate interruptions after the intent, queued record and publication.
-    for written in 0..=2 {
-        let id = format!("20261129-120000-{written:06x}");
-        intent["asked"]["id"] = json!(id);
-        r.b.state_put(&key, &intent.to_string()).await.unwrap();
-        if written == 1 {
-            queued.id = id.clone();
-            store::run_put(&r.b, &queued).await.unwrap();
-        } else if written == 2 {
-            r.b.builder_put(&lane).await.unwrap();
-            assert!(matches!(request().await, VerdictState::Building(s) if s.contains(&id)));
-            // The send reached the broker but its caller lost the acknowledgement.
-            r.b.state_put(&key, &intent.to_string()).await.unwrap();
-        }
-        let mut stale = lane.clone();
-        stale.hgraph_sdk_tags = Some(["1.2.3".into()].into());
-        // Recovery also needs active installer authority to trust this claim.
-        stale.provisions = stale.sdks.clone().unwrap();
-        r.b.builder_put(&stale).await.unwrap();
-        r.b.builder_put(&peer).await.unwrap();
-        let state = request().await;
-        let target = if written == 2 { "parked" } else { "peer" };
-        assert!(
-            matches!(&state, VerdictState::Building(s) if s.contains(&format!(" of {target}"))),
-            "{state:?}"
-        );
-        let delivery =
-            r.b.retained_note(Some(&lane.inbox), 1, &format!("sdk-retry-{id}"))
-                .await
-                .unwrap();
-        assert_eq!(delivery.is_some(), written == 2);
-        let saved = r.b.state_get(&key).await.unwrap().unwrap();
-        let retry: serde_json::Value = serde_json::from_str(&saved.value).unwrap();
-        assert_eq!(retry["asked"]["builder"], target);
-        assert_eq!(retry["asked"]["sdk_tag"], "1.2.4");
-        assert_eq!(retry["asked"]["sdk_retried"], true);
-        assert!(matches!(request().await, VerdictState::Building(_)));
-        assert_eq!(
-            r.b.state_get(&key).await.unwrap().unwrap().revision,
-            saved.revision
-        );
-    }
 }
 
 /// r22: the same when each build's first not-run step lacks a tool and a later one the

@@ -1679,20 +1679,12 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         };
         // A builder whose record predates its SDK keys did not run it: once, on one that
         // advertises them (hgl-ai#1690).
-        let tag = s.reason.as_deref().and_then(request::missing_hgraph_tag);
         let next = if retried || a.builder.is_some() {
             None
         } else {
-            // The job may be pinned to a review or a superseded recipe.
-            let active = if tag.is_some() {
-                store::recipe_get(&bus, &repo, None).await?
-            } else {
-                None
-            };
             hgl_ai_build::request::reroute(
                 &bus.builders().await?,
                 &stored.recipe,
-                active.as_ref().map(|r| &r.recipe),
                 &s,
                 platform,
                 change,
@@ -1718,7 +1710,12 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         let note = request::note(sender(&cfg)?, &next, &job)?;
         // The queue re-offer path only knows recipe keys, so pin a tag retry
         // to the peer selected from its advertised tags and provisioning access.
-        let prefix = if tag.is_some() {
+        let prefix = if s
+            .reason
+            .as_deref()
+            .and_then(request::missing_hgraph_tag)
+            .is_some()
+        {
             "sdk-retry"
         } else {
             "auto-build"

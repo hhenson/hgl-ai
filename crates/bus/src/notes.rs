@@ -488,20 +488,12 @@ impl Bus {
         Box::pin(self.retained_note_subjects(vec![subject.to_owned()], from, msg_id)).await
     }
 
-    /// Pause one retained-note scan at its first page, using the write fixture's barrier.
-    #[cfg(feature = "integration-tests")]
-    pub fn pause_retained_note_fixture(&self, msg_id: &str) -> Arc<tokio::sync::Barrier> {
-        self.pause_write_fixture(&format!("retained:{msg_id}"), 0)
-    }
-
     async fn retained_note_subjects(
         &self,
         subjects: Vec<String>,
         mut from: u64,
         msg_id: &str,
     ) -> Result<Option<StreamNote>> {
-        #[cfg(feature = "integration-tests")]
-        self.before_write(&format!("retained:{msg_id}")).await;
         loop {
             let (notes, last) = self
                 .read(
