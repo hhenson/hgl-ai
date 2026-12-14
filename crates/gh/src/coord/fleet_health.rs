@@ -1,6 +1,6 @@
 //! Deliver fleet-health faults to the controller from `fleet-health` ticks (hgl-ai#1423).
 //!
-//! Each fresh tick runs the shared read-only evaluator (`hgl_ai_build::fleet_health`) and
+//! Each fresh tick runs the shared read-only evaluator (`hgl_ai_build_client::fleet_health`) and
 //! compares the findings, by incident key, with the faults `HGL_STATE/coord.fleet-health`
 //! holds. A key the ledger lacks is a new fault: one priority note to the controller, sent
 //! under an id fixed when the fault is recorded, so redelivery and restart never repeat it.
@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use hgl_ai_build::fleet_health::{self, Finding};
+use hgl_ai_build_client::fleet_health::{self, Finding};
 use hgl_ai_bus::{Bus, TickClock, TickMessage, TickSource, TickSubscriber, UtcClock};
 use hgl_ai_config::Fleet;
 use hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH;

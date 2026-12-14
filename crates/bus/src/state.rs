@@ -1,10 +1,12 @@
 use super::*;
+#[cfg(feature = "integration-tests")]
+use tokio::sync::oneshot;
 
 #[cfg(feature = "integration-tests")]
 pub(super) struct WritePause {
     target: String,
     skip: usize,
-    barrier: Arc<tokio::sync::Barrier>,
+    wait: futures::future::BoxFuture<'static, ()>,
 }
 
 #[cfg(feature = "integration-tests")]
@@ -13,16 +15,39 @@ impl Bus {
     /// submitting it. The two barrier crossings signal arrival and resumption.
     pub fn pause_write_fixture(&self, target: &str, skip: usize) -> Arc<tokio::sync::Barrier> {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let peer = barrier.clone();
         *self.pause.lock().unwrap() = Some(WritePause {
             target: target.to_owned(),
             skip,
-            barrier: barrier.clone(),
+            wait: Box::pin(async move {
+                peer.wait().await;
+                peer.wait().await;
+            }),
         });
         barrier
     }
 
+    /// Withhold one successful purge reply. A caller with a maintenance
+    /// budget may drop its wait, so releasing the reply must never block.
+    pub fn pause_delete_reply_fixture(
+        &self,
+        key: &str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, deleted) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.pause.lock().unwrap() = Some(WritePause {
+            target: format!("deleted:{key}"),
+            skip: 0,
+            wait: Box::pin(async move {
+                let _ = arrived.send(());
+                let _ = resume.await;
+            }),
+        });
+        (deleted, release)
+    }
+
     pub(super) async fn before_write(&self, target: &str) {
-        let barrier = {
+        let wait = {
             let mut pending = self.pause.lock().unwrap();
             let Some(pause) = pending.as_mut().filter(|p| p.target == target) else {
                 return;
@@ -31,10 +56,9 @@ impl Bus {
                 pause.skip -= 1;
                 return;
             }
-            pending.take().unwrap().barrier
+            pending.take().unwrap().wait
         };
-        barrier.wait().await;
-        barrier.wait().await;
+        wait.await;
     }
 }
 

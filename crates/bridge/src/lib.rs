@@ -246,24 +246,7 @@ pub struct Bridge<B: BusApi> {
     beat_now: Arc<tokio::sync::Notify>,
 }
 
-/// The seat leases' refresh, from `HGL_LOCKS`' `max_age` (PROTO-6): written every `every`
-/// (the heartbeat, or a sixth of `max_age` when that is shorter), each attempt bounded by
-/// `every`. A lease not refreshed for `deadline` (half of `max_age`) stops its seat, so the
-/// seat has stopped before the lease can expire and another host take it.
-#[derive(Debug, Clone, Copy)]
-pub struct LeaseTiming {
-    pub every: Duration,
-    pub deadline: Duration,
-}
-
-impl LeaseTiming {
-    fn of(max_age: Duration, heartbeat: Duration) -> LeaseTiming {
-        LeaseTiming {
-            every: heartbeat.min(max_age / 6).max(Duration::from_millis(50)),
-            deadline: max_age / 2,
-        }
-    }
-}
+pub use hgl_ai_bus::LeaseTiming;
 
 /// Turns started by this process, for [`Bridge::next_turn_id`]: counted per process, not
 /// per bridge, so two bridges of one process (tests) never share an id and reap each other.
