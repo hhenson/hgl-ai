@@ -16,6 +16,7 @@ struct Job {
     name: String,
     platform: Platform,
     tree: Option<String>,
+    ready_pair: Option<(String, String)>,
     id: String,
 }
 
@@ -24,6 +25,7 @@ struct Pending {
     revision: u64,
     name: String,
     at_ready: bool,
+    replayable: bool,
 }
 
 impl Pending {
@@ -111,6 +113,7 @@ impl Active {
                         revision,
                         name,
                         at_ready: job.at_ready,
+                        replayable: job.at_ready && job.train_base.is_empty(),
                     },
                 );
             }
@@ -161,6 +164,7 @@ impl Active {
                 revision,
                 name,
                 at_ready,
+                replayable: false,
             };
             if job.want(recipe).pair(job.run.platform) == *pair {
                 pending.insert(id, job);
@@ -229,6 +233,8 @@ impl Active {
                     }
                 }
                 active.jobs.push(Job {
+                    ready_pair: (tree.is_none() && job.replayable)
+                        .then(|| (want.head.to_owned(), want.main.to_owned())),
                     tree,
                     pair,
                     pr,
@@ -239,6 +245,36 @@ impl Active {
             }
         }
         Ok(active)
+    }
+
+    /// Before checkout a Ready outside the queue has no recorded tree. Only
+    /// replay a different pair for a requested PR. Its old main is normally
+    /// already present in the manual gate's fetch.
+    pub async fn recover_ready(
+        &mut self,
+        positions: &[Position],
+        dir: Option<&std::path::Path>,
+        trees: &LandingTrees,
+    ) {
+        for job in &mut self.jobs {
+            let Some((head, base)) = &job.ready_pair else {
+                continue;
+            };
+            if job.tree.is_some()
+                || !positions
+                    .iter()
+                    .any(|p| !p.skip && p.pr == job.pr && (&p.head != head || &p.base != base))
+            {
+                continue;
+            }
+            if let Some(dir) = dir
+                && let Ok(Prediction::Clean(tree)) = history::merge_tree(dir, base, head).await
+            {
+                job.tree = Some(tree);
+            } else {
+                job.tree = trees.of(head, base).await;
+            }
+        }
     }
 
     /// Exact dispatches can be shared across PRs. Tree verdicts live

@@ -916,8 +916,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list
     asks for nothing. Each PR outside the queue gets a reason and an independent
-    check on current `main`. Pin a PR as `PR@HEAD` with `--ahead`. `--wait` checks
-    every 30 s up to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
+    check on current `main`. A single open draft also checks on `main`.
+    Pin a PR as `PR@HEAD` with `--ahead`. `--wait` includes time waiting for
+    an eligible builder slot in the active queue. It checks every 30 s up
+    to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
     not run, 3 building, blocked or missing.
     With `[github.gate.<repo>] ahead = false`, a single request asks on `main`
     and `--ahead` projects the supplied order up to the first conflict or invalid PR,
@@ -935,7 +937,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     The coordinator follows live queued and running jobs across builders.
     A changed base can reuse a job for the same PR, tree, verdict and recipe.
     Different PRs can share an exact head, base, platform and recipe. Lost or
-    expired jobs follow the ordinary gate's retry rules. Once the forge
+    expired jobs follow the ordinary gate's retry rules. An ordinary refusal
+    such as a missing tool ends automatic refill for that pair. Once the forge
     confirms a PR landed or closed, the coordinator cancels its queued ahead
     jobs and asks builders to stop its running ones. Matching followers continue.
     A failure of the current projected tree goes to the Ready author and removes

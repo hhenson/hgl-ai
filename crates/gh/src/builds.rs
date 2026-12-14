@@ -145,6 +145,9 @@ pub(crate) enum Requests<'a> {
     Manual(&'a GateBuilds, &'a LandLock, &'a str),
     /// Read-only ahead poll. An unfinished dispatch needs the writer back.
     InspectAhead,
+    /// Read-only manual poll of the coordinator's dispatch pair. A bare
+    /// Missing can be refilled. A reason explains why no builder can take it.
+    RefillStatus(&'a GateBuilds),
 }
 
 /// The gate builds one `gh land`, `gh merge-if-clean` or `build gate` has asked for. While
@@ -1130,9 +1133,13 @@ async fn resolve(
         Requests::Train(Some((builds, lock)))
         | Requests::Ahead(builds, lock)
         | Requests::Manual(builds, lock, _) => (Some(builds), Some(lock)),
-        Requests::Train(None) | Requests::InspectAhead => (None, None),
+        Requests::Train(None) | Requests::InspectAhead | Requests::RefillStatus(_) => (None, None),
     };
     let train = matches!(requests, Requests::Train(_));
+    // A coordinator look has no previous command memory. An ordinary
+    // refusal is terminal for refill, including a race with dispatch.
+    let inspect = matches!(requests, Requests::InspectAhead | Requests::RefillStatus(_));
+    let refill = inspect || matches!(requests, Requests::Ahead(b, _) if b.spare_only);
     let entry = bus.state_get(pair).await?;
     let revision = entry.as_ref().map_or(0, |e| e.revision);
     let legacy;
@@ -1273,7 +1280,7 @@ async fn resolve(
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
                 reason if reason == store::ABANDONED || store::cancelled(reason) => {}
-                _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
+                _ if moved || train || refill || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
                 }
                 _ if builds.is_none() => {
@@ -1365,7 +1372,7 @@ async fn resolve(
                     && run
                         .as_ref()
                         .is_some_and(|s| s.status == BuildStatus::Queued);
-            if unsent && !moved && matches!(requests, Requests::InspectAhead) {
+            if unsent && !moved && inspect {
                 // Recover by the same ID even if the builder is still live.
                 // dispatch() checks whether the publish actually made it.
                 return Ok(VerdictState::Missing(None));
@@ -1465,7 +1472,7 @@ async fn resolve(
         }
     } else if let Some(v) = value.filter(|v| v.word == VerdictWord::NotRun) {
         let reason = v.reason.as_deref().unwrap_or("no reason given");
-        if train {
+        if train || refill {
             return Ok(VerdictState::NotRun(reason.into()));
         }
     }
@@ -1481,17 +1488,26 @@ async fn resolve(
             lost.unwrap_or_default()
         )));
     }
-    let Some(builds) = builds else {
-        return Ok(VerdictState::Missing(lost));
+    let builds = match (builds, requests) {
+        (Some(b), _) | (None, Requests::RefillStatus(b)) => b,
+        _ => return Ok(VerdictState::Missing(lost)),
     };
     let platform = verdict_platform(w.name).expect("validated platform");
-    let live: Vec<_> = builders
+    let mut live: Vec<_> = builders
         .into_iter()
         .filter(|b| Some(b.label.as_str()) != avoid)
         .filter(|b| builds.ahead.as_ref().is_none_or(|parts| parts.is_empty()) || b.projected_bases)
         .collect();
-    // A burst of requests lands between heartbeats (hgl-ai#1928).
-    let mut live = Box::pin(committed(bus, live, platform)).await?;
+    if matches!(requests, Requests::RefillStatus(_)) {
+        // Would any builder be eligible once its current work finishes?
+        live.retain_mut(|b| {
+            b.busy = 0;
+            b.ready()
+        });
+    } else {
+        // A burst of requests lands between heartbeats (hgl-ai#1928).
+        live = Box::pin(committed(bus, live, platform)).await?;
+    }
     if capacity.is_some() {
         live.retain(BuilderRecord::ready);
         if live.is_empty() {
@@ -1556,6 +1572,9 @@ async fn resolve(
             None => why,
         })));
     };
+    if matches!(requests, Requests::RefillStatus(_)) {
+        return Ok(VerdictState::Missing(None));
+    }
     if let Some(capacity) = capacity {
         capacity.confirm("ahead build slot").await?;
     }
