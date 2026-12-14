@@ -1,7 +1,13 @@
 # Sourced by both fixture steps. Gate and explicit builds have no path offer.
+# Bash time works on both platforms and preserves the command's exit code.
+# Keep the target selectors in the label and omit long libtest filter lists.
+timed_fixture() {
+    /bin/bash -c 'label=$*; TIMEFORMAT="fixture ${label%% -- *} elapsed_s=%3R"; time "$@"' fixture "$@"
+}
+
 fixture_skips=
 if [ -n "${HGL_AI_CHANGED_PATHS:-}" ] && [ -n "${HGL_AI_CHANGED_ALL:-}" ]; then
-    fixture_skips=$(cargo run --quiet --locked -p hgl-ai-ci -- test-workspace --fixture-skips) || fixture_skips=
+    fixture_skips=$(timed_fixture cargo run --quiet --locked -p hgl-ai-ci -- test-workspace --fixture-skips) || fixture_skips=
 fi
 unset HGL_AI_CHANGED_PATHS HGL_AI_CHANGED_ALL
 
@@ -15,6 +21,5 @@ fixture() {
     case " $fixture_skips " in
         *" $5 "*) echo "fixture skipped: $5 $8 ${9:-}"; return 0 ;;
     esac
-    # Bash time is built in on both platforms. Preserve Cargo's exit code.
-    /bin/bash -c 'TIMEFORMAT="fixture $5 $8 ${9:-} elapsed_s=%3R"; time "$@"' fixture "$@"
+    timed_fixture "$@"
 }

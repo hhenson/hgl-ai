@@ -150,6 +150,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `test` paths include each of these, so one alone selects the step. The step log's `test selection:` line gives the choice;
   `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
   defaults to `HGL_AI_CHANGED_PATHS` there).
+  Git and process fixtures use the same selection. `test-workspace --fixture-skips`
+  lists unaffected packages once per step. A missing offer or failed plan runs
+  every command. Each timing line names the package, target and elapsed seconds,
+  including compilation and failed attempts.
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
 - On Rust or recipe changes, `test-schedule` lists the default and
   `integration-tests` workspace cases on each platform. It checks the
@@ -308,10 +312,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     dist. Scans share `checks`. The filtered role image builds in `role-image`.
   - Integration invocations in the default group share Cargo fingerprints,
     including forge and CLI tests. Hub steps keep their own group. Each command
-    still builds its own targets with its original features and filters. No
+    builds its own targets with the requested features and filters. No
     command needs an earlier step's output. Live fixtures keep private servers,
     ports, accounts and stores. Only `build_cli` redirects both Cargo directories
-    to the ignored checkout target. The other layout uses the default group.
+    to the ignored checkout target for the nested plain-directory regressions.
+    The complete CLI suite runs in the default group.
   - Only the musl step writes the release directory. No other step consumes it.
     All steps retain their individual names for `--steps`.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the

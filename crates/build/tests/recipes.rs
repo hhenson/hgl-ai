@@ -1835,7 +1835,42 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             .as_deref()
             .unwrap_or("default")
     };
+    // Reuse the workspace step's Git comparison for both fixture filters.
+    let workspace = step_of(&recipe, "test");
+    for name in ["git-fixtures-integration", "process-fixtures-integration"] {
+        let fixture = step_of(&recipe, name);
+        assert_eq!(fixture.paths, workspace.paths, "{name}");
+        assert_eq!(
+            fixture.env.get("HGL_AI_TEST_SELECT").map(String::as_str),
+            Some("changed-paths")
+        );
+    }
     for platform in [Platform::Linux, Platform::Macos] {
+        let nested = step_of(&recipe, "build_cli").run_for(platform).unwrap();
+        assert!(
+            nested.contains("--test build_cli -- ")
+                && nested.contains("a_report_range_reads_the_report")
+        );
+        let full = step_of(&recipe, "hgl-ai-cli-integration")
+            .run_for(platform)
+            .unwrap();
+        assert!(!full.contains(" -- "), "keep all CLI cases");
+        let live = step_of(&recipe, "gh-live-integration");
+        let gate = step_of(&recipe, "gh-gate-integration");
+        assert_eq!(live.paths, gate.paths);
+        for filter in gate
+            .run_for(platform)
+            .unwrap()
+            .split_whitespace()
+            .filter(|f| f.starts_with("live_tests::"))
+        {
+            assert!(
+                live.run_for(platform)
+                    .unwrap()
+                    .contains(&format!("--skip {filter} ")),
+                "repeated live case {filter}"
+            );
+        }
         assert_eq!(group("test-schedule"), group("test"));
         assert!(
             step_of(&recipe, "test-schedule")
