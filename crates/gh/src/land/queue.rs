@@ -263,6 +263,8 @@ pub(crate) struct History {
 pub(crate) struct Refreshed {
     pub stream: String,
     pub asks: Vec<LandAsk>,
+    /// False if the broker reported unread notes after the last page.
+    pub caught_up: bool,
 }
 
 impl History {
@@ -273,6 +275,7 @@ impl History {
             self.through = 0;
             self.stream = stream.clone();
         }
+        let mut caught_up = true;
         if last > self.through {
             #[cfg(all(test, feature = "integration-tests"))]
             if let Some(hook) = self.before_read.take() {
@@ -280,20 +283,23 @@ impl History {
             }
             // Commit only a complete read. A failed read must not apply a partial withdrawal.
             let mut open = self.open.clone();
-            read_into(bus, settings, &mut open, self.through + 1, last).await?;
+            let through = read_into(bus, settings, &mut open, self.through + 1, last).await?;
             // Each page opens the stream by name. Even an empty page can
             // come from a replacement stream with unrelated sequences.
-            if bus.notes_tail().await?.0 != stream {
+            let (current, tail) = bus.notes_tail().await?;
+            if current != stream {
                 return Err(Error::Invalid(
                     "notes stream changed while reading Land asks".into(),
                 ));
             }
             self.open = open;
-            self.through = last;
+            self.through = through;
+            caught_up = through >= tail;
         }
         Ok(Refreshed {
             stream,
             asks: sorted(self.open.clone()),
+            caught_up,
         })
     }
 }
@@ -304,25 +310,21 @@ async fn read_into(
     open: &mut BTreeMap<(String, u64), LandAsk>,
     mut from: u64,
     through: u64,
-) -> Result<()> {
+) -> Result<u64> {
     let operator = Seat::new("operator").expect("valid operator seat");
     let subjects = vec![operator.subject(), Seat::broadcast().subject()];
     loop {
         let (page, last) = bus
             .read_subjects_page(subjects.clone(), from, PAGE, None)
             .await?;
-        apply(
-            open,
-            page.into_iter().take_while(|n| n.seq <= through),
-            &settings.controller,
-            &operator,
-        );
+        // The sampled tail bounds pagination. Keep controls that arrived
+        // beyond it in the same page and advance past them exactly once.
+        apply(open, page, &settings.controller, &operator);
         match last {
             Some(last) if last >= from && last < through => from = last + 1,
-            _ => break,
+            _ => return Ok(through.max(last.unwrap_or_default())),
         }
     }
-    Ok(())
 }
 
 fn current(ask: &LandAsk, pr: &forge::PullSource) -> bool {

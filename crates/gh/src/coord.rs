@@ -735,7 +735,11 @@ where
                 capacity_round = Some(round);
             }
             Err(Error::GraphqlReserve(rate)) => {
-                hold = Some(hold_incomplete(bus, s, &rate, out).await?);
+                hold = Some(match hold_incomplete(bus, s, &rate, out).await {
+                    Ok(until) => until,
+                    Err(e) if o.once => return Err(first_error(operator_error, e)),
+                    Err(e) => return Err(e),
+                });
             }
             Err(Error::RateLimited(m)) => {
                 hold = Some(on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, now, out).await);

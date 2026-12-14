@@ -61,7 +61,7 @@ impl OperatorInbox {
         seen: impl Fn(&LandAsk) -> Seen,
         previous: Option<&Self>,
     ) -> Self {
-        let queue::Refreshed { stream, asks } = notes;
+        let queue::Refreshed { stream, asks, .. } = notes;
         let previous = previous.filter(|p| p.stream == stream);
         let last_ack_at = last_ack_at.or_else(|| {
             previous
@@ -176,7 +176,7 @@ impl OperatorInbox {
         history: &mut queue::History,
     ) -> Result<Option<Vec<LandAsk>>> {
         let notes = history.refresh(bus, settings).await?;
-        if notes.stream != self.stream {
+        if notes.stream != self.stream || !notes.caught_up {
             return Ok(None);
         }
         let live: BTreeSet<_> = notes.asks.iter().map(|a| a.seq).collect();
@@ -383,6 +383,7 @@ mod tests {
             queue::Refreshed {
                 stream: "stream1".into(),
                 asks,
+                caught_up: true,
             },
             start + TimeDelta::seconds(seconds),
             (floor, (floor > 0).then_some(start + TimeDelta::minutes(1))),
