@@ -280,8 +280,8 @@ parser = "cargo"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 
 [[step]]
-name = "sdk-sanitize"
 cxx_cache = { source = "ccache-linux", mode = "sanitize", direct = true }
+name = "sdk-sanitize"
 on = ["pull-request", "nightly", "release"]
 paths = [
     "runtime/**", "native/**", "HGRAPH_TAG", "scripts/**", "Cargo.*", ".cargo/**",
@@ -547,8 +547,8 @@ parser = "lines"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 
 [[step]]
-name = "macos-sdk-sanitize"
 cxx_cache = { source = "ccache-macos", mode = "sanitize", direct = true }
+name = "macos-sdk-sanitize"
 on = ["pull-request", "nightly", "release"]
 paths = [
     "runtime/**", "native/**", "HGRAPH_TAG", "scripts/**", "Cargo.*", ".cargo/**",
@@ -573,8 +573,8 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 # Use the same hgl profile in a separate target so both Core modes
 # and the sanitized SDK can run together on a pooled Mac (#2191).
 [[step]]
-name = "macos-core-cases-sanitize"
 cxx_cache = { source = "ccache-macos", mode = "sanitize", direct = true }
+name = "macos-core-cases-sanitize"
 run = '''
 set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
