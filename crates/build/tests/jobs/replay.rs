@@ -618,3 +618,56 @@ async fn restart_after_failed_save(pending: bool) {
         assert_eq!(store::parse_receipt(&note.note, id).unwrap(), saved);
     }
 }
+
+/// A handoff beat the former owner's seal. A draining successor renews
+/// held deliveries without reaching the normal claim check (#2093).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_retires_a_displaced_backup_before_acknowledging_redelivery() {
+    use hgl_ai_build::request::{self, BuildMove};
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let job = r.job("20261212-150009-aaaaaa", &r.heads[0]);
+    let note = request::note(Seat::new("w1").unwrap(), &r.lane.record(), &job).unwrap();
+    r.bus
+        .send_with_id(&note, &format!("auto-build-{}", job.id))
+        .await
+        .unwrap();
+    let former = take_as_former(&r, &job.id).await;
+    let mut result = request::queued(&job, &r.lane.record());
+    result.status = BuildStatus::Fail;
+    store::stage_candidate(&r.bus, &job, former.seq, &result)
+        .await
+        .unwrap();
+    let key = format!("completion.pending.{}", former.seq);
+    assert!(r.bus.build_get(&key).await.unwrap().is_some());
+    let movement = BuildMove {
+        through: former.seq,
+        job: job.clone(),
+        from: Some("lab1".into()),
+        to: Some("lab2".into()),
+    };
+    r.bus
+        .state_put(
+            &request::move_key(&job.id),
+            &serde_json::to_string(&movement).unwrap(),
+        )
+        .await
+        .unwrap();
+    r.bus
+        .state_put(&service::gate_key("lab1"), "drain")
+        .await
+        .unwrap();
+    former.nak(Duration::ZERO).await.unwrap();
+    let (lane, stop, svc) = lane_holding(&r, 1);
+    observed(&lane, |e| e.deliveries.contains(&former.seq)).await;
+    lane.renew_held
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    recovery_passes(&lane).await;
+    stop.send(true).unwrap();
+    svc.await.unwrap().unwrap();
+    assert_eq!(r.inbox_counts().await.0, 0);
+    assert!(r.bus.build_get(&key).await.unwrap().is_none());
+    assert!(lane.first_dispatch.get().is_none());
+}

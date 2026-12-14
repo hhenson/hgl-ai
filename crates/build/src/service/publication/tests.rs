@@ -37,6 +37,9 @@ impl DeliveryStore {
             true,
             || self.writes.borrow_mut().push("forget"),
             || async {
+                if self.interrupt == Some("forget") {
+                    std::future::pending::<()>().await;
+                }
                 self.written("ack").await;
                 true
             },
@@ -101,9 +104,6 @@ async fn replay_after_each_publication_and_ack_boundary() {
             "backup", "seal", decision, "run", "reply", "notify", "retire", "forget", "ack",
         ];
         for (index, &step) in order.iter().enumerate() {
-            if step == "forget" {
-                continue;
-            }
             let mut hub = Fake::new();
             let mut job = job("a");
             job.notify = Some(Seat::new("w1").unwrap());

@@ -184,7 +184,11 @@ impl Queue {
                 record_queued(&self.bus, &lane, &mut self.held, &places, why).await;
             }
             lane.note_admission_pass();
-            if !self.held.is_empty() && kept_at.elapsed() >= KEEPALIVE {
+            let due = kept_at.elapsed() >= KEEPALIVE;
+            #[cfg(feature = "integration-tests")]
+            let due =
+                due || (!self.held.is_empty() && lane.renew_held.swap(false, Ordering::SeqCst));
+            if !self.held.is_empty() && due {
                 self.renew().await;
                 kept_at = tokio::time::Instant::now();
             }
@@ -273,8 +277,8 @@ impl Queue {
                 Ok(Ok(false)) => {
                     // Keep accounting for a renewed delivery until
                     // the broker confirms it has left the inbox.
-                    if let Ok(Ok(())) = tokio::time::timeout_at(by, h.d.ack()).await {
-                        publication_ended(lane, &h.job, seq, false);
+                    let displaced = publication::displaced(bus, lane, &h.job, &h.d);
+                    if let Ok(Ok(true)) = tokio::time::timeout_at(by, displaced).await {
                         retired.push(seq);
                     } else {
                         // The ACK may have landed without a reply.
@@ -397,14 +401,8 @@ impl Queue {
         } = delivery;
         let required_delivery = match crate::request::movement(bus, &job.id).await {
             Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
-                // The handoff may have followed an unconfirmed settlement.
-                if let Err(e) = store::retire_candidate(bus, d.seq).await {
-                    tracing::warn!("retiring displaced result of {}: {e}", job.id);
+                if publication::displaced(bus, lane, &job, &d).await.is_err() {
                     let _ = d.nak(Duration::from_secs(5)).await;
-                    return;
-                }
-                if d.ack().await.is_ok() {
-                    publication_ended(lane, &job, d.seq, false);
                 }
                 return;
             }

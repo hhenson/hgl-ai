@@ -377,11 +377,30 @@ async fn publish(
     }
 }
 
+/// Both the maintenance pass and the claim check can encounter a displaced
+/// delivery. Retire its backup before the last chance to redeliver disappears.
+/// Only a confirmed ACK lets the queue forget the credit and the log marker.
+pub(super) async fn displaced(
+    bus: &Bus,
+    lane: &Lane,
+    job: &BuildJob,
+    d: &Delivery,
+) -> Result<bool, store::StoreError> {
+    store::retire_candidate(bus, d.seq).await.inspect_err(|e| {
+        tracing::warn!("retiring displaced result of {}: {e}", job.id);
+    })?;
+    let confirmed = d.ack().await.is_ok();
+    if confirmed {
+        publication_ended(lane, job, d.seq, false);
+    }
+    Ok(confirmed)
+}
+
 /// The hub confirmed ACK or TERM. We had to release the run before sending
 /// that signal, so exclude a new writer and leave a later delivery's marker
 /// alone. Before claiming the job we can only retire an exact match. After
 /// a claim, also handle failed writes and older builders' empty markers.
-pub(super) fn publication_ended(lane: &Lane, job: &BuildJob, seq: u64, claimed: bool) {
+fn publication_ended(lane: &Lane, job: &BuildJob, seq: u64, claimed: bool) {
     let dir = lane.logs.join(&job.id);
     if !dir.is_dir() {
         return;

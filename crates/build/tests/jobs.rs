@@ -4000,7 +4000,7 @@ async fn a_sweep_stops_old_unheld_runs_and_preserves_recent_and_live_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn short_sleep_finishes_each_build_step_once_under_the_original_lease() {
     use hgl_ai_bus::power::PowerEvent;
-    let Some(r) = Rig::start_with(Opts {
+    let Some(mut r) = Rig::start_with(Opts {
         can_sleep: true,
         ..Default::default()
     })
@@ -4088,7 +4088,19 @@ time = "2m"
         ]
     );
     assert_eq!(r.bus.lock_get("builder.lab1").await.unwrap(), Some(lease));
-    r.stop().await;
+    r.halt().await;
+
+    // Reusing this power incarnation fails during binding, after acquisition.
+    // The failed start must return the label for a fresh process.
+    let (_stop, rx) = tokio::sync::watch::channel(false);
+    let err = service::serve(r.bus.clone(), vec![r.lane.clone()], r.settings.clone(), rx)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("incarnation already started"),
+        "{err}"
+    );
+    assert!(r.bus.lock_get("builder.lab1").await.unwrap().is_none());
 }
 
 async fn observed(lane: &service::Lane, ok: impl Fn(&service::LaneEvents) -> bool) {

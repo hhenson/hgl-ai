@@ -20,7 +20,7 @@ use std::time::Duration;
 use chrono::DateTime;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_bus::upgrade::fired;
-use hgl_ai_bus::{Bus, BusTickSource, Delivery, TickClock, TickSubscriber, UtcClock};
+use hgl_ai_bus::{Bus, BusTickSource, Delivery, LeaseTiming, TickClock, TickSubscriber, UtcClock};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, QUEUE_WINDOW, QueueTime, RemoteBoot, RestartWindow,
     SlotUse, StepStatus, Summary, verdict_platform,
@@ -44,7 +44,6 @@ mod ownership;
 mod publication;
 mod queue;
 use ownership::lane_loop;
-use publication::publication_ended;
 #[cfg(test)]
 use publication::{hub_settle, settle};
 mod receipts;
@@ -190,6 +189,8 @@ pub struct Lane {
     pub first_dispatch: std::sync::OnceLock<String>,
     #[cfg(feature = "integration-tests")]
     pub observed: watch::Sender<LaneEvents>,
+    #[cfg(feature = "integration-tests")]
+    pub renew_held: AtomicBool,
     /// The cleanup of leftover job directories and cache slots ran once; no job is taken
     /// before. One that failed is retried each heartbeat beside the jobs (hgl-ai#1250).
     swept: AtomicBool,
@@ -305,6 +306,8 @@ impl Lane {
             first_dispatch: Default::default(),
             #[cfg(feature = "integration-tests")]
             observed: watch::channel(LaneEvents::default()).0,
+            #[cfg(feature = "integration-tests")]
+            renew_held: AtomicBool::new(false),
             swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             leftovers: Mutex::new(None),
@@ -1076,14 +1079,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f)
         .await
         .expect("a blocking task panicked")
-}
-
-/// How often a lane confirms its lease, and how long a refresh may go unconfirmed before
-/// the lane stops: half the bucket's `max_age`. A builder that stops after half of it is
-/// gone before the lease can expire and another take the label (PROTO-6).
-fn lease_refresh(heartbeat: Duration, max_age: Duration) -> (Duration, Duration) {
-    let every = heartbeat.min(max_age / 6).max(Duration::from_millis(50));
-    (every, max_age / 2)
 }
 
 trait LeaseRefresher: Send {
@@ -3567,20 +3562,20 @@ time = "2m"
     #[test]
     fn a_lease_unconfirmed_for_half_its_max_age_stops_the_lane() {
         let max_age = Duration::from_secs(4);
-        let (every, deadline) = lease_refresh(Duration::from_millis(300), max_age);
+        let LeaseTiming { every, deadline } = LeaseTiming::of(max_age, Duration::from_millis(300));
         assert_eq!(every, Duration::from_millis(300));
         assert_eq!(deadline, Duration::from_secs(2));
         assert!(deadline < max_age);
 
         // A heartbeat slower than the lease allows is capped by it; the deadline is
         // still half the max age.
-        let (every, deadline) = lease_refresh(Duration::from_secs(30), max_age);
+        let LeaseTiming { every, deadline } = LeaseTiming::of(max_age, Duration::from_secs(30));
         assert_eq!(every, max_age / 6);
         assert_eq!(deadline, max_age / 2);
 
         // A tiny max age keeps the refresh floor, and the deadline scales with it.
-        let (every, deadline) =
-            lease_refresh(Duration::from_millis(300), Duration::from_millis(60));
+        let LeaseTiming { every, deadline } =
+            LeaseTiming::of(Duration::from_millis(60), Duration::from_millis(300));
         assert_eq!(every, Duration::from_millis(50));
         assert_eq!(deadline, Duration::from_millis(30));
     }
@@ -3675,7 +3670,7 @@ time = "2m"
         }
 
         let max_age = Duration::from_millis(600);
-        let (every, deadline) = lease_refresh(Duration::from_millis(300), max_age);
+        let LeaseTiming { every, deadline } = LeaseTiming::of(max_age, Duration::from_millis(300));
         assert_eq!(
             (every, deadline),
             (Duration::from_millis(100), Duration::from_millis(300))

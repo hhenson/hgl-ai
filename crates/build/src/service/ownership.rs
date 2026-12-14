@@ -229,7 +229,7 @@ pub(super) async fn lane_loop(
         .locks_max_age()
         .await
         .unwrap_or(hgl_ai_bus::LOCKS_MAX_AGE);
-    let (every, deadline) = lease_refresh(settings.heartbeat, max_age);
+    let LeaseTiming { every, deadline } = LeaseTiming::of(max_age, settings.heartbeat);
     let lease = Arc::new(tokio::sync::Mutex::new(Some(HubLease {
         bus: bus.clone(),
         lane: lane.clone(),
