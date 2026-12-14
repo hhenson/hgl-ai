@@ -2299,6 +2299,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
                 attempt,
             ));
         }
+        checks.check_review().await?;
         checks.before_dispatch().await?;
         let asked = self.submit_merge_raw(target).await?;
         Ok((asked, attempt))

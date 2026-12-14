@@ -1332,11 +1332,10 @@ async fn assignment<F: Forge>(
     })))
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, feature = "integration-tests"))]
+mod live_tests {
     use super::*;
 
-    #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn removing_simple_on_a_large_change_withdraws_the_release() {
         let Some(h) = crate::live_tests::hub() else {
@@ -1391,6 +1390,11 @@ mod tests {
             row.pulls[0].reason
         );
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 
     #[test]
     fn reconcile_adds_new_drafts_and_keeps_a_clean_fork_without_a_local_binding() {

@@ -455,6 +455,7 @@ impl ForgejoForge<'_> {
                     .await);
             }
         }
+        checks.check_review().await?;
         // 2. The exact head, then `main` from exactly the base the gate saw (PC-1, PC-11).
         self.admitted(repo, guard, "moving main").await?;
         {

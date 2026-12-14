@@ -17,7 +17,7 @@ pub(crate) mod ready;
 mod sets;
 pub(crate) mod stamp;
 mod watchdog;
-pub(crate) mod wide;
+mod wide;
 pub mod worker;
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::Gh;
@@ -1000,8 +1000,12 @@ impl Facts<'_> {
                         {
                             return Ok(Action::Candidate { pr });
                         }
-                        if past.reviews.keys().any(|(sha, seat)| {
-                            sha == head && Model::Astra.serves(&self.hosts, seat)
+                        // A request from before this Sol round cannot satisfy its final.
+                        let sol_seq = past.receipts[&requested].0;
+                        if past.reviews.iter().any(|((sha, seat), request)| {
+                            sha == head
+                                && *request > sol_seq
+                                && Model::Astra.serves(&self.hosts, seat)
                         }) {
                             return Ok(Action::AlreadyRouted);
                         }
@@ -1768,7 +1772,7 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
             if crate::guard::hold_now(bus).await?.is_some() {
                 return Ok(false);
             }
-            Box::pin(self.route_through(&infos, Utc::now(), through)).await
+            Box::pin(self.route_pass(&infos, Utc::now(), through, false)).await
         }
         .await;
         match result {
@@ -1792,6 +1796,16 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         infos: &[PrInfo],
         now: chrono::DateTime<chrono::Utc>,
         through: u64,
+    ) -> Result<bool> {
+        self.route_pass(infos, now, through, true).await
+    }
+
+    async fn route_pass(
+        &self,
+        infos: &[PrInfo],
+        now: chrono::DateTime<chrono::Utc>,
+        through: u64,
+        scheduled: bool,
     ) -> Result<bool> {
         let Self {
             gh,
@@ -1848,6 +1862,16 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
                 Err(e) if stop_round(&e) => Err(e),
                 alerts => result.and_then(|retry| alerts.map(|_| retry)),
             }
+        };
+        // Scheduled audits take only spare seats after finals, without
+        // releasing arbitration to another routing pass between the two.
+        let result = match result {
+            Ok(retry) if scheduled => Box::pin(wide::round(bus, settings, infos, &lease, |repo| {
+                forge::for_repo(gh, settings, repo)
+            }))
+            .await
+            .map(|()| retry),
+            other => other,
         };
         lease.release().await;
         result
@@ -4698,31 +4722,34 @@ mod tests {
     }
 
     #[cfg(feature = "integration-tests")]
-    #[tokio::test]
-    async fn only_ready_waits_for_implementor_screening() {
-        let Some(h) = crate::live_tests::hub() else {
-            return;
-        };
-        let bus = crate::live_tests::bus(&h).await;
-        bus.precheck_rules_set(r#"{"reason":"test","rules":[]}"#, 0)
-            .await
-            .unwrap();
-        let action = Action::Review {
-            pr: 7,
-            to: Seat::new("r5").unwrap(),
-            stamp: None,
-            url: String::new(),
-            retargets: None,
-            first: None,
-            blocking_threads: Vec::new(),
-        };
-        let mut source = ready(7, &"a".repeat(40));
-        assert_eq!(
-            screen_review(&bus, &source, &action).await.unwrap(),
-            Some(7)
-        );
-        source.kind = Kind::Receipt;
-        assert_eq!(screen_review(&bus, &source, &action).await.unwrap(), None);
+    mod live_tests {
+        use super::*;
+        #[tokio::test]
+        async fn only_ready_waits_for_implementor_screening() {
+            let Some(h) = crate::live_tests::hub() else {
+                return;
+            };
+            let bus = crate::live_tests::bus(&h).await;
+            bus.precheck_rules_set(r#"{"reason":"test","rules":[]}"#, 0)
+                .await
+                .unwrap();
+            let action = Action::Review {
+                pr: 7,
+                to: Seat::new("r5").unwrap(),
+                stamp: None,
+                url: String::new(),
+                retargets: None,
+                first: None,
+                blocking_threads: Vec::new(),
+            };
+            let mut source = ready(7, &"a".repeat(40));
+            assert_eq!(
+                screen_review(&bus, &source, &action).await.unwrap(),
+                Some(7)
+            );
+            source.kind = Kind::Receipt;
+            assert_eq!(screen_review(&bus, &source, &action).await.unwrap(), None);
+        }
     }
 
     #[tokio::test]
@@ -4813,6 +4840,42 @@ mod tests {
                 );
                 assert!(matches!(
                     fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
+                    Action::AlreadyRouted
+                ));
+                let mut final_clean = sol.clone();
+                final_clean.sender = Seat::new("r1").unwrap();
+                final_clean.body = sol
+                    .body
+                    .replace("r2", "r1")
+                    .replace("gpt-6.2-sol", "gpt-6.3-astra");
+                let mut finding = sol.clone();
+                finding.body = sol.body.replace("clean", "findings");
+                let mut fresh = sol.clone();
+                fresh.body = sol.body.replace("ok", "fixed");
+                for (seq, note) in [(4, final_clean), (5, finding), (6, fresh.clone())] {
+                    f.history.record(
+                        StreamNote::new(seq, note),
+                        None,
+                        &f.pulls,
+                        f.settings,
+                        &f.hosts,
+                    );
+                }
+                let action = fx.run(f.plan(&fx.gh, &fresh)).await.unwrap();
+                assert!(
+                    matches!(&action, Action::Review { to, .. } if to.as_str() == "r1"),
+                    "{action:?}"
+                );
+                let ask = review_note(&f.settings.coord_seat, &action, &fresh, "");
+                f.history.record(
+                    StreamNote::new(7, ask),
+                    None,
+                    &f.pulls,
+                    f.settings,
+                    &f.hosts,
+                );
+                assert!(matches!(
+                    fx.run(f.plan(&fx.gh, &fresh)).await.unwrap(),
                     Action::AlreadyRouted
                 ));
             }

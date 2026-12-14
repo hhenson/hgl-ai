@@ -83,6 +83,7 @@ struct GateLandingChecks<'a, F> {
     guard: Guard<'a>,
     dispatch: Option<(&'a crate::lock::LandLock, &'a crate::progress::Progress)>,
     review: Option<crate::gate::DispatchReview<'a>>,
+    approval: std::sync::OnceLock<Option<crate::gate::policy::SolApproval>>,
     automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
     /// The review bot's login, for the gate's rule on which threads block.
     review_bot: &'a str,
@@ -159,13 +160,35 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
         Ok((open != 0).then(|| format!("{open} unresolved review finding(s) at landing")))
     }
 
-    async fn before_dispatch(&self) -> Result<()> {
+    async fn check_review(&self) -> Result<()> {
         if let (Some(bus), Some(review)) = (self.guard.bus(), &self.review) {
             let checked = Guarded::new(self.forge, self.guard);
-            Box::pin(review.confirm(&checked, bus, &self.target.repo, self.main)).await?;
+            let approval =
+                Box::pin(review.confirm(&checked, bus, &self.target.repo, self.main)).await?;
+            self.approval
+                .set(approval)
+                .map_err(|_| crate::invalid("review already checked"))?;
             self.guard.check("confirming review at dispatch").await?;
         }
+        Ok(())
+    }
+
+    async fn before_dispatch(&self) -> Result<()> {
         if let (Some(bus), Some((lock, record))) = (self.guard.bus(), self.dispatch) {
+            if self.review.is_some() {
+                let approval = self
+                    .approval
+                    .get()
+                    .ok_or_else(|| crate::invalid("missing dispatch review"))?;
+                crate::gate::policy::SolApproval::dispatch(
+                    bus,
+                    lock,
+                    &self.target.repo,
+                    self.target.number,
+                    approval,
+                )
+                .await?;
+            }
             crate::intent::change(
                 bus,
                 lock,
@@ -239,6 +262,7 @@ pub(crate) async fn approved_request_with<F: Forge>(
         guard,
         dispatch,
         review,
+        approval: Default::default(),
         automatic,
         review_bot,
         carried,
@@ -780,6 +804,7 @@ mod tests {
             guard: Guard::new(None, None),
             dispatch: None,
             review: None,
+            approval: Default::default(),
             automatic: None,
             review_bot: "reviewer",
             carried: &[],

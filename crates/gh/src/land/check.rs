@@ -929,7 +929,7 @@ fn signoff_line(
 fn open_findings(
     ev: &Evidence,
     head: &str,
-    review: policy::Review<'_>,
+    review: policy::Review,
     needs_receipt: bool,
 ) -> (Vec<String>, usize) {
     let mut open = Vec::new();
@@ -2283,6 +2283,15 @@ pub async fn record_ask_review(
     ask: &LandAsk,
 ) -> Result<()> {
     let LandAsk { repo, pr, head, .. } = ask;
+    // A repeat of the open ask keeps its original evidence. Running the
+    // check again would fail item 8 on that very ask and erase the decision.
+    if queue::history(bus, s)
+        .await?
+        .iter()
+        .any(|a| a.repo == *repo && a.pr == *pr && a.head == *head)
+    {
+        return Ok(());
+    }
     let mut approval = None;
     if s.gate_rules(repo).receipt
         && crate::gate::receipts(bus, s, repo, *pr)

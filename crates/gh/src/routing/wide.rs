@@ -7,6 +7,7 @@ use hgl_ai_bus::Bus;
 use hgl_ai_proto::{HostRecord, Kind, Note, Seat, check_head};
 use serde::{Deserialize, Serialize};
 
+use super::LandLock;
 use crate::forge::Forge;
 use crate::gate::policy::{Model, SolApproval};
 use crate::{Error, Result, Settings, invalid, state, table};
@@ -121,9 +122,10 @@ impl Count {
         s: &Settings,
         hosts: &[HostRecord],
         repo: &str,
-        key: &str,
+        lease: &LandLock,
         mut rev: u64,
     ) -> Result<()> {
+        let key = &format!("review.sol-only.{repo}");
         while self.pending.len() >= GROUP {
             let group = &self.pending[..GROUP];
             let last = &group[GROUP - 1];
@@ -172,6 +174,7 @@ impl Count {
                     after: position.after,
                 });
                 rev = self.save(bus, key, rev).await?;
+                lease.confirm("sending a wide Astra review").await?;
                 bus.send_with_id_after(&note, &id, &position).await?.seq
             };
             let record = serde_json::json!({
@@ -313,6 +316,7 @@ pub(crate) async fn round<F: Forge>(
     bus: &Bus,
     s: &Settings,
     infos: &[crate::table::PrInfo],
+    lease: &LandLock,
     forge_for: impl Fn(&str) -> Result<F>,
 ) -> Result<()> {
     let Some(log) = bus.state_get(state::KEY_LANDED).await? else {
@@ -353,12 +357,12 @@ pub(crate) async fn round<F: Forge>(
                 available = Some(hosts);
             }
             count
-                .deliver(bus, s, available.as_deref().unwrap(), repo, &key, rev)
+                .deliver(bus, s, available.as_deref().unwrap(), repo, lease, rev)
                 .await
         }
         .await;
         match result {
-            Err(e @ Error::RateLimited(_)) => return Err(e),
+            Err(e @ (Error::RateLimited(_) | Error::LeaseLost(_))) => return Err(e),
             Err(e) => tracing::warn!(repo, "wide review deferred: {e}"),
             Ok(()) => {}
         }
@@ -410,11 +414,17 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
-mod live {
+mod live_tests {
     use super::*;
     use crate::live_tests::{bus, hub};
     use crate::testutil::forgejo::Fixture;
     use serde_json::json;
+
+    async fn routing_lease(b: &Bus) -> LandLock {
+        LandLock::acquire_named(b, super::super::LOCK, "routing", std::time::Duration::ZERO)
+            .await
+            .unwrap()
+    }
 
     fn astra() -> HostRecord {
         serde_json::from_value(json!({
@@ -470,11 +480,9 @@ mod live {
                 .await
                 .unwrap();
         }
-        let run = || {
-            fx.run(round(&b, s, &[], |repo| {
-                crate::forge::for_repo(&fx.gh, s, repo)
-            }))
-        };
+        let router = super::super::Coordinator::new(&fx.gh, s, &b, &());
+        let now = hgl_ai_proto::parse_stamp("20261214T120000Z").unwrap();
+        let run = || fx.run(Box::pin(router.route_through(&[], now, u64::MAX)));
         let seat = Seat::new("r5").unwrap();
         let notes = async || {
             b.read_page(std::slice::from_ref(&seat), 1, 10)
@@ -535,6 +543,7 @@ mod live {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
         let s = crate::testutil::settings();
+        let lease = routing_lease(&b).await;
         let key = "review.sol-only.demo";
         let to = Seat::new("r5").unwrap();
         let pos = b.reserve_note_position().await.unwrap();
@@ -562,9 +571,10 @@ mod live {
         .unwrap();
         let next = bus(&h).await;
         count
-            .deliver(&next, &s, &[astra()], "demo", key, rev)
+            .deliver(&next, &s, &[astra()], "demo", &lease, rev)
             .await
             .unwrap();
+        lease.release().await;
         assert!(count.pending.is_empty());
         assert_eq!(next.read_page(&[to], 1, 10).await.unwrap().0.len(), 1);
     }
@@ -573,6 +583,7 @@ mod live {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
         let s = crate::testutil::settings();
+        let lease = routing_lease(&b).await;
         let key = "review.sol-only.demo";
         let mut count = Count {
             pending: (1..=10)
@@ -591,7 +602,7 @@ mod live {
         let rev = count.save(&b, key, 0).await.unwrap();
         for _ in 0..2 {
             count
-                .deliver(&b, &s, &[astra()], "demo", key, rev)
+                .deliver(&b, &s, &[astra()], "demo", &lease, rev)
                 .await
                 .unwrap();
         }
@@ -605,9 +616,10 @@ mod live {
         assert!(alerts[0].note.body.contains(&action));
         b.state_put(&action, "sent").await.unwrap();
         count
-            .deliver(&b, &s, &[astra()], "demo", key, rev)
+            .deliver(&b, &s, &[astra()], "demo", &lease, rev)
             .await
             .unwrap();
+        lease.release().await;
         assert!(count.pending.is_empty());
         let notes = b
             .read_page(&[Seat::new("r5").unwrap()], 1, 10)
@@ -616,6 +628,61 @@ mod live {
             .0;
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].note.head, Some(format!("{:040x}", 10)));
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_audit_yields_to_the_coordinator_dispatching_a_final() {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let fx = Fixture::new(&["alpha"]);
+        let mut host = astra();
+        let mut second = host.seats[0].clone();
+        second.seat = Seat::new("r6").unwrap();
+        host.seats.push(second);
+        b.host_put(&host).await.unwrap();
+        let count = Count {
+            pending: (1..=5)
+                .map(|pr| Landing {
+                    pr,
+                    merge: format!("{pr:040x}"),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        count.save(&b, "review.sol-only.alpha", 0).await.unwrap();
+        b.state_put(state::KEY_LANDED, "no newer landings")
+            .await
+            .unwrap();
+        let router = super::super::Coordinator::new(&fx.gh, &fx.s, &b, &());
+        let now = hgl_ai_proto::parse_stamp("20261214T120000Z").unwrap();
+        let run = || fx.run(Box::pin(router.route_through(&[], now, u64::MAX)));
+        let lease = routing_lease(&b).await;
+        let r5 = Seat::new("r5").unwrap();
+        let r6 = Seat::new("r6").unwrap();
+        run().await.unwrap();
+        assert!(
+            b.read_page(&[r5.clone(), r6.clone()], 1, 10)
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        let mut note = Note::new(
+            fx.s.coord_seat.clone(),
+            r5.clone(),
+            Kind::Review,
+            "Astra final",
+        );
+        note.issue = 7;
+        note.repo = Some("alpha".into());
+        note.head = Some("a".repeat(40));
+        b.send(&note).await.unwrap();
+        lease.release().await;
+        run().await.unwrap();
+        assert_eq!(b.read_page(&[r5], 1, 10).await.unwrap().0.len(), 1);
+        let notes = b.read_page(&[r6], 1, 10).await.unwrap().0;
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].note.body.contains("Wide Astra"));
     }
 
     #[tokio::test]

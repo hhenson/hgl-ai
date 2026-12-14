@@ -1812,7 +1812,7 @@ fn explain_receipt<'a>(
     authors: &std::result::Result<Vec<Family>, String>,
     receipts: &'a std::result::Result<Vec<SeenReceipt>, String>,
     head: &str,
-    review: policy::Review<'_>,
+    review: policy::Review,
 ) -> std::result::Result<&'a SeenReceipt, (String, bool)> {
     let authors = match authors {
         Ok(a) if a.is_empty() => {
@@ -3204,10 +3204,10 @@ impl DispatchReview<'_> {
         bus: &Bus,
         repo: &str,
         main: &str,
-    ) -> Result<()> {
+    ) -> Result<Option<policy::SolApproval>> {
         let f = self.facts;
         let Some(Ok(authors)) = &f.authors else {
-            return Ok(());
+            return Ok(None);
         };
         let pr = f.pr.number;
         let bound = crate::authors::bound(bus, repo, pr, &f.pr.branch, self.closes).await?;
@@ -3245,7 +3245,7 @@ impl DispatchReview<'_> {
                 });
             }
         }
-        policy::SolApproval::record(bus, repo, pr, approval).await
+        Ok(approval)
     }
 }
 
@@ -4230,7 +4230,24 @@ mod tests {
         ));
         let mut switched = sol.clone();
         switched.receipt.model = astra.receipt.model.clone();
-        assert!(!passes(false, vec![sol.clone(), switched]));
+        assert!(!passes(false, vec![sol.clone(), switched.clone()]));
+        // A later Astra from the Sol seat cannot erase the other seat's final.
+        assert!(passes(
+            false,
+            vec![sol.clone(), astra.clone(), switched.clone()]
+        ));
+        let mut sol_b = astra.clone();
+        sol_b.receipt.model = sol.receipt.model.clone();
+        assert!(passes(false, vec![sol.clone(), sol_b, astra.clone()]));
+        assert!(!passes(
+            false,
+            vec![
+                sol.clone(),
+                astra.clone(),
+                seen("r2", findings.clone()),
+                switched
+            ]
+        ));
         assert!(passes(false, vec![sol.clone(), astra.clone()]));
         assert!(!passes(false, vec![sol, astra, seen("r2", findings)]));
     }

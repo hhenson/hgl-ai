@@ -516,3 +516,33 @@ pub(super) fn refuse_delivery(h: &Hub) {
     );
     assert!(!reply.contains("\"error\""), "{reply}");
 }
+
+#[tokio::test]
+async fn a_duplicate_land_ask_keeps_its_sol_approval() {
+    use crate::gate::policy::SolApproval;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let fx = current();
+    let key = SolApproval::key("alpha", 7);
+    let original = SolApproval {
+        main: "a".repeat(40),
+        head: HEAD.into(),
+        reviewer: "r2".into(),
+        model: "gpt-6.2-sol".into(),
+    };
+    SolApproval::record(&b, "alpha", 7, Some(original))
+        .await
+        .unwrap();
+    let before = b.state_get(&key).await.unwrap().unwrap();
+    b.send(&ask("alpha")).await.unwrap();
+    let open = crate::land::queue::history(&b, &fx.s).await.unwrap();
+    let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+    fx.run(crate::land::check::record_ask_review(
+        &forge, &fx.s, &b, &open[0],
+    ))
+    .await
+    .unwrap();
+    let after = b.state_get(&key).await.unwrap().unwrap();
+    assert_eq!(after.value, before.value);
+    assert_eq!(after.revision, before.revision);
+}

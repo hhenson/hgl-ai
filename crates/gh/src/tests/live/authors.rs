@@ -566,3 +566,45 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_superseded_dispatch_cannot_overwrite_the_landing_review() {
+    use crate::{gate::policy::SolApproval, lock::LandLock};
+    use std::time::Duration;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let first = LandLock::acquire(&b, "alpha", "first", Duration::ZERO)
+        .await
+        .unwrap();
+    let sol = Some(SolApproval {
+        main: "a".repeat(40),
+        head: HEAD.into(),
+        reviewer: "r1".into(),
+        model: "gpt-6.2-sol".into(),
+    });
+    SolApproval::dispatch(&b, &first, "alpha", 7, &sol)
+        .await
+        .unwrap();
+    assert!(
+        b.lock_snapshot(first.name())
+            .await
+            .unwrap()
+            .unwrap()
+            .release_unchanged()
+            .await
+            .unwrap()
+    );
+    let second = LandLock::acquire(&b, "alpha", "second", Duration::ZERO)
+        .await
+        .unwrap();
+    // The winning dispatch required Astra. A paused Sol writer resumes afterwards.
+    SolApproval::dispatch(&b, &second, "alpha", 7, &None)
+        .await
+        .unwrap();
+    let late = SolApproval::dispatch(&b, &first, "alpha", 7, &sol).await;
+    assert!(matches!(late, Err(crate::Error::LeaseLost(_))), "{late:?}");
+    let key = SolApproval::key("alpha", 7);
+    assert_eq!(b.state_get(&key).await.unwrap().unwrap().value, "null");
+    first.release().await;
+    second.release().await;
+}
