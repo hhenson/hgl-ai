@@ -669,7 +669,8 @@ config_dir = "~/.config/hgl-ai/logins/claude-b"
 ```
 
 A profile may set `rotation_limit` (weekly all-models percent, 1–100), e.g.
-`rotation_limit = 85`. Implementor pool picks and hand `assign` refuse a seat
+`rotation_limit = 85`, on a `config_dir` login profile (the only profiles
+collected for usage). Implementor pool picks and hand `assign` refuse a seat
 whose live profile is at or over its limit, measured from the latest collected
 `all`/`week` bucket for that profile; other roles are not gated. A missing or
 stale reading (older than two 15-minute collection intervals) counts as over the

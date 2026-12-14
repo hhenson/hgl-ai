@@ -1495,6 +1495,11 @@ impl Config {
                 (None, Some(path), None) | (None, None, Some(path)) if !path.trim().is_empty() && profile.family.is_none_or(|f| f == Family::Claude) => {},
                 _ => return Err(ConfigError::Invalid("profile requires exactly one valid env_file, config_dir or oauth_token_file and a matching family".into())),
             }
+            if profile.rotation_limit.is_some() && profile.config_dir.is_none() {
+                return Err(ConfigError::Invalid(format!(
+                    "profile {name}.rotation_limit requires a config_dir login profile; use config_dir or remove rotation_limit (env_file and oauth_token_file profiles are not collected for usage)"
+                )));
+            }
             if profile
                 .rotation_limit
                 .is_some_and(|p| !(1..=100).contains(&p))
@@ -2355,6 +2360,29 @@ model = "deepseek-flash[1m]"
         none.validate().unwrap();
         assert_eq!(none.profile["example"].rotation_limit, None);
         assert!(!none.to_toml().unwrap().contains("rotation_limit"));
+    }
+
+    #[test]
+    fn rotation_limit_requires_a_collected_config_dir_login() {
+        for (kind, fields) in [
+            ("oauth", "oauth_token_file = \"/state/token\"\n"),
+            ("env", "family = \"vendor\"\nenv_file = \"/state/env\"\n"),
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                "host = \"test\"\n[profile.example]\nruntime = \"claude\"\n{fields}rotation_limit = 85\n"
+            ))
+            .unwrap();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("rotation_limit") && err.contains("config_dir"),
+                "{kind}: {err}"
+            );
+        }
+        let cfg: Config = toml::from_str(
+            "host = \"test\"\n[profile.example]\nruntime = \"claude\"\nconfig_dir = \"/state\"\nrotation_limit = 85\n",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! compared on `observed_at`; each record that wins its key also goes to `hgl.usage.<key>`
 //! on `HGL_USAGE_LOG`, the history, with an E2 sidecar on `HGL_EVENTS`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_nats::jetstream::context::{Publish, PublishErrorKind};
 use async_nats::jetstream::kv;
@@ -15,6 +15,8 @@ use hgl_ai_proto::{
 
 /// Quota events link back to the last observation on the same subject, or 0 if none.
 const OBSERVATION_SEQUENCE: &str = "Hgl-Usage-Observation-Sequence";
+/// Profile-to-account identity keys in `HGL_USAGE`: `profile.<name>.<account>`.
+const PROFILE_PREFIX: &str = "profile.";
 
 use crate::{
     APPEND_ATTEMPTS, Bus, BusError, MAX_VALUE_BYTES, Result, backoff, keys, live_entry, missing,
@@ -66,6 +68,15 @@ impl Bus {
         let key = rec.key();
         let new_at = parse_stamp(&rec.observed_at);
         let store = self.store(&self.usage, KV_USAGE).await?;
+        // Record which account a profile names independently of which observation wins
+        // the account's KV key (hgl-ai#2188): a native login or another profile sharing
+        // the account may overwrite that key's `profile` field.
+        if let Some(profile) = &rec.profile {
+            let profile_key = format!("{PROFILE_PREFIX}{profile}.{}", rec.account);
+            let subject = self.kv_subject(KV_USAGE, &profile_key);
+            self.guarded(&subject, put_json(store, &profile_key, &rec.runtime))
+                .await?;
+        }
         let kv_subject = self.kv_subject(KV_USAGE, &key);
         for attempt in 0..APPEND_ATTEMPTS {
             let held = live_entry(store, &key).await?;
@@ -345,7 +356,7 @@ impl Bus {
         let store = self.store(&self.usage, KV_USAGE).await?;
         let suffix = format!(".{account}");
         let names = keys(self, store, |k| {
-            k.ends_with(&suffix) && !k.starts_with("label.")
+            k.ends_with(&suffix) && !k.starts_with("label.") && !k.starts_with(PROFILE_PREFIX)
         })
         .await?;
         let mut gone = Vec::new();
@@ -613,6 +624,39 @@ impl Bus {
         }
     }
 
+    /// The accounts each profile has reported, by profile name, from the identity keys
+    /// written with every collected profile observation. Independent of which observation
+    /// currently wins `HGL_USAGE/<runtime>.<account>`.
+    pub async fn usage_profile_accounts(
+        &self,
+    ) -> Result<BTreeMap<String, BTreeSet<(Runtime, String)>>> {
+        let store = self.store(&self.usage, KV_USAGE).await?;
+        let names = keys(self, store, |k| k.starts_with(PROFILE_PREFIX)).await?;
+        let mut out: BTreeMap<String, BTreeSet<(Runtime, String)>> = BTreeMap::new();
+        for key in names {
+            let Some(entry) = live_entry(store, &key).await? else {
+                continue;
+            };
+            let Some(rest) = key.strip_prefix(PROFILE_PREFIX) else {
+                continue;
+            };
+            let Some((profile, account)) = rest.rsplit_once('.') else {
+                continue;
+            };
+            if profile.is_empty() || check_account(account).is_err() {
+                continue;
+            }
+            let Ok(runtime) = serde_json::from_slice::<Runtime>(&entry.value) else {
+                tracing::warn!(key, "skipping an unreadable usage profile mapping");
+                continue;
+            };
+            out.entry(profile.to_string())
+                .or_default()
+                .insert((runtime, account.to_string()));
+        }
+        Ok(out)
+    }
+
     /// Every usage record, ordered by key, with the owner's labels in force (a label set
     /// or removed after a record was written shows at once).
     pub async fn usage(&self) -> Result<Vec<UsageRecord>> {
@@ -668,6 +712,9 @@ impl Bus {
             let Some(e) = live_entry(store, &key).await? else {
                 continue;
             };
+            if key.starts_with(PROFILE_PREFIX) {
+                continue;
+            }
             if let Some(account) = key.strip_prefix("label.") {
                 match serde_json::from_slice::<UsageLabel>(&e.value) {
                     Ok(l) => {

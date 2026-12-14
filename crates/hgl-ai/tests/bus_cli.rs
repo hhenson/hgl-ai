@@ -4291,11 +4291,16 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
 
     struct OpenIssue;
     impl Gh for OpenIssue {
-        async fn exec(&self, _args: Vec<String>, _: Option<Vec<u8>>) -> hgl_ai_gh::Result<Output> {
+        async fn exec(&self, args: Vec<String>, _: Option<Vec<u8>>) -> hgl_ai_gh::Result<Output> {
+            let number: u64 = args
+                .iter()
+                .rev()
+                .find_map(|arg| arg.rsplit('/').next()?.parse().ok())
+                .unwrap_or(467);
             Ok(Output {
                 ok: true,
                 stdout: serde_json::json!({
-                    "number": 467,
+                    "number": number,
                     "state": "open",
                     "labels": [{"name": "ready"}]
                 })
@@ -4313,6 +4318,7 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
     cfg.github.owner = "owner".into();
     cfg.github.repos = vec!["demo".into()];
     cfg.github.implementor_pool.seats = vec![Seat::new("w1").unwrap(), Seat::new("w2").unwrap()];
+    cfg.github.implementor_pool.max_active = 2;
     cfg.profile.insert(
         "claude-e-hn".into(),
         hgl_ai_config::Profile {
@@ -4416,14 +4422,17 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
             "work",
         ])
     };
-    let pick = || async {
-        hgl_ai_gh::routing::worker::recommend(&OpenIssue, &bus, &cfg, &settings, "demo", 467)
-            .await
-            .unwrap()
+    let pick = |issue: u64| {
+        let (bus, cfg, settings) = (&bus, &cfg, &settings);
+        async move {
+            hgl_ai_gh::routing::worker::recommend(&OpenIssue, bus, cfg, settings, "demo", issue)
+                .await
+                .unwrap()
+        }
     };
 
     // Missing reading: the limited profile stays out of rotation.
-    let rec = pick().await;
+    let rec = pick(467).await;
     assert_eq!(rec.seat, Some(Seat::new("w2").unwrap()), "{rec:?}");
     let w1 = rec
         .candidates
@@ -4450,7 +4459,7 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
     .await
     .unwrap();
     assert!(
-        pick()
+        pick(467)
             .await
             .seat
             .as_ref()
@@ -4465,16 +4474,57 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
     ))
     .await
     .unwrap();
-    let rec = pick().await;
+    let rec = pick(467).await;
     assert_eq!(rec.seat, Some(Seat::new("w2").unwrap()), "{rec:?}");
     let refused = send_assign("w1", 467);
     assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
     assert!(err(&refused).contains("85% used"), "{}", err(&refused));
 
-    bus.usage_put(&record(84.0, utc_stamp(now))).await.unwrap();
-    let rec = pick().await;
+    bus.usage_put(&record(
+        84.0,
+        utc_stamp(now - chrono::TimeDelta::minutes(3)),
+    ))
+    .await
+    .unwrap();
+    let rec = pick(467).await;
     assert_eq!(rec.seat, Some(Seat::new("w1").unwrap()), "{rec:?}");
+    // Accept an assignment while below the limit; it stays pending in transit.
     ok(&send_assign("w1", 467));
+
+    // A newer observation of the same account from a native login overwrites the one KV
+    // record and its profile field; the profile still follows the account.
+    let mut native = record(45.0, utc_stamp(now - chrono::TimeDelta::minutes(1)));
+    native.profile = None;
+    bus.usage_put(&native).await.unwrap();
+    let stored = bus.usage().await.unwrap();
+    assert!(
+        stored
+            .iter()
+            .any(|r| r.account == native.account && r.profile.is_none()),
+        "{stored:?}"
+    );
+    let rec = pick(468).await;
+    assert_eq!(rec.seat, Some(Seat::new("w1").unwrap()), "{rec:?}");
+
+    // Another profile on the same account wins the KV record too; both still read the
+    // account's fresh below-limit observation.
+    let mut other = record(50.0, utc_stamp(now - chrono::TimeDelta::seconds(30)));
+    other.profile = Some("claude-hh-ggl".into());
+    bus.usage_put(&other).await.unwrap();
+    let rec = pick(468).await;
+    assert_eq!(rec.seat, Some(Seat::new("w1").unwrap()), "{rec:?}");
+
+    // A fresh over-limit observation blocks a new task, but the pending assignment to
+    // the same recipient stays exempt on resend and on the admission recheck.
+    let mut over_other = record(95.0, utc_stamp(now - chrono::TimeDelta::seconds(10)));
+    over_other.profile = Some("claude-hh-ggl".into());
+    bus.usage_put(&over_other).await.unwrap();
+    let rec = pick(468).await;
+    assert_eq!(rec.seat, Some(Seat::new("w2").unwrap()), "{rec:?}");
+    ok(&send_assign("w1", 467));
+    let refused = send_assign("w1", 468);
+    assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+    assert!(err(&refused).contains("95% used"), "{}", err(&refused));
 }
 
 #[cfg(feature = "integration-tests")]

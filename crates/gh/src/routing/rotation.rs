@@ -4,22 +4,44 @@
 //! latest collected all-models weekly usage is at or over the limit. A missing or stale
 //! reading (older than two collection intervals) counts as over the limit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::usage::COLLECTION_INTERVAL_SECS;
-use hgl_ai_proto::{HostRecord, Role, Seat, UsageRecord, parse_stamp};
+use hgl_ai_proto::{HostRecord, Role, Runtime, Seat, UsageRecord, parse_stamp};
 
 use crate::Settings;
 
 /// A reading older than this many collection intervals counts as over the limit.
 pub const STALE_COLLECTION_INTERVALS: u64 = 2;
 
-fn latest_for_profile<'a>(records: &'a [UsageRecord], profile: &str) -> Option<&'a UsageRecord> {
-    records
+/// Profile names to the runtime/account logins reported for them, independent of the
+/// observation currently winning each account's KV record.
+pub(crate) type ProfileAccounts = BTreeMap<String, BTreeSet<(Runtime, String)>>;
+
+fn latest_for_profile<'a>(
+    records: &'a [UsageRecord],
+    profile: &str,
+    accounts: &ProfileAccounts,
+) -> Option<&'a UsageRecord> {
+    let mut keys: BTreeSet<(Runtime, String)> = BTreeSet::new();
+    if let Some(mapped) = accounts.get(profile) {
+        keys.extend(mapped.iter().cloned());
+    }
+    // Older hubs write no identity key; a record still carrying the profile is evidence.
+    for r in records
         .iter()
         .filter(|r| r.profile.as_deref() == Some(profile))
+    {
+        keys.insert((r.runtime, r.account.clone()));
+    }
+    keys.into_iter()
+        .filter_map(|(runtime, account)| {
+            records
+                .iter()
+                .find(|r| r.runtime == runtime && r.account == account)
+        })
         .max_by_key(|r| (parse_stamp(&r.collected_at), parse_stamp(&r.observed_at)))
 }
 
@@ -39,9 +61,10 @@ pub(crate) fn profile_block(
     profile: &str,
     limit: u8,
     records: &[UsageRecord],
+    accounts: &ProfileAccounts,
     now: DateTime<Utc>,
 ) -> Option<String> {
-    let Some(record) = latest_for_profile(records, profile) else {
+    let Some(record) = latest_for_profile(records, profile, accounts) else {
         return Some(missing(profile, limit));
     };
     if record.replaced_by.is_some() {
@@ -93,11 +116,12 @@ pub(crate) fn seat_block(
     live_profile: Option<&str>,
     settings: &Settings,
     records: &[UsageRecord],
+    accounts: &ProfileAccounts,
     now: DateTime<Utc>,
 ) -> Option<String> {
     let profile = seat_profile(seat, live_profile, settings)?;
     let limit = *settings.rotation_limits.get(profile)?;
-    profile_block(profile, limit, records, now)
+    profile_block(profile, limit, records, accounts, now)
         .map(|why| format!("seat {seat} is out of rotation: {why}"))
 }
 
@@ -106,6 +130,7 @@ pub(crate) fn blocked_hosts(
     settings: &Settings,
     hosts: &[HostRecord],
     records: &[UsageRecord],
+    accounts: &ProfileAccounts,
     now: DateTime<Utc>,
 ) -> BTreeMap<Seat, String> {
     let mut blocked = BTreeMap::new();
@@ -113,20 +138,27 @@ pub(crate) fn blocked_hosts(
         if seat.role != Role::Implementor {
             continue;
         }
-        if let Some(why) = seat_block(&seat.seat, seat.profile.as_deref(), settings, records, now) {
+        if let Some(why) = seat_block(
+            &seat.seat,
+            seat.profile.as_deref(),
+            settings,
+            records,
+            accounts,
+            now,
+        ) {
             blocked.entry(seat.seat.clone()).or_insert(why);
         }
     }
     blocked
 }
 
-async fn collect_records(bus: &Bus) -> Vec<UsageRecord> {
-    match bus.usage().await {
-        Ok(records) => records,
+async fn collect_readings(bus: &Bus) -> (Vec<UsageRecord>, ProfileAccounts) {
+    match tokio::try_join!(bus.usage(), bus.usage_profile_accounts()) {
+        Ok((records, accounts)) => (records, accounts),
         Err(e) => {
             // A missing reading counts as over the limit, so an unreadable hub is empty.
             tracing::warn!("reading usage for rotation limits: {e}");
-            Vec::new()
+            (Vec::new(), BTreeMap::new())
         }
     }
 }
@@ -141,8 +173,8 @@ pub(crate) async fn blocked_hosts_for(
     if settings.rotation_limits.is_empty() {
         return BTreeMap::new();
     }
-    let records = collect_records(bus).await;
-    blocked_hosts(settings, hosts, &records, now)
+    let (records, accounts) = collect_readings(bus).await;
+    blocked_hosts(settings, hosts, &records, &accounts, now)
 }
 
 /// [`seat_block`] with the hub's collected usage records, reading them only when the
@@ -170,8 +202,8 @@ pub(crate) async fn blocked_seat_for(
     let live = records.iter().find_map(|r| r.profile.as_deref());
     let profile = seat_profile(seat, live, settings)?.to_string();
     let limit = *settings.rotation_limits.get(&profile)?;
-    let records = collect_records(bus).await;
-    profile_block(&profile, limit, &records, now)
+    let (records, accounts) = collect_readings(bus).await;
+    profile_block(&profile, limit, &records, &accounts, now)
         .map(|why| format!("seat {seat} is out of rotation: {why}"))
 }
 
@@ -185,6 +217,15 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         parse_stamp(NOW).unwrap()
+    }
+
+    fn block(
+        profile: &str,
+        limit: u8,
+        records: &[UsageRecord],
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        profile_block(profile, limit, records, &ProfileAccounts::new(), now)
     }
 
     fn record(profile: Option<&str>, used: f64, observed: &str, collected: &str) -> UsageRecord {
@@ -279,23 +320,23 @@ model = "claude-opus-5-5"
     #[test]
     fn a_fresh_reading_at_or_over_the_limit_blocks_until_it_drops() {
         let records = [record(Some("claude-e-hn"), 85.0, NOW, NOW)];
-        assert!(profile_block("claude-e-hn", 85, &records, now()).is_some());
-        let over = profile_block("claude-e-hn", 85, &records, now()).unwrap();
+        assert!(block("claude-e-hn", 85, &records, now()).is_some());
+        let over = block("claude-e-hn", 85, &records, now()).unwrap();
         assert!(
             over.contains("85% used") && over.contains("limit 85%"),
             "{over}"
         );
         let records = [record(Some("claude-e-hn"), 84.9, NOW, NOW)];
-        assert_eq!(profile_block("claude-e-hn", 85, &records, now()), None);
+        assert_eq!(block("claude-e-hn", 85, &records, now()), None);
         let records = [record(Some("claude-e-hn"), 100.0, NOW, NOW)];
-        assert!(profile_block("claude-e-hn", 100, &records, now()).is_some());
+        assert!(block("claude-e-hn", 100, &records, now()).is_some());
     }
 
     #[test]
     fn only_the_all_models_week_bucket_counts() {
         let mut r = record(Some("claude-e-hn"), 50.0, NOW, NOW);
         r.buckets[1].used_pct = 100.0;
-        assert_eq!(profile_block("claude-e-hn", 85, &[r.clone()], now()), None);
+        assert_eq!(block("claude-e-hn", 85, &[r.clone()], now()), None);
         r.buckets.clear();
         r.buckets.push(
             serde_json::from_value::<UsageBucket>(
@@ -304,7 +345,7 @@ model = "claude-opus-5-5"
             .unwrap(),
         );
         assert!(
-            profile_block("claude-e-hn", 85, &[r], now())
+            block("claude-e-hn", 85, &[r], now())
                 .unwrap()
                 .contains("no collected")
         );
@@ -312,45 +353,47 @@ model = "claude-opus-5-5"
 
     #[test]
     fn the_latest_collected_reading_wins_and_reopens_rotation() {
-        let old = record(
+        let mut old = record(
             Some("claude-e-hn"),
             90.0,
             "20261214T175000Z",
             "20261214T175000Z",
         );
-        let new = record(
+        old.account = "aaaaaaaaaaaa".into();
+        let mut new = record(
             Some("claude-e-hn"),
             40.0,
             "20261214T175500Z",
             "20261214T175500Z",
         );
+        new.account = "bbbbbbbbbbbb".into();
         assert_eq!(
-            profile_block("claude-e-hn", 85, &[old.clone(), new.clone()], now()),
+            block("claude-e-hn", 85, &[old.clone(), new.clone()], now()),
             None
         );
-        assert_eq!(profile_block("claude-e-hn", 85, &[new, old], now()), None);
+        assert_eq!(block("claude-e-hn", 85, &[new, old], now()), None);
         let over = record(
             Some("claude-e-hn"),
             86.0,
             "20261214T175900Z",
             "20261214T175900Z",
         );
-        assert!(profile_block("claude-e-hn", 85, &[over], now()).is_some());
+        assert!(block("claude-e-hn", 85, &[over], now()).is_some());
     }
 
     #[test]
     fn missing_and_stale_readings_count_as_over_the_limit() {
-        assert!(profile_block("claude-e-hn", 85, &[], now()).is_some());
+        assert!(block("claude-e-hn", 85, &[], now()).is_some());
         let other = record(Some("claude-hh-ggl"), 10.0, NOW, NOW);
-        assert!(profile_block("claude-e-hn", 85, &[other], now()).is_some());
+        assert!(block("claude-e-hn", 85, &[other], now()).is_some());
         let mut replaced = record(Some("claude-e-hn"), 10.0, NOW, NOW);
         replaced.replaced_by = Some("fedcba987654".into());
-        assert!(profile_block("claude-e-hn", 85, &[replaced], now()).is_some());
+        assert!(block("claude-e-hn", 85, &[replaced], now()).is_some());
         // Two collection intervals (30 minutes) is fresh; one second older is stale.
         for (collected, allowed) in [("20261214T173000Z", true), ("20261214T172959Z", false)] {
             let r = record(Some("claude-e-hn"), 10.0, collected, collected);
             assert_eq!(
-                profile_block("claude-e-hn", 85, &[r], now()).is_none(),
+                block("claude-e-hn", 85, &[r], now()).is_none(),
                 allowed,
                 "{collected}"
             );
@@ -361,13 +404,62 @@ model = "claude-opus-5-5"
             "20261214T172959Z",
             "20261214T175900Z",
         );
-        assert!(profile_block("claude-e-hn", 85, &[observed_stale], now()).is_some());
+        assert!(block("claude-e-hn", 85, &[observed_stale], now()).is_some());
         let future = record(Some("claude-e-hn"), 10.0, NOW, "20261214T180001Z");
-        assert!(profile_block("claude-e-hn", 85, &[future], now()).is_some());
+        assert!(block("claude-e-hn", 85, &[future], now()).is_some());
         let bad = record(Some("claude-e-hn"), 10.0, NOW, NOW);
         let mut bad = bad;
         bad.collected_at = "not-a-stamp".into();
-        assert!(profile_block("claude-e-hn", 85, &[bad], now()).is_some());
+        assert!(block("claude-e-hn", 85, &[bad], now()).is_some());
+    }
+
+    #[test]
+    fn profile_identity_comes_from_its_account_not_the_winning_record() {
+        let mut accounts = ProfileAccounts::new();
+        let key = (Runtime::Claude, "0123456789ab".to_string());
+        accounts.insert("claude-e-hn".into(), BTreeSet::from([key.clone()]));
+        // A native observation overwrote the account's KV record and its profile field.
+        let native = record(None, 40.0, NOW, NOW);
+        assert_eq!(
+            profile_block(
+                "claude-e-hn",
+                85,
+                std::slice::from_ref(&native),
+                &accounts,
+                now()
+            ),
+            None
+        );
+        let over = record(None, 90.0, NOW, NOW);
+        assert!(profile_block("claude-e-hn", 85, &[over], &accounts, now()).is_some());
+        // Two profiles on one account share the account's latest reading.
+        accounts.insert("claude-hh-ggl".into(), BTreeSet::from([key]));
+        let other_wins = record(Some("claude-hh-ggl"), 50.0, NOW, NOW);
+        assert_eq!(
+            profile_block(
+                "claude-e-hn",
+                85,
+                std::slice::from_ref(&other_wins),
+                &accounts,
+                now()
+            ),
+            None
+        );
+        assert_eq!(
+            profile_block("claude-hh-ggl", 85, &[other_wins], &accounts, now()),
+            None
+        );
+        // A mapping whose account has no current record is unread.
+        let mut absent = ProfileAccounts::new();
+        absent.insert(
+            "claude-e-hn".into(),
+            BTreeSet::from([(Runtime::Claude, "ffffffffffff".to_string())]),
+        );
+        assert!(
+            profile_block("claude-e-hn", 85, &[native], &absent, now())
+                .unwrap()
+                .contains("no collected")
+        );
     }
 
     #[test]
@@ -380,15 +472,18 @@ model = "claude-opus-5-5"
             ("w3", Role::Implementor, Some("claude-hh-ggl")),
         ])];
         let over = [record(Some("claude-e-hn"), 90.0, NOW, NOW)];
-        let blocked = blocked_hosts(&s, &hosts, &over, now());
+        let blocked = blocked_hosts(&s, &hosts, &over, &ProfileAccounts::new(), now());
         assert_eq!(blocked.keys().map(Seat::as_str).collect::<Vec<_>>(), ["w2"]);
         assert!(blocked[&Seat::new("w2").unwrap()].contains("out of rotation"));
         // A seat record without a profile falls back to the configured primary profile.
         let hosts = [host(&[("w2", Role::Implementor, None)])];
-        assert!(blocked_hosts(&s, &hosts, &over, now()).contains_key(&Seat::new("w2").unwrap()));
+        assert!(
+            blocked_hosts(&s, &hosts, &over, &ProfileAccounts::new(), now())
+                .contains_key(&Seat::new("w2").unwrap())
+        );
         // A profile without a limit is never gated.
         let mut s = crate::testutil::settings();
         s.rotation_limits.clear();
-        assert!(blocked_hosts(&s, &hosts, &over, now()).is_empty());
+        assert!(blocked_hosts(&s, &hosts, &over, &ProfileAccounts::new(), now()).is_empty());
     }
 }
