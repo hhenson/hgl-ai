@@ -52,8 +52,9 @@ impl Probe {
             "/bin/sh",
             "-c",
             r#"
+            trap "" WINCH || exit 1
             exec 3<&0
-            ( /usr/bin/env -i /bin/sh -c 'trap "" TERM; echo $$; read line; exit 0' <&3 & )
+            ( /usr/bin/env -i /bin/sh -c 'trap "" TERM WINCH || exit 1; echo $$; read line; exit 0' <&3 & )
             echo ready
             exec 1>&-
             if [ "$1" = wait ]; then read line; fi
@@ -103,7 +104,14 @@ impl Probe {
     }
 
     fn verify(&self) -> io::Result<()> {
-        self.tree.verify(self.child.id(), self.worker)
+        let result = self.tree.verify(self.child.id(), self.worker);
+        #[cfg(all(test, feature = "integration-tests"))]
+        eprintln!(
+            "verify exact pair, RSS and audit-token SIGWINCH leader={} worker={} result={result:?}",
+            self.child.id(),
+            self.worker
+        );
+        result
     }
 }
 
@@ -114,8 +122,14 @@ pub fn probe(port: u16) -> io::Result<()> {
     b.verify()?;
     for mut p in [a, b] {
         drop(p.child.take_stdin());
-        if p.child.wait()?.status != 0 {
-            return Err(io::Error::other("profile probe failed"));
+        let result = p.child.wait();
+        #[cfg(all(test, feature = "integration-tests"))]
+        eprintln!("startup wait={result:?} worker={:?}", procs::get(p.worker));
+        let outcome = result?;
+        if outcome.status != 0 {
+            return Err(io::Error::other(format!(
+                "profile probe failed: {outcome:?}"
+            )));
         }
     }
     Ok(())

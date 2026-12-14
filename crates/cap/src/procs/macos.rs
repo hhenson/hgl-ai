@@ -132,25 +132,9 @@ impl StepTree {
     /// Verify the exact leader and worker of each of two concurrent
     /// builder-step profiles, including RSS and permission to signal.
     pub fn verify(&self, leader: u32, worker: u32) -> io::Result<()> {
-        let sample = verification_sample(|| self.sweep(0, None))
-            .map_err(|e| io::Error::other(format!("{e}: {}", self.diagnostics(leader, worker))))?;
-        if sample.members.len() != 2
-            || leader == worker
-            || ![leader, worker]
-                .iter()
-                .all(|id| sample.members.iter().any(|p| p.pid() == *id))
-        {
-            return Err(io::Error::other(format!(
-                "cannot distinguish and measure builder step trees ({} matches, {} bytes): {}",
-                sample.members.len(),
-                sample.rss,
-                self.diagnostics(leader, worker)
-            )));
-        }
-        for p in sample.members {
-            p.signal(0)?;
-        }
-        Ok(())
+        verification_sample(|| self.sweep(0, None))
+            .and_then(|sample| sample.verify_pair(leader, worker))
+            .map_err(|e| io::Error::other(format!("{e}: {}", self.diagnostics(leader, worker))))
     }
 
     /// Only the probe's own processes. Never print argv, environment or nonces.
@@ -169,14 +153,14 @@ impl StepTree {
             use std::fmt::Write as _;
             let listed = pids.as_ref().map(|list| list.contains(&pid));
             let proc = get(pid);
-            let signal = Process::open(pid).and_then(|p| p.signal(0));
+            let token = Process::open(pid).and_then(|p| p.start_token());
             // SAFETY: a null operation with no filter queries confinement.
             let sandbox = unsafe { sandbox_check(pid as i32, std::ptr::null(), 0) };
             let marker = allows(pid, &self.marker);
             let control = allows(pid, &self.control);
             let _ = write!(
                 report,
-                "\n{role} pid={pid} listed={listed:?} process={proc:?} signal0={signal:?} sandbox={sandbox} marker={marker:?} control={control:?}"
+                "\n{role} pid={pid} listed={listed:?} process={proc:?} token={token:?} sandbox={sandbox} marker={marker:?} control={control:?}"
             );
         }
         report
@@ -230,6 +214,31 @@ fn verification_sample(mut sweep: impl FnMut() -> io::Result<Sample>) -> io::Res
 }
 
 impl Sample {
+    pub(super) fn verify_pair(&self, leader: u32, worker: u32) -> io::Result<()> {
+        if !self.complete
+            || self.members.len() != 2
+            || leader == worker
+            || ![leader, worker]
+                .iter()
+                .all(|id| self.members.iter().any(|p| p.pid() == *id))
+        {
+            return Err(io::Error::other(format!(
+                "cannot distinguish and measure builder step trees ({} matches, {} bytes)",
+                self.members.len(),
+                self.rss
+            )));
+        }
+        // proc_signal_with_audittoken rejects signal zero (EINVAL). Both
+        // canary shells ignore WINCH before announcing readiness. Only
+        // exercise the pinned signal path after matching the exact pair.
+        for p in &self.members {
+            p.signal(libc::SIGWINCH).map_err(|e| {
+                io::Error::other(format!("profile probe SIGWINCH to PID {}: {e}", p.pid()))
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn add_rss(&mut self, rss: Option<u64>) {
         if let Some(bytes) = rss.filter(|n| *n > 0) {
             self.rss = self.rss.saturating_add(bytes);

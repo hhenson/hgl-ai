@@ -786,6 +786,29 @@ mod integration {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn profile_probe_can_signal_both_waiting_shells_without_ending_them() {
+        use std::io::Write as _;
+        let mut shells = [ready_child(), ready_child()];
+        let [leader, worker] = shells.each_ref().map(|p| p.id());
+        let sample = macos::Sample {
+            members: vec![
+                Process::open(leader).unwrap(),
+                Process::open(worker).unwrap(),
+            ],
+            rss: get(leader).unwrap().rss + get(worker).unwrap().rss,
+            complete: true,
+        };
+        assert!(sample.verify_pair(leader, leader).is_err());
+        sample.verify_pair(leader, worker).unwrap();
+        for shell in &mut shells {
+            shell.stdin.as_mut().unwrap().write_all(b"done\n").unwrap();
+            assert!(shell.wait().unwrap().success());
+        }
+        assert!(sample.verify_pair(leader, worker).is_err());
+    }
+
     /// The pid moved to another process between the lookup and the signal: that process
     /// gets nothing (macOS: a token of the pid's previous holder).
     #[cfg(target_os = "macos")]
