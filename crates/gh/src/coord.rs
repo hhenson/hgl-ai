@@ -32,6 +32,7 @@ mod conflicts;
 pub(crate) mod fleet_health;
 mod harvest;
 mod idle;
+pub(crate) mod nightly;
 mod repo_idle;
 mod tiers;
 mod unread_ready;

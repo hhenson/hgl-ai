@@ -113,6 +113,7 @@ struct Remotes {
 }
 
 struct ConfirmedPull {
+    held: bool,
     body: String,
     title: String,
     branch: String,
@@ -258,6 +259,11 @@ impl ForgejoForge<'_> {
         {
             return Err(invalid(CHANGED));
         }
+        // This runs again after staging, immediately before moving main.
+        if !pr["labels"].is_array() {
+            return Err(invalid("unreadable landing labels"));
+        }
+        let held = crate::forge::types::pull_held(&pr)?;
         let body = opt_text(&pr, "body")?;
         let title = match pr.get("title") {
             Some(Value::String(s)) => s.clone(),
@@ -269,6 +275,7 @@ impl ForgejoForge<'_> {
             .and_then(Value::as_str)
             .map(|s| s.to_ascii_lowercase());
         Ok(ConfirmedPull {
+            held,
             body,
             title,
             branch,
@@ -333,6 +340,9 @@ impl ForgejoForge<'_> {
         }
         guard.check_hold("confirming the landing target").await?;
         let confirmed = self.confirm_target_with_pull(target, main).await?;
+        if confirmed.held {
+            return refused(crate::forge::LANDING_HOLD.into());
+        }
         guard.confirm_lock("merging the gated head").await?;
         if let Some(why) = checks.check_automatic().await? {
             return refused(why);
@@ -449,6 +459,12 @@ impl ForgejoForge<'_> {
         self.admitted(repo, guard, "moving main").await?;
         {
             let confirmed = self.confirm_target_with_pull(target, main).await?;
+            if confirmed.held {
+                return Ok(Merge::Refused {
+                    why: crate::forge::LANDING_HOLD.into(),
+                    stop: None,
+                });
+            }
             if let Some(why) = self.check_closing_keywords(target, &confirmed, &commits, declared) {
                 return Ok(Merge::Refused { why, stop: None });
             }

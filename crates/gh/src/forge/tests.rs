@@ -447,6 +447,7 @@ impl StubForge {
             merge_commit: None,
             url: format!("https://forge-a.example.test/prefix-a/org-alpha/alpha/pull/{number}"),
             review_tier: None,
+            held: false,
             merged_at: None,
         }
     }
@@ -464,6 +465,7 @@ impl StubForge {
     fn snapshot(number: u64, head: &str) -> LandingPullSnapshot {
         LandingPullSnapshot {
             number,
+            held: false,
             open: true,
             draft: false,
             base: "main".into(),

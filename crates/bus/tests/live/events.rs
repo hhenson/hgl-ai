@@ -389,6 +389,7 @@ async fn provision_makes_the_responders_durables(layout: Layout) {
             hgl_ai_proto::timer::SCHEDULE_FORGE_DOCTOR,
             SCHEDULE_RELEASE_BACK,
             hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
+            hgl_ai_proto::timer::SCHEDULE_NIGHTLY,
         ]
         .contains(&responder)
         {

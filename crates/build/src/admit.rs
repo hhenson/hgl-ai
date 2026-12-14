@@ -87,7 +87,7 @@ pub struct Identity(String);
 
 impl Identity {
     /// `None`: the job is not admitted (a gate build, which BUILD-15 dedupes by its
-    /// verdict key; a train base; a `base` that names a branch and so can move).
+    /// verdict key, a fresh nightly or release suite, a train base, or a movable branch).
     pub fn of(job: &BuildJob, recipe_rev: u64, plan: &[&str], lane: &LaneFacts) -> Option<Self> {
         if job.is_release() || job.verdict.is_some() || job.full || !job.train_base.is_empty() {
             return None;
@@ -101,6 +101,10 @@ impl Identity {
         // Selection and admission must agree even when the task number is
         // only attribution for a pinned worktree review.
         let trigger = crate::selection::job_trigger(job, job.base.clone());
+        // A new period or release must exercise the suite even on an unchanged tree.
+        if job.is_full_suite() {
+            return None;
+        }
         // One lane only (hgl-ai#1662 slice 1): what makes a pass on one lane true of
         // another (architecture, SDKs, tools known only as present) is not verified, so
         // the label is part of every identity. Sharing across lanes is hgl-ai#1747.
