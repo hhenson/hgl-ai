@@ -826,7 +826,7 @@ impl GhTitle {
         };
         GhTitle {
             gh,
-            settings: Settings::from_config(cfg).map_err(|e| e.to_string()),
+            settings: Settings::for_task_reads(cfg).map_err(|e| e.to_string()),
             rt: tokio::runtime::Handle::current(),
         }
     }
@@ -1687,8 +1687,9 @@ mod tests {
     /// with its own token. An unreadable GitHub token file, which fails every GitHub-served
     /// lookup, plays no part, and no `gh` is run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_forge_served_lookup_needs_no_github_credential() {
+    async fn forge_task_reads_survive_invalid_ready_routing_and_missing_github_credentials() {
         use hgl_ai_gh::forge::{ForgeProvider, ResolvedRepo, RoleCredential};
+        use hgl_ai_roles::ReadyLookup as _;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1710,14 +1711,19 @@ mod tests {
                     log.lock()
                         .unwrap()
                         .push(head.split(' ').nth(1).unwrap_or_default().to_owned());
-                    // A pull request listing is empty; an issue is the one issue.
-                    let body = if head.contains("/pulls") {
+                    let body = if head.contains("/pulls?state=open") {
+                        r#"[{"number":8,"head":{"ref":"codex/q7-ready","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/alpha"}}}]"#
+                    } else if head.contains("/issues/8/comments") {
+                        r#"[{"id":1,"user":{"login":"bot"},"created_at":"2026-12-13T01:00:00Z","body":"[codex] (w1) Ready: alpha#8 at aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"#
+                    } else if head.contains("/pulls") {
                         "[]"
                     } else {
                         r#"{"number":7,"state":"open","title":"Forge title"}"#
                     };
                     let total = if body == "[]" {
                         "X-Total-Count: 0\r\n"
+                    } else if body.starts_with('[') {
+                        "X-Total-Count: 1\r\n"
                     } else {
                         ""
                     };
@@ -1740,7 +1746,27 @@ mod tests {
         }
         let mut cfg = Config::new("h");
         cfg.github.owner = "o".into();
-        let mut settings = Settings::from_config(&cfg).unwrap();
+        cfg.github.note_authors.push("bot".into());
+        cfg.github.repos.push("alpha".into());
+        cfg.github.review_pools.insert(
+            "alpha".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![Seat::new("r1").unwrap()],
+                ..Default::default()
+            },
+        );
+        cfg.github.coord_seat.clone_from(&cfg.github.controller);
+        assert!(
+            cfg.github
+                .review_destination("alpha", &cfg.controller().unwrap())
+                .is_err()
+        );
+        assert!(Settings::from_config(&cfg).is_err());
+        // Use the bridge constructor with the bad typed route, substituting only
+        // the loopback transport and credentials for the forge reads.
+        let mut t = GhTitle::new(&cfg);
+        t.gh = Err("token file unreadable".into());
+        let settings = t.settings.as_mut().unwrap();
         settings.resolved_repos.insert(
             settings.repo_name("alpha"),
             ResolvedRepo::new(
@@ -1760,11 +1786,6 @@ mod tests {
                 landing_token_file: None,
             },
         );
-        let t = GhTitle {
-            gh: Err("token file unreadable".into()),
-            settings: Ok(settings),
-            rt: tokio::runtime::Handle::current(),
-        };
         let t = Arc::new(t);
         let (forge_side, github_side) = (t.clone(), t);
         let got = tokio::task::spawn_blocking({
@@ -1780,17 +1801,27 @@ mod tests {
         );
         // The rest of a task's startup lookups (hgl-ai#1738): each reaches the forge's port
         // and answers, where the unreadable GitHub credential would have failed it.
-        let rest = tokio::task::spawn_blocking(move || {
+        let (rest, ready) = tokio::task::spawn_blocking(move || {
             use hgl_ai_roles::TaskPulls as _;
             (
-                forge_side.branch_merged("alpha", "codex/q7-fix"),
-                forge_side.open_branch_head("alpha", "codex/q7-fix"),
-                forge_side.task_pr("alpha", 7),
+                (
+                    forge_side.branch_merged("alpha", "codex/q7-fix"),
+                    forge_side.open_branch_head("alpha", "codex/q7-fix"),
+                    forge_side.task_pr("alpha", 7),
+                ),
+                forge_side.posted_ready("alpha", "codex/q7-ready", &"a".repeat(40), "w1"),
             )
         })
         .await
         .unwrap();
         assert_eq!(rest, (Ok(false), Ok(None), Ok(None)));
+        assert_eq!(
+            ready.unwrap(),
+            Some(PostedReady {
+                pr: 8,
+                head: "a".repeat(40)
+            })
+        );
         assert!(seen.lock().unwrap().len() > 1, "{:?}", seen.lock().unwrap());
         // A GitHub-served repository still reports its credential failure.
         let got = tokio::task::spawn_blocking(move || github_side.issue_title("beta", 7))

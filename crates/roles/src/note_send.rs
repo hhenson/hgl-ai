@@ -49,7 +49,7 @@ pub struct TurnContext {
     pub controller: Seat,
     /// Checked once for the task. A bad typed route still permits forge text to the controller.
     pub ready_destination: Option<Result<Seat, String>>,
-    /// Configured coordinator for receipts and taskless sends.
+    /// Separate coordinator inbox, including drafts explicitly addressed to it.
     pub coord: Option<Seat>,
     /// Whether the turn's seat is triage (high-priority assignments).
     pub triage: bool,
@@ -157,9 +157,13 @@ impl TurnContext {
             && let Some(destination) = &self.ready_destination
         {
             let seat = destination.as_ref().map_err(refusal)?;
-            if note.recipient == self.controller && seat != &self.controller {
-                // Both the stamped envelope and a possible forward must fit.
-                hgl_ai_bus::check_note(&note).map_err(refusal)?;
+            if note.recipient == self.controller || self.coord.as_ref() == Some(&note.recipient) {
+                // A draft may already name the coordinator. Check the controller
+                // envelope for escalation before publishing to either review inbox.
+                if seat != &self.controller {
+                    note.recipient = self.controller.clone();
+                    hgl_ai_bus::check_note(&note).map_err(refusal)?;
+                }
                 note.recipient = seat.clone();
                 hgl_ai_bus::check_note(&note).map_err(refusal)?;
             }
@@ -616,6 +620,69 @@ mod tests {
         }
     }
 
+    fn task_ready_context(g: &hgl_ai_config::Github, head: &str) -> TurnContext {
+        let controller = seat(&g.controller);
+        // A fixed task head exercises the stamped send without running Git.
+        TurnContext {
+            seat: seat("w1"),
+            task: Some(task_file(true, "branch", Some(head.to_owned()), head)),
+            set: Vec::new(),
+            checkout: PathBuf::new(),
+            git: Git::default(),
+            owner: "o".into(),
+            repo_owners: Default::default(),
+            family: "gpt".into(),
+            model: "test".into(),
+            runtime: "codex".into(),
+            controller: controller.clone(),
+            coord: g.coordinator(true).ok(),
+            ready_destination: Some(
+                g.review_destination("demo", &controller)
+                    .map_err(|e| e.to_string()),
+            ),
+            triage: false,
+            land_check: None,
+            handed_on: Default::default(),
+            ready_sent: Default::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn already_routed_ready_must_fit_the_controller_inbox() {
+        let mut g = hgl_ai_config::Github::default();
+        g.repos.push("demo".into());
+        g.review_pools.insert(
+            "demo".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![seat("r1")],
+                ..Default::default()
+            },
+        );
+        let head = "a".repeat(40);
+        let ctx = task_ready_context(&g, &head);
+        let coord = seat("coord");
+        let mut envelope = Note::new(seat("w1"), coord.clone(), Kind::Ready, "Ready: demo#7");
+        envelope.repo = Some("demo".into());
+        envelope.issue = 1;
+        envelope.head = Some(head);
+        let space = hgl_ai_bus::MAX_NOTE_BYTES - serde_json::to_vec(&envelope).unwrap().len();
+        envelope.body.insert_str(0, &" ".repeat(space));
+        hgl_ai_bus::check_note(&envelope).unwrap();
+        envelope.recipient = ctx.controller.clone();
+        assert!(hgl_ai_bus::check_note(&envelope).is_err());
+
+        let bus = FakeBus::default();
+        let draft = Draft {
+            to: coord,
+            body: envelope.body,
+            ..ready_draft()
+        };
+        let err = ctx.send(&bus, draft).await.unwrap_err();
+        assert!(err.contains("bytes encoded"), "{err}");
+        assert!(bus.sent().is_empty());
+        assert!(!ctx.handed_on.load(Ordering::Relaxed));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn task_ready_send_and_completion_share_the_checked_route() {
         let head = "a".repeat(40);
@@ -625,7 +692,6 @@ mod tests {
         };
         let mut g = hgl_ai_config::Github::default();
         g.repos.push("demo".into());
-        let controller = seat(&g.controller);
         for automatic in [false, true] {
             if automatic {
                 g.review_pools.insert(
@@ -638,36 +704,19 @@ mod tests {
             }
             for coord in ["coord", "controller", "owner", "bad seat"] {
                 g.coord_seat = coord.into();
-                for kind in [Kind::Ready, Kind::Note] {
+                let mut drafts = vec![(Kind::Ready, "controller"), (Kind::Note, "controller")];
+                if coord == "coord" {
+                    drafts.push((Kind::Ready, coord));
+                }
+                for (kind, recipient) in drafts {
                     let bus = FakeBus::default();
-                    // A fixed task head exercises the stamped send without running Git.
-                    let ctx = TurnContext {
-                        seat: seat("w1"),
-                        task: Some(task_file(true, "branch", Some(head.clone()), &head)),
-                        set: Vec::new(),
-                        checkout: PathBuf::new(),
-                        git: Git::default(),
-                        owner: "o".into(),
-                        repo_owners: Default::default(),
-                        family: "gpt".into(),
-                        model: "test".into(),
-                        runtime: "codex".into(),
-                        controller: controller.clone(),
-                        coord: g.coordinator(true).ok(),
-                        ready_destination: Some(
-                            g.review_destination("demo", &controller)
-                                .map_err(|e| e.to_string()),
-                        ),
-                        triage: false,
-                        land_check: None,
-                        handed_on: Default::default(),
-                        ready_sent: Default::default(),
-                    };
+                    let ctx = task_ready_context(&g, &head);
                     let sent = ctx
                         .send(
                             &bus,
                             Draft {
                                 kind,
+                                to: seat(recipient),
                                 body: "[codex] Ready: demo#7".into(),
                                 ..ready_draft()
                             },

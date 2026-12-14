@@ -1491,12 +1491,14 @@ read -r _reply <&3 || true'"#
         );
     };
 
-    // 2. Matching hub-acknowledged sends succeed on a routed repo (`coord_seat = coord`,
-    //    `controller = claude`): routed typed `Kind::Ready` to `coord` AND forge `Kind::Note`
-    //    opening with `Ready:` to `claude` (controller).
+    // 2. Typed Ready routes to the coordinator. Forge text to the controller
+    //    still confirms the handoff when the automatic route is invalid.
     for (to, kind) in [("claude", "ready"), ("claude", "note")] {
         let mut h = harness();
         enable_routing(&mut h.cfg);
+        if kind == "note" {
+            h.cfg.github.coord_seat = "bad seat".into();
+        }
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let script = format!(

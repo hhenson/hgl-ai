@@ -89,21 +89,21 @@ pub fn redirect(g: &Github, note: &mut Note, review_tasks: &[TaskKey]) -> Result
         routed.issue = receipt.pr;
     } else if routed.kind != Kind::Ready {
         return Ok(());
+    } else if !to_controller && !routed.recipient.is_reserved() {
+        // Inbox retries and outside-turn sends may already name the coordinator.
+        // Start with the controller envelope just as the task endpoint does.
+        routed.recipient = Seat::new(&g.controller)?;
     }
-    let seat = if to_controller {
-        g.review_destination(routed.repo.as_deref().unwrap_or_default(), &note.recipient)?
-    } else {
-        note.recipient.clone()
-    };
-    if seat == note.recipient {
-        if routed.kind == Kind::Receipt {
-            check_note(&routed)?;
-            *note = routed;
+    if routed.recipient.as_str() == g.controller {
+        let seat = g.review_destination(
+            routed.repo.as_deref().unwrap_or_default(),
+            &routed.recipient,
+        )?;
+        if seat != routed.recipient {
+            check_note(&routed)?; // The coordinator may need to forward it to the controller.
+            routed.recipient = seat;
         }
-        return Ok(());
     }
-    check_note(&routed)?; // The coordinator may need to forward it to the controller.
-    routed.recipient = seat;
     check_note(&routed)?;
     *note = routed;
     Ok(())
@@ -4313,6 +4313,12 @@ mod tests {
                 let mut text = make(Kind::Note);
                 redirect(&g, &mut text, &[]).unwrap();
                 assert_eq!(text, make(Kind::Note));
+                if coord == "coord" {
+                    let mut explicit = make(Kind::Ready);
+                    explicit.recipient = Seat::new(coord).unwrap();
+                    redirect(&g, &mut explicit, &[]).unwrap();
+                    assert_eq!(explicit.recipient, ready.recipient);
+                }
             }
         }
         let mut settings = crate::testutil::settings();
@@ -4394,6 +4400,11 @@ mod tests {
         check_note(&ready).unwrap();
         assert!(redirect(&g, &mut ready, &[]).is_err());
         assert_eq!(ready.recipient.as_str(), "controller");
+        // The original envelope fits exactly. A longer controller name would
+        // make an escalation impossible even when the coordinator was explicit.
+        std::mem::swap(&mut g.controller, &mut g.coord_seat);
+        assert!(redirect(&g, &mut ready, &[]).is_err());
+        assert_eq!(ready.recipient.as_str(), g.coord_seat);
     }
 
     #[test]
