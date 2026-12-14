@@ -1,7 +1,7 @@
 //! One pool for the native builder service on the execution host. During a handover
 //! each builder process's pool also counts the steps the lane's other processes on the
 //! host hold, through their [`Ledger`]s (hgl-ai#1530), instead of waiting for them to end.
-use super::capacity::{Capacity, CpuWindow};
+use super::capacity::{Capacity, CpuInterval, CpuWindow};
 use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
@@ -74,16 +74,12 @@ impl Running {
         self.slice.as_deref().and_then(read).unwrap_or(0)
     }
 
-    fn starting_jobs(&self, since: Option<Duration>) -> usize {
-        if self
-            .launched
-            .zip(since)
-            .is_some_and(|(launch, start)| launch <= start)
-        {
-            0
-        } else {
-            self.jobs
-        }
+    fn starting_jobs(&self, interval: Option<CpuInterval>) -> usize {
+        self.launched
+            .zip(interval)
+            .map_or(self.jobs, |(launch, interval)| {
+                interval.unmeasured(self.jobs, launch)
+            })
     }
 }
 
@@ -149,16 +145,16 @@ impl Host {
         let sample = move || {
             #[cfg(target_os = "macos")]
             if profiles {
-                let (cores, since) = super::mac_cpu::free(cores, monotonic())?;
+                let (cores, cpu_interval) = super::mac_cpu::free(cores, monotonic())?;
                 return Ok(Capacity {
-                    since,
+                    cpu_interval,
                     bytes: total,
                     cores,
                 });
             }
             if let Some(share) = session {
                 return Ok(Capacity {
-                    since: None,
+                    cpu_interval: None,
                     bytes: total,
                     cores: share,
                 });
@@ -168,7 +164,7 @@ impl Host {
                 window.update(cores, monotonic(), &std::fs::read_to_string("/proc/stat")?)?;
             let mut free =
                 Capacity::linux(idle, reserve, &std::fs::read_to_string("/proc/meminfo")?)?;
-            free.since = window.since;
+            free.cpu_interval = window.interval;
             Ok(free)
         };
         sample()?;
@@ -200,7 +196,7 @@ impl Host {
             total,
             move || {
                 Ok(Capacity {
-                    since: None,
+                    cpu_interval: None,
                     bytes: total,
                     cores,
                 })
@@ -284,7 +280,7 @@ impl Host {
                 r.bytes,
                 first,
                 r.rss(self.rss),
-                r.starting_jobs(free.since),
+                r.starting_jobs(free.cpu_interval),
             );
         }
         #[cfg(target_os = "macos")]
@@ -1130,7 +1126,7 @@ mod tests {
                 32 << 30,
                 || {
                     Ok(Capacity {
-                        since: None,
+                        cpu_interval: None,
                         bytes: 32 << 30,
                         cores: 32,
                     })
@@ -1170,7 +1166,7 @@ mod tests {
             100,
             || {
                 Ok(Capacity {
-                    since: None,
+                    cpu_interval: None,
                     bytes: 50,
                     cores: 16,
                 })
@@ -1227,7 +1223,7 @@ mod tests {
                 80 << 30,
                 || {
                     Ok(Capacity {
-                        since: None,
+                        cpu_interval: None,
                         bytes: 80 << 30,
                         cores: 12,
                     })
@@ -1382,7 +1378,7 @@ mod tests {
                 || {
                     RSS.store(20, Ordering::SeqCst);
                     Ok(Capacity {
-                        since: None,
+                        cpu_interval: None,
                         bytes: 32,
                         cores: 32,
                     })
@@ -1483,12 +1479,44 @@ mod tests {
     }
 
     #[test]
+    fn staggered_legacy_steps_keep_the_sdk_job_budget() {
+        let mut window = CpuWindow::default();
+        let mut read = |ms, stat| {
+            let cores = window.update(128, Duration::from_millis(ms), stat).unwrap();
+            Capacity {
+                bytes: 128 << 30,
+                cores,
+                cpu_interval: window.interval,
+            }
+        };
+        let measured = Arc::new(Mutex::new(read(0, "cpu 0 0 0 0")));
+        let reading = measured.clone();
+        let host = Host::with_ledger(128 << 30, move || Ok(*reading.lock().unwrap()), true, None);
+        let first = host.build().client(|| {});
+        let next = host.build().client(|| {});
+        let legacy = step("");
+        let held = first.admit(0, "demo", &legacy, 1).unwrap().unwrap();
+        assert_eq!(held.jobs, 128);
+        held.registration()
+            .record_start(None, Duration::from_millis(100));
+
+        let sdk_jobs = || {
+            let permit = next.admit(0, "demo", &legacy, 1).unwrap().unwrap();
+            let mut env = vec![("CMAKE_BUILD_PARALLEL_LEVEL".into(), "16".into())];
+            super::super::capacity::bound_jobs(permit.jobs, &mut env)
+        };
+        assert_eq!(sdk_jobs(), 2); // No ticks yet, keep the whole starting grant.
+        *measured.lock().unwrap() = read(5000, "cpu 28 0 0 100");
+        assert_eq!(sdk_jobs(), 16);
+    }
+
+    #[test]
     fn only_unmeasured_launches_reduce_sampled_idle_cores() {
         let dir = tempfile::tempdir().unwrap();
         let measured = Arc::new(Mutex::new(Capacity {
             bytes: 64 << 30,
             cores: 32,
-            since: None,
+            cpu_interval: None,
         }));
         let pool = || {
             let reading = measured.clone();
@@ -1513,10 +1541,25 @@ mod tests {
         check(&b);
         held.registration()
             .record_start(None, Duration::from_secs(1));
+        // Half the 16-job launch is visible in the average. Both pools
+        // should subtract the remaining eight from the 24 idle cores.
+        *measured.lock().unwrap() = Capacity {
+            bytes: 64 << 30,
+            cores: 24,
+            cpu_interval: Some(CpuInterval {
+                start: Duration::ZERO,
+                end: Duration::from_secs(2),
+            }),
+        };
+        check(&a);
+        check(&b);
         *measured.lock().unwrap() = Capacity {
             bytes: 64 << 30,
             cores: 16,
-            since: Some(Duration::from_secs(2)),
+            cpu_interval: Some(CpuInterval {
+                start: Duration::from_secs(2),
+                end: Duration::from_secs(4),
+            }),
         };
         check(&a);
         check(&b);
@@ -1539,7 +1582,7 @@ mod tests {
     #[test]
     fn waiting_steps_sample_again_at_dispatch() {
         let available = Arc::new(Mutex::new(Capacity {
-            since: None,
+            cpu_interval: None,
             bytes: 5,
             cores: 2,
         }));
@@ -1552,13 +1595,13 @@ mod tests {
         assert_eq!(
             small.free,
             Capacity {
-                since: None,
+                cpu_interval: None,
                 bytes: 5,
                 cores: 2
             }
         );
         *available.lock().unwrap() = Capacity {
-            since: None,
+            cpu_interval: None,
             bytes: 89,
             cores: 42,
         };
@@ -1566,7 +1609,7 @@ mod tests {
         assert_eq!(
             admitted.free,
             Capacity {
-                since: None,
+                cpu_interval: None,
                 bytes: 88,
                 cores: 42
             }
@@ -1629,7 +1672,7 @@ mod tests {
                 100,
                 || {
                     Ok(Capacity {
-                        since: None,
+                        cpu_interval: None,
                         bytes: 100,
                         cores: 8,
                     })
@@ -1683,7 +1726,7 @@ mod tests {
             100,
             || {
                 Ok(Capacity {
-                    since: None,
+                    cpu_interval: None,
                     bytes: 100,
                     cores: 8,
                 })

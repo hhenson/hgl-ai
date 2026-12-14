@@ -3,11 +3,35 @@ use crate::recipe::Step;
 use std::io;
 use std::time::Duration;
 
+/// Both endpoints belong to the tick delta, even when several dispatches
+/// reuse it. Time since the last reading is not part of the observation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CpuInterval {
+    pub start: Duration,
+    pub end: Duration,
+}
+
+impl CpuInterval {
+    /// Idle cores are an interval average. Subtract the grant only for
+    /// the fraction before launch, rounding the reservation up (#2147).
+    pub fn unmeasured(self, jobs: usize, launch: Duration) -> usize {
+        if launch >= self.end {
+            return jobs;
+        }
+        if launch <= self.start {
+            return 0;
+        }
+        let missing = (launch - self.start).as_nanos();
+        let span = (self.end - self.start).as_nanos();
+        (jobs as u128 * missing).div_ceil(span) as usize
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CpuWindow {
     sample: Option<(Duration, u64, u64)>,
     idle: Option<usize>,
-    pub since: Option<Duration>,
+    pub interval: Option<CpuInterval>,
 }
 
 impl CpuWindow {
@@ -35,7 +59,10 @@ impl CpuWindow {
                 let fraction = u128::from(idle.saturating_sub(prev_idle)) * cores as u128
                     / u128::from(total - before);
                 self.idle = Some((fraction as usize).min(cores));
-                self.since = Some(since);
+                self.interval = Some(CpuInterval {
+                    start: since,
+                    end: now,
+                });
             }
         }
         self.sample = Some((now, total, idle));
@@ -47,8 +74,7 @@ impl CpuWindow {
 pub(super) struct Capacity {
     pub bytes: u64,
     pub cores: usize,
-    /// Only jobs launched before the start of this window are fully reflected in idle.
-    pub since: Option<Duration>,
+    pub cpu_interval: Option<CpuInterval>,
 }
 
 impl Capacity {
@@ -63,7 +89,7 @@ impl Capacity {
         Ok(Self {
             bytes: available.saturating_sub(reserve),
             cores,
-            since: None,
+            cpu_interval: None,
         })
     }
 
@@ -91,12 +117,9 @@ impl Capacity {
     }
 }
 
-pub(super) fn bound_jobs(max: usize, env: &mut Vec<(String, String)>) {
-    for name in [
-        "CARGO_BUILD_JOBS",
-        "CMAKE_BUILD_PARALLEL_LEVEL",
-        "RUST_TEST_THREADS",
-    ] {
+/// Return the CMake limit exported to native build scripts.
+pub(super) fn bound_jobs(max: usize, env: &mut Vec<(String, String)>) -> usize {
+    let mut bound = |name: &str| {
         let jobs = env
             .iter()
             .rev()
@@ -107,7 +130,11 @@ pub(super) fn bound_jobs(max: usize, env: &mut Vec<(String, String)>) {
             .min(max);
         env.retain(|(k, _)| k != name);
         env.push((name.into(), jobs.to_string()));
-    }
+        jobs
+    };
+    bound("CARGO_BUILD_JOBS");
+    bound("RUST_TEST_THREADS");
+    bound("CMAKE_BUILD_PARALLEL_LEVEL")
 }
 
 /// Remote executors keep their defaults. Only the CMake invocations which
@@ -141,8 +168,28 @@ mod tests {
         assert_eq!(read(&mut cpu, 0, "cpu  20 0 0 80"), 128);
         assert_eq!(read(&mut cpu, 1, "cpu  120 0 0 80"), 128);
         assert_eq!(read(&mut cpu, 3, "cpu  170 0 0 130 0 0 0 0 200"), 32);
-        assert_eq!(cpu.since, Some(Duration::ZERO));
+        let interval = CpuInterval {
+            start: Duration::ZERO,
+            end: Duration::from_secs(3),
+        };
+        assert_eq!(cpu.interval, Some(interval));
         assert_eq!(read(&mut cpu, 4, "cpu  170 0 0 230"), 32);
+        assert_eq!(cpu.interval, Some(interval));
+    }
+
+    #[test]
+    fn charge_only_the_unmeasured_fraction_of_a_grant() {
+        let interval = CpuInterval {
+            start: Duration::from_secs(10),
+            end: Duration::from_secs(14),
+        };
+        let charge = |sec| interval.unmeasured(10, Duration::from_secs(sec));
+        assert_eq!(charge(9), 0);
+        assert_eq!(charge(10), 0);
+        assert_eq!(charge(11), 3);
+        assert_eq!(charge(12), 5);
+        assert_eq!(charge(14), 10);
+        assert_eq!(charge(15), 10);
     }
 
     #[test]

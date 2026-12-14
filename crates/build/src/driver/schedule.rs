@@ -174,7 +174,9 @@ impl<'a> Schedule<'a> {
         let (mut spec, mut st) = slot.prepared.take().expect("prepared step");
         if let Some(permit) = &permit {
             st.admission_wait_ms = slot.waiting.map(|start| start.elapsed().as_millis() as u64);
-            super::capacity::bound_jobs(permit.jobs, &mut spec.env);
+            let cmake = super::capacity::bound_jobs(permit.jobs, &mut spec.env);
+            st.jobs = Some(permit.jobs);
+            st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
             spec.slice = Some(permit.registration());
         }

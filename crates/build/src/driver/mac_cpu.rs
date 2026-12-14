@@ -1,5 +1,6 @@
 //! CPU capacity for a native macOS pool. Darwin's four host tick counts
 //! are cumulative across all processors and wrap independently.
+use super::capacity::CpuInterval;
 use std::io;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -36,11 +37,11 @@ fn idle(cores: usize, before: [u32; 4], after: [u32; 4]) -> Option<usize> {
 
 /// Take the first reading at pool startup. Dispatches in one burst share
 /// a reading, so tiny deltas never replace a useful idle fraction.
-pub(super) fn free(cores: usize, now: Duration) -> io::Result<(usize, Option<Duration>)> {
+pub(super) fn free(cores: usize, now: Duration) -> io::Result<(usize, Option<CpuInterval>)> {
     struct Reading {
         at: Duration,
         ticks: [u32; 4],
-        capacity: (usize, Option<Duration>),
+        capacity: (usize, Option<CpuInterval>),
     }
     static LAST: Mutex<Option<Reading>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
@@ -52,7 +53,13 @@ pub(super) fn free(cores: usize, now: Duration) -> io::Result<(usize, Option<Dur
     let current = ticks()?;
     let capacity = last
         .as_ref()
-        .and_then(|prev| idle(cores, prev.ticks, current).map(|n| (n, Some(prev.at))))
+        .and_then(|prev| {
+            let interval = CpuInterval {
+                start: prev.at,
+                end: now,
+            };
+            idle(cores, prev.ticks, current).map(|n| (n, Some(interval)))
+        })
         .unwrap_or((cores, None));
     *last = Some(Reading {
         at: now,

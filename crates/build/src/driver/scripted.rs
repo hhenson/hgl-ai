@@ -1362,7 +1362,39 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
     summary.steps.retain(|s| s.trigger_skip.is_none());
     assert_eq!(statuses(&summary), [StepStatus::Pass; 12]);
     assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
+    assert!(summary.steps.iter().all(|s| s.cmake_jobs.is_none()));
+    assert_eq!(
+        summary
+            .steps
+            .iter()
+            .find(|s| s.name == "sdk-sanitize")
+            .unwrap()
+            .jobs,
+        Some(20)
+    );
     assert!(crate::summary::render(&summary).contains(" admission "));
+}
+
+#[test]
+fn pooled_summary_distinguishes_cargo_freshness_from_the_native_budget() {
+    let host = super::admission::Host::new(64 << 30, 32, true);
+    let mut build = Build::new(&[("sdk", &[])]);
+    build.opts.admission = Some(host.build());
+    build.recipe.steps[0].parser = crate::recipe::ParserKind::Cargo;
+    build
+        .recipe
+        .env
+        .insert("CMAKE_BUILD_PARALLEL_LEVEL".into(), "16".into());
+    let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, r#"{"reason":"compiler-artifact","fresh":true}"#).unwrap();
+        pass()
+    });
+    let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    let step = &summary.steps[0];
+    assert_eq!((step.jobs, step.cmake_jobs), (Some(32), Some(16)));
+    let text = crate::summary::render(&summary);
+    assert!(text.contains(" jobs 32 cmake 16"), "{text}");
+    assert!(text.contains(" Cargo cache hit"), "{text}");
 }
 
 #[test]

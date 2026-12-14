@@ -369,8 +369,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - **BUILD-4 — One command.** `hgl-ai build run REPO [--steps …] [--platform P]` runs the
   recipe in the current task's worktree, each step under its cap, the full log kept in the
   task directory. It prints a **summary** and writes it as JSON:
-  - per step: status, wall time, CPU time, peak memory, cache hit or miss, and why it
-    was skipped;
+  - step status, wall time, CPU time, peak memory and skip reason. For pooled
+    steps, `jobs` gives the dispatch grant and `cmake_jobs` a smaller explicit
+    CMake limit when present. `cache` reports Cargo artifact freshness only.
+    A hit can still require native compilation inside tests.
   - counts of passed, failed and skipped steps;
   - the first errors, deduplicated, each with file, line, code and message (at most 20);
   - failing tests with their assertion or panic message (at most 20), and counts of passed,
@@ -693,14 +695,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     empty sweep before it removes the record.
     Cargo, CMake and test jobs share idle cores from Darwin host CPU tick
     deltas across ready groups that fit in memory, bounded by the job
-    estimate and step budget. CPU grants stay charged until the sampled
-    window covers their launch.
+    estimate and step budget.
     Step CPU time comes from wait4 on its leader and includes the children
     the leader waited for.
     Local CLI, container and SSH builds also run sequentially.
     At dispatch Linux shares idle cores measured from host CPU counters
-    over at least two seconds among ready groups. Only grants still starting
-    or launched after the measurement window began reduce the idle count.
+    over at least two seconds among ready groups. On both platforms an
+    unobserved launch reserves its full grant. For a launch during the
+    sample, deduct only the fraction of the grant preceding launch, rounded
+    up. The idle count already reflects CPU use from launch to sample end.
     Each group gets at least two jobs when memory allows. A job estimate
     limits `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
     `RUST_TEST_THREADS` to what fits in free memory and the step limit.
