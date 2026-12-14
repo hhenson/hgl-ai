@@ -737,6 +737,8 @@ mod landing_times;
 mod lock;
 #[path = "tests/live/merge_ready.rs"]
 mod merge_ready;
+#[path = "tests/live/operator.rs"]
+mod operator;
 #[path = "tests/live/pins.rs"]
 mod pins;
 #[path = "tests/live/pipeline.rs"]

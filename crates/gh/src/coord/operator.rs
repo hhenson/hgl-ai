@@ -53,12 +53,6 @@ enum Seen {
     Unknown,
 }
 
-type AskKey = (String, u64, String);
-
-fn key(repo: &str, pr: u64, head: &str) -> AskKey {
-    (repo.to_owned(), pr, head.to_ascii_lowercase())
-}
-
 impl OperatorInbox {
     fn observe(
         notes: queue::Refreshed,
@@ -67,11 +61,7 @@ impl OperatorInbox {
         seen: impl Fn(&LandAsk) -> Seen,
         previous: Option<&Self>,
     ) -> Self {
-        let queue::Refreshed {
-            stream,
-            first,
-            asks,
-        } = notes;
+        let queue::Refreshed { stream, asks, .. } = notes;
         let previous = previous.filter(|p| p.stream == stream);
         let last_ack_at = last_ack_at.or_else(|| {
             previous
@@ -79,14 +69,9 @@ impl OperatorInbox {
                 .and_then(|p| p.last_ack_at)
         });
         let prior = previous.into_iter().flat_map(|p| &p.open);
-        let alerted: BTreeSet<_> = prior.clone().filter(|a| a.alerted).map(|a| a.seq).collect();
-        // An alerted ask that retention removed survives as a same-head duplicate.
-        let expired: BTreeSet<_> = prior
-            .filter(|a| a.alerted && a.seq < first)
-            .map(|a| key(&a.repo, a.pr, &a.head))
-            .collect();
+        let alerted: BTreeSet<_> = prior.filter(|a| a.alerted).map(|a| a.seq).collect();
         let known: BTreeSet<_> = asks.iter().map(|a| a.seq).collect();
-        let resolved: BTreeSet<u64> = previous
+        let mut resolved: BTreeSet<u64> = previous
             .into_iter()
             .flat_map(|p| &p.resolved)
             .copied()
@@ -95,7 +80,10 @@ impl OperatorInbox {
         let open = asks
             .into_iter()
             .filter(|ask| match seen(ask) {
-                Seen::Current => true,
+                Seen::Current => {
+                    resolved.remove(&ask.seq);
+                    true
+                }
                 Seen::Moved => false,
                 Seen::Unknown => !resolved.contains(&ask.seq),
             })
@@ -104,8 +92,7 @@ impl OperatorInbox {
                     asked_at: parse_stamp(&ask.asked_at)?,
                     seq: ask.seq,
                     acknowledged: ask.seq <= ack_floor,
-                    alerted: alerted.contains(&ask.seq)
-                        || expired.contains(&key(&ask.repo, ask.pr, &ask.head)),
+                    alerted: alerted.contains(&ask.seq),
                     repo: ask.repo,
                     pr: ask.pr,
                     head: ask.head,
@@ -128,7 +115,7 @@ impl OperatorInbox {
         })
     }
 
-    fn recover(&mut self, sender: &Seat, payload: &[u8], first: u64) {
+    fn recover(&mut self, sender: &Seat, payload: &[u8]) {
         let Ok(report) = serde_json::from_slice::<OperatorAlert>(payload) else {
             return;
         };
@@ -139,18 +126,12 @@ impl OperatorInbox {
         {
             return;
         }
-        let expired = match (&id.repo, id.pr, &id.head) {
-            (Some(repo), Some(pr), Some(head)) if id.seq < first => Some(key(repo, pr, head)),
-            _ => None,
-        };
-        for ask in &mut self.open {
-            if ask.seq == id.seq
-                || expired
-                    .as_ref()
-                    .is_some_and(|k| *k == key(&ask.repo, ask.pr, &ask.head))
-            {
-                ask.alerted = true;
-            }
+        self.mark_alerted(id.seq);
+    }
+
+    fn mark_alerted(&mut self, seq: u64) {
+        if let Some(ask) = self.open.iter_mut().find(|ask| ask.seq == seq) {
+            ask.alerted = true;
         }
     }
 
@@ -186,51 +167,43 @@ impl OperatorInbox {
         Ok(bus.state_replace(KEY, &value, revision).await?)
     }
 
-    /// Withdrawals, landings and a newer ask can arrive during the owner-history
-    /// replay, and the PR can close or move: refresh both before paging.
-    async fn confirm<F: Forge>(
+    /// Apply every control that arrived during replay or an exact read.
+    /// New asks wait for their own observation and status replay.
+    async fn refresh(
         &mut self,
         bus: &Bus,
         settings: &Settings,
         history: &mut queue::History,
-        forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec<LandAsk>>> {
         let notes = history.refresh(bus, settings).await?;
-        if notes.stream != self.stream {
-            return Ok(false);
+        if notes.stream != self.stream || !notes.caught_up {
+            return Ok(None);
         }
-        let due: BTreeSet<u64> = self.due().map(|a| a.seq).collect();
-        let still: Vec<LandAsk> = notes
-            .asks
-            .into_iter()
-            .filter(|a| due.contains(&a.seq))
-            .collect();
-        let live: BTreeSet<u64> = still.iter().map(|a| a.seq).collect();
-        let current: BTreeSet<u64> = queue::reconcile(bus, still, forge_for)
-            .await?
-            .into_iter()
-            .map(|a| a.seq)
-            .collect();
-        self.settle(&due, &live, &current);
-        Ok(true)
+        let live: BTreeSet<_> = notes.asks.iter().map(|a| a.seq).collect();
+        self.open.retain(|a| live.contains(&a.seq));
+        self.resolved.retain(|seq| live.contains(seq));
+        let (floor, at) = bus.inbox_ack(&Seat::new("operator")?).await?;
+        if floor > self.ack_floor {
+            self.ack_floor = floor;
+            self.last_ack_at = at;
+            for ask in &mut self.open {
+                ask.acknowledged = ask.seq <= floor;
+            }
+        }
+        Ok(Some(notes.asks))
     }
 
-    /// Keep a due ask only if the refreshed notes still hold it (`live`) and an
-    /// exact read found its PR open at the asked head (`current`).
-    fn settle(&mut self, due: &BTreeSet<u64>, live: &BTreeSet<u64>, current: &BTreeSet<u64>) {
-        self.resolved
-            .extend(live.iter().filter(|seq| !current.contains(seq)));
-        self.open
-            .retain(|a| !due.contains(&a.seq) || current.contains(&a.seq));
+    fn resolve(&mut self, seq: u64) {
+        self.resolved.insert(seq);
+        self.open.retain(|a| a.seq != seq);
     }
 
     async fn notify<F: Forge>(
         &mut self,
         bus: &Bus,
         settings: &Settings,
-        first: u64,
         history: &mut queue::History,
-        forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
+        mut forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
         revision: u64,
     ) -> Result<()> {
         let sender = &settings.coord_seat;
@@ -249,72 +222,87 @@ impl OperatorInbox {
             since,
             DateTime::<Utc>::MAX_UTC,
             |m| {
-                self.recover(sender, &m.payload, first);
+                self.recover(sender, &m.payload);
             },
         )
         .await?;
-        // Recovery can span a long outage. Recheck progress before paging the owner.
-        let (floor, at) = bus.inbox_ack(&Seat::new("operator")?).await?;
-        if floor > self.ack_floor {
-            self.ack_floor = floor;
-            self.last_ack_at = at;
-            for ask in &mut self.open {
-                ask.acknowledged = ask.seq <= floor;
-            }
-        }
-        if self.due().next().is_some() && !self.confirm(bus, settings, history, forge_for).await? {
-            // The notes stream was replaced: the next round starts afresh.
+        let Some(asks) = self.refresh(bus, settings, history).await? else {
             return Ok(());
-        }
-        let mut sent = BTreeSet::new();
-        for ask in self.due() {
+        };
+        let mut failed = None;
+        for candidate in asks {
+            let seq = candidate.seq;
+            if !self.due().any(|a| a.seq == seq) {
+                continue;
+            }
+            match queue::confirm(bus, &candidate, &mut forge_for).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.resolve(seq);
+                    continue;
+                }
+                Err(error) => {
+                    failed = Some(super::first_error(failed, error));
+                    continue;
+                }
+            }
+            // No other forge call between this progress check and publication.
+            match self.refresh(bus, settings, history).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return failed.map_or(Ok(()), Err),
+                Err(e) => return Err(super::first_error(failed, e)),
+            }
+            let Some(ask) = self.due().find(|a| a.seq == seq) else {
+                continue;
+            };
             let mut report = self.report(sender, ask);
             report.status.review_checkpoint = checkpoint.clone();
             let payload = serde_json::to_vec(&report).expect("operator alert encodes");
-            let id = format!("operator-silent/{}/{}", self.stream, ask.seq);
+            let id = format!("operator-silent/{}/{seq}", self.stream);
             after = bus
                 .publish_event_after_with_id(&subject, &payload, after, Some(&id))
-                .await?
+                .await
+                .map_err(|e| super::first_error(failed.take(), e.into()))?
                 .seq;
-            sent.insert(ask.seq);
+            self.mark_alerted(seq);
         }
-        for ask in &mut self.open {
-            ask.alerted |= sent.contains(&ask.seq);
-        }
-        self.save(bus, revision).await?;
-        Ok(())
+        self.save(bus, revision)
+            .await
+            .map_err(|e| super::first_error(failed.take(), e))?;
+        failed.map_or(Ok(()), Err)
     }
 }
 
 /// `prs` is the round's open PR scan; `None` during a hold or after a failed
 /// read. Inbox progress is recorded either way. Only a scanned round pages,
 /// and only after an exact read of the PR.
-pub(super) async fn check<F: Forge>(
+pub(crate) async fn check<F: Forge>(
     bus: &Bus,
     settings: &Settings,
     prs: Option<&[PrInfo]>,
     history: &mut queue::History,
+    now: impl FnOnce() -> DateTime<Utc>,
     forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
 ) -> Result<()> {
-    let (entry, revision) = bus.state_last(KEY).await?;
+    let (entry, revision) = bus.state_last_bytes(KEY).await?;
     // An unreadable snapshot must not stop every later scan. Replay of the
     // status subject recovers alerts already raised.
     let previous = entry.and_then(|e| {
-        serde_json::from_str::<OperatorInbox>(&e.value)
+        serde_json::from_slice::<OperatorInbox>(&e)
             .inspect_err(|e| tracing::warn!("ignoring an invalid {KEY} snapshot: {e}"))
             .ok()
     });
     let notes = history.refresh(bus, settings).await?;
-    let first = notes.first;
     let ack = bus.inbox_ack(&Seat::new("operator")?).await?;
     let prior: BTreeSet<u64> = previous
         .iter()
+        .filter(|p| p.stream == notes.stream)
         .flat_map(|p| &p.open)
         .map(|a| a.seq)
         .collect();
     let mut snapshot = OperatorInbox::observe(
         notes,
-        Utc::now(),
+        now(),
         ack,
         |a| match prs {
             Some(infos) => match infos
@@ -336,7 +324,7 @@ pub(super) async fn check<F: Forge>(
         return Ok(());
     }
     snapshot
-        .notify(bus, settings, first, history, forge_for, revision)
+        .notify(bus, settings, history, forge_for, revision)
         .await
 }
 
@@ -375,12 +363,11 @@ mod tests {
                 Seen::Moved
             }
         };
-        observe_at(notes, 1, seconds, floor, prior, scan)
+        observe_at(notes, seconds, floor, prior, scan)
     }
 
     fn observe_at(
         notes: Vec<StreamNote>,
-        first: u64,
         seconds: i64,
         floor: u64,
         prior: Option<&OperatorInbox>,
@@ -395,8 +382,8 @@ mod tests {
         OperatorInbox::observe(
             queue::Refreshed {
                 stream: "stream1".into(),
-                first,
                 asks,
+                caught_up: true,
             },
             start + TimeDelta::seconds(seconds),
             (floor, (floor > 0).then_some(start + TimeDelta::minutes(1))),
@@ -412,61 +399,20 @@ mod tests {
     #[test]
     fn an_ask_omitted_from_a_partial_scan_stays_until_an_exact_read_resolves_it() {
         let unknown = |_: &LandAsk| Seen::Unknown;
-        let omitted = observe_at(vec![ask(10)], 1, 1201, 0, None, unknown);
+        let omitted = observe_at(vec![ask(10)], 1201, 0, None, unknown);
         assert_eq!(omitted.due().map(|a| a.seq).collect::<Vec<_>>(), [10]);
         // The exact read found the PR closed: a later partial scan keeps it closed.
         let mut closed = restored(&omitted);
         let ten = BTreeSet::from([10]);
-        closed.settle(&ten, &ten, &BTreeSet::new());
+        closed.resolve(10);
         assert_eq!(closed.due().count(), 0);
-        let after = observe_at(vec![ask(10)], 1, 1800, 0, Some(&restored(&closed)), unknown);
+        let after = observe_at(vec![ask(10)], 1800, 0, Some(&restored(&closed)), unknown);
         assert!(after.open.is_empty());
         assert_eq!(after.resolved, ten);
-        // A withdrawal read during replay drops the ask without marking it resolved.
-        let mut withdrawn = restored(&omitted);
-        withdrawn.settle(&ten, &BTreeSet::new(), &BTreeSet::new());
-        assert!(withdrawn.open.is_empty() && withdrawn.resolved.is_empty());
-        // Still open at the head: it pages.
-        let mut open = restored(&omitted);
-        open.settle(&ten, &ten, &ten);
-        assert_eq!(open.due().count(), 1);
-    }
-
-    #[test]
-    fn a_retained_duplicate_keeps_the_expired_asks_alert_across_a_restart() {
-        let coord = Seat::new("coord").unwrap();
-        let unknown = |_: &LandAsk| Seen::Unknown;
-        let mut alerted = sample(vec![ask(10)], 1201, 0, None);
-        let report = alerted.report(&coord, alerted.due().next().unwrap());
-        let payload = serde_json::to_vec(&report).unwrap();
-        alerted.open[0].alerted = true;
-        // Retention removed seq 10; the same-head duplicate 15 is now the first ask.
-        let after = observe_at(
-            vec![ask(15)],
-            12,
-            1800,
-            0,
-            Some(&restored(&alerted)),
-            unknown,
-        );
-        assert_eq!(after.due().count(), 0);
-        // Published before the save: replay matches by PR and head.
-        let unsaved = sample(vec![ask(10)], 1201, 0, None);
-        let mut replay = observe_at(
-            vec![ask(15)],
-            12,
-            1800,
-            0,
-            Some(&restored(&unsaved)),
-            unknown,
-        );
-        assert_eq!(replay.due().count(), 1);
-        replay.recover(&coord, &payload, 12);
-        assert_eq!(replay.due().count(), 0);
-        // While the original is retained, a re-ask is a new ask.
-        let mut renewed = observe_at(vec![ask(15)], 1, 1800, 0, None, unknown);
-        renewed.recover(&coord, &payload, 1);
-        assert_eq!(renewed.due().count(), 1);
+        let reopened = sample(vec![ask(10)], 1801, 0, Some(&after));
+        assert!(reopened.resolved.is_empty());
+        let partial = observe_at(vec![ask(10)], 1802, 0, Some(&restored(&reopened)), unknown);
+        assert_eq!(partial.due().next().unwrap().seq, 10);
     }
 
     #[test]
@@ -477,7 +423,6 @@ mod tests {
         other.note.issue = 8;
         let held = observe_at(
             vec![ask(10), other],
-            1,
             1201,
             10,
             Some(&restored(&scanned)),
@@ -544,9 +489,9 @@ mod tests {
             sample(vec![ask(10)], 90_000, 0, Some(&previous))
         };
         let mut replay = restart(&before);
-        replay.recover(&Seat::new("worker").unwrap(), &payload, 1);
+        replay.recover(&Seat::new("worker").unwrap(), &payload);
         assert_eq!(replay.due().count(), 1);
-        replay.recover(&coord, &payload, 1);
+        replay.recover(&coord, &payload);
         assert_eq!(replay.due().count(), 0);
         assert_eq!(restart(&replay).due().count(), 0);
         let next = sample(vec![ask(11)], 90_000, 0, Some(&replay));
