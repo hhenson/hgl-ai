@@ -305,16 +305,7 @@ fn local_origin_path(url: &str, cwd: &str) -> Option<String> {
     }
     let url = url.trim();
     if let Some(rest) = url.strip_prefix("file://") {
-        let path = if rest.starts_with('/') {
-            rest
-        } else if let Some(path) = rest.strip_prefix("localhost")
-            && path.starts_with('/')
-        {
-            path
-        } else {
-            return None;
-        };
-        return Some(path.to_owned());
+        return rest.starts_with('/').then(|| rest.to_owned());
     }
     if url.starts_with('/') || std::path::Path::new(url).is_absolute() {
         return Some(url.to_owned());
