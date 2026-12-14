@@ -1187,7 +1187,13 @@ fn audited_linux_recipe_fits_two_builds_of_four_independent_steps() {
     let host = Host::new(128 << 30, 32, true);
     let recipe = Recipe::parse(include_str!("../../../../recipes/hgl-ai.toml")).unwrap();
     let names = ["test", "clippy", "web", "fmt"];
-    let steps = &recipe.steps[..names.len()];
+    // Check the four steps selected below, even when other parallel steps precede fmt.
+    let steps: Vec<_> = recipe
+        .steps
+        .iter()
+        .take_while(|s| s.parallel_safe)
+        .filter(|s| names.contains(&s.name.as_str()))
+        .collect();
     assert!(steps.iter().map(|s| s.name.as_str()).eq(names));
     assert_eq!(
         steps.iter().map(|s| s.memcap_bytes()).sum::<u64>(),
