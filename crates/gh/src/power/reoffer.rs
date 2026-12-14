@@ -167,14 +167,13 @@ pub(crate) async fn commit(
 ) -> Result<bool> {
     let job = &q.job;
     let old = &source.lane;
-    let previous = request::movement(bus, &job.id).await.map_err(build_err)?;
     if !movable(source, q)
         || dest.label == old.label
         || dest.platform != old.platform
         || !dest.ready()
-        || previous
-            .as_ref()
-            .is_some_and(|m| !m.owns_delivery(job, &old.label, q.seq))
+        || !request::owns_delivery(bus, job, &old.label, q.seq)
+            .await
+            .map_err(build_err)?
     {
         return Ok(false);
     }
@@ -184,7 +183,11 @@ pub(crate) async fn commit(
     else {
         return Ok(false);
     };
-    if q.run.recipe_rev.is_some_and(|rev| rev != recipe.revision)
+    let projected = Box::pin(store::rerun::needs_projection(bus, job, old.platform))
+        .await
+        .map_err(build_err)?;
+    if projected && !dest.projected_bases
+        || q.run.recipe_rev.is_some_and(|rev| rev != recipe.revision)
         || !request::eligible(&recipe.recipe, job, dest)
     {
         return Ok(false);
@@ -239,6 +242,7 @@ pub(crate) async fn commit(
         b.label == dest.label
             && b.inbox == dest.inbox
             && b.platform == old.platform
+            && (!projected || b.projected_bases)
             && b.ready()
             && request::eligible(&recipe.recipe, job, b)
     });
@@ -256,7 +260,6 @@ pub(crate) async fn commit(
                 summary,
                 completion: None,
                 handoff: Some(BuildMove {
-                    original: previous.as_ref().map_or(Some(q.seq), |m| m.original),
                     through: q.seq,
                     job: job.clone(),
                     from: Some(old.label.clone()),

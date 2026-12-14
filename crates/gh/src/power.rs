@@ -320,7 +320,6 @@ pub(crate) async fn prepare_handoff(
     {
         return Ok(None);
     }
-    let original_seq = previous.as_ref().map_or(Some(active.seq), |m| m.original);
     let replay = previous.filter(|m| m.through == active.seq);
     if let Some(m) = &replay
         && m.from.is_some()
@@ -392,9 +391,10 @@ pub(crate) async fn prepare_handoff(
         return Ok(None);
     }
     let mut builders = bus.builders().await?;
-    builders.retain(|b| {
-        b.label != old.label && b.reachable && (job.train_base.is_empty() || b.projected_bases)
-    });
+    let projected = Box::pin(store::rerun::needs_projection(bus, job, old.platform))
+        .await
+        .map_err(build_err)?;
+    builders.retain(|b| b.label != old.label && b.reachable && (!projected || b.projected_bases));
     let selected = match &replay {
         Some(m) => m.to.as_ref().map(|dest| {
             // The persisted destination can be offline at restart.
@@ -416,7 +416,6 @@ pub(crate) async fn prepare_handoff(
         }
     };
     let movement = request::BuildMove {
-        original: original_seq,
         through: active.seq,
         job: job.clone(),
         from: Some(old.label.clone()),

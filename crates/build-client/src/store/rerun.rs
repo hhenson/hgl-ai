@@ -17,18 +17,68 @@ fn candidate(job: &BuildJob) -> bool {
             .is_some_and(|b| hgl_ai_proto::check_head(b).is_ok())
 }
 
-/// Handoffs change the delivery, never the age of the frozen request.
-/// A legacy movement without the original sequence cannot prove order.
-async fn original(bus: &Bus, id: &str, delivery: u64) -> Result<Option<u64>, StoreError> {
-    Ok(match bus.build_movement(id).await? {
-        None => Some(delivery),
-        Some(m) => m
-            .original
-            .filter(|n| *n > 0 && *n <= m.through && m.through < delivery),
-    })
+/// Only the broker's retained build envelopes establish request order. The
+/// movement journal and run row are writable by seats and only fence ownership.
+async fn original(bus: &Bus, job: &BuildJob, mut seq: u64) -> Result<Option<u64>, StoreError> {
+    let reoffer = format!("reoffer-{}-", job.id);
+    while seq > 0 {
+        let Some((note, msg)) = bus.note_with_id_at(seq).await? else {
+            return Ok(None);
+        };
+        if note.kind != Kind::Build
+            || !hgl_ai_proto::build::is_builder_inbox(&note.recipient)
+            || job.check(&note).is_err()
+            || serde_json::from_str::<BuildJob>(&note.body).ok().as_ref() != Some(job)
+        {
+            return Ok(None);
+        }
+        if msg == note.msg_id()
+            || msg == format!("auto-build-{}", job.id)
+            || msg == format!("train-build-{}", job.id)
+        {
+            return Ok(Some(seq));
+        }
+        let Some(previous) = msg
+            .strip_prefix(&reoffer)
+            .or_else(|| msg.strip_prefix("sleep-build-"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|n| *n < seq)
+        else {
+            return Ok(None);
+        };
+        seq = previous;
+    }
+    Ok(None)
 }
 
-/// Retain both cited rows until PR cleanup deletes the protected index.
+/// The builder binds the order to both deliveries in the protected verdict
+/// index. It survives expiry of the notes and cannot transfer to another run.
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Evidence {
+    pub id: String,
+    pub delivery: u64,
+    first: u64,
+    gate_delivery: u64,
+    gate_first: u64,
+}
+
+impl Evidence {
+    pub fn matches(&self, fail: &VerdictValue) -> bool {
+        Some(self.gate_delivery) == fail.delivery
+            && self.gate_first > 0
+            && self.gate_first <= self.gate_delivery
+            && self.first > self.gate_first
+            && self.first <= self.delivery
+    }
+}
+
+pub fn evidence(text: &str) -> Vec<Evidence> {
+    // Legacy ID-only hints cannot prove even an unmoved request.
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+/// Keep verified candidates until PR cleanup deletes the protected index.
+/// Land can recover historical failures from the verdict after normal trim.
 pub(super) async fn retained(bus: &Bus, run: &Summary, bytes: &[u8]) -> Result<bool, StoreError> {
     #[derive(serde::Deserialize)]
     struct Links {
@@ -37,23 +87,18 @@ pub(super) async fn retained(bus: &Bus, run: &Summary, bytes: &[u8]) -> Result<b
     let Some(pr) = run.issue else {
         return Ok(false);
     };
-    if !run.builder_job
+    if run.status != BuildStatus::Pass
+        || !run.builder_job
         || check_build_id(&run.id).is_err()
         || hgl_ai_proto::build::check_repo(&run.repo).is_err()
     {
         return Ok(false);
     }
-    if run.status == BuildStatus::Fail {
-        return Ok(bus
-            .verdict_get(&key(&run.repo, pr, &run.id))
-            .await?
-            .is_some());
-    }
     if let Ok(Links { retries: Some(ids) }) = serde_json::from_slice(bytes) {
         for id in ids {
             if check_build_id(&id).is_ok()
                 && let Some(e) = bus.verdict_get(&key(&run.repo, pr, &id)).await?
-                && e.value.split_whitespace().any(|s| s == run.id)
+                && evidence(&e.value).iter().any(|s| s.id == run.id)
             {
                 return Ok(true);
             }
@@ -62,21 +107,25 @@ pub(super) async fn retained(bus: &Bus, run: &Summary, bytes: &[u8]) -> Result<b
     Ok(false)
 }
 
-pub async fn later(
+async fn prove(
     bus: &Bus,
     job: &BuildJob,
     delivery: u64,
-    fail: &VerdictValue,
-) -> Result<bool, StoreError> {
-    let (Some(id), Some(seq)) = (&fail.id, fail.delivery) else {
-        return Ok(false);
+    gate: &BuildCompletion,
+) -> Result<Option<Evidence>, StoreError> {
+    let Some(gate_first) = original(bus, &gate.job, gate.delivery).await? else {
+        return Ok(None);
     };
-    let Some(first) = original(bus, id, seq).await? else {
-        return Ok(false);
+    let Some(first) = original(bus, job, delivery).await? else {
+        return Ok(None);
     };
-    Ok(original(bus, &job.id, delivery)
-        .await?
-        .is_some_and(|n| n > first))
+    Ok((first > gate_first).then(|| Evidence {
+        id: job.id.clone(),
+        delivery,
+        first,
+        gate_delivery: gate.delivery,
+        gate_first,
+    }))
 }
 
 /// Read the builder's original plan and projection, never the mutable run row.
@@ -112,6 +161,12 @@ pub async fn gate_completion(
         .then_some(c))
 }
 
+pub struct Failure {
+    verdict: VerdictValue,
+    completion: BuildCompletion,
+    order: Option<Evidence>,
+}
+
 /// Both mac aliases can have a failure. A submission preview has no sequence yet.
 pub async fn failures(
     bus: &Bus,
@@ -119,7 +174,7 @@ pub async fn failures(
     platform: Platform,
     recipe: u64,
     seq: Option<u64>,
-) -> Result<Vec<VerdictValue>, StoreError> {
+) -> Result<Vec<Failure>, StoreError> {
     let mut found = Vec::new();
     if !candidate(job) {
         return Ok(found);
@@ -135,53 +190,73 @@ pub async fn failures(
             && v.id
                 .as_ref()
                 .is_some_and(|id| id != &job.id && check_build_id(id).is_ok())
-            && v.delivery.is_some()
+            && let Some(completion) = gate_completion(bus, job, platform, &v).await?
         {
-            if let Some(seq) = seq
-                && !later(bus, job, seq, &v).await?
-            {
-                continue;
-            }
-            found.push(v);
+            let order = if let Some(seq) = seq {
+                let Some(proof) = prove(bus, job, seq, &completion).await? else {
+                    continue;
+                };
+                Some(proof)
+            } else {
+                None
+            };
+            found.push(Failure {
+                verdict: v,
+                completion,
+                order,
+            });
         }
     }
     Ok(found)
 }
 
-pub async fn projection(
+pub fn projection(failed: &[Failure]) -> &[String] {
+    failed
+        .iter()
+        .map(|f| f.completion.job.train_base.as_slice())
+        .find(|parts| !parts.is_empty())
+        .unwrap_or_default()
+}
+
+/// Recheck the same capability at CLI placement, re-offer and sleep recovery.
+pub async fn needs_projection(
     bus: &Bus,
     job: &BuildJob,
     platform: Platform,
-    failed: &[VerdictValue],
-) -> Result<Vec<String>, StoreError> {
-    for fail in failed {
-        if let Some(c) = gate_completion(bus, job, platform, fail).await?
-            && !c.job.train_base.is_empty()
-        {
-            return Ok(c.job.train_base);
-        }
+) -> Result<bool, StoreError> {
+    if !candidate(job) {
+        return Ok(!job.train_base.is_empty());
     }
-    Ok(Vec::new())
+    let recipe = match job.recipe_rev {
+        Some(rev) => rev,
+        None => match recipe_get(bus, &job.repo, None).await? {
+            Some(stored) => stored.revision,
+            None => return Ok(false),
+        },
+    };
+    let failed = failures(bus, job, platform, recipe, None).await?;
+    Ok(!projection(&failed).is_empty())
 }
 
-/// The ID is only a hint. Readers verify the winning builder completion.
+/// Readers verify the winning builder completion in addition to this index.
 pub fn key(repo: &str, pr: u64, failed: &str) -> String {
     format!("{}rerun.{failed}", verdict_prefix(repo, pr))
 }
 
 /// Append before the run CAS. A stalled publisher cannot hide an older winner.
-async fn append(bus: &Bus, key: &str, id: &str) -> Result<(), StoreError> {
+async fn append(bus: &Bus, key: &str, proof: &Evidence) -> Result<(), StoreError> {
     for _ in 0..16 {
         let entry = bus.verdict_get(key).await?;
-        let (mut ids, rev) = entry.map(|e| (e.value, e.revision)).unwrap_or_default();
-        if ids.split_whitespace().any(|s| s == id) {
+        let (mut list, rev) = entry
+            .map(|e| (evidence(&e.value), e.revision))
+            .unwrap_or_default();
+        if list.contains(proof) {
             return Ok(());
         }
-        if !ids.is_empty() {
-            ids.push(' ');
-        }
-        ids.push_str(id);
-        match bus.verdict_update(key, &ids, rev).await {
+        list.push(proof.clone());
+        let value = serde_json::to_string(&list)
+            .map_err(|_| StoreError::Other("encoding rerun index".into()))?;
+        match bus.verdict_update(key, &value, rev).await {
             Ok(_) => return Ok(()),
             Err(BusError::Conflict { .. }) => continue,
             Err(e) => return Err(e.into()),
@@ -205,12 +280,17 @@ pub(super) async fn index(
         return Ok(indexed);
     };
     for fail in failures(bus, job, run.platform, recipe, Some(seq)).await? {
-        let original = gate_completion(bus, job, run.platform, &fail).await?;
-        if let Some(id) = &fail.id
+        if let (Some(id), Some(proof)) = (&fail.verdict.id, &fail.order)
             && let Some(stored) = recipe_get(bus, &job.repo, Some(recipe)).await?
-            && covers(&stored.recipe, job, run, &fail, original.as_ref())
+            && covers(
+                &stored.recipe,
+                job,
+                run,
+                &fail.verdict,
+                Some(&fail.completion),
+            )
         {
-            append(bus, &key(&job.repo, job.issue, id), &job.id).await?;
+            append(bus, &key(&job.repo, job.issue, id), proof).await?;
             indexed.push(id.clone());
         }
     }

@@ -113,9 +113,10 @@ async fn replacements(
     else {
         return Ok(confirmed);
     };
-    for candidate in hint.value.split_whitespace().rev() {
-        if check_build_id(candidate).is_ok()
-            && candidate != id
+    for candidate in store::rerun::evidence(&hint.value).iter().rev() {
+        if check_build_id(&candidate.id).is_ok()
+            && candidate.id != *id
+            && candidate.matches(fail)
             && let Some(pass) = Box::pin(verify(bus, w, fail, id, candidate)).await?
         {
             confirmed.push(pass);
@@ -132,16 +133,16 @@ async fn verify(
     w: &Want<'_>,
     fail: &VerdictValue,
     id: &str,
-    candidate: &str,
+    candidate: &store::rerun::Evidence,
 ) -> Result<Option<Replacement>> {
-    let Some(entry) = bus.build_get(&run_key(candidate)).await? else {
+    let Some(entry) = bus.build_get(&run_key(&candidate.id)).await? else {
         return Ok(None);
     };
     let Ok(record) = serde_json::from_slice::<RunRecord>(&entry.value) else {
         return Ok(None);
     };
     let run = &record.summary;
-    if run.id != candidate
+    if run.id != candidate.id
         || run.repo != w.repo
         || run.issue != Some(w.pr)
         || verdict_platform(w.name) != Some(run.platform)
@@ -154,11 +155,7 @@ async fn verify(
     let Ok(job) = Box::pin(completion_confirms(bus, &record, entry.revision)).await? else {
         return Ok(None);
     };
-    if job.issue != w.pr
-        || !store::rerun::later(bus, &job, proof.delivery, fail)
-            .await
-            .map_err(store_err)?
-    {
+    if job.issue != w.pr || proof.delivery != candidate.delivery {
         return Ok(None);
     }
     let original = store::rerun::gate_completion(bus, &job, run.platform, fail)
@@ -197,6 +194,7 @@ pub(crate) async fn failures(
     pr: u64,
     head: &str,
     main: &str,
+    tree: &str,
     names: &[String],
 ) -> Result<Failures> {
     let mut found = BTreeMap::new();
@@ -223,6 +221,12 @@ pub(crate) async fn failures(
         if !value.as_ref().is_some_and(VerdictValue::judged)
             && let Some(platform) = verdict_platform(name)
         {
+            // Land has already computed this merge tree. Apply the gate's
+            // same-tree reuse rule before consulting another PR's dispatch.
+            let candidates = Box::pin(tree_verdicts(bus, &source, false)).await?;
+            if reuse(&candidates, tree).is_some() {
+                continue;
+            }
             (dispatch, _) = dispatch_for(bus, &source, &source.pair(platform)).await?;
             let origin = dispatch_origin(&source, dispatch.as_ref())?;
             if origin.pr != pr || origin.name != name {

@@ -278,7 +278,6 @@ async fn a_handoff_during_publication_retires_the_old_delivery() {
     pause.wait().await;
     let marker = r.lane.logs.join(&job.id).join("publishing");
     let movement = BuildMove {
-        original: None,
         through: u64::from_be_bytes(std::fs::read(&marker).unwrap().try_into().unwrap()),
         job: job.clone(),
         from: Some("lab1".into()),
@@ -650,7 +649,6 @@ async fn restart_after_failed_save(pending: bool) {
         .unwrap();
     // A later handoff back to the same lane still fences this delivery.
     let moved = hgl_ai_build::request::BuildMove {
-        original: None,
         through: other.seq,
         job: adjacent.clone(),
         from: Some("lab2".into()),
@@ -827,7 +825,6 @@ async fn drain_retires_a_displaced_backup_before_acknowledging_redelivery() {
     let key = format!("completion.pending.{}", former.seq);
     assert!(r.bus.build_get(&key).await.unwrap().is_some());
     let movement = BuildMove {
-        original: None,
         through: former.seq,
         job: job.clone(),
         from: Some("lab1".into()),

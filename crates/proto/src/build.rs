@@ -1049,9 +1049,6 @@ pub fn is_build_address(seat: &Seat) -> bool {
 /// the same frozen job and a newer sequence, or `to == None` fences a terminal expiry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildMove {
-    /// First request sequence, preserved across every handoff. Unknown for legacy moves.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original: Option<u64>,
     pub through: u64,
     pub job: BuildJob,
     pub to: Option<String>,

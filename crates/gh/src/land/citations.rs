@@ -318,7 +318,7 @@ async fn verify_inner(
     let Prediction::Clean(tree) = history::merge_tree(dir.path(), &main, head).await? else {
         return Err(invalid(format!("{repo}#{pr} conflicts with main {main}")));
     };
-    let keys = if ids.iter().any(|id| id.len() == 6) {
+    let mut keys = if ids.iter().any(|id| id.len() == 6) {
         bus.build_keys("run.").await?
     } else {
         Vec::new()
@@ -331,8 +331,22 @@ async fn verify_inner(
     let failed = if builds_none || names.is_empty() || ids.is_empty() {
         Failures::new()
     } else {
-        Box::pin(failures(bus, repo, pr, head, &main, &names)).await?
+        Box::pin(failures(bus, repo, pr, head, &main, &tree, &names)).await?
     };
+    // A protected replacement also proves its historical failed ID after
+    // ordinary retention has trimmed the row. Still require its pass below.
+    let prior: BTreeSet<_> = failed
+        .values()
+        .flatten()
+        .filter(|r| r.pass.tree.as_ref() == Some(&tree))
+        .map(|r| r.failed.as_str())
+        .collect();
+    for id in &prior {
+        let key = run_key(id);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
     let mut history = Vec::new();
     let mut superseded = BTreeSet::new();
     for raw_id in ids {
@@ -344,7 +358,11 @@ async fn verify_inner(
             }
         };
         let Some(entry) = bus.build_get(&run_key(&id)).await? else {
-            errors.push(format!("unknown build {id}"));
+            if prior.contains(id.as_str()) {
+                history.push((id.clone(), format!("{id} historical failure")));
+            } else {
+                errors.push(format!("unknown build {id}"));
+            }
             continue;
         };
         let record: RunRecord = serde_json::from_slice(&entry.value)

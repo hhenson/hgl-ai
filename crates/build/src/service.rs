@@ -1835,14 +1835,19 @@ async fn execute_job(
         }
     }
     let platform = lane.exec.platform();
-    let retry = Box::pin(async {
-        let failed = store::rerun::failures(bus, job, platform, stored.revision, Some(seq)).await?;
-        let parts = store::rerun::projection(bus, job, platform, &failed).await?;
-        Ok((!failed.is_empty(), parts))
-    })
+    let retry = Box::pin(store::rerun::failures(
+        bus,
+        job,
+        platform,
+        stored.revision,
+        Some(seq),
+    ))
     .await;
     let (gate_rerun, projection) = match retry {
-        Ok(pair) => pair,
+        Ok(failed) => (
+            !failed.is_empty(),
+            store::rerun::projection(&failed).to_vec(),
+        ),
         Err(e) => {
             tracing::warn!("checking for a failed gate for {}: {e}", job.id);
             return if retryable_read(&e) {

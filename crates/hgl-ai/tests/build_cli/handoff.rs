@@ -66,7 +66,6 @@ async fn deliver(bus: &Bus, job: &BuildJob, lane: &BuilderRecord) -> u64 {
 
 async fn handoff(bus: &Bus, job: &BuildJob, through: u64, from: &str, to: Option<&str>) {
     let moved = request::BuildMove {
-        original: None,
         job: job.clone(),
         through,
         from: Some(from.into()),

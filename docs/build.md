@@ -902,9 +902,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     pass without publishing rerun evidence. Use the failed job's PR and exact
     base SHA. For a projected base the builder reconstructs the recorded train
     and verifies its SHA. A retry runs every PR-applicable step's whole suite.
-    A later request can supersede the failure
-    only with a verified passing completion for the same head, base, tree, recipe
-    revision and platform. Explicit step lists, narrowed tests and cached answers
+    A later request can supersede the failure only with a verified passing
+    completion for the same head, base, tree, recipe revision and platform.
+    Both original request notes and any handoffs must still be retained when
+    the builder indexes the pass. The proof then survives note expiry.
+    Explicit step lists, narrowed tests and cached answers
     cannot count. The original verdict stays in its key. Cite the passing ID on
     `Builds:`. The gate and Land report both IDs.
   - A recipe update needs new verdicts: the gate reads the current revision's key, so a

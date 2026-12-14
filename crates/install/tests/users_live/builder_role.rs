@@ -1151,7 +1151,6 @@ async fn b2c2_recovery_resolution_log_split_and_restricted_intake_on_both_layout
         let job2 = b2c2_job(id2, "demo", Some("w2"));
         let sum2 = b2c2_summary(&job2, "lab1", BuildStatus::NotRun);
         let fence2 = BuildMove {
-            original: None,
             through: build_seq1,
             job: job2.clone(),
             to: None,

@@ -285,7 +285,6 @@ async fn bridge_resolves_deduplicates_and_terminates_protected_build_deliveries(
     let job4 = sample_job(id4, "w1");
     let sum4 = sample_summary(&job4, "lab1", BuildStatus::NotRun);
     h.bus.set_build_move(BuildMove {
-        original: None,
         through: 3,
         job: job4.clone(),
         to: None,

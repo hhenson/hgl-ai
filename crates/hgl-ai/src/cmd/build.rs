@@ -1604,11 +1604,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     // recovers them from the gate completion and verifies the projected SHA.
     let mut projected = HashSet::new();
     for p in builders.iter().map(|b| b.platform).collect::<HashSet<_>>() {
-        let failed = store::rerun::failures(&bus, &job, p, stored.revision, None).await?;
-        if !store::rerun::projection(&bus, &job, p, &failed)
-            .await?
-            .is_empty()
-        {
+        if store::rerun::needs_projection(&bus, &job, p).await? {
             projected.insert(p);
         }
     }
