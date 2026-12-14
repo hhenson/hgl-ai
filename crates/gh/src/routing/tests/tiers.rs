@@ -152,7 +152,7 @@ async fn staged_pool_replays_reviewer_choices() {
             &[
                 ("docs/readme.md", &[][..], Family::Claude, [0, 0], "r1"),
                 ("docs/readme.md", &[][..], Family::Claude, [1, 0], "r2"),
-                ("docs/readme.md", &[][..], Family::Gpt, [0, 0], "r2"),
+                ("docs/readme.md", &[][..], Family::Kimi, [0, 0], "r2"),
                 (
                     "docs/readme.md",
                     &[][..],
@@ -165,7 +165,7 @@ async fn staged_pool_replays_reviewer_choices() {
                 (
                     "docs/readme.md",
                     &["tier-3"][..],
-                    Family::Gpt,
+                    Family::Kimi,
                     [0, 0],
                     "no eligible reviewer",
                 ),
@@ -367,7 +367,7 @@ async fn only_an_omitted_tier_can_use_the_fallback() {
         (None, Family::Claude, Some("r2")),
         (Some(seats(&[])), Family::Claude, None),
         (Some(seats(&["offline"])), Family::Claude, None),
-        (Some(seats(&["r1"])), Family::Gpt, None),
+        (Some(seats(&["r1"])), Family::Kimi, None),
     ] {
         let fx = Fixture::new(&["alpha"]);
         let (mut s, mut infos) = (settings(&fx), Vec::new());

@@ -145,11 +145,13 @@ impl Report {
 /// A typed review receipt, as the gate reads it (PROTO-19), with its stream sequence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
     pub seq: u64,
     pub reviewer: String,
     pub family: Family,
     pub head: String,
     pub clean: bool,
+    pub model: String,
     pub waiver_reason: Option<String>,
     pub review_base: Option<String>,
 }
@@ -187,19 +189,27 @@ pub struct Evidence {
 
 /// The seats the live hosts serve: each seat's role and family records.
 #[derive(Debug, Clone, Default)]
-pub struct Seats(BTreeMap<String, Vec<(Role, Family)>>);
+pub struct Seats {
+    records: BTreeMap<String, Vec<(Role, Family)>>,
+    models: BTreeMap<String, Vec<String>>,
+}
 
 impl Seats {
     pub fn from_hosts(hosts: &[HostRecord]) -> Seats {
         let mut seats = Seats::default();
         for record in hosts.iter().flat_map(|h| &h.seats) {
             seats.insert(record.seat.as_str(), record.role, record.family);
+            seats
+                .models
+                .entry(record.seat.to_string())
+                .or_default()
+                .push(record.model.clone());
         }
         seats
     }
 
     pub fn insert(&mut self, seat: &str, role: Role, family: Family) {
-        self.0
+        self.records
             .entry(seat.to_owned())
             .or_default()
             .push((role, family));
@@ -207,13 +217,26 @@ impl Seats {
 
     /// As the gate's seat identity check: `None` when no live host serves the seat.
     fn matches(&self, seat: &str, role: Role, family: Family) -> Option<bool> {
-        let records = self.0.get(seat).filter(|r| !r.is_empty())?;
+        let records = self.records.get(seat).filter(|r| !r.is_empty())?;
         Some(records.iter().all(|r| *r == (role, family)))
+    }
+
+    /// A live seat contradicting a claimed Sol/Astra clean cannot supply
+    /// that stage. Preserve findings and the absent-seat rule.
+    pub(crate) fn accepts_review(&self, r: &hgl_ai_proto::ReviewReceipt) -> bool {
+        r.kind == ReceiptKind::Review
+            && self.matches(r.reviewer.as_str(), Role::Reviewer, r.family) != Some(false)
+            && (r.verdict == Verdict::Findings
+                || policy::Model::parse(r.family, &r.model).is_none()
+                || self
+                    .models
+                    .get(r.reviewer.as_str())
+                    .is_none_or(|models| models.iter().all(|m| m == &r.model)))
     }
 
     /// The seat's family when every record of it is an architect of one family.
     fn architect(&self, seat: &str) -> Option<Family> {
-        let records = self.0.get(seat)?;
+        let records = self.records.get(seat)?;
         let (_, family) = *records.first()?;
         records
             .iter()
@@ -299,14 +322,13 @@ pub fn evidence(
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
             match r.kind {
-                ReceiptKind::Review
-                    if seats.matches(r.reviewer.as_str(), Role::Reviewer, r.family)
-                        != Some(false) =>
-                {
+                ReceiptKind::Review if seats.accepts_review(&r) => {
                     entry.reviews.push(Review {
+                        at: crate::table::parse_time(&note.created_at),
                         waiver_reason: crate::gate::waiver::reason(&r).map(str::to_owned),
                         seq: crate::state::review_sequence(seq, msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
+                        model: r.model,
                         family: r.family,
                         head,
                         clean: r.verdict == Verdict::Clean,
@@ -490,6 +512,7 @@ pub struct Facts {
     pub comparison: Read<Vec<ChangedPath>>,
     pub merges: Read<Merge>,
     pub authors: Read<Vec<Family>>,
+    pub simple: bool,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -636,8 +659,9 @@ fn review_evidence<'a>(
     evidence: &'a Evidence,
     excluded: &BTreeSet<Family>,
     bases: &BTreeSet<String>,
+    rule: policy::Rule,
 ) -> policy::Reviews<'a> {
-    let mut reviews = policy::Reviews::default();
+    let mut reviews = policy::Reviews::new(rule);
     for (index, r) in evidence.reviews.iter().enumerate() {
         let eligible = policy::independent(r.family, excluded)
             && r.review_base
@@ -648,19 +672,27 @@ fn review_evidence<'a>(
         } else {
             Verdict::Findings
         };
-        reviews.record(&r.head, r.seq, index, verdict, eligible);
+        reviews.record(
+            &r.head,
+            r.seq,
+            index,
+            verdict,
+            eligible,
+            policy::Model::parse(r.family, &r.model),
+        );
     }
     reviews
 }
 
-/// The latest independent clean receipt whose delta base has landed.
+/// The required clean receipt whose delta base has landed.
 pub(crate) fn clean_at<'a>(
     evidence: &'a Evidence,
     head: &str,
     excluded: &BTreeSet<Family>,
     bases_on_main: &BTreeSet<String>,
+    rule: policy::Rule,
 ) -> Option<&'a Review> {
-    let reviews = review_evidence(evidence, excluded, bases_on_main);
+    let reviews = review_evidence(evidence, excluded, bases_on_main, rule);
     Some(&evidence.reviews[reviews.at(head).clean()?])
 }
 
@@ -675,7 +707,12 @@ fn snapshot<'a>(
         pr: f.pr,
         head,
         main: f.main.as_deref().ok(),
-        reviews: review_evidence(&f.evidence, excluded, &f.bases_on_main),
+        reviews: review_evidence(
+            &f.evidence,
+            excluded,
+            &f.bases_on_main,
+            policy::Rule::for_authors(f.authors.as_deref().unwrap_or_default(), f.simple),
+        ),
         required: &rules.verdicts,
         states: match &f.verdicts {
             Ok(Verdicts::States(states)) => Some(states),
@@ -775,7 +812,9 @@ fn receipt_line<'a>(
         .iter()
         .filter(|r| r.head == head && r.clean)
         .collect();
-    let record = if at_head.iter().any(|r| excluded.contains(&r.family)) {
+    let record = if let Some(missing) = snapshot.at_head().missing() {
+        missing.to_owned()
+    } else if at_head.iter().any(|r| excluded.contains(&r.family)) {
         format!(
             "the clean receipts at the head are from the excluded families {} only; another family must review",
             names(excluded.iter().copied())
@@ -1289,7 +1328,7 @@ fn decision(f: &Facts, shared: &Shared, needs_receipt: bool) -> (Vec<Line>, Opti
         Vec::new()
     };
     let signed = signers.last().copied();
-    let mut excluded: BTreeSet<_> = f.authors.iter().flatten().copied().collect();
+    let mut excluded = policy::exclusions(f.authors.as_deref().unwrap_or_default());
     excluded.extend(signers.iter().map(|s| s.family));
     let snapshot = snapshot(f, &head, &shared.hosted, &excluded);
     let (mut receipt, clean) = if needs_receipt {
@@ -1634,12 +1673,29 @@ impl<F: Forge> Gather<'_, F> {
             evidence.objections.iter().any(|o| o.head == *head)
                 && evidence.reviews.iter().any(|r| r.head == *head && r.clean)
         });
+        let mut simple = false;
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
             Ok(p) => {
                 match crate::authors::authors_or_branch_tasks(self.bus, repo, pr, &p.branch).await {
-                    Ok(families) => Ok(families),
+                    Ok(bound) => {
+                        if policy::gpt(&bound.families)
+                            && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
+                        {
+                            simple = Box::pin(policy::simple(
+                                self.forge,
+                                self.s,
+                                repo,
+                                pr,
+                                &bound.tasks,
+                                Some(main),
+                                head,
+                            ))
+                            .await?;
+                        }
+                        Ok(bound.families)
+                    }
                     Err(e) if exempt => Err(reason(&e)),
                     Err(Error::Invalid(e)) => Err(e),
                     Err(e) => return Err(e),
@@ -1672,7 +1728,7 @@ impl<F: Forge> Gather<'_, F> {
             .ok()
             .and_then(|m| m.as_ref())
             .map(|m| m.parent.as_str());
-        let mut excluded: BTreeSet<_> = authors.iter().flatten().copied().collect();
+        let mut excluded = policy::exclusions(authors.as_deref().unwrap_or_default());
         if signoff::needed(
             self.rules.owner_bar,
             &self.rules.signoff_paths,
@@ -1690,7 +1746,12 @@ impl<F: Forge> Gather<'_, F> {
                 .map(|s| s.family),
             );
         }
-        let reviews = review_evidence(&evidence, &excluded, &bases_on_main);
+        let reviews = review_evidence(
+            &evidence,
+            &excluded,
+            &bases_on_main,
+            policy::Rule::for_authors(authors.as_deref().unwrap_or_default(), simple),
+        );
         let candidate = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
                 if scope.include_carry()
@@ -1794,6 +1855,7 @@ impl<F: Forge> Gather<'_, F> {
             comparison,
             merges,
             authors,
+            simple,
             evidence,
             carry,
             review_chain,

@@ -98,7 +98,7 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
         branch: Some(BRANCH.into()),
         created_at: utc_now_stamp(),
         size_bytes: 0,
-        families: vec![Family::Gpt],
+        families: vec![Family::Kimi],
         class: None,
         class_seq: None,
         seq: Some(1),

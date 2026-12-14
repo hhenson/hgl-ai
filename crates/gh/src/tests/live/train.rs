@@ -4911,10 +4911,10 @@ async fn non_front_docs_merge_carries_before_car_ahead_lands() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     register_pr_author(&b, "hgl-ai").await;
-    crate::authors::record(&b, "hgl-ai", 980, [980], [Family::Gpt])
+    crate::authors::record(&b, "hgl-ai", 980, [980], [Family::Kimi])
         .await
         .unwrap();
-    crate::authors::record(&b, "hgl-ai", 7, [980], [Family::Gpt])
+    crate::authors::record(&b, "hgl-ai", 7, [980], [Family::Kimi])
         .await
         .unwrap();
     let source = tempfile::tempdir().unwrap();
@@ -6644,7 +6644,7 @@ async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
     bus.tree_put(&parent_tree).await.unwrap();
     // The coordinator binds each Ready PR to its author's task before admission.
     for (pr, task) in [(7, 980), (8, 8)] {
-        crate::authors::record(&bus, repo, pr, [task], [hgl_ai_proto::Family::Gpt])
+        crate::authors::record(&bus, repo, pr, [task], [hgl_ai_proto::Family::Kimi])
             .await
             .unwrap();
     }
@@ -7494,7 +7494,7 @@ async fn stacked_car_failing_reset_records_classified_error_alerts_and_recovers_
         branch: Some("codex/q2-car2".into()),
         created_at: "20261202T180000Z".into(),
         size_bytes: 0,
-        families: vec![hgl_ai_proto::Family::Gpt],
+        families: vec![hgl_ai_proto::Family::Kimi],
         class: None,
         class_seq: None,
         seq: Some(1),
@@ -7907,10 +7907,10 @@ async fn failed_author_merged_car_requests_merge_only_review_before_leaving() {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
         register_pr_author(&b, "alpha").await;
-        crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+        crate::authors::record(&b, "alpha", 980, [980], [Family::Kimi])
             .await
             .unwrap();
-        crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+        crate::authors::record(&b, "alpha", 7, [980], [Family::Kimi])
             .await
             .unwrap();
 
@@ -8149,7 +8149,7 @@ async fn failed_author_merged_car_across_compatible_advance_requests_review_befo
         s.review_pools.clear();
         s.gates.entry("alpha".into()).or_default().train = true;
         register_pr_author(&b, "alpha").await;
-        crate::authors::record(&b, "alpha", 7, [1], [Family::Gpt])
+        crate::authors::record(&b, "alpha", 7, [1], [Family::Kimi])
             .await
             .unwrap();
         let reviewer = Seat::new("r1").unwrap();
@@ -8374,7 +8374,7 @@ async fn offline_reviewer_author_merged_car_across_compatible_advance_hands_off_
         s.review_pools.clear();
         s.gates.entry("alpha".into()).or_default().train = true;
         register_pr_author(&b, "alpha").await;
-        crate::authors::record(&b, "alpha", 7, [1], [hgl_ai_proto::Family::Gpt])
+        crate::authors::record(&b, "alpha", 7, [1], [hgl_ai_proto::Family::Kimi])
             .await
             .unwrap();
         // Original reviewer has a valid independent clean receipt at `own`, then goes offline

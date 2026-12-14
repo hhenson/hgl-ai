@@ -112,7 +112,7 @@ fn assert_claude_blocked(outcome: &crate::gate::Outcome) {
 async fn coordinator_preserves_authorship_through_moves_removal_and_new_heads() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    authored_and_reviewed(&b).await;
+    reviewed(&b, true, Family::Gpt).await;
     let mut tree = b.trees().await.unwrap().pop().unwrap();
     tree.families = vec![Family::Gpt, Family::Claude];
     b.tree_put(&tree).await.unwrap();
@@ -182,7 +182,7 @@ async fn record_retries_racing_writers_and_never_rewrites_an_unchanged_ledger() 
 async fn restart_after_record_replays_ready_without_growing_the_ledger() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    authored_and_reviewed(&b).await;
+    reviewed(&b, true, Family::Gpt).await;
     let mut tree = b.trees().await.unwrap().pop().unwrap();
     tree.families = vec![Family::Gpt, Family::Claude];
     b.tree_put(&tree).await.unwrap();
@@ -279,7 +279,7 @@ async fn ready_566_comment_alone_records_family_but_leaves_task_unknown() {
 async fn stale_stamp_does_not_hold_a_later_ready() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    reviewed(&b, false).await;
+    reviewed(&b, false, Family::Gpt).await;
     let mut tree = b.trees().await.unwrap().pop().unwrap();
     tree.families = vec![Family::Gpt, Family::Claude];
     b.tree_put(&tree).await.unwrap();
@@ -314,7 +314,7 @@ async fn stale_stamp_does_not_hold_a_later_ready() {
 async fn controller_addressed_ready_survives_a_routing_mode_change() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    reviewed(&b, false).await;
+    reviewed(&b, false, Family::Gpt).await;
     let mut tree = b.trees().await.unwrap().pop().unwrap();
     tree.families = vec![Family::Gpt, Family::Claude];
     tree.branch = Some("codex/980-sibling".into());
@@ -358,7 +358,7 @@ async fn controller_addressed_ready_survives_a_routing_mode_change() {
 async fn ready_pr_number_disambiguates_prs_at_the_same_head() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    reviewed(&b, false).await;
+    reviewed(&b, false, Family::Gpt).await;
     let tree = b.trees().await.unwrap().pop().unwrap();
     b.tree_del(&tree.key()).await.unwrap();
     let seven = info(7, HEAD, "seven", &[]);
@@ -394,7 +394,7 @@ async fn ready_pr_number_disambiguates_prs_at_the_same_head() {
 async fn task_ready_preserves_families_but_only_pr_ready_binds_the_pull_request() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    reviewed(&b, false).await;
+    reviewed(&b, false, Family::Gpt).await;
     let mut tree = b.trees().await.unwrap().pop().unwrap();
     tree.families = vec![Family::Gpt, Family::Claude];
     b.tree_put(&tree).await.unwrap();
@@ -451,7 +451,7 @@ async fn reserved_coordinator_address_still_records_ready_stamps() {
 async fn manual_routing_still_records_ready_stamps(coord: Option<Seat>) {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    reviewed(&b, false).await;
+    reviewed(&b, false, Family::Gpt).await;
     let tree = b.trees().await.unwrap().pop().unwrap();
     let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
     let current = info(7, HEAD, "codex/980-format-patterns", &[comment(1, gpt)]);

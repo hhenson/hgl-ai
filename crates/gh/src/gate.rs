@@ -5,8 +5,8 @@
 //!   that bringing it up to date made;
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
-//! - unless exempt, it has a clean review receipt (PROTO-19) from a model family none of the
-//!   task's authors used (ROLE-11), read from the hub. The PR ledger must name its task;
+//! - unless exempt, it has the ROLE-11 reviews (Sol then, unless simple, Astra for
+//!   GPT work, an independent family otherwise). The PR ledger must name its task;
 //!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
 //!   PR's current branch. It can keep its parent's receipt if updating from main only brings
 //!   in unrelated paths. For hgl-ai, Git verifies receipt carry through merges from main,
@@ -239,6 +239,7 @@ pub struct Facts {
     pub(crate) owner_question: Option<Option<owner_questions::OwnerQuestion>>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
+    pub simple: bool,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
     /// Only requested after the other carry rules have failed.
@@ -911,7 +912,11 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let mut generated_line = None;
     let mut patch = None;
     if needs_receipt {
-        let authors = need!(f.authors, Need::Authors);
+        let mut excluded = need!(f.authors, Need::Authors).clone();
+        if let (Ok(families), Some(signoff)) = (&mut excluded, &f.signoff) {
+            signoff.add_families(families);
+        }
+        let authors = &excluded;
         let receipts = need!(f.receipts, Need::Receipts);
         match explain_receipt(authors, receipts, head, evidence.at_head()) {
             Ok(r) => line.push_str(&format!(
@@ -1393,7 +1398,11 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
         .as_ref()
         .and_then(|r| r.as_deref().ok())
         .unwrap_or_default();
-    let mut reviews = policy::Reviews::default();
+    let mut reviews = policy::Reviews::new(policy::Rule::for_authors(authors, f.simple));
+    let mut excluded = policy::exclusions(authors);
+    if let Some(signoff::Signoff::Architect(signers)) = &f.signoff {
+        excluded.extend(signers);
+    }
     if let Some(Ok(receipts)) = &f.receipts {
         for (index, r) in receipts.iter().enumerate() {
             let head = r.receipt.head.as_str();
@@ -1403,7 +1412,8 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
                     index as u64,
                     index,
                     r.receipt.verdict,
-                    independent_clean(r, authors),
+                    !authors.is_empty() && policy::independent(r.receipt.family, &excluded),
+                    policy::Model::parse(r.receipt.family, &r.receipt.model),
                 );
             }
         }
@@ -1782,9 +1792,7 @@ pub(crate) async fn review_carries_to<G: Gh>(
     .is_some())
 }
 
-/// ROLE-11 over what was read: a clean receipt for the given head, sent by the reviewer it
-/// names, from a family none of the authors used. Else why not, and whether waiting may
-/// bring one.
+/// Explain the ROLE-11 decision and whether waiting may bring the missing review.
 fn explain_receipt<'a>(
     authors: &std::result::Result<Vec<Family>, String>,
     receipts: &'a std::result::Result<Vec<SeenReceipt>, String>,
@@ -1824,6 +1832,8 @@ fn explain_receipt<'a>(
     }
     let why = if review.verdict() == Some(Verdict::Findings) {
         "ROLE-11: the receipts at the head have findings".to_string()
+    } else if let Some(missing) = review.missing() {
+        return Err((format!("ROLE-11: {missing}"), true));
     } else if !at_head.is_empty() {
         format!(
             "ROLE-11: the clean receipts at the head are from the authors' family ({}); another family must review",
@@ -2016,12 +2026,9 @@ const RECEIPT_WINDOW: usize = 1000;
 /// The review receipts for `repo` #`pr` among the controller's notes on the hub (HGL_NOTES
 /// keeps 14 days): `receipt` notes whose body holds PROTO-19 JSON for this pull request.
 pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Vec<SeenReceipt>> {
-    let hosts = bus.hosts().await?;
+    let seats = land_check::Seats::from_hosts(&bus.hosts().await?);
     let owner = s.owner_for(repo);
-    let mut out = read_receipts_for_owner(bus, s, owner, |r| {
-        r.kind == ReceiptKind::Review && state::reviewer_family_matches(&hosts, r) != Some(false)
-    })
-    .await?;
+    let mut out = read_receipts_for_owner(bus, s, owner, |r| seats.accepts_review(r)).await?;
     out.retain(|r| r.receipt.repo == repo && r.receipt.pr == pr);
     Ok(out)
 }
@@ -2054,11 +2061,8 @@ async fn receipts_on_main_with_forge<F: Forge>(
 
 /// The review receipts of every pull request, as [`receipts`] reads them.
 pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenReceipt>> {
-    let hosts = bus.hosts().await?;
-    read_receipts(bus, s, |r| {
-        r.kind == ReceiptKind::Review && state::reviewer_family_matches(&hosts, r) != Some(false)
-    })
-    .await
+    let seats = land_check::Seats::from_hosts(&bus.hosts().await?);
+    read_receipts(bus, s, |r| seats.accepts_review(r)).await
 }
 
 async fn read_receipts(
@@ -2280,13 +2284,20 @@ async fn fill<F: Forge>(
         Need::Authors => {
             f.authors = Some(match bus {
                 Some(b) => {
-                    match crate::authors::authors(b, repo, f.pr.number, &f.pr.branch, closes).await
-                    {
-                        Ok(mut families) => {
-                            if let Some(signoff) = &f.signoff {
-                                signoff.add_families(&mut families);
-                            }
-                            Ok(families)
+                    match crate::authors::bound(b, repo, f.pr.number, &f.pr.branch, closes).await {
+                        Ok(bound) => {
+                            f.simple = policy::gpt(&bound.families)
+                                && Box::pin(policy::simple(
+                                    forge,
+                                    s,
+                                    repo,
+                                    f.pr.number,
+                                    &bound.tasks,
+                                    f.main.as_deref(),
+                                    &head,
+                                ))
+                                .await?;
+                            Ok(bound.families)
                         }
                         Err(Error::Invalid(error)) if error == crate::authors::TASK_UNKNOWN => {
                             Err(error)
@@ -3644,7 +3655,8 @@ mod tests {
             signoff: None,
             signoff_files: None,
             owner_question: None,
-            authors: Some(Ok(vec![Family::Gpt])),
+            authors: Some(Ok(vec![Family::Kimi])),
+            simple: false,
             receipt_carry: None,
             same_patch: None,
             declared: Vec::new(),
@@ -4095,6 +4107,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gpt_gate_requires_ordered_clean_rounds_at_the_exact_head() {
+        let mut f = allowed();
+        f.authors = Some(Ok(vec![Family::Gpt]));
+        let mut sol = receipt();
+        sol.family = Family::Gpt;
+        sol.model = "gpt-6.2-sol".into();
+        let mut astra = sol.clone();
+        astra.model = "gpt-6.3-astra".into();
+        astra.reviewer = hgl_ai_proto::Seat::new("r2").unwrap();
+        let mut stale = astra.clone();
+        stale.head = MAIN.into();
+        let mut findings = astra.clone();
+        findings.verdict = Verdict::Findings;
+        let sol = seen("r1", sol);
+        let astra = seen("r2", astra);
+        let rules = settings().gate_rules(REPO);
+        let mut passes = |simple, receipts| {
+            f.simple = simple;
+            f.receipts = Some(Ok(receipts));
+            matches!(
+                decide(&f, REPO, HEAD, &rules, &Opts::default()),
+                Step::Merge(_)
+            )
+        };
+        assert!(passes(true, vec![sol.clone()]));
+        assert!(!passes(true, vec![seen("r1", receipt())]));
+        assert!(!passes(false, vec![sol.clone()]));
+        assert!(!passes(false, vec![astra.clone(), sol.clone()]));
+        assert!(!passes(false, vec![sol.clone(), seen("r2", stale)]));
+        assert!(passes(false, vec![sol.clone(), astra.clone()]));
+        assert!(!passes(false, vec![sol, astra, seen("r2", findings)]));
+    }
+
     /// ROLE-11: a clean receipt for the head asked, from a family none of the authors used.
     #[test]
     fn a_merge_needs_a_clean_receipt_from_another_family() {
@@ -4107,7 +4153,7 @@ mod tests {
             decide(&f, REPO, HEAD, &r, &Opts::default()),
             Step::Need(Need::Authors)
         );
-        f.authors = Some(Ok(vec![Family::Gpt]));
+        f.authors = Some(Ok(vec![Family::Kimi]));
         assert_eq!(
             decide(&f, REPO, HEAD, &r, &Opts::default()),
             Step::Need(Need::Receipts)
@@ -4119,18 +4165,18 @@ mod tests {
         assert!(o.kind == Kind::Blocked && o.retry, "{}", o.line);
         assert!(
             o.line.contains(
-                "no clean review receipt at the head from a family other than the authors' (gpt)"
+                "no clean review receipt at the head from a family other than the authors' (kimi)"
             ),
             "{}",
             o.line
         );
         // From the authors' family: never enough.
-        let mut gpt = receipt();
-        gpt.family = Family::Gpt;
-        f.receipts = Some(Ok(vec![seen("r1", gpt)]));
+        let mut kimi = receipt();
+        kimi.family = Family::Kimi;
+        f.receipts = Some(Ok(vec![seen("r1", kimi)]));
         let o = refused(&f);
         assert!(
-            !o.retry && o.line.contains("from the authors' family (gpt)"),
+            !o.retry && o.line.contains("from the authors' family (kimi)"),
             "{}",
             o.line
         );
@@ -4138,7 +4184,7 @@ mod tests {
         f.receipts = Some(Ok(vec![seen("r1", receipt())]));
         f.authors = Some(Ok(vec![Family::Claude, Family::Gpt]));
         assert!(refused(&f).line.contains("authors' family (claude,gpt)"));
-        f.authors = Some(Ok(vec![Family::Gpt]));
+        f.authors = Some(Ok(vec![Family::Kimi]));
         // Findings, another head, or a receipt naming a reviewer other than its sender.
         let mut bad = receipt();
         bad.verdict = Verdict::Findings;
@@ -4167,7 +4213,7 @@ mod tests {
                 .line
                 .contains("families not read (no hub connection)")
         );
-        f.authors = Some(Ok(vec![Family::Gpt]));
+        f.authors = Some(Ok(vec![Family::Kimi]));
         f.receipts = Some(Err(NO_HUB.into()));
         assert!(
             refused(&f)
@@ -4196,12 +4242,12 @@ mod tests {
         let mut findings = clean_ind.clone();
         findings.verdict = Verdict::Findings;
         let mut clean_author = clean_ind.clone();
-        clean_author.family = Family::Gpt;
+        clean_author.family = Family::Kimi;
         let mut clean_ind_2 = clean_ind.clone();
         clean_ind_2.reviewer = hgl_ai_proto::Seat::new("r2").unwrap();
         clean_ind_2.family = Family::Gemini;
 
-        let authors = Ok(vec![Family::Gpt]);
+        let authors = Ok(vec![Family::Kimi]);
         let r_cf = Ok(vec![
             seen("r1", clean_ind.clone()),
             seen("r1", findings.clone()),
@@ -4312,9 +4358,9 @@ mod tests {
             let receipt = state::bound_receipt("owner", &note, false).unwrap();
             assert_eq!(receipt.repo, "alpha");
             let receipts = Ok(vec![seen("r1", receipt)]);
-            assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, HEAD).is_ok());
+            assert!(receipt_check(&Ok(vec![Family::Gemini]), &receipts, HEAD).is_ok());
             assert!(receipt_check(&Ok(vec![family]), &receipts, HEAD).is_err());
-            assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, MAIN).is_err());
+            assert!(receipt_check(&Ok(vec![Family::Gemini]), &receipts, MAIN).is_err());
         }
     }
 
@@ -4611,7 +4657,7 @@ mod tests {
             step(&f, &head, &normal),
             Step::Done(o) if o.kind == Kind::Blocked && o.line.contains("no clean review receipt")
         ));
-        f.authors = Some(Ok(vec![Family::Gpt]));
+        f.authors = Some(Ok(vec![Family::Kimi]));
 
         f.parents = Some(vec![HEAD.into()]);
         assert!(matches!(

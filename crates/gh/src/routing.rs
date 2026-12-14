@@ -17,10 +17,12 @@ pub(crate) mod ready;
 mod sets;
 pub(crate) mod stamp;
 mod watchdog;
+pub(crate) mod wide;
 pub mod worker;
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::Gh;
 use crate::forge::{self, CommentOutcome, Forge, ForgeWrite};
+use crate::gate::policy::{self, Model};
 use crate::lock::LandLock;
 use crate::state::{forwarded_from, review_sequence};
 use crate::table::PrInfo;
@@ -767,7 +769,17 @@ impl Facts<'_> {
             return Ok(self.forward());
         }
         let pr = pull.number();
-        let authors = pull.authors(&self.trees);
+        let mut authors = pull.authors(&self.trees);
+        let mut tasks = BTreeSet::from([pull.issue]);
+        if let Some(bus) = self.bus
+            && policy::gpt(&authors)
+        {
+            let bound =
+                crate::authors::authors_or_branch_tasks(bus, &key.repo, pr, &pull.pr.branch)
+                    .await?;
+            authors = bound.families;
+            tasks = bound.tasks;
+        }
         if authors.is_empty() {
             return Ok(self.forward());
         }
@@ -807,6 +819,16 @@ impl Facts<'_> {
                         Err(_) => return Ok(self.forward()),
                     }
                 };
+                if policy::gpt(&authors) {
+                    if past
+                        .reviews
+                        .keys()
+                        .any(|(sha, seat)| sha == head && Model::Sol.serves(&self.hosts, seat))
+                    {
+                        return Ok(Action::AlreadyRouted);
+                    }
+                    return Ok(self.pick_model(pull, pool, past, requirement, Model::Sol));
+                }
                 let mut blocking_threads = Vec::new();
                 if !pull.pr.risk_high {
                     if past.merge_reviews.contains(head) {
@@ -926,8 +948,10 @@ impl Facts<'_> {
                     return Ok(self.forward());
                 };
                 if state::reviewer_family_matches(&self.hosts, &receipt) != Some(true)
-                    || !past.reviews.contains_key(&(receipt.head, n.sender.clone()))
-                    || authors.contains(&receipt.family)
+                    || !past
+                        .reviews
+                        .contains_key(&(receipt.head.clone(), n.sender.clone()))
+                    || (!policy::gpt(&authors) && authors.contains(&receipt.family))
                     || self
                         .trees
                         .iter()
@@ -936,6 +960,53 @@ impl Facts<'_> {
                     return Ok(self.forward());
                 }
                 match receipt.verdict {
+                    Verdict::Clean if policy::gpt(&authors) => {
+                        let Some(model) =
+                            Model::parse(receipt.family, &receipt.model).filter(|_| {
+                                crate::gate::land_check::Seats::from_hosts(&self.hosts)
+                                    .accepts_review(&receipt)
+                            })
+                        else {
+                            return Ok(self.forward());
+                        };
+                        // A delayed clean must not start another stage after findings.
+                        let requested = (head.to_owned(), n.sender.clone());
+                        if !past.answered(&requested, past.reviews[&requested])
+                            || past.receipts[&requested].1 != Verdict::Clean
+                        {
+                            return Ok(self.forward());
+                        }
+                        if model == Model::Astra {
+                            return Ok(Action::Candidate { pr });
+                        }
+                        let forge = forge::for_repo(gh, self.settings, &key.repo)?;
+                        if policy::simple(&forge, self.settings, &key.repo, pr, &tasks, None, head)
+                            .await?
+                        {
+                            return Ok(Action::Candidate { pr });
+                        }
+                        if past.reviews.keys().any(|(sha, seat)| {
+                            sha == head && Model::Astra.serves(&self.hosts, seat)
+                        }) {
+                            return Ok(Action::AlreadyRouted);
+                        }
+                        let requirement = if self.capabilities.is_empty() {
+                            None
+                        } else {
+                            forge
+                                .tier_issue(&forge::IssueRef::new(
+                                    self.settings.full(&key.repo),
+                                    pull.issue,
+                                ))
+                                .await?
+                                .filter(|issue| !issue.is_pull_request)
+                                .and_then(|issue| class::Requirement::parse(&issue.labels))
+                        };
+                        match self.pick_model(pull, pool, past, requirement, Model::Astra) {
+                            review @ Action::Review { .. } => review,
+                            _ => self.forward(),
+                        }
+                    }
                     Verdict::Clean => Action::Candidate { pr },
                     Verdict::Findings if !past.sent_back && !receipt.evidence.trim().is_empty() => {
                         if current.len() == 1 {
@@ -1098,6 +1169,32 @@ impl Facts<'_> {
             seat,
             authors,
         )
+    }
+
+    fn pick_model(
+        &self,
+        pull: &Pull<'_>,
+        pool: &hgl_ai_config::ReviewPool,
+        past: &PullHistory,
+        requirement: Option<class::Requirement>,
+        model: Model,
+    ) -> Action {
+        let seats: Vec<_> = pool
+            .all_seats()
+            .filter(|seat| model.serves(&self.hosts, seat))
+            .cloned()
+            .collect();
+        // Same-family eligibility is confined to the requested stage. The
+        // usual role, implementor, capability, sleep and load checks still apply.
+        let mut action = self.pick_reviewer(pull, &seats, &[], past, requirement);
+        if let Action::Review { first, .. } = &mut action {
+            if model == Model::Astra {
+                *first = None;
+            } else if let Some(first) = first {
+                first.authors = vec![Family::Gpt];
+            }
+        }
+        action
     }
 
     fn pick_reviewer(
@@ -2528,12 +2625,19 @@ fn review_note(coord: &Seat, action: &Action, n: &Note, url: &str) -> Note {
             short(old)
         )
     });
+    let stage = if n.kind == Kind::Receipt {
+        "Astra final after a clean Sol review"
+    } else {
+        "Ready"
+    };
     let body = format!(
-        "[coord] Review: {repo}#{pr} at {}\n\nReady from {}.\n{url}\n{moved}{prior}",
+        "[coord] Review: {repo}#{pr} at {}\n\n{stage} from {}.\n{url}\n{moved}{prior}",
         short(head),
         n.sender,
     );
     let mut note = routed_note(coord, to, n, Kind::Review, *pr, body);
+    // A receipt may use an owner-qualified repository. Review trees use the bare name.
+    note.repo = Some(repo.rsplit('/').next().unwrap_or(repo).to_owned());
     note.review.clone_from(stamp);
     note
 }
@@ -4406,7 +4510,7 @@ mod tests {
     }
 
     /// Facts for repository `alpha` with pool r1 (claude), r2 (gemini) and one batch of
-    /// pull requests `(number, head, branch)`; w1 (gpt) holds a tree per `(task, branch)`.
+    /// pull requests `(number, head, branch)`; w1 (kimi) holds a tree per `(task, branch)`.
     fn facts<'a>(
         settings: &'a mut Settings,
         infos: &'a mut Vec<PrInfo>,
@@ -4495,7 +4599,7 @@ mod tests {
                 branch: Some((*branch).into()),
                 created_at: utc_now_stamp(),
                 size_bytes: 0,
-                families: vec![Family::Gpt],
+                families: vec![Family::Kimi],
                 class: None,
                 class_seq: None,
                 seq: Some(1),
@@ -4597,6 +4701,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gpt_ready_and_sol_receipt_route_the_two_stages_once() {
+        let head = "b".repeat(40);
+        for (label, lines, simple) in [(false, 40, true), (false, 41, false), (true, 41, true)] {
+            let fx = Fixture::new(&["alpha"]);
+            fx.api.set(|r| {
+                r.main = "c".repeat(40);
+                r.pull(7, &head);
+                r.change_file(7, "code", "", "added\n".repeat(lines).as_str());
+                r.issue(980);
+                if label {
+                    r.labels.insert(1, "complexity:simple".to_string());
+                    r.issue(980).labels.push(1);
+                }
+            });
+            let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+            let mut f = facts(
+                &mut s,
+                &mut infos,
+                &[(7, &head, "codex/q980-fix")],
+                &[(980, "codex/q980-fix")],
+            );
+            f.trees[0].families = vec![Family::Gpt];
+            for (seat, model) in f.hosts[0]
+                .seats
+                .iter_mut()
+                .zip(["gpt-6.3-astra", "gpt-6.2-sol"])
+            {
+                seat.family = Family::Gpt;
+                seat.model = model.into();
+            }
+            let n = ready(980, &head);
+            let action = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
+            let ask = review_note(&f.settings.coord_seat, &action, &n, "");
+            assert_eq!(ask.recipient.as_str(), "r2");
+            f.history.record(
+                StreamNote::new(1, ask),
+                None,
+                &f.pulls,
+                f.settings,
+                &f.hosts,
+            );
+            let body = serde_json::json!({
+                "repo": "alpha", "pr": 7, "head": head, "main": "c".repeat(40), "family": "gpt",
+                "model": "gpt-6.2-sol", "verdict": "clean", "reviewer": "r2",
+                "evidence": "ok", "limitations": "none"
+            });
+            let mut sol = Note::new(
+                Seat::new("r2").unwrap(),
+                f.settings.coord_seat.clone(),
+                Kind::Receipt,
+                body.to_string(),
+            );
+            sol.issue = 7;
+            sol.repo = n.repo.clone();
+            sol.head = n.head.clone();
+            f.history.record(
+                StreamNote::new(2, sol.clone()),
+                None,
+                &f.pulls,
+                f.settings,
+                &f.hosts,
+            );
+            let mut mismatch = sol.clone();
+            mismatch.body = mismatch.body.replace("gpt-6.2-sol", "gpt-6.3-astra");
+            assert!(matches!(
+                fx.run(f.plan(&fx.gh, &mismatch)).await.unwrap(),
+                Action::Forward { .. }
+            ));
+            let action = fx.run(f.plan(&fx.gh, &sol)).await.unwrap();
+            if simple {
+                assert!(matches!(action, Action::Candidate { pr: 7 }), "{action:?}");
+            } else {
+                assert!(
+                    matches!(&action, Action::Review { to, .. } if to.as_str() == "r1"),
+                    "{action:?}"
+                );
+                let ask = review_note(&f.settings.coord_seat, &action, &sol, "");
+                assert!(ask.body.contains("Astra final"));
+                f.history.record(
+                    StreamNote::new(3, ask),
+                    None,
+                    &f.pulls,
+                    f.settings,
+                    &f.hosts,
+                );
+                assert!(matches!(
+                    fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
+                    Action::AlreadyRouted
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn issue_class_labels_match_reviewer_capabilities_with_legacy_fallback() {
         use hgl_ai_proto::{CAP_VERSION, Complexity, Risk};
 
@@ -4686,7 +4884,7 @@ mod tests {
             panic!("a first review")
         };
         assert_eq!(first.seats, [r1.clone(), r2.clone()]);
-        assert_eq!(first.authors, [Family::Gpt]);
+        assert_eq!(first.authors, [Family::Kimi]);
         let m = sets::Member {
             seq: 3,
             pr: 7,

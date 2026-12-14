@@ -134,6 +134,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
             })
             .collect()),
         merges: Ok(Merge::Clean),
+        simple: false,
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
@@ -325,7 +326,8 @@ fn each_removed_prerequisite_is_named() {
 
         // A receipt from the author's family: every reviewer family is an author's.
         let mut f = base.clone();
-        let reviewers: Vec<Family> = f.evidence.reviews.iter().map(|r| r.family).collect();
+        let mut reviewers: Vec<Family> = f.evidence.reviews.iter().map(|r| r.family).collect();
+        reviewers.push(Family::Claude);
         f.authors = Ok(reviewers);
         let report = refused(&f, 2, Status::Missing, &format!("{at} author's family"));
         assert!(line(&report, 2).record.contains("excluded families"));
@@ -339,11 +341,13 @@ fn each_removed_prerequisite_is_named() {
         let mut f = base.clone();
         let head = f.head().unwrap().to_owned();
         f.evidence.reviews.push(Review {
+            at: None,
             seq: u64::MAX,
             reviewer: "r99".into(),
             family: Family::Gpt,
             head,
             clean: false,
+            model: String::new(),
             waiver_reason: None,
             review_base: None,
         });
@@ -597,11 +601,13 @@ fn two_ready_in_one_repository() {
     // Another one with findings is not ready, so this one is alone.
     let head = b.head().unwrap().to_owned();
     b.evidence.reviews.push(Review {
+        at: None,
         seq: u64::MAX,
         reviewer: "r5".into(),
         family: Family::Gpt,
         head,
         clean: false,
+        model: String::new(),
         waiver_reason: None,
         review_base: None,
     });
@@ -838,11 +844,13 @@ fn findings_are_judged_by_their_order() {
         .max()
         .unwrap();
     f.evidence.reviews.push(Review {
+        at: None,
         seq: clean - 1,
         reviewer: "r5".into(),
         family: Family::Gpt,
         head: head.clone(),
         clean: false,
+        model: String::new(),
         waiver_reason: None,
         review_base: None,
     });
@@ -1339,11 +1347,13 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
     assert!(counts(&f));
     let mut f = base.clone();
     f.evidence.reviews.push(Review {
+        at: None,
         seq: u64::MAX,
         reviewer: "reviewer".into(),
         family: Family::Gpt,
         head: f.head().unwrap().into(),
         clean: false,
+        model: String::new(),
         waiver_reason: None,
         review_base: None,
     });
@@ -1401,11 +1411,13 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
         // while land check still carries the eligible parent receipt.
         let mut ineligible_delta = f.clone();
         ineligible_delta.evidence.reviews.push(Review {
+            at: None,
             seq: u64::MAX,
             reviewer: parent_review.reviewer.clone(),
             family: parent_review.family,
             head: OTHER.into(),
             clean: true,
+            model: String::new(),
             waiver_reason: None,
             review_base: Some(c.head.clone()),
         });
@@ -1419,11 +1431,13 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
         // An ineligible clean receipt from an author family at H also counts.
         let mut ineligible_family = f.clone();
         ineligible_family.evidence.reviews.push(Review {
+            at: None,
             seq: u64::MAX,
             reviewer: "author-seat".into(),
             family: *f.authors.as_ref().unwrap().first().unwrap(),
             head: OTHER.into(),
             clean: true,
+            model: String::new(),
             waiver_reason: None,
             review_base: None,
         });
@@ -1453,11 +1467,13 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
         // An eligible clean receipt at H frees the slot.
         let mut eligible = f.clone();
         eligible.evidence.reviews.push(Review {
+            at: None,
             seq: u64::MAX,
             reviewer: parent_review.reviewer,
             family: parent_review.family,
             head: OTHER.into(),
             clean: true,
+            model: String::new(),
             waiver_reason: None,
             review_base: None,
         });
@@ -1932,4 +1948,23 @@ fn gate_and_land_agree_on_the_same_evidence() {
             "{scenario}: {step:?}"
         );
     }
+}
+
+#[test]
+fn gpt_land_check_needs_sol_then_astra_unless_simple() {
+    let r = recorded();
+    let mut f = facts(&r, case(&r, "hgl-compiler", 1560));
+    f.authors = Ok(vec![Family::Gpt]);
+    let reviews = f.evidence.reviews.clone();
+    assert_eq!(alone(&f).outcome, Outcome::Ready);
+    f.evidence.reviews.retain(|r| !r.model.ends_with("-astra"));
+    let report = refused(&f, 2, Status::Missing, "Sol alone");
+    assert!(line(&report, 2).record.contains("Astra final"));
+    f.simple = true;
+    assert_eq!(alone(&f).outcome, Outcome::Ready);
+    f.evidence.reviews = reviews;
+    f.evidence.reviews.retain(|r| !r.model.ends_with("-sol"));
+    refused(&f, 2, Status::Missing, "no Sol");
+    f.simple = false;
+    refused(&f, 2, Status::Missing, "no pre-review");
 }

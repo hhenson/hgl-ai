@@ -700,6 +700,7 @@ where
                         "routing",
                         Box::pin(async {
                             let router = routing::Coordinator::new(gh, s, b, judgement);
+                            routing::wide::round(b, s, |repo| forge::for_repo(gh, s, repo)).await?;
                             router
                                 .route_through(&infos, Utc::now(), through?)
                                 .await

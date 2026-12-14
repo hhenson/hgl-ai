@@ -184,6 +184,21 @@ pub(crate) async fn authors(
     branch: &str,
     closes: Option<u64>,
 ) -> Result<Vec<Family>> {
+    Ok(bound(bus, repo, pr, branch, closes).await?.families)
+}
+
+pub(crate) struct Authorship {
+    pub families: Vec<Family>,
+    pub tasks: BTreeSet<u64>,
+}
+
+pub(crate) async fn bound(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    branch: &str,
+    closes: Option<u64>,
+) -> Result<Authorship> {
     let ledger = read(bus, repo, pr).await?;
     if ledger.tasks.is_empty() {
         return Err(invalid(TASK_UNKNOWN));
@@ -201,7 +216,7 @@ async fn from_ledger(
     closes: Option<u64>,
     ledger: Ledger,
     trees: &[TreeRecord],
-) -> Result<Vec<Family>> {
+) -> Result<Authorship> {
     let mut tasks = ledger.tasks;
     tasks.extend(closes);
     tasks.extend(
@@ -224,7 +239,10 @@ async fn from_ledger(
             })
             .flat_map(|tree| tree.families.iter().copied()),
     );
-    Ok(families.into_iter().collect())
+    Ok(Authorship {
+        families: families.into_iter().collect(),
+        tasks,
+    })
 }
 
 /// [`authors`]; for a pull request whose own ledger names no task (its Ready a plain note on
@@ -237,7 +255,7 @@ pub(crate) async fn authors_or_branch_tasks(
     repo: &str,
     pr: u64,
     branch: &str,
-) -> Result<Vec<Family>> {
+) -> Result<Authorship> {
     let ledger = read(bus, repo, pr).await?;
     let trees = bus
         .trees_strict()
@@ -267,7 +285,10 @@ pub(crate) async fn authors_or_branch_tasks(
             .filter(|tree| tasks.contains(&tree.task.issue))
             .flat_map(|tree| tree.families.iter().copied()),
     );
-    Ok(families.into_iter().collect())
+    Ok(Authorship {
+        families: families.into_iter().collect(),
+        tasks,
+    })
 }
 
 #[cfg(test)]

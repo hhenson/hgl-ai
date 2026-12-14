@@ -107,7 +107,7 @@ In practice:
   `[github.gate.<repo>] signoff_paths`, only a pull request that changes a file under
   one of its prefixes, by the old or the new name, against its merge base with `main`,
   needs the sign-off: a change to rule text, not one to tests, conformance cases or
-  scripts alone, which needs a clean receipt from another family and the gate. A file
+  scripts alone, which needs ROLE-11 review and the gate. A file
   list that cannot be read counts as needing it. Owner ruling 2026-12-11, relayed by the
   operator (note 66308, quoted on hgl-ai#1751).
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
@@ -199,15 +199,16 @@ In practice:
   supports the remote exception of not needing a full test run. This should be documented as a
   balancing act to reduce wasted builds a local build is faster than remote, if the balance were
   the other way we would wait for the remote build instead.", hgl-ai#342).
-- **ROLE-11 — Independence.** A merge needs a clean review receipt (PROTO-19)
-  at its exact head from a model family that did not work on the task, or a
-  receipt that carries from a reviewed parent. The bridges record the authors'
-  families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
-  exempt a repository. An architect can sign off on an owner-bar PR they authored.
-  The owner's exceptions under Reviewer families (a cross-model GPT reviewer for
-  GPT-written code when no Gemini reviewer is available, and earlier Astra-trial
-  rules before the 2026-12-13 switch to Gemini Carbon review) replace the
-  independent-family requirement for those cases only.
+- **ROLE-11 — Review at landing (hgl-ai#2167).** When all implementation
+  families are GPT, require clean Sol at the exact head. For a task labelled
+  `complexity:simple` or a small diff (Small pull requests below), that suffices.
+  Otherwise require a later clean Astra final at the same head. Same-model reviews
+  count. A new head starts with Sol again. A second-family recommendation is advisory.
+  Other work, including mixed-family work, requires a clean receipt from a family
+  outside the authors' families at that head or by the carry rules below.
+  The bridges record authors' families in `HGL_TREES`. Set
+  `[github.gate.<repo>] review_receipt = false` to exempt a repository.
+  An architect can sign off on an owner-bar PR they authored.
   The gate needs evidence of an implementation family before adding the signer's
   family to the review exclusions, including for carried receipts. The forge has no
   review bot (design.md §12.10 F). The reviewer seats are the review. When a review
@@ -276,7 +277,7 @@ In practice:
   The proof uses each merge's first-parent `.gitattributes` and Git 2.43 or later.
   A pull request the tool makes (the wrapper's pins) has
   no author and needs none. An agent never reviews work it wrote, paired on or
-  coordinated. When a receipt is required, the change waits for another family.
+  coordinated. The same-model rule applies to distinct seats.
   Failover preserves access to an independent family (PROTO-17).
 - **ROLE-20 — Checks.** The forge runs no hosted checks; gate builds are the pull request's
   checks. The gate needs the applicable BUILD-15 verdicts that `[github.gate.<repo>] verdicts`
@@ -299,8 +300,8 @@ In practice:
   makes none small; `is_small` is the one place that decides it). A small pull
   request goes to one reviewer when it is Ready: it joins no review set and waits
   for no batch review or landing batch. The trial extends single landing to every
-  clean pull request. Size changes the waiting and nothing else: the receipt from
-  another family at the exact head, the gate on the exact merged tree and a
+  clean pull request. Small GPT changes land on Sol under ROLE-11.
+  The gate on the exact merged tree and a
   sign-off where the paths need one are still required. The controller and the
   operator may put a small pull request in a batch that is going out anyway, and
   say so on the pull request. HPH, 2026-12-11 (q-a05e2c7e, hgl-ai#1721): "accept
@@ -310,8 +311,8 @@ In practice:
   from the set's first Ready for
   `[github.review_pools.<repo>] review_window_minutes` (default 10; 0 sends each
   Ready at once) or until it holds `review_set_max` (default 5, at most 16). It
-  then sends the set to one reviewer the pool allows for every member (never a
-  member author's family), one `review` note for each member; when no one reviewer
+  then sends the set to one reviewer eligible under ROLE-11 for
+  every member, one `review` note for each member; when no one reviewer
   is allowed for all, the set splits by author family, and a part with none goes to
   the controller as a single Ready would. A full reviewer hands the set to the
   controller, as today. A member whose head moves leaves the set; its new Ready
@@ -401,11 +402,9 @@ In practice:
   named in the receipt, and does not hold the pull request. After round 2 a P2
   outside the fix's diff is a follow-up issue by rule. A fix that goes beyond the
   findings is said so in the receipt and what it added is reviewed in full. A
-  reviewer new to the pull request is in round 1 whenever it is asked, and on the
-  compiler repository, for paths that use an Astra final reviewer (in-flight Claude- or
-  Kimi-written pull requests; see Reviewer families — pull requests written by
-  `gpt-6.3-astra` go to Gemini Carbon instead), the final reviewer reads from round 1
-  alongside the first, not after it. The receipt
+  reviewer new to the pull request is in round 1 whenever asked. On GPT work
+  Astra follows clean Sol. On in-flight Claude or Kimi compiler work the final
+  reviewer reads alongside the first from round 1. The receipt
   binds the new exact head (ROLE-9); ROLE-10, ROLE-11 and ROLE-20 stay in force.
   Code carries it: every `review` request (the pool's or `hgl-ai note send --kind
   review`) is stamped at send with the round (1, or one more than the heads this
@@ -432,23 +431,24 @@ In practice:
   supersedes the path-gated integration part of hgl-ai#305: real-time and real-process
   tests move to a periodic integration tier outside the merge gate (migration tracked
   under hgl-ai#1942; schedule and failure-handling decisions remain open).
-- **Reviewer families (owner 2026-12-11, updated 2026-12-13; operator notes 85882,
+- **Reviewer families (owner 2026-12-11, updated 2026-12-14, hgl-ai#2167; operator notes 85882,
   85883, hgl-ai#1794).** Code reviews are by the gemini and gpt families only; Claude
   may review architecture and documents. Review rounds come before audits.
   - Code written by Gemini Neon or Hydrogen seats (including the C++ runtime, the
     compiler repository, Core and the plugin): reviewed by GPT.
-  - Pull requests written by a `gpt-6.3-astra` seat: reviewed by Gemini Carbon (chosen
-    by author model regardless of task complexity; replacing the 2026-12-12 Sol +
-    architect final trial path).
+  - GPT-written code goes to Sol (r22, r23). For work requiring a final under
+    ROLE-11, a clean Sol receipt triggers Astra (r5, r6, r18). Manual pools use
+    the same order. No Gemini review is required.
   - Code written by Claude or Kimi (in-flight tasks): Terra for first rounds, Sol
     for interim rounds; on the compiler repository Astra is the final reviewer,
     reading from round 1 alongside the first, not after it (Review rounds); never a
     seat run through Antigravity.
-  - Other code written by GPT: Gemini through Antigravity, else a cross-model GPT
-    reviewer (an owner exception to ROLE-11's independence when no Gemini reviewer is
-    available; decision q-45b28c04).
-  - Otherwise the reviewer is never of the author's family. Each pull request has one
-    landing path: the clean receipts above at its exact head.
+- **Wide review (hgl-ai#2167).** The coordinator counts Sol-only landings in
+  `review.sol-only.<repo>`. Each five trigger one Astra review of
+  `<first-merge>^1..<last-merge>`. Only the five listed first-parent changes
+  are in scope. `review.wide.<repo>.<last-merge>` records them, the reviewer
+  and the note sequence. Report findings to the controller and open follow-up
+  issues immediately for P1s at top priority. Fix forward unless fundamentally wrong.
 - **Review record.** Each landing records the highest PR tier label (or `null`),
   `batch` (or `null`), `rounds` (mirrored sendbacks), `reviewer_turns` (retained
   receipts), `bot_rounds` (visible completed reviews), `ready_to_landed` (seconds
@@ -597,10 +597,7 @@ preference and an ordered seat list with an overnight window. The recorded-week
 replay lacks decision-time inputs. The owner's ruling on the replacement check
 is pending in hgl-ai#1070. C1d pool removal also requires the owner's grid confirmation.
 
-When ROLE-11 requires a receipt, its reviewer is never of the author's family,
-except as Reviewer families allows. A change a `gpt-6.3-astra` seat wrote needs a
-Gemini Carbon receipt (2026-12-13); another GPT-written change needs a Neon or
-Carbon receipt, else the cross-model GPT reviewer that exception names.
+Follow ROLE-11 for both automatic and manual review.
 The controller routes specification and Core reviews by hand, following the
 owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
 
@@ -616,8 +613,8 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
     w71, by routing or by hand. Kimi implementors remain out of new task dispatch.
   - Gemini Neon and Hydrogen seats implement general work, including the C++ runtime,
     the compiler repository, Core and the plugin, reviewed by GPT.
-  - `gpt-6.3-astra` seats are dispatched complex work (carrying `model:gpt-6.3-astra`);
-    any pull request written by a `gpt-6.3-astra` seat is reviewed by Gemini Carbon.
+  - `gpt-6.3-astra` seats are dispatched complex work (carrying `model:gpt-6.3-astra`).
+    Follow ROLE-11 for review.
   - Active scope restrictions stay in force alongside this rotation: the C++ runtime
     open-PR cap stays at 2 (ROLE-26) with no `gpt-6.3-astra` work on the C++ runtime,
     and compiler repository dispatch stays held outside the #1441 body-tree chain.
