@@ -266,6 +266,9 @@ enum RecipeCmd {
     Edit {
         #[arg(value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
+        /// Activate even when a live builder cannot read the recipe fields.
+        #[arg(long)]
+        allow_old_readers: bool,
     },
     /// Store FILE as the recipe of the repository it names.
     Import {
@@ -277,6 +280,9 @@ enum RecipeCmd {
         /// Activate even when a live builder does not report a tool a step needs.
         #[arg(long, conflicts_with = "review")]
         allow_missing: bool,
+        /// Activate even when a live builder cannot read the recipe fields.
+        #[arg(long, conflicts_with = "review")]
+        allow_old_readers: bool,
         #[arg(long, value_parser = crate::cmd::repo_arg)]
         repo: Option<String>,
         /// Stage pull request N's `recipes/<repo>.toml` from the forge instead of FILE: a
@@ -313,6 +319,9 @@ enum RecipeCmd {
         /// Activate even when a live builder does not report a tool a step needs.
         #[arg(long)]
         allow_missing: bool,
+        /// Activate even when a live builder cannot read the recipe fields.
+        #[arg(long)]
+        allow_old_readers: bool,
     },
     /// Check active hub recipes against `recipes/<repo>.toml` on `main`; with `--tracked`,
     /// list the files of a checkout that no step's `paths` and no `inert` pattern names.
@@ -2140,6 +2149,7 @@ async fn gate(
         let mut lines = String::new();
         let mut states = Vec::new();
         let mut stopped = None;
+        let mut awaiting_refill = false;
         let rows = if let Some(pr) = pr.filter(|_| !s.gate_ahead(repo)) {
             let (head, main, states) =
                 hgl_ai_gh::builds::gate(&gh, &s, &bus, &builds, repo, pr, None)
@@ -2156,6 +2166,7 @@ async fn gate(
                 .await
                 .map_err(super::gh::lift)?;
             stopped = report.stopped;
+            awaiting_refill = report.awaiting_refill;
             for message in report.messages {
                 lines.push_str(&message);
                 lines.push('\n');
@@ -2202,7 +2213,13 @@ async fn gate(
             states.extend(row);
         }
         if let Some(reason) = &stopped {
-            lines.push_str(&format!("blocked: {reason}\n"));
+            if !awaiting_refill {
+                lines.push_str("blocked: ");
+            }
+            lines.push_str(reason);
+            lines.push('\n');
+        } else if awaiting_refill {
+            lines.push_str("waiting for the coordinator to refill missing builds\n");
         }
         if lines != shown {
             print!("{lines}");
@@ -2211,6 +2228,7 @@ async fn gate(
         if let Some(code) = gate_result(
             &states,
             stopped.is_some(),
+            awaiting_refill,
             wait && Instant::now() < deadline,
         ) {
             if code == super::EXIT_NOT_READY && stopped.is_none() {
@@ -2229,6 +2247,7 @@ async fn gate(
 fn gate_result(
     states: &[hgl_ai_gh::gate::VerdictResult],
     blocked: bool,
+    awaiting_refill: bool,
     can_wait: bool,
 ) -> Option<i32> {
     use hgl_ai_gh::gate::VerdictState;
@@ -2238,9 +2257,10 @@ fn gate_result(
     {
         Some(EXIT_FAIL)
     } else if can_wait
-        && states
-            .iter()
-            .any(|(_, st)| matches!(st, VerdictState::Building(_)))
+        && (awaiting_refill
+            || states
+                .iter()
+                .any(|(_, st)| matches!(st, VerdictState::Building(_))))
     {
         None
     } else if blocked
@@ -2778,6 +2798,15 @@ fn recipe_unnamed(ctx: &Ctx, dir: &Path, file: &Path, strict: bool) -> anyhow::R
     Ok(if ok { EXIT_OK } else { EXIT_FAIL })
 }
 
+fn warn_old_readers(readers: &[preflight::OldReader]) {
+    if !readers.is_empty() {
+        eprintln!(
+            "hgl-ai: warning: activated with --allow-old-readers despite:\n{}",
+            preflight::reader_diagnostics(readers)
+        );
+    }
+}
+
 async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
     if let RecipeCmd::Check {
         tracked: Some(dir),
@@ -2840,6 +2869,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             repo,
             review,
             allow_missing,
+            allow_old_readers,
             pr,
             source_repo,
             head,
@@ -2872,15 +2902,21 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 println!("review-recipe.{repo} revision {rev}");
                 return Ok(EXIT_OK);
             }
-            let missing = if review {
-                Vec::new()
+            let (missing, old_readers) = if review {
+                (Vec::new(), Vec::new())
             } else {
                 let proposed = Recipe::parse(&text)?;
-                let missing = preflight::missing_tools(
-                    &proposed,
-                    &bus.builders().await?,
-                    chrono::Utc::now().timestamp(),
-                );
+                let builders = bus.builders().await?;
+                let now = chrono::Utc::now().timestamp();
+                let old_readers = preflight::check_readers(
+                    &proposed.repo,
+                    &text,
+                    &builders,
+                    now,
+                    allow_old_readers,
+                )
+                .map_err(anyhow::Error::msg)?;
+                let missing = preflight::missing_tools(&proposed, &builders, now);
                 if !missing.is_empty() && !allow_missing {
                     bail!(
                         "recipe {} was not activated; missing builder tools:\n{}\ninstall the missing tools or rerun with --allow-missing",
@@ -2888,7 +2924,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                         preflight::diagnostics(&missing)
                     );
                 }
-                missing
+                (missing, old_readers)
             };
             // The host name is no substitute: seats share a host (hgl-ai#866).
             let importer = if review {
@@ -2898,6 +2934,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             };
             let (repo, rev) =
                 store::recipe_import(&bus, &text, repo.as_deref(), importer.as_ref()).await?;
+            warn_old_readers(&old_readers);
             if !missing.is_empty() {
                 eprintln!(
                     "hgl-ai: warning: activated with --allow-missing despite:\n{}",
@@ -2907,7 +2944,10 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             let kind = if review { "review-recipe" } else { "recipe" };
             println!("{kind}.{repo} revision {rev}");
         }
-        RecipeCmd::Edit { repo } => {
+        RecipeCmd::Edit {
+            repo,
+            allow_old_readers,
+        } => {
             let repo = repo_or(repo)?;
             let current = store::recipe_get(&bus, &repo, None).await?;
             let text = current.as_ref().map(|s| s.text.clone()).unwrap_or_else(|| {
@@ -2934,8 +2974,21 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                     println!("unchanged");
                     break;
                 }
+                if let Err(error) = Recipe::parse(&new) {
+                    eprintln!("hgl-ai: {error}; edit again (an unchanged file stops)");
+                    continue;
+                }
+                let readers = preflight::check_readers(
+                    &repo,
+                    &new,
+                    &bus.builders().await?,
+                    chrono::Utc::now().timestamp(),
+                    allow_old_readers,
+                )
+                .map_err(|error| anyhow::anyhow!("{error}\ndraft saved at {}", f.display()))?;
                 match store::recipe_put(&bus, &new, Some(&repo)).await {
                     Ok((repo, rev)) => {
+                        warn_old_readers(&readers);
                         println!("recipe.{repo} revision {rev}");
                         break;
                     }
@@ -2962,6 +3015,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             source_repo,
             merge_sha,
             allow_missing,
+            allow_old_readers,
         } => {
             let source_cfg = super::doctor::recipe_source_config()?;
             let source_cfg = source_cfg.as_ref().unwrap_or(&cfg);
@@ -2978,10 +3032,14 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 &bus,
                 &source_repo,
                 &merge_sha,
-                allow_missing,
+                hgl_ai_gh::repo_config::RecipeOverrides {
+                    allow_missing,
+                    allow_old_readers,
+                },
             )
             .await
             .map_err(super::gh::lift)?;
+            warn_old_readers(&report.old_readers);
             if !report.missing_tools.is_empty() {
                 eprintln!(
                     "hgl-ai: warning: activated with --allow-missing despite:\n{}",
@@ -3099,9 +3157,12 @@ fn tempfile_dir(cfg: &Config) -> anyhow::Result<PathBuf> {
         .map(|t| t.join("tmp"))
         .filter(|t| t.is_dir())
         .unwrap_or_else(|| data_dir(Some(cfg)).join("tmp"));
-    let d = base.join(format!("hgl-ai-recipe-{}", std::process::id()));
-    std::fs::create_dir_all(&d)?;
-    Ok(d)
+    std::fs::create_dir_all(&base)?;
+    // A refused draft survives the command. A later editor must never reuse it.
+    Ok(tempfile::Builder::new()
+        .prefix("hgl-ai-recipe-")
+        .tempdir_in(base)?
+        .keep())
 }
 
 #[cfg(test)]
@@ -3384,7 +3445,31 @@ mod tests {
     #[test]
     fn blocked_queue_waits_for_the_prefix_and_preserves_its_failure() {
         use hgl_ai_gh::gate::VerdictState::*;
-        let result = |state, blocked, wait| gate_result(&[("gate".into(), state)], blocked, wait);
+        let result =
+            |state, blocked, wait| gate_result(&[("gate".into(), state)], blocked, false, wait);
+        let missing = [("gate".into(), Missing(None))];
+        assert_eq!(gate_result(&[], true, true, true), None);
+        assert_eq!(
+            gate_result(&[], true, true, false),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(
+            gate_result(&[], true, false, true),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(gate_result(&missing, false, true, true), None);
+        assert_eq!(
+            gate_result(&missing, false, true, false),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(
+            gate_result(&missing, false, false, true),
+            Some(super::super::EXIT_NOT_READY)
+        );
+        assert_eq!(
+            gate_result(&[("gate".into(), NotRun("tool".into()))], false, true, true),
+            Some(EXIT_FAIL)
+        );
         assert_eq!(result(Building("A".into()), true, true), None);
         assert_eq!(
             result(Building("A".into()), true, false),
@@ -3479,6 +3564,7 @@ mod tests {
             started_at: String::new(),
             pid: None,
             projected_bases: true,
+            recipe_schema: None,
             power: Default::default(),
             label: label.into(),
             inbox: Seat::new(format!("builder-{label}")).unwrap(),
