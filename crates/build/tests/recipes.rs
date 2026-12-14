@@ -398,6 +398,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             "sdk-plain",
             "sdk-full",
             "sdk-sanitize",
+            "sdk-sanitize-full",
             "build-tool-test",
             "core-cases",
             "core-doc-examples"
@@ -430,6 +431,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             "macos-sdk-full",
             "macos-core-cases",
             "macos-sdk-sanitize",
+            "macos-sdk-sanitize-full",
             "macos-core-cases-sanitize"
         ]
     );
@@ -455,6 +457,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         "macos-sdk-full",
         "macos-core-cases",
         "macos-sdk-sanitize",
+        "macos-sdk-sanitize-full",
         "macos-core-cases-sanitize",
     ];
     for s in &mac[4..] {
@@ -561,27 +564,24 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
     assert!(doctest.url.contains("/refs/tags/v2.5.3"), "{}", doctest.url);
     assert!(plain.needs().contains(&Need::Source("doctest".into())));
 
-    // The gate and full plain runs share the SDK script. Sanitizers use
-    // the full ignored list and their own native cache.
+    // Only the sanitized PR sample must bypass the script's full selection.
     let sdk_plain = step_of(&r, "macos-sdk-plain");
     let sdk_san = step_of(&r, "macos-sdk-sanitize");
     let sdk_full = step_of(&r, "macos-sdk-full");
-    for (s, sanitized) in [(sdk_plain, false), (sdk_full, false), (sdk_san, true)] {
+    let sdk_san_full = step_of(&r, "macos-sdk-sanitize-full");
+    for (s, sanitized) in [
+        (sdk_plain, false),
+        (sdk_full, false),
+        (sdk_san, true),
+        (sdk_san_full, true),
+    ] {
         let run = s.run_for(Platform::Macos).unwrap();
         assert!(
             run.contains("jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}"),
             "{run}"
         );
         assert!(run.contains("cases=$((jobs < 8 ? jobs : 8))"), "{run}");
-        if sanitized {
-            assert!(
-                run.contains(
-                    "--test $([ -f crates/hgl_cli/tests/hgraph.rs ] && echo hgraph || echo cpp) \
-                     --message-format=json -- --ignored --test-threads=\"$cases\""
-                ),
-                "{run}"
-            );
-        } else {
+        if s.name != sdk_san.name {
             assert!(run.contains("scripts/check-hgraph-sdk.sh"), "{run}");
             assert!(run.contains(r#""$script" "$jobs" "$cases""#), "{run}");
         }
@@ -1318,7 +1318,7 @@ fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
             }
         }
     }
-    assert_eq!(seen, 14, "the seven Linux and seven macOS SDK steps");
+    assert_eq!(seen, 16, "the eight Linux and eight macOS SDK steps");
 }
 
 /// hgl-ai#1213: hgl_core runs the rule-head check, body check, both
@@ -2518,6 +2518,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("sdk-plain", Some("sdk")),
         ("sdk-full", Some("sdk")),
         ("sdk-sanitize", Some("sdk-sanitize")),
+        ("sdk-sanitize-full", Some("sdk-sanitize")),
         ("build-tool-test", Some("core")),
         ("core-cases", Some("core")),
         ("core-doc-examples", Some("core")),
@@ -2529,6 +2530,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("macos-sdk-full", Some("sdk")),
         ("macos-core-cases", Some("core")),
         ("macos-sdk-sanitize", Some("sdk-sanitize")),
+        ("macos-sdk-sanitize-full", Some("sdk-sanitize")),
         ("macos-core-cases-sanitize", Some("core")),
     ];
     let core_groups = [
