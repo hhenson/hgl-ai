@@ -177,9 +177,11 @@ impl StepContext<'_> {
             .run_for(exec.platform())
             .expect("planned steps run here")
             .to_owned();
+        let mut cxx_seed = None;
         if let Some(config) = &step.cxx_cache {
             let tools = self.cxx_tools.get(&config.source);
             if tools.is_some() {
+                cxx_seed = self.seed.map(|seed| seed.path.clone());
                 if exec.platform() == hgl_ai_proto::build::Platform::Macos {
                     script.insert_str(0, ccache::APPLE_COMPILER);
                 }
@@ -196,6 +198,7 @@ impl StepContext<'_> {
             );
         }
         Ok(StepSpec {
+            cxx_seed,
             slice: Default::default(),
             limit_slice: self
                 .opts
@@ -237,6 +240,7 @@ impl StepContext<'_> {
             };
         };
         let mut check = spec.clone();
+        check.cxx_seed = None;
         check.name.push_str("@verify");
         check.cwd = ".".into();
         check.script = self.exec.step_dialect().verify_tree(tree);

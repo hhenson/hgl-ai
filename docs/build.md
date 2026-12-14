@@ -302,9 +302,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   in the fresh cache too. A failed lookup leaves ordinary compilation available.
   Eviction starts with the oldest candidates and skips all active readers.
 
-  Profiled macOS steps have read-only access under the lane's fetch sources,
-  outside their work and cache grants. Elsewhere the store is under the builder
-  root. On native Linux, steps run as the store owner, so another change's step
+  The supervisor keeps `builder/cxx-store` across lane takeovers. An
+  incompatible index starts empty, with existing readers protected until
+  they finish. A profiled macOS step gets read-only access to its selected
+  seed's `cache` directory alone, outside its work and cache grants.
+  On native Linux, steps run as the store owner, so another change's step
   can write the store as it can the SDK prefix (hgl-ai#2175).
 
   CMake uses `CMAKE_CXX_COMPILER_LAUNCHER`. Add `direct = true` for drivers

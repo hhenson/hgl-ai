@@ -618,6 +618,13 @@ impl Local {
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
+        // Only this job's pinned payload is visible. A lost grant must
+        // leave ccache free to miss and invoke the compiler normally.
+        if let Some(seed) = &step.cxx_seed
+            && let Err(error) = run.grant(seed, false)
+        {
+            tracing::warn!(%error, "C++ seed unavailable to profiled step");
+        }
         if let Some(tmp) = &step.scratch {
             if ws.job.is_none() {
                 run.grant_prepared_scratch(Path::new(tmp))?;
@@ -1515,6 +1522,7 @@ impl Executor for Local {
         let script = r#"host=$(rustc -vV | sed -n 's/^host: //p')
 cargo fetch --offline --locked --target "$host""#;
         let step = StepSpec {
+            cxx_seed: None,
             limit_slice: false,
             track_profile: false,
             slice: Default::default(),
@@ -2735,6 +2743,7 @@ mod tests {
         let tmp = cwd.join("tmp");
         std::fs::create_dir(&tmp).unwrap();
         let step = StepSpec {
+            cxx_seed: None,
             limit_slice: false,
             track_profile: false,
             slice: Default::default(),
@@ -2807,6 +2816,7 @@ touch "$TMPDIR/proof""#
             slot: false,
         };
         let mut step = StepSpec {
+            cxx_seed: None,
             name: "sdk".into(),
             cwd: ".".into(),
             script: "true".into(),
@@ -2866,6 +2876,7 @@ touch "$TMPDIR/proof""#
             slot: false,
         };
         let step = StepSpec {
+            cxx_seed: None,
             limit_slice: false,
             track_profile: false,
             slice: Default::default(),

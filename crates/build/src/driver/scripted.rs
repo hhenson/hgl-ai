@@ -358,6 +358,7 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
         });
         let cache = b.tmp.path().join("ccache");
         let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            assert_eq!(step.cxx_seed.is_some(), seeded);
             assert_eq!(
                 step.env.iter().any(|(k, _)| k == "CCACHE_REMOTE_STORAGE"),
                 seeded

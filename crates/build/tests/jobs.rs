@@ -1660,10 +1660,6 @@ async fn a_pinned_build_cannot_seed_the_next_active_build() {
     };
     r.builder_when("lab1", "builder startup", |_| true).await;
     let lane = r.root.join("work/builder");
-    let generation =
-        std::fs::read_to_string(lane.join("generation")).unwrap_or_else(|_| "1".into());
-    let archives = lane.join(format!("sources.{}/archives", generation.trim()));
-    std::fs::create_dir_all(&archives).unwrap();
     let pins = include_str!("fixtures/ccache.toml")
         .split("[[step]]")
         .next()
@@ -1694,15 +1690,36 @@ cxx_cache = {{ source = "{source}", mode = "plain", direct = true }}
         .find(|s| s.name == source)
         .unwrap()
         .sha256;
-    std::fs::copy(
-        std::env::var_os("HGL_AI_TEST_CCACHE_ARCHIVE").unwrap(),
-        archives.join(hash),
-    )
-    .unwrap();
+    let stage_tool = || {
+        let generation =
+            std::fs::read_to_string(lane.join("generation")).unwrap_or_else(|_| "1".into());
+        let archives = lane.join(format!("sources.{}/archives", generation.trim()));
+        std::fs::create_dir_all(&archives).unwrap();
+        std::fs::copy(
+            std::env::var_os("HGL_AI_TEST_CCACHE_ARCHIVE").unwrap(),
+            archives.join(hash),
+        )
+        .unwrap();
+        generation
+    };
+    let before = stage_tool();
     let (_, rev) = store::recipe_put(&r.bus, &text, None).await.unwrap();
-    let main = &r.heads[1];
+    let main = r.heads[1].clone();
     for (pinned, hits) in [(true, 0), (false, 0), (false, 1)] {
-        let mut job = r.job(&new_build_id(), main);
+        if hits == 1 {
+            // A replacement supervisor must still find the active build's
+            // candidate after the generation containing its sources changes.
+            r.halt().await;
+            let (stop, svc) = r.second();
+            r.stop = stop;
+            r.svc = Some(svc);
+            recovery_passes(&r.latest()).await;
+            let after = stage_tool();
+            if cfg!(target_os = "macos") {
+                assert_ne!(before, after);
+            }
+        }
+        let mut job = r.job(&new_build_id(), &main);
         if pinned {
             job.v = EXPLICIT_BUILD_VERSION;
             job.worktree_trigger = Some(Trigger::Manual);
@@ -1714,7 +1731,7 @@ cxx_cache = {{ source = "{source}", mode = "plain", direct = true }}
         assert_eq!(summary.status, BuildStatus::Pass, "{summary:?}");
         let stats = summary.steps[0].cxx_cache.as_ref().expect("ccache stats");
         assert_eq!((stats.hits, stats.misses), (hits, 1 - hits));
-        assert_eq!(stats.seed.as_ref(), (hits == 1).then_some(main));
+        assert_eq!(stats.seed.as_ref(), (hits == 1).then_some(&main));
     }
     r.halt().await;
     // TempDir cannot remove the sealed payload by itself.

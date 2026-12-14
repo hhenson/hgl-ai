@@ -10,7 +10,7 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, renameat, statat}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Cancel, Local, MacStepMode, Platform, Workspace, artifact_directory};
+use super::{Cancel, Local, Workspace, artifact_directory};
 use crate::exec::local::remove_dir;
 use crate::lock::FileLock;
 
@@ -52,14 +52,9 @@ impl Local {
             return None;
         }
         let fetch = self.fetch_dir()?;
-        let parent = if self.platform == Platform::Macos
-            && self.mac_mode(ws).ok()? == MacStepMode::MultiUser
-        {
-            self.fetch_layout().ok()?.sources
-        } else {
-            self.root.clone()
-        };
-        let mut store = CxxStore::new(&parent, repo, self.cxx_cache_bytes);
+        // The mirror belongs to this generation. Only supervisors write
+        // the store, so a takeover can keep it across generations.
+        let mut store = CxxStore::new(&self.root, repo, self.cxx_cache_bytes);
         let mirror = fetch.join(format!("cxx-{:x}.git", Sha256::digest(repo)));
         match self
             .main_history(&mirror, url, cancel)
@@ -132,7 +127,7 @@ impl CxxStore {
         self.root.join(format!("entry-{id}"))
     }
 
-    fn index(&self) -> io::Result<(FileLock, Vec<Record>)> {
+    fn index(&self) -> io::Result<(FileLock, Vec<Record>, u64)> {
         fs::create_dir_all(&self.root)?;
         if !self.root.symlink_metadata()?.is_dir() {
             return Err(io::Error::other("invalid C++ cache root"));
@@ -145,15 +140,27 @@ impl CxxStore {
         {
             Ok(file) => {
                 let meta = file.metadata()?;
-                if !meta.is_file() || meta.len() > INDEX_LIMIT {
+                if !meta.is_file() {
                     return Err(io::Error::other("invalid C++ cache index"));
                 }
-                serde_json::from_reader(io::BufReader::new(file.take(INDEX_LIMIT)))?
+                // Supervisors may run different versions during handover.
+                // Rebuild an incompatible index, but preserve real I/O errors.
+                if meta.len() > INDEX_LIMIT {
+                    Vec::new()
+                } else {
+                    match serde_json::from_reader(io::BufReader::new(file.take(INDEX_LIMIT))) {
+                        Ok(records) => records,
+                        Err(e) if e.is_io() => return Err(e.into()),
+                        Err(_) => Vec::new(),
+                    }
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
             Err(e) => return Err(e),
         };
-        // Recover an interrupted move or eviction before reusing a number.
+        // Recover interrupted moves and evictions. An old supervisor may
+        // still pin an entry absent from our index. Reserve its number too.
+        let mut last = records.last().map_or(0, |r| r.id);
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             if let Some(id) = entry
@@ -163,12 +170,15 @@ impl CxxStore {
                 .and_then(|n| n.parse::<u64>().ok())
                 && entry.file_type()?.is_dir()
                 && records.binary_search_by_key(&id, |r| r.id).is_err()
-                && let Some(_exclusive) = FileLock::try_lock(&entry.path().join("reader"))?
             {
-                discard(&entry.path())?;
+                if let Some(_exclusive) = FileLock::try_lock(&entry.path().join("reader"))? {
+                    discard(&entry.path())?;
+                } else {
+                    last = last.max(id);
+                }
             }
         }
-        Ok((guard, records))
+        Ok((guard, records, last))
     }
 
     fn save(&self, records: &mut Vec<Record>) -> io::Result<()> {
@@ -209,7 +219,7 @@ impl CxxStore {
     }
 
     pub(crate) fn select(&self, history: &str) -> io::Result<Option<Seed>> {
-        let (_guard, mut records) = self.index()?;
+        let (_guard, mut records, _) = self.index()?;
         // A concurrent fetch may already have advanced the seed past this
         // snapshot. Never roll back, even if its commit is absent here.
         let current = records
@@ -275,10 +285,8 @@ impl CxxStore {
     pub(crate) fn publish(mut self, ws: &Workspace, tree: &str) -> io::Result<()> {
         self.seed.take();
         let build = artifact_directory(ws, Path::new(&ws.build))?;
-        let (_guard, mut records) = self.index()?;
-        let id = records
-            .last()
-            .map_or(0, |r| r.id)
+        let (_guard, mut records, last) = self.index()?;
+        let id = last
             .checked_add(1)
             .ok_or_else(|| io::Error::other("invalid C++ cache id"))?;
         let path = self.entry(id);

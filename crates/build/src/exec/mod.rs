@@ -267,6 +267,8 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// Read-only grant selected by the supervisor, independent of recipe variables.
+    pub cxx_seed: Option<PathBuf>,
     /// Apply the kill limit to the recorded step slice and its nested scopes.
     pub limit_slice: bool,
     /// Verify and drain the per-step macOS profile before releasing the permit.

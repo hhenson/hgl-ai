@@ -102,6 +102,100 @@ fn promotions_follow_main_and_eviction_respects_readers_across_reopens() {
 }
 
 #[test]
+fn incompatible_index_recovers_while_the_old_reader_is_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    let publish = |value: &str| {
+        let ws = workspace(root);
+        fs::write(Path::new(&ws.build).join("ccache/object"), value).unwrap();
+        open().publish(&ws, &tree).unwrap();
+    };
+    publish("old");
+    let old = open().select(&history).unwrap().unwrap();
+    let index = open().root.join("index");
+    fs::write(&index, br#"{"version":2}"#).unwrap();
+    assert!(open().select(&history).unwrap().is_none());
+    fs::write(&index, "[").unwrap();
+    publish("new");
+    let new = open().select(&history).unwrap().unwrap();
+    assert_eq!(fs::read_to_string(new.path.join("object")).unwrap(), "new");
+    assert_eq!(fs::read_to_string(old.path.join("object")).unwrap(), "old");
+    drop(old);
+    assert!(open().select(&history).unwrap().is_some());
+    assert!(!open().entry(1).exists());
+    drop(new);
+    discard(&open().root).unwrap();
+}
+
+#[cfg(all(target_os = "macos", feature = "integration-tests"))]
+#[test]
+#[ignore = "native: run as the builder account outside any Seatbelt profile"]
+fn profiled_step_reads_only_its_seed() {
+    use crate::exec::{Executor, StepSpec};
+    assert!(!hgl_ai_seatbelt::probe::is_confined().unwrap());
+    // The shared Darwin temp directory is already visible to steps.
+    let tmp = tempfile::tempdir_in(hgl_ai_seatbelt::service_home().unwrap()).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let local = Local::new(root.join("builder"), Default::default(), Default::default())
+        .rust(false)
+        .require_seatbelt(true)
+        .recorded_with(hgl_ai_cap::Method::Rlimit)
+        .unwrap();
+    let open = || CxxStore::new(local.root(), "demo", 1 << 20);
+    for (tree, value) in [('a', "first"), ('b', "second")] {
+        let ws = workspace(&root);
+        fs::write(Path::new(&ws.build).join("ccache/object"), value).unwrap();
+        open().publish(&ws, &tree.to_string().repeat(40)).unwrap();
+    }
+    let seed = open()
+        .select(&format!("{} {}", "1".repeat(40), "a".repeat(40)))
+        .unwrap()
+        .unwrap();
+    let other = open().entry(2).join("cache/object");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "second");
+    let ws = workspace(&root);
+    fs::create_dir_all(&ws.src).unwrap();
+    fs::create_dir_all(&ws.tmp).unwrap();
+    let step = StepSpec {
+        cxx_seed: Some(seed.path.clone()),
+        limit_slice: false,
+        track_profile: false,
+        slice: None,
+        scratch: None,
+        cargo: None,
+        name: "ccache".into(),
+        script: r#"set -e
+test "$(cat "$SEED/object")" = first
+if chmod u+w "$SEED/object" 2>/dev/null; then exit 2; fi
+if (echo changed > "$SEED/object") 2>/dev/null; then exit 3; fi
+if cat "$OTHER" >/dev/null 2>&1; then exit 4; fi
+if cat "$INDEX" >/dev/null 2>&1; then exit 5; fi
+"#
+        .into(),
+        cwd: ".".into(),
+        env: vec![
+            ("SEED".into(), seed.path.display().to_string()),
+            ("OTHER".into(), other.display().to_string()),
+            (
+                "INDEX".into(),
+                open().root.join("index").display().to_string(),
+            ),
+        ],
+        mem_bytes: 1 << 30,
+        time: Duration::from_secs(60),
+        address_limit: false,
+        macos_debug: false,
+    };
+    let run = local.run_step(&ws, &step, &root.join("step.log"), &Cancel::default());
+    assert_eq!(run.exit, Some(0), "{run:?}");
+    drop(seed);
+    discard(&open().root).unwrap();
+}
+
+#[test]
 fn links_special_files_and_redirected_build_roots_never_enter_the_index() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
