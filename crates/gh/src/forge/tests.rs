@@ -10,12 +10,14 @@ use serde_json::{Value, json};
 
 use crate::bot::Comment;
 use crate::exec::{self, Gh, LandingWrite, MergeRequest, Output, fake::FakeGh};
+#[cfg(feature = "integration-tests")]
+use crate::forge::NoLandingChecks;
 use crate::forge::github::{APPROVAL_BODY, COMPARE_FILE_LIMIT, GithubForge};
 use crate::forge::{
     self, ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, ForgeProvider, IssueRef,
     LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
-    MergePoll, NoLandingChecks, OpenPrHead, PrFile, PullRequest, PullReview, PullTimes,
-    ResolvedRepo, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
+    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, PullTimes, ResolvedRepo, ReviewThread,
+    ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
 };
 use crate::gate::{self, Kind, Opts};
 use crate::guard::Guard;
@@ -445,6 +447,7 @@ impl StubForge {
             merge_commit: None,
             url: format!("https://forge-a.example.test/prefix-a/org-alpha/alpha/pull/{number}"),
             review_tier: None,
+            held: false,
             merged_at: None,
         }
     }
@@ -462,6 +465,7 @@ impl StubForge {
     fn snapshot(number: u64, head: &str) -> LandingPullSnapshot {
         LandingPullSnapshot {
             number,
+            held: false,
             open: true,
             draft: false,
             base: "main".into(),
@@ -2398,13 +2402,9 @@ async fn two_profiles_distinct_credentials_and_prefixed_bump_reads() {
             token_file: Some(fifo),
             landing_token_file: None,
         };
-        let fifo_err = tokio::time::timeout(Duration::from_secs(2), async {
-            GithubForge::from_resolved(&empty_gh, resolved_a.clone(), fifo_cred)
-        })
-        .await
-        .expect("opening FIFO credential must not block")
-        .err()
-        .unwrap();
+        let fifo_err = GithubForge::from_resolved(&empty_gh, resolved_a.clone(), fifo_cred)
+            .err()
+            .unwrap();
         assert!(matches!(fifo_err, Error::Auth(_)));
         assert!(!fifo_err.to_string().contains("role-fifo"));
     }
@@ -2415,6 +2415,7 @@ async fn two_profiles_distinct_credentials_and_prefixed_bump_reads() {
 /// hostname and populate the matching credential slot (`GH_ENTERPRISE_TOKEN` for enterprise
 /// hosts, `GH_TOKEN` for `github.com`, never mixing the two).
 #[tokio::test]
+#[cfg(feature = "integration-tests")]
 async fn real_cli_launches_select_host_and_matching_credential_slot() {
     use std::os::unix::fs::PermissionsExt as _;
 

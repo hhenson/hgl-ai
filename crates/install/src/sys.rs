@@ -1571,6 +1571,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn exec_captures_and_times_out() {
         let o = exec(&Cmd::new("sh").args(["-c", "echo out; echo err >&2; exit 3"])).unwrap();
         assert_eq!(
@@ -1594,6 +1595,7 @@ mod tests {
     /// A command reads nothing, this process's input, or a secret it is handed.
     #[cfg(unix)]
     #[test]
+    #[cfg(feature = "integration-tests")]
     fn exec_input() {
         let cat = Cmd::new("cat");
         assert_eq!(exec(&cat).unwrap().stdout, "");

@@ -191,10 +191,6 @@ pub(super) async fn check_note(
     };
     let settings = Settings::from_config(cfg)?;
     citations::check_builds_line(&settings, &parsed).map_err(super::gh::lift)?;
-    let rules = settings.gate_rules(&parsed.ask.repo);
-    if rules.verdicts.is_empty() && parsed.ids.is_empty() {
-        return Ok(());
-    }
     let connection;
     let bus = match bus {
         Some(bus) => bus,

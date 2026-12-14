@@ -79,6 +79,9 @@ pub enum Target {
     GithubRelease {
         name: String,
         assets: Vec<String>,
+        /// Extensions appended to each archive, with no checksum of their own.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        companions: Vec<String>,
         #[serde(default)]
         targets: Vec<String>,
         checksums: Checksums,
@@ -380,8 +383,16 @@ impl Target {
     fn validate(&self) -> Result<()> {
         match self {
             Self::GithubRelease {
-                assets, targets, ..
+                assets,
+                companions,
+                targets,
+                ..
             } => {
+                unique(
+                    companions.iter().map(String::as_str),
+                    |extension| extension != "sha256" && component(extension),
+                    "asset companion extensions",
+                )?;
                 unique(
                     assets.iter().map(String::as_str),
                     |asset| {

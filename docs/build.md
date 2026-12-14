@@ -70,8 +70,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   of the default branch with no pull request head; `release` is the release workflow or a
   release tag (`refs/tags/*`). Local/CI `hgl-ai build run` classifies `main`,
   `pull-request`, `release`, `workflow-dispatch`, and `nightly` from `GITHUB_REF`,
-  `GITHUB_EVENT_NAME`, and `--pr-base`. Remote jobs without an explicit trigger
-  classify as pull request (`verdict`, `issue > 0`, or `base`) or `main` (otherwise).
+  `GITHUB_EVENT_NAME` and `--pr-base`. Remote jobs default to pull request (`verdict`,
+  `issue > 0` or `base`) or `main` (otherwise). Version 5 jobs use the existing
+  `worktree_trigger` wire field for `nightly`, `release_tag` or `manual`. Nightly
+  and release jobs pin a recipe, ignore paths and run every applicable step.
+  Manual `build run --steps` requests run just the named steps regardless of
+  paths and `on`, including with `--recipe-rev` locally or on a builder. Local
+  requests with `--pr-base`, `GITHUB_EVENT_NAME` or `GITHUB_REF` retain event
+  and path filters on named steps unless a recipe revision is pinned. None of
+  these jobs can write a PR verdict.
   Remote release jobs pin the active recipe and use the release trigger before
   publication. They request every platform step, bypass pass reuse and return
   a protected builder receipt. Each platform needs at least one release step.
@@ -144,6 +151,30 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
   defaults to `HGL_AI_CHANGED_PATHS` there).
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
+- To audit both tiers on one platform, run
+  `cargo run --locked -p hgl-ai-ci -- test-inventory inventory.json` at the
+  checkout root with the full recipe toolset. The command discovers and runs
+  each Cargo and Vitest selection, including the checkout-local Cargo layout
+  and the live viewer through `users_live`. Each JSON row identifies the
+  expected case, destination, outcome and any exclusion reason.
+  The audit uses the workspace runner, checks the unfiltered integration
+  build for unscheduled cases and lists ignored cases separately. A manual
+  exclusion needs a reason. A passing case never carries an exclusion.
+  For migration checks, run the same binary with
+  `test-inventory --list-only --baseline before.json` at the old checkout.
+  Only baseline discovery can record a legacy gap as `unscheduled`.
+  On the new checkout run
+  `test-inventory --list-only --before before.json --allow-new-tests after.json`.
+  By default parity rejects additions. The flag permits one selection per
+  genuinely new test name and rejects repeated selections of existing cases.
+  When auditing the pre-#1998 recipe, remove its empty
+  `coord::harvest::tests::harvest_two_coordinators_share_one_schedule_and_follow_period_changes`
+  filter first. It selected no cases and the audit rejects empty filters.
+  Share the JSON file on the same platform. Give each checkout separate
+  `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` directories so Cargo cannot
+  reuse the other checkout’s harnesses. Discovery alone gives no execution
+  evidence. A moved workspace case must retain its harness, profile, layout
+  and features with only `integration-tests` added.
 - BUILD-15 compares the exact base commit to the prepared pull request merge.
   For a local or CI pull request build, check out that merge with its base available
   and pass `hgl-ai build run --pr-base SHA`. An absent or unusable comparison, including
@@ -1332,7 +1363,33 @@ record has a fence at both.
   three-platform build, then the release workflow and the owner's tag (release tags stay
   with the owner).
 
-## 3a. Scheduled builds (hgl-ai#766)
+## 3a. Nightly builds (hgl-ai#2001, hgl-ai#2003)
+
+Install the `nightly-build` entry from `examples/hgl-fleet.toml` on the scheduler
+alongside `fleet-health`. Upgrade builders and the coordinator, refresh hub
+permissions and provision the tick durable before enabling the schedule.
+The example runs daily at 02:00 UTC. PR and main triggers stay unchanged.
+
+For each due slot, the coordinator reads live forge `main` for hgl-ai and
+compares the active recipe byte for byte with `recipes/hgl-ai.toml` at that
+commit. It reserves both cold jobs in `HGL_BUILD/nightly.<due-unix-seconds>`
+before dispatch. A duplicate or manual tick resumes the same pair. The
+coordinator alone writes the record, including the platform, commit, recipe
+revision, build ID, delivery sequence, start and outcome. A recipe mismatch
+or unavailable lane records `not-run`. Nightly and release jobs require a protected
+builder receipt or authenticated recovery for the delivery. They take no notify seat.
+
+Each fleet-health tick checks the schedule from registration, including
+periods with no tick. For each platform and period the controller gets one
+alert after 24 hours without a start or result. A failure or `not-run` gets
+its own alert, even if the run was already reported missing.
+Send missing runs and builder faults to the operator. For test failures
+record the last good and first bad commits, platform, test, build IDs and
+log excerpt on the issue. For a confirmed serious regression apply the
+[landing hold](protocol.md#4-notes) to affected PRs. Reproduce and verify
+the fix with a targeted run, then confirm the full suite before closing.
+
+### Earlier builder timer proposal (hgl-ai#766, superseded)
 
 Status: proposed, not implemented. Rules BUILD-21 to BUILD-25. A builder timer has two
 prerequisites, and hgl-ai#766 tracks both: the storage and executor fence (§2b,

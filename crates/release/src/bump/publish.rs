@@ -132,13 +132,19 @@ pub(super) async fn validate_targets<G: Gh>(
     let mut report_size = 0;
     for target in assets_first(&release.targets) {
         match target {
-            Target::GithubRelease { .. } => {
+            Target::GithubRelease { companions, .. } => {
                 for (key, name) in archives(target, &r.next) {
                     if !component(&name)
                         || !names.insert(name.clone())
                         || !names.insert(format!("{name}.sha256"))
                     {
                         return Err(invalid("invalid or duplicate expanded release asset name"));
+                    }
+                    for extension in companions {
+                        let companion = format!("{name}.{extension}");
+                        if !component(&companion) || !names.insert(companion) {
+                            return Err(invalid("invalid or duplicate release companion name"));
+                        }
                     }
                     report_size += name.len() + 80;
                     if report_size > hgl_ai_bus::MAX_NOTE_BYTES / 2 {
@@ -389,12 +395,15 @@ async fn release_assets<G: Gh>(gh: &G, api: &str, tag: &str) -> Result<BTreeMap<
     Ok(found)
 }
 
-fn checksum<'a>(assets: &'a BTreeMap<String, Asset>, name: &str) -> Result<&'a str> {
-    let asset = assets
+fn uploaded<'a>(assets: &'a BTreeMap<String, Asset>, name: &str) -> Result<&'a Asset> {
+    assets
         .get(name)
         .filter(|a| a.state == "uploaded" && a.size != 0)
-        .ok_or_else(|| invalid("published release asset or sidecar missing or empty"))?;
-    asset
+        .ok_or_else(|| invalid(format!("published release asset {name} missing or empty")))
+}
+
+fn checksum<'a>(assets: &'a BTreeMap<String, Asset>, name: &str) -> Result<&'a str> {
+    uploaded(assets, name)?
         .digest
         .as_deref()
         .and_then(|d| d.strip_prefix("sha256:"))
@@ -406,7 +415,11 @@ fn checksum<'a>(assets: &'a BTreeMap<String, Asset>, name: &str) -> Result<&'a s
         .ok_or_else(|| invalid("published asset lacks a GitHub SHA-256 digest"))
 }
 
-fn verify_asset(assets: &BTreeMap<String, Asset>, name: &str) -> Result<String> {
+fn verify_asset(
+    assets: &BTreeMap<String, Asset>,
+    name: &str,
+    companions: &[String],
+) -> Result<String> {
     let digest = checksum(assets, name)?;
     let sidecar = checksum(assets, &format!("{name}.sha256"))?;
     // Verify the uploaded sidecar is precisely a sha256sum line for this asset.
@@ -416,6 +429,9 @@ fn verify_asset(assets: &BTreeMap<String, Asset>, name: &str) -> Result<String> 
         return Err(invalid(
             "uploaded checksum sidecar differs from the asset's SHA-256",
         ));
+    }
+    for extension in companions {
+        uploaded(assets, &format!("{name}.{extension}"))?;
     }
     Ok(digest.into())
 }
@@ -475,13 +491,13 @@ pub(super) async fn verify<G: Gh>(
     let mut published = None;
     for target in assets_first(&release.targets) {
         match target {
-            Target::GithubRelease { .. } => {
+            Target::GithubRelease { companions, .. } => {
                 let files = published.insert(release_assets(gh, &api, &r.tag).await?);
                 for (platform, name) in archives(target, &r.next) {
                     if !component(&name) {
                         return Err(invalid("invalid expanded release asset name"));
                     }
-                    let digest = verify_asset(files, &name)?;
+                    let digest = verify_asset(files, &name, companions)?;
                     assets.push(format!("{name} sha256:{digest}"));
                     outputs.insert(platform, (name, digest));
                 }
@@ -745,6 +761,7 @@ mod tests {
     /// The doctor entry reads the workflows at main through the concrete runner
     /// (hgl-ai#1198): a scripted `gh` answers the preflight's endpoints.
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn the_release_host_check_reads_the_workflows_at_main() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -826,6 +843,88 @@ esac
             _: Value,
         ) -> crate::release_back::port::BoxFuture<'_, Result<()>> {
             panic!("verification alone never records a landing")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn release_requires_each_configured_companion_but_no_companion_checksum() {
+        let s = settings();
+        let source = BumpRepo::resolve(&s, "hgl-ai").unwrap();
+        let record: Record = serde_json::from_value(json!({
+            "name":"hgl-ai", "base":MAIN, "current":"0", "next":"1", "tag":"1",
+            "revision":1, "created":"fixture", "merge_targets":[], "tag_intent":false,
+            "tagged":true, "done":false
+        }))
+        .unwrap();
+        let config = CONFIG.rsplit_once("[[release.target]]").unwrap().0;
+        let declaration = r#"companions = ["sigstore.json"]"#;
+        for invalid in [r#""sha256""#, r#""../bad""#, r#""asc", "asc""#] {
+            let text = config.replace(declaration, &format!("companions = [{invalid}]"));
+            assert!(crate::release::Config::parse("hgl-ai", &text).is_err());
+        }
+        for (required, state, size, valid) in [
+            (false, "", 0, true),
+            (true, "", 0, false),
+            (true, "starter", 1, false),
+            (true, "uploaded", 0, false),
+            (true, "uploaded", 1, true),
+        ] {
+            let text = if required {
+                config.to_owned()
+            } else {
+                config.replace(declaration, "")
+            };
+            let parsed = crate::release::Config::parse("hgl-ai", &text).unwrap();
+            let crate::release::Entry::Sources(release) = parsed.select("hgl-ai", None).unwrap()
+            else {
+                panic!("expected explicit version sources")
+            };
+            let mut assets = Vec::new();
+            let digest = "a".repeat(64);
+            for (platform, name) in archives(&release.targets[0], "1") {
+                let sum = crate::tap::sha256_hex(format!("{digest}  {name}\n").as_bytes());
+                assets.push(json!({"name":name,"state":"uploaded","size":1,"digest":format!("sha256:{digest}")}));
+                assets.push(json!({"name":format!("{name}.sha256"),"state":"uploaded","size":1,"digest":format!("sha256:{sum}")}));
+                let (state, size) = if platform == "aarch64-apple-darwin" {
+                    (state, size)
+                } else {
+                    ("uploaded", 1)
+                };
+                if !state.is_empty() {
+                    assets.push(
+                        json!({"name":format!("{name}.sigstore.json"),"state":state,"size":size}),
+                    );
+                }
+            }
+            let gh = FakeGh::default()
+                .on(
+                    "releases/tags/1",
+                    r#"{"id":4,"draft":false,"tag_name":"1"}"#,
+                )
+                .on("releases/4/assets", &json!(assets).to_string());
+            let result = verify(
+                &gh,
+                &s,
+                Guard::new(None, None),
+                release,
+                &source,
+                &record,
+                &mut Unused,
+                MAIN,
+                tokio::time::Instant::now(),
+                Duration::ZERO,
+            )
+            .await;
+            if valid {
+                assert_eq!(result.unwrap().0.len(), 3);
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("darwin.tar.gz.sigstore.json")
+                );
+            }
         }
     }
 

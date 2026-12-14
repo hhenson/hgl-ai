@@ -1,7 +1,9 @@
 //! In-memory commit graphs for shared tests and local bare repositories for landing.
 use super::*;
 use std::collections::BTreeSet;
+#[cfg(feature = "integration-tests")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "integration-tests")]
 pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .current_dir(dir)
@@ -22,6 +24,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+#[cfg(feature = "integration-tests")]
 pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> bool {
     std::process::Command::new("git")
         .current_dir(dir)
@@ -34,6 +37,7 @@ pub(crate) fn git_ok(dir: &Path, args: &[&str]) -> bool {
         .success()
 }
 
+#[cfg(feature = "integration-tests")]
 pub(crate) struct Repos {
     _root: tempfile::TempDir,
     pub(crate) work: PathBuf,
@@ -43,6 +47,7 @@ pub(crate) struct Repos {
     pub(crate) base: String,
 }
 
+#[cfg(feature = "integration-tests")]
 impl Repos {
     /// `main` at one commit; pull requests 7 and 8 each change their own file on it.
     pub(crate) fn new() -> Self {
@@ -320,6 +325,7 @@ impl Repo {
     }
 
     pub(super) fn merge_base(&self, base: &str, head: &str) -> Option<String> {
+        #[cfg(feature = "integration-tests")]
         if let Some(local) = &self.local {
             let bases = git(&local.forge, &["merge-base", "--all", base, head]);
             return (bases.lines().count() == 1).then_some(bases);
@@ -399,6 +405,7 @@ impl Repo {
 
     pub(super) fn git(&self, req: Request<'_>, path: &[&str]) -> Reply {
         let q = |k| query(req.url, k).unwrap();
+        #[cfg(feature = "integration-tests")]
         if let Some(local) = &self.local {
             return match path {
                 ["commits"] => {

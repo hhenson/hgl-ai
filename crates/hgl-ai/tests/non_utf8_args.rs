@@ -1,6 +1,8 @@
 //! The GitHub call counts label the process from its parsed command (hgl-ai#753); an
 //! argument that is not UTF-8 must not stop a command that does not read it as text.
 
+#![cfg(feature = "integration-tests")]
+
 #[cfg(unix)]
 #[test]
 fn a_cap_child_argument_that_is_not_utf8_still_runs() {

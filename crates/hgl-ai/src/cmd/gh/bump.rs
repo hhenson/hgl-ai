@@ -418,6 +418,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "integration-tests")]
     async fn owner_client_binds_distinct_host_credentials_and_refuses_cross_host_bot_requests() {
         use hgl_ai_gh::{
             bot_request::{self, Request},

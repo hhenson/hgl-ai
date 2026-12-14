@@ -2,7 +2,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
 };
 
 use anyhow::{Context, Result, bail};
@@ -15,8 +14,12 @@ macro_rules! re {
     }};
 }
 
-pub(crate) fn git_output(root: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
+#[cfg(all(test, unix))]
+pub(crate) use crate::guards_test::git_output;
+
+#[cfg(not(all(test, unix)))]
+pub(crate) fn git_output(root: &Path, args: &[&str]) -> Result<std::process::Output> {
+    std::process::Command::new("git")
         .arg("-C")
         .arg(root)
         .args(args)
