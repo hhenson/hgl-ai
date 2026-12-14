@@ -756,6 +756,7 @@ fn drive_at_width<const WIDTH: usize>(
         cxx_tools,
         started,
         selected_sdk,
+        builder_job: meta.builder_job,
         exec,
         ws,
         tree: s.tree.clone(),

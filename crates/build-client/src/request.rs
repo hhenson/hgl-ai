@@ -103,6 +103,14 @@ pub fn missing_sdk_reason(name: &str) -> String {
     format!("needs sdk:{name}: set its prefix in [builder.sdk] of this host")
 }
 
+/// What a step says when a local run (not a builder job) has no SDK key `name`;
+/// [`missing_sdk`] does not read it back.
+pub fn missing_sdk_local_reason(name: &str) -> String {
+    format!(
+        "needs sdk:{name}: send the build to a builder (`--platform PLATFORM` or `hgl-ai build gate`)"
+    )
+}
+
 /// The SDK key a [`missing_sdk_reason`] names.
 pub fn missing_sdk(reason: &str) -> Option<&str> {
     let rest = reason.strip_prefix("needs sdk:")?;
@@ -734,8 +742,8 @@ run = "true"
         s
     }
 
-    /// hgl-ai#1690: the step's reason and the reader agree, and other reasons are not read
-    /// as a missing SDK.
+    /// hgl-ai#1690 hgl-ai#2146: a builder job names its host prefix, a local run says to
+    /// use a builder, and only the builder-job wording is read as a missing SDK.
     #[test]
     fn a_missing_sdk_reason_names_its_key() {
         let r = missing_sdk_reason("hgraph-sdks");
@@ -744,6 +752,12 @@ run = "true"
             "needs sdk:hgraph-sdks: set its prefix in [builder.sdk] of this host"
         );
         assert_eq!(missing_sdk(&r), Some("hgraph-sdks"));
+        let local = missing_sdk_local_reason("hgraph-sdks");
+        assert_eq!(
+            local,
+            "needs sdk:hgraph-sdks: send the build to a builder (`--platform PLATFORM` or `hgl-ai build gate`)"
+        );
+        assert_eq!(missing_sdk(&local), None);
         assert_eq!(missing_sdk("needs tool:cmake: not on PATH"), None);
         assert_eq!(missing_sdk("needs sdk:x: something else"), None);
         assert_eq!(missing_sdk("compiler did not run"), None);
