@@ -5,6 +5,7 @@
 # provider-branch, gh-bound: a file and its count of ForgeProvider:: uses (outside
 #   crates/config and the providers) or Gh bounds (outside the forge group).
 # edge: <from>><to> groups and the count of module edges between them.
+# Each directed pair is capped separately. An absent pair has a limit of zero.
 # The tree matches these rows exactly. A count's total may not rise above this file at
 # the merge base with main. A row added for a relocation names in its reason the rows it
 # replaces.
@@ -97,8 +98,7 @@ gh-bound	crates/release/src/bump/version_port.rs	3	release crate's runner use (#
 gh-bound	crates/release/src/release.rs	2	release crate's runner use (#923); moved from crates/gh/src/release.rs (#952)
 edge	coord>gate	14	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	coord>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
-edge	gate>coord	18	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
-edge	gate>train	3	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
+edge	gate>coord	16	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	train>coord	8	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 edge	train>gate	20	coord, gate and train stay one crate; the count shows their direction (CRATE-4)
 
@@ -132,7 +132,7 @@ gh-fake	crates/gh/src/live_tests.rs	19	legacy GitHub tests (#1739)
 gh-fake	crates/gh/src/merge.rs	34	legacy GitHub tests (#1739)
 gh-fake	crates/gh/src/routing.rs	2	legacy GitHub tests (#1739)
 gh-fake	crates/gh/src/tests/forge/write_tests.rs	26	legacy GitHub tests (#1739)
-gh-fake	crates/gh/src/tests/live/alerts.rs	9	legacy GitHub tests (#1739)
+gh-fake	crates/gh/src/tests/live/alerts.rs	8	legacy GitHub tests (#1739)
 gh-fake	crates/gh/src/tests/live/bot.rs	10	legacy GitHub tests (#1739)
 gh-fake	crates/gh/src/tests/live/buildwatch.rs	7	legacy GitHub tests (#1739)
 gh-fake	crates/gh/src/tests/live/carried.rs	3	legacy GitHub tests (#1739)

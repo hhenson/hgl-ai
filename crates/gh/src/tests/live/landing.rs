@@ -1,5 +1,11 @@
 use super::*;
+use crate::repo_config::{RecipeOverrides, activate_recipes};
 use crate::testutil::tiered_pr;
+
+const ALLOW_MISSING: RecipeOverrides = RecipeOverrides {
+    allow_missing: true,
+    allow_old_readers: false,
+};
 
 const LAND_RECIPE: &str = "repo = 'alpha'\n[[step]]\nname = 'test'\nrun = 'true'\n";
 const LAND_RELEASE: &str = r#"
@@ -300,7 +306,7 @@ async fn landing_retry_finishes_after_explicit_missing_tool_override() {
     assert!(b.build_get("recipe.alpha").await.unwrap().is_none());
 
     let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
-    let activated = crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE, true)
+    let activated = activate_recipes(&forge, &s, &b, "alpha", MERGE, ALLOW_MISSING)
         .await
         .unwrap();
     let active = b.build_get("recipe.alpha").await.unwrap().unwrap();
@@ -1960,15 +1966,16 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     let mut s = settings();
     s.receipt_carry_url = path.to_str().unwrap().into();
+    s.clone_url.clone_from(&s.receipt_carry_url);
     let gate = s.gates.entry(repo.into()).or_default();
     gate.checks = vec!["lint".into()];
     gate.verdicts.clear();
-    let scripted_gate = |nodes: &[serde_json::Value]| {
+    let script = |head: &str, nodes: &[serde_json::Value]| {
         FakeGh::default()
         .on("reviewThreads", &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}}}).to_string())
         .on("pulls/7/files", &fixture("pr-files.json"))
         .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
-        .on("pulls/7", &tiered_pr(&s, &head, &main, &["tier-2"]).to_string())
+        .on("pulls/7", &tiered_pr(&s, head, &main, &["tier-2"]).to_string())
         .on("git/ref/heads/main", &json!({"object": {"sha": main}}).to_string())
         .on(&format!("compare/{main}...{head}?per_page=1"), r#"{"files":[{"filename":"src/lib.rs","status":"modified","additions":1,"deletions":0}]}"#)
         .on("compare/", r#"{"ahead_by":0}"#)
@@ -1977,7 +1984,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         .on("issues/980", &json!({"number": 980, "labels": [], "repository_url": format!("https://api.github.com/repos/{}", s.full(repo))}).to_string())
         .on(
             "issues/7/comments",
-            &fixture("comments-clean.json").replace(HEAD, &head).replace(&HEAD[..10], &head[..10]),
+            &fixture("comments-clean.json").replace(HEAD, head).replace(&HEAD[..10], &head[..10]),
         )
         .on(
             &format!("git/commits/{head}"),
@@ -1985,10 +1992,11 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         )
         .on(
             &format!("commits/{head}/check-runs"),
-            &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":&head,"name":"lint","status":"completed","conclusion":"success"}]}).to_string(),
+            &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":head,"name":"lint","status":"completed","conclusion":"success"}]}).to_string(),
         )
         .on(&format!("commits/{head}/status?"), r#"{"total_count":0,"statuses":[]}"#)
     };
+    let scripted_gate = |nodes: &[serde_json::Value]| script(&head, nodes);
     let gh = scripted_gate(&[]);
     let receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
     let sent = std::sync::atomic::AtomicU64::new(0);
@@ -2123,6 +2131,59 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         o.line
     );
 
+    let report = async |nodes: &[serde_json::Value]| {
+        let scripted = scripted_gate(nodes);
+        let forge = crate::forge::for_repo(&scripted, &s, repo).unwrap();
+        Box::pin(crate::land::check::check(
+            &forge,
+            &s,
+            &b,
+            repo,
+            7,
+            Some(&head),
+        ))
+        .await
+        .unwrap()
+    };
+    let checked = report(&[]).await;
+    assert_eq!(
+        checked.lines[1].status,
+        crate::land::check::Status::Holds,
+        "{}",
+        checked.text()
+    );
+    assert!(
+        checked.lines[1].record.contains(&reviewed),
+        "{}",
+        checked.text()
+    );
+
+    // Only the intermediate merge touched this global prefix.
+    let mut global = s.clone();
+    global.gates.get_mut(repo).unwrap().global_paths = vec!["main-f".into()];
+    assert!(
+        !crate::gate::has_carried_receipt(&gh, &global, &b, repo, 7, &head, &main)
+            .await
+            .unwrap()
+    );
+    let forge = crate::forge::for_repo(&gh, &global, repo).unwrap();
+    let blocked = Box::pin(crate::land::check::check(
+        &forge,
+        &global,
+        &b,
+        repo,
+        7,
+        Some(&head),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        blocked.lines[1].status,
+        crate::land::check::Status::Missing,
+        "{}",
+        blocked.text()
+    );
+
     let thread = |commit: &str, priority, resolved| {
         json!({
             "id":"PRRT_land_1","isResolved":resolved,"comments":{"nodes":[{
@@ -2140,7 +2201,15 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         (middle.as_str(), "P2", false, false),
         (main.as_str(), "P1", false, false),
     ] {
-        let o = run(&scripted_gate(&[thread(commit, priority, resolved)])).await;
+        let nodes = [thread(commit, priority, resolved)];
+        let o = run(&scripted_gate(&nodes)).await;
+        let checked = report(&nodes).await;
+        assert_eq!(
+            checked.lines[3].status == crate::land::check::Status::Fails,
+            blocks,
+            "{}",
+            checked.text()
+        );
         if blocks {
             assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
             assert!(!o.approved());
@@ -2159,6 +2228,13 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     send(&middle, Family::Claude, Verdict::Findings).await;
     send(&middle, Family::Gpt, Verdict::Clean).await;
+    let checked = report(&[]).await;
+    assert_eq!(
+        checked.lines[1].status,
+        crate::land::check::Status::Missing,
+        "{}",
+        checked.text()
+    );
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
 
@@ -2221,6 +2297,64 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
     assert!(o.line.contains("receipt r1/gemini"), "{}", o.line);
+
+    // A broken build record denies the regeneration proof, but the proven
+    // parent must still be checked for bot findings.
+    let generated = commit("g.txt");
+    let recipe = format!(
+        "{}[[generated]]\nstep = \"check\"\npaths = [\"g.txt\"]\n",
+        GATE_RECIPE.replace("demo", repo)
+    );
+    let (_, rev) = hgl_ai_build::store::recipe_put(&b, &recipe, None)
+        .await
+        .unwrap();
+    let vkey = hgl_ai_proto::build::verdict_key(repo, 7, "linux", &generated, &main, rev);
+    let tree = git(path, &["rev-parse", "HEAD^{tree}"]);
+    b.state_put(
+        &vkey,
+        &format!("{generated} {main} pass b-gen-1 linux-a r{rev} tree={tree}"),
+    )
+    .await
+    .unwrap();
+    b.build_put(&hgl_ai_proto::build::run_key("b-gen-1"), b"{")
+        .await
+        .unwrap();
+    let mut configured = s.clone();
+    configured.gates.get_mut(repo).unwrap().verdicts = vec!["linux".into()];
+    let gh = script(&generated, &[thread(&head, "P1", false)]);
+    let forge = crate::forge::for_repo(&gh, &configured, repo).unwrap();
+    let report = Box::pin(crate::land::check::check(
+        &forge,
+        &configured,
+        &b,
+        repo,
+        7,
+        Some(&generated),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        report.lines[1].status,
+        crate::land::check::Status::Missing,
+        "{}",
+        report.text()
+    );
+    assert!(
+        report.lines[1].record.contains("run.b-gen-1"),
+        "{}",
+        report.text()
+    );
+    assert_eq!(
+        report.lines[3].status,
+        crate::land::check::Status::Fails,
+        "{}",
+        report.text()
+    );
+    assert!(
+        report.lines[3].record.contains("P0/P1"),
+        "{}",
+        report.text()
+    );
 }
 
 #[tokio::test]
@@ -4601,7 +4735,7 @@ async fn activate_recipes_imports_only_touched_recipes_and_preserves_overrides()
         );
 
     let forge = crate::forge::for_repo(&gh, &s, "hgl-ai").unwrap();
-    let report = crate::repo_config::activate_recipes(&forge, &s, &b, "hgl-ai", MERGE, false)
+    let report = activate_recipes(&forge, &s, &b, "hgl-ai", MERGE, Default::default())
         .await
         .unwrap();
     assert!(!report.unchanged);
@@ -4666,7 +4800,7 @@ async fn activate_recipes_refuses_missing_builder_tools_before_writing_unless_ov
         );
     let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
 
-    let error = crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE, false)
+    let error = activate_recipes(&forge, &s, &b, "alpha", MERGE, Default::default())
         .await
         .unwrap_err()
         .to_string();
@@ -4679,7 +4813,7 @@ async fn activate_recipes_refuses_missing_builder_tools_before_writing_unless_ov
     assert_eq!(current.revision, original);
     assert_eq!(current.value, b"original");
 
-    let report = crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE, true)
+    let report = activate_recipes(&forge, &s, &b, "alpha", MERGE, ALLOW_MISSING)
         .await
         .unwrap();
     assert_eq!(report.missing_tools.len(), 1);
@@ -4689,7 +4823,7 @@ async fn activate_recipes_refuses_missing_builder_tools_before_writing_unless_ov
     assert_eq!(active.value, recipe.as_bytes());
     assert_eq!(active.revision, report.imported[0].revision);
 
-    let confirmed = crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE, false)
+    let confirmed = activate_recipes(&forge, &s, &b, "alpha", MERGE, Default::default())
         .await
         .unwrap();
     assert!(confirmed.missing_tools.is_empty());
@@ -4703,7 +4837,7 @@ async fn activate_recipes_refuses_missing_builder_tools_before_writing_unless_ov
     b.build_put("recipe.alpha", b"original").await.unwrap();
     builder.missing_toolchains.clear();
     b.builder_put(&builder).await.unwrap();
-    let report = crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE, false)
+    let report = activate_recipes(&forge, &s, &b, "alpha", MERGE, Default::default())
         .await
         .unwrap();
     assert!(report.missing_tools.is_empty());
@@ -4713,30 +4847,31 @@ async fn activate_recipes_refuses_missing_builder_tools_before_writing_unless_ov
 }
 
 #[tokio::test]
-async fn activate_recipes_preflights_every_pending_recipe_before_any_write() {
+async fn activate_recipes_preflights_every_pending_recipe_and_retries_after_reader_upgrade() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let alpha_before = b.build_put("recipe.alpha", b"old-alpha").await.unwrap();
     let beta_before = b.build_put("recipe.beta", b"old-beta").await.unwrap();
-    let builder: hgl_ai_proto::build::BuilderRecord = serde_json::from_value(serde_json::json!({
-        "label": "linux-a",
-        "inbox": "builder-linux-a",
-        "platform": "linux",
-        "executor": "local",
-        "reachable": true,
-        "state": "active",
-        "slots": 1,
-        "busy": 0,
-        "toolchains": {"git": "fixture version"},
-        "missing_toolchains": ["nats-server"],
-        "updated_at": hgl_ai_proto::utc_now_stamp()
-    }))
-    .unwrap();
+    let mut builder: hgl_ai_proto::build::BuilderRecord =
+        serde_json::from_value(serde_json::json!({
+            "label": "linux-a",
+            "running_version": "2026.12.8",
+            "inbox": "builder-linux-a",
+            "platform": "linux",
+            "executor": "local",
+            "reachable": true,
+            "state": "active",
+            "slots": 1,
+            "busy": 0,
+            "toolchains": {"git": "fixture version"},
+            "missing_toolchains": ["nats-server"],
+            "updated_at": hgl_ai_proto::utc_now_stamp()
+        }))
+        .unwrap();
     b.builder_put(&builder).await.unwrap();
 
     let alpha = "repo = 'alpha'\n[[step]]\nname = 'test'\nrun = 'true'\nneeds = ['tool:git']\n";
-    let beta =
-        "repo = 'beta'\n[[step]]\nname = 'test'\nrun = 'true'\nneeds = ['tool:nats-server']\n";
+    let beta = "repo = 'beta'\n[[step]]\nname = 'test'\nrun = 'true'\nparallel_safe = true\nneeds = ['tool:nats-server']\n";
     let mut s = settings();
     s.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
     let parent = "a".repeat(40);
@@ -4766,11 +4901,39 @@ async fn activate_recipes_preflights_every_pending_recipe_before_any_write() {
             &config_file('e', "old-beta"),
         );
     let forge = crate::forge::for_repo(&gh, &s, "hgl-ai").unwrap();
-    let error = crate::repo_config::activate_recipes(&forge, &s, &b, "hgl-ai", MERGE, false)
+    let error = activate_recipes(&forge, &s, &b, "hgl-ai", MERGE, ALLOW_MISSING)
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("recipe beta was not activated"), "{error}");
+    for expected in [
+        "recipe beta was not activated",
+        "linux-a",
+        "2026.12.8",
+        "parallel_safe",
+        "--allow-old-readers",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+    let override_readers = RecipeOverrides {
+        allow_old_readers: true,
+        ..Default::default()
+    };
+    let error = activate_recipes(&forge, &s, &b, "hgl-ai", MERGE, override_readers)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("tool:nats-server"), "{error}");
+    builder.missing_toolchains.clear();
+    builder.running_version.clear();
+    b.builder_put(&builder).await.unwrap();
+    let error = activate_recipes(&forge, &s, &b, "hgl-ai", MERGE, Default::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unreported") && error.contains("parallel_safe"),
+        "{error}"
+    );
     for (key, revision, value) in [
         ("recipe.alpha", alpha_before, b"old-alpha".as_slice()),
         ("recipe.beta", beta_before, b"old-beta".as_slice()),
@@ -4780,6 +4943,22 @@ async fn activate_recipes_preflights_every_pending_recipe_before_any_write() {
         assert_eq!(current.value, value, "{key}");
     }
     assert!(b.build_get("recipe.hgl-ai").await.unwrap().is_none());
+
+    builder.running_version = "2026.12.9".into();
+    b.builder_put(&builder).await.unwrap();
+    let report = activate_recipes(&forge, &s, &b, "hgl-ai", MERGE, Default::default())
+        .await
+        .unwrap();
+    assert!(report.old_readers.is_empty());
+    assert_eq!(report.imported.len(), 2);
+    assert_eq!(
+        b.build_get("recipe.alpha").await.unwrap().unwrap().value,
+        alpha.as_bytes()
+    );
+    assert_eq!(
+        b.build_get("recipe.beta").await.unwrap().unwrap().value,
+        beta.as_bytes()
+    );
 }
 
 #[tokio::test]
@@ -4822,7 +5001,7 @@ async fn activate_recipes_skips_unchanged_and_superseded_main_without_rollback()
             );
 
         let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
-        let report = crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE, false)
+        let report = activate_recipes(&forge, &s, &b, "alpha", MERGE, Default::default())
             .await
             .unwrap();
         assert!(report.unchanged);
@@ -4866,7 +5045,7 @@ async fn activate_recipes_fails_closed_on_invalid_toml_wrong_repo_and_cas_confli
             );
         let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
         assert!(
-            crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE, false)
+            activate_recipes(&forge, &s, &b, "alpha", MERGE, Default::default())
                 .await
                 .is_err()
         );
@@ -4918,7 +5097,7 @@ async fn activate_recipes_fails_closed_on_invalid_toml_wrong_repo_and_cas_confli
     let gh = ConcurrentWrite { gh, other: &other };
     let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
     assert!(
-        crate::repo_config::activate_recipes(&forge, &s, &b, "alpha", MERGE, false)
+        activate_recipes(&forge, &s, &b, "alpha", MERGE, Default::default())
             .await
             .is_err()
     );

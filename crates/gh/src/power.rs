@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use crate::{Error, Result, Settings, invalid};
-use hgl_ai_build::{driver, request, store};
+use hgl_ai_build_client::{request, store, summary};
 use hgl_ai_bus::{
     Bus,
     main_node::COORDINATOR_REPORTER,
@@ -445,7 +445,7 @@ fn displaced_not_run(
     job: &hgl_ai_proto::build::BuildJob,
     old: &BuilderRecord,
 ) -> hgl_ai_proto::build::Summary {
-    driver::not_run(
+    summary::not_run(
         request::queued(job, old),
         "sleep grace expired; no replacement builder available",
     )

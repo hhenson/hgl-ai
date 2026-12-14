@@ -21,6 +21,7 @@ struct Checkout {
     commits: Vec<String>,
     dir: Arc<tempfile::TempDir>,
     histories: BTreeMap<String, BTreeSet<String>>,
+    landing_trees: BTreeMap<String, Option<String>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -28,6 +29,8 @@ pub(crate) struct Candidate {
     pub pr: u64,
     pub head: String,
     pub seq: u64,
+    pub skip: bool,
+    pub predecessors: BTreeSet<String>,
     author: Option<Seat>,
     branch: String,
 }
@@ -49,6 +52,11 @@ impl Candidate {
 }
 
 impl Candidates {
+    /// The current heads and main, already fetched for this look.
+    pub(crate) fn checkout(&self, repo: &str) -> Option<&std::path::Path> {
+        self.git.get(repo).map(|git| git.dir.path())
+    }
+
     /// Use the queue's own judgement for a manual gate's explanation, including
     /// carried receipts, owner questions and holds beyond the PR labels.
     pub(crate) async fn outside(
@@ -81,7 +89,7 @@ impl Candidates {
             let facts =
                 Box::pin(gather.facts(*pr, Some(head.clone()), Ok(pull), FactsScope::Ahead))
                     .await?;
-            let (items, receipt) = decision(&facts, &shared);
+            let (items, receipt) = reviewed_decision(&facts, &shared);
             let reason = if items
                 .iter()
                 .any(|l| l.item == 7 && l.status != Status::Holds)
@@ -101,6 +109,21 @@ impl Candidates {
 
     pub(crate) fn stream(&self) -> &str {
         &self.stream
+    }
+
+    /// An ejected PR must pass on its own. The candidate checkout already
+    /// contains these pins and is invalidated whenever main or a head moves.
+    pub(crate) async fn landing_tree(&mut self, repo: &str, head: &str) -> Result<Option<String>> {
+        let git = self.git.get_mut(repo).expect("cached checkout");
+        if let Some(tree) = git.landing_trees.get(head) {
+            return Ok(tree.clone());
+        }
+        let tree = match history::merge_tree(git.dir.path(), &git.main, head).await? {
+            history::Prediction::Clean(tree) => Some(tree),
+            _ => None,
+        };
+        git.landing_trees.insert(head.to_owned(), tree.clone());
+        Ok(tree)
     }
 
     async fn refresh(&mut self, bus: &Bus, s: &Settings) -> Result<()> {
@@ -144,11 +167,13 @@ impl Candidates {
             self.git.remove(repo);
             return Ok(Vec::new());
         }
-        let mut open = forge.open_pr_heads(repo).await?;
+        let open = forge.open_pr_heads(repo).await?;
         self.open.extend(open.iter().map(|p| p.number));
-        let tips = open.iter().map(|p| p.head.clone()).collect();
-        open.retain(|p| evidence.contains_key(&(key.clone(), p.number)));
-        if open.is_empty() {
+        let reviewed: Vec<_> = open
+            .iter()
+            .filter(|p| evidence.contains_key(&(key.clone(), p.number)))
+            .collect();
+        if reviewed.is_empty() {
             self.git.remove(repo);
             return Ok(Vec::new());
         }
@@ -170,6 +195,7 @@ impl Candidates {
                         commits,
                         dir: dir.clone(),
                         histories: BTreeMap::new(),
+                        landing_trees: BTreeMap::new(),
                     },
                 );
                 dir
@@ -189,7 +215,7 @@ impl Candidates {
             rules,
         };
         let mut list = Vec::new();
-        for p in open {
+        for p in reviewed {
             let pr = p.number;
             let pull = forge.land_pull(repo, pr).await?;
             if pull.head != p.head {
@@ -217,18 +243,22 @@ impl Candidates {
                 list.push(Candidate {
                     pr,
                     branch: facts.pull.expect("read pull").branch,
-                    head: p.head,
+                    head: p.head.clone(),
                     seq,
+                    skip: facts.comparison.is_ok_and(|paths| {
+                        crate::gate::every_path_matches(&paths, &gather.rules.verdicts_skip_paths)
+                    }),
+                    predecessors: BTreeSet::new(),
                     author,
                 });
             }
         }
-        list.sort_by_key(|c| c.seq);
-        if list.len() > 1 {
+        list.sort_by_key(|c| c.pr);
+        if !list.is_empty() && open.len() > 1 {
             self.git
                 .get_mut(repo)
                 .expect("cached checkout")
-                .order_stack(&mut list, &tips)
+                .mark_stack(&mut list, &open)
                 .await?;
         }
         Ok(list)
@@ -236,11 +266,16 @@ impl Candidates {
 }
 
 impl Checkout {
-    /// Keep receipt order among unblocked candidates. A strict ancestor or
-    /// the winner of a shared-history tie must be projected first.
-    async fn order_stack(&mut self, list: &mut [Candidate], tips: &BTreeSet<String>) -> Result<()> {
+    /// Rank every open branch, including those awaiting review. Otherwise a
+    /// later receipt for a winning sibling could displace an existing prefix.
+    async fn mark_stack(
+        &mut self,
+        list: &mut [Candidate],
+        open: &[crate::forge::OpenPrHead],
+    ) -> Result<()> {
+        let tips: BTreeSet<_> = open.iter().map(|p| p.head.clone()).collect();
         let mut ranks = BTreeMap::new();
-        for c in list.iter() {
+        for c in open {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 self.histories.entry(c.head.clone())
             {
@@ -257,20 +292,22 @@ impl Checkout {
                     .map_err(|_| Error::Invalid("invalid queue ancestry".into()))?;
                 entry.insert(text.lines().map(str::to_owned).collect());
             }
-            ranks.insert(c.pr, stack::rank(&self.histories[&c.head], tips, c.pr));
+            ranks.insert(
+                c.number,
+                stack::rank(&self.histories[&c.head], &tips, c.number),
+            );
         }
-        for start in 0..list.len() {
-            let rest = &mut list[start..];
-            let next = rest
+        for c in list {
+            // At the same commit, the lower PR number ranks first.
+            // A descendant needs only one copy of that commit in its prefix.
+            c.predecessors = open
                 .iter()
-                .position(|c| {
-                    !rest.iter().any(|p| {
-                        ranks[&p.pr] < ranks[&c.pr]
-                            && !self.histories[&c.head].is_disjoint(&self.histories[&p.head])
-                    })
+                .filter(|p| {
+                    ranks[&p.number] < ranks[&c.pr]
+                        && !self.histories[&c.head].is_disjoint(&self.histories[&p.head])
                 })
-                .expect("minimum stack rank has no predecessor");
-            rest[..=next].rotate_right(1);
+                .map(|p| p.head.clone())
+                .collect();
         }
         Ok(())
     }

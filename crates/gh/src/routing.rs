@@ -1661,13 +1661,7 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         use crate::{coord, table};
         use chrono::Utc;
         let (gh, s, bus) = (self.gh, self.settings, self.bus);
-        let held = async || -> Result<bool> {
-            Ok(bus
-                .state_get(state::KEY_HOLD)
-                .await?
-                .is_some_and(|entry| table::hold_active(&entry.value, Utc::now())))
-        };
-        if held().await? {
+        if crate::guard::hold_now(bus).await?.is_some() {
             return Ok(false);
         }
         let through = bus.notes_tail().await?.1;
@@ -1682,7 +1676,7 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
             for repo in missing {
                 tracing::warn!("{}: no answer for this repository", s.full(&repo));
             }
-            if held().await? {
+            if crate::guard::hold_now(bus).await?.is_some() {
                 return Ok(false);
             }
             Box::pin(self.route_through(&infos, Utc::now(), through)).await
@@ -2797,7 +2791,7 @@ async fn merge_review_current(
     let repo = n.repo.as_deref().expect("merge review repo");
     let head = n.head.as_deref().expect("merge review head");
     let fallback = MergeReady::Forward(ReadyReason::MergeOnlyChanged);
-    if let Some(until) = crate::train::hold_now(bus).await? {
+    if let Some(until) = crate::guard::hold_now(bus).await? {
         return Err(Error::Held {
             until,
             before: "checking merge-only Ready".into(),

@@ -5,7 +5,7 @@
 //! the exact tree that lands. [`super::carry`] proves the history; this module proves the
 //! check, from the build's own summary, never from a verdict's prose.
 
-use hgl_ai_build::recipe::Generated;
+use hgl_ai_build_client::recipe::Generated;
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{StepStatus, VerdictValue};
 
@@ -22,6 +22,28 @@ pub(crate) struct GeneratedCarry {
     pub(crate) files: Vec<String>,
     /// The steps that check them, once each.
     pub(crate) steps: Vec<String>,
+}
+
+pub(crate) fn paths(declared: &[Generated]) -> Vec<String> {
+    declared
+        .iter()
+        .flat_map(|g| g.paths.iter().cloned())
+        .collect()
+}
+
+/// Bind the step summaries to the landing tree of the exact pair being judged.
+pub(crate) async fn verify(
+    carry: &GeneratedCarry,
+    trees: &crate::builds::LandingTrees,
+    bus: Option<&Bus>,
+    repo: &str,
+    head: &str,
+    base: &str,
+    states: &[(String, VerdictState)],
+) -> Result<Proof> {
+    let landing = trees.of(head, base).await;
+    let seen = evidence(bus, repo, states).await?;
+    Ok(judge(carry, landing.as_deref(), &seen))
 }
 
 impl GeneratedCarry {
@@ -177,7 +199,7 @@ async fn built(bus: Option<&Bus>, repo: &str, name: &str, raw: &str) -> Result<E
     let Some(bus) = bus else {
         return Ok(Evidence::Unjudged(format!("{name}: no hub connection")));
     };
-    let summary = hgl_ai_build::store::run_get(bus, &id)
+    let summary = hgl_ai_build_client::store::run_get(bus, &id)
         .await
         .map_err(|e| Error::Invalid(e.to_string()))?;
     let Some(s) = summary.filter(|s| s.repo == repo && !s.dirty && !s.worktree) else {
@@ -197,7 +219,7 @@ async fn built(bus: Option<&Bus>, repo: &str, name: &str, raw: &str) -> Result<E
 /// declaration: the carry is as it was.
 pub(crate) async fn declared(bus: Option<&Bus>, repo: &str) -> Vec<Generated> {
     let Some(bus) = bus else { return Vec::new() };
-    hgl_ai_build::store::recipe_get(bus, repo, None)
+    hgl_ai_build_client::store::recipe_get(bus, repo, None)
         .await
         .ok()
         .flatten()

@@ -1,7 +1,7 @@
 //! A dispatch describes the latest attempt for an exact pair. A previous
 //! attempt or another projected base can still be building the same tree.
 use super::*;
-use crate::builds::{alive, keeps_queue, live_builders, outstanding, read};
+use crate::builds::{VerdictSource, alive, keeps_queue, live_builders, outstanding, read};
 use hgl_ai_proto::build::{BuilderRecord, Platform, Summary};
 
 #[derive(Default)]
@@ -16,6 +16,9 @@ struct Job {
     name: String,
     platform: Platform,
     tree: Option<String>,
+    source: VerdictSource,
+    at_ready: bool,
+    replayable: bool,
     id: String,
 }
 
@@ -24,6 +27,7 @@ struct Pending {
     revision: u64,
     name: String,
     at_ready: bool,
+    replayable: bool,
 }
 
 impl Pending {
@@ -111,6 +115,7 @@ impl Active {
                         revision,
                         name,
                         at_ready: job.at_ready,
+                        replayable: job.at_ready && job.train_base.is_empty(),
                     },
                 );
             }
@@ -161,6 +166,7 @@ impl Active {
                 revision,
                 name,
                 at_ready,
+                replayable: false,
             };
             if job.want(recipe).pair(job.run.platform) == *pair {
                 pending.insert(id, job);
@@ -229,6 +235,12 @@ impl Active {
                     }
                 }
                 active.jobs.push(Job {
+                    source: VerdictSource {
+                        head: want.head.to_owned(),
+                        base: want.main.to_owned(),
+                    },
+                    at_ready: job.at_ready,
+                    replayable: job.replayable,
                     tree,
                     pair,
                     pr,
@@ -239,6 +251,64 @@ impl Active {
             }
         }
         Ok(active)
+    }
+
+    /// Before checkout a Ready outside the queue has no recorded tree. Only
+    /// replay a different pair for a requested PR. Its old main is normally
+    /// already present in the manual gate's fetch.
+    pub async fn recover_ready(
+        &mut self,
+        positions: &[Position],
+        dir: Option<&std::path::Path>,
+        trees: &LandingTrees,
+    ) {
+        for job in &mut self.jobs {
+            let VerdictSource { head, base } = &job.source;
+            if !job.replayable
+                || job.tree.is_some()
+                || !positions
+                    .iter()
+                    .any(|p| !p.skip && p.pr == job.pr && (&p.head != head || &p.base != base))
+            {
+                continue;
+            }
+            if let Some(dir) = dir
+                && let Ok(Prediction::Clean(tree)) = history::merge_tree(dir, base, head).await
+            {
+                job.tree = Some(tree);
+            } else {
+                job.tree = trees.of(head, base).await;
+            }
+        }
+    }
+
+    /// Avoid fetching Git on an ordinary Ready without a previous manual job.
+    pub async fn other_pair(
+        &self,
+        want: &Want<'_>,
+        trees: &LandingTrees,
+    ) -> Option<(&str, &VerdictSource)> {
+        let platform = verdict_platform(want.name)?;
+        let pair = want.pair(platform);
+        let mut candidates = self
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.pr == want.pr
+                    && job.name == want.name
+                    && job.platform == platform
+                    && job.pair != pair
+                    // A newer Ready cancels superseded Ready jobs. Manual
+                    // jobs survive a head change and can still judge the tree.
+                    && (!job.at_ready || job.source.head == want.head)
+                    && job.tree.is_some()
+            })
+            .peekable();
+        candidates.peek()?;
+        let tree = trees.of(want.head, want.main).await?;
+        candidates
+            .find(|job| job.tree.as_ref() == Some(&tree))
+            .map(|job| (job.id.as_str(), &job.source))
     }
 
     /// Exact dispatches can be shared across PRs. Tree verdicts live

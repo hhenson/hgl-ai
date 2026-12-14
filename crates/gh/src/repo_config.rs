@@ -1,7 +1,7 @@
 //! Activate reviewed repository configuration from the confirmed merge.
 
-use hgl_ai_build::preflight::{self, BuilderMissingTools};
-use hgl_ai_build::recipe::Recipe;
+use hgl_ai_build_client::preflight::{self, BuilderMissingTools, OldReader};
+use hgl_ai_build_client::recipe::Recipe;
 use hgl_ai_bus::{Bus, MAX_VALUE_BYTES};
 
 use crate::forge::Forge;
@@ -91,6 +91,8 @@ pub struct RecipeActivation {
     pub imported: Vec<ActivatedRecipe>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_tools: Vec<BuilderMissingTools>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub old_readers: Vec<OldReader>,
 }
 
 async fn target_repos(settings: &Settings, bus: &Bus, repo: &str) -> Result<Vec<String>> {
@@ -119,12 +121,19 @@ struct ActivationOutcome {
     main: Option<String>,
     imports: Vec<(String, String, u64)>,
     missing_tools: Vec<BuilderMissingTools>,
+    old_readers: Vec<OldReader>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct RecipeOverrides {
+    pub allow_missing: bool,
+    pub allow_old_readers: bool,
 }
 
 #[derive(Clone, Copy)]
 struct ActivationOptions {
     include_release: bool,
-    allow_missing: bool,
+    overrides: RecipeOverrides,
 }
 
 struct PendingConfig {
@@ -162,6 +171,7 @@ async fn activate_configs<F: Forge>(
     };
     let mut last_main = None;
     let mut pending = Vec::new();
+    let mut old_readers = Vec::new();
     let mut builders = None;
     let now = chrono::Utc::now().timestamp();
     let target_repos = target_repos(settings, bus, repo).await?;
@@ -218,17 +228,28 @@ async fn activate_configs<F: Forge>(
         let validated = config.validate(&target_repo, text)?;
         let missing = match (unchanged_revision, validated) {
             // An already-active identical write is confirmation, including the landing
-            // retry after an operator's explicit --allow-missing activation.
+            // retry after an operator's explicit override.
             (Some(_), _) => Vec::new(),
             (None, Some(recipe)) => {
                 if builders.is_none() {
                     builders = Some(bus.builders().await?);
                 }
-                preflight::missing_tools(&recipe, builders.as_ref().unwrap(), now)
+                let builders = builders.as_ref().unwrap();
+                old_readers.extend(
+                    preflight::check_readers(
+                        &target_repo,
+                        text,
+                        builders,
+                        now,
+                        options.overrides.allow_old_readers,
+                    )
+                    .map_err(invalid)?,
+                );
+                preflight::missing_tools(&recipe, builders, now)
             }
             (None, None) => Vec::new(),
         };
-        if !missing.is_empty() && !options.allow_missing {
+        if !missing.is_empty() && !options.overrides.allow_missing {
             return Err(invalid(format!(
                 "recipe {target_repo} was not activated; missing builder tools:\n{}\ninstall the missing tools or activate explicitly with --allow-missing",
                 preflight::diagnostics(&missing)
@@ -283,6 +304,7 @@ async fn activate_configs<F: Forge>(
         main: last_main,
         imports,
         missing_tools,
+        old_readers,
     })
 }
 
@@ -307,7 +329,7 @@ pub(crate) async fn activate<F: Forge>(
         merge.merge(),
         ActivationOptions {
             include_release: true,
-            allow_missing: false,
+            overrides: RecipeOverrides::default(),
         },
     )
     .await?;
@@ -321,8 +343,8 @@ pub(crate) async fn activate<F: Forge>(
 /// Commit-scoped recipe activation for a landed `merge_sha` on `source_repo` (no `Release`
 /// config and no landing lock). Shares target-repo discovery, `first_parent` blob comparison,
 /// `config_main_head` / `superseded` guard, recipe validation, and CAS `bus.build_update`
-/// with [`activate`]. Every changed pending recipe passes preflight before any write. Missing
-/// builder tools fail unless `allow_missing`; the override returns those gaps for the
+/// with [`activate`]. Every changed pending recipe passes preflight before any write. Explicit
+/// overrides for missing tools and old readers return those gaps for the
 /// operator warning. Confirming identical active bytes does not re-gate a landing retry.
 pub async fn activate_recipes<F: Forge>(
     forge: &F,
@@ -330,7 +352,7 @@ pub async fn activate_recipes<F: Forge>(
     bus: &Bus,
     source_repo: &str,
     merge_sha: &str,
-    allow_missing: bool,
+    overrides: RecipeOverrides,
 ) -> Result<RecipeActivation> {
     hgl_ai_proto::build::check_repo(source_repo)
         .map_err(|e| invalid(format!("invalid repository name: {e}")))?;
@@ -345,7 +367,7 @@ pub async fn activate_recipes<F: Forge>(
         merge_sha,
         ActivationOptions {
             include_release: false,
-            allow_missing,
+            overrides,
         },
     )
     .await?;
@@ -365,5 +387,6 @@ pub async fn activate_recipes<F: Forge>(
         unchanged: imported.is_empty(),
         imported,
         missing_tools: outcome.missing_tools,
+        old_readers: outcome.old_readers,
     })
 }

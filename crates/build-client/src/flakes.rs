@@ -309,7 +309,10 @@ mod tests {
 
     #[test]
     fn one_outcome_per_step_and_execution_in_the_window() {
-        let mut run = crate::summary::tests::sample();
+        let mut run: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "20261127-083000-3fa9c1", "repo": "demo", "host": "lab1", "platform": "linux",
+            "executor": "local", "status": "fail", "started_at": "20261127T083000Z", "log_dir": "", "steps": []
+        })).unwrap();
         run.ended_at = Some("20261201T080000Z".into());
         let mut flaky = StepSummary::new("unit", StepStatus::Pass);
         flaky.flaky = true;

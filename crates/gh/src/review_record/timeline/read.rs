@@ -217,15 +217,15 @@ pub async fn day<F: Forge>(
         return Err(invalid("no pull request of that day could be read"));
     }
     let mut report = table::report(day, zone.name(), &timelines, unread);
-    report.admission = hgl_ai_build::store::admission_stats(bus, |at| zone.date(at) == day)
+    report.admission = hgl_ai_build_client::store::admission_stats(bus, |at| zone.date(at) == day)
         .await
         .ok();
-    let window = hgl_ai_build::flakes::Window::ThroughDay(day, zone);
+    let window = hgl_ai_build_client::flakes::Window::ThroughDay(day, zone);
     if !window.covered(Utc::now()) {
         report.flake_notice = Some("Step flake rates incomplete for this seven-day window.");
     } else {
         let included = |name: &str| s.repos.iter().any(|repo| repo_key(repo) == repo_key(name));
-        match hgl_ai_build::flakes::rates_where(bus, window, included).await {
+        match hgl_ai_build_client::flakes::rates_where(bus, window, included).await {
             Ok(rows) => {
                 report.flaky_steps = rows.into_iter().filter(|r| r.move_to_integration).collect()
             }

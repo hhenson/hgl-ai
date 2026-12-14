@@ -12,6 +12,7 @@ use hgl_ai_cap::{CapSpec, Method};
 use hgl_ai_proto::build::Platform;
 use hgl_ai_tree::Git;
 
+pub(crate) mod ccache;
 mod hgraph_sdk;
 
 use super::launch::Launcher;
@@ -1078,6 +1079,9 @@ fn inherited_step(
 
 fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
     let mut cmd = Command::new("/bin/sh");
+    if step.env.iter().any(|(k, _)| k == ccache::TOOL_ENV) {
+        ccache::clear_inherited(&mut cmd);
+    }
     if ws.job.is_some() {
         // An old service drop-in can pin a different release. Match the
         // env -i launchers and accept only the job's explicit values.
@@ -1547,6 +1551,22 @@ cargo fetch --offline --locked --target "$host""#;
             }
         }
         self.plain_sources(ws, sources, log_dir, cancel)
+    }
+
+    fn stage_ccache(
+        &self,
+        ws: &Workspace,
+        source: &crate::recipe::Source,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Option<super::CxxTools> {
+        match self.ccache_tools(ws, source, log_dir, cancel) {
+            Ok(tools) => Some(tools),
+            Err(error) => {
+                tracing::warn!(%error, "ccache unavailable, compiling normally");
+                None
+            }
+        }
     }
 
     fn prepare_step_dirs(&self, ws: &Workspace, indices: &[usize]) -> Result<String, HostError> {
@@ -2796,6 +2816,23 @@ touch "$TMPDIR/proof""#
                 |(name, value)| name == key && value == Some(std::ffi::OsStr::new("selected"))
             ));
         }
+        step.env.push(("CCACHE_MAXSIZE".into(), "32G".into()));
+        assert!(
+            !direct_step(&ws, &step)
+                .get_envs()
+                .any(|(k, v)| { k.as_encoded_bytes().starts_with(b"CCACHE_") && v.is_none() })
+        );
+        step.env.push((ccache::TOOL_ENV.into(), "ccache".into()));
+        let cmd = direct_step(&ws, &step);
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"CCACHE_") && key != "CCACHE_MAXSIZE" {
+                assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
+            }
+        }
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "CCACHE_MAXSIZE" && v == Some(std::ffi::OsStr::new("32G")))
+        );
     }
 
     #[test]
