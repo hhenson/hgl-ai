@@ -796,6 +796,7 @@ paths = ["docs/**"]
                 ["runtime-sanitize", "runtime-sanitize-test"].map(|name| format!("{prefix}{name}"));
             for (path, native, core_input) in [
                 ("crates/hgl_source/src/lib.rs", false, true),
+                ("crates/hgl_diagnostics/src/lib.rs", false, true),
                 ("crates/hgl_lexer/src/lib.rs", false, true),
                 ("crates/hgl_parser/src/lib.rs", false, true),
                 ("crates/hgl_runner/src/lib.rs", false, true),

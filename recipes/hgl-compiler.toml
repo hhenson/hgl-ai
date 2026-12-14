@@ -691,7 +691,7 @@ paths = [
     "rust-toolchain*", "crates/*/Cargo.toml", "crates/*/build.rs",
     "crates/hgl_hgraph*/src/**", "crates/hgl_cpp*/src/**", "crates/hgl_targets/src/**",
     "crates/hgl_hgraph/ci/**", "crates/hgl_cpp/ci/**",
-    "crates/hgl_driver/src/**", "crates/hgl_cli/src/**",
+    "crates/hgl_driver/src/**", "crates/hgl_cli/src/**", "crates/hgl_diagnostics/src/lib.rs",
     "crates/hgl_source/src/**", "crates/hgl_lexer/src/**", "crates/hgl_parser/src/**",
     "crates/hgl_analyser/src/**", "crates/hgl_lower/src/**", "crates/hgl_runner/src/**",
     "crates/hgl_build_tool/src/main.rs", "crates/hgl_build_tool/src/core_gate*",
