@@ -118,6 +118,14 @@ async fn rerun_reoffered_after_the_failure_counts_by_delivery() {
     run.status = BuildStatus::Pass;
     let delivery = publish_request(bus, &job, &format!("reoffer-{}-{first}", job.id)).await;
     assert!(first < seq && seq < delivery);
+    for early in [first, seq] {
+        assert!(
+            runs::rerun::failures(bus, &job, run.platform, t.r.rev().await, Some(early))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     let movement = json!({"through":first,"job":job,"from":"source","to":run.host});
     bus.state_put(&move_key(&job.id), &movement.to_string())
         .await
@@ -216,6 +224,108 @@ async fn rerun_at_or_below_the_failure_delivery_cannot_clear_it() {
         assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Fail(_)));
         assert!(verify_ask(&fx, bus, 7, &t.r.head, ask).await.is_err());
         bus.verdict_del(&hint).await.unwrap();
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn rerun_rejects_an_unauthenticated_legacy_failure_delivery() {
+    use hgl_ai_proto::build::{StepStatus, StepSummary, reply_seat};
+    let t = Rig::manual(false).await;
+    let bus = &t.r.b;
+    let report = t.ask("7").await;
+    let gate = t.jobs().await.remove(0);
+    let mut failed = t.run(&gate).await;
+    failed.tree = Some(report.positions[0].tree.clone());
+    failed.base_sha.clone_from(&gate.base);
+    failed.total_steps = Some(1);
+    failed
+        .steps
+        .push(StepSummary::new("check", StepStatus::Fail));
+    failed.status = BuildStatus::Fail;
+    assert!(
+        runs::verdict_put_claimed(bus, &gate, &failed, None, 41)
+            .await
+            .unwrap()
+    );
+    assert!(
+        runs::run_put_claimed(bus, &failed, &gate, 41)
+            .await
+            .unwrap()
+    );
+
+    // A role-account seat can write the legacy verdict. Make the pass at 40
+    // look later than the gate by changing only the failed delivery.
+    let key = t.r.key(&gate.head, &t.main).await;
+    let raw = bus.verdict_get(&key).await.unwrap().unwrap().value;
+    let forged = raw.replace("@41 ", "@39 ");
+    assert_ne!(raw, forged);
+    bus.verdict_del(&key).await.unwrap();
+    bus.state_put(&key, &forged).await.unwrap();
+    let mut job = gate.clone();
+    job.verdict = None;
+    job.at_ready = false;
+    job.recipe_rev = failed.recipe_rev;
+    job.id = "20261214-130000-0abcde".into();
+    job.reply_to = reply_seat(&job.id).unwrap();
+    let mut pass = failed.clone();
+    pass.id.clone_from(&job.id);
+    pass.status = BuildStatus::Pass;
+    pass.steps[0].status = StepStatus::Pass;
+    let hint = runs::rerun::key("demo", 7, &gate.id);
+    let fx = t.queue_forge(false);
+    let ask = format!(
+        "Land: demo#7 head {}\nBuilds: {} {}\n",
+        t.r.head, t.r.name, job.id
+    );
+    for mirrored in [false, true] {
+        if mirrored {
+            // A real completion for another gate at 39 cannot authenticate
+            // the copied value either.
+            let mut other = gate.clone();
+            other.issue = 8;
+            other.id = "20261214-125959-0abcde".into();
+            other.reply_to = reply_seat(&other.id).unwrap();
+            let mut unrelated = failed.clone();
+            unrelated.issue = Some(8);
+            unrelated.id.clone_from(&other.id);
+            assert!(
+                runs::run_put_claimed(bus, &unrelated, &other, 39)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !runs::verdict_put_claimed(bus, &gate, &failed, None, 41)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(bus.verdict_get(&key).await.unwrap().unwrap().value, forged);
+        }
+        assert_eq!(
+            runs::read_recorded(bus, &key, &gate.head, &t.main)
+                .await
+                .unwrap()
+                .0,
+            forged
+        );
+        assert!(
+            runs::rerun::failures(bus, &job, pass.platform, t.r.rev().await, Some(40))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        if !mirrored {
+            assert!(runs::run_put_claimed(bus, &pass, &job, 40).await.unwrap());
+            assert!(bus.verdict_get(&hint).await.unwrap().is_none());
+            // Force a stale index so readers must independently reject it.
+            bus.verdict_put(&hint, &job.id).await.unwrap();
+        }
+        assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Fail(_)));
+        assert!(
+            verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+                .await
+                .is_err()
+        );
     }
     t.r.stop().await;
 }

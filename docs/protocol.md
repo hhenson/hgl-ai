@@ -1009,9 +1009,11 @@ Builders write verdicts to both buckets until cutover. Gate readers prefer a fin
 
 For a failed gate, `HGL_VERDICTS/verdict.<repo>.<pr>.rerun.<failed-id>` lists
 space-separated candidate build IDs (BUILD-15). Builders append by CAS before
-committing the run. A reader verifies the winning run against the builder's
-protected `completion.<seq>` and checks the same inputs and coverage. The
-completion's delivery must exceed the failed verdict's delivery. Re-offers
+committing the run. The builder and readers require a protected
+`completion.<seq>` matching the failed verdict and its exact key, even if the
+verdict came through the legacy mirror. Without it the failure stands.
+Readers verify the winning run against its own protected completion and
+check inputs and coverage. Its delivery must exceed the failed gate's. Re-offers
 use their new delivery. A path skip needs the same exclusion in the gate
 completion.
 Retention keeps indexed passes until PR cleanup. A verified replacement can

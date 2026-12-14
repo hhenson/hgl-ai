@@ -17,10 +17,15 @@ fn candidate(job: &BuildJob) -> bool {
             .is_some_and(|b| hgl_ai_proto::check_head(b).is_ok())
 }
 
-/// Only the delivery the builder actually ran can supersede a failed gate.
-/// The movement journal fences ownership but cannot establish this order.
-pub fn later(fail: &VerdictValue, delivery: u64) -> bool {
-    fail.delivery.is_some_and(|seq| seq > 0 && delivery > seq)
+/// A gate failure authenticated by its builder's protected completion.
+pub struct Failure {
+    completion: BuildCompletion,
+}
+
+impl Failure {
+    pub fn precedes(&self, delivery: u64) -> bool {
+        self.completion.delivery < delivery
+    }
 }
 
 /// Keep verified candidates until PR cleanup deletes the protected index.
@@ -53,14 +58,15 @@ pub(super) async fn retained(bus: &Bus, run: &Summary, bytes: &[u8]) -> Result<b
     Ok(false)
 }
 
-/// Read the builder's original plan and projection, never the mutable run row.
-pub async fn gate_completion(
+/// Even a protected verdict can have been copied from the seat-writable
+/// legacy mirror. Use its delivery only to locate the builder's evidence.
+pub async fn verified_failure(
     bus: &Bus,
-    job: &BuildJob,
-    platform: Platform,
+    key: &str,
     fail: &VerdictValue,
-) -> Result<Option<BuildCompletion>, StoreError> {
-    let Some(seq) = fail.delivery else {
+) -> Result<Option<Failure>, StoreError> {
+    let (VerdictWord::Fail, Some(seq), Some(recipe)) = (fail.word, fail.delivery, fail.recipe)
+    else {
         return Ok(None);
     };
     let Some(entry) = bus.build_get(&completion_delivery_key(seq)).await? else {
@@ -72,23 +78,18 @@ pub async fn gate_completion(
     let s = &c.summary;
     Ok((c.check().is_ok()
         && c.delivery == seq
-        && c.job.verdict.as_deref().and_then(verdict_platform) == Some(platform)
-        && c.job.issue == job.issue
-        && c.job.repo == job.repo
+        && c.job.verdict_key(recipe).as_deref() == Some(key)
+        && c.job.verdict.as_deref().and_then(verdict_platform) == Some(s.platform)
         && s.status == BuildStatus::Fail
-        && s.platform == platform
+        && !s.narrowed()
         && Some(&s.id) == fail.id.as_ref()
         && Some(&s.host) == fail.builder.as_ref()
         && c.job.head == fail.head
         && c.job.base.as_ref() == Some(&fail.main)
+        && s.base_sha == c.job.base
         && s.tree == fail.tree
         && s.recipe_rev == fail.recipe)
-        .then_some(c))
-}
-
-pub struct Failure {
-    verdict: VerdictValue,
-    completion: Option<BuildCompletion>,
+        .then_some(Failure { completion: c }))
 }
 
 /// Both mac aliases can have a failure. A submission preview has no sequence yet.
@@ -108,19 +109,15 @@ pub async fn failures(
     for name in std::iter::once(platform.as_str()).chain(alias) {
         let key = verdict_key(&job.repo, job.issue, name, &job.head, base, recipe);
         if let Some(v) = recorded_verdict(bus, &key, &job.head, base).await?
-            && v.word == VerdictWord::Fail
             && v.recipe == Some(recipe)
             && v.tree.is_some()
             && v.id
                 .as_ref()
                 .is_some_and(|id| id != &job.id && check_build_id(id).is_ok())
-            && v.delivery.is_some()
-            && seq.is_none_or(|delivery| later(&v, delivery))
+            && let Some(failure) = verified_failure(bus, &key, &v).await?
+            && seq.is_none_or(|delivery| failure.precedes(delivery))
         {
-            found.push(Failure {
-                completion: gate_completion(bus, job, platform, &v).await?,
-                verdict: v,
-            });
+            found.push(failure);
         }
     }
     Ok(found)
@@ -129,7 +126,7 @@ pub async fn failures(
 pub fn projection(failed: &[Failure]) -> &[String] {
     failed
         .iter()
-        .filter_map(|f| f.completion.as_ref().map(|c| c.job.train_base.as_slice()))
+        .map(|f| f.completion.job.train_base.as_slice())
         .find(|parts| !parts.is_empty())
         .unwrap_or_default()
 }
@@ -195,16 +192,10 @@ pub(super) async fn index(
         return Ok(indexed);
     };
     for fail in failures(bus, job, run.platform, recipe, Some(seq)).await? {
-        if let Some(id) = &fail.verdict.id
-            && let Some(stored) = recipe_get(bus, &job.repo, Some(recipe)).await?
-            && covers(
-                &stored.recipe,
-                job,
-                run,
-                &fail.verdict,
-                fail.completion.as_ref(),
-            )
+        if let Some(stored) = recipe_get(bus, &job.repo, Some(recipe)).await?
+            && covers(&stored.recipe, job, run, &fail)
         {
+            let id = &fail.completion.job.id;
             append(bus, &key(&job.repo, job.issue, id), &job.id).await?;
             indexed.push(id.clone());
         }
@@ -213,13 +204,8 @@ pub(super) async fn index(
 }
 
 /// A path or trigger exclusion is legitimate, an unstarted required step is not.
-pub fn covers(
-    recipe: &Recipe,
-    job: &BuildJob,
-    run: &Summary,
-    fail: &VerdictValue,
-    original: Option<&BuildCompletion>,
-) -> bool {
+pub fn covers(recipe: &Recipe, job: &BuildJob, run: &Summary, failure: &Failure) -> bool {
+    let fail = &failure.completion.summary;
     let Ok(plan) = recipe.plan(run.platform, None) else {
         return false;
     };
@@ -231,13 +217,14 @@ pub fn covers(
         && run.reused.is_none()
         && run.status == BuildStatus::Pass
         && !run.narrowed()
-        && run.head.as_ref() == Some(&fail.head)
-        && run.base.as_ref() == Some(&fail.main)
+        && run.platform == fail.platform
+        && run.head == fail.head
+        && run.base == fail.base
         && run.base_sha == run.base
         && run.tree.is_some()
         && run.tree == fail.tree
-        && run.recipe_rev == fail.recipe
-        && job.recipe_rev.is_none_or(|r| Some(r) == fail.recipe)
+        && run.recipe_rev == fail.recipe_rev
+        && job.recipe_rev.is_none_or(|r| Some(r) == fail.recipe_rev)
         && !plan.is_empty()
         && run.total_steps == u32::try_from(plan.len()).ok()
         && plan.len() == run.steps.len()
@@ -255,13 +242,11 @@ pub fn covers(
                                 || (step.paths.is_some()
                                     && result.trigger_skip.is_none()
                                     && result.selection == Some(StepSelection::Unrelated)
-                                    && original.and_then(|c| c.summary.steps.get(i)).is_some_and(
-                                        |old| {
-                                            old.name == step.name
-                                                && old.status == StepStatus::Skipped
-                                                && old.selection == Some(StepSelection::Unrelated)
-                                        },
-                                    ))
+                                    && fail.steps.get(i).is_some_and(|old| {
+                                        old.name == step.name
+                                            && old.status == StepStatus::Skipped
+                                            && old.selection == Some(StepSelection::Unrelated)
+                                    }))
                         }
                         _ => false,
                     }

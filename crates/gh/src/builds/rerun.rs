@@ -113,10 +113,16 @@ async fn replacements(
     else {
         return Ok(confirmed);
     };
+    let Some(failure) = store::rerun::verified_failure(bus, &w.key(), fail)
+        .await
+        .map_err(store_err)?
+    else {
+        return Ok(confirmed);
+    };
     for candidate in hint.value.split_whitespace().rev() {
         if check_build_id(candidate).is_ok()
             && candidate != id
-            && let Some(pass) = Box::pin(verify(bus, w, fail, id, candidate)).await?
+            && let Some(pass) = Box::pin(verify(bus, w, &failure, id, candidate)).await?
         {
             confirmed.push(pass);
             if !all {
@@ -130,7 +136,7 @@ async fn replacements(
 async fn verify(
     bus: &Bus,
     w: &Want<'_>,
-    fail: &VerdictValue,
+    failure: &store::rerun::Failure,
     id: &str,
     candidate: &str,
 ) -> Result<Option<Replacement>> {
@@ -154,19 +160,16 @@ async fn verify(
     let Ok(job) = Box::pin(completion_confirms(bus, &record, entry.revision)).await? else {
         return Ok(None);
     };
-    if job.issue != w.pr || !store::rerun::later(fail, proof.delivery) {
+    if job.issue != w.pr || !failure.precedes(proof.delivery) {
         return Ok(None);
     }
-    let original = store::rerun::gate_completion(bus, &job, run.platform, fail)
-        .await
-        .map_err(store_err)?;
     let Some(recipe) = store::recipe_get(bus, w.repo, Some(w.recipe))
         .await
         .map_err(store_err)?
     else {
         return Ok(None);
     };
-    if !store::rerun::covers(&recipe.recipe, &job, run, fail, original.as_ref()) {
+    if !store::rerun::covers(&recipe.recipe, &job, run, failure) {
         return Ok(None);
     }
     let Some(mut pass) = VerdictValue::of(run) else {
