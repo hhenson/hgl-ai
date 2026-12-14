@@ -151,7 +151,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
   defaults to `HGL_AI_CHANGED_PATHS` there).
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
-- To audit both tiers on one platform, run
+- `test-schedule` lists the default and `integration-tests` workspace cases on
+  nightly and release builds or on request with
+  `hgl-ai build run --steps test-schedule`. It also lists each
+  recipe command separately because a package build can resolve different
+  dependency features. Test steps must run on all triggers and cover their
+  packages or the focused paths recorded in the audit. The release override
+  test must appear in its release build. Empty filters and unscheduled cases
+  fail discovery. Ignored default tests need an explicit `--ignored` selection
+  or a manual exclusion. Run `cargo run --locked -p hgl-ai-ci -- test-schedule`
+  for discovery alone.
+- To audit execution in both tiers on one platform, run
   `cargo run --locked -p hgl-ai-ci -- test-inventory inventory.json` at the
   checkout root with the full recipe toolset. The command discovers and runs
   each Cargo and Vitest selection, including the checkout-local Cargo layout
