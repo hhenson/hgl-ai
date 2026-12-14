@@ -236,6 +236,71 @@ fn an_unreclaimed_entry_blocks_collection_but_not_reads_or_slot_cleanup() {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn an_immutable_unindexed_entry_blocks_collection_until_removal_succeeds() {
+    use crate::exec::Executor;
+    use std::os::fd::AsRawFd;
+
+    struct Immutable(File, u32);
+    impl Drop for Immutable {
+        fn drop(&mut self) {
+            // SAFETY: restore the fixture's original flags even on panic.
+            unsafe { libc::fchflags(self.0.as_raw_fd(), self.1) };
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let local = Local::new(root.into(), Default::default(), Default::default());
+    let open = || CxxStore::new(root, "demo", 1 << 20);
+    let tree = "a".repeat(40);
+    let history = format!("{} {tree}", "b".repeat(40));
+    let first = workspace(root);
+    fs::write(Path::new(&first.build).join("ccache/object"), "seed").unwrap();
+    open().publish(&first, &tree, true).unwrap();
+    let seed = open().select(&history).unwrap().unwrap();
+
+    // No reader holds this entry. Each sweep attempts to remove it.
+    let orphan = open().entry("1");
+    fs::create_dir_all(orphan.join("cache")).unwrap();
+    let object = orphan.join("cache/object");
+    let file = File::create_new(&object).unwrap();
+    let flags = rustix::fs::fstat(&file).unwrap().st_flags;
+    // SAFETY: the fixture created and holds this file through flag restoration.
+    assert_eq!(
+        unsafe { libc::fchflags(file.as_raw_fd(), flags | libc::UF_IMMUTABLE) },
+        0
+    );
+    let immutable = Immutable(file, flags);
+    for _ in 0..3 {
+        let ws = workspace(root);
+        let incoming = Path::new(&ws.build).join("ccache/object");
+        fs::write(&incoming, "incoming").unwrap();
+        open().publish(&ws, &tree, false).unwrap();
+        assert_eq!(fs::read(&incoming).unwrap(), b"incoming");
+        local.cleanup(&ws).unwrap();
+        assert!(!Path::new(&ws.build).exists());
+        let selected = open().select(&history).unwrap().unwrap();
+        assert_eq!(selected.path, seed.path);
+        assert_eq!(fs::read(selected.path.join("object")).unwrap(), b"seed");
+        let index = open().index().unwrap();
+        assert!(index.collection_blocked);
+        assert_eq!(index.records.len(), 1);
+        assert!(orphan.is_dir());
+        assert_eq!(identity_and_access(&object).2, flags | libc::UF_IMMUTABLE);
+    }
+    drop(immutable);
+    assert_eq!(identity_and_access(&object).2, flags);
+    let next = workspace(root);
+    open().publish(&next, &tree, false).unwrap();
+    assert!(!Path::new(&next.build).join("ccache").exists());
+    assert!(!orphan.exists());
+    assert_eq!(open().index().unwrap().records.len(), 2);
+    drop(seed);
+    discard(&open().root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn retained_writer_cannot_change_a_published_session_cache() {
     use std::io::Write as _;
     let tmp = tempfile::tempdir().unwrap();
