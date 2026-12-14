@@ -151,7 +151,6 @@ impl Coordinator {
             let main = forge.main_head(repo).await?;
             let list = self.candidates.read(forge, s, bus, repo, &main).await?;
             let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
-            let dispatched = entry.as_ref().map(|e| e.created_nanos);
             let record = entry
                 .map(|e| serde_json::from_str::<Record>(&e.value))
                 .transpose()
@@ -204,7 +203,6 @@ impl Coordinator {
             .await?;
             let mut round = Round {
                 revision,
-                dispatched: dispatched.filter(|_| record.coordinator),
                 forge,
                 s,
                 list: &list,
@@ -229,7 +227,6 @@ impl Coordinator {
 
 struct Round<'a, F> {
     revision: u64,
-    dispatched: Option<i128>,
     forge: &'a F,
     s: &'a Settings,
     list: &'a [Candidate],
@@ -311,7 +308,6 @@ impl Replacement<'_> {
         // H1 records its order before dispatch. Recover that order if the
         // lease expired before we could checkpoint the completed projection.
         let mut order = order::Order::new(&old.targets, &old.positions, round.interrupted);
-        Box::pin(old.migrate_returns(self.bus, round, &mut next.failed)).await?;
         order.recover(&mut next.failed, &old.targets, round.queue_revision);
         Box::pin(self.admit(round, &mut next, &mut order)).await?;
         let policy_changed = old.recipe != next.recipe

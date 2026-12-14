@@ -887,12 +887,20 @@ async fn identical_dispatch_pins_still_checkpoint_a_return_before_the_next_join(
     bus.state_put("coord.ahead.demo", &three.to_string())
         .await
         .unwrap();
-    // A duplicate receipt must not erase proof of the earlier return.
+    // Treat a pending legacy notice as an ejection. With its own pass
+    // and a later clean receipt, #9 joins behind #7.
     t.review(9, &t.c, Verdict::Clean).await;
     t.reconcile(&mut Coordinator::default(), false)
         .await
         .unwrap();
-    assert_eq!(t.snapshot().await["targets"], three["targets"]);
+    assert_eq!(
+        t.snapshot().await["targets"],
+        json!([
+            three["targets"][0],
+            three["targets"][2],
+            three["targets"][1]
+        ])
+    );
     // An identical legacy pin can instead be the interrupted ejection.
     // A receipt after the checkpoint cannot prove a completed return.
     three["failed"]["9"]["through"] = json!(bus.notes_window().await.unwrap().2);
