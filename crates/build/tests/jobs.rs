@@ -5635,6 +5635,7 @@ async fn a_pooled_handover_admits_against_the_outgoing_reservations() {
             .unwrap();
         assert!(launched.start_offset_ms.is_some());
         assert!(launched.admission_wait_ms.is_some());
+        assert!(launched.jobs.is_some_and(|jobs| jobs > 0));
     }
     let m = marks(&r);
     let at = |line: String| {

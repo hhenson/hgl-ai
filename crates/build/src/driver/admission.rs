@@ -313,6 +313,12 @@ impl Host {
         self.ledger.is_some()
     }
 
+    /// Use the existing ledger wake to keep a recent CPU baseline even
+    /// when all steps are running. Admission still samples under the gate.
+    pub(super) fn refresh_capacity(&self) {
+        let _ = (self.sample)();
+    }
+
     /// Rewrite this pool's record if its last write failed (hgl-ai#1530 r23): a pool that
     /// tore the write of its last release and then went idle would otherwise leave its
     /// peers stopped on that record until it reserved again. The lane calls this each
@@ -1480,6 +1486,99 @@ mod tests {
                 .is_none()
         );
         assert_eq!(state.head(), Some(Duration::from_secs(119)));
+    }
+
+    #[test]
+    fn late_cpu_ramp_limits_local_and_handover_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let measured = Arc::new(Mutex::new(Capacity {
+            bytes: 128 << 30,
+            cores: 32,
+            since: None,
+        }));
+        let pool = || {
+            let reading = measured.clone();
+            Host::with_ledger(
+                128 << 30,
+                move || Ok(*reading.lock().unwrap()),
+                true,
+                Some(Ledger::open(dir.path()).unwrap()),
+            )
+        };
+        let (local, incoming) = (pool(), pool());
+        let client = local.build().client(|| {});
+        let step = step("memory_per_job_mib=512");
+        let first = client.admit(0, "demo", &step, 2).unwrap().unwrap();
+        let second = client.admit(1, "demo", &step, 1).unwrap().unwrap();
+        for held in [&first, &second] {
+            assert_eq!(held.jobs, 16);
+            held.registration()
+                .record_start(None, Duration::from_secs(1));
+        }
+        let check = |window: &mut CpuWindow, at, ticks, expected| {
+            let cores = window.update(32, Duration::from_secs(at), ticks).unwrap();
+            *measured.lock().unwrap() = Capacity {
+                bytes: 128 << 30,
+                cores,
+                since: window.since,
+            };
+            for pool in [&local, &incoming] {
+                let c = pool.build().client(|| {});
+                assert_eq!(
+                    c.admit(0, "demo", &step, 1).unwrap().unwrap().jobs,
+                    expected
+                );
+            }
+        };
+        // Two one-core setups from seconds 1 to 3, then all 32 cores busy.
+        // The four-second average still shows 23 idle cores.
+        let mut sparse = CpuWindow::default();
+        check(&mut sparse, 0, "cpu 0 0 0 0", 2);
+        check(&mut sparse, 4, "cpu 36 0 0 92", 2);
+        let mut delayed = CpuWindow::default();
+        check(&mut delayed, 0, "cpu 0 0 0 0", 2);
+        check(&mut delayed, 1, "cpu 0 0 0 32", 2);
+        check(&mut delayed, 4, "cpu 36 0 0 92", 2);
+        let mut sampled = CpuWindow::default();
+        check(&mut sampled, 0, "cpu 0 0 0 0", 2);
+        check(&mut sampled, 1, "cpu 0 0 0 32", 2);
+        check(&mut sampled, 2, "cpu 2 0 0 62", 30);
+        check(&mut sampled, 3, "cpu 4 0 0 92", 30);
+        check(&mut sampled, 4, "cpu 36 0 0 92", 2);
+    }
+
+    #[test]
+    fn staggered_legacy_steps_keep_the_sdk_job_budget() {
+        let mut window = CpuWindow::default();
+        let mut read = |ms, stat| {
+            let cores = window.update(128, Duration::from_millis(ms), stat).unwrap();
+            Capacity {
+                bytes: 128 << 30,
+                cores,
+                since: window.since,
+            }
+        };
+        let measured = Arc::new(Mutex::new(read(0, "cpu 0 0 0 0")));
+        let reading = measured.clone();
+        let host = Host::with_ledger(128 << 30, move || Ok(*reading.lock().unwrap()), true, None);
+        let first = host.build().client(|| {});
+        let next = host.build().client(|| {});
+        let legacy = step("");
+        let held = first.admit(0, "demo", &legacy, 1).unwrap().unwrap();
+        assert_eq!(held.jobs, 128);
+        held.registration()
+            .record_start(None, Duration::from_millis(100));
+
+        let sdk_jobs = || {
+            let permit = next.admit(0, "demo", &legacy, 1).unwrap().unwrap();
+            let mut env = vec![("CMAKE_BUILD_PARALLEL_LEVEL".into(), "16".into())];
+            super::super::capacity::bound_jobs(permit.jobs, &mut env)
+        };
+        assert_eq!(sdk_jobs(), 2); // No ticks yet, keep the whole starting grant.
+        *measured.lock().unwrap() = read(4000, "cpu 112 0 0 400");
+        assert_eq!(sdk_jobs(), 2); // The only delta straddles launch.
+        *measured.lock().unwrap() = read(5000, "cpu 140 0 0 500");
+        assert_eq!(sdk_jobs(), 16);
     }
 
     #[test]
