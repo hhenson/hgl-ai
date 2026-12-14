@@ -15,7 +15,7 @@ const SOURCES: u32 = 2;
 const WORKSPACE: u32 = 3;
 const PARALLEL: u32 = 4;
 const FLAKES: u32 = 5;
-pub const RECIPE_SCHEMA: u32 = PARALLEL;
+pub const RECIPE_SCHEMA: u32 = FLAKES;
 
 fn schema(builder: &BuilderRecord) -> u32 {
     let Some(version) = hgl_ai_config::parse_version(&builder.running_version) else {

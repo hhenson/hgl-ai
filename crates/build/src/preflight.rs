@@ -285,12 +285,26 @@ mod tests {
     fn readers_check_top_level_fields_by_release() {
         let mut reader = builder("old", Platform::Linux, &[]);
         reader.running_version = "2026.12.6".into();
-        let text = "repo='demo'\ninert=[]\nflakes={}\n[[step]]\nname='one'\nrun='true'\n";
+        let text = "repo='demo'\ninert=[]\nflakes={percent=5,min_runs=20}\n[[step]]\nname='one'\nrun='true'\n";
         let gaps = check_readers("demo", text, std::slice::from_ref(&reader), now(), true).unwrap();
-        assert_eq!(gaps[0].fields, ["flakes", "inert"]);
+        assert_eq!(
+            gaps[0].fields,
+            ["flakes", "flakes.min_runs", "flakes.percent", "inert"]
+        );
         reader.running_version = "2026.12.8".into();
-        let gaps = check_readers("demo", text, &[reader], now(), true).unwrap();
-        assert_eq!(gaps[0].fields, ["flakes"]);
+        let gaps = check_readers("demo", text, std::slice::from_ref(&reader), now(), true).unwrap();
+        assert_eq!(
+            gaps[0].fields,
+            ["flakes", "flakes.min_runs", "flakes.percent"]
+        );
+        Recipe::parse(text).unwrap();
+        reader.running_version = env!("CARGO_PKG_VERSION").into();
+        reader.recipe_schema = Some(RECIPE_SCHEMA);
+        assert!(
+            check_readers("demo", text, &[reader], now(), false)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
