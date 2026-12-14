@@ -1445,7 +1445,7 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
 }
 
 #[test]
-fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
+fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
     let host = super::admission::Host::new(88 << 30, 128, true);
     let mut build = Build::from_recipe(super::compiler_recipe());
     build.opts.admission = Some(host.build());
@@ -1463,6 +1463,7 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
         "sdk-plain",
         "sdk-sanitize",
         "build-tool-test",
+        "core-doc-examples",
     ];
     let release = Gate::new();
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
@@ -1485,6 +1486,7 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
             "test" | "clippy" => assert!((1..=12).contains(&n)),
             "sdk-plain" | "sdk-sanitize" => assert_eq!(n, 20),
             "core-cases" => assert!((1..=9).contains(&n)),
+            "core-doc-examples" => assert_eq!(n, 4),
             _ => {}
         }
         pass()
