@@ -949,6 +949,11 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
     let mut build = Build::from_recipe(super::compiler_recipe());
     build.opts.admission = Some(host.build());
     build.opts.gate = true;
+    // A full PR exercises the native groups and skips the two nightly variants.
+    build.opts.trigger = Trigger::PullRequest {
+        base: None,
+        full: true,
+    };
     let initial = [
         "fmt",
         "test",
@@ -984,19 +989,21 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
         pass()
     });
     let mut released = false;
-    let summary = build
+    let mut summary = build
         .run::<1>(&exec, &Cancel::default(), |s| {
-            if !released && s.steps.len() == initial.len() {
+            let mut active = s.steps.iter().filter(|s| s.trigger_skip.is_none());
+            if !released && active.clone().count() == initial.len() {
                 for _ in initial {
                     release.open();
                 }
                 released = true;
-                assert!(s.steps.iter().map(|s| s.name.as_str()).eq(initial));
-                assert_eq!(statuses(s), [StepStatus::Running; 7]);
+                assert!(active.clone().map(|s| s.name.as_str()).eq(initial));
+                assert!(active.all(|s| s.status == StepStatus::Running));
             }
         })
         .summary;
     assert!(released);
+    summary.steps.retain(|s| s.trigger_skip.is_none());
     assert_eq!(statuses(&summary), [StepStatus::Pass; 12]);
     assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
     assert!(crate::summary::render(&summary).contains(" admission "));
