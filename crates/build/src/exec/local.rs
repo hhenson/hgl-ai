@@ -544,12 +544,7 @@ impl Local {
         log: &Path,
         cancel: &Cancel,
     ) -> std::io::Result<StepRun> {
-        let mut roots = Self::step_roots(ws, step.cargo.as_ref());
-        if step.env.iter().any(|(k, _)| k == "CCACHE_DIR")
-            && let Some(cache) = self.generation_dir("stepcache")
-        {
-            roots.push(cache);
-        }
+        let roots = Self::step_roots(ws, step.cargo.as_ref());
         let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
         let mut launch = self.launcher.start("step", &roots)?;
         if step.limit_slice {
@@ -1084,6 +1079,15 @@ fn inherited_step(
 
 fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
     let mut cmd = Command::new("/bin/sh");
+    if step.env.iter().any(|(k, _)| k.starts_with("CCACHE_")) {
+        // Match the profiled launcher's env -i for all ccache settings,
+        // including future switches unknown to this builder.
+        for key in std::env::vars_os().map(|(key, _)| key) {
+            if key.as_encoded_bytes().starts_with(b"CCACHE_") {
+                cmd.env_remove(key);
+            }
+        }
+    }
     if ws.job.is_some() {
         // An old service drop-in can pin a different release. Match the
         // env -i launchers and accept only the job's explicit values.
@@ -1559,11 +1563,11 @@ cargo fetch --offline --locked --target "$host""#;
         &self,
         ws: &Workspace,
         source: &crate::recipe::Source,
+        seed: Option<&crate::recipe::Source>,
         log_dir: &Path,
         cancel: &Cancel,
     ) -> Option<super::CxxTools> {
-        let cache = self.generation_dir("stepcache")?.join("ccache");
-        match self.ccache_tools(ws, source, log_dir, cancel, cache) {
+        match self.ccache_tools(ws, source, seed, log_dir, cancel) {
             Ok(tools) => Some(tools),
             Err(error) => {
                 tracing::warn!(%error, "ccache unavailable, compiling normally");
@@ -2819,6 +2823,17 @@ touch "$TMPDIR/proof""#
                 |(name, value)| name == key && value == Some(std::ffi::OsStr::new("selected"))
             ));
         }
+        step.env.push(("CCACHE_MAXSIZE".into(), "32G".into()));
+        let cmd = direct_step(&ws, &step);
+        for (key, _) in std::env::vars_os() {
+            if key.as_encoded_bytes().starts_with(b"CCACHE_") && key != "CCACHE_MAXSIZE" {
+                assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
+            }
+        }
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "CCACHE_MAXSIZE" && v == Some(std::ffi::OsStr::new("32G")))
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Optional, lane-local C++ object cache. Stage the tool through the same
-//! verified archive path as other offline inputs. Only steps execute it.
+//! A checkout can write its own cache. Only pinned source archives cross
+//! build boundaries. The supervisor never promotes objects from a checkout.
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -17,23 +17,27 @@ impl Local {
         &self,
         ws: &Workspace,
         source: &Source,
+        seed: Option<&Source>,
         logs: &Path,
         cancel: &Cancel,
-        cache: PathBuf,
     ) -> Result<CxxTools, String> {
-        let sources = std::slice::from_ref(source);
+        let job = ws.job.as_ref().ok_or("cache needs a builder job")?;
+        if !Path::new(&ws.build).starts_with(job) {
+            return Err("cache outside job".into());
+        }
+        let sources: Vec<_> = std::iter::once(source).chain(seed).cloned().collect();
         let (staged, root) = if self.platform == Platform::Macos
             && self.mac_mode(ws).map_err(|e| e.to_string())? == MacStepMode::MultiUser
         {
             let layout = self.fetch_layout()?;
             (
-                self.profiled_sources(&layout, sources, logs, cancel)?,
+                self.profiled_sources(&layout, &sources, logs, cancel)?,
                 layout.sources,
             )
         } else {
             (
-                self.plain_sources(ws, sources, logs, cancel)?,
-                self.sources_dir(),
+                self.plain_sources(ws, &sources, logs, cancel)?,
+                PathBuf::from(&ws.build),
             )
         };
         let (_, tree) = staged.first().ok_or("missing ccache archive")?;
@@ -51,17 +55,24 @@ impl Local {
             return Err("missing ccache executable".into());
         }
         let launcher = publish(&root).map_err(|e| e.to_string())?;
+        // Even a warm slot gets fresh build and tmp directories. Never put
+        // checkout-produced objects in the writable generation-wide CACHE.
+        let cache = tempfile::Builder::new()
+            .prefix("ccache-")
+            .tempdir_in(&ws.build)
+            .map_err(|e| e.to_string())?
+            .keep();
         Ok(CxxTools {
             launcher,
             ccache,
             cache,
+            seed: staged.get(1).map(|(_, dir)| PathBuf::from(dir)),
         })
     }
 }
 
-// Direct drivers hash CXX's absolute path and contents into their toolchain
-// directory. Keep both stable across slots. The profile already grants this
-// source root read-only. Concurrent publishers rename identical complete files.
+// Only a profiled lane can publish a stable launcher in the read-only
+// source root. Unconfined lanes publish inside the current build.
 fn publish(root: &Path) -> std::io::Result<PathBuf> {
     let script = include_bytes!("cxx-launcher.sh");
     let path = root.join(format!("cxx-{:x}", Sha256::digest(script)));
@@ -75,10 +86,17 @@ fn publish(root: &Path) -> std::io::Result<PathBuf> {
 
 const LOG: &str = "ccache.stats";
 
+// Probe once inside the step profile. Never retry a failed compilation here.
+pub(crate) const CHECK_TOOL: &str = r#"
+if ! "$HGL_AI_CCACHE" --version >/dev/null 2>&1; then
+    export CCACHE_DISABLE=1
+fi
+"#;
+
 // On Apple platforms the compiler on PATH may be a dispatch stub. Include
 // the actual tool as well. Resolve and hash it once inside the step profile.
 pub(crate) const APPLE_COMPILER: &str = r#"
-if tool=$(xcrun --find clang++) && digest=$("$HGL_AI_CCACHE" --hash-file "$tool") && [ -n "$digest" ]; then
+if [ -z "${CCACHE_DISABLE:-}" ] && tool=$(xcrun --find clang++) && digest=$("$HGL_AI_CCACHE" --hash-file "$tool") && [ -n "$digest" ]; then
     export CCACHE_NAMESPACE="$CCACHE_NAMESPACE:$digest"
 else
     export CCACHE_DISABLE=1
@@ -97,7 +115,8 @@ pub(crate) fn configure(
         env.retain(|(k, _)| k != key);
         env.push((key.into(), value));
     };
-    let Some((tools, job)) = tools.zip(ws.job.as_ref()) else {
+    env.retain(|(key, _)| !key.starts_with("CCACHE_"));
+    let Some(tools) = tools.filter(|_| ws.job.is_some()) else {
         set(env, "CCACHE_DISABLE", "1".into());
         set(env, "CMAKE_CXX_COMPILER_LAUNCHER", "/usr/bin/env".into());
         return;
@@ -119,16 +138,29 @@ pub(crate) fn configure(
     }
     for (key, value) in [
         ("HGL_AI_CCACHE", tools.ccache.display().to_string()),
+        ("HGL_AI_CXX_HOST", std::env::consts::OS.into()),
         ("CCACHE_CONFIGPATH", "/dev/null".into()),
         ("CCACHE_DIR", tools.cache.display().to_string()),
         ("CCACHE_MAXSIZE", "32G".into()),
-        ("CCACHE_BASEDIR", job.clone()),
         ("CCACHE_NAMESPACE", format!("{repo}:{}", config.mode)),
         ("CCACHE_COMPILERCHECK", "content".into()),
         ("CCACHE_TEMPDIR", scratch.into()),
         ("CCACHE_STATSLOG", format!("{scratch}/{LOG}")),
     ] {
         set(env, key, value);
+    }
+    if let Some(seed) = &tools.seed {
+        // Keep path bytes out of the URL and backend-option grammar.
+        let mut url = String::from("file:");
+        for &byte in seed.as_os_str().as_encoded_bytes() {
+            if byte.is_ascii_alphanumeric() || b"/-._".contains(&byte) {
+                url.push(char::from(byte));
+            } else {
+                url.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        url.push_str(" @layout=local @read-only=true");
+        set(env, "CCACHE_REMOTE_STORAGE", url);
     }
 }
 
@@ -157,93 +189,5 @@ fn parse(bytes: &[u8]) -> CxxStats {
     stats
 }
 
-/// Offline replay of the compiler driver's PCH and Ninja command lines.
 #[cfg(all(test, feature = "integration-tests"))]
-#[test]
-#[ignore = "requires the recipe's platform archive in HGL_AI_TEST_CCACHE_ARCHIVE and C++ compiler"]
-fn cross_job_objects_follow_compiler_inputs() {
-    use std::process::Command;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let local = Local::new(root.join("lane"), Default::default(), Default::default());
-    let recipe =
-        crate::Recipe::parse(include_str!("../../../../../recipes/hgl-compiler.toml")).unwrap();
-    let (step, suffix) = if cfg!(target_os = "macos") {
-        ("macos-sdk-plain", "pch")
-    } else {
-        ("sdk-plain", "gch")
-    };
-    let step = recipe.steps.iter().find(|s| s.name == step).unwrap();
-    let mut config = step.cxx_cache.clone().unwrap();
-    let source = recipe
-        .sources
-        .iter()
-        .find(|s| s.name == config.source)
-        .unwrap();
-    let archive = std::env::var_os("HGL_AI_TEST_CCACHE_ARCHIVE").unwrap();
-    let archives = crate::exec::source::archive_dir(&local.sources_dir()).unwrap();
-    fs::copy(archive, archives.join(&source.sha256)).unwrap();
-    let objects = root.join("objects");
-    for (i, (mode, header, flag, hits)) in [
-        ("plain", 1, 1, 0),
-        ("plain", 1, 1, 2),
-        ("sanitize", 1, 1, 0),
-        ("plain", 2, 1, 0),
-        ("plain", 1, 2, 0),
-        ("plain", 1, 1, 2),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let job = root.join(format!("job-{i}"));
-        let work = job.join(format!("programs/{i}"));
-        fs::create_dir_all(&work).unwrap();
-        let path = job.display().to_string();
-        let ws = Workspace {
-            src: path.clone(),
-            build: path.clone(),
-            tmp: path.clone(),
-            job: Some(path.clone()),
-            clone: None,
-            base_sha: None,
-            slot: false,
-        };
-        let tools = local
-            .ccache_tools(&ws, source, &job, &Cancel::default(), objects.clone())
-            .unwrap();
-        config.mode = mode.into();
-        let mut env = vec![("CXX".into(), step.env["CXX"].clone())];
-        configure(&config, Some(&tools), &ws, &recipe.repo, &path, &mut env);
-        let pch = job.join("fixed.h");
-        fs::write(&pch, "#include \"value.h\"\n").unwrap();
-        fs::write(job.join("value.h"), format!("#define VALUE {header}\n")).unwrap();
-        fs::write(work.join("module.cpp"), "int f() { return VALUE + FLAG; }").unwrap();
-        fs::write(
-            work.join("entry.cpp"),
-            "#include <value.h>\nint main() {return VALUE + FLAG;}",
-        )
-        .unwrap();
-        let status = Command::new("/bin/sh")
-            .current_dir(&work)
-            .envs(env)
-            .env("PCH", &pch)
-            .env("SUFFIX", suffix)
-            .env("FLAG", flag.to_string())
-            .arg("-ec")
-            .arg(
-                r#"
-                set -- -std=c++23 -g -I "$CCACHE_BASEDIR" "-DFLAG=$FLAG"
-                "$CXX" "$@" -x c++-header "$PCH" -o "$PCH.$SUFFIX"
-                "$CXX" "$@" -include "$PCH" -MD -MF module.d -c module.cpp -o module.o
-                "$CXX" "$@" -MD -MF entry.d -c entry.cpp -o entry.o
-                "$CXX" module.o entry.o -o demo
-            "#,
-            )
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let counts = stats(&ws, &path).unwrap();
-        assert_eq!((counts.hits, counts.misses), (hits, 2 - hits), "job {i}");
-    }
-}
+mod tests;

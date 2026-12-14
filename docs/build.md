@@ -279,22 +279,29 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Upgrade recipe readers before activation. The activation check requires
   recipe schema 6 or later on every live builder, including those for other
   platforms. Review-only runs need compatible readers on the selected builders.
-  The named source
-  pins a ccache distribution with one top-level directory. If staging fails the
-  step uses its ordinary compiler. Foreground, remote, nightly, release and
-  explicit `--cold` runs bypass this cache. A new Cargo slot can still reuse C++.
+  The named source pins a ccache distribution with one top-level directory.
+  If staging or the tool probe fails the step uses its ordinary compiler.
+  Foreground, remote, nightly, release and explicit `--cold` runs bypass this cache.
 
-  The builder shares a 32 GB ccache under its current generation's step cache.
-  The namespace includes the repository and mode. Keys cover compiler contents,
-  flags and inputs. Each job root is the base for relative paths. A private
-  statistics log gives hits over cacheable calls and a separate uncacheable
-  count, independent of Cargo freshness. No counters are reset between jobs.
+  The builder gives each build a fresh 32 GB writable cache under its build
+  directory. No checkout can publish objects for a later gate. To reuse objects
+  across builds with reader schema 7 or later, set `seed = "snapshot"` in
+  the table and declare a separate
+  SHA256-pinned `[[source]]` named `snapshot`. Produce it outside PR builds in
+  a trusted environment with the same compiler, flags and repository/mode
+  namespace. Archive the contents of a local ccache directory at the archive
+  root, with file cloning and hard links off. The source limits above apply.
+  The file backend reads the verified snapshot with `@layout=local @read-only=true`.
+  Unconfined builds reverify and extract their own copy. Without a seed,
+  reuse stops at the build boundary.
 
   CMake uses `CMAKE_CXX_COMPILER_LAUNCHER`. Add `direct = true` for drivers
   invoking the step's `CXX` directly. The compiler recipe keeps each native
-  tree in the job. Its generated units consume a fresh precompiled header.
-  The launcher fingerprints that header's preprocessed inputs with definitions
-  and line markers so ccache can compare them across job directories.
+  tree in the job. GCC keys also cover the resolved front end and assembler.
+  Subprogram overrides and precompiled header consumers bypass the cache.
+  The launcher preserves semantic paths and the compiler's exit status.
+  A step reports hits over cacheable calls alongside the uncacheable count,
+  including bypassed objects, independently of Cargo freshness.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
   `CARGO_TARGET_DIR` and `TMPDIR`. Local task runs reuse one Cargo target and intermediate
   directory per checkout path and selected toolchain, across commits and dirty edits.

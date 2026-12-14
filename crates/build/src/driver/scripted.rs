@@ -50,6 +50,7 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         &self,
         ws: &Workspace,
         source: &crate::recipe::Source,
+        seed: Option<&crate::recipe::Source>,
         _: &Path,
         _: &Cancel,
     ) -> Option<crate::exec::CxxTools> {
@@ -59,6 +60,7 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
             launcher: root.join("launcher"),
             ccache: root.join("ccache"),
             cache: root.join("objects"),
+            seed: seed.map(|s| root.join(&s.sha256)),
         })
     }
     fn run_step(&self, _: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
@@ -266,6 +268,13 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
         let stage = !cold && matches!(trigger, Trigger::Full);
         b.opts.trigger = trigger;
         b.opts.sdk_authority = super::SdkAuthority::Current;
+        for key in [
+            "CCACHE_REMOTE_STORAGE",
+            "CCACHE_NOSTATS",
+            "CCACHE_SLOPPINESS",
+        ] {
+            b.opts.env.push((key.into(), "unexpected".into()));
+        }
         if cold {
             b.opts.env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
         }
@@ -277,9 +286,12 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
                     .find(|(k, _)| k == key)
                     .map(|(_, v)| v.as_str())
             };
+            assert_eq!(var("CCACHE_REMOTE_STORAGE"), None);
+            assert_eq!(var("CCACHE_NOSTATS"), None);
+            assert_eq!(var("CCACHE_SLOPPINESS"), None);
             if stage && available {
                 assert_eq!(var("CCACHE_COMPILERCHECK"), Some("content"));
-                assert_eq!(var("CCACHE_BASEDIR"), root.to_str());
+                assert_eq!(var("CCACHE_BASEDIR"), None);
                 assert_eq!(var("CCACHE_DIR"), root.join("objects").to_str());
                 assert_eq!(var("CCACHE_MAXSIZE"), Some("32G"));
                 let log = Path::new(var("CCACHE_STATSLOG").unwrap());

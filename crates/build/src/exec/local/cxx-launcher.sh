@@ -9,44 +9,47 @@ fi
 plain() { exec "$compiler" "$@"; }
 [[ -x $HGL_AI_CCACHE && -z ${CCACHE_DISABLE:-} ]] || plain "$@"
 
-# The driver builds a fresh PCH under each job's native toolchain.
-# Hash its preprocessed inputs once, including macro definitions and line
-# markers. PCH binaries themselves contain ephemeral paths and timestamps.
-# Only handle the driver's exact trailing arguments. An unfamiliar layout
-# or failed fingerprint leaves the normal compiler in charge.
-if [[ $# -ge 5 && ${@: -5:1} == -x && ${@: -4:1} == c++-header && ${@: -2:1} == -o ]]; then
-    output=${!#}
-    rm -f "$output.sum"
-    (
-        set -o pipefail
-        cd "$CCACHE_BASEDIR" || exit 1
-        args=()
-        for arg in "${@:1:$#-2}"; do
-            args+=("${arg#"$CCACHE_BASEDIR"/}")
-        done
-        "$compiler" "${args[@]}" -E -dD -C -Werror=date-time |
-            "$HGL_AI_CCACHE" --hash-file - > "$output.sum.tmp"
-    ) 2>/dev/null && mv "$output.sum.tmp" "$output.sum"
-    plain "$@"
-fi
-
-# Leave probing, preprocessing and linking alone.
-extra=()
+# Leave probing, preprocessing, PCH generation and linking alone.
 case " $* " in
-    *" -E "*) plain "$@" ;;
+    *" -E "*|*"c++-header "*) plain "$@" ;;
     *" -c "*) ;;
     *) plain "$@" ;;
 esac
-case " $* " in
-    *" -include "*)
-        # ccache requires time_macros to consume a PCH. Reject time
-        # macros on this path and compile normally if the check fails.
-        export CCACHE_PCH_EXTSUM=1 CCACHE_SLOPPINESS=time_macros
-        extra+=(-Werror=date-time)
-        ;;
-esac
-# Ninja requests full dependencies. Avoid an extra preprocessor pass on
-# misses. Map debug paths instead of accepting another job's absolute cwd.
+
+# PCH consumers can observe absolute header paths and time macros even
+# in system headers. Do not normalize a PCH or suppress ccache's checks.
+# Count bypassed objects so the step summary shows the coverage gap.
+bypass() {
+    printf '# bypass\n' >> "$CCACHE_STATSLOG" || :
+    plain "$@"
+}
+for arg in "$@"; do
+    case "$arg" in
+        -include*|-imacros*|-Xclang|-Xpreprocessor|-Wp,*|@*|*.pch|*.gch|-B*|-specs*|--specs*|-wrapper)
+            bypass "$@" ;;
+    esac
+done
+
+# GCC's driver is only part of the compiler. Resolve its actual front end
+# and assembler in this invocation's environment. Hash both with the driver.
+if [[ $HGL_AI_CXX_HOST == linux ]]; then
+    [[ -z ${GCC_EXEC_PREFIX+x} && -z ${COMPILER_PATH+x} ]] || bypass "$@"
+    resolve() {
+        local tool
+        tool=$("$compiler" "-print-prog-name=$1") || return 1
+        if [[ $tool == "$1" ]]; then
+            tool=$(type -P "$tool") || return 1
+        fi
+        [[ $tool == /* && $tool != *:* && -f $tool && -x $tool ]] || return 1
+        printf '%s' "$tool"
+    }
+    frontend=$(resolve cc1plus) && assembler=$(resolve as) || bypass "$@"
+    export CCACHE_EXTRAFILES="$frontend:$assembler"
+elif [[ $HGL_AI_CXX_HOST != macos ]]; then
+    bypass "$@"
+fi
+
+# Ninja requests full dependencies. Map debug paths only. Keep semantic
+# paths intact. ccache handles misses and propagates the compiler's status.
 export CCACHE_DEPEND=1
-"$HGL_AI_CCACHE" "$compiler" "-fdebug-prefix-map=$PWD=." "$@" "${extra[@]}" && exit 0
-plain "$@"
+exec "$HGL_AI_CCACHE" "$compiler" "-fdebug-prefix-map=$PWD=." "$@"

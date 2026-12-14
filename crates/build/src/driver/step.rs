@@ -12,7 +12,7 @@ use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
 use hgl_ai_proto::build::{FailedAttempt, StepStatus, StepSummary};
 
 pub(super) struct StepContext<'a> {
-    pub cxx_tools: BTreeMap<String, crate::exec::CxxTools>,
+    pub cxx_tools: BTreeMap<(String, Option<String>), crate::exec::CxxTools>,
     pub started: std::time::Instant,
     pub selected_sdk: Option<(String, String)>,
     pub exec: &'a dyn Executor,
@@ -177,9 +177,12 @@ impl StepContext<'_> {
             .expect("planned steps run here")
             .to_owned();
         if let Some(config) = &step.cxx_cache {
-            let tools = self.cxx_tools.get(&config.source);
-            if tools.is_some() && exec.platform() == hgl_ai_proto::build::Platform::Macos {
-                script.insert_str(0, ccache::APPLE_COMPILER);
+            let tools = self.cxx_tools.get(&config.inputs());
+            if tools.is_some() {
+                if exec.platform() == hgl_ai_proto::build::Platform::Macos {
+                    script.insert_str(0, ccache::APPLE_COMPILER);
+                }
+                script.insert_str(0, ccache::CHECK_TOOL);
             }
             ccache::configure(
                 config,
@@ -446,7 +449,7 @@ impl StepContext<'_> {
         );
         st.cache = parsed.cache.map(String::from);
         if let Some(config) = &step.cxx_cache
-            && self.cxx_tools.contains_key(&config.source)
+            && self.cxx_tools.contains_key(&config.inputs())
             && let Some(scratch) = &spec.scratch
         {
             st.cxx_cache = ccache::stats(ws, scratch);

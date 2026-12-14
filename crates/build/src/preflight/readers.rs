@@ -16,7 +16,8 @@ const WORKSPACE: u32 = 3;
 const PARALLEL: u32 = 4;
 const FLAKES: u32 = 5;
 const CXX_CACHE: u32 = 6;
-pub const RECIPE_SCHEMA: u32 = CXX_CACHE;
+const CXX_SEED: u32 = 7;
+pub const RECIPE_SCHEMA: u32 = CXX_SEED;
 
 fn schema(builder: &BuilderRecord) -> u32 {
     let Some(version) = hgl_ai_config::parse_version(&builder.running_version) else {
@@ -79,6 +80,7 @@ fn first_reader(path: &str) -> Option<u32> {
         | "step.cxx_cache.source"
         | "step.cxx_cache.mode"
         | "step.cxx_cache.direct" => CXX_CACHE,
+        "step.cxx_cache.seed" => CXX_SEED,
         _ => return None,
     })
 }

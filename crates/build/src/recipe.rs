@@ -263,9 +263,19 @@ pub enum StepTrigger {
 #[serde(deny_unknown_fields)]
 pub struct CxxCache {
     pub source: String,
+    /// Optional pinned, read-only snapshot of a trusted local cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
     pub mode: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub direct: bool,
+}
+
+impl CxxCache {
+    /// Source names staged once per build, shared by plain and sanitized steps.
+    pub fn inputs(&self) -> (String, Option<String>) {
+        (self.source.clone(), self.seed.clone())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,6 +564,11 @@ impl Recipe {
             if let Some(cache) = &s.cxx_cache {
                 if !self.sources.iter().any(|src| src.name == cache.source) {
                     return Err(at("cxx_cache needs a declared source"));
+                }
+                if let Some(seed) = &cache.seed
+                    && (seed == &cache.source || !self.sources.iter().any(|s| s.name == *seed))
+                {
+                    return Err(at("cxx_cache seed needs its own declared source"));
                 }
                 if !source_name_ok(&cache.mode) {
                     return Err(at("cxx_cache needs a lowercase mode name"));
