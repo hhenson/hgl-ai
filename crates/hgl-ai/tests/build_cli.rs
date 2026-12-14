@@ -313,6 +313,145 @@ fn stop_stale_requires_local_proof_and_can_be_retried() {
     assert!(gone.status.success(), "{}", text(&gone));
 }
 
+#[cfg(feature = "integration-tests")]
+#[test]
+fn seat_local_orphans_are_closed_when_their_trees_and_logs_are_gone() {
+    use hgl_ai_build::{orphan::ForegroundRun, store};
+    use hgl_ai_config::Config;
+    use hgl_ai_proto::build::{BuildStatus, Summary};
+
+    let Some(hub) = Hub::start("missing-run-evidence") else {
+        return;
+    };
+    let mut cfg = Config::load(&hub.config).unwrap();
+    cfg.seats.push(
+        toml::from_str("name = 'w1'\nrole = 'implementor'\nruntime = 'codex'\nmodel = 'test'")
+            .unwrap(),
+    );
+    cfg.save(&hub.config).unwrap();
+    let init = hub.run(&["init"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let id = "20991207-180003-cccccc";
+    let run: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": id, "repo": "demo", "host": cfg.host, "platform": platform(),
+        "executor": "local", "requester": "w1", "status": "running",
+        "started_at": "20991207T180003Z", "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    let stop = || hub.run(&["build", "stop", "--stale", id]);
+    let put = |s: &Summary| runtime.block_on(store::run_put(&bus, s)).unwrap();
+    let mut foreign = run.clone();
+    foreign.host = "other".into();
+    let mut builder = run.clone();
+    builder.builder_job = true;
+    let tree = cfg.work_root().unwrap().join("w1/demo-42");
+    std::fs::create_dir_all(&tree).unwrap();
+    put(&run);
+    let has_tree = stop();
+    assert!(!has_tree.status.success(), "{}", text(&has_tree));
+    std::fs::remove_dir(&tree).unwrap();
+
+    for ineligible in [&foreign, &builder] {
+        put(ineligible);
+        let refused = stop();
+        assert!(!refused.status.success(), "{}", text(&refused));
+    }
+    let mut legacy_builder = run.clone();
+    legacy_builder.id = "20991207-180004-dddddd".into();
+    legacy_builder.status = BuildStatus::Queued;
+    put(&legacy_builder);
+    legacy_builder.status = BuildStatus::Running;
+    put(&legacy_builder);
+    let refused = hub.run(&["build", "stop", "--stale", &legacy_builder.id]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+
+    put(&run);
+
+    let log = cfg.data_dir().unwrap().join("build-logs").join(id);
+    std::fs::create_dir_all(&log).unwrap();
+    let has_log = stop();
+    assert!(!has_log.status.success(), "{}", text(&has_log));
+    std::fs::remove_dir(&log).unwrap();
+
+    let supervisor = ForegroundRun::register(&cfg, id).unwrap();
+    let locked = stop();
+    assert!(!locked.status.success(), "{}", text(&locked));
+    assert_eq!(
+        runtime.block_on(store::run_get(&bus, id)).unwrap(),
+        Some(run)
+    );
+    drop(supervisor);
+    let stopped = stop();
+    assert!(stopped.status.success(), "{}", text(&stopped));
+    assert_eq!(
+        runtime
+            .block_on(store::run_get(&bus, id))
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Stopped
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn tree_remove_reconciles_only_its_seats_local_records_before_removing_logs() {
+    use hgl_ai_build::store;
+    use hgl_ai_proto::build::{BuildStatus, Summary};
+
+    let Some(hub) = Hub::start("tree-run-cleanup") else {
+        return;
+    };
+    let init = hub.run(&["init"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let tree = cfg.work_root().unwrap().join("w1/demo-42");
+    let mut run: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": "20991207-180003-cccccc", "repo": "demo", "host": cfg.host,
+        "platform": platform(), "executor": "local", "requester": "w1", "status": "running",
+        "started_at": "20991207T180003Z", "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    let log = tree.join("build-logs").join(&run.id);
+    std::fs::create_dir_all(&log).unwrap();
+    store::write_status(&log, &run).unwrap();
+    std::fs::write(log.join("pid"), i32::MAX.to_string()).unwrap();
+    runtime.block_on(store::run_put(&bus, &run)).unwrap();
+    let id = run.id.clone();
+
+    run.id = "20991207-180004-dddddd".into();
+    run.requester = Some("w2".into());
+    let other_log = cfg
+        .work_root()
+        .unwrap()
+        .join("w2/demo-42/build-logs")
+        .join(&run.id);
+    std::fs::create_dir_all(&other_log).unwrap();
+    store::write_status(&other_log, &run).unwrap();
+    std::fs::write(other_log.join("pid"), i32::MAX.to_string()).unwrap();
+    runtime.block_on(store::run_put(&bus, &run)).unwrap();
+
+    let removed = hub.run(&["tree", "remove", "w1", "demo", "42"]);
+    assert!(removed.status.success(), "{}", text(&removed));
+    assert!(!tree.exists());
+    assert_eq!(
+        runtime
+            .block_on(store::run_get(&bus, &id))
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Stopped
+    );
+    assert_eq!(
+        runtime.block_on(store::run_get(&bus, &run.id)).unwrap(),
+        Some(run)
+    );
+}
+
 /// hgl-ai#1066: the nightly comparison reads the separate cold and warm verdicts of the
 /// exact head, main and recipe, reports a difference, and agrees when their words agree.
 #[cfg(feature = "integration-tests")]

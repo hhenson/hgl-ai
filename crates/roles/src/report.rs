@@ -43,6 +43,13 @@ impl Service {
         host: &Bridge<B>,
         stopped: Option<watch::Receiver<bool>>,
     ) {
+        // The bridge and its seats share a registry even when the builder has its own.
+        // The startup report can run before the seat workers are registered.
+        let seats: Vec<_> = host.config().seats.iter().map(|s| s.name.clone()).collect();
+        let builds = crate::cleanup::stop_local_runs(host, &seats).await;
+        if let Err(error) = &builds {
+            tracing::warn!(%error, "checking seat builds");
+        }
         let hold_read = host.bus().state_get("hold").await;
         let hold = hold_read.as_ref().ok().cloned().flatten();
         let trees = self.trees.clone();
@@ -161,6 +168,8 @@ impl Service {
         } else if hold_read.is_err() {
             // Removal needs a known answer: no hold.
             body.push_str("Clean removal: not run; the hold could not be read.\n");
+        } else if let Err(error) = builds {
+            let _ = writeln!(body, "Clean removal deferred: {error}");
         } else {
             self.remove_clean(host, &list, &mut body).await;
         }

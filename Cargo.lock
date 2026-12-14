@@ -1703,6 +1703,7 @@ dependencies = [
  "futures",
  "hex",
  "hgl-ai-bridge",
+ "hgl-ai-build",
  "hgl-ai-bus",
  "hgl-ai-config",
  "hgl-ai-proto",

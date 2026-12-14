@@ -124,18 +124,22 @@ impl<B: BusApi> RoleService<B> for Service {
         .boxed()
     }
 
-    fn remove(
-        &self,
+    fn remove<'a>(
+        &'a self,
+        host: &'a Bridge<B>,
         seat: Seat,
         task: TaskKey,
         review: bool,
-    ) -> JoinHandle<Result<Option<Removed>, String>> {
-        let trees = self.trees.clone();
-        tokio::task::spawn_blocking(move || {
-            trees
-                .remove(&seat, &task, review)
+    ) -> BoxFuture<'a, Result<Option<Removed>, String>> {
+        async move {
+            crate::cleanup::stop_local_runs(host, std::slice::from_ref(&seat)).await?;
+            let trees = self.trees.clone();
+            tokio::task::spawn_blocking(move || trees.remove(&seat, &task, review))
+                .await
+                .map_err(|e| format!("removal panicked: {e}"))?
                 .map_err(|e| e.to_string())
-        })
+        }
+        .boxed()
     }
 
     fn salvage_generation<'a>(

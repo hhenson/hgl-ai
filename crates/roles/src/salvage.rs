@@ -36,6 +36,9 @@ impl Service {
             {
                 return Err(BusError::Nats("displaced turn still holds its tree".into()));
             }
+            crate::cleanup::stop_local_runs(host, std::slice::from_ref(seat))
+                .await
+                .map_err(BusError::Nats)?;
         }
         tokio::task::spawn_blocking(move || {
             let tree = generation;

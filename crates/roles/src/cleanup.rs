@@ -9,8 +9,21 @@ use tokio::sync::watch;
 
 use hgl_ai_bridge::lock::FileLock;
 use hgl_ai_bridge::{Bridge, BusApi};
+use hgl_ai_proto::Seat;
 
 use crate::Service;
+
+pub(crate) async fn stop_local_runs<B: BusApi>(
+    host: &Bridge<B>,
+    seats: &[Seat],
+) -> Result<(), String> {
+    if let Some(bus) = host.bus().jetstream_hub() {
+        hgl_ai_build::orphan::stop_seat_runs(bus, host.config(), seats)
+            .await
+            .map_err(|e| format!("closing local build records: {e}"))?;
+    }
+    Ok(())
+}
 
 /// Look up closed work only while the report is still running.
 pub(crate) fn issue_closed(
