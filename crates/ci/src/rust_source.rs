@@ -395,11 +395,21 @@ pub(crate) fn production_files(
     revision: Option<&str>,
 ) -> Result<BTreeMap<String, Source>> {
     let path_root = re!(r"^crates/[^/]+/src/(?:lib|main|bin/[^/]+)\.rs$");
-    let mut pending: Vec<_> = files
+    let pending: Vec<_> = files
         .iter()
         .filter(|path| path_root.is_match(path))
         .cloned()
         .collect();
+    production_files_from(root, files, revision, pending)
+}
+
+pub(crate) fn production_files_from(
+    root: &Path,
+    files: &BTreeSet<String>,
+    revision: Option<&str>,
+    mut pending: Vec<String>,
+) -> Result<BTreeMap<String, Source>> {
+    let roots: BTreeSet<_> = pending.iter().cloned().collect();
     let mut reached = BTreeMap::new();
     while let Some(path) = pending.pop() {
         if reached.contains_key(&path) || !files.contains(&path) {
@@ -425,8 +435,15 @@ pub(crate) fn production_files(
             if let Some(target) = path_attr(preceding_line(&no_comments, offset)) {
                 pending.push(normalize_join(parent(&path), target));
             } else {
-                let base = module_dir(&path);
-                pending.extend([format!("{base}/{name}.rs"), format!("{base}/{name}/mod.rs")]);
+                let base = if roots.contains(&path) {
+                    parent(&path)
+                } else {
+                    module_dir(&path)
+                };
+                pending.extend([
+                    normalize_join(base, &format!("{name}.rs")),
+                    normalize_join(base, &format!("{name}/mod.rs")),
+                ]);
             }
         }
         reached.insert(path, Source { no_comments, code });
