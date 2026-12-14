@@ -205,11 +205,7 @@ impl StepContext<'_> {
                 .admission
                 .as_ref()
                 .is_some_and(|a| a.host.allows_slices),
-            track_profile: self
-                .opts
-                .admission
-                .as_ref()
-                .is_some_and(|a| a.host.profiles),
+            track_profile: self.opts.tracks_profiles(),
             scratch: Some(scratch),
             cargo: self.opts.cargo.clone(),
             name: step.name.clone(),

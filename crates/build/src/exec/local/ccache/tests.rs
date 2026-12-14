@@ -383,10 +383,10 @@ fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, 
                 .output()
                 .unwrap();
             assert!(cleanup.status.success());
-            let error = store.publish(&ws, &tree).unwrap_err();
+            let error = store.publish(&ws, &tree, false).unwrap_err();
             assert!(error.to_string().contains("after cleanup"), "{error}");
         } else {
-            store.publish(&ws, &tree).unwrap();
+            store.publish(&ws, &tree, false).unwrap();
         }
         assert!(!job.join("ccache").exists());
         history = format!("{} {tree}\n{history}", i.to_string().repeat(40));

@@ -291,7 +291,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   candidates (default 96, zero disables reads and collection). After all
   selected cache steps pass, the supervisor moves the build's cache out of
   the job and records the pre-step tree. It rejects links, special files
-  and caches that ccache trimmed during the build.
+  and caches that ccache trimmed during the build. On macOS, steps with
+  tracked profiles drain before publication. With session cleanup alone,
+  the supervisor makes private APFS clones of the checked files so an
+  open writer cannot change them. If cloning fails it skips publication.
   Only active-recipe builds qualify. A worktree or `--recipe-rev` run,
   including a review import, cannot contribute a candidate.
 
@@ -304,11 +307,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Eviction starts with the oldest candidates and skips all active readers.
 
   The supervisor keeps `builder/cxx-store` across lane takeovers. An
-  incompatible index starts empty. Collection waits until the last reader
-  of an unaccounted entry releases it. A profiled macOS step gets read-only
-  access to its selected seed's `cache` directory alone, outside its work
-  and cache grants. Each publication uses a fresh random directory name so
-  a surviving process's grant cannot reach a later cache.
+  incompatible index starts empty. An unindexed entry that is still in
+  use or cannot be removed consumes the whole collection budget until a
+  sweep reclaims it. Existing seeds remain readable. A profiled macOS step
+  gets read-only access to its selected seed's `cache` directory alone,
+  outside its work and cache grants. Each publication uses a fresh random
+  directory name so a surviving process's grant cannot reach a later cache.
   On native Linux, steps run as the store owner, so another change's step
   can write the store as it can the SDK prefix (hgl-ai#2175).
 

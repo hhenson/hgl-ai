@@ -94,6 +94,12 @@ pub struct Options {
     pub log_dir: PathBuf,
 }
 
+impl Options {
+    fn tracks_profiles(&self) -> bool {
+        self.admission.as_ref().is_some_and(|a| a.host.profiles)
+    }
+}
+
 /// Resolve each declared repository through the builder's checkout configuration.
 pub fn git_urls(recipe: &Recipe, resolve: impl Fn(&str) -> String) -> BTreeMap<String, String> {
     recipe
@@ -850,7 +856,7 @@ fn drive_at_width<const WIDTH: usize>(
                 .iter()
                 .any(|s| s.name == *name && s.status == hgl_ai_proto::build::StepStatus::Pass)
         })
-        && let Err(error) = store.publish(ws, &tree)
+        && let Err(error) = store.publish(ws, &tree, opts.tracks_profiles())
     {
         tracing::warn!(%error, "skipping C++ cache candidate");
     }

@@ -15,6 +15,9 @@ use super::{Cancel, Local, Workspace, artifact_directory};
 use crate::exec::local::remove_dir;
 use crate::lock::FileLock;
 
+#[cfg(target_os = "macos")]
+mod macos;
+
 const INDEX_LIMIT: u64 = 16 << 20;
 
 pub struct CxxStore {
@@ -44,7 +47,7 @@ struct Record {
 struct Index {
     _guard: FileLock,
     records: Vec<Record>,
-    pinned_orphan: bool,
+    collection_blocked: bool,
 }
 
 impl Local {
@@ -175,9 +178,10 @@ impl CxxStore {
         }
         // Recover interrupted moves and evictions, including numeric names
         // from older versions. An incompatible index loses the sizes of
-        // pinned entries, so defer collection until we can reclaim them.
+        // pinned entries. Also count an undeletable entry as consuming the
+        // entire budget: no second quarantine until the first is reclaimed.
         let live: HashSet<_> = records.iter().map(|r| r.id.as_str()).collect();
-        let mut pinned_orphan = false;
+        let mut collection_blocked = false;
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             if let Some(id) = entry
@@ -188,16 +192,16 @@ impl CxxStore {
                 && !live.contains(id)
             {
                 if let Some(_exclusive) = FileLock::try_lock(&entry.path().join("reader"))? {
-                    discard_unindexed(&entry.path());
+                    collection_blocked |= !discard_unindexed(&entry.path());
                 } else {
-                    pinned_orphan = true;
+                    collection_blocked = true;
                 }
             }
         }
         Ok(Index {
             _guard: guard,
             records,
-            pinned_orphan,
+            collection_blocked,
         })
     }
 
@@ -306,11 +310,18 @@ impl CxxStore {
         }))
     }
 
-    pub(crate) fn publish(mut self, ws: &Workspace, tree: &str) -> io::Result<()> {
+    pub(crate) fn publish(
+        mut self,
+        ws: &Workspace,
+        tree: &str,
+        tracked_profiles: bool,
+    ) -> io::Result<()> {
         self.seed.take();
         let build = artifact_directory(ws, Path::new(&ws.build))?;
         let mut index = self.index()?;
-        if index.pinned_orphan {
+        if index.collection_blocked {
+            #[cfg(target_os = "macos")]
+            macos::prepare_cleanup(&build, c"ccache")?;
             return Ok(());
         }
         // A surviving macOS descendant can retain a pathname grant after
@@ -320,14 +331,33 @@ impl CxxStore {
         fs::create_dir(&path)?;
         let moved = || -> io::Result<u64> {
             let dir = File::open(&path)?;
-            renameat(&build, "ccache", &dir, "cache")?;
+            // A successful tracked step has drained its profile. Session
+            // cleanup alone cannot rule out a retained writable descriptor.
+            let snapshot = cfg!(target_os = "macos") && !tracked_profiles;
+            let source = if snapshot { "input" } else { "cache" };
+            if let Err(error) = renameat(&build, "ccache", &dir, source) {
+                // Darwin also needs write access to move a directory to
+                // another parent. A refused input still needs slot cleanup.
+                #[cfg(target_os = "macos")]
+                if error == rustix::io::Errno::ACCESS {
+                    macos::prepare_cleanup(&build, c"ccache")?;
+                }
+                return Err(error.into());
+            }
             let cache = openat(
                 &dir,
-                "cache",
+                source,
                 OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
             )?;
-            seal(File::from(cache), 0)
+            let target = snapshot
+                .then(|| new_directory(&dir, c"cache"))
+                .transpose()?;
+            let bytes = seal(File::from(cache), target, 0)?;
+            if snapshot {
+                discard(&path.join(source))?;
+            }
+            Ok(bytes)
         };
         let bytes = match moved() {
             Ok(bytes) if bytes <= self.limit => bytes,
@@ -350,10 +380,19 @@ impl CxxStore {
 // macOS can refuse removal of a mode-000 subtree. Leave any remainder
 // unindexed for the next sweep. Returning it to the job would prevent
 // workspace cleanup from releasing the slot.
-fn discard_unindexed(path: &Path) {
+fn discard_unindexed(path: &Path) -> bool {
     if let Err(error) = discard(path) {
+        #[cfg(target_os = "macos")]
+        if let Ok(parent) = File::open(path)
+            && macos::prepare_cleanup(&parent, c".").is_ok()
+            && discard(path).is_ok()
+        {
+            return true;
+        }
         tracing::warn!(%error, "could not remove abandoned C++ cache");
+        return false;
     }
+    true
 }
 
 fn discard(path: &Path) -> io::Result<()> {
@@ -362,11 +401,13 @@ fn discard(path: &Path) -> io::Result<()> {
 
 // Walk the quarantined directory by descriptor. Do not follow links,
 // chmod a hard-linked file outside the cache, or open a special file.
-fn seal(dir: File, depth: usize) -> io::Result<u64> {
+fn seal(dir: File, target: Option<File>, depth: usize) -> io::Result<u64> {
     if depth > 32 {
         return Err(io::Error::other("excessive cache depth"));
     }
-    dir.set_permissions(fs::Permissions::from_mode(0o500))?;
+    if target.is_none() {
+        dir.set_permissions(fs::Permissions::from_mode(0o500))?;
+    }
     let mut bytes = 4096u64;
     for entry in Dir::read_from(&dir)? {
         let entry = entry?;
@@ -379,7 +420,11 @@ fn seal(dir: File, depth: usize) -> io::Result<u64> {
         let size = match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
                 let child = openat(&dir, name, flags | OFlags::DIRECTORY, Mode::empty())?;
-                seal(File::from(child), depth + 1)?
+                let output = target
+                    .as_ref()
+                    .map(|to| new_directory(to, name))
+                    .transpose()?;
+                seal(File::from(child), output, depth + 1)?
             }
             FileType::RegularFile => {
                 let file = File::from(openat(&dir, name, flags, Mode::empty())?);
@@ -387,6 +432,14 @@ fn seal(dir: File, depth: usize) -> io::Result<u64> {
                 if !meta.is_file() || meta.nlink() != 1 {
                     return Err(io::Error::other("linked C++ cache file"));
                 }
+                #[cfg(target_os = "macos")]
+                let (file, meta) = if let Some(to) = &target {
+                    let copy = macos::snapshot(&file, to, name)?;
+                    let meta = copy.metadata()?;
+                    (copy, meta)
+                } else {
+                    (file, meta)
+                };
                 if name == c"stats" {
                     // The pinned ccache 4.14.4 stores cleanups_performed as
                     // counter 30 in each shard. A cleanup can evict earlier
@@ -404,7 +457,20 @@ fn seal(dir: File, depth: usize) -> io::Result<u64> {
         };
         bytes = bytes.saturating_add(size);
     }
+    if let Some(output) = target {
+        output.set_permissions(fs::Permissions::from_mode(0o500))?;
+    }
     Ok(bytes)
+}
+
+fn new_directory(parent: &File, name: &std::ffi::CStr) -> io::Result<File> {
+    rustix::fs::mkdirat(parent, name, Mode::RWXU)?;
+    Ok(File::from(openat(
+        parent,
+        name,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?))
 }
 
 #[cfg(test)]
