@@ -8,8 +8,9 @@ use hgl_ai_proto::build::BuilderRecord;
 use crate::forge::Forge;
 use crate::gate::LandedMerge;
 use crate::lock::LandLock;
+use crate::progress::Progress;
 use crate::release::ReleaseLock;
-use crate::{Result, Settings, invalid, release};
+use crate::{Result, Settings, intent, invalid, release};
 
 #[derive(Clone, Copy)]
 enum ConfigFile {
@@ -134,9 +135,14 @@ pub struct RecipeOverrides {
     pub allow_old_readers: bool,
 }
 
-#[derive(Clone, Copy)]
+pub(crate) struct Landing<'a> {
+    pub lock: &'a LandLock,
+    pub number: u64,
+    pub progress: &'a mut Progress,
+}
+
 enum ActivationMode<'a> {
-    Landing(&'a LandLock),
+    Landing(Landing<'a>),
     Standalone(RecipeOverrides),
 }
 
@@ -148,6 +154,53 @@ struct PendingConfig {
     active_revision: u64,
     unchanged_revision: Option<u64>,
     refusal: Option<String>,
+}
+
+impl PendingConfig {
+    fn needs_recipe_write(&self) -> bool {
+        matches!(self.kind, ConfigFile::Recipe) && self.unchanged_revision.is_none()
+    }
+}
+
+// Leave room for the rest of the comment. Even with JSON escaping, both the
+// CONFIG checkpoint and the frozen notification fit well below the KV limit.
+const DEFERRAL_BYTES: usize = 48 * 1024;
+
+fn deferred_lines(recipes: &[&PendingConfig]) -> Vec<String> {
+    // Reserve the keys first, sharing the remaining space between the reasons.
+    // Leave room for an explicit count if even the keys cannot all fit.
+    let mut remaining = DEFERRAL_BYTES - 64;
+    let overhead = recipes
+        .iter()
+        .map(|c| c.key.len() + "Recipe  not activated: .\n".len())
+        .sum();
+    let allowance = remaining.saturating_sub(overhead) / recipes.len();
+    let mut lines = Vec::new();
+    for config in recipes {
+        let reason = config
+            .refusal
+            .as_deref()
+            .unwrap_or("another recipe in this landing failed preflight");
+        let line = if reason.len() <= allowance {
+            format!("Recipe {} not activated: {reason}.", config.key)
+        } else {
+            let mut end = allowance.saturating_sub('…'.len_utf8());
+            while !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("Recipe {} not activated: {}…", config.key, &reason[..end])
+        };
+        if line.len() + 1 > remaining {
+            lines.push(format!(
+                "{} more recipes not activated.",
+                recipes.len() - lines.len()
+            ));
+            break;
+        }
+        remaining -= line.len() + 1;
+        lines.push(line);
+    }
+    lines
 }
 
 fn deferral_reason(readers: &[OldReader], missing: &[BuilderMissingTools]) -> Option<String> {
@@ -175,7 +228,7 @@ impl ActivationOutcome {
     /// Only standalone activation can override a refusal and report it as a warning.
     fn preflight(
         &mut self,
-        mode: ActivationMode<'_>,
+        mode: &ActivationMode<'_>,
         recipe: &Recipe,
         text: &str,
         builders: &[BuilderRecord],
@@ -210,8 +263,8 @@ async fn activate_configs<F: Forge>(
     merge_sha: &str,
     mode: ActivationMode<'_>,
 ) -> Result<ActivationOutcome> {
-    let lock = match mode {
-        ActivationMode::Landing(lock) => Some(lock),
+    let lock = match &mode {
+        ActivationMode::Landing(landing) => Some(landing.lock),
         ActivationMode::Standalone(_) => None,
     };
     // The standalone hook supplies a bare SHA. Verify it before a contents 404 can
@@ -289,7 +342,7 @@ async fn activate_configs<F: Forge>(
                 if builders.is_none() {
                     builders = Some(bus.builders().await?);
                 }
-                outcome.preflight(mode, &recipe, text, builders.as_ref().unwrap(), now)?
+                outcome.preflight(&mode, &recipe, text, builders.as_ref().unwrap(), now)?
             }
         };
         pending.push(PendingConfig {
@@ -305,17 +358,29 @@ async fn activate_configs<F: Forge>(
 
     // Finish every read and validation before deciding for the whole recipe set.
     // The release configuration remains independent of builder compatibility.
-    let defer = pending.iter().any(|config| config.refusal.is_some());
+    if let ActivationMode::Landing(landing) = mode {
+        let p = landing.progress;
+        let recipes: Vec<_> = pending.iter().filter(|c| c.needs_recipe_write()).collect();
+        if let Some((key, reason)) = recipes
+            .iter()
+            .find_map(|c| c.refusal.as_ref().map(|reason| (&c.key, reason)))
+        {
+            if p.recipe_writes_started {
+                return Err(invalid(format!(
+                    "recipe activation already started; cannot defer {key}: {reason}"
+                )));
+            }
+            outcome.deferred = deferred_lines(&recipes);
+        } else if !p.recipe_writes_started && recipes.len() > 1 {
+            // Fence the decision before the first CAS. A crash after any write must
+            // not let a new builder turn a partially applied set into a deferral.
+            p.recipe_writes_started = true;
+            intent::step(bus, landing.lock, repo, landing.number, p).await?;
+        }
+    }
     for config in pending {
         let is_release = matches!(config.kind, ConfigFile::Release);
-        if defer && !is_release && config.unchanged_revision.is_none() {
-            let reason = config
-                .refusal
-                .as_deref()
-                .unwrap_or("another recipe in this landing failed preflight");
-            outcome
-                .deferred
-                .push(format!("Recipe {} not activated: {reason}.", config.key));
+        if !outcome.deferred.is_empty() && config.needs_recipe_write() {
             continue;
         }
         if let Some(lock) = lock {
@@ -372,7 +437,7 @@ pub(crate) async fn activate<F: Forge>(
     forge: &F,
     settings: &Settings,
     bus: &Bus,
-    lock: &LandLock,
+    landing: Landing<'_>,
     repo: &str,
     merge: &LandedMerge,
 ) -> Result<(LandingRecipes, Option<(String, u64)>)> {
@@ -382,7 +447,7 @@ pub(crate) async fn activate<F: Forge>(
         bus,
         repo,
         merge.merge(),
-        ActivationMode::Landing(lock),
+        ActivationMode::Landing(landing),
     )
     .await?;
     let recipes = if !outcome.deferred.is_empty() {

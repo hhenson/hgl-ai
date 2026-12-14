@@ -356,7 +356,8 @@ async fn landing_defers_unreadable_recipe_and_sends_the_same_notes_on_retry() {
                 .unwrap()
                 .unwrap();
             assert!(record.has(crate::progress::CONFIG));
-            assert_eq!(record.deferred_recipes, [line]);
+            assert!(record.deferred_recipes.is_empty());
+            assert!(record.landed_body.unwrap().lines().any(|s| s == line));
             assert!(!landed_notes(&b).await.is_empty());
             assert_eq!(posts(&gh, "issues/7/comments"), 0);
             builder.running_version = "2026.12.9".into();
@@ -652,26 +653,31 @@ async fn landing_waits_if_github_still_shows_main_before_the_merge() {
     );
 }
 
+struct ConcurrentImport<'a> {
+    gh: FakeGh,
+    other: &'a Bus,
+    during: &'a str,
+    key: &'a str,
+}
+
+impl crate::exec::Gh for ConcurrentImport<'_> {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.join(" ").contains(self.during) {
+            self.other
+                .build_put(self.key, b"concurrent import")
+                .await
+                .unwrap();
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
 #[tokio::test]
 async fn landing_refuses_a_recipe_written_during_its_main_read() {
-    use crate::exec::{Gh, Output};
-
-    struct ConcurrentImport<'a> {
-        gh: FakeGh,
-        other: &'a Bus,
-    }
-    impl Gh for ConcurrentImport<'_> {
-        async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
-            if args.join(" ").contains(CONFIG_MAIN_REQUEST) {
-                self.other
-                    .build_put("recipe.alpha", b"concurrent import")
-                    .await
-                    .unwrap();
-            }
-            self.gh.exec(args, stdin).await
-        }
-    }
-
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     b.build_put("recipe.alpha", b"original").await.unwrap();
@@ -695,7 +701,12 @@ async fn landing_refuses_a_recipe_written_during_its_main_read() {
             &format!("contents/recipes/alpha.toml?ref={MERGE}"),
             &config_file('b', LAND_RECIPE),
         );
-    let gh = ConcurrentImport { gh, other: &other };
+    let gh = ConcurrentImport {
+        gh,
+        other: &other,
+        during: CONFIG_MAIN_REQUEST,
+        key: "recipe.alpha",
+    };
     let result = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &Default::default())
         .await
         .unwrap();
@@ -706,6 +717,181 @@ async fn landing_refuses_a_recipe_written_during_its_main_read() {
         b"concurrent import"
     );
     assert!(landed_notes(&b).await.is_empty());
+}
+
+#[tokio::test]
+async fn landing_cannot_defer_a_partially_written_recipe_set_after_restart() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
+    s.pins.clear();
+    b.build_put("recipe.beta", b"old-beta").await.unwrap();
+    let beta = format!(
+        "{}parallel_safe = true\n",
+        LAND_RECIPE.replace("alpha", "beta")
+    );
+    let gh = entry_reads_gh(0, |g| {
+        let mut g = g.on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": "a".repeat(40)}]}).to_string(),
+        );
+        for sha in [MERGE, LAND_MAIN] {
+            g = g
+                .on(
+                    &format!("contents/recipes/alpha.toml?ref={sha}"),
+                    &config_file('b', LAND_RECIPE),
+                )
+                .on(
+                    &format!("contents/recipes/beta.toml?ref={sha}"),
+                    &config_file('c', &beta),
+                );
+        }
+        g
+    });
+    // The last configuration read runs after both recipe revisions were sampled.
+    let other = bus(&h).await;
+    let race = ConcurrentImport {
+        gh,
+        other: &other,
+        during: "contents/release.toml?",
+        key: "recipe.beta",
+    };
+    let opts = land::LandOpts {
+        seats: vec![Seat::new("w1").unwrap()],
+        ..Default::default()
+    };
+    let first = land::land(&race, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        first.outcome.kind(),
+        crate::gate::Kind::Partial,
+        "{}",
+        first.outcome.line
+    );
+    let alpha = b.build_get("recipe.alpha").await.unwrap().unwrap();
+    assert_eq!(alpha.value, LAND_RECIPE.as_bytes());
+    let conflict = b.build_get("recipe.beta").await.unwrap().unwrap();
+    assert_eq!(conflict.value, b"concurrent import");
+
+    let b = bus(&h).await;
+    let mut builder = old_builder();
+    b.builder_put(&builder).await.unwrap();
+    let gh = race.gh;
+    let blocked = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked.outcome.kind(),
+        crate::gate::Kind::Partial,
+        "{}",
+        blocked.outcome.line
+    );
+    assert!(blocked.outcome.line.contains("cannot defer recipe.beta"));
+    let record = crate::progress::read(&b, "hgl-ai", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!record.has(crate::progress::CONFIG));
+    assert_eq!(
+        b.build_get("recipe.beta").await.unwrap().unwrap().revision,
+        conflict.revision
+    );
+    assert!(landed_notes(&b).await.is_empty());
+    assert_eq!(posts(&gh, "issues/7/comments"), 0);
+
+    builder.running_version = "2026.12.9".into();
+    b.builder_put(&builder).await.unwrap();
+    let resumed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert!(resumed.outcome.is_landed(), "{}", resumed.outcome.line);
+    assert_eq!(
+        b.build_get("recipe.alpha").await.unwrap().unwrap().revision,
+        alpha.revision
+    );
+    let active = b.build_get("recipe.beta").await.unwrap().unwrap();
+    assert_eq!(active.value, beta.as_bytes());
+    for (name, rev) in [("alpha", alpha.revision), ("beta", active.revision)] {
+        assert!(
+            resumed
+                .after
+                .contains(&format!("Imported recipe.{name} revision {rev}."))
+        );
+    }
+    assert_eq!(posts(&gh, "issues/7/comments"), 1);
+}
+
+#[tokio::test]
+async fn landing_bounds_the_entire_deferral_report_before_saving_notifications() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = (0..260).map(|i| format!("target-{i}")).collect();
+    s.pins.clear();
+    // Enough refusals to reach the individual 2 KiB limit for every recipe.
+    for i in 0..32 {
+        let mut builder = old_builder();
+        builder.label = format!("builder-{i}");
+        b.builder_put(&builder).await.unwrap();
+    }
+    let gh = entry_reads_gh(0, |g| {
+        let mut g = g.on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": "a".repeat(40)}]}).to_string(),
+        );
+        for repo in &s.repos {
+            let text = format!(
+                "{}parallel_safe = true\n",
+                LAND_RECIPE.replace("alpha", repo)
+            );
+            for sha in [MERGE, LAND_MAIN] {
+                g = g.on(
+                    &format!("contents/recipes/{repo}.toml?ref={sha}"),
+                    &config_file('b', &text),
+                );
+            }
+        }
+        g
+    });
+    let opts = land::LandOpts {
+        seats: vec![Seat::new("w1").unwrap()],
+        ..Default::default()
+    };
+    b.state_put("test.fault.notes-done", "stop").await.unwrap();
+    let stopped = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
+    let record = crate::progress::read(&b, "hgl-ai", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.deferred_recipes.is_empty());
+    let body = record.landed_body.unwrap();
+    assert!(body.len() < 64 * 1024);
+    assert_eq!(
+        body.lines()
+            .filter(|l| l.starts_with("Recipe recipe."))
+            .count(),
+        260
+    );
+    assert!(body.contains("cannot read fields step.parallel_safe"));
+    let notes = landed_notes(&b).await;
+    assert!(!notes.is_empty());
+    b.state_del("test.fault.notes-done").await.unwrap();
+    let resumed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert!(resumed.outcome.is_landed(), "{}", resumed.outcome.line);
+    assert_eq!(landed_notes(&b).await, notes);
+    assert_eq!(posts(&gh, "issues/7/comments"), 1);
+    assert!(
+        gh.sent_bodies("issues/7/comments")
+            .iter()
+            .any(|text| text.contains("Recipe recipe.target-259 not activated"))
+    );
 }
 
 #[tokio::test]

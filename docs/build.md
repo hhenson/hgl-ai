@@ -362,6 +362,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   install the tools, run `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>`
   and confirm with `hgl-ai build recipe check`. No landing retry is needed.
   Forge read, parse and compare-and-set failures still leave the landing `PARTIAL`.
+  Once a landing starts writing multiple recipes, a refusal on retry also keeps
+  it `PARTIAL`. Fix the builder and retry the landing to finish the set.
   Standalone activation and import still refuse incompatible recipes. The `--allow-missing`
   override accepts missing tools with a warning. Confirming identical active
   bytes does not re-gate a landing retry after either override. Review imports do not activate and
