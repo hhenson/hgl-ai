@@ -235,7 +235,7 @@ async fn operator_round<F: forge::Forge>(
     let Some(b) = bus else {
         return Ok(());
     };
-    Box::pin(operator::check(b, s, prs, history, forge_for)).await
+    Box::pin(operator::check(b, s, prs, history, Utc::now, forge_for)).await
 }
 
 async fn retry_alerts(bus: Option<&Bus>, s: &Settings) -> Result<()> {
@@ -423,6 +423,17 @@ pub async fn run_with_judgement<G: Gh>(
     judgement: &impl routing::Judgement,
 ) -> Result<()> {
     run_with_hook(gh, s, bus, o, out, judgement, || async {}).await
+}
+
+/// A round may need to continue after an error. Keep the original failure
+/// for its caller while reporting the stop reason as well.
+fn first_error(first: Option<Error>, later: Error) -> Error {
+    if let Some(first) = first {
+        tracing::warn!("later coordinator failure: {later}");
+        first
+    } else {
+        later
+    }
 }
 
 /// Invoke the supplied train driver after each successful, unheld coordinator round.
@@ -614,10 +625,13 @@ where
                     Some(b) => {
                         let published = publish(b, s, &t, &infos, &round, &mut pending).await;
                         let held = write_hold(b, s, &change, &rate, hold.as_deref()).await;
-                        let res = published.and(held);
+                        let res = match (published, held) {
+                            (Err(first), Err(later)) => Err(first_error(Some(first), later)),
+                            (published, held) => published.and(held),
+                        };
                         if let Err(e) = res {
                             if o.once {
-                                return Err(e);
+                                return Err(first_error(operator_error, e));
                             }
                             tracing::warn!("writing the round to the hub: {e}");
                         } else {
@@ -641,7 +655,7 @@ where
                         on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, Utc::now(), out).await,
                     );
                     if o.once {
-                        return Err(Error::RateLimited(m));
+                        return Err(first_error(operator_error, Error::RateLimited(m)));
                     }
                 } else if let Some(error) = scan_error {
                     tracing::warn!("checking PR conflicts: {error}");
@@ -658,11 +672,11 @@ where
                                     .await,
                             );
                             if o.once {
-                                return Err(Error::RateLimited(m));
+                                return Err(first_error(operator_error, Error::RateLimited(m)));
                             }
                         }
                         Err(m @ Error::Held { .. }) => tracing::info!("{m}"),
-                        Err(e) if o.once => return Err(e),
+                        Err(e) if o.once => return Err(first_error(operator_error, e)),
                         Err(e) => tracing::warn!("applying Ready review tiers: {e}"),
                         Ok(()) => {}
                     }
@@ -693,10 +707,10 @@ where
                                     .await,
                             );
                             if o.once {
-                                return Err(Error::RateLimited(m));
+                                return Err(first_error(operator_error, Error::RateLimited(m)));
                             }
                         }
-                        Err(e) if o.once => return Err(e),
+                        Err(e) if o.once => return Err(first_error(operator_error, e)),
                         Err(e) => tracing::warn!("routing review notes: {e}"),
                         Ok(()) => {}
                     }
@@ -738,8 +752,8 @@ where
                 .await
                 {
                     Ok(()) => last_backlog = Some(started),
+                    Err(e) if o.once => return Err(first_error(operator_error, e)),
                     Err(e @ Error::Auth(_)) => return Err(e),
-                    Err(e) if o.once => return Err(e),
                     Err(e) => tracing::warn!("backlog round failed: {e}"),
                 }
             }
@@ -756,7 +770,7 @@ where
             .await
         {
             if o.once {
-                return Err(e);
+                return Err(first_error(operator_error, e));
             }
             tracing::warn!("checking for idle implementation seats: {e}");
         }
@@ -774,8 +788,8 @@ where
             {
                 Ok(true) => last_intake = Some(started),
                 Ok(false) => {}
+                Err(e) if o.once => return Err(first_error(operator_error, e)),
                 Err(e @ Error::Auth(_)) => return Err(e),
-                Err(e) if o.once => return Err(e),
                 Err(e) => tracing::warn!("intake round failed: {e}"),
             }
         }
@@ -800,7 +814,7 @@ where
                 .await
                 {
                     Ok(caps) => Some(caps),
-                    Err(e) if o.once => return Err(e),
+                    Err(e) if o.once => return Err(first_error(operator_error, e)),
                     Err(e) => {
                         tracing::warn!("reading dispatch capacity: {e}");
                         None
@@ -820,7 +834,7 @@ where
             .await
             {
                 if o.once {
-                    return Err(e);
+                    return Err(first_error(operator_error, e));
                 }
                 tracing::warn!("checking repository intake: {e}");
             }

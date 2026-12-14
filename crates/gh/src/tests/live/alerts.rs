@@ -222,6 +222,14 @@ async fn controller_inbox_report_recovers_on_each_side_of_the_status_write() {
     assert!(reports[3].body.starts_with("Controller inbox overdue"));
 }
 
+pub(super) fn batch(prs: &str) -> FakeGh {
+    FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(3).to_string())
+        .on("graphql", prs)
+}
+
 /// Alerts from consecutive failed rounds survive a restart, even after the table advances.
 #[tokio::test]
 async fn alerts_from_consecutive_failed_rounds_survive_a_restart() {
@@ -233,13 +241,6 @@ async fn alerts_from_consecutive_failed_rounds_survive_a_restart() {
         .await
         .unwrap();
     let prs = fixture("coord-batch.json");
-    let gh = |prs: &str| {
-        FakeGh::default()
-            .on("auth status", "")
-            .on("query Backlog", &fixture("backlog-batch.json"))
-            .on("query Intake", &empty_intake(3).to_string())
-            .on("graphql", prs)
-    };
     let o = CoordOpts {
         once: true,
         dry_run: false,
@@ -250,7 +251,7 @@ async fn alerts_from_consecutive_failed_rounds_survive_a_restart() {
     let first = prs.replace("\"state\": \"FAILURE\"", "\"state\": \"SUCCESS\"");
     let mut ids = Vec::new();
     for (snapshot, expected) in [(&first, vec![11]), (&prs, vec![11, 12])] {
-        let r = coord::run(&gh(snapshot), &s, Some(&b), &o, &mut Vec::new()).await;
+        let r = coord::run(&batch(snapshot), &s, Some(&b), &o, &mut Vec::new()).await;
         assert!(r.is_err(), "the sends failed");
         let t = Table::parse(&b.state_get(state::KEY_PRS).await.unwrap().unwrap().value);
         assert_eq!(t.rows.len(), 6);
@@ -290,7 +291,7 @@ async fn alerts_from_consecutive_failed_rounds_survive_a_restart() {
         d.ack().await.unwrap();
     }
     // After recovery, an unchanged round sends nothing.
-    coord::run(&gh(&prs), &s, Some(&b), &o, &mut Vec::new())
+    coord::run(&batch(&prs), &s, Some(&b), &o, &mut Vec::new())
         .await
         .unwrap();
     assert!(
@@ -312,11 +313,7 @@ async fn the_table_waits_for_a_durable_alert_queue() {
     store::put_latest(&b, state::KEY_PRS, &previous)
         .await
         .unwrap();
-    let gh = FakeGh::default()
-        .on("auth status", "")
-        .on("query Backlog", &fixture("backlog-batch.json"))
-        .on("query Intake", &empty_intake(3).to_string())
-        .on("graphql", &fixture("coord-batch.json"));
+    let gh = batch(&fixture("coord-batch.json"));
     let o = CoordOpts {
         once: true,
         dry_run: false,
@@ -577,11 +574,7 @@ async fn malformed_alert_state_is_replaced_before_advancing_the_table() {
         .unwrap();
     let mut s = settings();
     s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
-    let gh = FakeGh::default()
-        .on("auth status", "")
-        .on("query Backlog", &fixture("backlog-batch.json"))
-        .on("query Intake", &empty_intake(3).to_string())
-        .on("graphql", &fixture("coord-batch.json"));
+    let gh = batch(&fixture("coord-batch.json"));
     let opts = CoordOpts {
         once: true,
         dry_run: false,
