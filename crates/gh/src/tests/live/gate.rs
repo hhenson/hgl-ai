@@ -1008,19 +1008,23 @@ async fn a_missing_sdk_tag_gate_retry_skips_other_read_only_tags() {
     lane.hgraph_sdk_tags = Some(["1.2.4".into()].into());
     r.b.builder_put(&lane).await.unwrap();
     assert!(matches!(request().await, VerdictState::Missing(Some(s)) if s.contains("tag 1.2.4")));
-    lane.label = "writer".into();
-    lane.inbox = builder_inbox("writer").unwrap();
-    lane.busy = lane.slots;
-    lane.hgraph_sdk_tags = None;
-    lane.provisions = lane.sdks.clone().unwrap();
+    // The legacy recipe can reuse a tag but cannot install it. An idle
+    // writer must not displace the busy peer that already has the tag.
     lane.sdks.as_mut().unwrap().insert("runtime".into());
+    let mut writer = lane.clone();
+    writer.label = "writer".into();
+    writer.inbox = builder_inbox("writer").unwrap();
+    writer.hgraph_sdk_tags = None;
+    writer.provisions = writer.sdks.clone().unwrap();
+    r.b.builder_put(&writer).await.unwrap();
+    lane.busy = lane.slots;
     r.b.builder_put(&lane).await.unwrap();
-    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of writer (")));
+    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of other (")));
     let retry = store::runs(&r.b, None, false, 10)
         .await
         .unwrap()
         .into_iter()
-        .find(|s| s.host == "writer")
+        .find(|s| s.host == "other")
         .unwrap();
     let id = format!("sdk-retry-{}", retry.id);
     assert!(
@@ -1246,6 +1250,8 @@ async fn sdk_retry_recovery_rechecks_the_peer_until_delivery() {
         }
         let mut stale = lane.clone();
         stale.hgraph_sdk_tags = Some(["1.2.3".into()].into());
+        // Recovery also needs active installer authority to trust this claim.
+        stale.provisions = stale.sdks.clone().unwrap();
         r.b.builder_put(&stale).await.unwrap();
         r.b.builder_put(&peer).await.unwrap();
         let state = request().await;

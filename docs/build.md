@@ -196,7 +196,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   To provision, the native builder account needs write access to the SDK directory, its
   parent and the dependency prefix. A missing prefix needs micromamba on PATH.
   At first start the builder marks whole existing installations once.
-  A read-only cache serves only complete tags. On first start with a legacy
+  A read-only cache serves only complete tags. A private staging directory
+  that the builder cannot enter disables provisioning but leaves those
+  tags available. On first start with a legacy
   cache, the builder keeps the verified stamps in memory if it cannot write
   markers. It rechecks the stamps, version header, shared runtime and wiring
   libraries, CMake exports and dependency includes, and executable CMake and
@@ -514,7 +516,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without
     `--builder`. A detached or in-turn request gets the not-run receipt.
     If a read-only cache lacks the tag selected at checkout, the retry needs
-    a peer that has the tag or can provision it. Before any step results,
+    a peer that has the tag or can provision it. A writable peer without
+    the tag qualifies only if the active recipe supplies the selector and
+    installer pins, even for a job pinned to another revision. Before any step results,
     the peer must cover every SDK the plan could select. Gate recovery
     rechecks those requirements before sending an unpublished retry. The gate records
     the retry with its request, so the retry's own missing SDK is the verdict for any gate

@@ -367,7 +367,10 @@ impl GateBuilds {
             let recipe = store::recipe_get(bus, w.repo, Some(w.recipe))
                 .await
                 .map_err(store_err)?;
-            if !request::serves_hgraph_tag(builder, tag)
+            let active = store::recipe_get(bus, w.repo, None)
+                .await
+                .map_err(store_err)?;
+            if !request::serves_hgraph_tag(builder, tag, active.as_ref().map(|r| &r.recipe))
                 || !recipe.is_some_and(|stored| {
                     let keys = request::sdk_needs(&stored.recipe, builder.platform, &job).all();
                     request::serves(builder, &keys) == Some(true)
@@ -1644,7 +1647,10 @@ async fn resolve(
     };
     if let Some(tag) = &sdk_tag {
         lacked.insert("hgraph-sdks".into());
-        live.retain(|b| request::serves_hgraph_tag(b, tag));
+        let active = store::recipe_get(bus, w.repo, None)
+            .await
+            .map_err(store_err)?;
+        live.retain(|b| request::serves_hgraph_tag(b, tag, active.as_ref().map(|r| &r.recipe)));
     }
     let lacked_any = !lacked.is_empty();
     let live = if lacked.is_empty() {

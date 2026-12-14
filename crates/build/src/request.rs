@@ -126,12 +126,16 @@ pub fn missing_hgraph_tag(reason: &str) -> Option<&str> {
     hgraph_release(tag).then_some(tag)
 }
 
-/// A tag-specific retry needs a verified installation or a provisioner.
-pub fn serves_hgraph_tag(b: &BuilderRecord, tag: &str) -> bool {
-    b.provisions.contains("hgraph-sdks")
-        || b.hgraph_sdk_tags
-            .as_ref()
-            .is_some_and(|tags| tags.contains(tag))
+/// A verified tag works with a legacy recipe. A writer also needs the
+/// active recipe's installation authority, even for a pinned job.
+pub fn serves_hgraph_tag(b: &BuilderRecord, tag: &str, active: Option<&Recipe>) -> bool {
+    b.hgraph_sdk_tags
+        .as_ref()
+        .is_some_and(|tags| tags.contains(tag))
+        || b.provisions.contains("hgraph-sdks")
+            && active.is_some_and(|r| {
+                r.steps.iter().any(crate::driver::needs_hgraph) && r.hgraph_installer().is_ok()
+            })
 }
 
 /// The SDK key named by a missing prefix or tag.
@@ -424,6 +428,7 @@ pub fn retry_needs(needs: &SdkNeeds, selected: &BTreeSet<String>) -> SdkNeeds {
 pub fn reroute(
     builders: &[BuilderRecord],
     recipe: &Recipe,
+    active: Option<&Recipe>,
     done: &Summary,
     platform: Platform,
     change: Option<&ChangeSlot>,
@@ -442,7 +447,7 @@ pub fn reroute(
     let c: Vec<_> = builders
         .iter()
         .filter(|b| b.label != done.host && serves(b, &needs.hard) == Some(true))
-        .filter(|b| tag.is_none_or(|tag| serves_hgraph_tag(b, tag)))
+        .filter(|b| tag.is_none_or(|tag| serves_hgraph_tag(b, tag, active)))
         .cloned()
         .collect();
     choose_serving(&c, platform, None, change, &needs)
@@ -562,6 +567,7 @@ mod tests {
             reroute(
                 &[original.clone(), peer],
                 &recipe(),
+                None,
                 &done,
                 Platform::Macos,
                 None,
@@ -579,8 +585,9 @@ mod tests {
         complete.busy = complete.slots;
         complete.sdks.as_mut().unwrap().insert("runtime".into());
         let selected = reroute(
-            &[peer.clone(), complete],
+            &[peer.clone(), complete.clone()],
             &recipe(),
+            None,
             &done,
             Platform::Macos,
             None,
@@ -589,7 +596,40 @@ mod tests {
         assert_eq!(selected.unwrap().label, "complete");
         peer.hgraph_sdk_tags = Some(keys(&[]));
         peer.provisions = keys(&["hgraph-sdks", "hgraph-deps"]);
-        assert_eq!(retry(peer).as_deref(), Some("other"));
+        assert_eq!(retry(peer.clone()), None);
+        let choices = [peer, complete];
+        let pinned = Recipe::parse(include_str!("../../../recipes/hgl_core.toml")).unwrap();
+        let pick = |job: &Recipe, active: &Recipe| {
+            reroute(
+                &choices,
+                job,
+                Some(active),
+                &done,
+                Platform::Macos,
+                None,
+                &needs(&["hgraph-sdks", "hgraph-deps"], &[]),
+            )
+            .unwrap()
+            .label
+        };
+        // Only the active recipe controls whether the idle writer can install.
+        assert_eq!(pick(&pinned, &recipe()), "complete");
+        assert_eq!(pick(&recipe(), &pinned), "other");
+        for key in [
+            "HGL_HGRAPH_TAG_FILE",
+            "HGL_HGRAPH_SCRIPTS_TREE",
+            "HGL_HGRAPH_REPO",
+        ] {
+            let mut incomplete = pinned.clone();
+            incomplete.env.remove(key);
+            assert_eq!(pick(&pinned, &incomplete), "complete");
+        }
+        let mut incomplete = pinned.clone();
+        incomplete.git_dependencies.clear();
+        assert_eq!(pick(&pinned, &incomplete), "complete");
+        let mut incomplete = pinned.clone();
+        incomplete.sources.clear();
+        assert_eq!(pick(&pinned, &incomplete), "complete");
     }
 
     #[test]
@@ -1082,13 +1122,14 @@ needs = ["step:smoke"]
         let all = [stale.clone(), mac192.clone(), legacy.clone()];
         let none = SdkNeeds::default();
         assert_eq!(
-            reroute(&all, &recipe(), &done, Platform::Macos, None, &none).map(|b| b.label),
+            reroute(&all, &recipe(), None, &done, Platform::Macos, None, &none).map(|b| b.label),
             Some("mac192".into())
         );
         assert!(
             reroute(
                 &[stale.clone(), legacy],
                 &recipe(),
+                None,
                 &done,
                 Platform::Macos,
                 None,
@@ -1097,10 +1138,10 @@ needs = ["step:smoke"]
             .is_none()
         );
         let other = not_run("mac256", "needs tool:cmake: not on PATH");
-        assert!(reroute(&all, &recipe(), &other, Platform::Macos, None, &none).is_none());
+        assert!(reroute(&all, &recipe(), None, &other, Platform::Macos, None, &none).is_none());
         let mut passed = done.clone();
         passed.status = BuildStatus::Pass;
-        assert!(reroute(&all, &recipe(), &passed, Platform::Macos, None, &none).is_none());
+        assert!(reroute(&all, &recipe(), None, &passed, Platform::Macos, None, &none).is_none());
     }
 
     /// hgl-ai#1690 r22: path-gated steps need A, B and C; the build selected A and B and
@@ -1148,7 +1189,7 @@ needs = ["sdk:c"]
             builder("third", 3, Some(&["a", "b"])),
         ];
         assert_eq!(
-            reroute(&builders, &r, &done, Platform::Macos, None, &soft).map(|b| b.label),
+            reroute(&builders, &r, None, &done, Platform::Macos, None, &soft).map(|b| b.label),
             Some("third".into())
         );
         assert_eq!(

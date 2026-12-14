@@ -388,7 +388,13 @@ impl Cache {
             return Err(io::Error::other("invalid or overlapping SDK directories"));
         }
         let root = writable_dir_or_missing(&self.root)?;
-        let stage = writable_dir_or_missing(&staging)?;
+        // Readers never enter the writer's private staging sibling. Reject
+        // links and invalid layouts as before, but a denied search only
+        // prevents writes.
+        let stage = match writable_dir_or_missing(&staging) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => false,
+            result => result?,
+        };
         let deps = writable_dir_or_missing(&self.deps)?;
         // A live permission change must not let a writer set aside dependencies
         // adopted in memory. The next daemon start can migrate them on disk.
@@ -639,6 +645,30 @@ mod tests {
             assert!(c.inventory().is_none());
             assert!(c.prepare().is_err());
         }
+    }
+
+    #[test]
+    fn private_staging_disables_provisioning_but_keeps_marked_tags() {
+        use crate::exec::local::tests::sdk_files;
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, c) = fixture();
+        sdk_files(&c.sdk(TAG), &c.deps);
+        write(&c, &c.sdk(TAG));
+        c.startup().unwrap();
+        let staging = c.stage_root().unwrap();
+        let original = staging.metadata().unwrap().permissions();
+        // Match the builder's access to another account's 0700 staging directory.
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o000)).unwrap();
+        let startup = c.startup();
+        let probe = c.inspect();
+        let prepare = c.prepare();
+        fs::set_permissions(&staging, original).unwrap();
+        startup.unwrap();
+        let probe = probe.unwrap();
+        assert_eq!(probe.commits[TAG], SHA);
+        assert!(!probe.can_provision);
+        assert_eq!(prepare.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(c.inspect().unwrap().can_provision);
     }
 
     #[test]
