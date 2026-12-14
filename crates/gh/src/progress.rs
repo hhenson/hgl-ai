@@ -84,9 +84,10 @@ pub struct Progress {
     /// The active revisions imported before the notifications were prepared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_revisions: Vec<(String, u64)>,
-    /// A multi-recipe write may already have committed a prefix before a restart.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) recipe_writes_started: bool,
+    /// Between MAIN and CONFIG, only an explicit false proves that no recipe
+    /// write has started. Older records lack this evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) recipe_writes_started: Option<bool>,
     /// Recipe refusals saved with CONFIG, before the first notification is prepared.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred_recipes: Vec<String>,
@@ -121,7 +122,7 @@ impl Progress {
             notes_at: None,
             landed_body: None,
             config_revisions: Vec::new(),
-            recipe_writes_started: false,
+            recipe_writes_started: None,
             deferred_recipes: Vec::new(),
             hosted_advisory: None,
             same_patch: false,

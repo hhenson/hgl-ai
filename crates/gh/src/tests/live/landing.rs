@@ -721,29 +721,35 @@ async fn landing_refuses_a_recipe_written_during_its_main_read() {
 
 #[tokio::test]
 async fn landing_cannot_defer_a_partially_written_recipe_set_after_restart() {
-    check_restart_after_beta_conflict(false).await;
-    check_restart_after_beta_conflict(true).await;
+    check_recipe_restart(RecipeRestart::Cas).await;
+    check_recipe_restart(RecipeRestart::Recheck).await;
 }
 
-async fn check_restart_after_beta_conflict(beta_matches: bool) {
+#[tokio::test]
+async fn landing_cannot_defer_a_recipe_discovered_after_the_first_write() {
+    check_recipe_restart(RecipeRestart::NewTarget).await;
+}
+
+#[tokio::test]
+async fn landing_cannot_defer_a_partial_write_from_a_legacy_record() {
+    check_recipe_restart(RecipeRestart::Legacy).await;
+}
+
+enum RecipeRestart {
+    Cas,
+    Recheck,
+    NewTarget,
+    Legacy,
+}
+
+async fn check_recipe_restart(case: RecipeRestart) {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let mut s = settings();
-    s.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
+    s.repos = vec!["hgl-ai".into(), "alpha".into()];
     s.pins.clear();
-    let beta = format!(
-        "{}parallel_safe = true\n",
-        LAND_RECIPE.replace("alpha", "beta")
-    );
-    // Race both a pending CAS and the revision recheck of an identical recipe.
-    let initial = if beta_matches {
-        beta.as_str()
-    } else {
-        "old-beta"
-    };
-    b.build_put("recipe.beta", initial.as_bytes())
-        .await
-        .unwrap();
+    let old_beta = LAND_RECIPE.replace("alpha", "beta");
+    let beta = format!("{old_beta}parallel_safe = true\n");
     let gh = entry_reads_gh(0, |g| {
         let mut g = g.on(
             &format!("git/commits/{MERGE}"),
@@ -762,21 +768,51 @@ async fn check_restart_after_beta_conflict(beta_matches: bool) {
         }
         g
     });
-    // The last configuration read runs after both recipe revisions were sampled.
-    let other = bus(&h).await;
-    let race = ConcurrentImport {
-        gh,
-        other: &other,
-        during: "contents/release.toml?",
-        key: "recipe.beta",
-    };
     let opts = land::LandOpts {
         seats: vec![Seat::new("w1").unwrap()],
         ..Default::default()
     };
-    let first = land::land(&race, &s, &b, "hgl-ai", 7, HEAD, &opts)
-        .await
-        .unwrap();
+    let (first, gh) = if matches!(case, RecipeRestart::NewTarget) {
+        b.state_put("test.fault.config-imported", "stop")
+            .await
+            .unwrap();
+        let first = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+            .await
+            .unwrap();
+        b.state_del("test.fault.config-imported").await.unwrap();
+        assert!(b.build_get("recipe.beta").await.unwrap().is_none());
+        // Only the retry discovers beta through the active recipe keys.
+        b.build_put("recipe.beta", old_beta.as_bytes())
+            .await
+            .unwrap();
+        (first, gh)
+    } else {
+        s.repos.push("beta".into());
+        let initial = if matches!(case, RecipeRestart::Recheck) {
+            &beta
+        } else {
+            &old_beta
+        };
+        b.build_put("recipe.beta", initial.as_bytes())
+            .await
+            .unwrap();
+        // The last configuration read runs after both recipe revisions were sampled.
+        let other = bus(&h).await;
+        let race = ConcurrentImport {
+            gh,
+            other: &other,
+            during: "contents/release.toml?",
+            key: "recipe.beta",
+        };
+        let first = land::land(&race, &s, &b, "hgl-ai", 7, HEAD, &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            b.build_get("recipe.beta").await.unwrap().unwrap().value,
+            b"concurrent import"
+        );
+        (first, race.gh)
+    };
     assert_eq!(
         first.outcome.kind(),
         crate::gate::Kind::Partial,
@@ -785,13 +821,26 @@ async fn check_restart_after_beta_conflict(beta_matches: bool) {
     );
     let alpha = b.build_get("recipe.alpha").await.unwrap().unwrap();
     assert_eq!(alpha.value, LAND_RECIPE.as_bytes());
-    let conflict = b.build_get("recipe.beta").await.unwrap().unwrap();
-    assert_eq!(conflict.value, b"concurrent import");
+    let before_retry = b.build_get("recipe.beta").await.unwrap().unwrap();
+    let pending = crate::progress::read(&b, "hgl-ai", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.has(crate::progress::MAIN));
+    assert!(!pending.has(crate::progress::CONFIG));
+    assert_eq!(pending.recipe_writes_started, Some(true));
+    if matches!(case, RecipeRestart::Legacy) {
+        // Recreate the previous binary's record without a write checkpoint.
+        let mut legacy = pending;
+        legacy.recipe_writes_started = None;
+        crate::progress::put_for_test(&b, "hgl-ai", 7, &legacy)
+            .await
+            .unwrap();
+    }
 
     let b = bus(&h).await;
     let mut builder = old_builder();
     b.builder_put(&builder).await.unwrap();
-    let gh = race.gh;
     let blocked = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
         .await
         .unwrap();
@@ -809,7 +858,7 @@ async fn check_restart_after_beta_conflict(beta_matches: bool) {
     assert!(!record.has(crate::progress::CONFIG));
     assert_eq!(
         b.build_get("recipe.beta").await.unwrap().unwrap().revision,
-        conflict.revision
+        before_retry.revision
     );
     assert!(landed_notes(&b).await.is_empty());
     assert_eq!(posts(&gh, "issues/7/comments"), 0);

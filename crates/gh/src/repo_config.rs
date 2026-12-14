@@ -360,26 +360,21 @@ async fn activate_configs<F: Forge>(
     // The release configuration remains independent of builder compatibility.
     if let ActivationMode::Landing(landing) = mode {
         let p = landing.progress;
-        // An identical recipe still needs a revision recheck that can fail after a write.
-        let recipe_count = pending
-            .iter()
-            .filter(|c| matches!(c.kind, ConfigFile::Recipe))
-            .count();
         let recipes: Vec<_> = pending.iter().filter(|c| c.needs_recipe_write()).collect();
         if let Some((key, reason)) = recipes
             .iter()
             .find_map(|c| c.refusal.as_ref().map(|reason| (&c.key, reason)))
         {
-            if p.recipe_writes_started {
+            if p.recipe_writes_started != Some(false) {
                 return Err(invalid(format!(
-                    "recipe activation already started; cannot defer {key}: {reason}"
+                    "recipe activation may have started; cannot defer {key}: {reason}"
                 )));
             }
             outcome.deferred = deferred_lines(&recipes);
-        } else if !p.recipe_writes_started && !recipes.is_empty() && recipe_count > 1 {
-            // Fence the decision before the first CAS. A crash after any write must
-            // not let a new builder turn a partially applied set into a deferral.
-            p.recipe_writes_started = true;
+        } else if p.recipe_writes_started != Some(true) && !recipes.is_empty() {
+            // Checkpoint even a single write. A retry can discover more targets
+            // through newly active recipe keys.
+            p.recipe_writes_started = Some(true);
             intent::step(bus, landing.lock, repo, landing.number, p).await?;
         }
     }

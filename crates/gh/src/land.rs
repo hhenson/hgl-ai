@@ -1222,6 +1222,7 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
         })
         .await?;
         p.mark(progress::MAIN);
+        p.recipe_writes_started = Some(false);
         intent::step(bus, lock, repo, number, p).await?;
         recorded = true;
     }
@@ -1248,7 +1249,7 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
             repo_config::LandingRecipes::Deferred(lines) => p.deferred_recipes = lines,
         }
         p.config_revisions.extend(release);
-        p.recipe_writes_started = false;
+        p.recipe_writes_started = None;
         p.mark(progress::CONFIG);
         intent::step(bus, lock, repo, number, p).await?;
     }
