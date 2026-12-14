@@ -233,7 +233,7 @@ async fn supervise_client(
 }
 
 pub(super) fn landing_host_id(cfg: &hgl_ai_config::Config) -> anyhow::Result<String> {
-    let id = hgl_ai_bridge::holder::host_id(&cfg.data_dir()?);
+    let id = hgl_ai_bus::holder::host_id(&cfg.data_dir()?);
     // Two containers can share a data directory while seeing different live PIDs.
     #[cfg(target_os = "linux")]
     let id = {

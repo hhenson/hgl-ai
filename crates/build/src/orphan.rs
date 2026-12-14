@@ -17,16 +17,8 @@ use crate::live::{Live, try_run_lock};
 use crate::lock::FileLock;
 use crate::store::{self, StoreError};
 
-pub(crate) const RESTARTED: &str = "owner restarted";
-pub(crate) const STALE: &str = "owner confirmed the build is gone";
-
-pub(crate) fn active(status: BuildStatus) -> bool {
-    matches!(status, BuildStatus::Running | BuildStatus::Paused)
-}
-
-pub fn is_orphan_stop(run: &Summary) -> bool {
-    run.status == BuildStatus::Stopped && matches!(run.reason.as_deref(), Some(RESTARTED | STALE))
-}
+pub use crate::store::is_orphan_stop;
+pub(crate) use crate::store::{RESTARTED, STALE, active};
 
 /// Held by a foreground supervisor until its last hub write. A crash leaves the
 /// start stamp behind even when its scratch or custom log directory is gone.
@@ -191,9 +183,22 @@ impl Builder<'_> {
         let dir = self.logs.join(&run.id);
         if let Some((_, delivery)) = store::saved_builder_generation(&dir, &run.id)
             && movement
+                .as_ref()
                 .is_none_or(|m| delivery.is_some_and(|seq| m.owns_generation(self.label, seq)))
         {
             // A redelivery can still publish its saved result.
+            return Ok(None);
+        }
+        // A crash can leave only the hub backup, before the wake check
+        // and seal. Keep the run active until redelivery applies any stop.
+        if store::staged_for_run(
+            bus,
+            run,
+            crate::service::saved_request(&dir).as_ref(),
+            movement.as_ref(),
+        )
+        .await?
+        {
             return Ok(None);
         }
         Ok(Some(guard))
@@ -278,6 +283,12 @@ pub(crate) async fn stop(
     }
 }
 
+/// Redelivery owns the accepted stop or sealed result and its receipts.
+/// Neither a sweep nor an operator stale stop may replace that revision.
+pub(crate) fn awaiting_publication(run: &Summary) -> bool {
+    store::cancelling(run) || store::finishing(run)
+}
+
 /// Stop a stale record on its owning machine. A remote lane needs its service's
 /// successful takeover and connectivity check, supplied by the scheduled sweep.
 pub async fn stop_stale(
@@ -296,6 +307,11 @@ pub async fn stop_stale(
     }
     if !active(run.status) {
         return Err(StoreError::Other(format!("build {id} is {}", run.status)));
+    }
+    if awaiting_publication(run) {
+        return Err(StoreError::Other(format!(
+            "build {id} is awaiting publication"
+        )));
     }
     if record.completion.is_some() {
         return Err(StoreError::Other(format!(
@@ -321,7 +337,7 @@ pub async fn stop_stale(
             .lock_get(&crate::service::lease_key(&config.host))
             .await?;
         if let Some(lease) = lease {
-            let host_id = hgl_ai_bridge::holder::host_id(&owner.data);
+            let host_id = hgl_ai_bus::holder::host_id(&owner.data);
             if !crate::service::same_host(&lease.holder, &config.host, &host_id) {
                 return Err(StoreError::Other(format!(
                     "build {id} belongs to another host"

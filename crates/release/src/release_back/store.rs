@@ -32,6 +32,19 @@ use crate::{Error, Result, invalid};
 const MIN_LEASE_REFRESH: Duration = Duration::from_millis(25);
 const MAX_LEASE_REFRESH: Duration = Duration::from_secs(60);
 
+/// A transfer owns the lease only after both epoch reads succeed. On a
+/// mismatch or a read error, give up this generation before returning.
+async fn verified_transfer(
+    lease: Lease,
+    verify: impl Future<Output = Result<()>>,
+) -> Result<Lease> {
+    if let Err(error) = verify.await {
+        let _ = lease.release().await;
+        return Err(error);
+    }
+    Ok(lease)
+}
+
 fn map_fence_error(err: BusError) -> Error {
     match err {
         BusError::LeaseLost { name } => Error::LeaseLost(format!(
@@ -989,20 +1002,23 @@ impl<'a> BusReleaseStore<'a> {
                 };
 
                 // Post-verify no concurrent contender advanced either epoch while Step 3 ran.
-                let build_ok = self.bus.release_back_epoch_matches(&fence).await?;
-                let fork_ok = match (fork_ep, ws_opt.as_ref(), fork_epoch_sha.as_deref()) {
-                    (Some(ep), Some(ws), Some(expected_sha)) => ws
-                        .read_fork_epoch(ep)
-                        .await?
-                        .is_some_and(|(cur_sha, _)| cur_sha == expected_sha),
-                    _ => true,
-                };
-                if !build_ok || !fork_ok {
-                    let _ = lease.release().await;
-                    return Err(Error::LeaseLost(format!(
-                        "release lease {lkey} epoch moved concurrently during ownership transfer"
-                    )));
-                }
+                let lease = verified_transfer(lease, async {
+                    let build_ok = self.bus.release_back_epoch_matches(&fence).await?;
+                    let fork_ok = match (fork_ep, ws_opt.as_ref(), fork_epoch_sha.as_deref()) {
+                        (Some(ep), Some(ws), Some(expected_sha)) => ws
+                            .read_fork_epoch(ep)
+                            .await?
+                            .is_some_and(|(cur_sha, _)| cur_sha == expected_sha),
+                        _ => true,
+                    };
+                    if !build_ok || !fork_ok {
+                        return Err(Error::LeaseLost(format!(
+                            "release lease {lkey} epoch moved concurrently during ownership transfer"
+                        )));
+                    }
+                    Ok(())
+                })
+                .await?;
 
                 return Ok(ReleaseLease {
                     inner: Some(Box::new(BusLeaseGuard::new(

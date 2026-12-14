@@ -1706,6 +1706,47 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
         .unwrap();
     bus.provision().await.unwrap();
 
+    // Break one destination after fencing, just before the lock transfers.
+    // The next holder must be able to take both locks on the first attempt.
+    let offline = GitFixture::empty("offline");
+    let ep = GitEndpoint::unauthenticated(offline.url());
+    for (repo, fork, expected) in [
+        ("bad-build", None, "reading release epoch"),
+        ("bad-fork", Some(&ep), "git ls-remote failed"),
+    ] {
+        let key = super::store::lease_key(repo);
+        let _former = bus.lock_acquire(&key, "first").await.unwrap();
+        let failure = BusReleaseStore::new(&bus)
+            .take_over_release_lease_with_hooks(
+                repo,
+                "second",
+                "first",
+                fork,
+                || async {},
+                || async {
+                    if fork.is_some() {
+                        std::fs::rename(&offline.bare, offline.bare.with_extension("away"))
+                            .unwrap();
+                    } else {
+                        bus.build_put(&super::store::epoch_key(repo), b"invalid")
+                            .await
+                            .unwrap();
+                    }
+                },
+            )
+            .await
+            .err()
+            .expect("post-transfer epoch read must fail");
+        assert!(failure.to_string().contains(expected), "{failure}");
+        let next = bus.lock_acquire(&key, "next").await.unwrap();
+        let claim = bus
+            .lock_acquire(&super::store::claim_key(repo), "next")
+            .await
+            .unwrap();
+        assert!(next.release().await.unwrap());
+        assert!(claim.release().await.unwrap());
+    }
+
     let fork = GitFixture::new("live-fork");
     let public = GitFixture::new("live-public");
     let c0 = fork.commit_file("x.txt", "0\n", "cutover");

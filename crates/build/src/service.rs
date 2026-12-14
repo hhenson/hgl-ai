@@ -20,7 +20,7 @@ use std::time::Duration;
 use chrono::DateTime;
 use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_bus::upgrade::fired;
-use hgl_ai_bus::{Bus, BusTickSource, Delivery, TickClock, TickSubscriber, UtcClock};
+use hgl_ai_bus::{Bus, BusTickSource, Delivery, LeaseTiming, TickClock, TickSubscriber, UtcClock};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, QUEUE_WINDOW, QueueTime, RemoteBoot, RestartWindow,
     SlotUse, StepStatus, Summary, verdict_platform,
@@ -39,6 +39,13 @@ use crate::orphan;
 use crate::preflight;
 use crate::store;
 
+mod heartbeat;
+mod ownership;
+mod publication;
+mod queue;
+use ownership::lane_loop;
+#[cfg(test)]
+use publication::{hub_settle, settle};
 mod receipts;
 use receipts::Settlement;
 
@@ -182,6 +189,8 @@ pub struct Lane {
     pub first_dispatch: std::sync::OnceLock<String>,
     #[cfg(feature = "integration-tests")]
     pub observed: watch::Sender<LaneEvents>,
+    #[cfg(feature = "integration-tests")]
+    pub renew_held: AtomicBool,
     /// The cleanup of leftover job directories and cache slots ran once; no job is taken
     /// before. One that failed is retried each heartbeat beside the jobs (hgl-ai#1250).
     swept: AtomicBool,
@@ -297,6 +306,8 @@ impl Lane {
             first_dispatch: Default::default(),
             #[cfg(feature = "integration-tests")]
             observed: watch::channel(LaneEvents::default()).0,
+            #[cfg(feature = "integration-tests")]
+            renew_held: AtomicBool::new(false),
             swept: AtomicBool::new(false),
             cleaned: AtomicBool::new(false),
             leftovers: Mutex::new(None),
@@ -315,7 +326,7 @@ impl Lane {
             sleep_grace: None,
             main_node: None,
             power_claim: Default::default(),
-            power_id: hgl_ai_bridge::holder::random_id(),
+            power_id: hgl_ai_bus::holder::random_id(),
             power_writer: Default::default(),
             restarts: Default::default(),
             power_awake: AtomicBool::new(true),
@@ -1075,14 +1086,6 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .expect("a blocking task panicked")
 }
 
-/// How often a lane confirms its lease, and how long a refresh may go unconfirmed before
-/// the lane stops: half the bucket's `max_age`. A builder that stops after half of it is
-/// gone before the lease can expire and another take the label (PROTO-6).
-fn lease_refresh(heartbeat: Duration, max_age: Duration) -> (Duration, Duration) {
-    let every = heartbeat.min(max_age / 6).max(Duration::from_millis(50));
-    (every, max_age / 2)
-}
-
 trait LeaseRefresher: Send {
     fn refresh(
         &mut self,
@@ -1162,1222 +1165,11 @@ async fn run_lease_refresher<L: LeaseRefresher>(
     }
 }
 
-async fn lane_loop(
-    bus: Arc<Bus>,
-    lane: Arc<Lane>,
-    settings: Settings,
-    outer: watch::Receiver<bool>,
-    mut handing: watch::Receiver<Handing>,
-    mut drain: watch::Receiver<bool>,
-    mut ticks: LaneTicks,
-) -> Result<(), ServiceError> {
-    // One builder takes a label's jobs, before anything is cleaned, connected or fetched:
-    // a `flock` on this host and the hub lease `HGL_LOCKS/builder.<label>` across hosts.
-    // An outgoing builder (hgl-ai#1122) gives back the lease first, then the `flock`.
-    let lock_path = lane.logs.with_extension("lock");
-    let mut waiting = false;
-    let flock = loop {
-        match crate::lock::FileLock::try_lock(&lock_path) {
-            Ok(Some(l)) => break l,
-            Ok(None) if settings.wait_for_outgoing => {
-                if !waiting {
-                    tracing::info!(builder = %lane.label, "waiting for the outgoing builder of this host to hand the label over");
-                    waiting = true;
-                }
-                let mut outer = outer.clone();
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                    _ = outer.wait_for(|s| *s) => return Ok(()),
-                    _ = handing.wait_for(|h| *h != Handing::No) => return Ok(()),
-                }
-            }
-            Ok(None) => {
-                return Err(ServiceError::Other(format!(
-                    "builder {} already runs on this host (it holds {})",
-                    lane.label,
-                    lock_path.display()
-                )));
-            }
-            Err(e) => {
-                return Err(ServiceError::Other(format!(
-                    "builder {}: locking {}: {e}",
-                    lane.label,
-                    lock_path.display()
-                )));
-            }
-        }
-    };
-    lane.refresh_outgoing(true);
-    if let Some((pid, jobs)) = lane.outgoing() {
-        tracing::info!(builder = %lane.label, "taking the label over from PID {pid}, which finishes {jobs} builds");
-    }
-    let host = lane.proxy.clone().unwrap_or_else(|| lane.label.clone());
-    let lease_name = lease_key(&lane.label);
-    // `<host> pid <pid> (builder) id <host-id>` (PROTO-6): a host that shares the label
-    // by mistake has another id and is never taken over.
-    let holder = hgl_ai_bridge::holder::holder(&host, &lane.host_id, "builder");
-    let lease = loop {
-        match bus.lock_acquire(&lease_name, &holder).await {
-            Ok(l) => break l,
-            // A builder of this host that is gone: this process holds the host's lock.
-            Err(hgl_ai_bus::BusError::Held { holder: old, .. })
-                if hgl_ai_bridge::holder::dead_own(&old, &host, &lane.host_id) =>
-            {
-                break bus.lock_take_over(&lease_name, &holder, &old).await?;
-            }
-            // The outgoing builder of this host, whose release went unanswered: the lease
-            // expires unless it is refreshed, which that builder no longer does.
-            Err(hgl_ai_bus::BusError::Held { holder: old, .. })
-                if settings.wait_for_outgoing && same_host(&old, &host, &lane.host_id) =>
-            {
-                tracing::info!(builder = %lane.label, "waiting for {old} to give back the lease");
-                let mut outer = outer.clone();
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                    _ = outer.wait_for(|s| *s) => return Ok(()),
-                    _ = handing.wait_for(|h| *h != Handing::No) => return Ok(()),
-                }
-            }
-            Err(hgl_ai_bus::BusError::Held {
-                holder: old, since, ..
-            }) => {
-                return Err(ServiceError::Other(format!(
-                    "builder {} is served by {old} since {since}",
-                    lane.label
-                )));
-            }
-            Err(e) => return Err(e.into()),
-        }
-    };
-    tracing::info!(builder = %lane.label, "serving the label");
-    let (own_locks, own_gen) = (lease.identity(), lease.generation());
-    // Remote executors bind the marker within their retryable takeover.
-    if lane.conn.is_none()
-        && let Err(e) = lane.exec.set_owner(own_locks, own_gen)
-    {
-        let _ = tokio::time::timeout(Duration::from_secs(10), lease.release()).await;
-        drop(flock);
-        return Err(ServiceError::Other(format!(
-            "builder {}: {}",
-            lane.label,
-            hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
-        )));
-    }
-    // Refreshed on its own cadence; stopping the lane when it is lost, or when no refresh
-    // has been confirmed for half the bucket's `max_age` (a partition: it could expire and
-    // another builder take the label while this one still builds).
-    if lane.sleep_grace.is_some() {
-        lane.power_claim
-            .set(lease.claim())
-            .map_err(|_| ServiceError::Other("builder incarnation already started".into()))?;
-        lane.power_event(&bus, PowerEvent::Heartbeat).await?;
-    }
-    let max_age = bus
-        .locks_max_age()
-        .await
-        .unwrap_or(hgl_ai_bus::LOCKS_MAX_AGE);
-    let (every, deadline) = lease_refresh(settings.heartbeat, max_age);
-    let lease = Arc::new(tokio::sync::Mutex::new(Some(HubLease {
-        bus: bus.clone(),
-        lane: lane.clone(),
-        lease,
-    })));
-    let lost: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    // Stops this lane taking jobs: the service's shutdown, a handover, or the lease lost.
-    let (stop_tx, mut shutdown) = watch::channel(false);
-    let handover = Arc::new(AtomicBool::new(false));
-    let forward = {
-        let (mut outer, tx) = (outer.clone(), stop_tx.clone());
-        let (mut handing, handover) = (handing.clone(), handover.clone());
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = async {
-                    while !*outer.borrow() {
-                        if outer.changed().await.is_err() {
-                            break;
-                        }
-                    }
-                } => {}
-                _ = requested(&mut handing) => handover.store(true, Ordering::SeqCst),
-            }
-            let _ = tx.send(true);
-        })
-    };
-    let refresher = {
-        let clock: Arc<dyn LeaseClock> = lane.lease_clock.clone().unwrap_or_else(|| {
-            Arc::new(FnLeaseClock {
-                origin: tokio::time::Instant::now(),
-                sleep: |d| Box::pin(tokio::time::sleep(d)),
-                timeout: |d, fut| Box::pin(async move { tokio::time::timeout(d, fut).await.ok() }),
-            })
-        });
-        let (lease, lost, stop_tx, mut stop, label) = (
-            lease.clone(),
-            lost.clone(),
-            stop_tx.clone(),
-            shutdown.clone(),
-            lane.label.clone(),
-        );
-        tokio::spawn(async move {
-            run_lease_refresher(
-                clock.as_ref(),
-                &lease,
-                &lost,
-                &stop_tx,
-                &mut stop,
-                &label,
-                every,
-                deadline,
-            )
-            .await;
-        })
-    };
-    // BUILD-19: the commands former holders of this executor left, killed, and the roots
-    // they may still write replaced (a session lane's rustup home provisioned again),
-    // before anything is cleaned or a job is taken. The `flock` and the lease are this
-    // process's now: a holder of this host is gone, or is the outgoing builder, whose
-    // live records are left alone (hgl-ai#1122). After the refresher starts: a
-    // provisioning can outlast half the lease's `max_age`.
-    // A shutdown, a handover or a lost lease meanwhile stops it where it waits or runs a
-    // child: a provisioning can take minutes (hgl-ai#778 r3 7203).
-    //
-    // A remote lane (`lane.conn.is_some()`) connects through `ssh::supervise` first (it
-    // may start unreachable and advertise `reachable = false`) and runs its remote
-    // takeover in the heartbeat loop once reachable and any outgoing same-host builder
-    // has finished, before `clean_leftovers`, `probe`, or any job.
-    if lane.conn.is_none() {
-        let cancel = Cancel::default();
-        let stopping = {
-            let (c, mut stop) = (cancel.clone(), shutdown.clone());
-            tokio::spawn(async move {
-                if stop.wait_for(|s| *s).await.is_ok() {
-                    c.cancel();
-                }
-            })
-        };
-        let taken = {
-            let (l, c) = (lane.clone(), cancel.clone());
-            blocking(move || take_over(&l, &c)).await
-        };
-        stopping.abort();
-        if let Err(e) = taken {
-            refresher.abort();
-            let _ = refresher.await;
-            forward.abort();
-            if let Some(l) = lease.lock().await.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(10), l.lease.release()).await;
-            }
-            drop(flock);
-            if cancel.is_cancelled() {
-                // Stopped before it served: a lost lease is still an error, a shutdown not.
-                return match lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    Some(why) => Err(ServiceError::Other(format!(
-                        "builder {}: the lease {why}",
-                        lane.label
-                    ))),
-                    None => {
-                        tracing::info!(builder = %lane.label, "stopped during its takeover");
-                        Ok(())
-                    }
-                };
-            }
-            return Err(ServiceError::Other(format!(
-                "builder {}: {}",
-                lane.label,
-                hgl_ai_proto::redact::single_line(&format!("{e:?}"), 300)
-            )));
-        }
-    }
-    let (conn_stop_tx, conn_stop) = watch::channel(false);
-    let mut supervisor = match (&lane.conn, &lane.kick) {
-        (Some(c), Some(k)) => Some(tokio::spawn(ssh::supervise(
-            c.clone(),
-            settings.heartbeat,
-            k.clone(),
-            conn_stop,
-        ))),
-        _ => None,
-    };
-    // The inbox loop sweeps between pulls, when it knows all deliveries
-    // still held locally even if the stream has just expired them.
-    let (sweep_snapshots, mut snapshot_sweeps) = mpsc::channel(1);
-    // Heartbeat: gate, takeover (remote), probe, record.
-    let hb = {
-        let fence = stop_tx.clone();
-        let (bus, lane, settings, mut stop, lost, lease) = (
-            bus.clone(),
-            lane.clone(),
-            settings.clone(),
-            shutdown.clone(),
-            lost.clone(),
-            lease.clone(),
-        );
-        tokio::spawn(async move {
-            let mut was_ready = false;
-            let mut probed = false;
-            let mut probe_tick = None;
-            let mut sweep_tick = None;
-            let mut recipes = None;
-            // The cleanup failures last logged.
-            let mut reported = BTreeSet::new();
-            let mut recovered = false;
-            let mut taken_over = lane.conn.is_none();
-            let mut adopted = false;
-            let mut retry = TakeoverRetry::new(settings.heartbeat);
-            while !*stop.borrow() {
-                let gate = read_gate(&bus, &lane.label).await;
-                *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
-                lane.refresh_outgoing(false);
-                // A step pool whose last ledger write failed rewrites its record even
-                // while idle, so a peer is not stopped on it (hgl-ai#1530 r23).
-                if let Some(pool) = lane.step_pool.clone() {
-                    let checking = pool.clone();
-                    match blocking(move || checking.repair()).await {
-                        Ok(()) => {}
-                        Err(e) => {
-                            tracing::warn!(builder = %lane.label, "repairing the step pool ledger: {e}")
-                        }
-                    }
-                    if let Some(reason) = pool.fence.get() {
-                        tracing::error!(builder = %lane.label, "step admission fenced: {reason}");
-                        *lost.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.clone());
-                        let _ = fence.send(true);
-                        break;
-                    }
-                }
-                let reachable = lane.reachable();
-                let outgoing = lane.outgoing().is_some();
-                let promoting = adopted && !outgoing;
-                if reachable
-                    && (!taken_over || promoting)
-                    && retry.ready(tokio::time::Instant::now())
-                {
-                    let attempt = if !taken_over && outgoing {
-                        // Share the outgoing builder's active marker while it finishes.
-                        if let Some((locks, generation, roots)) = read_remote_owner(&lane.logs) {
-                            let l = lane.clone();
-                            let result =
-                                blocking(move || l.exec.adopt_owner(locks, generation, roots))
-                                    .await;
-                            if result.is_ok() {
-                                if let Some(cache) = &lane.cargo_cache {
-                                    cache.set_generation(roots);
-                                }
-                                adopted = true;
-                            }
-                            Some(("remote handover adopt", result))
-                        } else {
-                            None
-                        }
-                    } else {
-                        // Drain builds under the adopted marker before switching owners: no
-                        // job starts while `promoting`, and jobs that fetched concurrently
-                        // recheck it under this lock. Never awaited here: those builds run
-                        // for as long as their steps take, and this heartbeat keeps the
-                        // lane's record on the hub meanwhile (hgl-ai#1712). The next
-                        // heartbeat tries again.
-                        let owner = if promoting {
-                            lane.promoting.store(true, Ordering::SeqCst);
-                            lane.owner_gate.clone().try_write_owned().ok().map(Some)
-                        } else {
-                            Some(None)
-                        };
-                        match owner {
-                            None => None,
-                            Some(_owner) => {
-                                let result =
-                                    take_remote_owner(&lane, &stop, own_locks, own_gen).await;
-                                if result.is_ok() {
-                                    adopted = false;
-                                    if promoting {
-                                        let l = lane.clone();
-                                        let cleaned =
-                                            blocking(move || clean_leftovers(&l)).await.is_ok();
-                                        lane.cleaned.store(cleaned, Ordering::SeqCst);
-                                        lane.promoting.store(false, Ordering::SeqCst);
-                                    }
-                                }
-                                let step = if promoting {
-                                    "remote marker promotion"
-                                } else {
-                                    "remote takeover"
-                                };
-                                Some((step, result))
-                            }
-                        }
-                    };
-                    if *stop.borrow() {
-                        break;
-                    }
-                    if let Some((step, result)) = attempt {
-                        let pending = match result {
-                            Ok(()) => {
-                                taken_over = true;
-                                retry = TakeoverRetry::new(settings.heartbeat);
-                                None
-                            }
-                            Err(HostError::Failed(why) | HostError::Unreachable(why)) => {
-                                let why = hgl_ai_proto::redact::single_line(&why, 250);
-                                let delay = retry.failed(tokio::time::Instant::now());
-                                tracing::warn!(builder = %lane.label, "{step} failed: {why}; retrying in {delay:?}");
-                                Some(format!("{step} failed: {why}"))
-                            }
-                        };
-                        *lane
-                            .takeover_failure
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = pending;
-                    }
-                }
-                let ready =
-                    taken_over && lane.reachable() && !lane.promoting.load(Ordering::SeqCst);
-                let scheduled = sweep_tick
-                    .take()
-                    .is_some_and(|not_after| UtcClock.now_secs() <= not_after);
-                if (!recovered || scheduled) && ready && !adopted && lane.awake(&bus).await {
-                    if lane.snapshot_root.is_some() {
-                        let _ = sweep_snapshots.try_send(());
-                    }
-                    let timeout = recovered.then_some(lane.turn_timeout);
-                    match reconcile_runs(&bus, &lane, &lease, chrono::Utc::now(), timeout).await {
-                        Ok(()) => recovered = true,
-                        Err(e) => {
-                            tracing::warn!(builder = %lane.label, "recovering builder runs: {e}")
-                        }
-                    }
-                }
-                if ready && (recovered || adopted) && !lane.cleaned.load(Ordering::SeqCst) {
-                    // Leftovers of an earlier run of this builder. Jobs wait for the first
-                    // pass only: a leftover that cannot be removed (a file a stray process
-                    // holds open on Windows) must not hold the lane's queue (hgl-ai#1250).
-                    let l = lane.clone();
-                    let done = blocking(move || clean_leftovers(&l)).await;
-                    let failed = done.err().map(leftover_lines);
-                    let why = failed.as_ref().map(leftover_reason);
-                    let was = std::mem::replace(
-                        &mut *lane.leftovers.lock().unwrap_or_else(|e| e.into_inner()),
-                        why.clone(),
-                    );
-                    match failed {
-                        None => {
-                            lane.cleaned.store(true, Ordering::SeqCst);
-                            reported.clear();
-                            if was.is_some() {
-                                tracing::info!(builder = %lane.label, "leftovers cleaned up");
-                            }
-                        }
-                        // The record has room for a summary; the log names each one.
-                        Some(failed) if failed != reported => {
-                            let n = failed.len();
-                            for (i, line) in failed.iter().enumerate() {
-                                let line = hgl_ai_proto::redact::single_line(line, 1000);
-                                tracing::warn!(builder = %lane.label, "leftover {}/{n}: {line}", i + 1);
-                            }
-                            tracing::warn!(builder = %lane.label, "{n} leftover failures; jobs are taken meanwhile and the cleanup retried each heartbeat");
-                            reported = failed;
-                        }
-                        Some(_) => {}
-                    }
-                    lane.swept.store(true, Ordering::SeqCst);
-                } else if ready
-                    && let Some(cache) = lane.cargo_cache.as_ref().filter(|c| c.needs_retry())
-                {
-                    let (cache, ex) = (cache.clone(), lane.exec.clone());
-                    if let Err(e) = blocking(move || cache.prune(ex.as_ref())).await {
-                        tracing::warn!(builder = %lane.label, "retrying Cargo cache cleanup: {e:?}");
-                    }
-                }
-                let scheduled_probe = probe_tick.take();
-                if ready {
-                    retry_stale(&lane).await;
-                    let changed =
-                        match preflight::active_recipe_tools(&bus, lane.exec.platform()).await {
-                            Ok(snapshot) if recipes.as_ref() != Some(&snapshot) => {
-                                recipes = Some(snapshot);
-                                true
-                            }
-                            _ => false,
-                        };
-                    if changed
-                        || !probed
-                        || !was_ready
-                        || scheduled_probe.is_some_and(|not_after| UtcClock.now_secs() <= not_after)
-                    {
-                        let (ex, configured) = (lane.exec.clone(), settings.toolchains.clone());
-                        let required = recipes
-                            .as_ref()
-                            .map(|snapshot| snapshot.tools.clone())
-                            .unwrap_or_default();
-                        let result =
-                            blocking(move || probe_tools(ex.as_ref(), &configured, required)).await;
-                        probed = result.is_ok();
-                        if let Ok(p) = result {
-                            *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
-                        }
-                    } else if lane.exec.sdk("hgraph-sdks").is_some() {
-                        // A successful install can precede the end of its build
-                        // by hours. Refresh both tags and write access on each heartbeat.
-                        let ex = lane.exec.clone();
-                        let inventory = blocking(move || ex.hgraph_sdks()).await;
-                        lane.probe
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .hgraph_sdks = inventory;
-                    }
-                }
-                was_ready = ready;
-                lane.refresh_outgoing(false);
-                if lost.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-                    // The record is the new holder's now.
-                    break;
-                }
-                let res = if lane.sleep_grace.is_some() {
-                    lane.power_event(&bus, PowerEvent::Heartbeat)
-                        .await
-                        .map(drop)
-                } else if gate == Gate::Retired && lane.load() == 0 {
-                    bus.builder_del(&lane.label).await
-                } else {
-                    bus.builder_put(&lane.record()).await
-                };
-                if let Err(e) = res {
-                    tracing::warn!(builder = %lane.label, "writing the builder record: {e}");
-                }
-                ticks.poll.notify_one();
-                let mut rx = lane.conn.as_ref().map(|c| c.watch());
-                tokio::select! {
-                    _ = tokio::time::sleep(settings.heartbeat) => {}
-                    _ = stop.changed() => break,
-                    Some(maintenance) = ticks.maintenance.recv() => match maintenance {
-                        Maintenance::Probe { not_after } => probe_tick = Some(not_after),
-                        Maintenance::Sweep { not_after } => sweep_tick = Some(not_after),
-                    },
-                    _ = async { match rx.as_mut() { Some(r) => { let _ = r.changed().await; } None => std::future::pending().await } } => {}
-                }
-            }
-        })
-    };
-    // From here every way out goes through the cleanup below: the tasks above stop and
-    // the lease is given back.
-    // The most jobs this inbox hands out unacknowledged: what the lane holds, what its
-    // slots run and a fixed allowance for jobs handed back or held elsewhere (hgl-ai#1530).
-    // Set on the durable in place; pending jobs and the ack floor are kept.
-    let cap = lane.held_max.load(Ordering::SeqCst) + lane.slots as usize + RECOVERY_ALLOWANCE;
-    let options = hgl_ai_bus::InboxOptions {
-        max_ack_pending: Some(i64::try_from(cap).unwrap_or(i64::MAX)),
-        ..Default::default()
-    };
-    let (mut inbox, mut fatal) = match bus.inbox_with(&lane.inbox, options).await {
-        Ok(i) => (Some(i), None),
-        Err(e) => (None, Some(ServiceError::from(e))),
-    };
-    let log_error = Arc::new(Mutex::new(None));
-    let log_server = inbox.as_ref().map(|_| {
-        let (bus, lane, stop, stop_tx, log_error) = (
-            bus.clone(),
-            lane.clone(),
-            shutdown.clone(),
-            stop_tx.clone(),
-            log_error.clone(),
-        );
-        tokio::spawn(async move {
-            if let Err(e) = crate::log::serve(bus, lane, stop).await {
-                *log_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
-                let _ = stop_tx.send(true);
-            }
-        })
-    });
-    // Each running job's cancel and its delivery's stream sequence.
-    let running = Arc::new(Mutex::new(std::collections::BTreeMap::<
-        String,
-        (Cancel, u64),
-    >::new()));
-    let mut jobs = tokio::task::JoinSet::new();
-    let idle = Arc::new(Notify::new());
-    // The jobs accepted and not started, by stream sequence: the lane starts the oldest
-    // first, and each shows on the hub as queued with its place (hgl-ai#1530).
-    let mut held = std::collections::BTreeMap::<u64, Held>::new();
-    // Bridge only the gap from dispatch to the claim's admission CAS.
-    let mut starting = Starting::new();
-    let mut draining = lane.outgoing().is_some();
-    let mut next_handover_check = tokio::time::Instant::now();
-    let mut awaiting_probe = lane.admission.dedupe && !settings.toolchains.is_empty();
-    // Jobs handed back at the held limit, by stream sequence, until pulled again or aged
-    // out of the stream: still this lane's to account for, not older jobs elsewhere
-    // (hgl-ai#1530 r23). Each is one the hub counts as handed out, so there are never more
-    // than the cap, or than the durable had handed out when it opened where a former
-    // setting allowed more: above the cap the hub hands out nothing new, so that excess
-    // only shrinks. Remembering fewer would leave an inherited excess unaccounted for, and
-    // the oldest job could never be shown to be the oldest (hgl-ai#1530 r23, Forge 7770).
-    let returned_max = cap.max(inbox.as_ref().map_or(0, |i| {
-        usize::try_from(i.opened_pending()).unwrap_or(usize::MAX)
-    }));
-    let mut returned = std::collections::BTreeSet::<u64>::new();
-    let mut kept_at = tokio::time::Instant::now();
-    let mut sweep = crate::worktree::Sweep::default();
-    while let Some(inbox) = inbox.as_mut() {
-        if *shutdown.borrow() || *drain.borrow() {
-            break;
-        }
-        while jobs.try_join_next().is_some() {}
-        if snapshot_sweeps.try_recv().is_ok()
-            && let Some(root) = &lane.snapshot_root
-        {
-            sweep.start(crate::worktree::expired(
-                bus.clone(),
-                root.clone(),
-                lane.inbox.clone(),
-                std::time::SystemTime::now(),
-            ));
-        }
-        // A delivery may have become local while the scan was in flight.
-        if let Some(expired) = sweep.completed()
-            && !expired.is_empty()
-            && let Ok(other) = lane.runs.others()
-        {
-            let mut keep: BTreeSet<_> = other.runs.into_keys().collect();
-            keep.extend(held.values().map(|h| h.job.id.clone()));
-            keep.extend(
-                running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .keys()
-                    .cloned(),
-            );
-            for bundle in expired {
-                bundle.remove_unclaimed(&keep);
-            }
-            #[cfg(feature = "integration-tests")]
-            lane.observed.send_modify(|e| e.swept = true);
-        }
-        lane.refresh_outgoing(false);
-        // With the outgoing builder's running builds: `concurrency` for both processes. The
-        // pools count peers through the ledger (hgl-ai#1530). Profiled
-        // lanes also wait for the outgoing builder to drain.
-        // Drain pauses starts, but still records deliveries in the bounded queue.
-        // Retirement, sleep and process handover give the deliveries back.
-        let accepting = lane.gate() != Gate::Retired && lane.power_awake.load(Ordering::SeqCst);
-        if !accepting {
-            release(&mut held).await;
-        }
-        let step_pause = lane.step_pause();
-        let paused_for_steps = step_pause.is_some();
-        let mut waiting = step_pause.or_else(|| lane.waiting_for());
-        // A final delivery may already be acknowledged. Settle it through
-        // the normal claim path before using the pending count for new work.
-        let replay = held.iter().find_map(|(&seq, h)| h.replay.then_some(seq));
-        // An older job outstanding elsewhere comes back only through a pull: the lane pulls
-        // for it even with its queue full (hgl-ai#1530 r23).
-        let mut older_elsewhere = false;
-        if waiting.is_none() && !held.is_empty() && replay.is_none() {
-            let running = || {
-                let running = running.lock().unwrap_or_else(|e| e.into_inner());
-                running.values().map(|(_, seq)| *seq).collect()
-            };
-            let own = Own {
-                held: held.keys().copied().collect(),
-                running,
-            };
-            waiting = match held_back(inbox, &lane.runs, own, &mut returned).await {
-                Ok(why) => why,
-                Err(why) => {
-                    tracing::warn!(builder = %lane.label, "{why}");
-                    Some("cannot account for the jobs outstanding in its inbox".into())
-                }
-            };
-            older_elsewhere = waiting.is_some();
-        }
-        let held_max = lane.held_max.load(Ordering::SeqCst);
-        // An incoming builder can pull the old queue before its first tool
-        // probe, or hit a retryable hub read timeout during submission. Reconsider
-        // those deliveries once the lane is identifiable, bounding retries so a
-        // persistent failure never blocks later jobs.
-        if tools_known(&lane.record(), &settings) {
-            let first_probe = std::mem::take(&mut awaiting_probe);
-            for h in held.values_mut().filter(|h| {
-                !h.replay && (h.submission.pending() || (first_probe && h.submission.key.is_none()))
-            }) {
-                let retries_left = if h.submission.pending() {
-                    h.submission.retries_left - 1
-                } else {
-                    SUBMIT_RETRIES
-                };
-                h.submission =
-                    submit(&bus, &lane, &settings, &h.job, &starting, retries_left).await;
-            }
-        }
-        // A predecessor can register its slot before its admission CAS.
-        // Check through its last release, including a quick terminal result.
-        if draining {
-            draining = lane.outgoing().is_some();
-            if !draining || tokio::time::Instant::now() >= next_handover_check {
-                recheck_handover(&bus, &mut held).await;
-                next_handover_check = tokio::time::Instant::now() + Duration::from_millis(500);
-            }
-        }
-        let paused = paused_for_steps || lane.gate() != Gate::Active;
-        let order = held_order(&held);
-        let places = places(&held, &order, paused);
-        lane.set_waiting(
-            places.iter().map(|p| p.1).max().unwrap_or_default() as usize,
-            waiting.as_deref(),
-        );
-        let next = order
-            .iter()
-            .find(|&&seq| held[&seq].submission.share.is_some())
-            .or_else(|| {
-                replay
-                    .as_ref()
-                    .or(order.first())
-                    .filter(|&&seq| waiting.is_none() && !held[&seq].submission.pending())
-            })
-            .filter(|_| !paused);
-        // A submission can see a drain before the next heartbeat, even while
-        // this lane is in a pull. Check before starting, including subscribers.
-        if next.is_some() && !Box::pin(can_start(&bus, &lane)).await {
-            continue;
-        }
-        let Some(Held {
-            d,
-            job,
-            replay,
-            mut submission,
-            ..
-        }) = next.and_then(|seq| held.remove(seq))
-        else {
-            if let Some(why) = &waiting {
-                record_queued(&bus, &lane, &mut held, &places, why).await;
-            }
-            lane.note_admission_pass();
-            if !held.is_empty() && kept_at.elapsed() >= KEEPALIVE {
-                let by = tokio::time::Instant::now() + HUB_SIGNALS;
-                for h in held.values() {
-                    let _ = tokio::time::timeout_at(by, h.d.in_progress()).await;
-                }
-                // A full or drained lane may not reach the claim check for
-                // a long time. Release retired deliveries within this same
-                // maintenance budget so they stop occupying inbox credit.
-                let mut retired = Vec::new();
-                for (&seq, h) in &mut held {
-                    if !crate::request::automatic(&h.job.id, h.d.msg_id.as_deref()) {
-                        continue;
-                    }
-                    let owner = crate::request::owns_delivery(&bus, &h.job, &lane.label, seq);
-                    match tokio::time::timeout_at(by, owner).await {
-                        Ok(Ok(false)) => {
-                            // Keep accounting for a renewed delivery until
-                            // the broker confirms it has left the inbox.
-                            if let Ok(Ok(())) = tokio::time::timeout_at(by, h.d.ack()).await {
-                                publication_ended(&lane, &h.job, seq, false);
-                                retired.push(seq);
-                            } else {
-                                // The ACK may have landed without a reply.
-                                // Settle it before counting pending credit.
-                                h.replay = true;
-                            }
-                        }
-                        Err(_) => break,
-                        _ => {}
-                    }
-                }
-                for seq in retired {
-                    held.remove(&seq);
-                }
-                kept_at = tokio::time::Instant::now();
-            }
-            if !accepting || (held.len() >= held_max && !older_elsewhere) {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                    _ = idle.notified() => {}
-                    _ = shutdown.changed() => {}
-                    () = fired(&mut drain) => {}
-                }
-                continue;
-            }
-            // Wait long only with nothing to start or show; otherwise look again soon.
-            let wait = if held.is_empty() && waiting.is_none() {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_millis(500)
-            };
-            // Never cancelled here, by a shutdown, a drain or a timeout: a pull dropped after
-            // the hub sent its job would hide that job from every builder until `ack_wait`
-            // ends. The read bounds itself and hands back what it took (hgl-ai#1530).
-            let got = inbox
-                .fetch(held_max.saturating_sub(held.len()).max(1), wait)
-                .await;
-            let deliveries = match got {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!(builder = %lane.label, "reading the inbox: {e}");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
-            };
-            for d in deliveries {
-                #[cfg(feature = "integration-tests")]
-                lane.observed.send_modify(|e| e.deliveries.push(d.seq));
-                returned.remove(&d.seq);
-                if let Some(job) = accept(&bus, &lane, &settings, &d).await {
-                    let Some(replay) = Box::pin(replay_only(&bus, &lane, &job, &d)).await else {
-                        let _ = d.nak(Duration::from_secs(15)).await;
-                        continue;
-                    };
-                    let submission = if replay {
-                        Submission::default()
-                    } else {
-                        submit(&bus, &lane, &settings, &job, &starting, SUBMIT_RETRIES).await
-                    };
-                    // A redelivery of a held job replaces it: the newer delivery is live.
-                    held.insert(
-                        d.seq,
-                        Held {
-                            d,
-                            job,
-                            replay,
-                            submission,
-                            shown: None,
-                        },
-                    );
-                }
-                // Make room for an older job or a replay at capacity. A replay
-                // must never leave credit in the handed-back set.
-                if held.len() > held_max
-                    && let Some(seq) = held
-                        .iter()
-                        .rev()
-                        .find_map(|(&seq, h)| (!h.replay).then_some(seq))
-                {
-                    let newest = held.remove(&seq).expect("held job");
-                    let delay = *lane.return_delay.lock().unwrap_or_else(|e| e.into_inner());
-                    let back = newest.d.nak(delay);
-                    let _ = tokio::time::timeout(HUB_SIGNALS, back).await;
-                    returned.insert(seq);
-                    // Never more than the hub can have handed out: one forgotten counts as
-                    // an older job elsewhere (the lane waits) until it is pulled again.
-                    while returned.len() > returned_max {
-                        returned.pop_last();
-                    }
-                }
-                let mut high = lane.high_water.lock().unwrap_or_else(|e| e.into_inner());
-                *high = (high.0.max(held.len()), high.1.max(returned.len()));
-                #[cfg(feature = "integration-tests")]
-                lane.observed.send_modify(|e| {
-                    e.high_water = *high;
-                });
-            }
-            continue;
-        };
-        lane.note_admission_pass();
-        let required_delivery = match crate::request::movement(&bus, &job.id).await {
-            Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
-                // The handoff may have followed an unconfirmed settlement.
-                if let Err(e) = store::retire_candidate(&bus, d.seq).await {
-                    tracing::warn!("retiring displaced result of {}: {e}", job.id);
-                    let _ = d.nak(Duration::from_secs(5)).await;
-                    continue;
-                }
-                if d.ack().await.is_ok() {
-                    publication_ended(&lane, &job, d.seq, false);
-                }
-                continue;
-            }
-            Err(_) => {
-                let _ = d.nak(Duration::from_secs(5)).await;
-                continue;
-            }
-            Ok(m) => m.map(|_| d.seq),
-        };
-        let claim = match claim(&lane, &job, required_delivery, replay) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(builder = %lane.label, seq = d.seq, from = %d.note.sender, "terminating a build job: {e}");
-                let _ = d.term().await;
-                continue;
-            }
-        };
-        let cancel = Cancel::default();
-        // Stream sequences start at one. A replay still occupies its slot,
-        // but zero is below every retention floor, here and across handover.
-        let credit = if replay { 0 } else { d.seq };
-        let occupied = {
-            let mut jobs = running.lock().unwrap_or_else(|e| e.into_inner());
-            match jobs.entry(job.id.clone()) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert((cancel.clone(), credit));
-                    false
-                }
-                std::collections::btree_map::Entry::Occupied(_) => true,
-            }
-        };
-        if occupied {
-            let _ = d.nak(Duration::from_secs(15)).await;
-            continue;
-        }
-        // Held on this host's disk while it runs: an incoming builder leaves it alone.
-        let run = match lane
-            .runs
-            .register_job(&job.id, credit, submission.share.is_some())
-        {
-            Ok(r) => Arc::new(Mutex::new(r)),
-            Err(e) => {
-                tracing::warn!(builder = %lane.label, "registering build {}: {e}", job.id);
-                running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&job.id);
-                let _ = d.nak(Duration::from_secs(15)).await;
-                continue;
-            }
-        };
-        if lane.sleep_grace.is_some() {
-            lane.active_jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(ActiveBuild {
-                    seq: d.seq,
-                    job: job.clone(),
-                });
-            if !lane.awake(&bus).await {
-                lane.active_jobs
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .retain(|j| j.seq != d.seq);
-                running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&job.id);
-                drop(run);
-                let _ = d.nak(Duration::from_secs(5)).await;
-                continue;
-            }
-        }
-        let uses_slot = submission.share.is_none();
-        if uses_slot {
-            lane.busy.fetch_add(1, Ordering::SeqCst);
-            #[cfg(feature = "integration-tests")]
-            lane.first_dispatch.get_or_init(|| job.id.clone());
-            #[cfg(feature = "integration-tests")]
-            lane.observed
-                .send_modify(|e| e.dispatched.push(job.id.clone()));
-            if let Some(key) = &submission.key {
-                starting.retain(|_, rx| rx.has_changed().is_ok());
-                let (tx, rx) = watch::channel(job.id.clone());
-                submission.starting = Some(tx);
-                for h in held.values_mut() {
-                    if h.submission.key.as_ref() == Some(key) && h.submission.share.is_none() {
-                        h.submission.share = Some(Share::Starting(rx.clone()));
-                    }
-                }
-                starting.insert(key.clone(), rx);
-            }
-        }
-        let (bus, lane, settings, running, idle) = (
-            bus.clone(),
-            lane.clone(),
-            settings.clone(),
-            running.clone(),
-            idle.clone(),
-        );
-        jobs.spawn(async move {
-            let snapshot =
-                crate::worktree::ConsumedSnapshot::of(lane.snapshot_root.as_deref(), &job);
-            let d = Arc::new(d);
-            let (renew, mut early) = mpsc::channel::<tokio::sync::oneshot::Sender<()>>(1);
-            let keep = {
-                let d = d.clone();
-                tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            _ = tokio::time::sleep(KEEPALIVE) => {}
-                            // A lost run subscription needs a fresh reader
-                            // sooner than the normal one-minute renewal.
-                            Some(resume) = early.recv() => {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                let _ = resume.send(());
-                            }
-                        }
-                        let _ = d.in_progress().await;
-                    }
-                })
-            };
-            // The job's hub writes after a cancellation share one budget, from the
-            // cancellation, to the last: the wake renewals, the claim, the verdict's, the
-            // forwarder's, the requeue and the final publication. Registered before the
-            // first of them.
-            let budget = StopBudget::new(&cancel);
-            // A redelivered job that ended before (its receipt not yet published):
-            // publish that result, build nothing again.
-            let out = match claim {
-                Claim::Saved(s) => JobOutcome::Publish(s),
-                Claim::Run => {
-                    let _owner_guard = lane.owner_gate.clone().read_owned().await;
-                    if lane.promoting.load(Ordering::SeqCst) || lane.gate() != Gate::Active {
-                        JobOutcome::Retry
-                    } else {
-                        let at = d.note.created_at.clone();
-                        Box::pin(run_job(
-                            &bus,
-                            &lane,
-                            &settings,
-                            &job,
-                            &cancel,
-                            &budget,
-                            d.seq,
-                            replay,
-                            &run,
-                            &at,
-                            &renew,
-                            &mut submission,
-                        ))
-                        .await
-                    }
-                }
-            };
-            let mut settlement = match &out {
-                JobOutcome::Publish(s) => {
-                    budget
-                        .run(finish(&bus, &lane, &job, s, &cancel, d.seq))
-                        .await
-                }
-                JobOutcome::Recover => {
-                    budget
-                        .run(Box::pin(receipts::recover(&bus, &lane, &job, d.seq)))
-                        .await
-                }
-                JobOutcome::Done => Some(Settlement::Ack),
-                JobOutcome::Retry => None,
-            }
-            .unwrap_or(Settlement::Retry);
-            if !matches!(settlement, Settlement::Retry) {
-                match budget.run(store::retire_candidate(&bus, d.seq)).await {
-                    Some(Ok(())) => {}
-                    Some(Err(e)) => {
-                        tracing::warn!("retiring staged result of {}: {e}", job.id);
-                        if transient(&e) {
-                            settlement = Settlement::Retry;
-                        }
-                    }
-                    None => settlement = Settlement::Retry,
-                }
-            }
-            if let Settlement::Lost(why) = &settlement {
-                budget
-                    .run(receipts::record_loss(&bus, &lane, &job, &d, why))
-                    .await;
-            }
-            let terminal = !matches!(settlement, Settlement::Retry);
-            keep.abort();
-            // Bounded: a lane stopping for a partition must not wait on the hub.
-            let bounded = Duration::from_secs(10);
-            let forget = || {
-                running
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&job.id);
-                drop(run);
-            };
-            let confirmed = settle(
-                terminal,
-                forget,
-                || async {
-                    if matches!(settlement, Settlement::Lost(_)) {
-                        hub_settle(&budget, bounded, d.term()).await
-                    } else {
-                        hub_settle(&budget, bounded, d.ack()).await
-                    }
-                },
-                // A shutdown or transient failure returns the delivery.
-                || hub_settle(&budget, bounded, d.nak(Duration::from_secs(15))),
-            )
-            .await;
-            if !confirmed {
-                snapshot.retain();
-            } else if matches!(out, JobOutcome::Publish(_) | JobOutcome::Recover) {
-                publication_ended(&lane, &job, d.seq, true);
-            }
-            lane.active_jobs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|j| j.seq != d.seq);
-            if uses_slot {
-                lane.busy.fetch_sub(1, Ordering::SeqCst);
-            }
-            idle.notify_one();
-        });
-    }
-    drop(sweep);
-    // Jobs accepted and not started go back to the inbox, for the incoming builder of a
-    // handover or this one when it runs again.
-    release(&mut held).await;
-    #[cfg(feature = "integration-tests")]
-    if *drain.borrow() {
-        lane.observed.send_modify(|e| e.drained = true);
-    }
-    // Draining (hgl-ai#1136): the running builds finish and publish first, unless a
-    // shutdown (or a lost lease) comes before they do; a handover keeps them running.
-    if !handover.load(Ordering::SeqCst) && !*shutdown.borrow() && !jobs.is_empty() {
-        tracing::info!(builder = %lane.label, running = jobs.len(), "draining: finishing running builds");
-        loop {
-            tokio::select! {
-                j = jobs.join_next() => if j.is_none() { break },
-                _ = shutdown.changed() => break,
-            }
-        }
-    }
-    let handing_over = handover.load(Ordering::SeqCst)
-        && fatal.is_none()
-        && lost.lock().unwrap_or_else(|e| e.into_inner()).is_none()
-        && log_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none();
-    if handing_over {
-        // From here the incoming builder speaks for the label: no presence, no record,
-        // and the borrowers' link to an SSH master is its to set.
-        lane.handed_over.store(true, Ordering::SeqCst);
-        if let Some(conn) = &lane.conn {
-            conn.retire_link();
-        }
-    } else {
-        // Shutdown: stop running builds; they clean up and return their jobs.
-        for (c, _) in running.lock().unwrap_or_else(|e| e.into_inner()).values() {
-            c.cancel();
-        }
-        while jobs.join_next().await.is_some() {}
-    }
-    if let Some(log_server) = log_server {
-        log_server.abort();
-        let _ = log_server.await;
-    }
-    hb.abort();
-    let _ = hb.await;
-    if !handing_over {
-        let _ = conn_stop_tx.send(true);
-        if let Some(s) = &mut supervisor {
-            let _ = s.await;
-        }
-    }
-    refresher.abort();
-    let _ = refresher.await;
-    // Bounded: the hub may not answer (a partition ended this lane). The record and the
-    // lease are this lane's only while it holds the lease: after a loss they are the new
-    // holder's.
-    let bounded = Duration::from_secs(10);
-    if let Some(l) = lease.lock().await.take() {
-        let retire = async {
-            if let Some((host, _)) = &lane.main_node {
-                bus.main_exit(host, &lane.power_id).await?;
-            }
-            if lane.sleep_grace.is_some() {
-                bus.power_exit(&lane.power_id).await
-            } else if handing_over {
-                // The label stays `active`: the incoming builder rewrites its record.
-                Ok(())
-            } else {
-                bus.builder_del(&lane.label).await
-            }
-        };
-        match tokio::time::timeout(bounded, retire).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(builder = %lane.label, "removing the builder record: {e}")
-            }
-            Err(_) => {
-                tracing::warn!(builder = %lane.label, "removing the builder record: no answer")
-            }
-        }
-        let _ = tokio::time::timeout(bounded, l.lease.release()).await;
-    }
-    if handing_over {
-        // The lease went first: the incoming builder takes the label with this lock.
-        drop(flock);
-        finish_handed_over(&lane, &mut jobs, &running, outer, handing).await;
-        let _ = conn_stop_tx.send(true);
-        if let Some(s) = supervisor {
-            let _ = s.await;
-        }
-    } else {
-        drop(flock);
-    }
-    forward.abort();
-    if let Some(why) = lost.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        return Err(ServiceError::Other(format!(
-            "builder {}: the lease {why}",
-            lane.label
-        )));
-    }
-    if let Some(e) = log_error.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        return Err(ServiceError::Other(format!(
-            "builder {}: log service failed: {e}",
-            lane.label
-        )));
-    }
-    match fatal.take() {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-/// Until a handover is requested; never when nobody can request one any more.
-async fn requested(handing: &mut watch::Receiver<Handing>) {
-    if handing.wait_for(|h| *h != Handing::No).await.is_err() {
-        std::future::pending::<()>().await;
-    }
-}
-
 /// Whether lease `holder` names a builder of this host (label `host`, host id `id`).
 pub(crate) fn same_host(holder: &str, host: &str, id: &str) -> bool {
     holder.starts_with(&format!("{host} pid "))
         && holder.contains(" (builder) ")
         && holder.ends_with(&format!(" id {id}"))
-}
-
-/// After a lane is handed over: its running builds finish. At the deadline they are
-/// stopped and end `stopped` (the sender may run them again); on a shutdown they are
-/// stopped and their jobs go back to the inbox.
-async fn finish_handed_over(
-    lane: &Lane,
-    jobs: &mut tokio::task::JoinSet<()>,
-    running: &Mutex<std::collections::BTreeMap<String, (Cancel, u64)>>,
-    mut outer: watch::Receiver<bool>,
-    mut handing: watch::Receiver<Handing>,
-) {
-    let stop_all = || {
-        let running = running.lock().unwrap_or_else(|e| e.into_inner());
-        for (c, _) in running.values() {
-            c.cancel();
-        }
-        running.len()
-    };
-    tracing::info!(builder = %lane.label, "handed over; finishing {} running builds", jobs.len());
-    let (mut stopping, mut announced) = (false, true);
-    loop {
-        let until = match *handing.borrow() {
-            Handing::Until(t) => Some(t),
-            _ => None,
-        };
-        tokio::select! {
-            j = jobs.join_next() => if j.is_none() { break },
-            _ = async move {
-                match until {
-                    Some(t) => tokio::time::sleep_until(t).await,
-                    None => std::future::pending().await,
-                }
-            }, if !stopping => {
-                lane.expired.store(true, Ordering::SeqCst);
-                let n = stop_all();
-                tracing::warn!(builder = %lane.label, "the handover deadline passed: stopping {n} running builds");
-                stopping = true;
-            }
-            r = handing.changed(), if announced => announced = r.is_ok(),
-            _ = outer.wait_for(|s| *s), if !stopping => {
-                let n = stop_all();
-                tracing::info!(builder = %lane.label, "stopping: cancelling {n} running builds");
-                stopping = true;
-            }
-        }
-    }
 }
 
 /// Startup and scheduled maintenance use the same run guard as an operator stop.
@@ -2409,9 +1201,7 @@ async fn reconcile_runs(
         };
         let s = &record.summary;
         if !orphan::active(s.status)
-            // Redelivery publishes the requested stop, including its receipt.
-            || store::cancelling(s)
-            || store::finishing(s)
+            || orphan::awaiting_publication(s)
             || record.completion.is_some()
             || timeout.is_some_and(|age| !orphan::overdue(s, now, age))
         {
@@ -2794,6 +1584,13 @@ async fn run_job(
     };
     match store::run_revision(bus, &job.id).await {
         Ok(entry) => {
+            let publisher = publication::Hub {
+                bus,
+                lane,
+                job,
+                seq,
+                cancel,
+            };
             if let Some((previous, seen)) = &entry {
                 if *seen != revision {
                     return JobOutcome::Retry;
@@ -2819,8 +1616,10 @@ async fn run_job(
                 }
                 if let Some(reason) = store::recorded_refusal(previous) {
                     if orphan::is_orphan_stop(previous) {
-                        match store::completion_result(bus, &lane.label, job, seq).await {
-                            Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
+                        // Startup may have marked an unsealed run orphaned
+                        // before redelivery could publish its saved result.
+                        match publication::saved_result(&publisher, true).await {
+                            Ok(Some(saved)) => return JobOutcome::Publish(Box::new(saved)),
                             Ok(None) => {}
                             Err(_) => return JobOutcome::Retry,
                         }
@@ -2845,28 +1644,12 @@ async fn run_job(
                     };
                     return JobOutcome::Publish(Box::new(driver::cancelled(own, reason)));
                 }
-                if previous.status.is_final() {
-                    return JobOutcome::Recover;
-                }
             }
-            // A trimmed result still owes exactly the same recipients.
-            if replay && entry.is_none() && revision != 0 {
-                return JobOutcome::Recover;
-            }
-            match store::completion_result(bus, &lane.label, job, seq).await {
-                Ok(Some((saved, _))) => return JobOutcome::Publish(Box::new(saved)),
-                Ok(None) => {}
-                Err(_) => return JobOutcome::Retry,
-            }
-            if entry.as_ref().is_some_and(|(s, _)| store::finishing(s)) {
-                return match store::saved_candidate(bus, &lane.label, job, seq).await {
-                    Ok(Some(saved)) => JobOutcome::Publish(Box::new(saved)),
-                    _ => JobOutcome::Retry,
-                };
-            }
-            if replay {
-                // A non-final run needs normal admission before execution.
-                return JobOutcome::Retry;
+            if let Some(out) =
+                publication::resume(&publisher, entry.as_ref().map(|(s, _)| s), revision, replay)
+                    .await
+            {
+                return out;
             }
             // Under the stop budget: a claim a cancellation catches waiting on the hub
             // gives up with the rest of the job's writes.
@@ -3573,8 +2356,8 @@ enum Admitted {
 }
 
 /// Admit a claimed non-gate job (BUILD-26, hgl-ai#1662): lead its identity's record
-/// (naming it in the job's log directory, for [`finish`]), follow the identical build
-/// running, or answer from its recent pass.
+/// (naming it in the job's log directory for [`publication::complete`]), follow the
+/// identical build running, or answer from its recent pass.
 #[allow(clippy::too_many_arguments)]
 async fn admit(
     bus: &Bus,
@@ -3721,17 +2504,20 @@ fn check_verdict(lane: &Lane, job: &BuildJob) -> Result<(), String> {
 /// The request a log directory belongs to: the job as it came.
 const REQUEST_FILE: &str = "request.json";
 
-pub(crate) fn has_request(dir: &Path, run: &Summary) -> bool {
+pub(crate) fn saved_request(dir: &Path) -> Option<BuildJob> {
     std::fs::read(dir.join(REQUEST_FILE))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<BuildJob>(&bytes).ok())
-        .is_some_and(|job| {
-            job.id == run.id
-                && job.repo == run.repo
-                && Some(&job.head) == run.head.as_ref()
-                && job.base == run.base
-                && Some(&job.requester) == run.requester.as_ref()
-        })
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+pub(crate) fn has_request(dir: &Path, run: &Summary) -> bool {
+    saved_request(dir).is_some_and(|job| {
+        job.id == run.id
+            && job.repo == run.repo
+            && Some(&job.head) == run.head.as_ref()
+            && job.base == run.base
+            && Some(&job.requester) == run.requester.as_ref()
+    })
 }
 
 /// What to do with a checked job.
@@ -4139,6 +2925,15 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
             if s.status.is_final() || store::finishing(&s) || store::cancelling(&s) {
                 return Some(true);
             }
+            // Staging precedes the wake check and the publication seal.
+            if s.status == BuildStatus::Running
+                && store::saved_candidate(bus, &lane.label, job, d.seq)
+                    .await
+                    .ok()?
+                    .is_some()
+            {
+                return Some(true);
+            }
             // A restart interrupted the gate check or rollback. Restore
             // queue visibility under the idle guard for this delivery only.
             if s.status == BuildStatus::Running
@@ -4279,10 +3074,11 @@ fn accounted(live: &Live, own: impl IntoIterator<Item = u64>, first: u64) -> std
 
 /// Why the hub's count of deliveries handed out (`pending`, read first) keeps the oldest
 /// held job waiting, given what `ours` accounts for (sampled after, hgl-ai#1530 r23). A
-/// delivery stops being counted as ours before it stops being pending ([`settle`]), and a
-/// lane adds to its own only between these reads, so every delivery sampled as ours was
-/// pending when the hub answered. A job that ends in between leaves too many unaccounted
-/// (the lane waits a pass), never too few (a newer job starting before an older one).
+/// delivery stops being counted as ours before it stops being pending
+/// ([`publication::settle`]). A lane adds to its own only between these reads,
+/// so every delivery sampled as ours was pending when the hub answered.
+/// A job that ends in between leaves too many unaccounted (the lane waits a pass),
+/// never too few (a newer job starting before an older one).
 fn unaccounted(
     pending: u64,
     ours: impl FnOnce() -> std::io::Result<Ours>,
@@ -4298,49 +3094,6 @@ fn unaccounted(
             )),
         }),
     }
-}
-
-/// End a started job's delivery: `ack` or terminate a settled job, else `nak` it
-/// back to the inbox. `forget` stops counting it as this process's (its entry among the
-/// running jobs, and the run marker the incoming builder of a handover counts). What a
-/// lane counts as accounted for must never include a delivery the hub no longer counts as
-/// handed out, or an older job outstanding elsewhere goes unseen ([`held_back`],
-/// hgl-ai#1530 r23). An acknowledged delivery leaves the hub's count at once, so it is
-/// forgotten first. A returned one stays in that count until it is delivered again, so it
-/// is forgotten after, and its run marker keeps its unfinished record from looking
-/// orphaned until then. Release saved evidence only on a confirmed ACK or TERM.
-async fn settle<A, N>(
-    terminal: bool,
-    forget: impl FnOnce(),
-    ack: impl FnOnce() -> A,
-    nak: impl FnOnce() -> N,
-) -> bool
-where
-    A: std::future::Future<Output = bool>,
-    N: std::future::Future<Output = bool>,
-{
-    if terminal {
-        forget();
-        ack().await
-    } else {
-        nak().await;
-        forget();
-        false
-    }
-}
-
-/// A delivery's ack or nak at the hub: given up after `bound`, and once the job is
-/// cancelled when its stop budget is spent, whichever comes first, so the wait for the
-/// final publication and for this one together are the budget (hgl-ai#1699).
-async fn hub_settle(
-    budget: &StopBudget,
-    bound: Duration,
-    fut: impl std::future::Future<Output = hgl_ai_bus::Result<()>>,
-) -> bool {
-    matches!(
-        tokio::time::timeout(bound, budget.run(fut)).await,
-        Ok(Some(Ok(())))
-    )
 }
 
 /// Return every held job to the inbox, at once and in order.
@@ -4487,214 +3240,9 @@ pub async fn retry_after_expiry_fixture(
     seq: u64,
 ) -> bool {
     matches!(
-        finish(bus, lane, job, s, &Cancel::default(), seq).await,
+        publication::finish(bus, lane, job, s, &Cancel::default(), seq).await,
         Settlement::Retry
     )
-}
-
-/// Keep the summary (log directory first, then a gate build's verdict, then the hub) and
-/// send the receipts. A local save failure alone must not discard the in-memory
-/// result. After the first receipt the hub also has a copy for recovery.
-async fn finish(
-    bus: &Bus,
-    lane: &Lane,
-    job: &BuildJob,
-    s: &Summary,
-    cancel: &Cancel,
-    seq: u64,
-) -> Settlement {
-    let dir = lane.logs.join(&job.id);
-    // A queued refusal or a concurrent prune can leave no log directory.
-    // Never recreate one with just a summary and no binding to the request.
-    let mut saved = false;
-    if !dir.exists()
-        && let Err(e) = save_request(&dir, job)
-    {
-        tracing::warn!("saving the request for {}: {e}", job.id);
-    } else {
-        if let Err(e) = std::fs::write(dir.join(PUBLISHING), seq.to_be_bytes()) {
-            tracing::warn!("protecting the result of {}: {e}", job.id);
-        }
-        if let Err(e) = store::write_builder_final(&dir, s, seq) {
-            tracing::warn!("writing {}: {e}", dir.display());
-        } else {
-            saved = true;
-        }
-    }
-    // The cancellation/recovery CAS already stored the full run. Preserve its steps
-    // and timestamps when acknowledging a subsequent delivery.
-    let mut run_kept = store::recorded_refusal(s).is_some();
-    let mut verdict_kept = job.verdict.is_none();
-    // The record this job leads (BUILD-26) gets its result before anyone is told.
-    // Only the record the execution that produced `s` led (hgl-ai#1710 r6).
-    let admission = crate::admit::bound_lead(&dir, s);
-    let mut concluded = admission.is_none();
-    let mut to: Vec<_> = std::iter::once(&job.reply_to).chain(&job.notify).collect();
-    let mut refused = Vec::new();
-    let mut pause = Duration::ZERO;
-    let mut sealed = run_kept;
-    let mut resolved = None;
-    loop {
-        let deadline = std::time::Instant::now() + pause;
-        while std::time::Instant::now() < deadline {
-            if cancel.is_cancelled() {
-                return Settlement::Retry;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        pause = (pause * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
-        // Expiry can make the wake check fail permanently. Save the steps
-        // before that wait, even when this incarnation can no longer publish.
-        // Redelivery rechecks ownership and applies any stop to the backup.
-        if !saved && !sealed && lane.sleep_grace.is_some() {
-            match store::stage_candidate(bus, job, seq, s).await {
-                Ok(()) => saved = true,
-                Err(e) if transient(&e) => {
-                    tracing::warn!("staging {} before wake: {e}; retrying", s.id);
-                    continue;
-                }
-                Err(e) => return Settlement::Lost(format!("staging result before wake: {e}")),
-            }
-        }
-        // The verdict before the final run: a requester that sees the run ended finds its
-        // verdict written (or refused).
-        if !lane.await_wake(bus, cancel).await {
-            return Settlement::Retry;
-        }
-        if !sealed {
-            match Box::pin(store::begin_publication(bus, job, seq, s, saved)).await {
-                Ok(replacement) => {
-                    resolved = replacement;
-                    if let Some(result) = &resolved
-                        && let Err(e) = store::write_builder_final(&dir, result, seq)
-                    {
-                        tracing::warn!("updating the saved result of {}: {e}", s.id);
-                    }
-                    sealed = true;
-                }
-                Err(e) if transient(&e) => {
-                    tracing::warn!("checking the stop request of {}: {e}; retrying", s.id);
-                    continue;
-                }
-                Err(e) => return Settlement::Lost(format!("checking stop request: {e}")),
-            }
-        }
-        let s = resolved.as_ref().unwrap_or(s);
-        if let Some(key) = admission.as_deref().filter(|_| !concluded) {
-            let mut hub = crate::admit::BusHub {
-                bus,
-                show: |_| async {},
-            };
-            match crate::admit::conclude(&mut hub, key, s).await {
-                Ok(()) => concluded = true,
-                Err(e) if transient(&e) => {
-                    tracing::warn!("recording the admission of {}: {e}; retrying", s.id)
-                }
-                Err(e) => {
-                    tracing::warn!("recording the admission of {}: {e}; not retried", s.id);
-                    concluded = true;
-                }
-            }
-        }
-        if !verdict_kept {
-            match store::verdict_put_claimed(bus, job, s, None, seq).await {
-                Ok(true) => verdict_kept = true,
-                Ok(false) => {
-                    tracing::info!("{}: a later gate build holds the verdict", s.id);
-                    verdict_kept = true;
-                }
-                Err(e) if transient(&e) => {
-                    tracing::warn!("writing the verdict of {}: {e}; retrying", s.id)
-                }
-                Err(e) => {
-                    tracing::error!("writing the verdict of {}: {e}; not retried", s.id);
-                    verdict_kept = true;
-                }
-            }
-        }
-        if !run_kept && verdict_kept {
-            match store::run_put_claimed(bus, s, job, seq).await {
-                Ok(true) => run_kept = true,
-                Ok(false) => return Settlement::Ack,
-                Err(e) if transient(&e) => tracing::warn!("writing run {}: {e}; retrying", s.id),
-                // A refusal or a malformed value stays so: not retried.
-                Err(e) => {
-                    tracing::warn!("writing run {}: {e}", s.id);
-                    return Settlement::Lost("run publication refused".into());
-                }
-            }
-        }
-        if run_kept && verdict_kept && concluded {
-            // Keep the in-memory result through transport outages. A permanent
-            // refusal applies only to its recipient; finish the other sends.
-            let mut left = Vec::new();
-            for seat in to {
-                let sent = match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
-                    Ok(true) => {
-                        store::publish_job_receipt(bus, &lane.inbox, seat, s, job, seq).await
-                    }
-                    Ok(false) => return Settlement::Ack,
-                    Err(e) => Err(e),
-                };
-                match sent {
-                    Ok(()) => {}
-                    Err(e) if transient(&e) => {
-                        tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
-                        left.push(seat);
-                    }
-                    Err(e) => {
-                        tracing::warn!("sending the receipt of {} to {seat}: {e}", s.id);
-                        refused.push(seat.as_str());
-                    }
-                }
-            }
-            if left.is_empty() {
-                return if refused.is_empty() {
-                    Settlement::Ack
-                } else {
-                    Settlement::Lost(format!("receipt for {} failed", refused.join(", ")))
-                };
-            }
-            to = left;
-        }
-    }
-}
-
-/// The hub confirmed ACK or TERM. We had to release the run before sending
-/// that signal, so exclude a new writer and leave a later delivery's marker
-/// alone. Before claiming the job we can only retire an exact match. After
-/// a claim, also handle failed writes and older builders' empty markers.
-fn publication_ended(lane: &Lane, job: &BuildJob, seq: u64, claimed: bool) {
-    let dir = lane.logs.join(&job.id);
-    if !dir.is_dir() {
-        return;
-    }
-    let Ok(Some(idle)) = lane.runs.try_idle(&job.id) else {
-        return;
-    };
-    let marker = dir.join(PUBLISHING);
-    match std::fs::read(&marker) {
-        Ok(owner) if owner == seq.to_be_bytes() || (claimed && owner.is_empty()) => {}
-        Err(e) if claimed && (e.kind() == std::io::ErrorKind::NotFound || marker.is_dir()) => {}
-        _ => return,
-    }
-    if dir.join(store::SUMMARY_FILE).is_file() {
-        let _ = std::fs::remove_file(marker);
-    } else {
-        // Rename needs no new inode on a full disk. If even the marker
-        // failed, try to leave the same evidence once the hub has settled.
-        let ended = dir.join(PUBLISHED);
-        let marked = if marker.is_file() {
-            std::fs::rename(marker, ended)
-        } else {
-            std::fs::write(ended, b"")
-        };
-        if let Err(e) = marked {
-            tracing::warn!("marking the logs of {} for retention: {e}", job.id);
-        }
-    }
-    drop(idle);
-    prune_logs(&lane.logs, LOGS_KEPT);
 }
 
 /// Keep the newest `keep` build log directories under `root` (ids sort by start).
@@ -4778,7 +3326,7 @@ where
     let root = work_root.join("builder");
     let logs = root.join("logs");
     let cache_index = root.join("cargo-cache-index");
-    let host_id = hgl_ai_bridge::holder::host_id(&data_dir);
+    let host_id = hgl_ai_bus::holder::host_id(&data_dir);
     let sleep_grace = cfg
         .power
         .can_sleep
@@ -5023,20 +3571,20 @@ time = "2m"
     #[test]
     fn a_lease_unconfirmed_for_half_its_max_age_stops_the_lane() {
         let max_age = Duration::from_secs(4);
-        let (every, deadline) = lease_refresh(Duration::from_millis(300), max_age);
+        let LeaseTiming { every, deadline } = LeaseTiming::of(max_age, Duration::from_millis(300));
         assert_eq!(every, Duration::from_millis(300));
         assert_eq!(deadline, Duration::from_secs(2));
         assert!(deadline < max_age);
 
         // A heartbeat slower than the lease allows is capped by it; the deadline is
         // still half the max age.
-        let (every, deadline) = lease_refresh(Duration::from_secs(30), max_age);
+        let LeaseTiming { every, deadline } = LeaseTiming::of(max_age, Duration::from_secs(30));
         assert_eq!(every, max_age / 6);
         assert_eq!(deadline, max_age / 2);
 
         // A tiny max age keeps the refresh floor, and the deadline scales with it.
-        let (every, deadline) =
-            lease_refresh(Duration::from_millis(300), Duration::from_millis(60));
+        let LeaseTiming { every, deadline } =
+            LeaseTiming::of(Duration::from_millis(60), Duration::from_millis(300));
         assert_eq!(every, Duration::from_millis(50));
         assert_eq!(deadline, Duration::from_millis(30));
     }
@@ -5131,7 +3679,7 @@ time = "2m"
         }
 
         let max_age = Duration::from_millis(600);
-        let (every, deadline) = lease_refresh(Duration::from_millis(300), max_age);
+        let LeaseTiming { every, deadline } = LeaseTiming::of(max_age, Duration::from_millis(300));
         assert_eq!(
             (every, deadline),
             (Duration::from_millis(100), Duration::from_millis(300))

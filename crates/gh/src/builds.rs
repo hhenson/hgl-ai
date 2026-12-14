@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use hgl_ai_build::request::{self, live_builders};
-use hgl_ai_build::store;
+use hgl_ai_build_client::request::{self, live_builders};
+use hgl_ai_build_client::store;
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, BuilderRecord, VerdictValue, VerdictWord, new_build_id,
@@ -338,7 +338,7 @@ impl GateBuilds {
         let mut job = self.job(w, id)?;
         job.at_ready = at_ready;
         let note = request::note(self.sender.clone(), builder, &job).map_err(store_err)?;
-        let run = hgl_ai_build::store::run_get(bus, id)
+        let run = hgl_ai_build_client::store::run_get(bus, id)
             .await
             .map_err(store_err)?;
         if run
@@ -395,9 +395,9 @@ async fn confirm_dispatch(bus: &Bus, lock: Option<&LandLock>) -> Result<()> {
     lock.confirm("train build request").await
 }
 
-fn store_err(e: hgl_ai_build::store::StoreError) -> Error {
+fn store_err(e: hgl_ai_build_client::store::StoreError) -> Error {
     match e {
-        hgl_ai_build::store::StoreError::Bus(b) => Error::Bus(b),
+        hgl_ai_build_client::store::StoreError::Bus(b) => Error::Bus(b),
         other => Error::Invalid(other.to_string()),
     }
 }
@@ -542,7 +542,7 @@ impl LandingTrees {
 /// build whose merged tree is the tree `w.head` on `w.main` would land: the same content
 /// built the same way, whatever head and `main` it was asked for. Each candidate must sit
 /// in its own (head, `main`, recipe) key and be its build's current writer's, as the
-/// exact key reads it ([`hgl_ai_build::store::effective_verdict`]). A `fail` of that tree under the recipe refuses
+/// exact key reads it ([`hgl_ai_build_client::store::effective_verdict`]). A `fail` of that tree under the recipe refuses
 /// reuse, so the gate builds again as it would without this. Git is read only when a
 /// candidate exists.
 async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
@@ -573,7 +573,7 @@ async fn tree_verdicts(
         };
         let raw = e.value.trim().to_string();
         // A displaced builder's value judges nothing (it reads as `running`, no tree).
-        let Some(v) = Box::pin(hgl_ai_build::store::effective_verdict(bus, &raw))
+        let Some(v) = Box::pin(hgl_ai_build_client::store::effective_verdict(bus, &raw))
             .await
             .map_err(store_err)?
         else {
@@ -610,7 +610,7 @@ async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<Verd
         .as_ref()
         .map(|e| e.value.trim().to_string())
         .unwrap_or_default();
-    let v = Box::pin(hgl_ai_build::store::effective_verdict(bus, &raw))
+    let v = Box::pin(hgl_ai_build_client::store::effective_verdict(bus, &raw))
         .await
         .map_err(store_err)?;
     if judged(&raw, &v, w).is_some() {
@@ -618,7 +618,7 @@ async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<Verd
     }
     if let Some(legacy) = bus.state_get(key).await? {
         let text = legacy.value.trim().to_string();
-        let parsed = Box::pin(hgl_ai_build::store::effective_verdict(bus, &text))
+        let parsed = Box::pin(hgl_ai_build_client::store::effective_verdict(bus, &text))
             .await
             .map_err(store_err)?;
         // A displaced verdict retains only the pending build ID. It cannot
@@ -924,7 +924,7 @@ pub(crate) async fn verdict_state_with(
         ));
     }
     // The gate needs the current recipe's verdict: an update asks again (BUILD-15).
-    let Some(recipe) = hgl_ai_build::store::recipe_get(bus, repo, None)
+    let Some(recipe) = hgl_ai_build_client::store::recipe_get(bus, repo, None)
         .await
         .map_err(store_err)?
     else {

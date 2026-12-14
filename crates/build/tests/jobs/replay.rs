@@ -1,4 +1,5 @@
 use super::*;
+use hgl_ai_proto::build::Summary;
 
 /// Stop during publication, lose the former builder's logs and restart with
 /// another build already in the inbox. Its receipt is the settlement barrier.
@@ -369,6 +370,14 @@ async fn replay_stale_pass(trim: bool) {
         assert_eq!(store::trim(&r.bus, 0).await.unwrap(), 1);
     }
 
+    // On the same restart exercise a second gate with only a provisional
+    // hub result. An operator stale stop must leave the accepted cancel intact.
+    let pending = if trim {
+        None
+    } else {
+        Some(cancel_staged_gate(&r, &run).await)
+    };
+
     // Restart before the receipt and ack, with only the stale pass on disk.
     std::fs::remove_dir(dir.join("summary.json.tmp")).unwrap();
     d.nak(Duration::ZERO).await.unwrap();
@@ -376,6 +385,18 @@ async fn replay_stale_pass(trim: bool) {
     r.stop = stop;
     r.svc = Some(svc);
     let receipt = r.receipt(&job.id).await;
+    if let Some((gate, expected)) = pending {
+        assert_eq!(r.receipt(&gate.id).await, expected);
+        let key = gate.verdict_key(expected.recipe_rev.unwrap()).unwrap();
+        let raw = r.bus.state_get(&key).await.unwrap().unwrap();
+        let published = VerdictValue::parse(&raw.value).unwrap();
+        assert_eq!(published.word, VerdictWord::NotRun);
+        assert_eq!(published.reason, expected.reason);
+        assert_eq!(
+            store::run_get(&r.bus, &gate.id).await.unwrap(),
+            Some(expected)
+        );
+    }
     r.halt().await;
     let (_, raw) = verdict(&r, &r.heads[1], &r.heads[0]).await;
     let verdict = VerdictValue::parse(&raw.unwrap()).unwrap();
@@ -383,6 +404,47 @@ async fn replay_stale_pass(trim: bool) {
     assert_eq!(verdict.reason, stopped.reason);
     assert_eq!(receipt, stopped);
     assert_eq!(store::read_status(&dir), Some(stopped));
+}
+
+async fn cancel_staged_gate(r: &Rig, pass: &Summary) -> (BuildJob, Summary) {
+    let mut job = gate_job(r, "20261213-080009-bbbbbb", &r.heads[1], mine());
+    job.issue = 8;
+    send_pr(r, &job).await;
+    let delivery = take_as_former(r, &job.id).await;
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    let mut running = hgl_ai_build::request::queued(&job, &r.lane.record());
+    running.status = BuildStatus::Running;
+    assert!(
+        store::run_put_claimed(&r.bus, &running, &job, delivery.seq)
+            .await
+            .unwrap()
+    );
+    let mut saved = pass.clone();
+    saved.id.clone_from(&job.id);
+    saved.issue = Some(job.issue);
+    store::stage_candidate(&r.bus, &job, delivery.seq, &saved)
+        .await
+        .unwrap();
+    let reason = "cancelled by w1";
+    let pending = store::cancel(&r.bus, &job.id, Some(reason), |_| true)
+        .await
+        .unwrap();
+    assert!(store::cancelling(&pending));
+    let before = store::run_revision(&r.bus, &job.id).await.unwrap();
+    let error = hgl_ai_build::orphan::stop_stale(&r.bus, &r.cfg, &job.id, None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("awaiting publication"),
+        "{error}"
+    );
+    assert_eq!(store::run_revision(&r.bus, &job.id).await.unwrap(), before);
+    delivery.nak(Duration::ZERO).await.unwrap();
+    saved.status = BuildStatus::Stopped;
+    saved.reason = Some(reason.into());
+    (job, saved)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -549,6 +611,80 @@ async fn restart_after_failed_save(pending: bool) {
         .await
         .unwrap();
 
+    // Reuse this restart to exercise the adjacent interruption too. Either
+    // the wake check has yet to seal the backup, or the run committed but
+    // neither receipt has been sent.
+    let mut adjacent = step_job(&r, "20261213-061500-fedcba", "quick");
+    adjacent.notify = Some(notify.clone());
+    r.send(&adjacent).await;
+    let other = take_as_former(&r, &adjacent.id).await;
+    let mut result = hgl_ai_build::request::queued(&adjacent, &r.lane.record());
+    result.status = BuildStatus::Running;
+    if pending {
+        assert!(
+            store::run_put_claimed(&r.bus, &result, &adjacent, other.seq)
+                .await
+                .unwrap()
+        );
+    } else {
+        // Older running rows lack stop_delivery.
+        store::run_put(&r.bus, &result).await.unwrap();
+    }
+    let claimed = store::run_revision(&r.bus, &adjacent.id).await.unwrap();
+    let logs = r.lane.logs.join(&adjacent.id);
+    std::fs::create_dir_all(logs.join("summary.json.tmp")).unwrap();
+    std::fs::write(
+        logs.join("request.json"),
+        serde_json::to_vec(&adjacent).unwrap(),
+    )
+    .unwrap();
+    if pending {
+        result.status = BuildStatus::Pass;
+    } else {
+        result.status = BuildStatus::Fail;
+        result.reason = Some("original failure".into());
+    }
+    store::stage_candidate(&r.bus, &adjacent, other.seq, &result)
+        .await
+        .unwrap();
+    // A later handoff back to the same lane still fences this delivery.
+    let moved = hgl_ai_build::request::BuildMove {
+        through: other.seq,
+        job: adjacent.clone(),
+        from: Some("lab2".into()),
+        to: Some(r.lane.label.clone()),
+    };
+    let running = &claimed.as_ref().unwrap().0;
+    assert!(
+        store::staged_for_run(&r.bus, running, None, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store::staged_for_run(&r.bus, running, None, Some(&moved))
+            .await
+            .unwrap()
+    );
+    if !pending {
+        assert!(
+            hgl_ai_build::orphan::stop_stale(&r.bus, &r.cfg, &adjacent.id, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store::run_revision(&r.bus, &adjacent.id).await.unwrap(),
+            claimed
+        );
+        store::begin_publication(&r.bus, &adjacent, other.seq, &result, true)
+            .await
+            .unwrap();
+        assert!(
+            store::run_put_claimed(&r.bus, &result, &adjacent, other.seq)
+                .await
+                .unwrap()
+        );
+    }
+
     // Direct re-invocation with newer timestamps/duration recovers the existing completion.
     let mut newer = saved.clone();
     newer.ended_at = Some("20261213T060099Z".into());
@@ -560,11 +696,57 @@ async fn restart_after_failed_save(pending: bool) {
     r.stop = stop;
     r.svc = Some(svc);
 
+    // Completion of the first replay proves startup reconciliation ran.
+    // Keep the adjacent delivery out of the inbox until both orphan checks finish.
     assert_eq!(r.receipt(&job.id).await, saved);
+    if pending {
+        assert_eq!(
+            store::run_revision(&r.bus, &adjacent.id).await.unwrap(),
+            claimed
+        );
+        assert!(
+            hgl_ai_build::orphan::stop_stale(&r.bus, &r.cfg, &adjacent.id, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store::run_revision(&r.bus, &adjacent.id).await.unwrap(),
+            claimed
+        );
+    }
+    other.nak(Duration::ZERO).await.unwrap();
+    assert_eq!(r.receipt(&adjacent.id).await, result);
     assert_eq!(r.receipt(&younger.id).await.status, BuildStatus::Pass);
     r.halt().await;
 
-    // Only `younger` ran; `job` recovered its saved hub completion without re-executing.
+    // Only the younger job ran. Both interrupted deliveries recovered.
+    assert_eq!(
+        store::run_get(&r.bus, &adjacent.id).await.unwrap(),
+        Some(result.clone())
+    );
+    let finals: Vec<_> = r
+        .bus
+        .build_history(&run_key(&adjacent.id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| serde_json::from_slice::<Summary>(&entry.value).unwrap())
+        .filter(|s| s.status.is_final())
+        .collect();
+    assert_eq!(finals, [result.clone()]);
+    let pending_key = format!("completion.pending.{}", other.seq);
+    assert!(r.bus.build_get(&pending_key).await.unwrap().is_none());
+    let msg_id = store::ReceiptGeneration::Delivery(other.seq).message_id(&notify);
+    let sent = r
+        .bus
+        .retained_note(Some(&notify), other.seq, &msg_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        store::parse_receipt(&sent.note, &adjacent.id).unwrap(),
+        result
+    );
     assert_eq!(marks(&r), [format!("quick {}", younger.id)]);
     assert!(!dir.join(store::SUMMARY_FILE).exists());
     assert_eq!(r.inbox_counts().await.0, 0);
@@ -617,4 +799,65 @@ async fn restart_after_failed_save(pending: bool) {
             .unwrap();
         assert_eq!(store::parse_receipt(&note.note, id).unwrap(), saved);
     }
+}
+
+/// A handoff beat the former owner's seal. A draining successor renews
+/// held deliveries without reaching the normal claim check (#2093).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_retires_a_displaced_backup_before_acknowledging_redelivery() {
+    use hgl_ai_build::request::{self, BuildMove};
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let job = r.job("20261212-150009-aaaaaa", &r.heads[0]);
+    let note = request::note(Seat::new("w1").unwrap(), &r.lane.record(), &job).unwrap();
+    r.bus
+        .send_with_id(&note, &format!("auto-build-{}", job.id))
+        .await
+        .unwrap();
+    let former = take_as_former(&r, &job.id).await;
+    let mut result = request::queued(&job, &r.lane.record());
+    result.status = BuildStatus::Fail;
+    store::stage_candidate(&r.bus, &job, former.seq, &result)
+        .await
+        .unwrap();
+    let key = format!("completion.pending.{}", former.seq);
+    assert!(r.bus.build_get(&key).await.unwrap().is_some());
+    let movement = BuildMove {
+        through: former.seq,
+        job: job.clone(),
+        from: Some("lab1".into()),
+        to: Some("lab2".into()),
+    };
+    r.bus
+        .state_put(
+            &request::move_key(&job.id),
+            &serde_json::to_string(&movement).unwrap(),
+        )
+        .await
+        .unwrap();
+    r.bus
+        .state_put(&service::gate_key("lab1"), "drain")
+        .await
+        .unwrap();
+    let (deleted, release) = r.bus.pause_delete_reply_fixture(&key);
+    former.nak(Duration::ZERO).await.unwrap();
+    let (lane, stop, svc) = lane_holding(&r, 1);
+    observed(&lane, |e| e.deliveries.contains(&former.seq)).await;
+    lane.renew_held
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    watchdog("displaced backup purge", deleted).await.unwrap();
+    // The purge committed, but the builder has no confirmation yet.
+    assert_eq!(r.inbox_counts().await.0, 1);
+    let _ = release.send(());
+    // If the first renewal dropped the reply, let the next one settle it.
+    lane.renew_held
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    recovery_passes(&lane).await;
+    stop.send(true).unwrap();
+    svc.await.unwrap().unwrap();
+    assert_eq!(r.inbox_counts().await.0, 0);
+    assert!(r.bus.build_get(&key).await.unwrap().is_none());
+    assert!(lane.first_dispatch.get().is_none());
 }
