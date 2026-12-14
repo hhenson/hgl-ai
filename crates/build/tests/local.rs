@@ -1608,7 +1608,14 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
         );
     };
     build(&recipe, Current, "skip", "lint", "");
-    assert!(ex.probe(&[]).unwrap().hgraph.unwrap().commits.is_empty());
+    assert!(
+        ex.probe(&[])
+            .unwrap()
+            .hgraph_sdks
+            .unwrap()
+            .commits
+            .is_empty()
+    );
     build(&recipe, ReadOnly, "review", "sdk", "reject:active recipe");
     assert!(!sdk.exists());
     fs::write(checkout.join("HGRAPH_TAG"), "../x\n").unwrap();
@@ -1666,7 +1673,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
     assert_eq!(
         ex.probe(&[])
             .unwrap()
-            .hgraph
+            .hgraph_sdks
             .unwrap()
             .commits
             .into_keys()

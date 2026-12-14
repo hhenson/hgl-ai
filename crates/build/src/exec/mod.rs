@@ -320,7 +320,7 @@ pub struct HgraphInventory {
 /// Health of an executor's host, for its builder record.
 #[derive(Debug, Clone, Default)]
 pub struct Probe {
-    pub hgraph: Option<HgraphInventory>,
+    pub hgraph_sdks: Option<HgraphInventory>,
     pub free_gb: Option<u64>,
     pub toolchains: std::collections::BTreeMap<String, String>,
     pub missing_toolchains: std::collections::BTreeSet<String>,

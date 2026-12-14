@@ -1951,7 +1951,7 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
         let mut p = Probe {
-            hgraph: self.hgraph_sdks(),
+            hgraph_sdks: self.hgraph_sdks(),
             free_gb: free_gb(&self.root),
             ..Probe::default()
         };

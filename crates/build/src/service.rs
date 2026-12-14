@@ -645,7 +645,8 @@ impl Lane {
         let mut sdks: BTreeSet<_> = self.exec.sdk_names().into_iter().collect();
         // Admission also considers configured keys. Suppress a broken local
         // cache here as well as in the on-demand capabilities.
-        if self.exec.kind() == "local" && probe.hgraph.is_none() && sdks.remove("hgraph-sdks") {
+        if self.exec.kind() == "local" && probe.hgraph_sdks.is_none() && sdks.remove("hgraph-sdks")
+        {
             sdks.remove("hgraph-deps");
         }
         BuilderRecord {
@@ -699,12 +700,18 @@ impl Lane {
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
             sdks: Some(sdks),
-            provisions: if probe.hgraph.as_ref().is_some_and(|sdk| sdk.can_provision) {
+            provisions: if probe
+                .hgraph_sdks
+                .as_ref()
+                .is_some_and(|sdk| sdk.can_provision)
+            {
                 ["hgraph-sdks".to_owned(), "hgraph-deps".to_owned()].into()
             } else {
                 BTreeSet::new()
             },
-            hgraph_sdk_tags: probe.hgraph.map(|sdk| sdk.commits.into_keys().collect()),
+            hgraph_sdk_tags: probe
+                .hgraph_sdks
+                .map(|sdk| sdk.commits.into_keys().collect()),
             updated_at: utc_now_stamp(),
             restarts: self.restarts.get().cloned(),
             outgoing: self
@@ -1612,7 +1619,10 @@ async fn lane_loop(
                         // by hours. Refresh both tags and write access on each heartbeat.
                         let ex = lane.exec.clone();
                         let inventory = blocking(move || ex.hgraph_sdks()).await;
-                        lane.probe.lock().unwrap_or_else(|e| e.into_inner()).hgraph = inventory;
+                        lane.probe
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .hgraph_sdks = inventory;
                     }
                 }
                 was_ready = ready;
@@ -5830,14 +5840,14 @@ time = "2m"
         *lane.probe.lock().unwrap() = lane.exec.probe(&[]).unwrap();
         let installed = lane.record();
         fs::remove_file(sdk.join(".hgl-ai-complete")).unwrap();
-        lane.probe.lock().unwrap().hgraph = lane.exec.hgraph_sdks();
+        lane.probe.lock().unwrap().hgraph_sdks = lane.exec.hgraph_sdks();
         let damaged = lane.record();
         fs::set_permissions(&root, original).unwrap();
         assert_eq!(crate::request::serves(&installed, &keys), Some(true));
         assert_eq!(installed.hgraph_sdk_tags, Some(["1.2.3".into()].into()));
         assert!(installed.provisions.is_empty());
         assert_eq!(crate::request::serves(&damaged, &keys), Some(false));
-        lane.probe.lock().unwrap().hgraph = lane.exec.hgraph_sdks();
+        lane.probe.lock().unwrap().hgraph_sdks = lane.exec.hgraph_sdks();
         assert_eq!(lane.record().provisions, keys);
     }
 
