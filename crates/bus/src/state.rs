@@ -74,6 +74,35 @@ impl Bus {
         Ok((entry.map(|e| e.value.to_vec()), revision))
     }
 
+    /// Kept values preceding a bad revision, oldest first. Never recover
+    /// across a deletion or include a concurrent replacement.
+    pub async fn state_before(&self, key: &str, revision: u64) -> Result<Vec<Vec<u8>>> {
+        check_state_key(key)?;
+        let store = self.store(&self.state, KV_STATE).await?;
+        let subject = format!("{}{key}", store.prefix);
+        let mut values = Vec::new();
+        let mut from = 1;
+        while from < revision {
+            let Some(m) = self
+                .stream_raw(&store.stream_name, &store.stream, from, Some(&subject))
+                .await?
+            else {
+                break;
+            };
+            if m.sequence >= revision {
+                break;
+            }
+            if kv_read::is_put(Some(&m.headers)) {
+                check_value_size(key, m.payload.len())?;
+                values.push(m.payload.to_vec());
+            } else {
+                values.clear();
+            }
+            from = m.sequence + 1;
+        }
+        Ok(values)
+    }
+
     async fn state_last_entry(&self, key: &str) -> Result<(Option<kv::Entry>, u64)> {
         check_state_key(key)?;
         let store = self.store(&self.state, KV_STATE).await?;

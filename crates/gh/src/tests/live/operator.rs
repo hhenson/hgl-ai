@@ -39,11 +39,20 @@ fn current() -> Fixture {
 }
 
 async fn check(bus: &Bus, fx: &Fixture, now: DateTime<Utc>) -> crate::Result<()> {
+    check_with(bus, fx, now, &mut History::default()).await
+}
+
+async fn check_with(
+    bus: &Bus,
+    fx: &Fixture,
+    now: DateTime<Utc>,
+    history: &mut History,
+) -> crate::Result<()> {
     fx.run(operator::check(
         bus,
         &fx.s,
         Some(&[]),
-        &mut History::default(),
+        history,
         || now,
         |repo| crate::forge::for_repo(&fx.gh, &fx.s, repo).map_err(Box::new),
     ))
@@ -65,6 +74,12 @@ fn expire(h: &Hub, seq: u64) {
 
 #[tokio::test]
 async fn notify_replays_from_the_original_ask_after_publish_before_save() {
+    for corrupt in [false, true] {
+        restart_after_publication(corrupt).await;
+    }
+}
+
+async fn restart_after_publication(corrupt: bool) {
     let Some(h) = hub() else { return };
     let bus = bus(&h).await;
     let first = bus.send(&ask("alpha")).await.unwrap().seq;
@@ -83,11 +98,22 @@ async fn notify_replays_from_the_original_ask_after_publish_before_save() {
     bus.state_put(operator::KEY, &serde_json::to_string(&saved).unwrap())
         .await
         .unwrap();
+    if corrupt {
+        // Recovery must retain the earlier observation's replay boundary
+        // and replace the bad revision by CAS.
+        let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+        let kv = js.get_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
+        kv.put(operator::KEY, vec![0xff].into()).await.unwrap();
+    }
     let mut duplicate = ask("alpha");
     duplicate.created_at = utc_stamp(sent.time + TimeDelta::minutes(9));
     bus.send_with_id(&duplicate, "duplicate").await.unwrap();
     expire(&h, first);
     let fx = current();
+    assert_eq!(
+        land::queue::history(&bus, &fx.s).await.unwrap()[0].seq,
+        first
+    );
     let now = sent.time + TimeDelta::minutes(30);
     check(&bus, &fx, now).await.unwrap();
     check(&bus, &fx, now).await.unwrap();
@@ -160,19 +186,31 @@ async fn withdrawal_of_an_expired_original_still_clears_its_duplicate() {
     let bus = bus(&h).await;
     let first = bus.send(&ask("alpha")).await.unwrap().seq;
     check(&bus, &current(), start()).await.unwrap();
-    bus.send_with_id(&ask("alpha"), "duplicate").await.unwrap();
+    let mut duplicate = ask("alpha");
+    duplicate.body.push_str("\nnew evidence");
+    bus.send_with_id(&duplicate, "duplicate").await.unwrap();
+    check(&bus, &current(), start()).await.unwrap();
+    expire(&h, first);
+    let fx = current();
+    let pending = land::queue::history(&bus, &fx.s).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].seq, first);
+    assert_eq!(pending[0].body, duplicate.body);
+    check(&bus, &fx, start()).await.unwrap();
+    assert_eq!(snapshot(&bus).await.open[0].seq, first);
     bus.send(&control(
         "alpha",
         &format!("Land update: alpha#7 Land ask {first} is withdrawn."),
     ))
     .await
     .unwrap();
-    expire(&h, first);
+    assert!(land::queue::history(&bus, &fx.s).await.unwrap().is_empty());
     for _ in 0..2 {
         check(&bus, &current(), start() + TimeDelta::minutes(21))
             .await
             .unwrap();
         assert!(snapshot(&bus).await.open.is_empty());
+        assert!(land::queue::history(&bus, &fx.s).await.unwrap().is_empty());
     }
     assert!(
         bus.owner_event_last(&status_subject())
@@ -180,6 +218,46 @@ async fn withdrawal_of_an_expired_original_still_clears_its_duplicate() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn unread_retention_gap_starts_a_new_identity_warm_or_cold() {
+    for restart in [false, true] {
+        let Some(h) = hub() else { return };
+        let bus = bus(&h).await;
+        let fx = current();
+        let mut history = History::default();
+        let now = start() + TimeDelta::minutes(21);
+        bus.send(&ask("alpha")).await.unwrap();
+        check_with(&bus, &fx, now, &mut history).await.unwrap();
+        assert!(snapshot(&bus).await.open[0].alerted);
+        let lost = bus
+            .send(&control("alpha", "Land update: alpha#7 withdrawn"))
+            .await
+            .unwrap()
+            .seq;
+        let new = bus
+            .send_with_id(&ask("alpha"), "reissued")
+            .await
+            .unwrap()
+            .seq;
+        expire(&h, lost);
+        if restart {
+            history = History::default();
+        }
+        assert_eq!(land::queue::history(&bus, &fx.s).await.unwrap()[0].seq, new);
+        check_with(&bus, &fx, now, &mut history).await.unwrap();
+        let saved = snapshot(&bus).await;
+        assert_eq!(saved.open[0].seq, new);
+        assert!(saved.open[0].alerted);
+        assert_eq!(
+            hgl_ai_owner::statuses(&bus, DateTime::UNIX_EPOCH, 10)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 }
 
 #[tokio::test]
@@ -229,6 +307,21 @@ async fn progress_and_withdrawals_during_exact_reads_prevent_publication() {
 }
 
 #[tokio::test]
+async fn snapshot_repair_never_reaches_across_a_deletion() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    bus.send(&ask("alpha")).await.unwrap();
+    check(&bus, &current(), start()).await.unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    let kv = js.get_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
+    kv.delete(operator::KEY).await.unwrap();
+    let rev = kv.put(operator::KEY, vec![0xff].into()).await.unwrap();
+    let (prior, repair) = OperatorInbox::load(&bus).await.unwrap();
+    assert!(prior.is_none());
+    assert_eq!(repair, rev);
+}
+
+#[tokio::test]
 async fn invalid_bytes_are_replaced_and_one_bad_pr_does_not_block_another_repo() {
     let Some(h) = hub() else { return };
     let bus = bus(&h).await;
@@ -264,31 +357,31 @@ async fn invalid_bytes_are_replaced_and_one_bad_pr_does_not_block_another_repo()
 async fn once_keeps_the_land_read_error_when_delivery_also_fails() {
     let Some(h) = hub() else { return };
     let bus = bus(&h).await;
-    let mut s = settings();
-    s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+    let fx = Fixture::new(&["alpha"]);
+    let s = &fx.s;
+    fx.api.set(|r| {
+        for n in [11, 12] {
+            let head = if n == 11 { "1" } else { "2" }.repeat(40);
+            r.pull(n, &head);
+            r.issue(n).comments.push(json!({"user":{"login":"octo"}, "id":n,
+                "created_at":"2026-01-01T00:00:00Z", "body":format!("[codex] Ready: alpha#{n} at {head}")}));
+            r.statuses.insert(head, vec![json!({"id":n,"context":"build","status":"failure"})]);
+        }
+    });
+    // No conflict fetch. The omitted ask requires an exact read.
+    fx.api.on(
+        Method::Get,
+        "branches/main",
+        1,
+        Hook::Fail(Reply::new(404, "{}")),
+    );
+    fx.api
+        .on(Method::Get, "pulls/7", 1, Hook::Fail(Reply::new(502, "{}")));
     bus.state_put(state::KEY_PRS, &fixture("coord-prev.prs"))
         .await
         .unwrap();
     bus.send(&ask("alpha")).await.unwrap();
-    // Preserve the operator stream reads but reject controller alert delivery.
-    let info = js_api(&h.url, "$JS.API.STREAM.INFO.HGL_NOTES", "");
-    let mut config = serde_json::from_str::<serde_json::Value>(&info).unwrap()["config"].clone();
-    config["subjects"] = json!([
-        Seat::new("operator").unwrap().subject(),
-        Seat::broadcast().subject()
-    ]);
-    let reply = js_api(
-        &h.url,
-        "$JS.API.STREAM.UPDATE.HGL_NOTES",
-        &config.to_string(),
-    );
-    assert!(!reply.contains("\"error\""), "{reply}");
-
-    let reset = "2100-01-01T00:00:00Z";
-    let mut prs: serde_json::Value = serde_json::from_str(&fixture("coord-batch.json")).unwrap();
-    prs["data"]["rateLimit"]["remaining"] = json!(1);
-    prs["data"]["rateLimit"]["resetAt"] = json!(reset);
-    let gh = super::alerts::batch(&prs.to_string()).fail("alpha/pulls/7", "gh: HTTP 502");
+    refuse_delivery(&h);
     let opts = CoordOpts {
         once: true,
         dry_run: false,
@@ -320,10 +413,17 @@ async fn once_keeps_the_land_read_error_when_delivery_also_fails() {
         .finish();
     tracing::subscriber::set_global_default(subscriber).unwrap();
     tracing::callsite::rebuild_interest_cache();
-    let result = coord::run_with_hook(&gh, &s, Some(&bus), &opts, &mut Vec::new(), &(), || async {
-        panic!("a failed publish must stop the one-shot round before the train")
-    })
-    .await;
+    let result = fx
+        .run(Box::pin(coord::run_with_hook(
+            &fx.gh,
+            s,
+            Some(&bus),
+            &opts,
+            &mut Vec::new(),
+            &(),
+            || async { panic!("a failed publish must stop the one-shot round before the train") },
+        )))
+        .await;
     assert_eq!(
         result.unwrap_err().to_string(),
         "reading alpha#7 for the open Land asks"
@@ -336,7 +436,7 @@ async fn once_keeps_the_land_read_error_when_delivery_also_fails() {
         "{warnings}"
     );
     let table = Table::parse(&bus.state_get(state::KEY_PRS).await.unwrap().unwrap().value);
-    assert_eq!(table.rows.len(), 6);
+    assert_eq!(table.rows.len(), 2);
     let queued = bus.state_get(coord::KEY_UNSENT).await.unwrap().unwrap();
     let queued: Vec<Note> = serde_json::from_str(&queued.value).unwrap();
     assert_eq!(
@@ -347,8 +447,21 @@ async fn once_keeps_the_land_read_error_when_delivery_also_fails() {
             .collect::<Vec<_>>(),
         [11, 12]
     );
-    assert_eq!(
-        bus.state_get(state::KEY_HOLD).await.unwrap().unwrap().value,
-        reset
+    assert!(bus.state_get(state::KEY_HOLD).await.unwrap().is_none());
+}
+
+pub(super) fn refuse_delivery(h: &Hub) {
+    // Preserve the operator stream reads but reject controller alert delivery.
+    let info = js_api(&h.url, "$JS.API.STREAM.INFO.HGL_NOTES", "");
+    let mut config = serde_json::from_str::<serde_json::Value>(&info).unwrap()["config"].clone();
+    config["subjects"] = json!([
+        Seat::new("operator").unwrap().subject(),
+        Seat::broadcast().subject()
+    ]);
+    let reply = js_api(
+        &h.url,
+        "$JS.API.STREAM.UPDATE.HGL_NOTES",
+        &config.to_string(),
     );
+    assert!(!reply.contains("\"error\""), "{reply}");
 }

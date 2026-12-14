@@ -2,11 +2,11 @@
 //! Use the coordinator's open PR snapshot and the same note fold as `land pending`.
 use std::collections::BTreeSet;
 
+pub use crate::land::queue::{OpenAsk, OperatorInbox};
 use chrono::{DateTime, TimeDelta, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_owner::event::{EVENT_VERSION, LandAskId, OperatorAlert, Status, status_subject};
 use hgl_ai_proto::{Seat, parse_stamp, utc_stamp};
-use serde::{Deserialize, Serialize};
 
 use crate::forge::Forge;
 use crate::land::queue::{self, LandAsk};
@@ -15,34 +15,6 @@ use crate::{Error, Result, Settings, short};
 
 pub const KEY: &str = hgl_ai_proto::KEY_COORD_OPERATOR;
 const SILENT_AFTER: TimeDelta = TimeDelta::minutes(20);
-
-/// Check freshness and the current notes stream, inbox and PR before acting
-/// on this observation.
-#[derive(Serialize, Deserialize)]
-pub struct OperatorInbox {
-    pub stream: String,
-    pub checked_at: DateTime<Utc>,
-    pub ack_floor: u64,
-    pub last_ack_at: Option<DateTime<Utc>>,
-    pub open: Vec<OpenAsk>,
-    /// Asks an exact PR read found closed or at another head. A later scan
-    /// that omits their PR does not revive them.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub resolved: BTreeSet<u64>,
-    #[serde(default, skip_serializing_if = "queue::Origins::is_empty")]
-    origins: queue::Origins,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct OpenAsk {
-    pub seq: u64,
-    pub repo: String,
-    pub pr: u64,
-    pub head: String,
-    pub asked_at: DateTime<Utc>,
-    pub acknowledged: bool,
-    pub alerted: bool,
-}
 
 /// What the scan says about an ask's PR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,11 +35,7 @@ impl OperatorInbox {
         seen: impl Fn(&LandAsk) -> Seen,
         previous: Option<&Self>,
     ) -> Self {
-        let queue::Refreshed {
-            stream,
-            origins,
-            asks,
-        } = notes;
+        let queue::Refreshed { stream, asks } = notes;
         let previous = previous.filter(|p| p.stream == stream);
         let last_ack_at = last_ack_at.or_else(|| {
             previous
@@ -112,7 +80,8 @@ impl OperatorInbox {
             last_ack_at,
             open,
             resolved,
-            origins,
+            through: 0,
+            unlisted: Default::default(),
         }
     }
 
@@ -142,30 +111,6 @@ impl OperatorInbox {
         }
     }
 
-    /// An open ask may have acquired a duplicate during downtime. A closed
-    /// one matters only while a known duplicate is still retained.
-    fn replay_origins(&self, stream: &str, first: u64) -> queue::Origins {
-        if self.stream != stream {
-            return queue::Origins::new();
-        }
-        let mut origins: queue::Origins = self
-            .origins
-            .range(..first)
-            .filter(|(_, o)| o.last >= first)
-            .map(|(&seq, o)| (seq, o.clone()))
-            .collect();
-        for a in self.open.iter().filter(|a| a.seq < first) {
-            origins.entry(a.seq).or_insert_with(|| queue::Origin {
-                repo: a.repo.clone(),
-                pr: a.pr,
-                head: a.head.clone(),
-                asked_at: utc_stamp(a.asked_at),
-                last: a.seq,
-            });
-        }
-        origins
-    }
-
     fn report(&self, sender: &Seat, ask: &OpenAsk) -> OperatorAlert {
         OperatorAlert {
             status: Status {
@@ -193,7 +138,8 @@ impl OperatorInbox {
         }
     }
 
-    async fn save(&self, bus: &Bus, revision: u64) -> Result<u64> {
+    async fn save(&mut self, bus: &Bus, revision: u64, history: &queue::History) -> Result<u64> {
+        history.checkpoint(self);
         let value = serde_json::to_string(self).expect("operator snapshot encodes");
         Ok(bus.state_replace(KEY, &value, revision).await?)
     }
@@ -206,16 +152,11 @@ impl OperatorInbox {
         settings: &Settings,
         history: &mut queue::History,
     ) -> Result<Option<Vec<LandAsk>>> {
-        let notes = history
-            .refresh(bus, settings, |stream, first| {
-                self.replay_origins(stream, first)
-            })
-            .await?;
+        let notes = history.refresh(bus, settings, Some(self)).await?;
         if notes.stream != self.stream {
             return Ok(None);
         }
         let live: BTreeSet<_> = notes.asks.iter().map(|a| a.seq).collect();
-        self.origins = notes.origins;
         self.open.retain(|a| live.contains(&a.seq));
         self.resolved.retain(|seq| live.contains(seq));
         let (floor, at) = bus.inbox_ack(&Seat::new("operator")?).await?;
@@ -302,7 +243,7 @@ impl OperatorInbox {
                 .seq;
             self.mark_alerted(seq);
         }
-        self.save(bus, revision)
+        self.save(bus, revision, history)
             .await
             .map_err(|e| super::first_error(failed.take(), e))?;
         failed.map_or(Ok(()), Err)
@@ -320,22 +261,8 @@ pub(crate) async fn check<F: Forge>(
     now: impl FnOnce() -> DateTime<Utc>,
     forge_for: impl FnMut(&str) -> std::result::Result<F, Box<Error>>,
 ) -> Result<()> {
-    let (entry, revision) = bus.state_last_bytes(KEY).await?;
-    // An unreadable snapshot must not stop every later scan. Replay of the
-    // status subject recovers alerts already raised.
-    let previous = entry.and_then(|e| {
-        serde_json::from_slice::<OperatorInbox>(&e)
-            .inspect_err(|e| tracing::warn!("ignoring an invalid {KEY} snapshot: {e}"))
-            .ok()
-    });
-    let notes = history
-        .refresh(bus, settings, |stream, first| {
-            previous
-                .as_ref()
-                .map(|p| p.replay_origins(stream, first))
-                .unwrap_or_default()
-        })
-        .await?;
+    let (previous, revision) = OperatorInbox::load(bus).await?;
+    let notes = history.refresh(bus, settings, previous.as_ref()).await?;
     let ack = bus.inbox_ack(&Seat::new("operator")?).await?;
     let prior: BTreeSet<u64> = previous
         .iter()
@@ -362,7 +289,7 @@ pub(crate) async fn check<F: Forge>(
         },
         previous.as_ref(),
     );
-    let revision = snapshot.save(bus, revision).await?;
+    let revision = snapshot.save(bus, revision, history).await?;
     if prs.is_none() {
         return Ok(());
     }
@@ -425,7 +352,6 @@ mod tests {
         OperatorInbox::observe(
             queue::Refreshed {
                 stream: "stream1".into(),
-                origins: queue::Origins::new(),
                 asks,
             },
             start + TimeDelta::seconds(seconds),

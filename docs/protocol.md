@@ -271,6 +271,9 @@ original ask by notes stream creation ID, sequence, repo, PR and head, so
 replay recovers a published alert, also for a retained same-head duplicate
 after retention removed the original. A withdrawal, landing or intervening
 head ends that identity even if a later ask returns to the same head.
+All Land readers use the same coordinator checkpoint. A retained duplicate
+keeps the original sequence only across a continuous note history. If an
+unread note expired, the retained suffix starts a fresh fold.
 
 An architect's note whose first line is `Signoff: REPO#PR` is a sign-off at a full head: the
 note's head field, or else the first full head after the reference on that line (both given
@@ -984,7 +987,7 @@ standing Ready while it is retained.
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
-| `coord.operator` | coordinator service | JSON `{stream, checked_at, ack_floor, last_ack_at, open}`. UTC timestamps. The broker may omit the last ack time. Each open ask has `seq, repo, pr, head, asked_at, acknowledged, alerted`. Optional `resolved` lists asks an exact PR read found closed or moved. Optional `origins` keeps original ask identities by sequence until their last duplicate expires, including withdrawn asks. The coordinator replaces invalid snapshots by revision. Recheck the live inbox and PR before acting on this snapshot. |
+| `coord.operator` | coordinator service | JSON `{stream, checked_at, ack_floor, last_ack_at, open}`. UTC timestamps. The broker may omit the last ack time. Each open ask has `seq, repo, pr, head, asked_at, acknowledged, alerted`. Optional `resolved` lists asks an exact PR read found closed or moved. `through` is the last note folded. Optional `unlisted` keeps live ask identities absent from `open`. Readers recover from an invalid snapshot using the last valid revision since deletion. The coordinator replaces the invalid revision by CAS. Recheck the live inbox and PR before acting on this snapshot. |
 | `coord.fleet-health` | coordinator service | JSON `{"next": N, "active": {incident key: {note_id, since, notified}}, "nightly_through": T}`. Each fault has one controller note. T is the last retired nightly slot in Unix seconds. A fault absent from a tick is removed, so its return is a new fault (hgl-ai#1423). |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and forge read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |

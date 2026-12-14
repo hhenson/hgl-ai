@@ -222,7 +222,7 @@ async fn controller_inbox_report_recovers_on_each_side_of_the_status_write() {
     assert!(reports[3].body.starts_with("Controller inbox overdue"));
 }
 
-pub(super) fn batch(prs: &str) -> FakeGh {
+fn batch(prs: &str) -> FakeGh {
     FakeGh::default()
         .on("auth status", "")
         .on("query Backlog", &fixture("backlog-batch.json"))

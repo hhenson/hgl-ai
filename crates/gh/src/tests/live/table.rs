@@ -254,18 +254,73 @@ async fn a_round_writes_the_table_alerts_and_hold() {
         b.state_get(state::KEY_BACKLOG).await.unwrap().is_some(),
         "from the first run"
     );
-    let gh = FakeGh::default()
-        .on("auth status", "")
-        .on("query Backlog", &fixture("backlog-batch.json"))
-        .on("query Intake", &empty_intake(3).to_string())
-        .on("graphql", &low);
+    let before_held = gh.calls().len();
     coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
         .await
         .unwrap();
     assert!(
-        !gh.calls().iter().any(|c| c.contains("graphql")),
+        !gh.calls()[before_held..]
+            .iter()
+            .any(|c| c.contains("graphql")),
         "no round under a hold"
     );
+}
+
+/// GitHub alone meters the batch and uses a separate conflict listing
+/// when the GraphQL page is incomplete.
+#[tokio::test]
+async fn github_rate_limit_sets_hold_even_when_controller_delivery_fails() {
+    use serde_json::json;
+    for conflict_limit in [true, false] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let mut s = settings();
+        s.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
+        b.state_put(state::KEY_PRS, &fixture("coord-prev.prs"))
+            .await
+            .unwrap();
+        super::operator::refuse_delivery(&h);
+        let reset = "2100-01-01T00:00:00Z";
+        let mut prs = crate::testutil::json("coord-batch.json");
+        prs["data"]["rateLimit"]["resetAt"] = json!(reset);
+        if conflict_limit {
+            prs["data"]["r0"]["main"] = json!({"target":{"oid":HEAD}});
+            prs["data"]["r0"]["pullRequests"]["pageInfo"] =
+                json!({"hasNextPage":true,"endCursor":"more"});
+        } else {
+            prs["data"]["rateLimit"]["remaining"] = json!(1);
+        }
+        let gh = FakeGh::default()
+            .on("auth status", "")
+            .on("graphql", &prs.to_string())
+            .fail(
+                "pulls?state=open&per_page=100",
+                "gh: API rate limit exceeded (HTTP 403)",
+            )
+            .on(
+                "rate_limit",
+                r#"{"resources":{"graphql":{"reset":4102444800}}}"#,
+            );
+        let o = CoordOpts {
+            once: true,
+            dry_run: false,
+            interval: coord::MIN_INTERVAL,
+        };
+        let e = coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
+            .await
+            .unwrap_err();
+        if conflict_limit {
+            assert!(matches!(e, Error::RateLimited(_)), "{e}");
+        } else {
+            assert!(matches!(e, Error::Bus(_)), "{e}");
+        }
+        assert_eq!(
+            b.state_get(state::KEY_HOLD).await.unwrap().unwrap().value,
+            reset
+        );
+        assert!(b.state_get(coord::KEY_UNSENT).await.unwrap().is_some());
+        assert!(!gh.calls().iter().any(|c| c.contains("query Backlog")));
+    }
 }
 
 /// A backlog round writes `backlog` and one `HGL_METRICS` sample per repository for the day;
