@@ -112,13 +112,21 @@ impl Flow {
     }
 
     async fn run(&self, fx: &Fixture, judge: &impl Judgement) -> crate::Result<()> {
+        self.run_at(fx, judge, chrono::Utc::now()).await
+    }
+    async fn run_at(
+        &self,
+        fx: &Fixture,
+        judge: &impl Judgement,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> crate::Result<()> {
         fx.run(Box::pin(crate::routing::round_with(
             &fx.gh,
             &fx.s,
             &self.bus,
             &self.infos,
             judge,
-            chrono::Utc::now(),
+            at,
         )))
         .await
     }
@@ -378,8 +386,10 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
         note.repo = Some("alpha".into());
         note.issue = 980;
         note.head = Some(HEAD.into());
+        note.created_at = "20261213T120000Z".into();
+        let after_grace = hgl_ai_proto::parse_stamp("20261213T120100Z").unwrap();
         let seq = f.bus.send(&note).await.unwrap().seq;
-        f.run(&f.fixture(), &Pending).await.unwrap();
+        f.run_at(&f.fixture(), &Pending, after_grace).await.unwrap();
         assert!(f.outputs(seq).await.is_empty());
 
         let mut review = Note::new(
@@ -415,7 +425,7 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
                 .insert(HEAD.into(), vec![previous.clone(), main.clone()]);
             r.change_file(7, "src/changed.rs", "", "after");
         });
-        f.run(&fx, &())
+        f.run_at(&fx, &(), after_grace)
             .await
             .unwrap_or_else(|error| panic!("{error:?}: {:?}", fx.api.calls()));
         let outputs = f.outputs(seq).await;
@@ -464,7 +474,7 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
             observation["expected"]["kind"],
             json!(if trusted_mirror { "review" } else { "ready" })
         );
-        f.run(&fx, &()).await.unwrap();
+        f.run_at(&fx, &(), after_grace).await.unwrap();
         assert_eq!(f.outputs(seq).await, outputs);
     }
 }
@@ -1231,12 +1241,20 @@ async fn only_foreign_ready_fails_pc1_without_echoing_its_text() {
     let Some(mut f) = Flow::new(&[("PC-1", "mechanical", "active")]).await else {
         return;
     };
-    let seq = f.ready("unit tests").await;
+    let mut note = f.ready_note(HEAD, "unit tests");
+    note.created_at = "20261213T120000Z".into();
+    let seq = f.bus.send(&note).await.unwrap().seq;
     f.comments[0]["user"]["login"] = json!("outsider");
     let secret = format!("ghp_{}", "K".repeat(30));
     f.comments[0]["body"] = json!(format!("[codex] Ready: alpha#7 at {HEAD}\n{secret}"));
     let fx = f.fixture();
-    f.run(&fx, &()).await.unwrap();
+    f.run_at(
+        &fx,
+        &(),
+        hgl_ai_proto::parse_stamp("20261213T120100Z").unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(post(&fx).contains("PC-1"));
     assert!(!post(&fx).contains(&secret));
     let sent = f.outputs(seq).await;
@@ -1372,10 +1390,18 @@ async fn later_ready_without_a_trusted_mirror_gets_pc1() {
         return;
     };
     for body in ["first Ready", "second Ready"] {
-        let seq = f.ready(body).await;
+        let mut note = f.ready_note(HEAD, body);
+        note.created_at = "20261213T120000Z".into();
+        let seq = f.bus.send(&note).await.unwrap().seq;
         f.comments.pop();
         let fx = f.fixture();
-        f.run(&fx, &()).await.unwrap();
+        f.run_at(
+            &fx,
+            &(),
+            hgl_ai_proto::parse_stamp("20261213T120100Z").unwrap(),
+        )
+        .await
+        .unwrap();
         let body = post(&fx);
         assert!(body.contains("PC-1") && body.contains("full 40-character SHA"));
         f.comment("fleet", &body);
@@ -1705,6 +1731,57 @@ async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
 }
 
 #[tokio::test]
+async fn watchdog_uses_the_standing_comment_once_per_head_even_on_hand_routes() {
+    for manual in [false, true] {
+        let Some(mut f) = Flow::new(&[]).await else {
+            return;
+        };
+        f.settings.review_pools.clear();
+        if manual {
+            f.settings.coord_seat = f.settings.controller.clone();
+        }
+        let mut note = f.ready_note(HEAD, "private text");
+        note.recipient = f.settings.controller.clone();
+        note.created_at = "20261213T120000Z".into();
+        let seq = f.bus.send(&note).await.unwrap().seq;
+        f.comments.clear();
+        let fx = f.fixture();
+        let at = |stamp| hgl_ai_proto::parse_stamp(stamp).unwrap();
+        // A typed note alone cannot start the watchdog.
+        f.run_at(&fx, &(), at("20261213T122000Z")).await.unwrap();
+        assert!(f.outputs(seq + 1).await.is_empty());
+        f.infos[0].note = Some(crate::bot::NoteState::Ready);
+        f.infos[0].ready_at = Some("2026-12-13T12:20:00Z".into());
+        f.run_at(&fx, &(), at("20261213T122500Z")).await.unwrap();
+        assert!(f.outputs(seq + 1).await.is_empty());
+        f.run_at(&fx, &(), at("20261213T123500Z")).await.unwrap();
+        let alerts = f.outputs(seq + 1).await;
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].issue, 7);
+        assert_eq!(alerts[0].head.as_deref(), Some(HEAD));
+        let reason = if manual {
+            "manual review by controller"
+        } else {
+            "no review pool"
+        };
+        assert!(alerts[0].body.contains(reason));
+        assert!(!alerts[0].body.contains("private text"));
+        // A replacement comment at the same head must find the retained alert.
+        f.infos[0].ready_at = Some("2026-12-13T12:36:00Z".into());
+        f.run_at(&fx, &(), at("20261213T130000Z")).await.unwrap();
+        assert_eq!(f.outputs(seq + 1).await, alerts);
+        assert_eq!(
+            fx.api
+                .calls()
+                .iter()
+                .filter(|c| c.path.ends_with("/pulls/7"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn watchdog_reports_a_parked_ready_without_a_bot_deadline() {
     let Some(mut f) = Flow::new(&[]).await else {
         return;
@@ -1719,6 +1796,7 @@ async fn watchdog_reports_a_parked_ready_without_a_bot_deadline() {
     let outputs = f.outputs(seq).await;
     assert_eq!(outputs.len(), 1);
     assert!(outputs[0].body.contains("without a review request"));
+    assert!(outputs[0].body.contains("pre-check pending"));
 }
 
 #[tokio::test]

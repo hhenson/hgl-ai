@@ -100,7 +100,7 @@ async fn budget_hold(b: &Bus, s: &Settings, until: &str, reason: String) -> Resu
 }
 
 /// Write what a round's allowance means for `hold`.
-async fn write_hold(
+pub(crate) async fn write_hold(
     b: &Bus,
     s: &Settings,
     change: &HoldChange,
@@ -242,7 +242,7 @@ async fn retry_alerts(bus: Option<&Bus>, s: &Settings) -> Result<()> {
 }
 
 /// A refused round: `hold` until the reset time (written, or printed in a dry run).
-async fn on_rate_limit<G: Gh>(
+pub(crate) async fn on_rate_limit<G: Gh>(
     gh: &G,
     s: &Settings,
     bus: Option<&Bus>,
@@ -282,7 +282,7 @@ pub async fn hold_shadow_on_rate_limit(gh: &impl Gh, s: &Settings, bus: &Bus) {
 }
 
 /// Preserve the previous complete table when a multi-page discovery stops at the reserve.
-async fn hold_incomplete(
+pub(crate) async fn hold_incomplete(
     bus: Option<&Bus>,
     s: &Settings,
     rate: &RateLimit,
@@ -515,6 +515,12 @@ where
             tokio::time::sleep(until.min(o.interval).max(Duration::from_secs(30))).await;
             continue;
         }
+        // A missing notes stream must not stop table publication or durable
+        // alert staging. Surface the read failure at the routing stage.
+        let through = match bus {
+            Some(b) => b.notes_tail().await.map(|(_, seq)| seq),
+            None => Ok(0),
+        };
         let read = async {
             let round =
                 meter::stage("batch", forge::for_fleet(gh, s)?.open_pull_requests()).await?;
@@ -633,10 +639,16 @@ where
                 {
                     match meter::stage(
                         "routing",
-                        Box::pin(routing::round_with(gh, s, b, &infos, judgement, Utc::now()))
-                            .instrument(
-                                tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
-                            ),
+                        Box::pin(async {
+                            let router = routing::Coordinator::new(gh, s, b, judgement);
+                            router
+                                .route_through(&infos, Utc::now(), through?)
+                                .await
+                                .map(|_| ())
+                        })
+                        .instrument(
+                            tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
+                        ),
                     )
                     .await
                     {

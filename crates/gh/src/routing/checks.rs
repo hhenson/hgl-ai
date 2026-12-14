@@ -455,6 +455,7 @@ impl FindingState {
 }
 
 struct Job<'a, G> {
+    now: chrono::DateTime<chrono::Utc>,
     gh: &'a G,
     s: &'a Settings,
     bus: &'a Bus,
@@ -537,11 +538,13 @@ impl<G: Gh> Job<'_, G> {
         &self,
         infos: &[PrInfo],
         evaluator: &impl Judgement,
+        retry: &mut bool,
         digest: &mut Option<String>,
         merge_wait: &mut BTreeMap<u64, (String, u64)>,
         merge_carried: &mut BTreeSet<u64>,
     ) -> Result<bool> {
         let Self {
+            now,
             gh,
             s,
             bus,
@@ -631,6 +634,15 @@ impl<G: Gh> Job<'_, G> {
         let (id, ready) = comments.snapshot(s, head, seq);
         if id == 0 && comments.withdrawn(s, seq, &item.note.created_at) {
             return Ok(true);
+        }
+        // The author gets the comment header only after publishing the note.
+        // Either reader may win the routing lease before the mirror arrives.
+        if id == 0
+            && hgl_ai_proto::parse_stamp(&item.note.created_at)
+                .is_some_and(|sent| now < sent + chrono::Duration::seconds(30))
+        {
+            *retry = true;
+            return Ok(false);
         }
         if let Some((_, c)) = comments.ready(&s.note_authors, head, seq) {
             let signers = bot::ready_signers(std::slice::from_ref(c));
@@ -1208,17 +1220,22 @@ impl<G: Gh> Job<'_, G> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn drain(
-    gh: &impl Gh,
-    s: &Settings,
-    bus: &Bus,
-    infos: &[PrInfo],
-    lease: &LandLock,
+    route: &Route<'_, impl Gh>,
     judgement: &impl Judgement,
     c: &mut Checkpoint,
     revision: &mut u64,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut retry = false;
+    let Route {
+        gh,
+        settings: s,
+        bus,
+        infos,
+        lease,
+        now,
+        ..
+    } = *route;
     let mut error = None;
     let mut failed_prs = BTreeSet::new();
     for (seq, pr) in c.waiting.clone() {
@@ -1232,6 +1249,7 @@ pub(super) async fn drain(
                 continue;
             }
             let job = Job {
+                now,
                 gh,
                 s,
                 bus,
@@ -1246,6 +1264,7 @@ pub(super) async fn drain(
                 .advance(
                     infos,
                     judgement,
+                    &mut retry,
                     &mut line,
                     &mut c.merge_wait,
                     &mut c.merge_carried,
@@ -1273,7 +1292,7 @@ pub(super) async fn drain(
         }
     }
     c.flush(bus, s, lease, revision, false).await?;
-    error.map_or(Ok(()), Err)
+    error.map_or(Ok(retry), Err)
 }
 
 #[cfg(test)]

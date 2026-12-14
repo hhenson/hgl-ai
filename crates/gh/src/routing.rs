@@ -13,6 +13,7 @@ pub mod cap;
 mod checks;
 pub(crate) mod class;
 pub(crate) mod events;
+pub(crate) mod ready;
 mod sets;
 pub(crate) mod stamp;
 mod watchdog;
@@ -175,6 +176,9 @@ struct PullHistory {
     originals: BTreeMap<u64, u64>,
     sendbacks: BTreeSet<String>,
     earlier: BTreeMap<Seat, EarlierReview>,
+    /// Reviewer who reported findings at the last requested head, even if
+    /// a clean second opinion arrived later.
+    findings_reviewer: Option<Seat>,
     reviewed_heads: BTreeSet<String>,
     /// Unanswered requests at the latest prior head, until a review at the current head.
     older_pending: BTreeSet<Seat>,
@@ -207,12 +211,17 @@ impl PullHistory {
             .filter(|sha| *sha != head && !self.merge_reviews.contains(*sha))
             .count()
             + 1;
-        let prior = self.outstanding.as_ref().map(|(seat, _)| seat).or_else(|| {
-            self.earlier
-                .iter()
-                .max_by_key(|(_, review)| review.seq)
-                .map(|(seat, _)| seat)
-        });
+        let prior = self
+            .outstanding
+            .as_ref()
+            .map(|(seat, _)| seat)
+            .or(self.findings_reviewer.as_ref())
+            .or_else(|| {
+                self.earlier
+                    .iter()
+                    .max_by_key(|(_, review)| review.seq)
+                    .map(|(seat, _)| seat)
+            });
         ReadyHandoff {
             pr,
             reason,
@@ -387,6 +396,13 @@ impl History {
                 (&review.0 != head && request < seq).then_some((request, seq, review, verdict))
             });
             // Another reviewer's findings at this head prevent a focused review.
+            past.findings_reviewer = answered
+                .clone()
+                .filter(|(_, _, (sha, _), verdict)| {
+                    previous.as_ref() == Some(sha) && **verdict == Verdict::Findings
+                })
+                .max_by_key(|(_, seq, _, _)| *seq)
+                .map(|(_, _, (_, seat), _)| seat.clone());
             past.prior_clean = answered
                 .clone()
                 .max_by_key(|(request, seq, _, _)| (*request, *seq))
@@ -622,6 +638,7 @@ enum ReadyReason {
     ReviewedTwice,
     AtCapacity,
     PriorReviewerFull,
+    PriorReviewerAsleep,
     NoReviewer,
     NoAutomaticRoute,
     PrecheckSnapshotChanged,
@@ -629,11 +646,12 @@ enum ReadyReason {
 }
 
 impl ReadyReason {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::RiskHigh,
         Self::ReviewedTwice,
         Self::AtCapacity,
         Self::PriorReviewerFull,
+        Self::PriorReviewerAsleep,
         Self::NoReviewer,
         Self::NoAutomaticRoute,
         Self::PrecheckSnapshotChanged,
@@ -646,6 +664,7 @@ impl ReadyReason {
             Self::ReviewedTwice => "repeat review escalation",
             Self::AtCapacity => "reviewer pool full",
             Self::PriorReviewerFull => "prior reviewer full",
+            Self::PriorReviewerAsleep => "earlier reviewer asleep",
             Self::NoReviewer => "no eligible reviewer",
             Self::NoAutomaticRoute => "no automatic review route",
             Self::PrecheckSnapshotChanged => "pre-check snapshot changed",
@@ -700,7 +719,9 @@ impl Facts<'_> {
     fn escalation(pull: &Pull<'_>, past: &PullHistory) -> Option<ReadyHandoff> {
         let mut handoff = past.handoff(pull.number(), &pull.pr.row.head, ReadyReason::RiskHigh);
         if !pull.pr.risk_high {
-            if handoff.round? < 3 {
+            // A fix still belongs to the reviewer who reported the findings,
+            // even after round two. Repeated clean reviews keep their escalation.
+            if handoff.round? < 3 || past.prior_clean.is_none() {
                 return None;
             }
             handoff.reason = ReadyReason::ReviewedTwice;
@@ -1094,10 +1115,27 @@ impl Facts<'_> {
                 && self.capable(requirement, seat)
         };
         let load = |seat: &Seat| self.history.load(seat, &pull.pr.row.repo, pull.number());
+        let prior = past.handoff(
+            pull.number(),
+            &pull.pr.row.head,
+            ReadyReason::PriorReviewerAsleep,
+        );
+        if prior
+            .prior
+            .as_ref()
+            .is_some_and(|seat| pool.contains(seat) && HostRecord::sleeping_seat(&self.hosts, seat))
+        {
+            return self.handoff(prior);
+        }
         let preferred = retargets
             .as_ref()
             .map(|(seat, _)| seat)
             .filter(|seat| eligible(seat))
+            .or_else(|| {
+                past.findings_reviewer
+                    .as_ref()
+                    .filter(|seat| eligible(seat))
+            })
             .or_else(|| {
                 past.earlier
                     .iter()
@@ -1418,6 +1456,15 @@ struct Checkpoint {
 }
 
 impl Checkpoint {
+    async fn load(bus: &Bus) -> Result<(Self, u64)> {
+        let Some(e) = bus.state_get(CHECKPOINT).await? else {
+            return Ok((Self::default(), 0));
+        };
+        let c =
+            serde_json::from_str(&e.value).map_err(|e| invalid(format!("{CHECKPOINT}: {e}")))?;
+        Ok((c, e.revision))
+    }
+
     async fn save(&self, bus: &Bus, lease: &LandLock, revision: &mut u64) -> Result<()> {
         lease.confirm("routing").await?;
         *revision = bus
@@ -1549,6 +1596,7 @@ pub(crate) async fn round_at<G: Gh>(
     Box::pin(round_with(gh, settings, bus, infos, &(), now)).await
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
 pub(crate) async fn round_with<G: Gh>(
     gh: &G,
     settings: &Settings,
@@ -1557,58 +1605,182 @@ pub(crate) async fn round_with<G: Gh>(
     judgement: &impl Judgement,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-    // Without a separate coordinator seat (manual routing: the controller's own seat or a
-    // reserved address) the round only records authorship; it routes nothing.
-    let manual = settings.coord_seat == settings.controller || settings.coord_seat.is_reserved();
-    let lease = match LandLock::acquire_named(
-        bus,
-        LOCK,
-        &crate::lock::holder(settings, "review routing"),
-        std::time::Duration::ZERO,
-    )
-    .await
-    {
-        Ok(lease) => lease,
-        Err(Error::Locked(_)) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let result = async {
-        lease.confirm("recording PR authorship").await?;
-        let trees = bus.trees().await?;
-        crate::authors::record_round(bus, infos, &trees).await?;
-        record_controller_readys(bus, settings).await?;
-        if manual {
-            Ok(())
-        } else {
-            // Boxed: the routing pass is most of this future, and a debug build gives each
-            // inline await of it a separate stack slot in every caller's poll frame.
-            Box::pin(run(gh, settings, bus, infos, &lease, judgement, now)).await
-        }
-    }
-    .await;
-    if manual {
-        lease.release().await;
-        return result;
-    }
-    let result = if result.as_ref().is_err_and(stop_round) {
-        result
-    } else {
-        match Box::pin(watchdog::alert(gh, settings, bus, infos, &lease, now)).await {
-            Err(e) if stop_round(&e) => Err(e),
-            alerts => result.and(alerts),
-        }
-    };
-    lease.release().await;
-    result
+    Box::pin(Coordinator::new(gh, settings, bus, judgement).route_through(infos, now, u64::MAX))
+        .await
+        .map(|_| ())
 }
 
-async fn record_controller_readys(bus: &Bus, settings: &Settings) -> Result<()> {
+/// Both readers share the routing lease, checkpoint and reviewer history.
+pub struct Coordinator<'a, G, J> {
+    gh: &'a G,
+    settings: &'a Settings,
+    bus: &'a Bus,
+    judgement: &'a J,
+}
+
+impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
+    pub fn new(gh: &'a G, settings: &'a Settings, bus: &'a Bus, judgement: &'a J) -> Self {
+        Self {
+            gh,
+            settings,
+            bus,
+            judgement,
+        }
+    }
+    /// Watch both destinations without taking deliveries from either seat.
+    pub async fn watch_readys(&self, notes_read: &tokio::sync::Notify) {
+        let s = self.settings;
+        let bus = self.bus;
+        if s.coord_seat.is_reserved() {
+            std::future::pending::<()>().await;
+        }
+        let mut after = None;
+        let mut retry = false;
+        loop {
+            if let Err(e) = ready::next(s, bus, &mut after, retry).await {
+                tracing::warn!("waiting for Ready notes: {e}");
+                // Resume when the task index can read the notes stream again.
+                // Keep our position so a Ready published during recovery wakes us.
+                notes_read.notified().await;
+                continue;
+            }
+            let _unit = hgl_ai_bus::upgrade::work().unit().await;
+            retry = match Box::pin(self.route_ready()).await {
+                Ok(parked) => parked,
+                Err(e) => {
+                    tracing::warn!("routing at Ready: {e}");
+                    false
+                }
+            };
+        }
+    }
+
+    /// A Ready needs current heads, labels and cross-repository reviewer load. Only the
+    /// scheduled round publishes tables, applies tiers and drives the train.
+    pub(crate) async fn route_ready(&self) -> Result<bool> {
+        use crate::{coord, table};
+        use chrono::Utc;
+        let (gh, s, bus) = (self.gh, self.settings, self.bus);
+        let held = async || -> Result<bool> {
+            Ok(bus
+                .state_get(state::KEY_HOLD)
+                .await?
+                .is_some_and(|entry| table::hold_active(&entry.value, Utc::now())))
+        };
+        if held().await? {
+            return Ok(false);
+        }
+        let through = bus.notes_tail().await?.1;
+        let result = async {
+            let (infos, rate, missing) = coord::round(gh, s).await?;
+            let change = table::hold_after(&rate, s.hold_below, None, Utc::now());
+            if matches!(change, table::HoldChange::Set(_)) {
+                return coord::write_hold(bus, s, &change, &rate, None)
+                    .await
+                    .map(|_| false);
+            }
+            for repo in missing {
+                tracing::warn!("{}: no answer for this repository", s.full(&repo));
+            }
+            if held().await? {
+                return Ok(false);
+            }
+            Box::pin(self.route_through(&infos, Utc::now(), through)).await
+        }
+        .await;
+        match result {
+            Err(Error::GraphqlReserve(rate)) => {
+                coord::hold_incomplete(Some(bus), s, &rate, &mut std::io::sink()).await?;
+                Ok(false)
+            }
+            Err(Error::RateLimited(m)) => {
+                coord::on_rate_limit(gh, s, Some(bus), None, &m, Utc::now(), &mut std::io::sink())
+                    .await;
+                Ok(false)
+            }
+            other => other,
+        }
+    }
+
+    /// Never decide a note against a forge snapshot begun before that note arrived.
+    /// Return whether a parked Ready needs another look for its mirror.
+    pub(crate) async fn route_through(
+        &self,
+        infos: &[PrInfo],
+        now: chrono::DateTime<chrono::Utc>,
+        through: u64,
+    ) -> Result<bool> {
+        let Self {
+            gh,
+            settings,
+            bus,
+            judgement,
+        } = *self;
+        // Manual deployments still record authorship and check standing comments.
+        // A reserved seat cannot send alerts.
+        let manual =
+            settings.coord_seat == settings.controller || settings.coord_seat.is_reserved();
+        let lease = match LandLock::acquire_named(
+            bus,
+            LOCK,
+            &crate::lock::holder(settings, "review routing"),
+            std::time::Duration::ZERO,
+        )
+        .await
+        {
+            Ok(lease) => lease,
+            Err(Error::Locked(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let result = async {
+            lease.confirm("recording PR authorship").await?;
+            let trees = bus.trees().await?;
+            crate::authors::record_round(bus, infos, &trees).await?;
+            record_controller_readys(bus, settings, through).await?;
+            if manual {
+                Ok(false)
+            } else {
+                // Boxed: the routing pass is most of this future, and a debug build gives each
+                // inline await of it a separate stack slot in every caller's poll frame.
+                let route = Route {
+                    gh,
+                    settings,
+                    bus,
+                    lease: &lease,
+                    infos,
+                    now,
+                };
+                Box::pin(run(&route, judgement, through)).await
+            }
+        }
+        .await;
+        if settings.coord_seat.is_reserved() {
+            lease.release().await;
+            return result;
+        }
+        let result = if result.as_ref().is_err_and(stop_round) {
+            result
+        } else {
+            match Box::pin(watchdog::alert(gh, settings, bus, infos, &lease, now)).await {
+                Err(e) if stop_round(&e) => Err(e),
+                alerts => result.and_then(|retry| alerts.map(|_| retry)),
+            }
+        };
+        lease.release().await;
+        result
+    }
+}
+
+async fn record_controller_readys(bus: &Bus, settings: &Settings, through: u64) -> Result<()> {
     let mut from = 1;
-    loop {
+    while from <= through {
         let (notes, last) = bus
             .read_page(std::slice::from_ref(&settings.controller), from, 256)
             .await?;
         for item in notes {
+            if item.seq > through {
+                break;
+            }
             if item.note.kind == Kind::Ready {
                 crate::authors::record_ready(bus, &item.note).await?;
             }
@@ -1618,6 +1790,7 @@ async fn record_controller_readys(bus: &Bus, settings: &Settings) -> Result<()> 
             None => return Ok(()),
         }
     }
+    Ok(())
 }
 
 fn stop_round(error: &Error) -> bool {
@@ -1679,21 +1852,25 @@ async fn report_direct_ready(
 }
 
 async fn run<G: Gh>(
-    gh: &G,
-    settings: &Settings,
-    bus: &Bus,
-    infos: &[PrInfo],
-    lease: &LandLock,
+    route: &Route<'_, G>,
     judgement: &impl Judgement,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
-    let (mut c, mut revision) = if let Some(e) = bus.state_get(CHECKPOINT).await? {
-        let c = serde_json::from_str::<Checkpoint>(&e.value)
-            .map_err(|e| invalid(format!("{CHECKPOINT}: {e}")))?;
-        (c, e.revision)
-    } else {
-        (Checkpoint::default(), 0)
-    };
+    through: u64,
+) -> Result<bool> {
+    let Route {
+        gh,
+        settings,
+        bus,
+        lease,
+        infos,
+        ..
+    } = *route;
+    let (mut c, mut revision) = Checkpoint::load(bus).await?;
+    if c.after > through
+        || c.outbox.as_ref().is_some_and(|p| p.seq > through)
+        || c.legacy.as_ref().is_some_and(|(seq, _)| *seq > through)
+    {
+        return Ok(false);
+    }
     c.flush(bus, settings, lease, &mut revision, true).await?;
     let inbox = [settings.coord_seat.clone(), settings.controller.clone()];
     if let Some((seq, action)) = c.legacy.take() {
@@ -1747,17 +1924,7 @@ async fn run<G: Gh>(
                         c.waiting.insert(seq, pr);
                         c.finish(seq, None);
                         c.save(bus, lease, &mut revision).await?;
-                        return checks::drain(
-                            gh,
-                            settings,
-                            bus,
-                            infos,
-                            lease,
-                            judgement,
-                            &mut c,
-                            &mut revision,
-                        )
-                        .await;
+                        return checks::drain(route, judgement, &mut c, &mut revision).await;
                     }
                     if matches!(
                         pending.action,
@@ -1769,17 +1936,7 @@ async fn run<G: Gh>(
                             c.waiting.insert(seq, pr);
                             c.finish(seq, None);
                             c.save(bus, lease, &mut revision).await?;
-                            return checks::drain(
-                                gh,
-                                settings,
-                                bus,
-                                infos,
-                                lease,
-                                judgement,
-                                &mut c,
-                                &mut revision,
-                            )
-                            .await;
+                            return checks::drain(route, judgement, &mut c, &mut revision).await;
                         }
                         c.outbox = Some(Pending::new(item, action));
                         c.save(bus, lease, &mut revision).await?;
@@ -1824,12 +1981,16 @@ async fn run<G: Gh>(
             + c.merge_wait.len()
             + c.sets.values().map(|set| set.members.len()).sum::<usize>(),
     );
-    let (notes, last) = if room == 0 {
+    let (mut notes, mut last) = if room == 0 {
         (Vec::new(), None)
     } else {
         bus.read_page_with_ids(&inbox, c.after + 1, ROUND_NOTES.min(room))
             .await?
     };
+    if last.is_some_and(|seq| seq > through) {
+        notes.retain(|(item, _)| item.seq <= through);
+        last = Some(through);
+    }
     let mut facts = None;
     for (item, id) in notes {
         let n = &item.note;
@@ -1864,38 +2025,14 @@ async fn run<G: Gh>(
             }
             facts.plan(gh, n).await?
         };
-        let route = Route {
-            gh,
-            settings,
-            bus,
-            lease,
-            infos,
-            now,
-        };
         // Boxed: two inline copies of this future overflow a test thread's stack.
         Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
     }
     for parked in [ParkedKind::Draft, ParkedKind::MergeWait] {
-        let route = Route {
-            gh,
-            settings,
-            bus,
-            lease,
-            infos,
-            now,
-        };
         Box::pin(route.recheck_parked(parked, &mut c, &mut revision, &mut facts)).await?;
     }
     // Review sets whose window has ended or that are full, and a send a restart cut short.
     if c.sending.is_some() || !c.sets.is_empty() {
-        let route = Route {
-            gh,
-            settings,
-            bus,
-            lease,
-            infos,
-            now,
-        };
         Box::pin(route.send_sets(&mut c, &mut revision, &mut facts)).await?;
     }
     // Keep the digest ID tied to its routed input when the page ends with
@@ -1907,17 +2044,7 @@ async fn run<G: Gh>(
         c.after = last;
         c.save(bus, lease, &mut revision).await?;
     }
-    checks::drain(
-        gh,
-        settings,
-        bus,
-        infos,
-        lease,
-        judgement,
-        &mut c,
-        &mut revision,
-    )
-    .await
+    checks::drain(route, judgement, &mut c, &mut revision).await
 }
 
 struct Route<'r, G> {
@@ -3394,6 +3521,7 @@ async fn record_handoff(
         ReadyReason::ReviewedTwice => "ready-reviewed-twice",
         ReadyReason::AtCapacity => "ready-at-capacity",
         ReadyReason::PriorReviewerFull => "ready-prior-reviewer-full",
+        ReadyReason::PriorReviewerAsleep => "ready-prior-reviewer-asleep",
         ReadyReason::NoReviewer => "ready-no-reviewer",
         ReadyReason::NoAutomaticRoute => "ready-no-automatic-route",
         ReadyReason::PrecheckSnapshotChanged => "ready-precheck-snapshot-changed",
@@ -4417,10 +4545,16 @@ mod tests {
             .extend([(reviewer("r1"), 10), (reviewer("r2"), 11)]);
         past.receipts.extend([
             (reviewer("r1"), (20, Verdict::Findings)),
-            (reviewer("r2"), (15, Verdict::Clean)),
+            (reviewer("r2"), (25, Verdict::Clean)),
         ]);
         facts.history.keep_current(&facts.pulls);
         assert!(facts.history.pulls[&key].prior_clean.is_none());
+        let past = &facts.history.pulls[&key];
+        let pool = [reviewer("r2").1, reviewer("r1").1];
+        assert!(matches!(
+            facts.pick_reviewer(&facts.pulls[0], &pool, &[Family::Gpt], past, None),
+            Action::Review { to, .. } if to == pool[1]
+        ));
     }
 
     fn ready(issue: u64, head: &str) -> Note {
@@ -4636,6 +4770,15 @@ mod tests {
         );
         let r = Seat::new("r1").unwrap();
         assert!(f.eligible(&f.pulls[0], &r, &[Family::Gpt]));
+        let mut past = PullHistory::default();
+        past.earlier.insert(r.clone(), EarlierReview { seq: 1 });
+        past.reviewed_heads.extend(["c".repeat(40), "d".repeat(40)]);
+        assert!(Facts::escalation(&f.pulls[0], &past).is_none());
+        let pool = std::slice::from_ref(&r);
+        assert!(matches!(
+            f.pick_reviewer(&f.pulls[0], pool, &[Family::Gpt], &past, None),
+            Action::Review { to, first: None, .. } if to == r
+        ));
         for p in [
             hgl_ai_proto::Power::Sleeping {
                 since: 1,
@@ -4648,6 +4791,16 @@ mod tests {
         ] {
             f.hosts[0].power = p;
             assert!(!f.eligible(&f.pulls[0], &r, &[Family::Gpt]));
+            assert!(matches!(
+                f.pick_reviewer(&f.pulls[0], pool, &[Family::Gpt], &past, None),
+                Action::Forward {
+                    ready: Some(ReadyHandoff {
+                        reason: ReadyReason::PriorReviewerAsleep,
+                        ..
+                    }),
+                    ..
+                }
+            ));
         }
     }
 

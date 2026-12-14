@@ -1,4 +1,4 @@
-//! Check standing GitHub Readys for a retained review request, independently of the cursor.
+//! Check standing Ready comments for a retained review request, independently of the cursor.
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -6,44 +6,100 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
-const READY_ALERT_AFTER: Duration = Duration::from_secs(30 * 60);
+const READY_ALERT_AFTER: Duration = Duration::from_secs(15 * 60);
 
 struct Waiting<'a> {
     pr: &'a PrInfo,
     since: DateTime<Utc>,
     issue: u64,
     alert_id: String,
+    source: Option<u64>,
+    handoff: Option<ReadyHandoff>,
 }
 
 impl<'a> Waiting<'a> {
-    fn new(pr: &'a PrInfo, now: DateTime<Utc>, age: Duration, s: &Settings) -> Option<Self> {
+    fn new(pr: &'a PrInfo, now: DateTime<Utc>) -> Option<Self> {
         let row = &pr.row;
         if row.draft
             || pr.base != "main"
             || pr.note != Some(NoteState::Ready)
-            || !automatic(s, &row.repo)
             || hgl_ai_proto::build::check_repo(&row.repo).is_err()
             || hgl_ai_proto::check_head(&row.head).is_err()
         {
             return None;
         }
         let since = crate::table::parse_time(pr.ready_at.as_deref()?)?;
-        if (now - since).to_std().ok()? < age {
+        // Older comments outlive both requests and previous alerts.
+        let age = (now - since).to_std().ok()?;
+        if !(READY_ALERT_AFTER..hgl_ai_bus::NOTES_MAX_AGE).contains(&age) {
             return None;
         }
-        let key = format!("{}#{} {} {since}", row.repo, row.number, row.head);
+        let key = format!("{}#{} {}", row.repo, row.number, row.head);
         let alert_id = format!("coord-ready-stalled-{}", hex::encode(Sha256::digest(key)));
         Some(Self {
             pr,
             since,
             issue: row.number,
             alert_id,
+            source: None,
+            handoff: None,
         })
     }
 
-    fn resolved_by(&self, item: &Note, id: Option<&str>, s: &Settings) -> bool {
+    fn reason(&self, s: &Settings, c: &Checkpoint) -> String {
+        let repo = &self.pr.row.repo;
+        if hgl_ai_config::ReviewPool::hand_routed(repo, &s.spec_repos)
+            || s.coord_seat == s.controller
+        {
+            return format!("manual review by {}", s.controller);
+        }
+        if !automatic(s, repo) {
+            return if s
+                .review_pools
+                .get(repo)
+                .is_none_or(|p| !p.manual && p.all_seats().next().is_none())
+            {
+                "no review pool".into()
+            } else {
+                format!("manual review by {}", s.controller)
+            };
+        }
+        if let Some(route) = &self.handoff {
+            return route.detail();
+        }
+        if let Some(seq) = self.source {
+            if c.waiting.contains_key(&seq) {
+                return "pre-check pending".into();
+            }
+            if c.merge_wait.contains_key(&seq) {
+                return "merge review pending".into();
+            }
+            if c.sets
+                .get(repo)
+                .is_some_and(|set| set.members.iter().any(|m| m.seq == seq))
+            {
+                return "review set pending".into();
+            }
+        }
+        "not read as Ready".into()
+    }
+
+    fn resolved_by(&mut self, note: &StreamNote, id: Option<&str>, s: &Settings) -> bool {
         let row = &self.pr.row;
+        let item = &note.note;
         match item.kind {
+            Kind::Ready if item.recipient == s.controller || item.recipient == s.coord_seat => {
+                // Typed notes explain a delay, but only the standing comment starts the clock.
+                if forwarded_from(id).is_some() {
+                    if let Some(route) = ReadyHandoff::from_header(item, row.number) {
+                        self.handoff = Some(route);
+                    }
+                } else if [row.number, self.issue].contains(&item.issue) {
+                    self.source = Some(note.seq);
+                    self.handoff = None;
+                }
+                false
+            }
             Kind::Note => {
                 id == Some(&self.alert_id)
                     && item.sender == s.coord_seat
@@ -73,9 +129,8 @@ pub(super) async fn alert(
     lease: &LandLock,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let age = READY_ALERT_AFTER;
     let mut waiting = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
-    for w in infos.iter().filter_map(|pr| Waiting::new(pr, now, age, s)) {
+    for w in infos.iter().filter_map(|pr| Waiting::new(pr, now)) {
         let row = &w.pr.row;
         waiting
             .entry(row.repo.as_str())
@@ -106,7 +161,7 @@ pub(super) async fn alert(
             if let (Some(repo), Some(head)) = (n.repo.as_deref(), n.head.as_deref())
                 && let Some(matches) = waiting.get_mut(repo).and_then(|prs| prs.get_mut(head))
             {
-                matches.retain(|w| !w.resolved_by(n, id.as_deref(), s));
+                matches.retain_mut(|w| !w.resolved_by(&item, id.as_deref(), s));
             }
         }
         if waiting
@@ -118,6 +173,7 @@ pub(super) async fn alert(
         }
         from = last + 1;
     }
+    let (c, _) = Checkpoint::load(bus).await?;
     let mut error = None;
     for w in waiting.values().flat_map(BTreeMap::values).flatten() {
         let (repo, pr, head) = (&w.pr.row.repo, w.pr.row.number, &w.pr.row.head);
@@ -148,13 +204,14 @@ pub(super) async fn alert(
         {
             continue;
         }
-        let minutes = age.as_secs() / 60;
+        let minutes = READY_ALERT_AFTER.as_secs() / 60;
         let mut note = Note::new(
             s.coord_seat.clone(),
             s.controller.clone(),
             Kind::Note,
             format!(
-                "[coord] Alert: {repo}#{pr} at {head} has been Ready for at least {minutes} minutes without a review request."
+                "[coord] Alert: {repo}#{pr} at {head} has been Ready for at least {minutes} minutes without a review request. Reason: {}.",
+                w.reason(s, &c)
             ),
         );
         note.repo = Some(repo.clone());
