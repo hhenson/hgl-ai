@@ -1377,7 +1377,7 @@ selected runtime of the host's agent user without a model turn:
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
-  `HGL_USAGE/profile.<profile>.<account>` records the profile's runtime independently of which observation wins the account key, so a native login or another profile sharing an account never hides it. `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
+  `HGL_USAGE/profile.<profile>` holds the runtime and account the profile most recently reported by observation time, independently of which observation wins the account key; a native login or another profile sharing an account never hides it, and a login change replaces the previous account. `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
   `replaced_by` is the account fingerprint the record's host reported later as its
   current login of the runtime (a record with a `profile` is one of several the host holds
   and replaces nothing); `usage collect` and the bridge mark the host's other records

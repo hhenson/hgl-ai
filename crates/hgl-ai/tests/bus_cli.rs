@@ -4525,6 +4525,29 @@ async fn assign_and_pick_worker_respect_a_profile_rotation_limit() {
     let refused = send_assign("w1", 468);
     assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
     assert!(err(&refused).contains("95% used"), "{}", err(&refused));
+
+    // A profile login change selects the newly reported account; the old account's
+    // fresher below-limit observation must not admit work while the new one is over.
+    let mut moved = record(90.0, utc_stamp(now - chrono::TimeDelta::seconds(5)));
+    moved.profile = Some("claude-e-hn".into());
+    moved.account = account_fingerprint("claude-e-hn-2");
+    bus.usage_put(&moved).await.unwrap();
+    let rec = pick(468).await;
+    assert_eq!(rec.seat, Some(Seat::new("w2").unwrap()), "{rec:?}");
+
+    let mut old_account = record(10.0, utc_stamp(now));
+    old_account.profile = None;
+    bus.usage_put(&old_account).await.unwrap();
+    let rec = pick(468).await;
+    assert_eq!(rec.seat, Some(Seat::new("w2").unwrap()), "{rec:?}");
+
+    // A fresh below-limit observation of the new login returns the seat to rotation.
+    let mut moved_healthy = record(20.0, utc_stamp(now));
+    moved_healthy.profile = Some("claude-e-hn".into());
+    moved_healthy.account = account_fingerprint("claude-e-hn-2");
+    bus.usage_put(&moved_healthy).await.unwrap();
+    let rec = pick(468).await;
+    assert_eq!(rec.seat, Some(Seat::new("w1").unwrap()), "{rec:?}");
 }
 
 #[cfg(feature = "integration-tests")]

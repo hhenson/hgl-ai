@@ -25,17 +25,17 @@ fn latest_for_profile<'a>(
     profile: &str,
     accounts: &ProfileAccounts,
 ) -> Option<&'a UsageRecord> {
-    let mut keys: BTreeSet<(Runtime, String)> = BTreeSet::new();
-    if let Some(mapped) = accounts.get(profile) {
-        keys.extend(mapped.iter().cloned());
-    }
-    // Older hubs write no identity key; a record still carrying the profile is evidence.
-    for r in records
-        .iter()
-        .filter(|r| r.profile.as_deref() == Some(profile))
-    {
-        keys.insert((r.runtime, r.account.clone()));
-    }
+    let keys: BTreeSet<(Runtime, String)> = match accounts.get(profile) {
+        // Only the account the profile most recently reported is current; an older
+        // account's fresh observation or an unread current account must not mix in.
+        Some(mapped) => mapped.iter().cloned().collect(),
+        // Older hubs write no identity key; a record still carrying the profile is evidence.
+        None => records
+            .iter()
+            .filter(|r| r.profile.as_deref() == Some(profile))
+            .map(|r| (r.runtime, r.account.clone()))
+            .collect(),
+    };
     keys.into_iter()
         .filter_map(|(runtime, account)| {
             records
@@ -459,6 +459,47 @@ model = "claude-opus-5-5"
             profile_block("claude-e-hn", 85, &[native], &absent, now())
                 .unwrap()
                 .contains("no collected")
+        );
+    }
+
+    #[test]
+    fn only_the_profiles_current_account_is_selected() {
+        let mut accounts = ProfileAccounts::new();
+        accounts.insert(
+            "claude-e-hn".into(),
+            BTreeSet::from([(Runtime::Claude, "bbbbbbbbbbbb".to_string())]),
+        );
+        let mut old = record(
+            Some("claude-e-hn"),
+            10.0,
+            "20261214T175500Z",
+            "20261214T175500Z",
+        );
+        old.account = "aaaaaaaaaaaa".into();
+        let mut current = record(
+            Some("claude-e-hn"),
+            90.0,
+            "20261214T174500Z",
+            "20261214T174500Z",
+        );
+        current.account = "bbbbbbbbbbbb".into();
+        // The old account's fresher below-limit record cannot mask the current over-limit one.
+        assert!(
+            profile_block(
+                "claude-e-hn",
+                85,
+                &[old.clone(), current.clone()],
+                &accounts,
+                now()
+            )
+            .is_some()
+        );
+        // Nor can the old account's over-limit record block the current healthy one.
+        old.buckets[0].used_pct = 95.0;
+        current.buckets[0].used_pct = 40.0;
+        assert_eq!(
+            profile_block("claude-e-hn", 85, &[old, current], &accounts, now()),
+            None
         );
     }
 
