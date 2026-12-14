@@ -155,6 +155,9 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
             )
         }
     })?;
+    if cfg.server.is_some() {
+        hgl_ai_install::hub::provision_hosts(&bus, &cfg, &super::server::real_system(ctx)?).await?;
+    }
     // What an upgrade must undo too, the same on every provisioning path (hgl-ai#173):
     // the viewer's tree consumers.
     for line in hgl_ai_install::hub::upgrade_cleanup(&cfg)
@@ -164,6 +167,8 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
         eprintln!("{line}");
     }
     let names = [
+        hgl_ai_proto::host::ORDERS,
+        hgl_ai_proto::host::BUCKET,
         STREAM_NOTES,
         hgl_ai_proto::STREAM_ROUTING,
         STREAM_OWNER,

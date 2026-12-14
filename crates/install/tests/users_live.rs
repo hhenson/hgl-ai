@@ -78,6 +78,9 @@ impl Hub {
         let mut reg = Registry::default();
         let mut creds = std::collections::BTreeMap::new();
         for (name, role) in [
+            ("operator", Role::HostRestart),
+            ("alpha-host", Role::Host),
+            ("beta-host", Role::Host),
             ("build-1", Role::Seat),
             ("hub-lander", Role::Lander),
             ("hub-controller", Role::Controller),
@@ -1701,6 +1704,8 @@ fn a_silent_listener_cannot_hold_the_probe_past_its_deadline() {
 mod accounts;
 #[path = "users_live/builder_role.rs"]
 mod builder_role;
+#[path = "users_live/host.rs"]
+mod host;
 #[path = "users_live/inboxes.rs"]
 mod inboxes;
 #[path = "users_live/roles.rs"]

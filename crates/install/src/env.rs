@@ -31,6 +31,8 @@ pub struct Env {
     pub home: PathBuf,
     /// The `config.toml` in use.
     pub config_path: PathBuf,
+    /// Process credential for local probes. Installers still inspect installed files.
+    pub credential_override: Option<String>,
     pub account_paths: hgl_ai_config::AccountPaths,
     /// `PATH` at install time; the bridge service gets this one.
     pub path_var: String,
@@ -77,6 +79,7 @@ impl Env {
             }),
             home,
             config_path,
+            credential_override: hgl_ai_config::credential_override(),
             account_paths,
             path_var: std::env::var("PATH").unwrap_or_default(),
             os: Os::current(),

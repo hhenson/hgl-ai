@@ -18,6 +18,11 @@ const CHECK: CountCheck = CountCheck {
 const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     // Heartbeats
     (
+        "crates/install/src/host.rs",
+        "serve",
+        "host agent heartbeat and open operation readiness",
+    ),
+    (
         "crates/bridge/src/service.rs",
         "heartbeat_loop",
         "bridge host heartbeat",

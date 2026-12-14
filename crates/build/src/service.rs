@@ -591,6 +591,9 @@ impl Lane {
             sdks.remove("hgraph-deps");
         }
         BuilderRecord {
+            running_version: env!("CARGO_PKG_VERSION").into(),
+            started_at: hgl_ai_bus::upgrade::started_at().into(),
+            pid: Some(std::process::id()),
             projected_bases: true,
             power: Default::default(),
             label: self.label.clone(),

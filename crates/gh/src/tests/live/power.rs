@@ -467,7 +467,7 @@ async fn main_node_sleep_and_missed_heartbeat_alert_once_without_parking() {
     );
     host.policy.can_sleep = true;
     assert!(b.host_put(&host).await.is_err());
-    let invalid = record(ServiceRecord::Bridge(host), &seat);
+    let invalid = record(ServiceRecord::Bridge(Box::new(host)), &seat);
     assert!(
         b.power_event("bad", invalid, PowerEvent::Heartbeat)
             .await
