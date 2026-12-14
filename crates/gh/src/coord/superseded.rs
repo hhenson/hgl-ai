@@ -1,31 +1,46 @@
-//! An implementor's pushed build has a task number for receipt routing and
-//! no gate dispatch. Match it to the open PR on the registered task branch.
+//! Task receipts name an issue, not a PR. A full build can also target
+//! another ref. Remember which active jobs we actually saw on a PR head.
+use std::collections::BTreeMap;
+
 use hgl_ai_build_client::{request, store, summary};
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::build::{BuildJob, BuildStatus, Summary, run_key};
-use hgl_ai_proto::{TreeRecord, check_head};
+use hgl_ai_proto::build::{BuildJob, BuildStatus, BuilderRecord, Summary, run_key};
+use hgl_ai_proto::{Kind, Seat, TreeRecord, check_head};
+use serde::{Deserialize, Serialize};
 
-use crate::{Result, Settings, forge::Forge, guard::Guard, state, store_err, table::PrInfo};
+use crate::{Result, Settings, forge::Forge, guard::Guard, state, table::PrInfo};
 
-fn replaced<'a>(job: &BuildJob, trees: &[TreeRecord], pulls: &'a [PrInfo]) -> Option<&'a PrInfo> {
-    if job.measurement || job.worktree || job.verdict.is_some() || job.steps.is_some() {
+const KEY: &str = "coord.task-heads";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Observed {
+    repo: String,
+    pr: u64,
+    branch: String,
+    head: String,
+    sender: Seat,
+    issue: u64,
+}
+
+fn task_branch<'a>(job: &BuildJob, sender: &Seat, trees: &'a [TreeRecord]) -> Option<&'a str> {
+    if job.measurement
+        || job.worktree
+        || job.verdict.is_some()
+        || job.steps.is_some()
+        || job.notify.as_ref() != Some(sender)
+        || job.requester != sender.as_str()
+    {
         return None;
     }
     let tree = state::current_implementor(trees, &job.repo, job.issue)?;
-    if job.notify.as_ref() != Some(&tree.seat) || job.requester != tree.seat.as_str() {
-        return None;
-    }
     let branch = tree.branch.as_deref()?;
-    let mut matches = pulls
-        .iter()
-        .filter(|p| !p.cross_repository && p.row.repo == job.repo && p.branch == branch);
-    let pull = matches.next()?;
-    (matches.next().is_none() && check_head(&pull.row.head).is_ok() && pull.row.head != job.head)
-        .then_some(pull)
+    (tree.seat == *sender
+        && state::current_trees(trees, &job.repo, job.issue)
+            .iter()
+            .all(|t| t.branch.as_deref() == Some(branch)))
+    .then_some(branch)
 }
 
-/// Check the delivery and run again on a concurrent claim. A handoff to
-/// another lane is left to a fresh look at that lane's delivery.
 fn matches_run(job: &BuildJob, label: &str, run: &Summary) -> bool {
     run.builder_job
         && !run.worktree
@@ -37,8 +52,120 @@ fn matches_run(job: &BuildJob, label: &str, run: &Summary) -> bool {
         && run.requester.as_ref() == Some(&job.requester)
 }
 
-/// Use the round only for discovery. A new push may already have restored
-/// the old head, or the job may be newer than the round itself.
+struct Delivery<'a> {
+    builder: &'a BuilderRecord,
+    seq: u64,
+    job: BuildJob,
+    stamp: String,
+    sender: Seat,
+}
+
+impl Delivery<'_> {
+    /// A reoffer is signed by the coordinator. Follow its strictly
+    /// decreasing source sequences to the original, verified build note.
+    /// An expired link or a different envelope cannot establish authorship.
+    async fn submitter(&self, bus: &Bus, coord: &Seat) -> Result<Option<Seat>> {
+        if self.sender != *coord {
+            return Ok(Some(self.sender.clone()));
+        }
+        let job = &self.job;
+        let Some(m) = bus.build_movement(&job.id).await? else {
+            return Ok(None);
+        };
+        if !m.owns_delivery(job, &self.builder.label, self.seq) {
+            return Ok(None);
+        }
+        let prefix = format!("reoffer-{}-", job.id);
+        if bus
+            .note_id_at(
+                self.seq,
+                &self.builder.inbox,
+                &format!("{prefix}{}", m.through),
+            )
+            .await?
+            != Some(true)
+        {
+            return Ok(None);
+        }
+        let mut seq = m.through;
+        while seq > 0 {
+            let (page, _) = bus.read_note_history_page_with_ids(seq, 1).await?;
+            let Some((item, msg)) = page.into_iter().next() else {
+                break;
+            };
+            if item.seq != seq
+                || item.note.kind != Kind::Build
+                || job.check(&item.note).is_err()
+                || serde_json::from_str::<BuildJob>(&item.note.body)
+                    .ok()
+                    .as_ref()
+                    != Some(job)
+                || !request::automatic(&job.id, msg.as_deref())
+            {
+                break;
+            }
+            if item.note.sender != *coord {
+                return Ok(Some(item.note.sender));
+            }
+            let Some(through) = msg
+                .as_deref()
+                .and_then(|id| id.strip_prefix(&prefix))
+                .and_then(|n| n.parse().ok())
+                .filter(|n| *n < seq)
+            else {
+                break;
+            };
+            seq = through;
+        }
+        Ok(None)
+    }
+
+    async fn owns(&self, bus: &Bus, branch: &str) -> std::result::Result<bool, store::StoreError> {
+        Ok(
+            task_branch(&self.job, &self.sender, &bus.trees_strict().await?) == Some(branch)
+                && request::owns_delivery(bus, &self.job, &self.builder.label, self.seq).await?,
+        )
+    }
+
+    async fn stop(
+        &self,
+        bus: &Bus,
+        pull: &PrInfo,
+        absent: bool,
+        unique: bool,
+    ) -> std::result::Result<(), store::StoreError> {
+        let job = &self.job;
+        if absent {
+            // No claim to identify the winning delivery yet. Only a unique
+            // envelope can retire an untouched run. Never reopen a trimmed one.
+            if !unique || !self.owns(bus, &pull.branch).await? {
+                return Ok(());
+            }
+            let mut queued = request::queued(job, self.builder);
+            queued.started_at.clone_from(&self.stamp);
+            queued.recipe_rev = job.recipe_rev;
+            let stopped = summary::not_run(queued, store::CANCELLED);
+            match store::run_update_revision(bus, &stopped, 0).await {
+                Ok(_) => return Ok(()),
+                Err(store::StoreError::Bus(hgl_ai_bus::BusError::Conflict { .. })) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let reason = format!("superseded by a Ready at {}", &pull.row.head[..12]);
+        store::cancel_checked(bus, &job.id, Some(&reason), |run, claimed| {
+            let matches = matches_run(job, &self.builder.label, run)
+                && match run.status {
+                    BuildStatus::Running => claimed == Some(self.seq),
+                    BuildStatus::Queued => claimed.map_or(unique, |seq| seq == self.seq),
+                    _ => false,
+                };
+            async move { Ok(matches && self.owns(bus, &pull.branch).await?) }
+        })
+        .await?;
+        Ok(())
+    }
+}
+
 pub(crate) async fn tasks<F: Forge>(
     forge_for: impl Fn(&str) -> Result<F>,
     s: &Settings,
@@ -48,22 +175,106 @@ pub(crate) async fn tasks<F: Forge>(
     if pulls.is_empty() {
         return Ok(());
     }
-    let trees = bus.trees().await?;
-    for b in bus.builders().await? {
-        for (seq, job, stamp) in bus.builder_inbox_jobs(&b.inbox, true).await? {
-            let Some(pull) = replaced(&job, &trees, pulls) else {
+    let trees = bus.trees_strict().await?;
+    let builders = bus.builders().await?;
+    let mut deliveries = BTreeMap::<String, Vec<Delivery>>::new();
+    let mut complete = true;
+    for builder in &builders {
+        let jobs = match bus.builder_inbox_jobs(&builder.inbox, true).await {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                tracing::warn!(lane = %builder.label, "cannot read task deliveries: {e}");
+                complete = false;
+                continue;
+            }
+        };
+        for (seq, job, stamp, sender) in jobs {
+            deliveries
+                .entry(job.id.clone())
+                .or_default()
+                .push(Delivery {
+                    builder,
+                    seq,
+                    job,
+                    stamp,
+                    sender,
+                });
+        }
+    }
+    let entry = bus.state_get(KEY).await?;
+    let mut observed: BTreeMap<String, Observed> = match &entry {
+        Some(e) => serde_json::from_str(&e.value)
+            .map_err(|_| crate::Error::Invalid("invalid observed task heads".into()))?,
+        None => BTreeMap::new(),
+    };
+    if complete {
+        observed.retain(|id, _| deliveries.contains_key(id));
+    }
+    for (id, mut jobs) in deliveries {
+        // A move leaves old envelopes in the scan window. They cannot
+        // claim the run, even when the destination is the original lane.
+        if jobs.len() > 1 {
+            match bus.build_movement(&id).await {
+                Ok(Some(m)) => jobs.retain(|d| m.owns_delivery(&d.job, &d.builder.label, d.seq)),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(id, "cannot confirm task movement: {e}");
+                    continue;
+                }
+            }
+        }
+        let unique = complete && jobs.len() == 1;
+        for mut delivery in jobs {
+            let job = &delivery.job;
+            if job.measurement || job.notify.is_none() || job.verdict.is_some() {
+                continue;
+            }
+            delivery.sender = match delivery.submitter(bus, &s.coord_seat).await {
+                Ok(Some(sender)) => sender,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(id, "cannot confirm task submitter: {e}");
+                    continue;
+                }
+            };
+            let Some(branch) = task_branch(job, &delivery.sender, &trees) else {
                 continue;
             };
-            let run = store::run_get(bus, &job.id).await.map_err(store_err)?;
+            let mut matches = pulls
+                .iter()
+                .filter(|p| !p.cross_repository && p.row.repo == job.repo && p.branch == branch);
+            let Some(pull) = matches.next() else { continue };
+            if matches.next().is_some() || check_head(&pull.row.head).is_err() {
+                continue;
+            }
+            let run = match store::run_get(bus, &id).await {
+                Ok(run) => run,
+                Err(e) => {
+                    tracing::warn!(id, "cannot read task run: {e}");
+                    continue;
+                }
+            };
             if run.as_ref().is_some_and(|r| {
                 !matches!(r.status, BuildStatus::Queued | BuildStatus::Running)
                     || store::cancelling(r)
-                    || !matches_run(&job, &b.label, r)
-            }) || run.is_none() && bus.build_revision(&run_key(&job.id)).await? != 0
-                || !request::owns_delivery(bus, &job, &b.label, seq)
-                    .await
-                    .map_err(store_err)?
+                    || !matches_run(job, &delivery.builder.label, r)
+            }) || run.is_none() && bus.build_revision(&run_key(&id)).await? != 0
             {
+                continue;
+            }
+            let binding = Observed {
+                repo: job.repo.clone(),
+                pr: pull.row.number,
+                branch: branch.into(),
+                head: job.head.clone(),
+                sender: delivery.sender.clone(),
+                issue: job.issue,
+            };
+            if pull.row.head == job.head {
+                observed.insert(id.clone(), binding);
+                continue;
+            }
+            if observed.get(&id) != Some(&binding) {
                 continue;
             }
             Guard::new(Some(bus), None)
@@ -74,7 +285,7 @@ pub(crate) async fn tasks<F: Forge>(
                 Ok(p) => p,
                 Err(e @ crate::Error::RateLimited(_)) => return Err(e),
                 Err(e) => {
-                    tracing::info!(id = %job.id, "cannot confirm task PR head: {e}");
+                    tracing::info!(id, "cannot confirm task PR head: {e}");
                     continue;
                 }
             };
@@ -86,29 +297,18 @@ pub(crate) async fn tasks<F: Forge>(
             {
                 continue;
             }
-            if run.is_none() {
-                // A full lane may not have taken this delivery yet. Never
-                // resurrect a trimmed run. On a concurrent claim use the
-                // ordinary cancellation path below.
-                let mut queued = request::queued(&job, &b);
-                queued.started_at = stamp;
-                queued.recipe_rev = job.recipe_rev;
-                let stopped = summary::not_run(queued, store::CANCELLED);
-                match store::run_update_revision(bus, &stopped, 0).await {
-                    Ok(_) => continue,
-                    Err(store::StoreError::Bus(hgl_ai_bus::BusError::Conflict { .. })) => {}
-                    Err(e) => return Err(store_err(e)),
-                }
-            }
-            let reason = format!("superseded by a Ready at {}", &current.head[..12]);
-            if let Err(e) = store::cancel(bus, &job.id, Some(&reason), |run| {
-                matches_run(&job, &b.label, run)
-            })
-            .await
-            {
-                tracing::info!(id = %job.id, "superseded task build not cancelled: {e}");
+            if let Err(e) = delivery.stop(bus, pull, run.is_none(), unique).await {
+                tracing::info!(id, "superseded task build not cancelled: {e}");
             }
         }
+    }
+    let value = serde_json::to_string(&observed).expect("task heads encode");
+    if entry
+        .as_ref()
+        .map_or(!observed.is_empty(), |e| e.value != value)
+    {
+        bus.state_update(KEY, &value, entry.map_or(0, |e| e.revision))
+            .await?;
     }
     Ok(())
 }

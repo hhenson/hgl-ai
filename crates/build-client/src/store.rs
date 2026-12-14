@@ -330,8 +330,8 @@ pub async fn run_update_revision(bus: &Bus, s: &Summary, revision: u64) -> Resul
         .await?)
 }
 
-// Advertise support on the exact running revision. A registry entry may
-// already name a new builder while the outgoing one still owns the job.
+// Bind queued progress and running stop support to the exact delivery.
+// A registry entry may already name a different builder.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LiveRun {
     #[serde(flatten)]
@@ -342,7 +342,8 @@ struct LiveRun {
 
 fn progress_bytes(summary: Summary, seq: u64) -> Result<Vec<u8>, StoreError> {
     serde_json::to_vec(&LiveRun {
-        stop_delivery: (summary.status == BuildStatus::Running).then_some(seq),
+        stop_delivery: matches!(summary.status, BuildStatus::Queued | BuildStatus::Running)
+            .then_some(seq),
         summary,
     })
     .map_err(|e| StoreError::Other(e.to_string()))
@@ -547,13 +548,27 @@ pub async fn cancel(
     running_reason: Option<&str>,
     allowed: impl Fn(&Summary) -> bool,
 ) -> Result<Summary, StoreError> {
+    cancel_checked(bus, id, running_reason, |s, _| {
+        std::future::ready(Ok(allowed(s)))
+    })
+    .await
+}
+
+/// Check external ownership against the delivery of the exact revision
+/// we are about to stop. A claim, move or progress write repeats the check.
+pub async fn cancel_checked<F: Future<Output = Result<bool, StoreError>>>(
+    bus: &Bus,
+    id: &str,
+    running_reason: Option<&str>,
+    allowed: impl Fn(&Summary, Option<u64>) -> F,
+) -> Result<Summary, StoreError> {
     const CONFLICTS: usize = 16;
     for attempt in 0..CONFLICTS {
         let Some((live, revision)) = live_revision(bus, id).await? else {
             return Err(StoreError::Other(format!("no build {id}")));
         };
         let s = live.summary;
-        if !allowed(&s) {
+        if !allowed(&s, live.stop_delivery).await? {
             return Err(StoreError::Other(format!(
                 "not allowed to cancel build {id}"
             )));
@@ -880,7 +895,9 @@ pub async fn run_put_queued(
     if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
         return Ok(false);
     }
-    run_update_revision(bus, &value, revision).await?;
+    let bytes = progress_bytes(bounded(&value), seq)?;
+    bus.build_update_revision(&run_key(&value.id), &bytes, revision)
+        .await?;
     Ok(true)
 }
 

@@ -299,10 +299,244 @@ async fn ready_queues_the_gate_builds_once_and_a_newer_ready_stops_them() {
     t.r.stop().await;
 }
 
+async fn task_job(t: &Rig, measurement: bool) -> BuildJob {
+    use hgl_ai_proto::build::{BUILD_VERSION, new_build_id, reply_seat};
+    let seat = Seat::new("w1").unwrap();
+    let id = new_build_id();
+    BuildJob {
+        v: if measurement {
+            hgl_ai_proto::build::MEASUREMENT_BUILD_VERSION
+        } else {
+            BUILD_VERSION
+        },
+        reply_to: reply_seat(&id).unwrap(),
+        id,
+        repo: "demo".into(),
+        issue: 980,
+        head: t.r.head.clone(),
+        base: None,
+        steps: None,
+        recipe_rev: Some(t.r.rev().await),
+        requester: seat.to_string(),
+        notify: Some(seat.clone()),
+        measurement,
+        worktree_trigger: None,
+        at_ready: false,
+        train_base: Vec::new(),
+        keep_going: false,
+        cold: false,
+        worktree: false,
+        source: None,
+        verdict: None,
+        full: false,
+    }
+}
+
+fn task_forge(head: &str) -> Fixture {
+    let fx = Fixture::new(&["demo"]);
+    fx.api.set(|r| {
+        r.pull(7, head).branch = Some("codex/980-format-patterns".into());
+    });
+    fx
+}
+
+async fn task_round(fx: &Fixture, b: &Bus) {
+    let (infos, _, _) = fx.run(crate::coord::round(&fx.gh, &fx.s)).await.unwrap();
+    fx.run(crate::coord::superseded::tasks(
+        crate::forge::by_repo(&fx.gh, &fx.s, b),
+        &fx.s,
+        b,
+        &infos,
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn only_the_winning_delivery_on_an_observed_pr_head_authorizes_a_stop() {
+    use hgl_ai_build::{request, store};
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let builder = parked_builder(&t.r).await;
+    let author = Seat::new("w1").unwrap();
+    let mut unrelated = task_job(&t, false).await;
+    unrelated.head.clone_from(&t.r.m1);
+    request::send_recorded(b, author.clone(), &builder, &unrelated)
+        .await
+        .unwrap();
+    let foreign = task_job(&t, false).await;
+    request::send_recorded(b, Seat::new("w2").unwrap(), &builder, &foreign)
+        .await
+        .unwrap();
+    let measured = task_job(&t, true).await;
+    let seq = b
+        .send(&request::note(author.clone(), &builder, &measured).unwrap())
+        .await
+        .unwrap()
+        .seq;
+    let mut run = request::queued(&measured, &builder);
+    run.status = BuildStatus::Running;
+    assert!(
+        store::run_put_claimed(b, &run, &measured, seq)
+            .await
+            .unwrap()
+    );
+    let mut duplicate = measured.clone();
+    duplicate.measurement = false;
+    duplicate.v = hgl_ai_proto::build::BUILD_VERSION;
+    request::send(b, author.clone(), &builder, &duplicate)
+        .await
+        .unwrap();
+
+    // The first invalid row must not prevent retirement of a later job.
+    let mut bad = task_job(&t, false).await;
+    bad.id = "20000101-000000-000001".into();
+    bad.reply_to = hgl_ai_proto::build::reply_seat(&bad.id).unwrap();
+    request::send(b, author.clone(), &builder, &bad)
+        .await
+        .unwrap();
+    b.build_put(&hgl_ai_proto::build::run_key(&bad.id), b"{")
+        .await
+        .unwrap();
+    let good = task_job(&t, false).await;
+    request::send_recorded(b, author, &builder, &good)
+        .await
+        .unwrap();
+    task_round(&task_forge(&t.r.head), b).await;
+    task_round(&task_forge(MERGE), b).await;
+    for job in [&foreign, &unrelated] {
+        assert!(queued(&store::run_get(b, &job.id).await.unwrap()));
+    }
+    assert_eq!(store::run_get(b, &run.id).await.unwrap(), Some(run));
+    assert_eq!(
+        store::run_get(b, &good.id).await.unwrap().unwrap().status,
+        BuildStatus::NotRun
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_reoffer_preserves_the_original_submitter_and_measurement() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let source = parked_builder(&t.r).await;
+    let mut peer = source.clone();
+    peer.label = "spare".into();
+    peer.inbox = builder_inbox(&peer.label).unwrap();
+    peer.busy = 0;
+    peer.slots = 3;
+    b.builder_put(&peer).await.unwrap();
+    let fx = task_forge(&t.r.head);
+    let mut jobs = Vec::new();
+    for (sender, measurement) in [("w1", false), ("w2", false), ("w1", true)] {
+        let job = task_job(&t, measurement).await;
+        let note = request::note(Seat::new(sender).unwrap(), &source, &job).unwrap();
+        b.send_with_id(&note, &format!("auto-build-{}", job.id))
+            .await
+            .unwrap();
+        jobs.push(job);
+    }
+    let load = request::load(b, source).await.unwrap();
+    assert_eq!(load.queued.len(), 3);
+    for q in &load.queued {
+        assert!(reoffer::commit(b, &load, q, &peer).await.unwrap());
+        reoffer::recover(b, &fx.s.coord_seat).await.unwrap();
+    }
+    let moved = b.builder_inbox_jobs(&peer.inbox, true).await.unwrap();
+    assert_eq!(moved.len(), 3);
+    for (seq, job, _, sender) in moved {
+        assert_eq!(sender, fx.s.coord_seat);
+        assert!(jobs.contains(&job));
+        assert!(
+            store::run_put_queued(b, &request::queued(&job, &peer), &job, seq)
+                .await
+                .unwrap()
+        );
+    }
+    task_round(&fx, b).await;
+    task_round(&task_forge(MERGE), b).await;
+    assert_eq!(
+        store::run_get(b, &jobs[0].id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::NotRun
+    );
+    for protected in &jobs[1..] {
+        assert!(queued(&store::run_get(b, &protected.id).await.unwrap()));
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_cancel_conflict_rechecks_the_owner_branch_and_delivery_generation() {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildMove, move_key, run_key};
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let builder = parked_builder(&t.r).await;
+    let job = task_job(&t, false).await;
+    let note = request::note(Seat::new("w1").unwrap(), &builder, &job).unwrap();
+    let seq = b.send(&note).await.unwrap().seq;
+    let mut run = request::queued(&job, &builder);
+    run.status = BuildStatus::Running;
+    assert!(store::run_put_claimed(b, &run, &job, seq).await.unwrap());
+    task_round(&task_forge(&t.r.head), b).await;
+    let mut original = b.trees().await.unwrap().remove(0);
+    for change in ["branch", "owner", "delivery"] {
+        let fx = task_forge(MERGE);
+        let pause = b.pause_write_fixture(&run_key(&job.id), 0);
+        let change_owner = async {
+            pause.wait().await;
+            // A progress revision beats the stop, forcing it to retry.
+            assert!(store::run_put_claimed(b, &run, &job, seq).await.unwrap());
+            if change == "delivery" {
+                let handoff = BuildMove {
+                    through: seq,
+                    job: job.clone(),
+                    from: Some("other".into()),
+                    to: Some(builder.label.clone()),
+                };
+                b.state_put(
+                    &move_key(&job.id),
+                    &serde_json::to_string(&handoff).unwrap(),
+                )
+                .await
+                .unwrap();
+            } else {
+                let mut changed = original.clone();
+                if change == "owner" {
+                    changed.seat = Seat::new("w2").unwrap();
+                    changed.handoff_seq = Some(1);
+                } else {
+                    changed.branch = Some("another-branch".into());
+                }
+                b.tree_put(&changed).await.unwrap();
+            }
+            pause.wait().await;
+        };
+        tokio::join!(task_round(&fx, b), change_owner);
+        assert_eq!(
+            store::run_get(b, &job.id).await.unwrap().as_ref(),
+            Some(&run)
+        );
+        if change == "owner" {
+            original.handoff_seq = Some(2);
+        }
+        b.tree_put(&original).await.unwrap();
+    }
+    t.r.stop().await;
+}
+
 #[tokio::test]
 async fn replaced_task_head_stops_only_the_authors_unmarked_jobs_on_its_branch() {
     use hgl_ai_build::{request, store};
-    use hgl_ai_proto::build::{BUILD_VERSION, new_build_id, reply_seat};
 
     let Some(t) = Rig::start().await else { return };
     let b = &t.r.b;
@@ -311,30 +545,7 @@ async fn replaced_task_head_stops_only_the_authors_unmarked_jobs_on_its_branch()
     let seat = Seat::new("w1").unwrap();
     let mut jobs = Vec::new();
     for measurement in [false, false, true, false] {
-        let id = new_build_id();
-        let job = BuildJob {
-            v: BUILD_VERSION,
-            reply_to: reply_seat(&id).unwrap(),
-            id,
-            repo: "demo".into(),
-            issue: 980,
-            head: t.r.head.clone(),
-            base: None,
-            steps: None,
-            recipe_rev: Some(t.r.rev().await),
-            requester: seat.to_string(),
-            notify: Some(seat.clone()),
-            measurement,
-            worktree_trigger: None,
-            at_ready: false,
-            train_base: Vec::new(),
-            keep_going: false,
-            cold: false,
-            worktree: false,
-            source: None,
-            verdict: None,
-            full: false,
-        };
+        let job = task_job(&t, measurement).await;
         if jobs.len() == 3 {
             request::send(b, seat.clone(), &builder, &job)
                 .await
@@ -348,12 +559,17 @@ async fn replaced_task_head_stops_only_the_authors_unmarked_jobs_on_its_branch()
     }
     let mut run = request::queued(&jobs[0], &builder);
     run.status = BuildStatus::Running;
-    assert!(store::run_put_claimed(b, &run, &jobs[0], 1).await.unwrap());
+    let seq = b.builder_inbox_jobs(&builder.inbox, true).await.unwrap()[0].0;
+    assert!(
+        store::run_put_claimed(b, &run, &jobs[0], seq)
+            .await
+            .unwrap()
+    );
 
-    let fx = Fixture::new(&["demo"]);
-    fx.api.set(|r| {
-        r.pull(7, MERGE).branch = Some("codex/980-format-patterns".into());
-    });
+    let fx = task_forge(&t.r.head);
+    task_round(&fx, b).await;
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
     let (infos, _, _) = fx.run(crate::coord::round(&fx.gh, &fx.s)).await.unwrap();
     assert_eq!(infos.len(), 1);
     let sweep = || {
