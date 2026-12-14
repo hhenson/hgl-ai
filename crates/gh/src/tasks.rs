@@ -189,8 +189,9 @@ pub(crate) async fn keep(
     notes_read: &Notify,
 ) -> crate::Result<()> {
     idx.refresh(bus).await?;
-    // Signal stream recovery even if the table is unchanged or its write fails.
-    notes_read.notify_waiters();
+    // The sole Ready watcher may still be waiting for its read to fail.
+    // Keep one recovery permit even if several refreshes finish first.
+    notes_read.notify_one();
     let text = render(idx, &bus.trees().await?);
     if written.as_deref() == Some(text.as_str()) {
         return Ok(());
