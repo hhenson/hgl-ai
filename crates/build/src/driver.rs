@@ -158,13 +158,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
     }
 }
 
-/// A finished summary of a build that did not run.
-pub fn not_run(mut s: Summary, reason: impl Into<String>) -> Summary {
-    s.status = BuildStatus::NotRun;
-    s.reason = Some(reason.into());
-    s.ended_at = Some(utc_now_stamp());
-    s
-}
+pub use hgl_ai_build_client::summary::{cancelled, not_run};
 
 pub(crate) fn sdk_not_run(s: Summary, why: String) -> Summary {
     // Admission reports count the exact host OOM reason, including during preparation.
@@ -173,46 +167,6 @@ pub(crate) fn sdk_not_run(s: Summary, why: String) -> Summary {
     } else {
         not_run(s, format!("sdk:hgraph-sdks: {why}"))
     }
-}
-
-/// Only after the executor has reaped its workers. An earlier failure
-/// still judges the head, as at the handover deadline.
-pub fn cancelled(mut s: Summary, reason: &str) -> Summary {
-    // A stop can win after admission copied an answer from the leader.
-    // No step of that execution belongs to the cancelled follower.
-    if s.reused.take().is_some() {
-        s.checkout_sha = None;
-        s.tree = None;
-        s.source_head = None;
-        s.base_sha = None;
-        s.slot = None;
-        s.log_dir.clear();
-        s.steps.clear();
-        s.total_steps = None;
-        s.errors.clear();
-        s.errors_total = 0;
-        s.tests = Tests::default();
-        s.warnings_total = 0;
-        s.warnings.clear();
-    }
-    for step in &mut s.steps {
-        if step.status == hgl_ai_proto::build::StepStatus::Running {
-            step.status = hgl_ai_proto::build::StepStatus::Stopped;
-        }
-    }
-    s.status = if s
-        .steps
-        .iter()
-        .any(|step| step.status == hgl_ai_proto::build::StepStatus::Fail)
-    {
-        BuildStatus::Fail
-    } else {
-        BuildStatus::Stopped
-    };
-    s.reason = Some(reason.into());
-    s.not_run_cause = None;
-    s.ended_at.get_or_insert_with(utc_now_stamp);
-    s
 }
 
 /// How [`drive`] ended.
@@ -774,7 +728,32 @@ fn drive_at_width<const WIDTH: usize>(
             }
         }
     };
+    // A cold comparison and a nightly must not even fetch the optional tool.
+    let mut cxx_tools = BTreeMap::new();
+    if meta.builder_job
+        && !matches!(opts.trigger, Trigger::Nightly | Trigger::ReleaseTag)
+        && !opts
+            .env
+            .iter()
+            .any(|(k, v)| k == "HGL_AI_BUILD_COLD" && v == "1")
+    {
+        for source in &recipe.sources {
+            if !cancel.is_cancelled()
+                && planned.iter().any(|(step, plan)| {
+                    !plan.is_skipped()
+                        && step
+                            .cxx_cache
+                            .as_ref()
+                            .is_some_and(|c| c.source == source.name)
+                })
+                && let Some(tools) = exec.stage_ccache(ws, source, log_dir, cancel)
+            {
+                cxx_tools.insert(source.name.clone(), tools);
+            }
+        }
+    }
     let context = StepContext {
+        cxx_tools,
         started,
         selected_sdk,
         exec,

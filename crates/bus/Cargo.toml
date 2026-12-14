@@ -15,6 +15,7 @@ hgl-ai-config.workspace = true
 async-nats.workspace = true
 semver = "1"
 hex.workspace = true
+libc.workspace = true
 nkeys = "0.4"
 tokio.workspace = true
 futures.workspace = true

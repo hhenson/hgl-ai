@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use hgl_ai_build::store;
+use hgl_ai_build_client::store;
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{
     Kind, Note, Seat,

@@ -581,7 +581,7 @@ fn a_verdict_job_a_full_job_or_a_record_of_every_step_is_a_gate() {
 #[test]
 fn a_quiet_day_still_names_flaky_steps() {
     let mut report = day::report(at(0).date_naive(), "UTC", &[], vec![]);
-    report.flaky_steps.push(hgl_ai_build::flakes::Rate {
+    report.flaky_steps.push(hgl_ai_build_client::flakes::Rate {
         repo: "demo".into(),
         platform: hgl_ai_proto::build::Platform::Linux,
         step: "unit".into(),
@@ -706,7 +706,7 @@ fn daily_count_includes_host_oom_even_without_a_merged_pull() {
         host: "h".into(),
         how: hgl_ai_proto::build::ReuseKind::Attached,
     });
-    let mut samples = hgl_ai_build::store::AdmissionSamples::default();
+    let mut samples = hgl_ai_build_client::store::AdmissionSamples::default();
     for run in [oom, previous, cap, reused] {
         samples.record(&run, |t| t.date_naive() == date);
     }
@@ -723,7 +723,7 @@ fn daily_count_includes_host_oom_even_without_a_merged_pull() {
         true
     );
 
-    report.admission = Some(hgl_ai_build::store::AdmissionSamples::default().finish());
+    report.admission = Some(hgl_ai_build_client::store::AdmissionSamples::default().finish());
     assert!(
         report
             .render()

@@ -134,7 +134,7 @@ impl GitDependency {
     }
 }
 
-pub(crate) fn git_var(name: &str) -> String {
+pub fn git_var(name: &str) -> String {
     format!("HGL_AI_GIT_{}", name.to_ascii_uppercase().replace('-', "_"))
 }
 
@@ -180,7 +180,7 @@ impl Source {
     }
 }
 
-pub(crate) fn source_name_ok(n: &str) -> bool {
+pub fn source_name_ok(n: &str) -> bool {
     n.len() <= 40
         && n.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && n.chars()
@@ -189,7 +189,7 @@ pub(crate) fn source_name_ok(n: &str) -> bool {
 
 // One portable path component. In particular, Windows resolves device names
 // even when they appear below an ordinary directory.
-pub(crate) fn cargo_group_ok(group: &str) -> bool {
+pub fn cargo_group_ok(group: &str) -> bool {
     source_name_ok(group)
         && !matches!(group, "con" | "prn" | "aux" | "nul")
         && !matches!(
@@ -258,6 +258,16 @@ pub enum StepTrigger {
     Nightly,
 }
 
+/// Optional ccache archive and namespace. Direct drivers invoke CXX themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CxxCache {
+    pub source: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
@@ -289,6 +299,8 @@ pub struct Step {
     /// Cargo output group for an audited concurrent recipe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cargo_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cxx_cache: Option<CxxCache>,
     /// `false` for sanitizer builds (ASan, TSan): no per-process address-space limit
     /// where the cap falls back to one (`hgl-ai cap --no-address-limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,7 +383,7 @@ pub fn sdk_var(name: &str) -> String {
     )
 }
 
-pub(crate) fn name_ok(n: &str) -> bool {
+pub fn name_ok(n: &str) -> bool {
     let mut c = n.chars();
     c.next()
         .is_some_and(|f| f.is_ascii_lowercase() || f.is_ascii_digit())
@@ -400,7 +412,7 @@ fn generated_path_ok(path: &str) -> bool {
 }
 
 impl Step {
-    pub(crate) fn job_bytes(&self) -> u64 {
+    pub fn job_bytes(&self) -> u64 {
         u64::from(self.memory_per_job_mib.unwrap_or(1024)) << 20
     }
 
@@ -444,7 +456,7 @@ impl Step {
 impl Recipe {
     /// Fleet repository whose release tags supply the SDK, resolved via the same
     /// transport as the other Git inputs. Only the stored recipe selects it.
-    pub(crate) fn hgraph_repo(&self) -> Option<&str> {
+    pub fn hgraph_repo(&self) -> Option<&str> {
         self.env.get("HGL_HGRAPH_REPO").map(String::as_str)
     }
 
@@ -538,6 +550,17 @@ impl Recipe {
             let at = |m: &str| RecipeError::Invalid(format!("step {:?}: {m}", s.name));
             if !name_ok(&s.name) {
                 return Err(at("name: use [a-z0-9_.-], at most 40"));
+            }
+            if let Some(cache) = &s.cxx_cache {
+                if !self.sources.iter().any(|src| src.name == cache.source) {
+                    return Err(at("cxx_cache needs a declared source"));
+                }
+                if !source_name_ok(&cache.mode) {
+                    return Err(at("cxx_cache needs a lowercase mode name"));
+                }
+                if cache.direct && !s.env.contains_key("CXX") {
+                    return Err(at("direct cxx_cache needs a step CXX"));
+                }
             }
             if let Some(group) = &s.cargo_group
                 && !cargo_group_ok(group)

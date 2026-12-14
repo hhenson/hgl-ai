@@ -253,7 +253,7 @@ pub(super) async fn schedule(gate: &GateAdapter<'_, impl Gh>) -> Result<Vec<Stri
                         .collect::<Vec<_>>();
                     let slot = hgl_ai_proto::build::ChangeSlot::of(gate.repo, *pr, head);
                     if let Some(chosen) =
-                        hgl_ai_build::request::choose(&eligible, platform, None, Some(&slot))
+                        hgl_ai_build_client::request::choose(&eligible, platform, None, Some(&slot))
                     {
                         free.iter_mut()
                             .find(|b| b.label == chosen.label)

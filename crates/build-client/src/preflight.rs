@@ -67,12 +67,12 @@ fn requirements(recipe: &Recipe, platform: Platform) -> impl Iterator<Item = (St
 
 /// Revisions also detect activations that keep the same tool requirements.
 #[derive(PartialEq, Eq)]
-pub(crate) struct RecipeTools {
+pub struct RecipeTools {
     revisions: Vec<u64>,
     pub tools: BTreeSet<String>,
 }
 
-pub(crate) async fn active_recipe_tools(
+pub async fn active_recipe_tools(
     bus: &Bus,
     platform: Platform,
 ) -> Result<RecipeTools, hgl_ai_bus::BusError> {
@@ -282,6 +282,37 @@ mod tests {
         let future = format!("{text}patterns.future=[]\n[[git]]\nfuture=true\n");
         let gaps = check_readers("demo", &future, &[reader], now(), true).unwrap();
         assert_eq!(gaps[0].fields, ["git.future", "step.patterns.future"]);
+    }
+
+    #[test]
+    fn compiler_cache_requires_an_explicit_capable_reader() {
+        let text = include_str!("../../build/tests/fixtures/ccache.toml");
+        let recipe = Recipe::parse(text).unwrap();
+        let mut reader = builder("current", Platform::Macos, &[]);
+        reader.running_version = "2026.12.9".into();
+        for schema in [None, Some(5)] {
+            reader.recipe_schema = schema;
+            let gaps = check_readers(
+                &recipe.repo,
+                text,
+                std::slice::from_ref(&reader),
+                now(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(gaps.len(), 1);
+            assert_eq!(
+                gaps[0].fields,
+                [
+                    "step.cxx_cache",
+                    "step.cxx_cache.direct",
+                    "step.cxx_cache.mode",
+                    "step.cxx_cache.source",
+                ]
+            );
+        }
+        reader.recipe_schema = Some(RECIPE_SCHEMA);
+        assert!(check_readers(&recipe.repo, text, &[reader], now(), false).is_ok());
     }
 
     #[test]

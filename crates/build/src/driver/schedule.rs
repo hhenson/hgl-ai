@@ -14,7 +14,7 @@ use crate::exec::{Cancel, HostError, StepSpec};
 
 /// How often a build waiting on a step pool shared with another builder process looks
 /// again for the bytes that process released.
-const LEDGER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const LEDGER_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 use crate::recipe::{Need, Step};
 use crate::selection::StepPlan;
 use crate::summary::{Collect, overall};
@@ -174,7 +174,9 @@ impl<'a> Schedule<'a> {
         let (mut spec, mut st) = slot.prepared.take().expect("prepared step");
         if let Some(permit) = &permit {
             st.admission_wait_ms = slot.waiting.map(|start| start.elapsed().as_millis() as u64);
-            super::capacity::bound_jobs(permit.jobs, &mut spec.env);
+            let cmake = super::capacity::bound_jobs(permit.jobs, &mut spec.env);
+            st.jobs = Some(permit.jobs);
+            st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
             spec.slice = Some(permit.registration());
         }
@@ -429,7 +431,14 @@ pub(super) fn run(
                     // pool looks again each second (hgl-ai#1530).
                     Err(Idle::Wait) if shared => match rx.recv_timeout(LEDGER_POLL) {
                         Ok(event) => (None, event),
-                        Err(mpsc::RecvTimeoutError::Timeout) => (None, None),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if running > 0
+                                && let Some((policy, _)) = admission
+                            {
+                                policy.host.refresh_capacity();
+                            }
+                            (None, None)
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             unreachable!("this thread holds a sender")
                         }
@@ -476,7 +485,9 @@ pub(super) fn run(
             }
 
             let step = state.slots[index].step;
-            if width == 1 {
+            // A serial shared pool also needs the coordinator's ledger
+            // wakes while its one worker runs. Width still limits dispatch.
+            if width == 1 && !shared {
                 drop(guard);
                 let done = ctx.execute(step, spec, st, child);
                 state.finished(index, done, ctx, child);

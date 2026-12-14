@@ -623,7 +623,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
         .await?
         .map(|e| parse_gates(&e.value))
         .unwrap_or_default();
-    let recipe = hgl_ai_build::store::recipe_get(bus, repo, None)
+    let recipe = hgl_ai_build_client::store::recipe_get(bus, repo, None)
         .await
         .map_err(|_| Error::Invalid("unreadable build recipe".into()))?
         .map(|r| r.revision);

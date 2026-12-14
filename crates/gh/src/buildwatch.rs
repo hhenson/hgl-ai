@@ -124,10 +124,12 @@ async fn on_watched_head(
 }
 
 async fn summary(bus: &Bus, id: &str) -> Result<Option<Summary>> {
-    hgl_ai_build::store::run_get(bus, id)
+    hgl_ai_build_client::store::run_get(bus, id)
         .await
         .map_err(|e| match e {
-            hgl_ai_build::store::StoreError::Bus(e @ BusError::Unreachable { .. }) => e.into(),
+            hgl_ai_build_client::store::StoreError::Bus(e @ BusError::Unreachable { .. }) => {
+                e.into()
+            }
             _ => invalid("could not read build summary"),
         })
 }
