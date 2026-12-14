@@ -1088,10 +1088,27 @@ pub(crate) mod ps {
     }
 }
 
-/// Linux fdinfo lists locks on the open file description. An inherited
-/// descriptor can report the original locker's pid, so match the file instead.
+/// Compare fdinfo with fdinfo. On OverlayFS the device printed in a flock
+/// record can differ from the device reported by stat for the same file.
 #[cfg(any(target_os = "linux", test))]
-fn has_turn_flock(info: &str, id: &str) -> bool {
+fn fdinfo_id(info: &str) -> Option<(u64, u64)> {
+    let field = |key: &str| {
+        info.lines()
+            .find_map(|line| line.strip_prefix(key))?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    Some((field("mnt_id:")?, field("ino:")?))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn has_turn_flock(info: &str, id: (u64, u64)) -> bool {
+    // The kernel emits the mount, inode and locks from one open file
+    // description. Its recorded locker pid may belong to an earlier bridge.
+    if fdinfo_id(info) != Some(id) {
+        return false;
+    }
     info.lines()
         .filter_map(|line| line.strip_prefix("lock:"))
         .any(|lock| {
@@ -1099,18 +1116,20 @@ fn has_turn_flock(info: &str, id: &str) -> bool {
             fields.nth(1) == Some("FLOCK")
                 && fields.next() == Some("ADVISORY")
                 && fields.next() == Some("WRITE")
-                && fields.nth(1) == Some(id)
         })
 }
 
 #[test]
 fn only_an_exclusive_flock_on_the_expected_file_counts() {
-    let info = "pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 123 08:01:42 0 EOF\n";
-    assert!(has_turn_flock(info, "08:01:42"));
-    assert!(!has_turn_flock(info, "08:01:43"));
-    assert!(!has_turn_flock("pos:\t0\nino:\t42\n", "08:01:42"));
-    assert!(!has_turn_flock(&info.replace("FLOCK", "POSIX"), "08:01:42"));
-    assert!(!has_turn_flock(&info.replace("WRITE", "READ"), "08:01:42"));
+    let bridge = "mnt_id:\t17\nino:\t42\n";
+    let id = fdinfo_id(bridge).unwrap();
+    let info = format!("{bridge}lock:\t1: FLOCK  ADVISORY  WRITE 123 00:ab:42 0 EOF\n");
+    assert!(has_turn_flock(&info, id));
+    assert!(!has_turn_flock(&info, (18, 42)));
+    assert!(!has_turn_flock(&info, (17, 43)));
+    assert!(!has_turn_flock(bridge, id));
+    assert!(!has_turn_flock(&info.replace("FLOCK", "POSIX"), id));
+    assert!(!has_turn_flock(&info.replace("WRITE", "READ"), id));
 }
 
 #[cfg(target_os = "linux")]
@@ -1118,6 +1137,7 @@ mod imp {
     use super::{MARKER, TreeId, cgroup_procs, signal_group};
     use std::collections::BTreeSet;
     use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::MetadataExt;
 
     pub fn members(t: &TreeId) -> Vec<i32> {
@@ -1125,7 +1145,11 @@ mod imp {
             return Vec::new();
         }
         let me = std::process::id() as i32;
-        let lock_id = t.lock_id();
+        let lock_id = t.lock_id().and_then(|id| {
+            let fd = t.lock.as_ref()?.as_raw_fd();
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+            Some((id, super::fdinfo_id(&info)?))
+        });
         let my_exe = std::fs::read_link("/proc/self/exe").ok();
         let mut out = BTreeSet::new();
         if let Some(cg) = &t.cgroup {
@@ -1155,7 +1179,7 @@ mod imp {
                     continue;
                 }
                 if t.pgid.is_some_and(|g| g == pgrp)
-                    || lock_id.is_some_and(|l| holds(pid, l))
+                    || lock_id.is_some_and(|(lock, id)| holds(pid, lock, id))
                     || marker.as_ref().is_some_and(|m| has_env(pid, m))
                 {
                     out.insert(pid);
@@ -1181,7 +1205,7 @@ mod imp {
         Some((state, ppid, pgrp))
     }
 
-    fn holds(pid: i32, lock: (u64, u64)) -> bool {
+    fn holds(pid: i32, lock: (u64, u64), id: (u64, u64)) -> bool {
         let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
             return false;
         };
@@ -1191,10 +1215,8 @@ mod imp {
             }
             // An inspector can be descheduled between open and flock. Check
             // the identity again in fdinfo in case the fd number was reused.
-            let (dev, ino) = lock;
-            let id = format!("{:02x}:{:02x}:{ino}", libc::major(dev), libc::minor(dev));
             let path = std::path::PathBuf::from(format!("/proc/{pid}/fdinfo")).join(e.file_name());
-            std::fs::read_to_string(path).is_ok_and(|info| super::has_turn_flock(&info, &id))
+            std::fs::read_to_string(path).is_ok_and(|info| super::has_turn_flock(&info, id))
         })
     }
 

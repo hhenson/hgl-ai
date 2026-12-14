@@ -120,13 +120,21 @@ impl FileLock {
         else {
             return Err(invalid());
         };
+        // The layout accepts only ASCII. A Unicode alias such as the Kelvin
+        // sign can otherwise resolve to the same checkout as an ASCII k.
+        if !seat.as_encoded_bytes().is_ascii() || !task.as_encoded_bytes().is_ascii() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "turn lock names must be ASCII",
+            ));
+        }
         let locks = hgl_ai_config::work_locks::ensure(root)?;
         // Seat names are lowercase. Repository names allow mixed ASCII case
         // and even individual directories can have case folding enabled.
         let task = task.to_ascii_lowercase();
         let hash = hex::encode(
             Sha256::new()
-                .chain_update(seat.as_encoded_bytes())
+                .chain_update(seat.to_ascii_lowercase().as_encoded_bytes())
                 .chain_update(b"/")
                 .chain_update(task.as_encoded_bytes())
                 .finalize(),
@@ -439,6 +447,15 @@ mod tests {
         drop((shared, stdin));
         let _held = start(d.path(), &dir).await;
         assert_eq!(std::fs::metadata(&t).unwrap().len(), 0, "emptied again");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_kelvin_sign_alias_cannot_take_a_second_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let _held = start(root.path(), &root.path().join("w1/k-7")).await;
+        let alias = root.path().join("w1/\u{212a}-7");
+        let error = FileLock::try_turn(root.path(), &alias).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test(start_paused = true)]
