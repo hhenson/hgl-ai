@@ -314,7 +314,8 @@ fn unit_test_files(
             retain_spans(
                 &raw,
                 cfg_spans_in(&code, &text, |cfg| {
-                    sets.iter().any(|flags| compiled_under_test(cfg, flags))
+                    compiled_under_test(cfg, &[])
+                        || sets.iter().any(|flags| compiled_under_test(cfg, flags))
                 }),
             )
         } else {

@@ -101,6 +101,36 @@ required-features = ["other"]
 }
 
 #[test]
+fn default_feature_does_not_hide_tests_in_a_shared_module() {
+    let repo = Fixture::new();
+    repo.init();
+    repo.write(
+        "Cargo.toml",
+        r#"
+[package]
+name = "demo"
+version = "0.1.0"
+[features]
+default = ["fixtures"]
+fixtures = []
+"#,
+    );
+    repo.write(
+        "src/lib.rs",
+        r#"
+#[cfg(any(test, feature = "fixtures"))]
+mod tests {
+    #[test]
+    fn inline() { std::process::Command::new("demo").status().unwrap(); }
+}
+"#,
+    );
+    repo.stage();
+    let (stdout, _) = assert_output(repo.check(COMMAND, &["--print"]), 0, &[]);
+    assert_eq!(stdout, "process\tsrc/lib.rs\t1\tTODO\n");
+}
+
+#[test]
 fn resolved_features_reach_inline_tests_and_repository_root_modules() {
     let repo = Fixture::new();
     repo.init();
