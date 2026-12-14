@@ -91,13 +91,15 @@ pub struct Report {
     pub messages: Vec<String>,
     pub positions: Vec<Position>,
     pub stopped: Option<String>,
+    /// The coordinator can refresh stale pins or refill work on a later look.
+    pub awaiting_refill: bool,
     pin_changed: bool,
     /// Obsolete builds that already started and will finish (hgl-ai#1755).
     pub still_running: Vec<String>,
 }
 
 enum Head {
-    Current(String),
+    Current { head: String, draft: bool },
     Blocked(String),
 }
 
@@ -108,14 +110,20 @@ async fn current_head(
     repo: &str,
     pr: u64,
     expected: Option<&str>,
+    allow_draft: bool,
 ) -> Result<Head> {
     let reason = match forge.fetch_pr(repo, pr).await {
         Err(e) if crate::land::queue::missing(&e) => "not found",
         Err(e) => return Err(e),
         Ok(p) if p.merged || p.state != "open" => "not open",
-        Ok(p) if p.draft => "draft",
+        Ok(p) if p.draft && !allow_draft => "draft",
         Ok(p) if expected.is_some_and(|h| h != p.head) => "head changed",
-        Ok(p) => return Ok(Head::Current(p.head)),
+        Ok(p) => {
+            return Ok(Head::Current {
+                head: p.head,
+                draft: p.draft,
+            });
+        }
     };
     Ok(Head::Blocked(format!("{repo} #{pr}: {reason}")))
 }
@@ -153,8 +161,8 @@ async fn project(
             report.stopped = Some(format!("{repo} #{pr}: listed twice"));
             break;
         }
-        match current_head(forge, repo, pr, target.expected.as_deref()).await? {
-            Head::Current(head) => heads.push((pr, head)),
+        match current_head(forge, repo, pr, target.expected.as_deref(), false).await? {
+            Head::Current { head, .. } => heads.push((pr, head)),
             Head::Blocked(reason) => {
                 report.pin_changed = true;
                 report.stopped = Some(reason);
@@ -224,13 +232,19 @@ async fn project(
 /// draft conversion. Even unpinned targets must still have the projected HEAD.
 async fn revalidate(forge: &impl Forge, repo: &str, main: &str, report: &mut Report) -> Result<()> {
     for (i, pos) in report.positions.iter().enumerate() {
-        if let Head::Blocked(reason) = current_head(forge, repo, pos.pr, Some(&pos.head)).await? {
+        if let Head::Blocked(reason) =
+            current_head(forge, repo, pos.pr, Some(&pos.head), false).await?
+        {
             report.pin_changed = true;
             report.positions.truncate(i);
             report.stopped = Some(reason);
             break;
         }
     }
+    confirm_main(forge, repo, main).await
+}
+
+async fn confirm_main(forge: &impl Forge, repo: &str, main: &str) -> Result<()> {
     if forge.main_head(repo).await? != main {
         return Err(Error::Locked(format!(
             "{repo}: main moved during projection"
@@ -247,6 +261,10 @@ struct Record {
     /// has exactly the same pairs as a different request.
     #[serde(default)]
     targets: Vec<Target>,
+    /// Keep the tree at each place in the same revision as its head,
+    /// including path skips and jobs shared across exact pairs.
+    #[serde(default)]
+    position_trees: BTreeMap<u64, String>,
     pairs: BTreeSet<String>,
     /// Projected trees, including queued jobs with no checkout yet.
     #[serde(default)]
@@ -267,6 +285,8 @@ pub struct Queue {
 struct Refill<'a> {
     active: &'a active::Active,
     missing: BTreeMap<(u64, Platform), Position>,
+    /// Even identical pins need a new H1 revision to commit a return.
+    readmitting: bool,
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
@@ -298,15 +318,7 @@ impl Queue {
         .await?;
         let result = async {
             let main = forge.main_head(repo).await?;
-            let recipe = recipe(bus, repo).await?;
-            let request = Replacement {
-                bus,
-                repo,
-                builds,
-                lock: &lock,
-                names,
-                recipe,
-            };
+            let request = Replacement::new(bus, repo, builds, &lock, names).await?;
             if s.gate_ahead(repo) {
                 return Box::pin(request.join(forge, s, &main, targets)).await;
             }
@@ -385,8 +397,15 @@ impl Queue {
             }
         }
         lock.confirm("replace build queue").await?;
+        let position_trees = report
+            .positions
+            .iter()
+            .map(|p| (p.pr, p.tree.clone()))
+            .collect();
         self.revision = Some(
-            if previous.targets == targets
+            if !refill.is_some_and(|r| r.readmitting)
+                && previous.targets == targets
+                && previous.position_trees == position_trees
                 && previous.pairs == pairs
                 && previous.trees == projected
                 && previous.running == running
@@ -399,6 +418,7 @@ impl Queue {
                     &serde_json::to_string(&Record {
                         coordinator: builds.at_ready,
                         targets: targets.to_vec(),
+                        position_trees,
                         pairs,
                         trees: projected,
                         running,
@@ -463,7 +483,7 @@ impl Queue {
     }
 }
 
-struct Replacement<'a> {
+pub(super) struct Replacement<'a> {
     bus: &'a Bus,
     repo: &'a str,
     builds: &'a GateBuilds,
@@ -472,12 +492,80 @@ struct Replacement<'a> {
     recipe: u64,
 }
 
-async fn recipe(bus: &Bus, repo: &str) -> Result<u64> {
-    Ok(store::recipe_get(bus, repo, None)
-        .await
-        .map_err(store_err)?
-        .ok_or_else(|| invalid(format!("no recipe for {repo} on the hub")))?
-        .revision)
+impl<'a> Replacement<'a> {
+    pub(super) async fn new(
+        bus: &'a Bus,
+        repo: &'a str,
+        builds: &'a GateBuilds,
+        lock: &'a LandLock,
+        names: Vec<String>,
+    ) -> Result<Self> {
+        let recipe = store::recipe_get(bus, repo, None)
+            .await
+            .map_err(store_err)?
+            .ok_or_else(|| invalid(format!("no recipe for {repo} on the hub")))?
+            .revision;
+        Ok(Self {
+            bus,
+            repo,
+            builds,
+            lock,
+            names,
+            recipe,
+        })
+    }
+
+    /// Manual and Ready admission each hold the queue lease. Order the
+    /// scan after any previous owner's last possible delivery, including
+    /// an in-flight send to a different builder (GateBuilds::dispatch).
+    async fn admission_scan(&self, forge: &impl Forge, record: &Record) -> Result<active::Active> {
+        self.bus.reserve_note_position().await?;
+        active::Active::read(self.bus, forge, None, self.repo, self.recipe, record).await
+    }
+
+    /// A manual request may already have sent this tree for a different pair.
+    /// Keep Ready on actual main and leave exact-pair recovery to the gate.
+    pub(super) async fn ready(
+        &self,
+        forge: &impl Forge,
+        trees: &LandingTrees,
+        pr: u64,
+        head: &str,
+        main: &str,
+    ) -> Result<Vec<VerdictResult>> {
+        let (bus, repo, recipe) = (self.bus, self.repo, self.recipe);
+        let requests = Requests::Ready(self.builds, self.lock);
+        let active = Box::pin(self.admission_scan(forge, &Record::default())).await?;
+        let mut states = Vec::new();
+        for name in &self.names {
+            let want = Want {
+                repo,
+                pr,
+                name,
+                head,
+                main,
+                recipe,
+            };
+            let state = if let Some((id, source)) = active.other_pair(&want, trees).await {
+                match Box::pin(verdict_for(bus, Requests::InspectAhead, Some(trees), &want)).await?
+                {
+                    super::VerdictState::Missing(_) => {
+                        self.builds
+                            .reused
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(name.clone(), source.clone());
+                        super::VerdictState::Building(id.into())
+                    }
+                    state => state,
+                }
+            } else {
+                Box::pin(verdict_for(bus, requests, Some(trees), &want)).await?
+            };
+            states.push((name.clone(), state));
+        }
+        Ok(states)
+    }
 }
 
 mod active;

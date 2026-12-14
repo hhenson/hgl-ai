@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-hgl-ai-build.workspace = true
+hgl-ai-build-client.workspace = true
 hgl-ai-forge.workspace = true
 hgl-ai-proto.workspace = true
 hgl-ai-config.workspace = true

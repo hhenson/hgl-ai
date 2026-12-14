@@ -2,7 +2,7 @@
 //! requests before sending either. Never journal a pass: read both protected
 //! receipts against the active recipe again before publication.
 
-use hgl_ai_build::{Recipe, request, store};
+use hgl_ai_build_client::{Recipe, request, store};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildJob, BuildStatus, Platform, RELEASE_BUILD_VERSION, ReceiptCheck,
@@ -346,7 +346,7 @@ impl Request {
                 .await
                 .map_err(store_error)?
                 .as_ref()
-                .is_some_and(hgl_ai_build::orphan::is_orphan_stop)
+                .is_some_and(store::is_orphan_stop)
         {
             return Ok(true);
         }

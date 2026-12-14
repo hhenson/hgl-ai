@@ -214,6 +214,14 @@ impl TriggerSkip {
     }
 }
 
+/// Per-step ccache outcomes, independent of Cargo freshness.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CxxStats {
+    pub hits: u32,
+    pub misses: u32,
+    pub uncacheable: u32,
+}
+
 /// The failed execution preceding a retry. Its log is addressed as STEP@first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailedAttempt {
@@ -248,6 +256,12 @@ pub struct StepSummary {
     /// Time spent awaiting step admission after prerequisites were satisfied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait_ms: Option<u64>,
+    /// Pooled dispatch grant, before smaller recipe environment limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<usize>,
+    /// CMAKE_BUILD_PARALLEL_LEVEL exported at dispatch when below the grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmake_jobs: Option<usize>,
     /// User and system time of the step's process tree, where measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_ms: Option<u64>,
@@ -259,6 +273,8 @@ pub struct StepSummary {
     /// `hit`, `partial` or `miss`, where the parser can tell (cargo's fresh artifacts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cxx_cache: Option<CxxStats>,
     /// `memory` or `time` when a cap ended it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<String>,
@@ -302,11 +318,14 @@ impl StepSummary {
             exit: None,
             wall_ms: 0,
             admission_wait_ms: None,
+            jobs: None,
+            cmake_jobs: None,
             start_offset_ms: None,
             cpu_ms: None,
             peak_bytes: None,
             cap_bytes: None,
             cache: None,
+            cxx_cache: None,
             limit: None,
             reason: None,
             selection: None,
@@ -744,6 +763,9 @@ pub struct BuilderRecord {
     /// The builder can reconstruct and verify the ordered train_base of a job.
     #[serde(default)]
     pub projected_bases: bool,
+    /// Recipe reader revision, independent of the package version on development builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_schema: Option<u32>,
     #[serde(default, skip_serializing_if = "crate::Power::awake")]
     pub power: crate::Power,
     pub label: String,

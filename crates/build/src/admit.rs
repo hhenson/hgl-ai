@@ -642,4 +642,4 @@ fn expired(value: &[u8], created: i64, cutoff: i64, now_secs: i64) -> bool {
     }
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
