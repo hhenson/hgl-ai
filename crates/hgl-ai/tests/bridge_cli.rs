@@ -478,7 +478,7 @@ fn trees_are_listed_and_removed_on_this_host() {
     assert_eq!(again.output().unwrap().status.code(), Some(1));
 
     // A tree whose turn lock is held (a running turn) is not removed.
-    let lock = hgl_ai_bridge::lock::FileLock::turn(&c4.dir.join("turn.lock"))
+    let lock = hgl_ai_bridge::lock::FileLock::try_turn(trees.layout().root(), &c4.dir)
         .unwrap()
         .unwrap();
     let mut busy = hgl(&p, &["tree", "remove", "w1", "demo", "4"]);
@@ -605,7 +605,7 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
     assert_eq!(before.len(), 1);
 
     // A turn holds the tree's lock: refused, and the record kept.
-    let lock = hgl_ai_bridge::lock::FileLock::turn(&tree.dir.join(hgl_ai_bridge::lock::TURN_LOCK))
+    let lock = hgl_ai_bridge::lock::FileLock::try_turn(trees.layout().root(), &tree.dir)
         .unwrap()
         .unwrap();
     let o = refused(&[key.as_str(), moved]);

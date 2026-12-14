@@ -397,11 +397,14 @@ impl<B: BusApi> Bridge<B> {
         control: &SeatControl,
     ) {
         let ds: Vec<Arc<B::Delivery>> = lock(&r.deliveries).clone();
+        let tree = lock(&r.slot).take();
         let out = match out {
-            Ok(o) => o,
+            Ok(o) => {
+                drop(tree);
+                o
+            }
             Err(e) => {
                 // The turn task panicked or was cancelled: kill its tree, then count it.
-                let tree = lock(&r.slot).clone();
                 if let Some(t) = tree {
                     proc::reap(&t, self.opts.kill_grace, Duration::from_secs(10)).await;
                 }

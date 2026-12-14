@@ -1,7 +1,7 @@
 //! Remove the exact displaced generation after power failover.
 
 use hgl_ai_bridge::lock::FileLock;
-use hgl_ai_bridge::{Bridge, BusApi, lock::TURN_LOCK};
+use hgl_ai_bridge::{Bridge, BusApi};
 use hgl_ai_bus::{BusError, power::DisplacedTree};
 use hgl_ai_proto::Seat;
 
@@ -46,16 +46,12 @@ impl Service {
         if !matches_generation()? {
             return Ok(());
         }
-        let guard = FileLock::salvage_turn(&dir.join(TURN_LOCK), host.options().kill_grace)
+        let guard = crate::cleanup::removal_lock(layout.root(), &dir, host.options().kill_grace)
             .await
-            .map_err(|e| BusError::Nats(format!("checking displaced turn: {e}")))?
-            .ok_or_else(|| BusError::Nats("displaced turn still holds its tree".into()))?;
+            .map_err(|e| BusError::Nats(format!("checking displaced turn: {e}")))?;
         if !matches_generation()? {
             return Ok(());
         }
-        let lock_id = guard
-            .id()
-            .ok_or_else(|| BusError::Nats("cannot identify the displaced turn lock".into()))?;
         crate::cleanup::stop_tree_runs(host, seat, &dir)
             .await
             .map_err(BusError::Nats)?;
@@ -63,19 +59,23 @@ impl Service {
         let generation = tree.clone();
         let seat = seat.clone();
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
             let tree = generation;
-            trees.remove_guarded_generation(
-                &seat,
-                &tree.task,
-                tree.review,
-                lock_id,
-                (&tree.created_at, tree.seq, tree.handoff_seq),
-            )
+            let removed = trees
+                .remove_generation(
+                    &seat,
+                    &tree.task,
+                    tree.review,
+                    Some((&tree.created_at, tree.seq, tree.handoff_seq)),
+                )
+                .map_err(|_| BusError::Nats("sleep salvage failed".into()))?;
+            if removed.is_some() {
+                guard
+                    .clear()
+                    .map_err(|e| BusError::Nats(format!("clearing displaced turn: {e}")))?;
+            }
+            Ok::<_, BusError>(())
         })
         .await
         .map_err(|_| BusError::Nats("sleep salvage interrupted".into()))?
-        .map_err(|_| BusError::Nats("sleep salvage failed".into()))?;
-        Ok(())
     }
 }

@@ -1026,6 +1026,11 @@ impl Launch {
         Ok(())
     }
 
+    /// Keep the bridge's lock files private even if a seat is granted all clones.
+    pub fn deny_work_locks(&mut self, work_root: &Path) -> io::Result<()> {
+        self.deny_tree(&hgl_ai_config::work_locks::ensure(work_root)?)
+    }
+
     /// Deny a credential directory after all broad grants.
     pub fn deny_tree(&mut self, path: &Path) -> io::Result<()> {
         let real = path.canonicalize()?;
@@ -1513,6 +1518,25 @@ mod tests {
         );
         run.final_rules.clear();
         assert!(run.with_launcher(&canary, OsStr::new("cli")).is_err());
+    }
+
+    #[test]
+    fn seat_denies_the_lock_directory_even_with_a_writable_clones_grant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let clones = root.join("clones");
+        fs::create_dir(&clones).unwrap();
+        let mut run = fixture(&root, Role::Seat, Mode::MultiUser);
+        run.deny_work_locks(&root).unwrap();
+        run.grant(&clones, true).unwrap();
+        let (key, _) = run
+            .params
+            .iter()
+            .find(|(_, path)| path == clones.join(".locks").as_os_str())
+            .unwrap();
+        assert!(run.final_rules.contains(&format!(
+            r#"(deny file-read* file-write* (subpath (param "{key}")))"#
+        )));
     }
 
     #[test]

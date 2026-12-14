@@ -4,8 +4,7 @@
 //! - Candidate: a task directory whose `task.json` reads and names that directory (its seat,
 //!   task and kind), idle by its turn lock (not held) and its turns' traces (logs, prompts,
 //!   `build-logs`: none for [`QUIET`]), never by its build output's times. It is judged and
-//!   removed under the turn lock, taken first. A directory without one is never selected:
-//!   it is listed as `unowned`.
+//!   removed under the turn lock, taken before measuring.
 //! - Deletable: only the tree's [`BUILD_DIR`], the turn's `CARGO_TARGET_DIR` and where
 //!   `hgl-ai build run` writes its outputs (`build/target`, `build/intermediates`): a real
 //!   directory (no symlink), its canonical path inside the task directory and outside its
@@ -20,7 +19,7 @@ use std::time::{Duration, SystemTime};
 use hgl_ai_config::Reclaim;
 use hgl_ai_tree::{Layout, TaskFile};
 
-use hgl_ai_bridge::lock::TURN_LOCK;
+use hgl_ai_bridge::lock::FileLock;
 
 /// A task tree's build output: the turn's `CARGO_TARGET_DIR` (crates/roles/src/turn.rs) and
 /// `hgl-ai build run`'s `$HGL_AI_BUILD_DIR`.
@@ -162,68 +161,6 @@ fn real_file(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
 }
 
-/// A task directory's turn lock, taken by the pass (review 6123735075): opened as it is,
-/// never created, never followed through a symlink, never truncated or written. Unlocked
-/// on drop.
-struct TurnLock(std::fs::File);
-
-impl Drop for TurnLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        // SAFETY: flock(2) on our own open descriptor.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-enum Lock {
-    Taken(TurnLock),
-    /// A turn holds it.
-    Held,
-    /// No lock to take as it is: the reason.
-    Refused(&'static str),
-}
-
-/// Take `dir`'s turn lock without creating or following anything, and check it is still
-/// the file at its path.
-fn take_turn_lock(dir: &Path) -> Lock {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let path = dir.join(TURN_LOCK);
-    let f = match std::fs::OpenOptions::new()
-        .read(true)
-        // Non-blocking: a FIFO planted as `turn.lock` returns at once, and is refused as no
-        // regular file (review 6124043474).
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Lock::Refused("no turn lock"),
-        Err(_) => return Lock::Refused("its turn lock is a symlink or unreadable"),
-    };
-    let Ok(held) = f.metadata() else {
-        return Lock::Refused("its turn lock is unreadable");
-    };
-    if !held.is_file() {
-        return Lock::Refused("its turn lock is not a file");
-    }
-    // SAFETY: flock(2) on our own open descriptor.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
-            Lock::Held
-        } else {
-            Lock::Refused("its turn lock cannot be taken")
-        };
-    }
-    let lock = TurnLock(f);
-    // The file locked is the one at the path now: not swapped since it was opened.
-    match std::fs::symlink_metadata(&path) {
-        Ok(now) if now.is_file() && (now.dev(), now.ino()) == (held.dev(), held.ino()) => {
-            Lock::Taken(lock)
-        }
-        _ => Lock::Refused("its turn lock was replaced"),
-    }
-}
-
 /// Why the task directory `dir` is not one the pass may act on, as it is now: its seat
 /// directory and itself real directories two levels below `root` (canonical path too),
 /// its `task.json` a regular file naming it. `Ok` gives the task file.
@@ -291,15 +228,15 @@ fn reclaim_with(
             continue;
         }
         before_lock(dir);
-        // Rule 7: the turn lock first, as it is (review 6123735075).
-        let _lock = match take_turn_lock(dir) {
-            Lock::Taken(l) => l,
-            Lock::Held => {
+        // Rule 7: hold the name across measurement and removal.
+        let _lock = match FileLock::try_turn(root, dir) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
                 report.lines.push(skip(&build, "in use by a turn"));
                 continue;
             }
-            Lock::Refused(why) => {
-                report.lines.push(skip(dir, why));
+            Err(e) => {
+                report.lines.push(skip(dir, &format!("turn lock: {e}")));
                 continue;
             }
         };
@@ -371,7 +308,7 @@ fn reclaim_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_bridge::lock::FileLock;
+    use hgl_ai_bridge::lock::TURN_LOCK;
 
     const OLD: Duration = Duration::from_secs(3 * 86_400 + 3600);
 
@@ -561,9 +498,7 @@ mod tests {
         let l = layout(&d);
         let (dir, f) = tree(&l, "w1", 1, OLD);
         let trees = [(dir.clone(), f)];
-        let held = FileLock::try_exclusive(&dir.join(TURN_LOCK))
-            .unwrap()
-            .unwrap();
+        let held = FileLock::try_turn(l.root(), &dir).unwrap().unwrap();
         let on = reclaim(&l, &trees, 0, Reclaim::On, observed());
         assert_eq!(
             on.lines,
@@ -575,9 +510,7 @@ mod tests {
         drop(held);
         // A turn with an up-to-date build (no build output rewritten) just before the lock.
         let on = reclaim_with(&l, &trees, 0, Reclaim::On, observed(), |task| {
-            let held = FileLock::try_exclusive(&task.join(TURN_LOCK))
-                .unwrap()
-                .unwrap();
+            let held = FileLock::try_turn(l.root(), task).unwrap().unwrap();
             std::fs::write(task.join("log/turn-2.out"), "cargo build: Fresh").unwrap();
             drop(held);
         });
@@ -660,33 +593,33 @@ mod tests {
         }
     }
 
-    /// Review 6123735075 (P1, probe 2): a `turn.lock` that is a symlink is neither followed
-    /// nor written; a missing one is not created.
+    /// Review 6123735075: a link at the private lock is refused. The legacy file is optional.
     #[test]
-    fn the_turn_lock_is_never_created_followed_or_written() {
+    fn the_turn_lock_is_never_followed_or_written_by_reclaim() {
         let d = tempfile::tempdir().unwrap();
         let l = layout(&d);
         let (dir, f) = tree(&l, "w1", 1, OLD);
-        std::fs::remove_file(dir.join(TURN_LOCK)).unwrap();
-        std::os::unix::fs::symlink(dir.join("src/lib.rs"), dir.join(TURN_LOCK)).unwrap();
+        let lock = FileLock::try_turn(l.root(), &dir)
+            .unwrap()
+            .unwrap()
+            .path()
+            .to_owned();
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(dir.join("src/lib.rs"), &lock).unwrap();
         let trees = [(dir.clone(), f)];
         for mode in [Reclaim::DryRun, Reclaim::On] {
             let r = reclaim(&l, &trees, 0, mode, observed());
             assert!(
-                r.render()
-                    .contains("skip w1/demo-1 its turn lock is a symlink or unreadable\n"),
+                r.render().contains("skip w1/demo-1 turn lock:"),
                 "{}",
                 r.render()
             );
         }
         untouched(&dir);
+        std::fs::remove_file(&lock).unwrap();
         std::fs::remove_file(dir.join(TURN_LOCK)).unwrap();
         let r = reclaim(&l, &trees, 0, Reclaim::DryRun, observed());
-        assert!(
-            r.render().contains("skip w1/demo-1 no turn lock\n"),
-            "{}",
-            r.render()
-        );
+        assert_eq!(r.removed().len(), 1, "{}", r.render());
         assert!(!dir.join(TURN_LOCK).exists(), "not created");
         // A task directory gone just before the lock stays gone.
         std::fs::write(dir.join(TURN_LOCK), "").unwrap();
@@ -748,7 +681,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let l = layout(&d);
         let (dir, f) = tree(&l, "w1", 1, OLD);
-        let lock = dir.join(TURN_LOCK);
+        let lock = FileLock::try_turn(l.root(), &dir)
+            .unwrap()
+            .unwrap()
+            .path()
+            .to_owned();
         std::fs::remove_file(&lock).unwrap();
         let c = std::ffi::CString::new(lock.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: a valid NUL-terminated path.
@@ -765,7 +702,7 @@ mod tests {
             .expect("the pass returned");
         assert!(
             r.render()
-                .contains("skip w1/demo-1 its turn lock is not a file\n"),
+                .contains("skip w1/demo-1 turn lock: the turn lock is not a regular file\n"),
             "{}",
             r.render()
         );

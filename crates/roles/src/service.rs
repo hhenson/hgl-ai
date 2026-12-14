@@ -137,18 +137,25 @@ impl<B: BusApi> RoleService<B> for Service {
                 .layout()
                 .task_dir(&seat, &task, review)
                 .map_err(|e| e.to_string())?;
-            let guard = crate::cleanup::removal_lock(&dir).await?;
-            if guard.is_some() {
+            let guard = crate::cleanup::removal_lock(
+                self.trees.layout().root(),
+                &dir,
+                host.options().kill_grace,
+            )
+            .await?;
+            if dir.try_exists().map_err(|e| e.to_string())? {
                 crate::cleanup::stop_tree_runs(host, &seat, &dir).await?;
             }
             let trees = self.trees.clone();
             tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                trees.remove(&seat, &task, review)
+                let removed = trees
+                    .remove(&seat, &task, review)
+                    .map_err(|e| e.to_string())?;
+                guard.clear().map_err(|e| e.to_string())?;
+                Ok(removed)
             })
             .await
             .map_err(|e| format!("removal panicked: {e}"))?
-            .map_err(|e| e.to_string())
         }
         .boxed()
     }

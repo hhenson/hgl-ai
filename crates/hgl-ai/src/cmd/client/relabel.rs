@@ -4,7 +4,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
-use hgl_ai_bridge::lock::{FileLock, TURN_LOCK};
+use hgl_ai_bridge::lock::FileLock;
 use hgl_ai_bus::{Bus, power::ServiceRecord, read_credential};
 use hgl_ai_config::Config;
 use hgl_ai_proto::{Seat, build::builder_key, seat_lock_key};
@@ -347,7 +347,7 @@ async fn quiet_labels(
     Ok(labels.into_iter().collect())
 }
 
-/// Check the two layout levels without sizing trees or creating any files.
+/// Check the two layout levels without sizing trees or changing their contents.
 fn guard_turns(root: &Path) -> anyhow::Result<Vec<FileLock>> {
     let mut locks = Vec::new();
     let seats = match fs::read_dir(root) {
@@ -372,15 +372,14 @@ fn guard_turns(root: &Path) -> anyhow::Result<Vec<FileLock>> {
             if name != INBOX && parse_task_dir_name(&name).is_none() || !task.path().is_dir() {
                 continue;
             }
-            let path = task.path().join(TURN_LOCK);
-            match FileLock::existing_turn(&path) {
+            let path = task.path();
+            match FileLock::try_turn(root, &path) {
                 Ok(Some(lock)) => locks.push(lock),
                 Ok(None) => {
                     return Err(
                         NotReady(format!("a turn lock is held at {}", path.display())).into(),
                     );
                 }
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
             }
         }

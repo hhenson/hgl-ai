@@ -38,8 +38,8 @@ pub const NOTE_TOKEN_ENV: &str = "HGL_AI_NOTE_TOKEN";
 pub trait TurnLock: Sync {
     /// Write the prompt and return an input descriptor that keeps the lock held.
     fn input(&self, input: &[u8]) -> std::io::Result<std::fs::File>;
-    /// The device and inode used to find processes holding the lock.
-    fn id(&self) -> Option<(u64, u64)>;
+    /// Retain the open descriptor even if the turn task is cancelled.
+    fn descriptor(&self) -> Arc<std::fs::File>;
     /// The lock path for diagnostics and systems that find holders by name.
     fn path(&self) -> &std::path::Path;
 }
@@ -211,18 +211,26 @@ pub struct Limits {
 }
 
 /// How to find the processes of one turn.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct TreeId {
     /// The cap's cgroup directory: the turn's slice, or its scope when there is no slice.
     pub cgroup: Option<PathBuf>,
-    /// Device and inode of the turn lock.
-    pub lock: Option<(u64, u64)>,
+    /// Keep the lock open across the listing, including a reap after a panic.
+    pub lock: Option<Arc<std::fs::File>>,
     /// The turn lock's path, for systems that find its holders by name (`lsof`).
     pub lock_path: Option<PathBuf>,
     /// The value of [`MARKER`] in the turn's environment.
     pub marker: Option<String>,
     /// The process group the agent leads.
     pub pgid: Option<i32>,
+}
+
+impl TreeId {
+    fn lock_id(&self) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = self.lock.as_ref()?.metadata().ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
 }
 
 /// Where a running turn publishes its [`TreeId`], so a caller can reap it after a panic.
@@ -604,7 +612,7 @@ async fn run_with_env(
     }
     let mut tree = TreeId {
         cgroup: None,
-        lock: lock.and_then(TurnLock::id),
+        lock: lock.map(TurnLock::descriptor),
         lock_path: lock.map(|l| l.path().to_path_buf()),
         marker: Some(marker.to_string()),
         pgid: None,
@@ -950,11 +958,20 @@ pub(crate) mod ps {
             .spawn();
         let mut child = child?;
         let mut buf = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            let _ = out.take(LIST).read_to_end(&mut buf);
+        let read = child
+            .stdout
+            .take()
+            .unwrap()
+            .take(LIST + 1)
+            .read_to_end(&mut buf);
+        if read.is_err() || buf.len() as u64 > LIST {
+            let _ = child.kill();
         }
-        let _ = child.kill();
-        let _ = child.wait();
+        let status = child.wait()?;
+        read?;
+        if !status.success() || buf.len() as u64 > LIST {
+            return Err(std::io::Error::other("incomplete lock holder listing"));
+        }
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
@@ -988,6 +1005,44 @@ pub(crate) mod ps {
             run("lsof")
         }
         .unwrap_or_default()
+    }
+
+    /// A path-based listing is evidence only while it names the held descriptor.
+    pub fn verified_holders(
+        path: &Path,
+        id: (u64, u64),
+        list: impl FnOnce(&Path) -> Vec<i32>,
+    ) -> Vec<i32> {
+        use std::os::unix::fs::MetadataExt as _;
+        let matches = || {
+            path.symlink_metadata()
+                .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == id)
+        };
+        if !matches() {
+            return Vec::new();
+        }
+        let pids = list(path);
+        if matches() { pids } else { Vec::new() }
+    }
+
+    #[test]
+    fn a_changed_lock_invalidates_the_listing() {
+        use std::os::unix::fs::MetadataExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("lock");
+        let file = std::fs::File::create(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let id = (meta.dev(), meta.ino());
+        assert_eq!(verified_holders(&path, id, |_| vec![42]), [42]);
+        assert!(
+            verified_holders(&path, id, |p| {
+                std::fs::remove_file(p).unwrap();
+                std::fs::File::create(p).unwrap();
+                vec![42]
+            })
+            .is_empty()
+        );
+        assert!(verified_holders(&path, id, |_| panic!("wrong file")).is_empty());
     }
 
     /// The processes that have `path` open.
@@ -1044,6 +1099,7 @@ mod imp {
             return Vec::new();
         }
         let me = std::process::id() as i32;
+        let lock_id = t.lock_id();
         let my_exe = std::fs::read_link("/proc/self/exe").ok();
         let mut out = BTreeSet::new();
         if let Some(cg) = &t.cgroup {
@@ -1073,7 +1129,7 @@ mod imp {
                     continue;
                 }
                 if t.pgid.is_some_and(|g| g == pgrp)
-                    || t.lock.is_some_and(|l| holds(pid, l))
+                    || lock_id.is_some_and(|l| holds(pid, l))
                     || marker.as_ref().is_some_and(|m| has_env(pid, m))
                 {
                     out.insert(pid);
@@ -1151,13 +1207,17 @@ mod imp {
                     .map(|(p, _, _)| *p),
             );
         }
-        if let Some(p) = &t.lock_path {
+        if let (Some(p), Some(id)) = (&t.lock_path, t.lock_id()) {
             let live: BTreeSet<i32> = table
                 .iter()
                 .filter(|(_, _, z)| !z)
                 .map(|(p, _, _)| *p)
                 .collect();
-            out.extend(ps::holders(p).into_iter().filter(|p| live.contains(p)));
+            out.extend(
+                ps::verified_holders(p, id, ps::holders)
+                    .into_iter()
+                    .filter(|p| live.contains(p)),
+            );
         }
         out.into_iter().filter(|p| *p != me && *p > 1).collect()
     }

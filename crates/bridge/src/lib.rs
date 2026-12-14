@@ -666,6 +666,8 @@ impl<B: BusApi> Bridge<B> {
         config_id: Option<hgl_ai_bus::upgrade::BinaryId>,
         seat_updates: Option<watch::Sender<Vec<SeatConfig>>>,
     ) -> Result<()> {
+        hgl_ai_config::work_locks::ensure(self.roles.work_root())
+            .map_err(|e| BridgeError::Invalid(format!("checking bridge lock directory: {e}")))?;
         let seats = self.select(only)?;
         if seats.is_empty() && !self.cfg.node_policy().main_node {
             return Err(BridgeError::Invalid(

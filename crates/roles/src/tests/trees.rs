@@ -66,7 +66,12 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
             title: h.title.clone(),
         },
     );
-    let path = dir.join(hgl_ai_bridge::lock::TURN_LOCK);
+    let path = FileLock::try_turn(&h.work(), &dir)
+        .unwrap()
+        .unwrap()
+        .path()
+        .to_owned();
+    std::fs::remove_file(&path).unwrap();
     let unrelated = h.root.join("unrelated");
     std::fs::write(&unrelated, "keep this file").unwrap();
     std::os::unix::fs::symlink(&unrelated, &path).unwrap();
@@ -82,7 +87,7 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
         "{refused}"
     );
     assert_eq!(
-        std::fs::read_to_string(unrelated).unwrap(),
+        std::fs::read_to_string(&unrelated).unwrap(),
         "keep this file"
     );
     assert!(log(&proved).join("pid").is_file());
@@ -117,9 +122,16 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     );
 
     std::fs::write(log(&unproved).join("pid"), i32::MAX.to_string()).unwrap();
-    std::fs::remove_file(&path).unwrap();
+    let mut other = unrelated_holder(&unrelated);
+    std::os::unix::fs::symlink(&unrelated, dir.join("turn.lock")).unwrap();
     roles.salvage(&bridge, &seat, &generation).await.unwrap();
+    assert!(other.wait().unwrap().success());
     assert!(!dir.exists());
+    assert_eq!(std::fs::read(path).unwrap(), b"");
+    assert_eq!(
+        std::fs::read_to_string(unrelated).unwrap(),
+        "keep this file"
+    );
     assert_eq!(
         store::run_get(bus, &unproved.id)
             .await
@@ -1365,7 +1377,7 @@ async fn a_review_set_waits_while_another_process_holds_a_members_tree() {
     }))
     .unwrap();
     hgl_ai_tree::write_task(&held_dir, &earlier).unwrap();
-    let held = turn_lock_paused(&held_dir.join(hgl_ai_bridge::lock::TURN_LOCK)).await;
+    let held = turn_lock_paused(&held_dir).await;
     let (tx, j) = h.start(&["r1"]);
     let notes = set_reviews(&[(5, &a_head), (6, &b_head)]);
     let a = h.bus.push("r1", notes[0].clone());

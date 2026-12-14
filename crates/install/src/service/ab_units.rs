@@ -333,7 +333,7 @@ pub(super) async fn wait_drained(
     }
 }
 
-/// The host's open turns: the held `turn.lock` files under `<work_root>/<seat>/<task>`.
+/// The host's open turns, including strays whose checkouts are gone.
 /// Read-only: nothing is created or followed through a link; an error (a missing
 /// directory, a replacement) counts as free.
 #[cfg(not(unix))]
@@ -343,30 +343,23 @@ fn open_turns(_work_root: &Path) -> usize {
 
 #[cfg(unix)]
 fn open_turns(work_root: &Path) -> usize {
-    turn_locks(work_root)
-        .into_iter()
-        .filter(|p| held(p))
-        .count()
-}
-
-/// The `turn.lock` paths under `<work_root>/<seat>/<task>`; nothing is created, and a
-/// missing directory has none. Only directories are walked: a file or a link at a
-/// seat's or task's place is skipped.
-#[cfg(unix)]
-fn turn_locks(work_root: &Path) -> Vec<PathBuf> {
-    let dir = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir());
-    let mut locks = Vec::new();
-    if let Ok(seats) = std::fs::read_dir(work_root) {
-        for seat in seats.flatten().filter(dir) {
-            let Ok(tasks) = std::fs::read_dir(seat.path()) else {
-                continue;
-            };
-            for task in tasks.flatten().filter(dir) {
-                locks.push(task.path().join("turn.lock"));
-            }
-        }
+    let dir = hgl_ai_config::work_locks::path(work_root);
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return 0;
     }
-    locks
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            hgl_ai_config::work_locks::is_turn_lock(&name)
+                && entry.file_type().is_ok_and(|t| t.is_file())
+                && held(&entry.path())
+        })
+        .count()
 }
 
 /// Whether another process holds an exclusive lock on `path`. Read-only: nothing is
@@ -1594,24 +1587,17 @@ mod tests {
     fn open_turns_counts_held_turn_locks_only() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path();
-        assert!(turn_locks(work).is_empty(), "no work root");
-        let task = |seat: &str, name: &str| work.join(seat).join(name);
-        std::fs::create_dir_all(task("w1", "demo-7")).unwrap();
-        std::fs::create_dir_all(task("w2", "demo-8")).unwrap();
-        std::fs::write(task("w2", "demo-8").join("prompts"), b"other").unwrap();
-        let locked = task("w1", "demo-7").join("turn.lock");
+        assert_eq!(open_turns(work), 0);
+        let locks = hgl_ai_config::work_locks::ensure(work).unwrap();
+        let turn = |hex: &str| locks.join(format!("turn-{}.lock", hex.repeat(64)));
+        let locked = turn("a");
         std::fs::File::create(&locked).unwrap();
-        // The walk names every task's lock, present or not; other files count nothing.
-        let mut locks = turn_locks(work);
-        locks.sort();
-        assert_eq!(
-            locks,
-            [
-                task("w1", "demo-7").join("turn.lock"),
-                task("w2", "demo-8").join("turn.lock")
-            ],
-            "one lock path per task"
-        );
+        std::fs::File::create(turn("b")).unwrap();
+        let other = std::fs::File::create(locks.join("registry-a.lock")).unwrap();
+        other.try_lock().unwrap();
+        let clone = std::fs::File::create(locks.join("turn-example.lock")).unwrap();
+        clone.try_lock().unwrap();
+        std::os::unix::fs::symlink(&locked, turn("c")).unwrap();
         assert!(!held(&locked), "a free lock");
         assert_eq!(open_turns(work), 0, "a missing and a free lock");
         let held_file = std::fs::OpenOptions::new()

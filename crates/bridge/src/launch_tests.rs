@@ -5,16 +5,85 @@ use std::time::Duration;
 use hgl_ai_cap::Method;
 use tokio::sync::watch;
 
-use crate::lock::FileLock;
+use crate::lock::{FileLock, Purpose, TurnLock as Acquisition};
 use crate::proc::{CmdSpec, Ended, Run, Stop, TurnLock, alive, run, testing::*};
+
+async fn start(root: &std::path::Path) -> FileLock {
+    match FileLock::turn(root, &root.join("w1/demo-1"), Purpose::Start)
+        .await
+        .unwrap()
+    {
+        Acquisition::Taken(lock) => lock,
+        Acquisition::Busy(why) => panic!("unexpected contention: {why}"),
+    }
+}
+
+/// A child keeps the old descriptor open while the name is reused. A second
+/// child holds only the file named by a legacy link.
+#[tokio::test]
+async fn replacing_the_checkout_does_not_replace_its_lock_or_its_holder() {
+    use std::process::{Command, Stdio};
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("w1/demo-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let child = |file: std::fs::File| {
+        Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(file)
+            .spawn()
+            .unwrap()
+    };
+    let outside = d.path().join("outside");
+    let mut unrelated = child(std::fs::File::create(&outside).unwrap());
+    let lock = start(d.path()).await;
+    let id = lock.id();
+    let slot = crate::proc::TreeSlot::default();
+    let run = run(
+        &sh("cat", d.path()),
+        limits(10_000, Method::Rlimit),
+        no_stop(),
+        Some(&lock),
+        &marker("published-lock"),
+        Some(&slot),
+        |_| {},
+        None,
+        None,
+    )
+    .await;
+    assert!(run.ended.success());
+    drop(lock);
+    // After cancellation, the published identity keeps the descriptor alive.
+    assert!(FileLock::try_turn(d.path(), &dir).unwrap().is_none());
+    let published = slot.lock().unwrap().take().unwrap();
+    let mut stray = child(published.lock.unwrap().try_clone().unwrap());
+    std::fs::remove_dir(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(outside, dir.join("turn.lock")).unwrap();
+    assert!(matches!(
+        FileLock::turn(d.path(), &dir, Purpose::Start)
+            .await
+            .unwrap(),
+        Acquisition::Busy(_)
+    ));
+    let result = FileLock::turn(d.path(), &dir, Purpose::Reap(Duration::from_secs(1)))
+        .await
+        .unwrap();
+    let stray_status = stray.wait().unwrap();
+    assert!(unrelated.wait().unwrap().success());
+    match result {
+        Acquisition::Taken(held) => {
+            assert_eq!(held.id(), id);
+            assert!(!stray_status.success());
+        }
+        Acquisition::Busy(why) => panic!("stray still holds the lock: {why}"),
+    }
+}
 
 #[tokio::test]
 async fn time_limit_and_leftovers_die_before_run_returns() {
     for m in methods() {
         let d = tempfile::tempdir().unwrap();
-        let lock = FileLock::turn(&d.path().join("turn.lock"))
-            .unwrap()
-            .unwrap();
+        let lock = start(d.path()).await;
 
         // 1. Time limit: a stuck command ends as `TimedOut` within the existing bounds.
         //    Does not require the child to finish spawning helpers before the 400 ms cap
@@ -108,8 +177,7 @@ exec sleep 60
 #[tokio::test]
 async fn the_agent_holds_the_turn_lock_while_reading_from_a_pipe() {
     let d = tempfile::tempdir().unwrap();
-    let lp = d.path().join("turn.lock");
-    let lock = FileLock::turn(&lp).unwrap().unwrap();
+    let lock = start(d.path()).await;
     let (tx, rx) = watch::channel(Stop::None);
     let p = d.path().to_path_buf();
     let h = tokio::spawn(async move {
@@ -129,13 +197,14 @@ async fn the_agent_holds_the_turn_lock_while_reading_from_a_pipe() {
         r
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(FileLock::turn(&lp).unwrap().is_none());
+    assert!(
+        FileLock::try_turn(d.path(), &d.path().join("w1/demo-1"))
+            .unwrap()
+            .is_none()
+    );
     tx.send(Stop::Now).unwrap();
     assert_eq!(h.await.unwrap().ended, Ended::Stopped);
-    assert!(
-        FileLock::turn_patiently(&lp).await.unwrap().is_some(),
-        "released with the tree"
-    );
+    let _again = start(d.path()).await;
 }
 
 async fn run_plain(spec: &CmdSpec, lock: Option<&FileLock>) -> Run {
@@ -159,8 +228,7 @@ async fn the_input_arrives_on_stdin_through_the_turn_lock_or_a_pipe() {
     let input: Vec<u8> = (0..300_000u32)
         .flat_map(|i| format!("{i} \"é\"\n").into_bytes())
         .collect();
-    let lp = d.path().join("turn.lock");
-    let lock = FileLock::turn(&lp).unwrap().unwrap();
+    let lock = start(d.path()).await;
     for (lock, out) in [(Some(&lock), "via-lock"), (None, "via-pipe")] {
         let mut spec = sh(&format!("test -p /dev/fd/0 && cat > {out}"), d.path());
         spec.input = input.clone();
@@ -169,7 +237,7 @@ async fn the_input_arrives_on_stdin_through_the_turn_lock_or_a_pipe() {
         assert!(std::fs::read(d.path().join(out)).unwrap() == input, "{out}");
     }
     assert!(
-        std::fs::read(&lp).unwrap() == input,
+        std::fs::read(lock.path()).unwrap() == input,
         "the lock holds the input"
     );
 }

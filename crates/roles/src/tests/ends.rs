@@ -1,5 +1,44 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cleanup_keeps_an_unlisted_holder_and_ignores_a_legacy_link_on_retry() {
+    let mut h = harness();
+    h.opts.cleanup_retry = Duration::from_millis(300);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push("w1", note(Kind::Assign, "w1", 77, "first turn"));
+    assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+    let dir = h.work().join("w1/demo-77");
+    let outside = h.root.join("outside");
+    std::fs::write(&outside, "unchanged").unwrap();
+    let mut other = unrelated_holder(&outside);
+    std::os::unix::fs::symlink(&outside, dir.join("turn.lock")).unwrap();
+    // The listing excludes this process. An empty result cannot prove release.
+    let held = FileLock::try_turn(&h.work(), &dir).unwrap().unwrap();
+    let path = held.path().to_owned();
+    let end = h.bus.push("w1", note(Kind::Closed, "w1", 77, "closed"));
+    assert_eq!(h.bus.wait_settled(end).await, [Ev::Ack]);
+    assert!(dir.join("task.json").is_file());
+    assert!(
+        owed(&h, 77).unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("holder not found")
+    );
+    drop(held);
+    h.bus
+        .wait_until(|| {
+            !h.bus
+                .sent_containing("Cleanup: demo#77: removed")
+                .is_empty()
+        })
+        .await;
+    stop(tx, j).await;
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read(path).unwrap(), b"");
+    assert!(other.wait().unwrap().success());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_note_sent_before_its_task_ended_is_acked_without_a_turn() {
     let h = harness();

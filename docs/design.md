@@ -485,12 +485,27 @@ in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen
     tmp/        TMPDIR
     task.json   seat, repo, issue, head, branch, created, session ids, seq of the note that made it,
                 families of the turns that ran (implementor trees)
-    turn.lock   flock held for a turn; inherited by the agent while it reads the prompt from a pipe
+    turn.lock   optional leftover from a bridge before the lock move
     log/        the last turns' stdout and stderr
     prompts/    the last turns' prompts, <UTC>-<runtime>.md beside their logs
   clones/<repo>/  one bare-ish clone per repository and host, shared by seats
+  clones/.locks/turn-<sha256>.lock  stable flock for a seat and task directory
   salvage/<seat>-<repo>-<issue>-<UTC>.patch
 ```
+
+A cleanup reaps strays by the open lock's device and inode. On macOS the path
+must match before and after the holder listing. Cleanup proceeds only once it
+has acquired the lock, even when no holders are visible.
+
+The digest covers `<seat>/<task directory name>`, including review trees and `_inbox`.
+The bridge creates `clones/.locks` with mode 0700 and refuses a link, another
+owner, or write access for group or others. Seatbelt denies the directory even under a
+broader grant. The agent inherits the lock while it reads its prompt from a pipe.
+Removal clears the prompt and keeps the lock file for the next tree at that name.
+
+During the transition a held regular `turn.lock` in the tree also blocks work.
+The bridge checks it read-only after taking the new lock. It never follows links
+or looks up processes by the old file. Drain turns before rolling back.
 
 A pushed or local `<branch_prefix>q<issue>-*` branch is resumed whatever its slug. Only a
 new branch asks GitHub for the issue's title, every word kept in `<slug>`; when `gh` fails
