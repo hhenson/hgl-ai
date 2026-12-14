@@ -420,7 +420,10 @@ with an automatic `[github.review_pools.<repo>]` on the coordinator. When a send
 lacks the local pool, its Ready reaches the controller directly. The coordinator
 reports that delivery once, naming the sender's host when known, and routes the Ready.
 Senders with the pool redirect Readys and structured review receipts to the
-coordinator. The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
+coordinator. For a task turn the bridge checks the Ready destination once and
+uses it for both sending and verifying the handoff. Invalid automatic routing
+refuses a typed Ready. A forge `Ready:` text note still goes to the controller.
+The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
 A Ready can return to the prior reviewer after a clean receipt and a matching
 Ready comment from a configured note author when its first-parent chain reaches

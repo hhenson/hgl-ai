@@ -24,6 +24,8 @@ pub struct Deps {
     pub closed: Arc<dyn IsClosed + Send + Sync>,
     pub pr: Arc<dyn hgl_ai_tree::clean::GitHubPulls + Send + Sync>,
     pub title: Arc<dyn IssueTitle + Send + Sync>,
+    pub pulls: Arc<dyn crate::TaskPulls>,
+    pub ready: Arc<dyn crate::ReadyLookup>,
 }
 
 pub struct Service {

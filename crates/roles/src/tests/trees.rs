@@ -542,10 +542,7 @@ async fn turn_does_not_adopt_other_task_or_unrelated_pushed_branches() {
         old: String,
         head: String,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -568,7 +565,7 @@ async fn turn_does_not_adopt_other_task_or_unrelated_pushed_branches() {
             .unwrap()
             .trim()
             .to_string();
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             old: file.branch.clone().unwrap(),
             head,
         });
@@ -607,10 +604,7 @@ async fn adopts_open_task_pr_even_when_old_branch_is_not_merged() {
         merged: bool,
         head: Option<String>,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(self.merged)
         }
@@ -640,7 +634,7 @@ async fn adopts_open_task_pr_even_when_old_branch_is_not_merged() {
     h.git.run(&src, ["checkout", "-b", branch]).unwrap();
     let head = commit(&h.git, &src, "work", "work", "work");
     h.git.run(&src, ["push", "origin", branch]).unwrap();
-    h.title = Arc::new(Proof {
+    h.pulls = Arc::new(Proof {
         merged: false,
         head: Some(head),
     });
@@ -666,10 +660,7 @@ async fn follows_the_checkout_to_its_task_branch_once_the_registered_branch_merg
         old: String,
         merged: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, branch: &str) -> Result<bool, String> {
             Ok(self.merged && branch == self.old)
         }
@@ -697,7 +688,7 @@ async fn follows_the_checkout_to_its_task_branch_once_the_registered_branch_merg
         if pushed {
             h.git.run(&src, ["push", "origin", branch]).unwrap();
         }
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             old: before.branch.clone().unwrap(),
             merged,
         });
@@ -736,10 +727,7 @@ async fn refuses_adoption_without_task_pr_proof() {
         merged: bool,
         open: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(self.merged)
         }
@@ -759,7 +747,7 @@ async fn refuses_adoption_without_task_pr_proof() {
         h.git
             .run(&dir.join("src"), ["checkout", "-b", "codex/q231-new"])
             .unwrap();
-        h.title = Arc::new(Proof { merged, open });
+        h.pulls = Arc::new(Proof { merged, open });
         let (tx, j) = h.start(&["w1"]);
         let n = h.bus.push("w1", note(Kind::Note, "w1", 231, "Continue"));
         eventually("mismatch blocked", || {
@@ -780,10 +768,7 @@ async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
     struct Proof {
         fail_merged: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             if self.fail_merged {
                 Err("unavailable".into())
@@ -809,7 +794,7 @@ async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
             .run(&src, ["checkout", "-b", "codex/q231-new"])
             .unwrap();
         std::fs::write(src.join("untracked"), "keep").unwrap();
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             fail_merged: case == 0,
         });
         if case == 2 {
@@ -841,10 +826,7 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
         head: String,
         old_open: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -871,7 +853,7 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
             .unwrap()
             .trim()
             .to_string();
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             old: before.branch.clone().unwrap(),
             head,
             old_open: true,
@@ -922,10 +904,7 @@ async fn turn_end_adoption_publishes_measured_size() {
     struct Proof {
         head: String,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -954,7 +933,7 @@ async fn turn_end_adoption_publishes_measured_size() {
         .unwrap()
         .trim()
         .to_string();
-    h.title = Arc::new(Proof { head });
+    h.pulls = Arc::new(Proof { head });
     h.script(
         "codex",
         &format!(
@@ -976,10 +955,7 @@ async fn stale_open_pr_head_is_refused_before_and_after_turn() {
     struct Proof {
         observed: String,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -1018,7 +994,7 @@ async fn stale_open_pr_head_is_refused_before_and_after_turn() {
         h.git
             .run(&h.seed, ["push", "origin", "codex/q231-new"])
             .unwrap();
-        h.title = Arc::new(Proof { observed });
+        h.pulls = Arc::new(Proof { observed });
         if at_end {
             h.script(
                 "codex",
@@ -1070,10 +1046,7 @@ async fn assignment_keyed_to_pr_uses_its_head_branch() {
     struct Pr {
         head: String,
     }
-    impl crate::IssueTitle for Pr {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Ok("fallback".into())
-        }
+    impl crate::TaskPulls for Pr {
         fn task_pr(&self, _: &str, issue: u64) -> Result<Option<(String, String)>, String> {
             Ok((issue == 50).then(|| ("claude/spec-place-assignment".into(), self.head.clone())))
         }
@@ -1086,7 +1059,7 @@ async fn assignment_keyed_to_pr_uses_its_head_branch() {
     h.git
         .run(&h.seed, ["push", "origin", "claude/spec-place-assignment"])
         .unwrap();
-    h.title = Arc::new(Pr { head: head.clone() });
+    h.pulls = Arc::new(Pr { head: head.clone() });
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let (tx, j) = h.start(&["w1"]);
     let n = h.bus.push(

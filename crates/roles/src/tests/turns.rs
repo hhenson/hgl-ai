@@ -1377,10 +1377,7 @@ async fn a_turn_that_posts_ready_on_pr_without_note_fails_naming_send() {
             }
         }
     }
-    impl crate::IssueTitle for ReadyOnPr {
-        fn issue_title(&self, _: &str, issue: u64) -> Result<String, String> {
-            Ok(format!("issue-{issue}"))
-        }
+    impl crate::ReadyLookup for ReadyOnPr {
         fn posted_ready(
             &self,
             _: &str,
@@ -1411,7 +1408,8 @@ async fn a_turn_that_posts_ready_on_pr_without_note_fails_naming_send() {
     };
     let send_via_endpoint = |to: &str, kind: &str, body: &str| {
         format!(
-            r#"bash -c 'exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
+            r#"bash -c 'test "$HGL_AI_NOTE_ROUTES_READY" = 1 || exit 1
+exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
 printf "{{\"token\":\"%s\",\"draft\":{{\"to\":\"{to}\",\"kind\":\"{kind}\",\"body\":\"{body}\"}}}}\n" "$HGL_AI_NOTE_TOKEN" >&3
 read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; esac'"#
         )
@@ -1442,7 +1440,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
         h.cfg.seats[0].fallback.clear();
         h.script("claude", &push_and("claude-ok.jsonl"));
@@ -1496,11 +1494,11 @@ read -r _reply <&3 || true'"#
     // 2. Matching hub-acknowledged sends succeed on a routed repo (`coord_seat = coord`,
     //    `controller = claude`): routed typed `Kind::Ready` to `coord` AND forge `Kind::Note`
     //    opening with `Ready:` to `claude` (controller).
-    for (to, kind) in [("coord", "ready"), ("claude", "note")] {
+    for (to, kind) in [("claude", "ready"), ("claude", "note")] {
         let mut h = harness();
         enable_routing(&mut h.cfg);
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let script = format!(
             "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && {} && cat '{}'",
@@ -1515,6 +1513,16 @@ read -r _reply <&3 || true'"#
             h.bus.failed_events().is_empty(),
             "matching {kind} to {to} must pass: {:?}",
             h.bus.failed_events()
+        );
+        let sent = h
+            .bus
+            .sent()
+            .into_iter()
+            .find(|n| n.body.contains("Ready: demo#1943"))
+            .unwrap();
+        assert_eq!(
+            sent.recipient.as_str(),
+            if kind == "ready" { "coord" } else { "claude" }
         );
         assert_eq!(asked.lock().unwrap().len(), 1);
         stop(tx, j).await;
@@ -1584,7 +1592,7 @@ read -r _reply <&3 || true'"#
                 format!("[codex] Ready: {legacy_owner}/demo#1943")
             };
             let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-            h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+            h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
             let script = format!(
                 "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
                  git push -q origin HEAD && {} && cat '{}'",
@@ -1625,7 +1633,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let script = format!(
             "echo a > work.txt && git add work.txt && {GIT_COMMIT} -m a && \
              git push -q origin HEAD && {} && \
@@ -1663,17 +1671,17 @@ read -r _reply <&3 || true'"#
     }
 
     // 3b. Mismatched PR (`demo#9999`), foreign repo (`other#17`), and wrong recipient
-    //     (`Kind::Ready` to controller `claude` instead of routed `coord`) all fail with
+    //     (`Kind::Ready` to an unrelated seat) all fail with
     //     zero synthetic sends.
     for (to, body) in [
         ("coord", "[codex] Ready: demo#9999"),
         ("coord", "[codex] Ready: other#17"),
-        ("claude", "[codex] Ready: demo#1943"),
+        ("w2", "[codex] Ready: demo#1943"),
     ] {
         let mut h = harness();
         enable_routing(&mut h.cfg);
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let script = format!(
             "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && {} && cat '{}'",
@@ -1722,7 +1730,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         h.bus.fail_sends(Kind::Ready, 1);
         let script = format!(
             "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
@@ -1767,7 +1775,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::none(asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::none(asked.clone()));
         h.script("codex", &push_and("codex-ok.jsonl"));
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 1946, "Work"));
@@ -1784,7 +1792,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::none(asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::none(asked.clone()));
         h.script("codex", &push_and("codex-ok.jsonl"));
         let (tx, j) = h.start(&["w1"]);
         // Seed the pushed branch cleanly before the follow-up turn.
@@ -1850,7 +1858,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let break_remote = format!(
             "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && git remote set-url origin /nonexistent-remote-1945 && \
@@ -1880,7 +1888,7 @@ read -r _reply <&3 || true'"#
     ] {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::err(err_msg, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::err(err_msg, asked.clone()));
         h.script("codex", &push_and("codex-ok.jsonl"));
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 1949, "Work"));
@@ -1923,7 +1931,7 @@ read -r _reply <&3 || true'"#
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ambig = "multiple open PRs on this branch at this head (demo#1943, demo#1944)";
-        h.title = Arc::new(ReadyOnPr::err(ambig, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::err(ambig, asked.clone()));
         let script = format!(
             "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && {} && cat '{}'",

@@ -90,23 +90,17 @@ pub fn redirect(g: &Github, note: &mut Note, review_tasks: &[TaskKey]) -> Result
     } else if routed.kind != Kind::Ready {
         return Ok(());
     }
-    if !to_controller
-        || !routed
-            .repo
-            .as_deref()
-            .is_some_and(|repo| g.routes_notes(repo))
-    {
+    let seat = if to_controller {
+        g.review_destination(routed.repo.as_deref().unwrap_or_default(), &note.recipient)?
+    } else {
+        note.recipient.clone()
+    };
+    if seat == note.recipient {
         if routed.kind == Kind::Receipt {
             check_note(&routed)?;
             *note = routed;
         }
         return Ok(());
-    }
-    let seat = Seat::new(&g.coord_seat)?;
-    if seat.is_reserved() || seat == note.recipient {
-        return Err(invalid(
-            "github.coord_seat must be a separate seat for review routing",
-        ));
     }
     check_note(&routed)?; // The coordinator may need to forward it to the controller.
     routed.recipient = seat;
@@ -1718,8 +1712,7 @@ impl<'a, G: Gh, J: Judgement> Coordinator<'a, G, J> {
         } = *self;
         // Manual deployments still record authorship and check standing comments.
         // A reserved seat cannot send alerts.
-        let manual =
-            settings.coord_seat == settings.controller || settings.coord_seat.is_reserved();
+        let manual = settings.review_coordinator().is_none();
         let lease = match LandLock::acquire_named(
             bus,
             LOCK,
@@ -1872,7 +1865,7 @@ async fn run<G: Gh>(
         return Ok(false);
     }
     c.flush(bus, settings, lease, &mut revision, true).await?;
-    let inbox = [settings.coord_seat.clone(), settings.controller.clone()];
+    let inbox = settings.review_inboxes();
     if let Some((seq, action)) = c.legacy.take() {
         let id = routed_id(seq);
         if let Some(sent) = bus.retained_note(None, seq + 1, &id).await? {
@@ -2143,10 +2136,7 @@ impl<'r, G: Gh> Route<'r, G> {
             ParkedKind::Draft => c.drafts.keys().copied().collect(),
             ParkedKind::MergeWait => c.merge_wait.keys().copied().collect(),
         };
-        let seats = [
-            self.settings.coord_seat.clone(),
-            self.settings.controller.clone(),
-        ];
+        let seats = self.settings.review_inboxes();
         for seq in seqs {
             let (notes, _) = self.bus.read_page(&seats, seq, 1).await?;
             let Some(item) = notes.into_iter().find(|item| item.seq == seq) else {
@@ -2376,10 +2366,7 @@ impl<'r, G: Gh> Route<'r, G> {
             })
             .map(|(repo, _)| repo.clone())
             .collect();
-        let inbox = [
-            self.settings.coord_seat.clone(),
-            self.settings.controller.clone(),
-        ];
+        let inbox = self.settings.review_inboxes();
         for repo in due {
             if facts.is_none() {
                 *facts = Some(Facts::load(self.bus, self.settings, self.infos).await?);
@@ -2432,10 +2419,7 @@ impl<'r, G: Gh> Route<'r, G> {
         facts: &mut Option<Facts<'r>>,
         resumed: bool,
     ) -> Result<()> {
-        let inbox = [
-            self.settings.coord_seat.clone(),
-            self.settings.controller.clone(),
-        ];
+        let inbox = self.settings.review_inboxes();
         while let Some(sending) = &c.sending {
             let repo = sending.repo.clone();
             let Some((m, plan)) = sending.left.first().cloned() else {
@@ -4286,6 +4270,72 @@ mod tests {
             assert_eq!(n, original);
         }
     }
+    #[test]
+    fn typed_ready_and_forge_text_use_the_checked_review_destinations() {
+        let mut g = Github::default();
+        let controller = Seat::new(&g.controller).unwrap();
+        let make = |kind| {
+            let mut n = Note::new(
+                Seat::new("w1").unwrap(),
+                controller.clone(),
+                kind,
+                "Ready: hgl-compiler#7",
+            );
+            n.repo = Some("hgl-compiler".into());
+            n.issue = 7;
+            n.head = Some("a".repeat(40));
+            n
+        };
+        for automatic in [false, true] {
+            if automatic {
+                g.review_pools.insert(
+                    "hgl-compiler".into(),
+                    ReviewPool {
+                        seats: vec![Seat::new("r1").unwrap()],
+                        ..Default::default()
+                    },
+                );
+            }
+            for coord in ["coord", "controller", "owner", "bad seat"] {
+                g.coord_seat = coord.into();
+                let mut ready = make(Kind::Ready);
+                let sent = redirect(&g, &mut ready, &[]);
+                if automatic && coord != "coord" {
+                    assert!(sent.unwrap_err().to_string().contains("github.coord_seat"));
+                    assert_eq!(ready, make(Kind::Ready));
+                } else {
+                    sent.unwrap();
+                    assert_eq!(
+                        ready.recipient.as_str(),
+                        if automatic { "coord" } else { "controller" }
+                    );
+                }
+                let mut text = make(Kind::Note);
+                redirect(&g, &mut text, &[]).unwrap();
+                assert_eq!(text, make(Kind::Note));
+            }
+        }
+        let mut settings = crate::testutil::settings();
+        settings.controller = controller.clone();
+        for coord in [
+            controller.clone(),
+            Seat::owner(),
+            Seat::new("coord").unwrap(),
+        ] {
+            settings.coord_seat = coord.clone();
+            let mut expected = vec![controller.clone()];
+            if coord.as_str() == "coord" {
+                expected.push(coord);
+            }
+            assert_eq!(settings.review_inboxes(), expected);
+            assert!(settings.is_review_inbox(&controller));
+            assert_eq!(
+                settings.is_review_inbox(&settings.coord_seat),
+                !settings.coord_seat.is_reserved()
+            );
+        }
+    }
+
     #[test]
     fn redirect_restores_missing_receipt_metadata_and_checks_encoded_size() {
         let mut g = Github {

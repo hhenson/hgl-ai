@@ -111,10 +111,7 @@ impl Candidates {
             self.stream = stream;
         }
         self.notes.retain(|n| n.seq >= first);
-        let mut seats = vec![s.controller.clone()];
-        if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
-            seats.push(s.coord_seat.clone());
-        }
+        let seats = s.review_inboxes();
         while self.through < last {
             let (page, end) = bus.read_page(&seats, self.through + 1, PAGE).await?;
             self.notes.extend(page.into_iter().filter(|n| {

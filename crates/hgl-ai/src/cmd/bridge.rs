@@ -278,10 +278,14 @@ fn build_bridge(
     importer: Option<Arc<dyn hgl_ai_roles::ReviewImporter>>,
 ) -> anyhow::Result<Arc<Bridge<Bus>>> {
     let trees = Trees::new(cfg, Git::default())?;
+    let lookup = Arc::new(GhTitle::new(cfg));
+    let cleanup = Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended));
     let deps = Deps {
-        closed: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
-        pr: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
-        title: Arc::new(GhTitle::new(cfg)),
+        closed: cleanup.clone(),
+        pr: cleanup,
+        title: lookup.clone(),
+        pulls: lookup.clone(),
+        ready: lookup,
     };
     let mut opts = Options::from_config(cfg);
     opts.require_seatbelt = require_seatbelt || importer.is_some();
@@ -852,7 +856,9 @@ impl IssueTitle for GhTitle {
     fn issue_title(&self, repo: &str, issue: u64) -> std::result::Result<String, String> {
         self.lookup(repo, async |forge, _| issue_title(forge, repo, issue).await)
     }
+}
 
+impl hgl_ai_roles::TaskPulls for GhTitle {
     fn branch_merged(&self, repo: &str, branch: &str) -> std::result::Result<bool, String> {
         self.lookup(repo, async |forge, owner| {
             merged_branch(forge, owner, repo, branch).await
@@ -889,7 +895,9 @@ impl IssueTitle for GhTitle {
             branch_pr_head(forge, owner, repo, branch, BranchPulls::Open, None).await
         })
     }
+}
 
+impl hgl_ai_roles::ReadyLookup for GhTitle {
     fn posted_ready(
         &self,
         repo: &str,
@@ -1773,6 +1781,7 @@ mod tests {
         // The rest of a task's startup lookups (hgl-ai#1738): each reaches the forge's port
         // and answers, where the unreadable GitHub credential would have failed it.
         let rest = tokio::task::spawn_blocking(move || {
+            use hgl_ai_roles::TaskPulls as _;
             (
                 forge_side.branch_merged("alpha", "codex/q7-fix"),
                 forge_side.open_branch_head("alpha", "codex/q7-fix"),

@@ -347,14 +347,7 @@ impl Settings {
             .map(|s| s.binding.runtime.to_string())
             .unwrap_or_else(|| "claude".to_string());
         let controller = cfg.controller()?;
-        let coord_seat = Seat::new(g.coord_seat.clone())?;
-        if g.repos.iter().any(|repo| g.routes_notes(repo))
-            && (coord_seat.is_reserved() || coord_seat == controller)
-        {
-            return Err(invalid(
-                "github.coord_seat must be a separate seat for review routing",
-            ));
-        }
+        let coord_seat = g.coordinator(g.repos.iter().any(|repo| g.routes_notes(repo)))?;
         for (repo, pool) in &g.review_pools {
             if pool
                 .all_seats()
@@ -460,6 +453,25 @@ impl Settings {
             data_dir: cfg.data_dir()?,
             api_retry: Duration::from_secs(2),
         })
+    }
+
+    /// Manual deployments may have no separate coordinator inbox.
+    pub fn review_coordinator(&self) -> Option<&Seat> {
+        (self.coord_seat != self.controller && !self.coord_seat.is_reserved())
+            .then_some(&self.coord_seat)
+    }
+
+    pub fn is_review_inbox(&self, recipient: &Seat) -> bool {
+        recipient == &self.controller || Some(recipient) == self.review_coordinator()
+    }
+
+    /// Review history spans both destinations across changes in routing and sender pools.
+    pub fn review_inboxes(&self) -> Vec<Seat> {
+        let mut seats = vec![self.controller.clone()];
+        if let Some(coord) = self.review_coordinator() {
+            seats.push(coord.clone());
+        }
+        seats
     }
 
     pub fn work_labels(&self, repo: &str) -> &WorkLabels {

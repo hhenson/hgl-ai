@@ -48,6 +48,7 @@ use tokio::time::Instant;
 pub use bus::{BusApi, DeliveryApi, InboxApi, LeaseApi};
 pub use disk::{DiskProbe, Statvfs};
 pub use hgl_ai_cap::Method as CapMethod;
+pub use seat_lease::take_seat_lease;
 use seats::usage;
 pub use seats::{adapter, proc};
 
@@ -257,7 +258,7 @@ pub struct LeaseTiming {
 }
 
 impl LeaseTiming {
-    fn of(max_age: Duration, heartbeat: Duration) -> LeaseTiming {
+    pub fn of(max_age: Duration, heartbeat: Duration) -> LeaseTiming {
         LeaseTiming {
             every: heartbeat.min(max_age / 6).max(Duration::from_millis(50)),
             deadline: max_age / 2,

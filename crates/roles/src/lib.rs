@@ -30,6 +30,10 @@ pub struct PostedReady {
 /// else why not (a failed or timed-out `gh`, its stderr), and the note's line names it.
 pub trait IssueTitle {
     fn issue_title(&self, repo: &str, issue: u64) -> std::result::Result<String, String>;
+}
+
+/// Branch and pull request evidence for creating or adopting a checkout.
+pub trait TaskPulls: Send + Sync {
     fn branch_merged(&self, _repo: &str, _branch: &str) -> std::result::Result<bool, String> {
         Ok(false)
     }
@@ -58,6 +62,11 @@ pub trait IssueTitle {
     ) -> std::result::Result<Option<String>, String> {
         Ok(None)
     }
+}
+
+impl TaskPulls for hgl_ai_tree::stale::Unknown {}
+
+pub trait ReadyLookup: Send + Sync {
     /// A standing fleet `Ready` comment on the unique open same-repository PR for `branch`
     /// at `head`, signed by `seat` and naming that PR (hgl-ai#1945).
     fn posted_ready(
@@ -66,7 +75,17 @@ pub trait IssueTitle {
         _branch: &str,
         _head: &str,
         _seat: &str,
-    ) -> std::result::Result<Option<PostedReady>, String> {
+    ) -> std::result::Result<Option<PostedReady>, String>;
+}
+
+impl ReadyLookup for hgl_ai_tree::stale::Unknown {
+    fn posted_ready(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<PostedReady>, String> {
         Ok(None)
     }
 }

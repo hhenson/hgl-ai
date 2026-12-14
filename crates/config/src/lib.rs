@@ -803,6 +803,27 @@ impl Github {
         Ok(())
     }
 
+    /// A manual deployment can share a seat. Automatic routing needs its own inbox.
+    pub fn coordinator(&self, required: bool) -> Result<Seat> {
+        let seat = Seat::new(&self.coord_seat)
+            .map_err(|_| ConfigError::Invalid("invalid github.coord_seat".into()))?;
+        if required && (seat.is_reserved() || seat.as_str() == self.controller) {
+            return Err(ConfigError::Invalid(
+                "github.coord_seat must be a separate seat for review routing".into(),
+            ));
+        }
+        Ok(seat)
+    }
+
+    /// Destination of a typed Ready or ordinary review receipt addressed to the controller.
+    pub fn review_destination(&self, repo: &str, controller: &Seat) -> Result<Seat> {
+        if self.routes_notes(repo) {
+            self.coordinator(true)
+        } else {
+            Ok(controller.clone())
+        }
+    }
+
     /// Repositories whose ordinary ready and receipt notes go to the coordinator.
     pub fn routes_notes(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo)
