@@ -226,6 +226,12 @@ pub struct StepSummary {
     pub exit: Option<i32>,
     #[serde(default)]
     pub wall_ms: u64,
+    /// From the start of this build to launch, absent for unstarted steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_offset_ms: Option<u64>,
+    /// Time spent awaiting step admission after prerequisites were satisfied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_wait_ms: Option<u64>,
     /// User and system time of the step's process tree, where measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_ms: Option<u64>,
@@ -267,6 +273,8 @@ pub struct StepSummary {
     pub artifacts: Vec<String>,
 }
 
+pub const HOST_OOM: &str = "host out of memory";
+
 impl StepSummary {
     pub fn new(name: impl Into<String>, status: StepStatus) -> Self {
         StepSummary {
@@ -275,6 +283,8 @@ impl StepSummary {
             index: None,
             exit: None,
             wall_ms: 0,
+            admission_wait_ms: None,
+            start_offset_ms: None,
             cpu_ms: None,
             peak_bytes: None,
             cap_bytes: None,
@@ -760,6 +770,12 @@ pub struct BuilderRecord {
     /// an older builder that does not report them, so its SDKs are unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdks: Option<BTreeSet<String>>,
+    /// Complete installations under `hgraph-sdks` at the last probe. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hgraph_sdk_tags: Option<BTreeSet<String>>,
+    /// SDK keys this builder can satisfy by provisioning on demand.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub provisions: BTreeSet<String>,
     pub updated_at: String,
     /// Service-manager counters for the process serving this lane, where available.
     #[serde(default, skip_serializing_if = "Option::is_none")]

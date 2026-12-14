@@ -20,9 +20,50 @@ fn every_recipe_here_validates() {
     assert!(n >= 3, "{n} recipes");
 }
 
+#[test]
+fn compiler_jobs_leave_room_under_the_kill_limit() {
+    let r = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    for name in ["test", "clippy", "sdk-plain", "sdk-sanitize"] {
+        let step = r.steps.iter().find(|s| s.name == name).unwrap();
+        let budget = step.job_budget_mib.unwrap();
+        assert!((u64::from(budget) << 20) < step.memcap_bytes(), "{name}");
+        assert!(budget >= step.memory_per_job_mib.unwrap(), "{name}");
+    }
+}
+
 fn hgraph() -> Recipe {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgraph.toml");
     Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+#[test]
+fn sdk_consumers_pin_the_installer_and_offline_date_source() {
+    let release = hgraph();
+    let date = release.sources.iter().find(|s| s.name == "date").unwrap();
+    for text in [
+        include_str!("../../../recipes/hgl-compiler.toml"),
+        include_str!("../../../recipes/hgl_core.toml"),
+        include_str!("../../../recipes/hgl_std.toml"),
+    ] {
+        let recipe = Recipe::parse(text).unwrap();
+        assert_eq!(recipe.env["HGL_HGRAPH_REPO"], release.repo);
+        hgl_ai_proto::check_head(&recipe.env["HGL_HGRAPH_SCRIPTS_TREE"]).unwrap();
+        assert_eq!(
+            recipe.env["HGL_HGRAPH_TAG_FILE"],
+            if recipe.repo == "hgl-compiler" {
+                "HGRAPH_TAG"
+            } else {
+                "compiler:HGRAPH_TAG"
+            }
+        );
+        assert!(recipe.sources.contains(date));
+        assert!(
+            recipe
+                .git_dependencies
+                .iter()
+                .any(|dep| dep.name == "compiler" && dep.repo == "hgl-compiler")
+        );
+    }
 }
 
 /// hgl-ai#976: the plugin's gate is the four Gradle tasks on JDK 25. The recipe
@@ -1235,7 +1276,7 @@ fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
     let p =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgl-compiler.toml");
     let r = Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
-    let choose = r#"export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-$(cat HGRAPH_TAG)"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }"#;
+    let choose = r#"export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "no hgraph SDK $(cat HGRAPH_TAG) under $HGL_SDK_HGRAPH_SDKS" >&2; exit 1; }"#;
     let mut seen = 0;
     for platform in [Platform::Linux, Platform::Macos] {
         for s in r.plan(platform, None).unwrap() {
@@ -2419,8 +2460,7 @@ fn release_toolchain() -> String {
 /// that runs them concurrently (#1522's treatment). Every step, on every
 /// platform, has exactly its intended Cargo group: hgl-compiler's `test` and
 /// macOS steps stay in the default group, and each Core step has a group of
-/// its own. Ordinary Linux caps fit a build's share of the 3-wide, 128 GiB
-/// lane. The sanitized SDK build can reserve 44 GiB and run alone. A step
+/// its own. A step
 /// that names another's build-directory path needs the first step naming
 /// it, a step that runs another's `debug/hgl` needs exactly that producer in
 /// its group, and the plain and sanitized SDK runs keep separate native
@@ -2429,7 +2469,6 @@ fn release_toolchain() -> String {
 fn hgl_compiler_and_core_steps_can_overlap() {
     use hgl_ai_build::recipe::Need;
     use hgl_ai_proto::build::Platform;
-    let share = (128u64 << 30) / 3;
     let compiler_groups = [
         ("fmt", Some("lint")),
         ("clippy", Some("lint")),
@@ -2439,7 +2478,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("runtime-sanitize", Some("cpp-sanitize")),
         ("runtime-sanitize-test", Some("cpp-sanitize")),
         ("sdk-plain", Some("sdk")),
-        ("sdk-sanitize", Some("sdk")),
+        ("sdk-sanitize", Some("sdk-sanitize")),
         ("build-tool-test", Some("core")),
         ("core-cases", Some("core")),
         ("core-doc-examples", Some("core")),
@@ -2547,16 +2586,11 @@ fn hgl_compiler_and_core_steps_can_overlap() {
                 .collect::<std::collections::BTreeSet<_>>()
         };
         for (i, s) in linux.iter().enumerate() {
-            let limit = if file == "hgl-compiler.toml" && s.name == "sdk-sanitize" {
-                44u64 << 30
-            } else {
-                share
-            };
-            assert!(
-                s.memcap_bytes() <= limit,
-                "{file} {}: cap above its Linux reservation limit",
-                s.name
-            );
+            assert!(s.parallel_safe, "{file} {}", s.name);
+            assert!(s.memory_per_job_mib.is_some(), "{file} {}", s.name);
+            if s.name != "conformance-cpp" {
+                assert!(!s.env.contains_key("CMAKE_BUILD_PARALLEL_LEVEL"));
+            }
             for path in paths(s) {
                 if let Some(first) = linux[..i].iter().find(|t| paths(t).contains(&path)) {
                     assert!(

@@ -19,8 +19,19 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn sdk_names(&self) -> Vec<String> {
         Vec::new()
     }
-    fn sdk(&self, _: &str) -> Option<String> {
-        None
+    fn provision_hgraph_sdk(
+        &self,
+        _: &Workspace,
+        _: &Recipe,
+        _: &Options,
+        _: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Option<(String, String)>, String> {
+        cancel.cancel();
+        Err("stopped".into())
+    }
+    fn sdk(&self, name: &str) -> Option<String> {
+        matches!(name, "hgraph-sdks" | "hgraph-deps").then(|| name.to_owned())
     }
     fn has_tool(&self, _: &str) -> Result<bool, HostError> {
         Ok(true)
@@ -182,12 +193,56 @@ impl Build {
             exec,
             &ws,
             &self.recipe,
-            &Meta::default(),
+            &Meta {
+                builder_job: matches!(self.opts.sdk_authority, super::SdkAuthority::Current),
+                ..Default::default()
+            },
             &self.opts,
             cancel,
             &mut progress,
         )
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deps_only_steps_recheck_the_selected_sdk() {
+    let b = Build::new(&[("consumer", &["sdk:hgraph-deps"])]);
+    let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
+    let ctx = super::StepContext {
+        started: tokio::time::Instant::now().into_std(),
+        build_stop: &Cancel::default(),
+        selected_sdk: Some(("1.2.3".into(), "a".repeat(40))),
+        exec: &ex,
+        ws: &Workspace {
+            src: String::new(),
+            build: String::new(),
+            tmp: String::new(),
+            job: None,
+            clone: None,
+            base_sha: None,
+            slot: false,
+        },
+        recipe: &b.recipe,
+        opts: &b.opts,
+        build_env: Vec::new(),
+        mirrors: Default::default(),
+        changed: Default::default(),
+        cargo_root: String::new(),
+        scratch_root: String::new(),
+    };
+    assert!(
+        matches!(ctx.prepare(0,&b.recipe.steps[0]),Err(HostError::Failed(why)) if why.contains("no longer marked"))
+    );
+}
+
+#[test]
+fn cancellation_during_provisioning_stops_the_build() {
+    let mut b = Build::new(&[("sdk", &["sdk:hgraph-sdks"])]);
+    b.opts.sdk_authority = super::SdkAuthority::Current;
+    let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
+    let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+    assert_eq!(s.status, BuildStatus::Stopped);
+    assert_eq!(statuses(&s), [StepStatus::Stopped]);
 }
 
 #[test]
@@ -639,23 +694,25 @@ fn pooled_build(
             .collect::<Vec<_>>(),
     );
     for (s, &(_, cap, group)) in b.recipe.steps.iter_mut().zip(steps) {
+        s.parallel_safe = true;
         s.memcap_gb = Some(cap);
+        s.memory_per_job_mib = Some(cap as u32 * 1024);
         s.cargo_group = group.map(str::to_owned);
     }
-    b.opts.admission = Some(host.build("fixture", 1));
+    b.opts.admission = Some(host.build());
     b
 }
 
 #[test]
-fn ready_steps_backfill_within_share_and_keep_cargo_groups_exclusive() {
+fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
     use super::admission::Host;
-    let host = Host::new(16 << 30, 32, 2, [("fixture".into(), 1)].into(), true);
+    let host = Host::new(12 << 30, 32, true);
     let mut build = pooled_build(
         &host,
         &[
             ("first", 4, None),
             ("same", 1, Some("default")),
-            ("large", 9, Some("compile")),
+            ("large", 12, Some("compile")),
             ("small", 4, Some("lint")),
         ],
     );
@@ -694,9 +751,10 @@ fn ready_steps_backfill_within_share_and_keep_cargo_groups_exclusive() {
             get("CARGO_BUILD_BUILD_DIR"),
             format!("slot{group}/intermediates")
         );
-        assert_eq!(get("CARGO_BUILD_JOBS"), "4");
-        assert_eq!(get("RUST_TEST_THREADS"), "2");
-        assert_eq!(get("CMAKE_BUILD_PARALLEL_LEVEL"), "2");
+        let jobs = get("CARGO_BUILD_JOBS").parse::<usize>().unwrap();
+        assert_eq!(jobs, 1);
+        assert_eq!(get("RUST_TEST_THREADS"), jobs.min(2).to_string());
+        assert_eq!(get("CMAKE_BUILD_PARALLEL_LEVEL"), jobs.min(2).to_string());
         pass()
     });
     let mut backfilled = false;
@@ -738,7 +796,7 @@ fn ready_steps_backfill_within_share_and_keep_cargo_groups_exclusive() {
 #[test]
 fn audited_linux_recipe_fits_two_builds_of_four_independent_steps() {
     use super::admission::Host;
-    let host = Host::new(128 << 30, 32, 2, [("hgl-ai".into(), 7)].into(), true);
+    let host = Host::new(128 << 30, 32, true);
     let recipe = Recipe::parse(include_str!("../../../../recipes/hgl-ai.toml")).unwrap();
     let names = ["test", "clippy", "web", "fmt"];
     let steps = &recipe.steps[..names.len()];
@@ -750,19 +808,23 @@ fn audited_linux_recipe_fits_two_builds_of_four_independent_steps() {
     let groups: BTreeSet<_> = steps.iter().map(|s| s.cargo_group.as_deref()).collect();
     assert_eq!(groups.len(), names.len());
 
-    // Neither build releases a worker until both own their full share.
+    // Neither build releases a worker until all eight have started.
     let together = std::sync::Barrier::new(8);
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
         together.wait();
         for var in ["CARGO_BUILD_JOBS", "RUST_TEST_THREADS"] {
-            assert!(step.env.iter().any(|(k, v)| k == var && v == "4"));
+            assert!(
+                step.env
+                    .iter()
+                    .any(|(k, v)| k == var && (2..=8).contains(&v.parse::<usize>().unwrap()))
+            );
         }
         pass()
     });
     let run = || {
         let mut build = Build::from_recipe(recipe.clone());
         build.opts.only = Some(names.map(String::from).to_vec());
-        build.opts.admission = Some(host.build("hgl-ai", 7));
+        build.opts.admission = Some(host.build());
         let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
         assert_eq!(statuses(&summary), [StepStatus::Pass; 4]);
     };
@@ -773,9 +835,9 @@ fn audited_linux_recipe_fits_two_builds_of_four_independent_steps() {
 }
 
 #[test]
-fn queued_cancellation_and_reap_return_the_whole_cap() {
+fn queued_cancellation_and_reap_return_the_startup_charge() {
     use super::admission::Host;
-    let host = Host::new(64 << 30, 32, 2, [("fixture".into(), 1)].into(), true);
+    let host = Host::new(64 << 30, 32, true);
     let build = pooled_build(&host, &[("oversize", 40, None)]);
     let (started, stopping, reap) = (Gate::new(), Gate::new(), Gate::new());
     let cancel = Cancel::default();
@@ -820,8 +882,8 @@ fn queued_cancellation_and_reap_return_the_whole_cap() {
 }
 
 #[test]
-fn unfundable_step_names_requested_and_maximum_caps() {
-    let host = super::admission::Host::new(16 << 30, 16, 2, Default::default(), false);
+fn unfundable_job_names_requested_and_available_bytes() {
+    let host = super::admission::Host::new(16 << 30, 16, false);
     let mut build = pooled_build(&host, &[("large", 17, None), ("small", 1, None)]);
     build.opts.keep_going = true;
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
@@ -835,4 +897,232 @@ fn unfundable_step_names_requested_and_maximum_caps() {
         assert!(why.contains(&(gb << 30).to_string()));
     }
     assert!(result.steps[0].log.is_none());
+}
+
+#[test]
+fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
+    use StepStatus::{Fail, Skipped, Stopped};
+    let host = super::admission::Host::new(2 << 30, 32, true);
+    let mut build = pooled_build(
+        &host,
+        &[
+            ("busy", 1, None),
+            ("failure", 1, Some("b")),
+            ("pending", 1, Some("c")),
+        ],
+    );
+    build.opts.gate = true;
+    build.opts.keep_going = true;
+    let started = Gate::new();
+    let exec = Script(
+        |step: &StepSpec, _: &Path, cancel: &Cancel| match step.name.as_str() {
+            "busy" => {
+                let stop = Gate::new();
+                let tx = stop.tx.clone();
+                let _hook = cancel.hook(move || tx.send(()).unwrap());
+                started.open();
+                stop.wait();
+                StepRun {
+                    stopped: true,
+                    ..Default::default()
+                }
+            }
+            "failure" => {
+                started.wait();
+                StepRun {
+                    exit: Some(1),
+                    ..Default::default()
+                }
+            }
+            other => panic!("dispatched {other} after failure"),
+        },
+    );
+    let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&summary), [Stopped, Fail, Skipped]);
+    assert_eq!(summary.steps[2].reason.as_deref(), Some("earlier failure"));
+    assert_eq!(summary.status, BuildStatus::Fail);
+}
+
+#[test]
+fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
+    let host = super::admission::Host::new(88 << 30, 128, true);
+    let mut build = Build::from_recipe(super::compiler_recipe());
+    build.opts.admission = Some(host.build());
+    build.opts.gate = true;
+    let initial = [
+        "fmt",
+        "test",
+        "runtime-plain",
+        "runtime-sanitize",
+        "sdk-plain",
+        "sdk-sanitize",
+        "build-tool-test",
+    ];
+    let release = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        if initial.contains(&step.name.as_str()) {
+            release.wait();
+        }
+        let jobs = |key| {
+            step.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .unwrap()
+                .1
+                .parse::<usize>()
+                .unwrap()
+        };
+        let n = jobs("CARGO_BUILD_JOBS");
+        assert_eq!(n, jobs("CMAKE_BUILD_PARALLEL_LEVEL"));
+        assert_eq!(n, jobs("RUST_TEST_THREADS"));
+        match step.name.as_str() {
+            "test" | "clippy" => assert!((1..=12).contains(&n)),
+            "sdk-plain" | "sdk-sanitize" => assert_eq!(n, 20),
+            "core-cases" => assert!((1..=9).contains(&n)),
+            _ => {}
+        }
+        pass()
+    });
+    let mut released = false;
+    let summary = build
+        .run::<1>(&exec, &Cancel::default(), |s| {
+            if !released && s.steps.len() == initial.len() {
+                for _ in initial {
+                    release.open();
+                }
+                released = true;
+                assert!(s.steps.iter().map(|s| s.name.as_str()).eq(initial));
+                assert_eq!(statuses(s), [StepStatus::Running; 7]);
+            }
+        })
+        .summary;
+    assert!(released);
+    assert_eq!(statuses(&summary), [StepStatus::Pass; 12]);
+    assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
+    assert!(crate::summary::render(&summary).contains(" admission "));
+}
+
+#[test]
+fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
+    let host = super::admission::Host::new(2 << 30, 32, true);
+    let mut build = pooled_build(
+        &host,
+        &[("a", 1, None), ("b", 1, Some("b")), ("c", 1, Some("c"))],
+    );
+    build.recipe.steps[1].parallel_safe = false;
+    for s in &mut build.recipe.steps {
+        s.memcap_gb = Some(44);
+    }
+    let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(step.mem_bytes, 44 << 30);
+        pass()
+    });
+    let summary = build
+        .run::<1>(&exec, &Cancel::default(), |s| {
+            assert!(
+                s.steps
+                    .iter()
+                    .filter(|s| s.status == StepStatus::Running)
+                    .count()
+                    <= 1
+            );
+            assert!(
+                s.steps
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .eq(["a", "b", "c"].into_iter().take(s.steps.len()))
+            );
+        })
+        .summary;
+    assert_eq!(statuses(&summary), [StepStatus::Pass; 3]);
+}
+
+#[test]
+fn failure_delivered_in_progress_prevents_the_next_launch() {
+    let mut build = Build::new(&[("fails", &[]), ("prepared", &[])]);
+    build.opts.gate = true;
+    let release = Gate::new();
+    let delivered = Gate::new();
+    let hook = std::sync::Mutex::new(None);
+    let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
+        assert_eq!(step.name, "fails");
+        let tx = delivered.tx.clone();
+        *hook.lock().unwrap() = Some(cancel.hook(move || tx.send(()).unwrap()));
+        release.wait();
+        StepRun {
+            exit: Some(1),
+            ..Default::default()
+        }
+    });
+    let summary = build
+        .run::<2>(&exec, &Cancel::default(), |s| {
+            if statuses(s) == [StepStatus::Running; 2] {
+                release.open();
+                delivered.wait();
+            }
+        })
+        .summary;
+    assert_eq!(statuses(&summary), [StepStatus::Fail, StepStatus::Skipped]);
+    assert_eq!(summary.steps[1].reason.as_deref(), Some("earlier failure"));
+    assert!(summary.steps[1].start_offset_ms.is_none());
+}
+
+#[test]
+fn a_sibling_failure_during_worker_setup_fences_process_launch() {
+    let mut build = Build::new(&[("preparing", &[]), ("fails", &[])]);
+    build.opts.gate = true;
+    let ready = Gate::new();
+    let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
+        if step.name == "fails" {
+            ready.wait();
+            return StepRun {
+                exit: Some(1),
+                limit: Some("time"),
+                ..Default::default()
+            };
+        }
+        let stopped = Gate::new();
+        let tx = stopped.tx.clone();
+        let _hook = cancel.hook(move || tx.send(()).unwrap());
+        ready.open();
+        stopped.wait();
+        let launch = cancel.launch(|| Ok::<_, ()>(((), || {}))).unwrap();
+        assert!(launch.is_none());
+        StepRun {
+            stopped: true,
+            ..Default::default()
+        }
+    });
+    let s = build.run::<2>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(statuses(&s), [StepStatus::Stopped, StepStatus::Fail]);
+    assert!(s.steps[0].start_offset_ms.is_none());
+}
+
+#[test]
+fn host_oom_stops_even_an_iteration_but_a_step_cap_fails_the_head() {
+    use hgl_ai_proto::build::HOST_OOM;
+    for host in [false, true] {
+        let mut build = Build::new(&[("killed", &[]), ("pending", &[])]);
+        build.opts.keep_going = true;
+        build.opts.gate = !host;
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            assert_eq!(step.name, "killed");
+            StepRun {
+                exit: Some(137),
+                error: host.then(|| HOST_OOM.into()),
+                limit: (!host).then_some("memory"),
+                ..Default::default()
+            }
+        });
+        let s = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.steps[1].status, StepStatus::Skipped);
+        if host {
+            assert_eq!(s.status, BuildStatus::NotRun);
+            assert_eq!(s.steps[0].status, StepStatus::NotRun);
+            assert_eq!(s.not_run_reason().as_deref(), Some(HOST_OOM));
+        } else {
+            assert_eq!(s.status, BuildStatus::Fail);
+            assert_eq!(s.steps[0].status, StepStatus::Fail);
+        }
+    }
 }

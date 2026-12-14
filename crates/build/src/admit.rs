@@ -73,6 +73,7 @@ pub struct LaneFacts {
     /// `[builder.sdk]`: SDK names and prefixes. A prefix is no verified identity of
     /// the SDK in it.
     pub sdks: BTreeMap<String, String>,
+    pub sdk_commits: BTreeMap<String, String>,
     pub platform: String,
     pub arch: String,
     pub executor: String,
@@ -129,6 +130,7 @@ impl Identity {
             "arch": lane.arch,
             "lane": lane.label,
             "sdks": lane.sdks,
+            "sdk_commits": lane.sdk_commits,
             "executor": lane.executor,
             "image": lane.image_digest,
             "tools": tools,

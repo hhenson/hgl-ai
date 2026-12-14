@@ -192,6 +192,45 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   *not run*, not a failure. A `tool:podman` on `PATH` whose `podman info` fails, or takes
   over 60 s, where the Linux step runs, as in a seat's turn sandbox, leaves its step *not run* with that
   error and stops no other step (hgl-ai#1842).
+- For `sdk:hgraph-sdks`, configure both `hgraph-sdks` and `hgraph-deps`.
+  The native builder account needs write access to the SDK directory, its
+  parent and the dependency prefix. A missing prefix needs micromamba on PATH.
+  At first start the builder marks whole existing installations once.
+  `builder list` shows marked tags as of the latest builder heartbeat.
+  Remove `HGL_HGRAPH_SDK` and `HGL_HGRAPH_DEPS` from service drop-ins.
+  Builder steps discard inherited values before applying the recipe environment.
+  - Only the active recipe authorizes provisioning. `HGL_HGRAPH_TAG_FILE`
+    selects `HGRAPH_TAG` in the checkout or `compiler:HGRAPH_TAG` in the
+    compiler pin. The value must be three decimal numbers separated by dots.
+    With `--recipe-rev`, the requested revision supplies the steps and the
+    compiler whose tag is read. The active pin supplies the installer scripts.
+    Older recipes can reuse marked SDKs without installer metadata. Core and
+    Std read the staged compiler's tag and the compiler reads its checkout.
+    Builders omit unusable SDK layouts from their advertised capabilities.
+  - On a miss under the tag lock, the builder checks that the recipe's
+    `git:compiler` commit belongs to main and that its `scripts/` tree matches
+    `HGL_HGRAPH_SCRIPTS_TREE`. It exports those scripts and the peeled tag
+    from the configured `HGL_HGRAPH_REPO` read-only, without Git metadata.
+    It stages the recipe's `date` archive and runs the pinned
+    `scripts/provision-hgraph-sdk.sh TAG DIR` with the source, commit and
+    dependency path. A separate lock protects first creation of that prefix.
+  - The stage is a sibling of the SDK root. Release 0.9.35 uses relative
+    CMake install destinations and loader-relative library paths. The installer
+    also embeds the permanent dependency library path, so the SDK can move.
+    After exit zero the builder verifies the tag, commit, configuration and
+    dependency path, marks the installation and renames it into place. It
+    sets incomplete SDKs aside and sweeps abandoned stages on startup.
+  - The installer uses a private home and build-step limits. Multi-user macOS
+    uses the fetch profile. Only dependency creation gets outbound HTTPS,
+    DNS, access to the service account's local micromamba executable and
+    writes to the dependency prefix. Compiler identification and ThinLTO
+    probes keep their objects in the private stage. The installer can stat
+    the shared Darwin temporary directory but cannot use its contents.
+    Steps use the canonical SDK paths and get read grants only for verified,
+    marked directories. Linux uses the
+    build account with no filesystem sandbox. The builder rechecks the
+    selected tag and commit before use. The marked inventory enters the pass
+    reuse key. See `build log ID provision-hgraph-sdk.log`.
 - `[[git]]` names a fleet repository (`repo`) and a full commit SHA (`rev`). The
   builder fetches each selected pin through its checkout transport into a job-local
   bare repository. Steps that need it receive `HGL_AI_GIT_NAME` with the mirror path
@@ -252,11 +291,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
 - The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
   executable it compares one reused harness's test list with a cold build, and fails
   on a difference.
-- For hgl-ai, enable overlap on a native Linux builder by setting `hgl-ai` under
-  `[builder.parallel_revisions]` to the exact revision reported by the lander
-  after import. Check the step pool and cgroup support first. To run the first
-  four steps together allow 64 GiB and 16 cores per build. Leave macOS serial.
-  Recheck this audit before advancing the revision.
+- Set `parallel_safe = true` only after checking shared outputs and declaring
+  step dependencies. A selected step without this opt-in runs alone in recipe
+  order. The native Linux pool can run up to eight opted-in steps per build,
+  one per Cargo group, as their prerequisites pass. `[builder.parallel_revisions]`
+  is accepted for compatibility and no longer controls overlap. Deploy updated
+  recipe readers before importing the new fields.
+- The hgl-ai recipe separates outputs as follows.
   - `test`, `clippy`, `web` and `fmt` use distinct groups. Formatting reads
     sources. Web installs and builds in step scratch and only compares tracked
     dist. Scans share `checks`. The filtered role image builds in `role-image`.
@@ -429,7 +470,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     requests awaiting intake. `builder list --json` reports `platform_queued`
     on each row. Fleet health JSON keeps its findings-only format.
   - Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
-    `builder list` shows them). The sender, `build compare` and the gate place a job only
+    `builder list` shows them and the installed SDK tags at the last probe).
+    The sender, `build compare` and the gate place a job only
     on a builder whose keys cover the `sdk:` needs of the steps the builder will run: its
     step selection, its trigger's `on` exclusions and the steps a running step needs. A
     gate build's path-filtered steps may be skipped by the change, which the sender cannot
@@ -551,16 +593,45 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
     (submodules too), runs the recipe, and removes the checkout, or a slot's `build`
     and `tmp` (cleanup is part of done). One build at a time unless `[builder] concurrency = N`.
-    A native builder can set `[builder] step_memory_gib` to the usable GiB after
-    reserving RAM for the OS, other services and any enclosing limit. The pool
-    also leaves at least one eighth of physical RAM free. All builds on the lane
-    reserve each running step's full cap until the executor returns. During a
-    handover the incoming builder takes jobs at once, up to `concurrency` less the
-    outgoing builder's running builds (hgl-ai#1530). Each pool publishes what it
-    holds in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`) and counts what
-    the other process's pool holds there, so a step waits for the bytes the outgoing
-    builds hold, not for them to end. A process with no pool, or a builder older than
-    this, publishes nothing: then the incoming pool counts only its own steps.
+    On a native builder, `[builder] step_memory_gib` enables the step pool and
+    bounds its size. Linux admission reads `MemAvailable` less `step_reserve_gib`
+    (default 24 GiB). Before launch the builder reserves the larger of
+    the job count times `memory_per_job_mib` and the highest of the last ten
+    passing peaks for this repository and step on the lane plus
+    `step_peak_margin_percent` (default 10%). The history term stops at the
+    enforced step cap. Without either estimate it
+    reserves the step's kill limit, `memcap_gb`. The pool charges the larger
+    of the reservation and live cgroup RSS until completion. Only expected
+    growth above RSS reduces `MemAvailable`. Admission reads local and peer
+    RSS before and after `MemAvailable` and credits the smaller observation.
+    Smaller requests may pass a
+    blocked step until it has waited `step_backfill_seconds` (default 120).
+    A minimum charge above the pool maximum yields `not-run`.
+    Launched steps report `start_offset_ms` from build start. For Windows
+    payloads sent on stdin, both offset and duration start at the bootstrap
+    acknowledgement. A missing acknowledgement leaves no offset. Pooled steps
+    also report `admission_wait_ms` from first capacity request to dispatch.
+    A host OOM below the step limit stops the build as `not-run` with
+    reason `host out of memory`. A recorded OOM kill needs local OOM evidence
+    in the scope or step slice to count as a cap failure. A handled nested
+    cap failure leaves a successful step intact. If a failed step lost its
+    scope victim report, nested pressure alone cannot rule out a host OOM.
+    Doctor warns on host OOM in the past 24 hours. The daily table includes
+    the count and median admission wait from retained builder runs.
+    A missing admission report leaves the PR table available.
+    Queries select the last publication by header with five
+    minutes for final publication after the window. Older single-account
+    readers use submission IDs with a day of carry-in. Both filter on the
+    actual completion timestamp. The daily report marks these metrics
+    incomplete since delayed publications and long runs can escape the scan.
+    During handover the incoming builder takes jobs up to `concurrency` less
+    the outgoing builder's running builds (hgl-ai#1530). The pools publish
+    reserved bytes in `logs/<label>.live/.pool.<pid>.<n>` (held with `flock`).
+    Matching `.usage.pool.<pid>.<n>` files let peers credit resident memory
+    and count assigned jobs. Missing or inconsistent details give no credit.
+    A pool worker updates these details after launch so registration cannot
+    delay supervision. Each pool publishes its oldest wait and backfill deadline in `.wait.pool.<pid>.<n>`
+    on the same host monotonic clock, so handover preserves the age bound.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
     parse error, or a held file with no byte count, admits no step until it clears. A
@@ -569,26 +640,20 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     record first, under the gate, before it reads the others', so two torn pools recover. An
     idle pool does the same each heartbeat, so a peer is not stopped on a record its owner
     tore and left.
-    A pool smaller than the sum of the caps of the steps its builds run at once
-    serialises the lane: with production caps of 32-64 GiB, `step_memory_gib = 128`
-    runs about two steps at a time however many slots are free. Set it to at least
-    `concurrency` times the largest step cap the lane runs, or leave it unset.
-    `[builder.parallel_revisions]` maps repository names to audited imported
-    revision numbers. Removing an entry restores sequential execution for that
-    repository. Concurrent steps require a native Linux builder with a recorded
-    cgroup slice. Each reserved cap covers its nested scopes, and the kernel must
-    report the subtree empty before the builder returns the reservation. Native
-    session lanes (including macOS) share reservations across builds and run one
-    step per build. Local CLI, container and SSH builds also run sequentially. Deploy compatible readers before importing recipes
-    with new fields.
-    Each build's ordinary share is the pool divided by build slots. A larger
-    step can run alone in its build when the pool can fund it. Idle builds queue
-    in arrival order. A cap above the pool maximum yields `not-run`. An audited
-    build gets one step per four cores in its CPU share, from one to eight.
-    The lane divides that CPU share among step slots for `CARGO_BUILD_JOBS`
-    and `CMAKE_BUILD_PARALLEL_LEVEL`, and sets `RUST_TEST_THREADS` the same way,
-    preserving smaller recipe settings. Native builders without a pool also
-    default libtest to the build's CPU share. The hgl-ai workspace runner
+    Concurrent steps require recorded Linux cgroup slices. Each slice covers
+    nested scopes and stays charged until its subtree is empty. Session lanes
+    run one step per build. macOS keeps full cap charges and its per-build
+    CPU share. Local CLI, container and SSH builds also run sequentially.
+    At dispatch Linux shares idle cores measured from host CPU counters
+    over at least two seconds among ready groups. Only grants still starting
+    or launched after the measurement window began reduce the idle count.
+    Each group gets at least two jobs when memory allows. A job estimate
+    limits `CARGO_BUILD_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL` and
+    `RUST_TEST_THREADS` to what fits in free memory and the step limit.
+    Set `job_budget_mib` below the limit to leave room for linkers and tests.
+    Smaller explicit environment settings still apply. Unpooled local runs
+    honor explicit job budgets. Remote Cargo and libtest keep their defaults,
+    with a concrete CMake budget for SDK scripts. The hgl-ai workspace runner
     divides the smaller of available CPUs, Cargo jobs and libtest threads
     among up to four simultaneous harnesses, at most eight threads each.
     Doctests run separately. The web step uses the thread limit for Vitest.

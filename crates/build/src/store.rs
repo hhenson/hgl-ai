@@ -1266,6 +1266,87 @@ pub async fn run_get(bus: &Bus, id: &str) -> Result<Option<Summary>, StoreError>
     Ok(run_revision(bus, id).await?.map(|(run, _)| run))
 }
 
+/// Measurements for actual executions in the retained run records (BUILD-7).
+#[derive(Default, Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AdmissionStats {
+    /// The key scan cannot prove coverage of every completion in the window.
+    pub incomplete: bool,
+    pub host_oom: usize,
+    pub median_admission_wait_ms: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct AdmissionSamples {
+    host_oom: usize,
+    waits: Vec<u64>,
+}
+
+impl AdmissionSamples {
+    pub fn record(
+        &mut self,
+        s: &Summary,
+        include: impl FnOnce(chrono::DateTime<chrono::Utc>) -> bool,
+    ) {
+        if !s.builder_job
+            || s.reused.is_some()
+            || !s.status.is_final()
+            || !s
+                .ended_at
+                .as_deref()
+                .and_then(hgl_ai_proto::parse_stamp)
+                .is_some_and(include)
+        {
+            return;
+        }
+        if s.status == BuildStatus::NotRun
+            && s.reason.as_deref() == Some(hgl_ai_proto::build::HOST_OOM)
+        {
+            self.host_oom += 1;
+        }
+        self.waits
+            .extend(s.steps.iter().filter_map(|step| step.admission_wait_ms));
+    }
+
+    pub fn finish(self) -> AdmissionStats {
+        let Self {
+            host_oom,
+            mut waits,
+        } = self;
+        waits.sort_unstable();
+        let n = waits.len();
+        AdmissionStats {
+            // Both key filters are bounded by a proxy for completion time.
+            // Even an empty sample cannot establish a zero count.
+            incomplete: true,
+            host_oom,
+            median_admission_wait_ms: (n > 0).then(|| waits[(n - 1) / 2].midpoint(waits[n / 2])),
+        }
+    }
+}
+
+pub async fn admission_stats(
+    bus: &Bus,
+    include: impl Fn(chrono::DateTime<chrono::Utc>) -> bool,
+) -> Result<AdmissionStats, BusError> {
+    use futures::{StreamExt, TryStreamExt};
+    let keys = bus.build_run_keys_in(&include).await?;
+    let mut reads = futures::stream::iter(keys.into_iter().map(|key| async move {
+        let entry = bus.build_get(&key).await?;
+        Ok::<_, BusError>((key, entry))
+    }))
+    .buffer_unordered(16);
+    let mut samples = AdmissionSamples::default();
+    while let Some((key, entry)) = reads.try_next().await? {
+        if let Some(entry) = entry
+            && let Ok(s) = serde_json::from_slice::<Summary>(&entry.value)
+            && run_key(&s.id) == key
+        {
+            samples.record(&s, &include);
+        }
+    }
+    Ok(samples.finish())
+}
+
 /// Recent runs, newest first: at most `limit`, of `repo` if given, failed ones only if
 /// `failed` (fail and not-run).
 pub async fn runs(

@@ -581,6 +581,15 @@ impl Lane {
         let promoting = self.promoting.load(Ordering::SeqCst);
         let ready = self.conn.is_none()
             || (self.swept.load(Ordering::SeqCst) && (!promoting || self.busy() > 0));
+        let mut sdks: BTreeSet<_> = self.exec.sdk_names().into_iter().collect();
+        // Admission also considers configured keys. Suppress a broken local
+        // cache here as well as in the on-demand capabilities.
+        if self.exec.kind() == "local"
+            && probe.hgraph_sdk_tags.is_none()
+            && sdks.remove("hgraph-sdks")
+        {
+            sdks.remove("hgraph-deps");
+        }
         BuilderRecord {
             projected_bases: true,
             power: Default::default(),
@@ -627,7 +636,13 @@ impl Lane {
             free_gb: probe.free_gb,
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
-            sdks: Some(self.exec.sdk_names().into_iter().collect()),
+            sdks: Some(sdks),
+            provisions: if probe.hgraph_sdk_tags.is_some() {
+                ["hgraph-sdks".to_owned(), "hgraph-deps".to_owned()].into()
+            } else {
+                BTreeSet::new()
+            },
+            hgraph_sdk_tags: probe.hgraph_sdk_tags,
             updated_at: utc_now_stamp(),
             restarts: self.restarts.get().cloned(),
             outgoing: self
@@ -1510,6 +1525,15 @@ async fn lane_loop(
                         if let Ok(p) = result {
                             *lane.probe.lock().unwrap_or_else(|e| e.into_inner()) = p;
                         }
+                    } else if lane.exec.sdk("hgraph-sdks").is_some() {
+                        // A successful install can precede the end of its build
+                        // by hours. Refresh just the markers on each heartbeat.
+                        let ex = lane.exec.clone();
+                        let inventory = blocking(move || ex.hgraph_inventory()).await;
+                        lane.probe
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .hgraph_sdk_tags = inventory.map(|m| m.into_keys().collect());
                     }
                 }
                 was_ready = ready;
@@ -3068,7 +3092,7 @@ async fn execute_job(
             let limit: Duration = stored
                 .recipe
                 .plan(lane.exec.platform(), None)
-                .map(|p| p.iter().map(|st| st.time_limit()).sum::<Duration>())
+                .map(|p| driver::plan_budget(&p))
                 .unwrap_or_default()
                 + RUNNING_MARGIN;
             let until = hgl_ai_proto::utc_stamp(
@@ -3093,7 +3117,7 @@ async fn execute_job(
         }
         let mut env = driver::build_env(&job.id, &ws);
         // Native lanes without a memory pool still share CPUs between builds.
-        // Pooled lanes also divide by step width, after applying recipe settings.
+        // Pooled lanes size jobs at dispatch, after applying recipe settings.
         if lane.step_pool.is_none() && lane.exec.kind() == "local" {
             let cores = std::thread::available_parallelism().map_or(1, usize::from);
             let threads = driver::admission::cores_per_build(cores, lane.slots);
@@ -3103,11 +3127,36 @@ async fn execute_job(
             "HGL_AI_BUILD_COLD".into(),
             if job.cold { "1" } else { "0" }.into(),
         ));
+        let urls =
+            |recipe: &crate::Recipe| driver::git_urls(recipe, |repo| (settings.clone_url)(repo));
+        let mut git_urls = urls(&stored.recipe);
+        // An explicit revision selects the steps, never the cache writer.
+        // The release and compiler repos may be absent from the review.
+        use driver::SdkAuthority;
+        let sdk_authority = if !stored.recipe.steps.iter().any(driver::needs_hgraph) {
+            SdkAuthority::ReadOnly
+        } else if job.recipe_rev.is_none() {
+            SdkAuthority::Current
+        } else {
+            match store::recipe_get(bus, &job.repo, None).await {
+                Ok(Some(active))
+                    if active.revision == stored.revision && active.key == stored.key =>
+                {
+                    SdkAuthority::Current
+                }
+                Ok(Some(active))
+                    if active.recipe.steps.iter().any(driver::needs_hgraph)
+                        && active.recipe.hgraph_repo().is_some() =>
+                {
+                    git_urls.extend(urls(&active.recipe));
+                    SdkAuthority::Active(Box::new(active.recipe))
+                }
+                _ => SdkAuthority::ReadOnly,
+            }
+        };
         let opts = Options {
-            admission: lane
-                .step_pool
-                .as_ref()
-                .map(|pool| pool.build(&job.repo, stored.revision)),
+            sdk_authority,
+            admission: lane.step_pool.as_ref().map(|pool| pool.build()),
             only: job.steps.clone(),
             keep_going: job.keep_going,
             // A full PR verdict still skips main/release-only steps while running every
@@ -3115,7 +3164,7 @@ async fn execute_job(
             trigger: crate::selection::job_trigger(job, ws.base_sha.clone()),
             gate: job.verdict.is_some(),
             env,
-            git_urls: driver::git_urls(&stored.recipe, |repo| (settings.clone_url)(repo)),
+            git_urls,
             cargo: lease
                 .as_ref()
                 .map(|lease| CargoPaths::BuilderLease((&lease.path).into())),
@@ -3267,6 +3316,12 @@ fn settle_failed_gate(gate: bool, summary: &mut Summary) -> bool {
     if !gate || !summary.steps.iter().any(|s| s.status == StepStatus::Fail) {
         return false;
     }
+    // A host OOM invalidates the gate even if a sibling already failed.
+    if summary.status == BuildStatus::NotRun
+        && summary.reason.as_deref() == Some(hgl_ai_proto::build::HOST_OOM)
+    {
+        return true;
+    }
     // A sibling may have lost its connection and left a partial aggregate.
     summary.status = BuildStatus::Fail;
     summary.ended_at.get_or_insert_with(utc_now_stamp);
@@ -3361,6 +3416,17 @@ fn identity(
         }
     }
     let facts = admit::LaneFacts {
+        // Admission precedes checkout, so bind the entire marked set. A
+        // changed commit under the same tag must invalidate a previous pass.
+        sdk_commits: if plan.iter().any(|s| driver::needs_hgraph(s)) {
+            let inventory = lane.exec.hgraph_inventory()?;
+            if inventory.is_empty() {
+                return None;
+            }
+            inventory
+        } else {
+            Default::default()
+        },
         label: lane.label.clone(),
         sdks: lane
             .exec
@@ -3383,7 +3449,7 @@ fn identity(
         has_slot: true,
         id: job.id.clone(),
         label: lane.label.clone(),
-        budget: plan.iter().map(|st| st.time_limit()).sum::<Duration>() + RUNNING_MARGIN,
+        budget: driver::plan_budget(&plan) + RUNNING_MARGIN,
     };
     Some((identity, me))
 }
@@ -4651,13 +4717,9 @@ where
         .with_snapshots(cfg.snapshot_dir().map_err(|e| err(&e))?)
         .with_admission(crate::admit::Policy::from_config(&cfg.builder));
         if let Some(gib) = cfg.builder.step_memory_gib {
-            let pool = driver::admission::Host::native(
-                gib,
-                cfg.builder.concurrency,
-                cfg.builder.parallel_revisions.clone(),
-                lane.runs.dir(),
-            )
-            .map_err(|e| err(&e))?;
+            let pool =
+                driver::admission::Host::native(gib, &cfg.builder, lane.runs.dir(), &lane.logs)
+                    .map_err(|e| err(&e))?;
             lane.step_pool = Some(pool);
         }
         out.push(Arc::new(lane));
@@ -5426,6 +5488,27 @@ mod tests {
     }
 
     #[test]
+    fn host_oom_keeps_a_gate_not_run_despite_a_failed_sibling() {
+        use hgl_ai_proto::build::{HOST_OOM, VerdictValue, VerdictWord};
+
+        let mut killed = step("killed", StepStatus::NotRun, Some(137));
+        killed.reason = Some(HOST_OOM.into());
+        let mut run = summary(vec![step("failed", StepStatus::Fail, Some(1)), killed]);
+        run.head = Some("a".repeat(40));
+        run.base_sha = Some("b".repeat(40));
+        run.status = BuildStatus::NotRun;
+        run.reason = Some(HOST_OOM.into());
+        run.ended_at = Some("20261213T120000Z".into());
+
+        assert!(settle_failed_gate(true, &mut run));
+        assert_eq!(run.status, BuildStatus::NotRun);
+        assert_eq!(run.reason.as_deref(), Some(HOST_OOM));
+        let verdict = VerdictValue::of(&run).unwrap();
+        assert_eq!(verdict.word, VerdictWord::NotRun);
+        assert_eq!(verdict.reason.as_deref(), Some(HOST_OOM));
+    }
+
+    #[test]
     fn a_failed_gate_with_a_stopped_sibling_settles_before_shutdown_requeue() {
         let mut run = summary(vec![
             step("failed", StepStatus::Fail, Some(1)),
@@ -5532,6 +5615,44 @@ mod tests {
         let again = cache.reserve("demo", "pr/1", &ex).unwrap().unwrap();
         assert_eq!(again.path, path, "kept for the change's next build");
         assert!(again.warm());
+    }
+
+    #[test]
+    fn broken_sdk_prefixes_do_not_route_jobs_by_configured_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdk");
+        let deps = dir.path().join("external");
+        let ex = crate::exec::local::Local::new(
+            dir.path().join("builder"),
+            [
+                ("hgraph-sdks".into(), root.display().to_string()),
+                ("hgraph-deps".into(), deps.display().to_string()),
+            ]
+            .into(),
+            Default::default(),
+        );
+        let lane = Lane::new(
+            "lab1".into(),
+            hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
+            Arc::new(ex),
+            1,
+            dir.path().join("logs"),
+        );
+        let record = || {
+            *lane.probe.lock().unwrap() = lane.exec.probe(&[]).unwrap();
+            lane.record()
+        };
+        let keys = ["hgraph-sdks".to_string(), "hgraph-deps".to_string()].into();
+        assert_eq!(record().provisions, keys);
+        std::fs::write(&root, "broken").unwrap();
+        let broken = record();
+        assert!(broken.provisions.is_empty());
+        assert_eq!(crate::request::serves(&broken, &keys), Some(false));
+        std::fs::remove_file(root).unwrap();
+        std::fs::create_dir(deps).unwrap();
+        let unmarked = record();
+        assert!(unmarked.provisions.is_empty());
+        assert_eq!(crate::request::serves(&unmarked, &keys), Some(false));
     }
 
     /// hgl-ai#1321: a builder's record shows the wait of its last jobs and no more than a
