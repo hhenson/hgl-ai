@@ -501,6 +501,14 @@ impl<'a> Replacement<'a> {
         })
     }
 
+    /// Manual and Ready admission each hold the queue lease. Order the
+    /// scan after any previous owner's last possible delivery, including
+    /// an in-flight send to a different builder (GateBuilds::dispatch).
+    async fn admission_scan(&self, forge: &impl Forge, record: &Record) -> Result<active::Active> {
+        self.bus.reserve_note_position().await?;
+        active::Active::read(self.bus, forge, None, self.repo, self.recipe, record).await
+    }
+
     /// A manual request may already have sent this tree on a previous main.
     /// Keep Ready on actual main and leave exact-pair recovery to the gate.
     pub(super) async fn ready(
@@ -513,15 +521,7 @@ impl<'a> Replacement<'a> {
     ) -> Result<Vec<VerdictResult>> {
         let (bus, repo, recipe) = (self.bus, self.repo, self.recipe);
         let requests = Requests::Ready(self.builds, self.lock);
-        let active = Box::pin(active::Active::read(
-            bus,
-            forge,
-            None,
-            repo,
-            recipe,
-            &Record::default(),
-        ))
-        .await?;
+        let active = Box::pin(self.admission_scan(forge, &Record::default())).await?;
         let mut states = Vec::new();
         for name in &self.names {
             let want = Want {
@@ -532,10 +532,17 @@ impl<'a> Replacement<'a> {
                 main,
                 recipe,
             };
-            let state = if let Some(id) = active.other_base(&want, trees).await {
+            let state = if let Some((id, base)) = active.other_base(&want, trees).await {
                 match Box::pin(verdict_for(bus, Requests::InspectAhead, Some(trees), &want)).await?
                 {
-                    super::VerdictState::Missing(_) => super::VerdictState::Building(id.into()),
+                    super::VerdictState::Missing(_) => {
+                        self.builds
+                            .reused_bases
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(name.clone(), base.into());
+                        super::VerdictState::Building(id.into())
+                    }
                     state => state,
                 }
             } else {

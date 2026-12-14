@@ -133,6 +133,9 @@ struct Entry {
     /// `main` the verdicts were asked on.
     #[serde(default)]
     main: String,
+    /// A live build joined across a main advance writes its original key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    reused_bases: BTreeMap<String, String>,
     /// The verdict names asked for.
     #[serde(default)]
     names: Vec<String>,
@@ -398,6 +401,7 @@ async fn handle<P: Ports>(
         at: now.clone(),
         asked: false,
         main: String::new(),
+        reused_bases: BTreeMap::new(),
         names: Vec::new(),
         settled: Vec::new(),
     };
@@ -448,10 +452,15 @@ async fn ask<P: Ports>(
         }
     };
     let names: Vec<String> = states.into_iter().map(|(n, _)| n).collect();
+    let reused_bases = builds
+        .reused_bases
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner());
     commit(at.bus, ledger, revision, |l| {
         if let Some(e) = l.prs.get_mut(name).filter(|e| e.head == claim.head) {
             e.asked = true;
             e.main.clone_from(&main);
+            e.reused_bases.clone_from(&reused_bases);
             e.names.clone_from(&names);
         }
     })
@@ -644,8 +653,9 @@ async fn check(
             if entry.settled.contains(verdict) {
                 continue;
             }
+            let base = entry.reused_bases.get(verdict).unwrap_or(&entry.main);
             let state =
-                verdict_state(Some(bus), None, repo, pr, verdict, &entry.head, &entry.main).await?;
+                verdict_state(Some(bus), None, repo, pr, verdict, &entry.head, base).await?;
             match state {
                 VerdictState::Pass(_) => next.settled.push(verdict.clone()),
                 VerdictState::Fail(raw) => {
@@ -662,7 +672,7 @@ async fn check(
                             &Failure {
                                 author: &Seat::new(&entry.author)?,
                                 head: &entry.head,
-                                main: &entry.main,
+                                main: base,
                                 base_parts: None,
                             },
                             &raw,
@@ -857,6 +867,7 @@ mod tests {
                 at: "20261211T110000Z".into(),
                 asked: true,
                 main: "2".repeat(40),
+                reused_bases: BTreeMap::from([("linux".into(), "3".repeat(40))]),
                 names: vec!["linux".into()],
                 settled: Vec::new(),
             },

@@ -16,7 +16,9 @@ struct Job {
     name: String,
     platform: Platform,
     tree: Option<String>,
-    ready_pair: Option<(String, String)>,
+    head: String,
+    base: String,
+    replayable: bool,
     id: String,
 }
 
@@ -233,8 +235,9 @@ impl Active {
                     }
                 }
                 active.jobs.push(Job {
-                    ready_pair: (tree.is_none() && job.replayable)
-                        .then(|| (want.head.to_owned(), want.main.to_owned())),
+                    head: want.head.to_owned(),
+                    base: want.main.to_owned(),
+                    replayable: job.replayable,
                     tree,
                     pair,
                     pr,
@@ -257,10 +260,9 @@ impl Active {
         trees: &LandingTrees,
     ) {
         for job in &mut self.jobs {
-            let Some((head, base)) = &job.ready_pair else {
-                continue;
-            };
-            if job.tree.is_some()
+            let (head, base) = (&job.head, &job.base);
+            if !job.replayable
+                || job.tree.is_some()
                 || !positions
                     .iter()
                     .any(|p| !p.skip && p.pr == job.pr && (&p.head != head || &p.base != base))
@@ -278,9 +280,8 @@ impl Active {
     }
 
     /// Avoid fetching Git on an ordinary Ready without a previous manual job.
-    pub async fn other_base(&self, want: &Want<'_>, trees: &LandingTrees) -> Option<&str> {
+    pub async fn other_base(&self, want: &Want<'_>, trees: &LandingTrees) -> Option<(&str, &str)> {
         let platform = verdict_platform(want.name)?;
-        let pair = want.pair(platform);
         let mut candidates = self
             .jobs
             .iter()
@@ -288,7 +289,8 @@ impl Active {
                 job.pr == want.pr
                     && job.name == want.name
                     && job.platform == platform
-                    && job.pair != pair
+                    && job.head == want.head
+                    && job.base != want.main
                     && job.tree.is_some()
             })
             .peekable();
@@ -296,7 +298,7 @@ impl Active {
         let tree = trees.of(want.head, want.main).await?;
         candidates
             .find(|job| job.tree.as_ref() == Some(&tree))
-            .map(|job| job.id.as_str())
+            .map(|job| (job.id.as_str(), job.base.as_str()))
     }
 
     /// Exact dispatches can be shared across PRs. Tree verdicts live
