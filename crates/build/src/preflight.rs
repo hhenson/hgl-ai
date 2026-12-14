@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn compiler_cache_requires_an_explicit_capable_reader() {
-        let text = include_str!("../../../recipes/hgl-compiler.toml");
+        let text = include_str!("../../build/tests/fixtures/ccache.toml");
         let recipe = Recipe::parse(text).unwrap();
         let mut reader = builder("current", Platform::Macos, &[]);
         reader.running_version = "2026.12.9".into();
@@ -311,38 +311,7 @@ mod tests {
                 ]
             );
         }
-        reader.recipe_schema = Some(6);
-        let seeded = text.replacen(
-            "mode = \"plain\"",
-            "mode = \"plain\", seed = \"snapshot\"",
-            1,
-        );
-        assert!(Recipe::parse(&seeded).is_err());
-        let seeded = format!(
-            "{seeded}\n[[source]]\nname='snapshot'\nurl='https://example.invalid/cache'\nsha256='{}'\n",
-            "0".repeat(64)
-        );
-        Recipe::parse(&seeded).unwrap();
-        let gaps = check_readers(
-            &recipe.repo,
-            &seeded,
-            std::slice::from_ref(&reader),
-            now(),
-            true,
-        )
-        .unwrap();
-        assert_eq!(gaps[0].fields, ["step.cxx_cache.seed"]);
         reader.recipe_schema = Some(RECIPE_SCHEMA);
-        assert!(
-            check_readers(
-                &recipe.repo,
-                &seeded,
-                std::slice::from_ref(&reader),
-                now(),
-                false
-            )
-            .is_ok()
-        );
         assert!(check_readers(&recipe.repo, text, &[reader], now(), false).is_ok());
     }
 

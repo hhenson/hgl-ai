@@ -50,7 +50,6 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         &self,
         ws: &Workspace,
         source: &crate::recipe::Source,
-        seed: Option<&crate::recipe::Source>,
         _: &Path,
         _: &Cancel,
     ) -> Option<crate::exec::CxxTools> {
@@ -59,8 +58,6 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
         (source.name != "unavailable").then(|| crate::exec::CxxTools {
             launcher: root.join("launcher"),
             ccache: root.join("ccache"),
-            cache: root.join("objects"),
-            seed: seed.map(|s| root.join(&s.sha256)),
         })
     }
     fn run_step(&self, _: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
@@ -230,16 +227,7 @@ impl Build {
 
 #[test]
 fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
-    let mut recipe = super::compiler_recipe();
-    recipe.repo = "demo".into();
-    recipe
-        .steps
-        .retain(|s| matches!(s.name.as_str(), "runtime-plain" | "sdk-sanitize"));
-    for step in &mut recipe.steps {
-        step.needs.clear();
-        step.on = None;
-        step.paths = None;
-    }
+    let recipe = Recipe::parse(include_str!("../../tests/fixtures/ccache.toml")).unwrap();
     for (trigger, cold, available) in [
         (Trigger::Full, false, true),
         (Trigger::Full, true, true),
@@ -254,17 +242,14 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
         } else {
             "unavailable"
         };
-        if !available {
-            b.recipe
-                .sources
-                .iter_mut()
-                .find(|s| s.name == "ccache-linux")
-                .unwrap()
-                .name = source.into();
-            for step in &mut b.recipe.steps {
-                step.cxx_cache.as_mut().unwrap().source = source.into();
-            }
-        }
+        // Two tool archives must still use the same writable directory.
+        let mut other = b.recipe.sources[0].clone();
+        other.name = "alternate".into();
+        b.recipe.sources.push(other);
+        b.recipe.steps[0].cxx_cache.as_mut().unwrap().source = "alternate".into();
+        b.recipe.sources[0].name = source.into();
+        b.recipe.steps[1].cxx_cache.as_mut().unwrap().source = source.into();
+        b.recipe.validate().unwrap();
         let stage = !cold && matches!(trigger, Trigger::Full);
         b.opts.trigger = trigger;
         b.opts.sdk_authority = super::SdkAuthority::Current;
@@ -289,10 +274,10 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
             assert_eq!(var("CCACHE_REMOTE_STORAGE"), None);
             assert_eq!(var("CCACHE_NOSTATS"), None);
             assert_eq!(var("CCACHE_SLOPPINESS"), None);
-            if stage && available {
+            if stage && (available || step.name == "runtime-plain") {
                 assert_eq!(var("CCACHE_COMPILERCHECK"), Some("content"));
                 assert_eq!(var("CCACHE_BASEDIR"), None);
-                assert_eq!(var("CCACHE_DIR"), root.join("objects").to_str());
+                assert_eq!(var("CCACHE_DIR"), root.join("ccache").to_str());
                 assert_eq!(var("CCACHE_MAXSIZE"), Some("32G"));
                 let log = Path::new(var("CCACHE_STATSLOG").unwrap());
                 std::fs::create_dir(log.parent().unwrap()).unwrap();
@@ -319,9 +304,10 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
         let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
         assert_eq!(s.status, BuildStatus::Pass);
         assert_eq!(root.join(source).exists(), stage);
+        assert_eq!(root.join("alternate").exists(), stage);
         assert!(!root.join("ccache-macos").exists());
         let text = crate::summary::render(&s);
-        assert_eq!(text.contains("ccache 0/1 (0%)"), stage && available);
+        assert_eq!(text.contains("ccache 0/1 (0%)"), stage);
         assert_eq!(
             text.contains("ccache 2/3 (66%) 1 uncacheable"),
             stage && available

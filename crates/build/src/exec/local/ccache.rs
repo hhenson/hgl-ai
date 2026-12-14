@@ -1,5 +1,4 @@
-//! A checkout can write its own cache. Only pinned source archives cross
-//! build boundaries. The supervisor never promotes objects from a checkout.
+//! One writable C++ cache per build. Only the pinned tool crosses builds.
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -17,7 +16,6 @@ impl Local {
         &self,
         ws: &Workspace,
         source: &Source,
-        seed: Option<&Source>,
         logs: &Path,
         cancel: &Cancel,
     ) -> Result<CxxTools, String> {
@@ -25,18 +23,18 @@ impl Local {
         if !Path::new(&ws.build).starts_with(job) {
             return Err("cache outside job".into());
         }
-        let sources: Vec<_> = std::iter::once(source).chain(seed).cloned().collect();
+        let sources = std::slice::from_ref(source);
         let (staged, root) = if self.platform == Platform::Macos
             && self.mac_mode(ws).map_err(|e| e.to_string())? == MacStepMode::MultiUser
         {
             let layout = self.fetch_layout()?;
             (
-                self.profiled_sources(&layout, &sources, logs, cancel)?,
+                self.profiled_sources(&layout, sources, logs, cancel)?,
                 layout.sources,
             )
         } else {
             (
-                self.plain_sources(ws, &sources, logs, cancel)?,
+                self.plain_sources(ws, sources, logs, cancel)?,
                 PathBuf::from(&ws.build),
             )
         };
@@ -55,19 +53,7 @@ impl Local {
             return Err("missing ccache executable".into());
         }
         let launcher = publish(&root).map_err(|e| e.to_string())?;
-        // Even a warm slot gets fresh build and tmp directories. Never put
-        // checkout-produced objects in the writable generation-wide CACHE.
-        let cache = tempfile::Builder::new()
-            .prefix("ccache-")
-            .tempdir_in(&ws.build)
-            .map_err(|e| e.to_string())?
-            .keep();
-        Ok(CxxTools {
-            launcher,
-            ccache,
-            cache,
-            seed: staged.get(1).map(|(_, dir)| PathBuf::from(dir)),
-        })
+        Ok(CxxTools { launcher, ccache })
     }
 }
 
@@ -140,7 +126,9 @@ pub(crate) fn configure(
         ("HGL_AI_CCACHE", tools.ccache.display().to_string()),
         ("HGL_AI_CXX_HOST", std::env::consts::OS.into()),
         ("CCACHE_CONFIGPATH", "/dev/null".into()),
-        ("CCACHE_DIR", tools.cache.display().to_string()),
+        // The executor recreates build even in a warm slot. All selected
+        // archives and namespaces in this job share one cleanup budget.
+        ("CCACHE_DIR", format!("{}/ccache", ws.build)),
         ("CCACHE_MAXSIZE", "32G".into()),
         ("CCACHE_NAMESPACE", format!("{repo}:{}", config.mode)),
         ("CCACHE_COMPILERCHECK", "content".into()),
@@ -148,19 +136,6 @@ pub(crate) fn configure(
         ("CCACHE_STATSLOG", format!("{scratch}/{LOG}")),
     ] {
         set(env, key, value);
-    }
-    if let Some(seed) = &tools.seed {
-        // Keep path bytes out of the URL and backend-option grammar.
-        let mut url = String::from("file:");
-        for &byte in seed.as_os_str().as_encoded_bytes() {
-            if byte.is_ascii_alphanumeric() || b"/-._".contains(&byte) {
-                url.push(char::from(byte));
-            } else {
-                url.push_str(&format!("%{byte:02X}"));
-            }
-        }
-        url.push_str(" @layout=local @read-only=true");
-        set(env, "CCACHE_REMOTE_STORAGE", url);
     }
 }
 

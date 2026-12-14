@@ -34,6 +34,27 @@ done
 # and assembler in this invocation's environment. Hash both with the driver.
 if [[ $HGL_AI_CXX_HOST == linux ]]; then
     [[ -z ${GCC_EXEC_PREFIX+x} && -z ${COMPILER_PATH+x} ]] || bypass "$@"
+    # A source #include can silently load a sibling .gch. GCC can omit
+    # that file from -MD, even after recording a plain-header dependency.
+    # Ask GCC itself before lookup. Keep probe output away from Ninja's
+    # object and depfile. Only a successful, marker-free probe permits reuse.
+    no_implicit_pch() {
+        local -a args=() result
+        while (( $# )); do
+            case "$1" in
+                -o|-MF|-MT|-MQ) shift || return 1 ;;
+                -o*|-MD|-MMD|-MP|-MF*|-MT*|-MQ*|-c) ;;
+                -|-P|-fpreprocessed|-fdirectives-only|-save-temps*|--*) return 1 ;;
+                *) args+=("$1") ;;
+            esac
+            shift || return 1
+        done
+        "$compiler" "${args[@]}" -E -fpch-preprocess 2>/dev/null |
+            LC_ALL=C grep -q '^#pragma GCC pch_preprocess'
+        result=("${PIPESTATUS[@]}")
+        [[ ${result[0]} == 0 && ${result[1]} == 1 ]]
+    }
+    no_implicit_pch "$@" || bypass "$@"
     resolve() {
         local tool
         tool=$("$compiler" "-print-prog-name=$1") || return 1

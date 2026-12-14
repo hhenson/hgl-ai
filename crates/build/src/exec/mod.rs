@@ -26,8 +26,6 @@ use hgl_ai_proto::build::Platform;
 pub struct CxxTools {
     pub launcher: PathBuf,
     pub ccache: PathBuf,
-    pub cache: PathBuf,
-    pub seed: Option<PathBuf>,
 }
 
 /// A request to stop: hooks run once, at [`Cancel::cancel`] or at once when added after it.
@@ -479,7 +477,6 @@ pub trait Executor: Send + Sync {
         &self,
         _ws: &Workspace,
         _source: &crate::recipe::Source,
-        _seed: Option<&crate::recipe::Source>,
         _log_dir: &Path,
         _cancel: &Cancel,
     ) -> Option<CxxTools> {

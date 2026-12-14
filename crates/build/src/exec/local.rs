@@ -1563,11 +1563,10 @@ cargo fetch --offline --locked --target "$host""#;
         &self,
         ws: &Workspace,
         source: &crate::recipe::Source,
-        seed: Option<&crate::recipe::Source>,
         log_dir: &Path,
         cancel: &Cancel,
     ) -> Option<super::CxxTools> {
-        match self.ccache_tools(ws, source, seed, log_dir, cancel) {
+        match self.ccache_tools(ws, source, log_dir, cancel) {
             Ok(tools) => Some(tools),
             Err(error) => {
                 tracing::warn!(%error, "ccache unavailable, compiling normally");

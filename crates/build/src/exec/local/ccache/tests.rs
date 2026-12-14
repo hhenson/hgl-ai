@@ -20,6 +20,15 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         case "$1" in
             -print-prog-name=*) echo "$PWD/${1#*=}"; exit 0 ;;
         esac
+        case " $* " in
+            *" -E "*)
+                [ "$*" = 'module.cpp -E -fpch-preprocess' ] || exit 1
+                case "$PROBE" in
+                    pch) echo '#pragma GCC pch_preprocess "header.h.gch"' ;;
+                    failed) exit 1 ;;
+                esac
+                exit 0 ;;
+        esac
         echo compile >> calls
         [ "$(wc -l < calls)" -gt 1 ] || exit 42
     "#,
@@ -33,7 +42,13 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         exec "$@"
     "#,
     );
-    for override_var in [None, Some("GCC_EXEC_PREFIX"), Some("COMPILER_PATH")] {
+    for (key, value) in [
+        ("PROBE", "ordinary"),
+        ("PROBE", "pch"),
+        ("PROBE", "failed"),
+        ("GCC_EXEC_PREFIX", "other"),
+        ("COMPILER_PATH", "other"),
+    ] {
         let mut run = Command::new(&launcher);
         run.current_dir(&root)
             .env_clear()
@@ -41,16 +56,22 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
             .env("HGL_AI_CXX_HOST", "linux")
             .env("CCACHE_STATSLOG", root.join(LOG))
             .env("HGL_AI_CCACHE", &ccache)
+            .env(key, value)
             .arg(&compiler)
-            .args(["-c", "module.cpp"]);
-        if let Some(key) = override_var {
-            run.env(key, &root);
-        }
+            .args([
+                "-MD",
+                "-MF",
+                "module.d",
+                "-c",
+                "module.cpp",
+                "-o",
+                "module.o",
+            ]);
         assert_eq!(run.status().unwrap().code(), Some(42));
         assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "compile\n");
         fs::remove_file(root.join("calls")).unwrap();
         let key = root.join("key");
-        if override_var.is_none() {
+        if value == "ordinary" {
             assert_eq!(
                 fs::read_to_string(&key).unwrap(),
                 format!("{0}/cc1plus:{0}/as", root.display())
@@ -62,27 +83,48 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
     }
 }
 
-// A fixture publisher outside the checkout. Production builders never do this.
-fn pin_snapshot(objects: &Path, archives: &Path) -> Source {
-    let tar = Command::new("tar")
-        .current_dir(objects)
-        .env("COPYFILE_DISABLE", "1")
-        .args(["-cf", "-"])
-        .args(
-            fs::read_dir(objects)
-                .unwrap()
-                .map(|e| e.unwrap().file_name()),
+// Keep the consumer and its ordinary header byte-identical throughout. Only
+// the implicit .gch changes. A missed PCH would encounter the #error.
+#[cfg(target_os = "linux")]
+fn rebuilt_implicit_pch(work: &Path, env: &[(String, String)]) {
+    fs::write(work.join("implicit.h"), "#error missing implicit PCH\n").unwrap();
+    fs::write(
+        work.join("implicit.cpp"),
+        r#"#include "implicit.h"
+extern "C" int puts(const char*);
+int main() { puts(captured); }
+"#,
+    )
+    .unwrap();
+    let out = Command::new("/bin/sh")
+        .current_dir(work)
+        .envs(env.iter().cloned())
+        .env("CCACHE_STATSLOG", work.join(LOG))
+        .arg("-ec")
+        .arg(
+            r#"
+            for value in first second; do
+                printf 'constexpr char captured[] = "%s";\n' "$value" > input.h
+                "$CXX" -x c++-header input.h -o implicit.h.gch
+                "$CXX" -MD -MF implicit.d -c implicit.cpp -o implicit.o
+                "$CXX" implicit.o -o actual-pch
+                "$HGL_AI_REAL_CXX" implicit.cpp -o expected-pch
+                test "$(./expected-pch)" = "$value"
+                test "$(./actual-pch)" = "$value"
+            done
+        "#,
         )
         .output()
         .unwrap();
-    assert!(tar.status.success());
-    let sha256 = hex::encode(Sha256::digest(&tar.stdout));
-    fs::write(archives.join(&sha256), tar.stdout).unwrap();
-    Source {
-        name: "snapshot".into(),
-        url: "https://example.invalid/snapshot.tar".into(),
-        sha256,
-    }
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(work.join(LOG)).unwrap(),
+        "# bypass\n# bypass\n"
+    );
 }
 
 #[test]
@@ -92,11 +134,11 @@ fn cross_job_objects_follow_compiler_inputs() {
     let root = tmp.path().canonicalize().unwrap();
     let local = Local::new(root.join("lane"), Default::default(), Default::default());
     let recipe =
-        crate::Recipe::parse(include_str!("../../../../../../recipes/hgl-compiler.toml")).unwrap();
+        crate::Recipe::parse(include_str!("../../../../tests/fixtures/ccache.toml")).unwrap();
     let (step, suffix) = if cfg!(target_os = "macos") {
         ("macos-sdk-plain", "pch")
     } else {
-        ("sdk-plain", "gch")
+        ("sdk-sanitize", "gch")
     };
     let step = recipe.steps.iter().find(|s| s.name == step).unwrap();
     let mut config = step.cxx_cache.clone().unwrap();
@@ -108,11 +150,10 @@ fn cross_job_objects_follow_compiler_inputs() {
     let archive = std::env::var_os("HGL_AI_TEST_CCACHE_ARCHIVE").unwrap();
     let archives = crate::exec::source::archive_dir(&local.sources_dir()).unwrap();
     fs::copy(archive, archives.join(&source.sha256)).unwrap();
-    let mut snapshot = None;
     for (i, (mode, header, flag, hits)) in [
         ("plain", 1, 1, 0),
         ("plain", 1, 1, 0), // the prior checkout cannot populate this cache
-        ("plain", 1, 1, 1), // only a pinned seed crosses the boundary
+        ("plain", 1, 1, 1), // only this build's own cache can hit
         ("sanitize", 1, 1, 0),
         ("plain", 2, 1, 0),
         ("plain", 1, 2, 0),
@@ -121,7 +162,7 @@ fn cross_job_objects_follow_compiler_inputs() {
     .into_iter()
     .enumerate()
     {
-        let job = root.join(format!("job {i}"));
+        let job = root.join(format!("job {}", i.min(1)));
         let work = job.join("programs");
         fs::create_dir_all(work.join("system")).unwrap();
         let path = job.display().to_string();
@@ -135,12 +176,18 @@ fn cross_job_objects_follow_compiler_inputs() {
             slot: false,
         };
         let tools = local
-            .ccache_tools(&ws, source, snapshot.as_ref(), &job, &Cancel::default())
+            .ccache_tools(&ws, source, &job, &Cancel::default())
             .unwrap();
-        assert!(tools.cache.starts_with(&job));
         config.mode = mode.into();
         let mut env = vec![("CXX".into(), step.env["CXX"].clone())];
         configure(&config, Some(&tools), &ws, &recipe.repo, &path, &mut env);
+        if i > 1 {
+            fs::remove_file(job.join(LOG)).unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        if i == 1 {
+            rebuilt_implicit_pch(&work, &env);
+        }
         let pch = job.join("fixed.h");
         fs::write(&pch, "inline constexpr char captured[] = __FILE__;\n").unwrap();
         fs::write(
@@ -203,8 +250,5 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
             "job {i}: {}",
             fs::read_to_string(job.join(LOG)).unwrap()
         );
-        if i == 1 {
-            snapshot = Some(pin_snapshot(&tools.cache, &archives));
-        }
     }
 }

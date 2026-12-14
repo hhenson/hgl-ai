@@ -783,20 +783,18 @@ fn drive_at_width<const WIDTH: usize>(
             .iter()
             .any(|(k, v)| k == "HGL_AI_BUILD_COLD" && v == "1")
     {
-        let inputs = planned
-            .iter()
-            .filter(|(_, plan)| !plan.is_skipped())
-            .filter_map(|(step, _)| step.cxx_cache.as_ref().map(|c| c.inputs()))
-            .collect::<std::collections::BTreeSet<_>>();
-        let source = |name: &str| recipe.sources.iter().find(|s| s.name == name);
-        for key in inputs {
-            if cancel.is_cancelled() {
-                break;
-            }
-            let Some(tool) = source(&key.0) else { continue };
-            let seed = key.1.as_deref().and_then(source);
-            if let Some(tools) = exec.stage_ccache(ws, tool, seed, log_dir, cancel) {
-                cxx_tools.insert(key, tools);
+        for source in &recipe.sources {
+            if !cancel.is_cancelled()
+                && planned.iter().any(|(step, plan)| {
+                    !plan.is_skipped()
+                        && step
+                            .cxx_cache
+                            .as_ref()
+                            .is_some_and(|c| c.source == source.name)
+                })
+                && let Some(tools) = exec.stage_ccache(ws, source, log_dir, cancel)
+            {
+                cxx_tools.insert(source.name.clone(), tools);
             }
         }
     }

@@ -283,21 +283,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   If staging or the tool probe fails the step uses its ordinary compiler.
   Foreground, remote, nightly, release and explicit `--cold` runs bypass this cache.
 
-  The builder gives each build a fresh 32 GB writable cache under its build
-  directory. No checkout can publish objects for a later gate. To reuse objects
-  across builds with reader schema 7 or later, set `seed = "snapshot"` in
-  the table and declare a separate
-  SHA256-pinned `[[source]]` named `snapshot`. Produce it outside PR builds in
-  a trusted environment with the same compiler, flags and repository/mode
-  namespace. Archive the contents of a local ccache directory at the archive
-  root, with file cloning and hard links off. The source limits above apply.
-  The file backend reads the verified snapshot with `@layout=local @read-only=true`.
-  Unconfined builds reverify and extract their own copy. Without a seed,
-  reuse stops at the build boundary.
+  All steps in a build share one 32 GB limit under `$HGL_AI_BUILD_DIR/ccache`,
+  even when they use different tool archives. Repository and mode namespaces
+  separate their objects. Each build starts fresh, including in a warm slot.
 
   CMake uses `CMAKE_CXX_COMPILER_LAUNCHER`. Add `direct = true` for drivers
-  invoking the step's `CXX` directly. The compiler recipe keeps each native
-  tree in the job. GCC keys also cover the resolved front end and assembler.
+  invoking the step's `CXX` directly. GCC keys also cover the resolved
+  front end and assembler.
   Subprogram overrides and precompiled header consumers bypass the cache.
   The launcher preserves semantic paths and the compiler's exit status.
   A step reports hits over cacheable calls alongside the uncacheable count,
