@@ -251,6 +251,53 @@ async fn the_first_retained_copy_has_its_own_sequence_age_and_page() {
 }
 
 #[tokio::test]
+async fn replacing_the_notes_stream_during_final_refresh_prevents_paging() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let fx = current();
+    let mut history = History::default();
+    bus.send(&ask("alpha")).await.unwrap();
+    check_with(&bus, &fx, start(), &mut history).await.unwrap();
+    let old = snapshot(&bus).await.stream;
+
+    // Only the refresh after the exact PR read has a new page to read.
+    let other = Bus::connect_url(&h.url, None).await.unwrap();
+    fx.api.on(
+        Method::Get,
+        "pulls/7",
+        1,
+        Hook::BeforeAsync(Box::pin(async move {
+            other
+                .send(&control("alpha", "Unrelated note"))
+                .await
+                .unwrap();
+        })),
+    );
+    let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+    history.before_read = Some(Box::pin(async move {
+        let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+        js.delete_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+        js.create_stream(stream.cached_info().config.clone())
+            .await
+            .unwrap();
+    }));
+    let now = start() + TimeDelta::minutes(21);
+    let result = check_with(&bus, &fx, now, &mut history).await;
+    assert!(
+        bus.owner_event_last(&status_subject())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(result, Err(crate::Error::Invalid(_))));
+
+    check_with(&bus, &fx, now, &mut history).await.unwrap();
+    let saved = snapshot(&bus).await;
+    assert_ne!(saved.stream, old);
+    assert!(saved.open.is_empty());
+}
+
+#[tokio::test]
 async fn progress_and_withdrawals_during_exact_reads_prevent_publication() {
     let Some(h) = hub() else { return };
     let bus = bus(&h).await;

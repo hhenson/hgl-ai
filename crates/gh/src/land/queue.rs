@@ -254,6 +254,8 @@ pub(crate) struct History {
     stream: String,
     through: u64,
     open: BTreeMap<(String, u64), LandAsk>,
+    #[cfg(all(test, feature = "integration-tests"))]
+    pub(crate) before_read: Option<futures::future::BoxFuture<'static, ()>>,
 }
 
 /// One refreshed view of the open asks.
@@ -271,9 +273,20 @@ impl History {
             self.stream = stream.clone();
         }
         if last > self.through {
+            #[cfg(all(test, feature = "integration-tests"))]
+            if let Some(hook) = self.before_read.take() {
+                hook.await;
+            }
             // Commit only a complete read. A failed read must not apply a partial withdrawal.
             let mut open = self.open.clone();
             read_into(bus, settings, &mut open, self.through + 1, last).await?;
+            // Each page opens the stream by name. Even an empty page can
+            // come from a replacement stream with unrelated sequences.
+            if bus.notes_tail().await?.0 != stream {
+                return Err(Error::Invalid(
+                    "notes stream changed while reading Land asks".into(),
+                ));
+            }
             self.open = open;
             self.through = last;
         }
