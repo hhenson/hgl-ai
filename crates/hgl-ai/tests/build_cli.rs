@@ -669,6 +669,7 @@ needs = ["tool:node"]
     let human = hub.run(&["builder", "list"]);
     assert!(human.status.success(), "{}", text(&human));
     let human = String::from_utf8_lossy(&human.stdout);
+    assert!(human.contains("hgl-ai unreported"), "{human}");
     assert!(
         human.contains("missing tools for active recipes: demo: tool:nats-server"),
         "{human}"
@@ -742,6 +743,53 @@ needs = ["tool:node"]
         String::from_utf8_lossy(&provisioned.stdout),
         "recipe.demo revision 3\n"
     );
+
+    let incompatible = format!("{RECIPE}parallel_safe = false\n");
+    std::fs::write(&recipe, &incompatible).unwrap();
+    let edited = hub
+        .cmd(&["build", "recipe", "edit", "demo"])
+        .env("VISUAL", "cp \"$RECIPE_FIXTURE\"")
+        .env("RECIPE_FIXTURE", path)
+        .output()
+        .unwrap();
+    assert!(!edited.status.success(), "{}", text(&edited));
+    assert!(
+        String::from_utf8_lossy(&edited.stderr).contains("step.parallel_safe"),
+        "{}",
+        text(&edited)
+    );
+    let stderr = String::from_utf8_lossy(&edited.stderr);
+    let draft = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("draft saved at "))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(draft).unwrap(), incompatible);
+    let refused = hub.run(&["build", "recipe", "import", "--allow-missing", path]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    let error = String::from_utf8_lossy(&refused.stderr);
+    for expected in [
+        "mac-a",
+        "unreported",
+        "parallel_safe",
+        "--allow-old-readers",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+    let active = runtime
+        .block_on(bus.build_get("recipe.demo"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.revision, 3);
+    let allowed = hub.run(&["build", "recipe", "import", "--allow-old-readers", draft]);
+    assert!(allowed.status.success(), "{}", text(&allowed));
+    assert!(
+        String::from_utf8_lossy(&allowed.stderr).contains("activated with --allow-old-readers")
+    );
+    let active = runtime
+        .block_on(bus.build_get("recipe.demo"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.value, incompatible.as_bytes());
 }
 
 #[cfg(feature = "integration-tests")]
@@ -4507,7 +4555,7 @@ cat "$dir/$reply"
 
         let alpha_v1 = "repo = \"alpha\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
         let beta_v1 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"true\"\n";
-        let beta_v2 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"echo v2\"\nneeds = [\"tool:nats-server\"]\n";
+        let beta_v2 = "repo = \"beta\"\n[[step]]\nname = \"test\"\nrun = \"echo v2\"\nparallel_safe = true\nneeds = [\"tool:nats-server\"]\n";
         let alpha_override = "repo = \"alpha\"\n[[step]]\nname = \"override\"\nrun = \"true\"\n";
 
         let alpha_file = hub.dir.0.join("alpha.toml");
@@ -4653,7 +4701,14 @@ cat "$dir/$reply"
         }))
         .unwrap();
         runtime.block_on(bus.builder_put(&record)).unwrap();
-        let refused = run(&["build", "recipe", "activate", "hgl-ai", merge_sha]);
+        let refused = run(&[
+            "build",
+            "recipe",
+            "activate",
+            "hgl-ai",
+            merge_sha,
+            "--allow-old-readers",
+        ]);
         assert!(!refused.status.success(), "{}", text(&refused));
         assert!(String::from_utf8_lossy(&refused.stderr).contains("tool:nats-server"));
         assert_eq!(
@@ -4672,6 +4727,7 @@ cat "$dir/$reply"
             "hgl-ai",
             merge_sha,
             "--allow-missing",
+            "--allow-old-readers",
         ]);
         assert!(o.status.success(), "{}", text(&o));
         let act_out = String::from_utf8_lossy(&o.stdout);
@@ -4679,6 +4735,7 @@ cat "$dir/$reply"
         assert!(act_out.contains("22222222"), "{act_out}");
         assert!(!act_out.contains("recipe.alpha"), "{act_out}");
         assert!(String::from_utf8_lossy(&o.stderr).contains("activated with --allow-missing"));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("activated with --allow-old-readers"));
 
         // Beta now matches on main; alpha still holds its override.
         let o = run(&["build", "recipe", "check", "beta"]);
