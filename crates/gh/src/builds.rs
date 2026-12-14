@@ -80,11 +80,26 @@ impl Asked {
     }
 }
 
+/// Ownership at the instant an attempt leaves the shared dispatch. An
+/// expired verdict or heartbeat is not proof that the builder has stopped.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Attempt {
+    id: String,
+    pr: u64,
+    ahead: bool,
+}
+
 /// Dispatch intent shared across commands. Older train slots omit the originating
 /// PR and verdict name, which are implicit in their key.
 #[derive(Clone, Serialize, Deserialize)]
 struct Dispatch {
     asked: Asked,
+    /// A stop won against landing adoption. No new landing may join it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retiring: bool,
+    /// Earlier coordinator attempts of this exact pair, with their own PR.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<Attempt>,
     /// Main-only manual requests have no queue record to hold the tree
     /// before checkout. This is a scheduling hint, never a verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +129,32 @@ struct Dispatch {
     /// could not be told apart when a build is found by its dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
+}
+
+impl Dispatch {
+    fn owned(&self) -> Option<Attempt> {
+        if !self.asked_ahead && (!self.at_ready || self.ahead_priority) {
+            return None;
+        }
+        Some(Attempt {
+            id: self.asked.id.clone(),
+            pr: self.pr?,
+            ahead: self.asked_ahead,
+        })
+    }
+
+    /// Carry ownership through the same CAS as the replacement. A landing
+    /// that wins first clears ownership, forcing the writer to read again.
+    async fn outstanding(&self, bus: &Bus) -> Vec<Attempt> {
+        let mut previous = Vec::new();
+        for attempt in self.previous.iter().cloned().chain(self.owned()) {
+            if !matches!(store::run_get(bus, &attempt.id).await, Ok(Some(run)) if run.status.is_final())
+            {
+                previous.push(attempt);
+            }
+        }
+        previous
+    }
 }
 
 /// A hold prevents reconstructing projected bases from Git. The dispatch
@@ -1058,6 +1099,8 @@ async fn pending_legacy(
                     continue;
                 }
                 return Ok(Some(Dispatch {
+                    previous: Vec::new(),
+                    retiring: false,
                     tree: None,
                     asked: Asked {
                         head: w.head.into(),
@@ -1235,8 +1278,12 @@ async fn resolve(
             }),
         None => None,
     };
+    let retiring = dispatch
+        .as_ref()
+        .is_some_and(|d| d.retiring && !(d.recover_send && builds.is_some_and(|b| b.at_ready)));
     let builds = builds.filter(|_| {
         !matches!(requests, Requests::Manual(..))
+            || retiring
             || run.as_ref().is_some_and(|r| r.status.is_final())
             || !dispatch
                 .as_ref()
@@ -1256,7 +1303,8 @@ async fn resolve(
         // The builder writes its verdict before its final run record: a caller that can
         // ask again acts on a not-run once that summary says which steps lacked what,
         // while its builder lives (hgl-ai#1690 r22). A read-only one reads it as before.
-        if builds.is_some()
+        if !retiring
+            && builds.is_some()
             && ours.is_some_and(|v| v.word == VerdictWord::NotRun)
             && run.as_ref().is_some_and(|s| !s.status.is_final())
             && alive(&builders, label)
@@ -1277,7 +1325,9 @@ async fn resolve(
             .as_ref()
             .is_some_and(|s| matches!(s.status, BuildStatus::NotRun | BuildStatus::Stopped))
             || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
-        if refused {
+        if retiring {
+            lost = Some(format!("{id} on {label} is retiring"));
+        } else if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
             // The final step data, when written: a stale builder's `Running` record or an
             // absent one shows neither which steps ran nor which lacked what (r22).
@@ -1388,18 +1438,20 @@ async fn resolve(
                     Err(e) => Err(store_err(e)),
                 };
             }
-            if d.asked_ahead && builds.is_some_and(|b| !b.at_ready) {
-                // A landing takes ownership by CAS against a queue replacement.
+            if (d.asked_ahead || d.at_ready && d.sent) && builds.is_some_and(|b| !b.at_ready) {
+                // Take ownership before joining a running coordinator build.
                 let mut taken = dispatch.expect("observed request");
                 taken.asked_ahead = false;
+                // The retained delivery still has low priority if requeued.
+                taken.ahead_priority = true;
+                taken.at_ready = false;
                 save_dispatch(bus, pair, &taken, revision, lock).await?;
                 return Err(Error::Bus(BusError::Conflict {
                     key: pair.into(),
                     expected: revision,
                 }));
             }
-            // A running job already proves delivery. A landing waits for
-            // it without taking over the coordinator's dispatch.
+            // A running job already proves delivery.
             let unsent = !d.sent
                 || d.recover_send
                     && run
@@ -1470,6 +1522,7 @@ async fn resolve(
                 }
                 d.sent = true;
                 d.recover_send = false;
+                d.retiring = false;
                 save_dispatch(bus, pair, &d, revision, lock).await?;
                 return Ok(VerdictState::Building(d.asked.report()));
             }
@@ -1478,6 +1531,8 @@ async fn resolve(
                     // Promote a legacy request before attaching. Its original PR
                     // remains the source of the builder-authored verdict.
                     let promoted = Dispatch {
+                        previous: d.previous.clone(),
+                        retiring: d.retiring,
                         tree: d.tree.clone(),
                         asked: d.asked.clone(),
                         sent: true,
@@ -1634,6 +1689,11 @@ async fn resolve(
         why,
     };
     let mut d = Dispatch {
+        retiring: false,
+        previous: match &dispatch {
+            Some(old) => old.outstanding(bus).await,
+            None => Vec::new(),
+        },
         asked: a.clone(),
         tree: match requests {
             Requests::Manual(_, _, tree) => Some(tree.into()),
