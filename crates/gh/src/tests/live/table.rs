@@ -271,7 +271,12 @@ async fn a_round_writes_the_table_alerts_and_hold() {
 #[tokio::test]
 async fn github_rate_limit_sets_hold_even_when_controller_delivery_fails() {
     use serde_json::json;
-    for conflict_limit in [true, false] {
+    enum Limit {
+        Conflicts,
+        Batch,
+        Pagination,
+    }
+    for limit in [Limit::Conflicts, Limit::Batch, Limit::Pagination] {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
         let mut s = settings();
@@ -283,12 +288,17 @@ async fn github_rate_limit_sets_hold_even_when_controller_delivery_fails() {
         let reset = "2100-01-01T00:00:00Z";
         let mut prs = crate::testutil::json("coord-batch.json");
         prs["data"]["rateLimit"]["resetAt"] = json!(reset);
-        if conflict_limit {
+        if matches!(limit, Limit::Conflicts) {
             prs["data"]["r0"]["main"] = json!({"target":{"oid":HEAD}});
-            prs["data"]["r0"]["pullRequests"]["pageInfo"] =
-                json!({"hasNextPage":true,"endCursor":"more"});
         } else {
             prs["data"]["rateLimit"]["remaining"] = json!(1);
+        }
+        if !matches!(limit, Limit::Batch) {
+            prs["data"]["r0"]["pullRequests"]["pageInfo"] =
+                json!({"hasNextPage":true,"endCursor":"more"});
+        }
+        if matches!(limit, Limit::Pagination) {
+            s.gates.entry("alpha".into()).or_default().train = true;
         }
         let gh = FakeGh::default()
             .on("auth status", "")
@@ -306,13 +316,30 @@ async fn github_rate_limit_sets_hold_even_when_controller_delivery_fails() {
             dry_run: false,
             interval: coord::MIN_INTERVAL,
         };
-        let e = coord::run(&gh, &s, Some(&b), &o, &mut Vec::new())
-            .await
-            .unwrap_err();
-        if conflict_limit {
-            assert!(matches!(e, Error::RateLimited(_)), "{e}");
-        } else {
-            assert!(matches!(e, Error::Bus(_)), "{e}");
+        let mut out = Vec::new();
+        let run = coord::run(&gh, &s, Some(&b), &o, &mut out);
+        match limit {
+            Limit::Conflicts => assert!(matches!(run.await, Err(Error::RateLimited(_)))),
+            Limit::Batch => assert!(matches!(run.await, Err(Error::Bus(_)))),
+            Limit::Pagination => {
+                // Lose the operator CAS before delivery of the reserve alert fails.
+                let key = coord::operator::KEY;
+                let pause = b.pause_write_fixture(key, 0);
+                let (result, ()) = tokio::join!(run, async {
+                    pause.wait().await;
+                    b.state_put(key, "{}").await.unwrap();
+                    pause.wait().await;
+                });
+                assert!(matches!(
+                    result,
+                    Err(Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+                ));
+                assert_eq!(
+                    b.state_get(state::KEY_PRS).await.unwrap().unwrap().value,
+                    fixture("coord-prev.prs"),
+                    "the incomplete scan must not publish a partial table"
+                );
+            }
         }
         assert_eq!(
             b.state_get(state::KEY_HOLD).await.unwrap().unwrap().value,

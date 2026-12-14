@@ -91,8 +91,8 @@ pub struct OperatorAlert {
 pub struct LandAskId {
     pub stream: String,
     pub seq: u64,
-    /// The ask's PR and head. A retained same-head duplicate of an ask that
-    /// retention removed matches by these, not by its own sequence.
+    /// Repository, PR and head give context. Replay matches the notes
+    /// stream creation ID and the ask sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

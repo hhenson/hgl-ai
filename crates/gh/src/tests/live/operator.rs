@@ -250,16 +250,7 @@ async fn the_first_retained_copy_has_its_own_sequence_age_and_page() {
     );
 }
 
-#[tokio::test]
-async fn replacing_the_notes_stream_during_final_refresh_prevents_paging() {
-    let Some(h) = hub() else { return };
-    let bus = bus(&h).await;
-    let fx = current();
-    let mut history = History::default();
-    bus.send(&ask("alpha")).await.unwrap();
-    check_with(&bus, &fx, start(), &mut history).await.unwrap();
-    let old = snapshot(&bus).await.stream;
-
+async fn advance_tail_during_exact_read(h: &Hub, fx: &Fixture) {
     // Only the refresh after the exact PR read has a new page to read.
     let other = Bus::connect_url(&h.url, None).await.unwrap();
     fx.api.on(
@@ -273,6 +264,44 @@ async fn replacing_the_notes_stream_during_final_refresh_prevents_paging() {
                 .unwrap();
         })),
     );
+}
+
+#[tokio::test]
+async fn withdrawal_beyond_the_sampled_tail_prevents_paging() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let fx = current();
+    let mut history = History::default();
+    let seq = bus.send(&ask("alpha")).await.unwrap().seq;
+    check_with(&bus, &fx, start(), &mut history).await.unwrap();
+    advance_tail_during_exact_read(&h, &fx).await;
+    let other = Bus::connect_url(&h.url, None).await.unwrap();
+    history.before_read = Some(Box::pin(async move {
+        let body = format!("Land update: alpha#7 Land ask {seq} withdrawn");
+        other.send(&control("alpha", &body)).await.unwrap();
+    }));
+    check_with(&bus, &fx, start() + TimeDelta::minutes(21), &mut history)
+        .await
+        .unwrap();
+    assert!(
+        bus.owner_event_last(&status_subject())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(snapshot(&bus).await.open.is_empty());
+}
+
+#[tokio::test]
+async fn replacing_the_notes_stream_during_final_refresh_prevents_paging() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let fx = current();
+    let mut history = History::default();
+    bus.send(&ask("alpha")).await.unwrap();
+    check_with(&bus, &fx, start(), &mut history).await.unwrap();
+    let old = snapshot(&bus).await.stream;
+    advance_tail_during_exact_read(&h, &fx).await;
     let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
     history.before_read = Some(Box::pin(async move {
         let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
