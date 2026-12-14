@@ -46,6 +46,7 @@ pub mod cred;
 mod decision;
 mod feed;
 mod fence;
+pub mod holder;
 mod inbox_release;
 mod inbox_wait;
 mod kv_read;

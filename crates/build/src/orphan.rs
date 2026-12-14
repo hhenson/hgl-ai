@@ -321,7 +321,7 @@ pub async fn stop_stale(
             .lock_get(&crate::service::lease_key(&config.host))
             .await?;
         if let Some(lease) = lease {
-            let host_id = hgl_ai_bridge::holder::host_id(&owner.data);
+            let host_id = hgl_ai_bus::holder::host_id(&owner.data);
             if !crate::service::same_host(&lease.holder, &config.host, &host_id) {
                 return Err(StoreError::Other(format!(
                     "build {id} belongs to another host"

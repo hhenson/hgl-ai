@@ -187,29 +187,7 @@ pub fn parse_size(s: &str) -> Result<u64, CapError> {
     if bytes == 0 { Err(err()) } else { Ok(bytes) }
 }
 
-/// Format bytes like `numfmt --to=iec`: `16G`, `512M`, `1.5G`.
-pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["K", "M", "G", "T", "P"];
-    let mut unit = None;
-    let mut value = bytes as f64;
-    for u in UNITS {
-        if value < 1024.0 {
-            break;
-        }
-        value /= 1024.0;
-        unit = Some(u);
-    }
-    let Some(u) = unit else {
-        return bytes.to_string();
-    };
-    if value.fract() == 0.0 {
-        format!("{value:.0}{u}")
-    } else if value < 10.0 {
-        format!("{:.1}{u}", (value * 10.0).ceil() / 10.0)
-    } else {
-        format!("{:.0}{u}", value.ceil())
-    }
-}
+pub use hgl_ai_output::format_size;
 
 /// Format a duration as `90s`, `4m`, `2h`, or `1.5s`.
 pub fn format_duration(d: Duration) -> String {

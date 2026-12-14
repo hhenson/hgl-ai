@@ -498,7 +498,7 @@ name = "build-takeover-integration"
 # integration-tests --test takeover`, with the profiled cases (fetch-integration's note).
 run = "cargo test -p hgl-ai-build --locked --features integration-tests --test takeover"
 platforms = ["linux"]
-paths = ["crates/build/src/exec/**", "crates/build/src/service.rs", "crates/build/src/cache.rs", "crates/build/src/lock.rs", "crates/build/tests/takeover.rs", "crates/cap/**", "crates/seatbelt/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/build/src/exec/**", "crates/build/src/service.rs", "crates/build/src/service/**", "crates/build/src/cache.rs", "crates/build/src/lock.rs", "crates/build/tests/takeover.rs", "crates/cap/**", "crates/seatbelt/**", "crates/tree/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"
 parallel_safe = true
 memcap_gb = 8

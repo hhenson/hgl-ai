@@ -147,3 +147,4 @@ crates/seats/src/seatbelt.rs	crates/bridge/src/seats/seatbelt.rs
 crates/seats/src/usage.rs	crates/bridge/src/seats/usage.rs
 crates/watchers/src/host_disk.rs	crates/bridge/src/disk_alert.rs
 crates/watchers/src/host_disk.rs	crates/bridge/src/service.rs
+crates/bus/src/holder.rs	crates/bridge/src/holder.rs
