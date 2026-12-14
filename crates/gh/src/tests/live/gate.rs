@@ -958,33 +958,47 @@ async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
     missing_sdk_retry(None, None).await;
 }
 
-#[tokio::test]
-async fn a_missing_sdk_tag_gate_retry_skips_other_read_only_tags() {
+async fn missing_tag_request(
+    r: &GateRig,
+    builds: &crate::builds::GateBuilds,
+) -> hgl_ai_proto::build::BuilderRecord {
     use crate::builds::{VerdictState, verdict_state};
     use hgl_ai_build::store;
-    use hgl_ai_proto::build::{BuildStatus, builder_inbox};
-    let Some(r) = GateRig::start(false).await else {
-        return;
-    };
+    use hgl_ai_proto::build::BuildStatus;
     let recipe = "repo = 'demo'\n[[step]]\nname = 'check'\nrun = 'true'\nneeds = ['sdk:hgraph-sdks', 'sdk:hgraph-deps']\n[[step]]\nname = 'runtime'\nrun = 'true'\npaths = ['src/**']\nneeds = ['sdk:runtime']";
     store::recipe_put(&r.b, recipe, None).await.unwrap();
-    let mut lane = super::train::parked_builder(&r).await;
+    let mut lane = super::train::parked_builder(r).await;
     lane.busy = 0;
     lane.sdks = Some(["hgraph-sdks".into(), "hgraph-deps".into()].into());
     lane.hgraph_sdk_tags = Some(["1.2.3".into()].into());
     r.b.builder_put(&lane).await.unwrap();
+    let state = verdict_state(Some(&r.b), Some(builds), "demo", 7, r.name, &r.head, &r.m1)
+        .await
+        .unwrap();
+    assert!(matches!(state, VerdictState::Building(s) if s.contains(" of parked (")));
+    let reason = "sdk:hgraph-sdks: read-only SDK cache lacks tag 1.2.4";
+    let mut run = not_run_before_its_summary(r, builds, "parked", reason).await;
+    run.status = BuildStatus::NotRun;
+    run.reason = Some(reason.into());
+    store::run_put(&r.b, &run).await.unwrap();
+    lane
+}
+
+#[tokio::test]
+async fn a_missing_sdk_tag_gate_retry_skips_other_read_only_tags() {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    use hgl_ai_proto::build::builder_inbox;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
     let builds = controller_builds();
+    let mut lane = missing_tag_request(&r, &builds).await;
     let request = async || {
         verdict_state(Some(&r.b), Some(&builds), "demo", 7, r.name, &r.head, &r.m1)
             .await
             .unwrap()
     };
-    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of parked (")));
-    let reason = "sdk:hgraph-sdks: read-only SDK cache lacks tag 1.2.4";
-    let mut run = not_run_before_its_summary(&r, &builds, "parked", reason).await;
-    run.status = BuildStatus::NotRun;
-    run.reason = Some(reason.into());
-    store::run_put(&r.b, &run).await.unwrap();
     lane.label = "other".into();
     lane.inbox = builder_inbox("other").unwrap();
     r.b.builder_put(&lane).await.unwrap();
@@ -1016,6 +1030,88 @@ async fn a_missing_sdk_tag_gate_retry_skips_other_read_only_tags() {
             .is_some()
     );
     assert!(!hgl_ai_build::request::automatic(&retry.id, Some(&id)));
+}
+
+#[tokio::test]
+async fn sdk_retry_recovery_fences_a_delayed_publisher_at_the_attempt_limit() {
+    use crate::builds::{MAX_ASKS, VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    use hgl_ai_proto::build::{BuildStatus, builder_inbox};
+    use serde_json::{Value, json};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let builds = controller_builds();
+    let mut lane = missing_tag_request(&r, &builds).await;
+    lane.label = "first".into();
+    lane.inbox = builder_inbox("first").unwrap();
+    lane.sdks.as_mut().unwrap().insert("runtime".into());
+    lane.hgraph_sdk_tags = Some(["1.2.4".into()].into());
+    r.b.builder_put(&lane).await.unwrap();
+    let other = bus(&r.h).await;
+    let key = other
+        .state_keys("gate.build.")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let read = async || {
+        serde_json::from_str::<Value>(&other.state_get(&key).await.unwrap().unwrap().value).unwrap()
+    };
+    let mut intent = read().await;
+    intent["asked"]["asks"] = json!(MAX_ASKS - 1);
+    other.state_put(&key, &intent.to_string()).await.unwrap();
+    let request = async |client: &Bus, gate: &crate::builds::GateBuilds| {
+        verdict_state(Some(client), Some(gate), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap()
+    };
+    let pause = r.b.pause_write_fixture(&lane.inbox.subject(), 0);
+    let mut publish = Box::pin(request(&r.b, &builds));
+    tokio::select! {
+        _ = pause.wait() => {}
+        result = &mut publish => panic!("retry did not reach publish: {result:?}"),
+    }
+    let mut retry = read().await;
+    assert_eq!(retry["asked"]["asks"], MAX_ASKS);
+    let id = retry["asked"]["id"].as_str().unwrap().to_owned();
+    let run = async || store::run_get(&other, &id).await.unwrap().unwrap();
+    assert_eq!(run().await.status, BuildStatus::Queued);
+    lane.hgraph_sdk_tags = Some(["1.2.3".into()].into());
+    other.builder_put(&lane).await.unwrap();
+    let recovery = request(&other, &controller_builds()).await;
+    assert!(matches!(recovery, VerdictState::Missing(_)), "{recovery:?}");
+    assert_eq!(
+        run().await.reason.as_deref(),
+        Some(store::SDK_RETRY_REPLACED)
+    );
+    let (state, _) = tokio::join!(publish, pause.wait());
+    assert!(matches!(state, VerdictState::Missing(_)), "{state:?}");
+    assert!(
+        other
+            .retained_note(Some(&lane.inbox), 1, &format!("sdk-retry-{id}"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(read().await["sent"], false);
+
+    // Even a late sent bit from an older requester cannot spend the last ask.
+    retry["sent"] = json!(true);
+    other.state_put(&key, &retry.to_string()).await.unwrap();
+    lane.label = "peer".into();
+    lane.inbox = builder_inbox("peer").unwrap();
+    lane.hgraph_sdk_tags = Some(["1.2.4".into()].into());
+    other.builder_put(&lane).await.unwrap();
+    let replacement = request(&r.b, &builds).await;
+    assert!(
+        matches!(&replacement, VerdictState::Building(s) if s.contains(" of peer (")),
+        "{replacement:?}"
+    );
+    let saved = read().await;
+    assert_eq!(saved["asked"]["asks"], MAX_ASKS);
+    assert_eq!(saved["asked"]["sdk_retried"], true);
+    assert_ne!(saved["asked"]["id"], id);
 }
 
 #[tokio::test]

@@ -327,7 +327,17 @@ impl GateBuilds {
         let id = asked.id.as_str();
         hgl_ai_proto::build::check_build_id(id)?;
         let msg_id = asked.message_id();
-        if recovering
+        // A tag sender and recovery compete on the same run revision. Reserve
+        // *after* reading it and *before* checking the broker for delivery.
+        // An earlier sender either reached the broker or loses its position.
+        // A later sender must win the run CAS against cancellation to publish.
+        let run = store::run_revision(bus, id).await.map_err(store_err)?;
+        let tag_position = if asked.sdk_tag.is_some() {
+            Some(bus.reserve_note_position().await?)
+        } else {
+            None
+        };
+        if (recovering || tag_position.is_some() && run.is_some())
             && bus
                 .retained_note(Some(&builder.inbox), 1, &msg_id)
                 .await?
@@ -338,11 +348,21 @@ impl GateBuilds {
         let mut job = self.job(w, id)?;
         job.at_ready = at_ready;
         let note = request::note(self.sender.clone(), builder, &job).map_err(store_err)?;
-        let run = store::run_revision(bus, id).await.map_err(store_err)?;
-        if run
-            .as_ref()
-            .is_some_and(|(s, _)| s.status != BuildStatus::Queued)
-        {
+        let (summary, revision) = run.unwrap_or_else(|| {
+            let mut summary = request::queued(&job, builder);
+            summary.recipe_rev = Some(w.recipe);
+            (summary, 0)
+        });
+        let replaced = || {
+            Error::Bus(BusError::Conflict {
+                key: hgl_ai_proto::build::run_key(id),
+                expected: revision,
+            })
+        };
+        if summary.reason.as_deref() == Some(store::SDK_RETRY_REPLACED) {
+            return Err(replaced());
+        }
+        if summary.status != BuildStatus::Queued {
             return Ok(true);
         }
         if recovering && let Some(tag) = &asked.sdk_tag {
@@ -357,19 +377,16 @@ impl GateBuilds {
             {
                 // No retained delivery and no start. Fence even a delayed sender
                 // at the run revision, then re-read the intent for placement.
-                let (summary, revision) = run.unwrap_or_else(|| {
-                    let mut summary = request::queued(&job, builder);
-                    summary.recipe_rev = Some(w.recipe);
-                    (summary, 0)
-                });
                 confirm_dispatch(bus, lock).await?;
-                store::cancel_queued_revision(bus, summary, revision)
-                    .await
-                    .map_err(store_err)?;
-                return Err(Error::Bus(BusError::Conflict {
-                    key: hgl_ai_proto::build::run_key(id),
-                    expected: revision,
-                }));
+                store::cancel_queued_revision_for(
+                    bus,
+                    summary,
+                    revision,
+                    store::SDK_RETRY_REPLACED,
+                )
+                .await
+                .map_err(store_err)?;
+                return Err(replaced());
             }
         }
         if recovering
@@ -382,27 +399,30 @@ impl GateBuilds {
         {
             return Ok(false);
         }
-        if run.is_none() {
+        if revision == 0 || tag_position.is_some() {
             confirm_dispatch(bus, lock).await?;
-            let mut summary = request::queued(&job, builder);
-            summary.recipe_rev = Some(w.recipe);
-            match store::run_update(bus, &summary, 0).await {
+            match store::run_update(bus, &summary, revision).await {
                 Ok(()) => {}
                 Err(store::StoreError::Bus(BusError::Conflict { .. }))
                     if asked.sdk_tag.is_none() => {}
                 Err(e) => return Err(store_err(e)),
             }
         }
-        if matches!(requests, Requests::Ready(..) | Requests::Manual(..)) {
+        let position = if tag_position.is_none()
+            && matches!(requests, Requests::Ready(..) | Requests::Manual(..))
+        {
             // Reserve *before* confirming. The next owner's pre-scan marker
             // closes this position even if we stall inside the send. An
             // unrelated note also conflicts, so try_verdict_for re-reads
             // the intent and confirms the lease again on recovery.
-            let position = bus.reserve_note_position().await?;
-            confirm_dispatch(bus, lock).await?;
+            Some(bus.reserve_note_position().await?)
+        } else {
+            tag_position
+        };
+        confirm_dispatch(bus, lock).await?;
+        if let Some(position) = position {
             bus.send_with_id_after(&note, &msg_id, &position).await?;
         } else {
-            confirm_dispatch(bus, lock).await?;
             bus.send_with_id(&note, &msg_id).await?;
         }
         Ok(true)
@@ -1360,10 +1380,9 @@ async fn resolve(
                     return Ok(VerdictState::NotRun(reason));
                 }
                 store::CARGO_CACHE_MISS => avoid = Some(label),
-                store::CANCELLED
-                    if sdk_tag.is_some() && dispatch.as_ref().is_some_and(|d| !d.sent) =>
-                {
-                    // An unpublished tag retry did not consume an attempt.
+                store::SDK_RETRY_REPLACED if sdk_tag.is_some() => {
+                    // Only our run CAS proves non-delivery. An interrupted
+                    // publisher's sent bit cannot charge this attempt.
                     attempts = attempts.saturating_sub(1);
                 }
                 reason if reason == store::ABANDONED || store::cancelled(reason) => {}
