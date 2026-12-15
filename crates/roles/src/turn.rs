@@ -415,6 +415,8 @@ impl<B: BusApi> LaunchHost for Bridge<B> {
 }
 
 pub(crate) struct Execution<'a, B, H> {
+    #[cfg(test)]
+    pub launcher: Option<&'a crate::tests::Launcher>,
     pub host: &'a H,
     pub cfg: &'a Config,
     pub opts: &'a Options,
@@ -1386,6 +1388,13 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
                     live: &live,
                 },
             );
+            #[cfg(test)]
+            let run = async {
+                match self.launcher {
+                    Some(launch) => launch(&turn.spec, r.runtime, draft.capture),
+                    None => run.await,
+                }
+            };
             // The soft limit counts from the same start as the hard one (hgl-ai#1572).
             let soft = self.opts.turn_soft_timeout;
             let control = soft_limit::Control {

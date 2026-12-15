@@ -42,6 +42,9 @@ pub(crate) struct Options {
     /// `HGL_AI_CHANGED_ALL`, by default the same) choose, and run nothing (hgl-ai#1698).
     #[arg(long, conflicts_with_all = ["message_format", "verify_test_list"])]
     plan: bool,
+    /// Print only packages safe to omit from iteration fixture commands.
+    #[arg(long, conflicts_with_all = ["plan", "message_format", "verify_test_list"])]
+    fixture_skips: bool,
 }
 
 #[derive(Deserialize)]
@@ -647,12 +650,14 @@ fn test_list_diff(actual: &[&str], expected: &[&str]) -> String {
     result
 }
 
-/// Keep only the harnesses an iteration build chose from its changed paths
-/// (hgl-ai#1698). Without the list, or when the choice cannot be made, every harness runs.
-fn narrow(discovery: &mut Discovery, root: &Path, out: &mut impl Write) -> Result<()> {
+/// A partial or missing offer never narrows a suite (hgl-ai#1698).
+fn selection(
+    root: &Path,
+    out: &mut impl Write,
+) -> Result<Option<(Vec<select::Member>, select::Choice)>> {
     let value = env::var(select::CHANGED_ENV).ok();
     let Some(changed) = select::changed_from(value.as_deref()) else {
-        return Ok(());
+        return Ok(None);
     };
     let value = env::var(select::CHANGED_ALL_ENV).ok();
     let Some(every) = select::changed_from(value.as_deref()) else {
@@ -661,17 +666,24 @@ fn narrow(discovery: &mut Discovery, root: &Path, out: &mut impl Write) -> Resul
             "test selection: full suite: no {}",
             select::CHANGED_ALL_ENV
         )?;
-        return Ok(());
+        return Ok(None);
     };
-    let all = discovery.harnesses.len();
     let members = match select::load(root) {
         Ok(members) => members,
         Err(error) => {
             writeln!(out, "test selection: full suite: {error:#}")?;
-            return Ok(());
+            return Ok(None);
         }
     };
     let choice = select::choose(&members, &changed, &every);
+    Ok(Some((members, choice)))
+}
+
+fn narrow(discovery: &mut Discovery, root: &Path, out: &mut impl Write) -> Result<()> {
+    let Some((members, choice)) = selection(root, out)? else {
+        return Ok(());
+    };
+    let all = discovery.harnesses.len();
     if let select::Choice::Some { chosen, .. } = &choice {
         let ids: BTreeSet<_> = chosen.iter().map(|&i| members[i].id.as_str()).collect();
         discovery
@@ -691,6 +703,22 @@ fn narrow(discovery: &mut Discovery, root: &Path, out: &mut impl Write) -> Resul
 pub(crate) fn run(options: &Options) -> Result<u8> {
     let root = env::current_dir()?;
     let mut out = io::stdout().lock();
+    if options.fixture_skips {
+        if let Some((members, choice)) = selection(&root, &mut io::stderr())? {
+            eprintln!("{}", select::describe(&members, &choice, None));
+            if let select::Choice::Some { chosen, .. } = choice {
+                // Emit an explicit skip list. An unknown package still runs.
+                let skipped: Vec<_> = members
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !chosen.contains(i))
+                    .map(|(_, m)| m.name.as_str())
+                    .collect();
+                writeln!(out, "{}", skipped.join(" "))?;
+            }
+        }
+        return Ok(0);
+    }
     if options.plan {
         let value = env::var(select::CHANGED_ENV).ok();
         let Some(changed) = select::changed_from(value.as_deref()) else {

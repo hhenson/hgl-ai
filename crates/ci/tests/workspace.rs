@@ -190,6 +190,83 @@ exit 37
 }
 
 #[test]
+fn fixture_commands_time_each_run_and_stop_on_failure() {
+    let repo = Fixture::new();
+    repo.write("ci/fixtures.sh", include_str!("../../../ci/fixtures.sh"));
+    let cargo = repo.write(
+        "bin/cargo",
+        r#"#!/bin/sh
+if [ "$1" = run ]; then
+    echo "$OMIT"
+    exit "$PLAN_EXIT"
+fi
+[ -z "${HGL_AI_CHANGED_PATHS+x}${HGL_AI_CHANGED_ALL+x}" ] || exit 90
+echo "ran $4"
+exit "$TEST_EXIT"
+"#,
+    );
+    fs::set_permissions(cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let recipe = include_str!("../../../recipes/hgl-ai.toml")
+        .parse::<toml::Table>()
+        .unwrap();
+    for name in ["git-fixtures-integration", "process-fixtures-integration"] {
+        let step = recipe["step"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"].as_str() == Some(name))
+            .unwrap();
+        let script = step["run"].as_str().unwrap();
+        let packages: Vec<_> = script
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("fixture cargo test --locked -p ")?
+                    .split_whitespace()
+                    .next()
+            })
+            .collect();
+        assert!(!packages.is_empty());
+        let run = |paths: &str, plan: &str, exit: i32| {
+            let output = Command::new("sh")
+                .current_dir(repo.root())
+                .args(["-c", script])
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", repo.root().join("bin").display()),
+                )
+                .env("HGL_AI_CHANGED_PATHS", paths)
+                .env("HGL_AI_CHANGED_ALL", paths)
+                .env("OMIT", packages[0])
+                .env("PLAN_EXIT", plan)
+                .env("TEST_EXIT", exit.to_string())
+                .output()
+                .unwrap();
+            let (out, err) = assert_output(output, exit, &[]);
+            let ran: Vec<_> = out
+                .lines()
+                .filter_map(|l| l.strip_prefix("ran ").map(str::to_owned))
+                .collect();
+            let plans = usize::from(!paths.is_empty());
+            assert_eq!(
+                err.matches("elapsed_s=").count(),
+                ran.len() + plans,
+                "{err}"
+            );
+            assert_eq!(
+                err.matches("fixture cargo test ").count(),
+                ran.len(),
+                "{err}"
+            );
+            ran
+        };
+        assert_eq!(run("", "0", 0), packages);
+        assert_eq!(run("a", "1", 0), packages);
+        assert_eq!(run("a", "0", 0), packages[1..]);
+        assert_eq!(run("", "0", 17), packages[..1]);
+    }
+}
+
+#[test]
 fn reports_compile_harness_and_stale_test_list_failures() {
     let repo = Fixture::new();
     let manifest = repo.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
@@ -315,6 +392,30 @@ mod tests {
         0,
         &[],
     );
+    let skips = |paths: &str, all: &str| {
+        let mut runner = repo.command();
+        configure(&mut runner);
+        let (stdout, _) = assert_output(
+            runner
+                .args(["test-workspace", "--fixture-skips"])
+                .env("HGL_AI_CHANGED_PATHS", paths)
+                .env("HGL_AI_CHANGED_ALL", all)
+                .output()
+                .unwrap(),
+            0,
+            &[],
+        );
+        stdout.trim().to_owned()
+    };
+    assert_eq!(skips("a/src/lib.rs", "a/src/lib.rs"), "b");
+    for (paths, all) in [
+        ("", ""),
+        ("a/src/lib.rs", ""),
+        ("a/src/lib.rs", "a/src/lib.rs Cargo.lock"),
+        ("ci/fixtures.sh", "ci/fixtures.sh"),
+    ] {
+        assert_eq!(skips(paths, all), "");
+    }
     let run = |paths: &str, all: &str| {
         let mut runner = repo.command();
         configure(&mut runner);
