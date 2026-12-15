@@ -1046,7 +1046,7 @@ fn comment_pagination(
     page: NonZeroU32,
 ) -> Option<(bool, Option<u32>)> {
     let page = page.get();
-    if reply.header_values("link").next().is_none() {
+    if !http::has_pagination_links(reply) {
         return (page == 1).then_some((false, None));
     }
     let linked_page = |relation| -> Result<Option<u32>> {

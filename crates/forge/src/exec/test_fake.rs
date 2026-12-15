@@ -144,6 +144,96 @@ impl FakeGh {
     }
 }
 
+/// A selector for an issue comment page in the GitHub adapter fixture.
+pub enum CommentPage {
+    Any,
+    Offset(u32),
+    Size(u32),
+}
+
+impl CommentPage {
+    fn pattern(self) -> String {
+        match self {
+            Self::Any => "per_page=".into(),
+            Self::Offset(page) => format!("&page={page}"),
+            Self::Size(size) => format!("per_page={size}"),
+        }
+    }
+}
+
+pub struct CommentRequest {
+    pub page: Option<u32>,
+    pub size: Option<u32>,
+    pub included: bool,
+}
+
+/// Script the GitHub issue-comment adapter at its runner boundary. Consumers
+/// exercise the typed port and observe requests without depending on the runner.
+#[derive(Default)]
+pub struct GithubCommentFixture(FakeGh);
+
+impl GithubCommentFixture {
+    pub fn page(self, page: CommentPage, reply: &str) -> Self {
+        Self(self.0.on(&page.pattern(), reply))
+    }
+
+    pub fn page_once(self, page: CommentPage, reply: &str) -> Self {
+        Self(self.0.once(&page.pattern(), reply))
+    }
+
+    pub fn writer(self, login: &str) -> Self {
+        Self(
+            self.0
+                .on("user", &serde_json::json!({ "login": login }).to_string()),
+        )
+    }
+
+    pub fn writer_once(self, login: &str) -> Self {
+        Self(
+            self.0
+                .once("user", &serde_json::json!({ "login": login }).to_string()),
+        )
+    }
+
+    pub fn post(self, reply: &str) -> Self {
+        Self(self.0.on("-X POST", reply))
+    }
+
+    pub fn refuse_once(self, status: u16, headers: &str, message: &str) -> Self {
+        Self(
+            self.0
+                .fail_included_once("-X POST", status, headers, message),
+        )
+    }
+
+    pub fn port(&self) -> impl crate::forge::IssueComments + '_ {
+        crate::forge::Adapter::Github(crate::forge::github::GithubForge::new(&self.0, "example"))
+    }
+
+    pub fn requests(&self) -> Vec<CommentRequest> {
+        self.0
+            .calls()
+            .iter()
+            .map(|call| {
+                let query_value = |key: &str| {
+                    call.split(['?', '&', ' ']).find_map(|part| {
+                        part.strip_prefix(key).and_then(|value| value.parse().ok())
+                    })
+                };
+                CommentRequest {
+                    page: query_value("page="),
+                    size: query_value("per_page="),
+                    included: call.split_whitespace().any(|arg| arg == "--include"),
+                }
+            })
+            .collect()
+    }
+
+    pub fn posts(&self) -> Vec<String> {
+        self.0.sent_bodies("-X POST")
+    }
+}
+
 impl Gh for FakeGh {
     scripted_landing!();
     /// Scripted: the call `git-push-if BRANCH COMMIT EXPECTED` (or `git-delete-if BRANCH

@@ -10,10 +10,10 @@ use hgl_ai_proto::timer::{SCHEDULE_GATE_SPEED, TimerName};
 use hgl_ai_proto::{GATE_SPEED_CONSOLE, GATE_SPEED_PAGE, utc_stamp};
 use serde::{Deserialize, Serialize};
 
-use crate::build_speed::{self, Windows};
+use super::build_speed::{self, Windows};
 use crate::exec::{GhCli, GhLaunch};
 use crate::forge::write::CommentOutcome;
-use crate::forge::{self, Comment, CommentPosition, CommentProgress, CommentRead, ForgeWrite};
+use crate::forge::{self, Comment, CommentPosition, CommentProgress, CommentRead, IssueComments};
 use crate::guard::Guard;
 use crate::lock::LandLock;
 use crate::tier::LANDING_REPO as REPO;
@@ -224,7 +224,7 @@ impl ReportPost {
         let writer = self.writer.as_deref().unwrap_or(current_writer);
         if comments.iter().any(|comment| {
             comment.body.lines().next() == self.body.lines().next()
-                && crate::bot::is_note_author(&comment.author, &[writer.to_owned()])
+                && forge::same_account(&comment.author, writer)
         }) {
             PostAction::Recorded
         } else if self.needs_reconciliation() {
@@ -296,8 +296,8 @@ async fn post_reports(
     post_report_keys(&forge, bus, lock, keys, now).await
 }
 
-async fn post_report_keys<G: crate::exec::Gh>(
-    forge: &forge::Adapter<'_, G>,
+async fn post_report_keys(
+    forge: &impl IssueComments,
     bus: &Bus,
     lock: &LandLock,
     keys: Vec<String>,
@@ -362,8 +362,8 @@ async fn post_report_keys<G: crate::exec::Gh>(
 }
 
 /// Returns whether the caller can retire the report.
-async fn dispatch_report<G: crate::exec::Gh>(
-    forge: &forge::Adapter<'_, G>,
+async fn dispatch_report(
+    forge: &impl IssueComments,
     bus: &Bus,
     lock: &LandLock,
     key: &str,
@@ -385,9 +385,7 @@ async fn dispatch_report<G: crate::exec::Gh>(
         save_post(bus, lock, key, revision, post).await?;
         return Err(e);
     }
-    let result = forge
-        .post_comment_unless_declined(REPO, ISSUE, &post.body)
-        .await;
+    let result = forge.post_issue_comment(REPO, ISSUE, &post.body).await;
     if post.observe_refusal(&result) {
         save_post(bus, lock, key, revision, post).await?;
         return result.and(Err(invalid("forge declined the gate-speed report")));
@@ -407,8 +405,8 @@ enum CommentCheck {
     Unresolved(CommentProgress),
 }
 
-async fn check_comments<G: crate::exec::Gh>(
-    forge: &forge::Adapter<'_, G>,
+async fn check_comments(
+    forge: &impl IssueComments,
     guard: &Guard<'_>,
     post: &ReportPost,
     scan: CommentScan,
@@ -430,8 +428,8 @@ async fn check_comments<G: crate::exec::Gh>(
     }
 }
 
-async fn reconcile_batch<G: crate::exec::Gh>(
-    forge: &forge::Adapter<'_, G>,
+async fn reconcile_batch(
+    forge: &impl IssueComments,
     bus: &Bus,
     lock: &LandLock,
     key: &str,
@@ -469,9 +467,9 @@ pub async fn retry_confirmed_unsent(bus: &Bus, settings: &Settings, end: &str) -
     retry_report(bus, &forge, &settings.host, end, Utc::now()).await
 }
 
-async fn retry_report<G: crate::exec::Gh>(
+async fn retry_report(
     bus: &Bus,
-    forge: &forge::Adapter<'_, G>,
+    forge: &impl IssueComments,
     host: &str,
     end: DateTime<Utc>,
     now: DateTime<Utc>,
@@ -712,7 +710,6 @@ mod tests {
     async fn a_hold_during_the_dispatch_save_leaves_the_report_retryable() {
         use std::sync::Arc;
 
-        use crate::exec::fake::FakeGh;
         use crate::forge::forgejo::ForgejoForge;
         use crate::forge::http::{Method, Reply, scripted::Scripted};
         use crate::guard::KEY_HOLD;
@@ -734,7 +731,7 @@ mod tests {
             assert_eq!(req.method, Method::Post);
             Ok(Reply::new(201, "{}"))
         }));
-        let forge: forge::Adapter<'_, FakeGh> = forge::Adapter::Forgejo(
+        let forge: forge::Adapter<'_, crate::testutil::forgejo::NoGh> = forge::Adapter::Forgejo(
             ForgejoForge::with_transport(
                 script.clone(),
                 settings.resolved_repo(REPO),
@@ -787,8 +784,7 @@ mod tests {
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn github_report_retries_only_after_a_confirmed_http_refusal() {
-        use crate::exec::fake::FakeGh;
-        use crate::forge::github::GithubForge;
+        use crate::exec::fake::{CommentPage, GithubCommentFixture};
 
         let Some(hub) = crate::live_tests::hub() else {
             return;
@@ -816,13 +812,13 @@ mod tests {
         ] {
             let revision = bus.state_last(&key).await.unwrap().1;
             save_post(&bus, &lock, &key, revision, &post).await.unwrap();
-            let gh = FakeGh::default()
-                .once("user", r#"{"login":"maker"}"#)
-                .on("user", r#"{"login":"replacement"}"#)
-                .fail_included_once("-X POST", status, headers, message)
-                .on("-X POST", "HTTP/2 201\n\n{}")
-                .on("per_page=", "[]");
-            let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+            let gh = GithubCommentFixture::default()
+                .writer_once("maker")
+                .writer("replacement")
+                .refuse_once(status, headers, message)
+                .post("HTTP/2 201\n\n{}")
+                .page(CommentPage::Any, "[]");
+            let forge = gh.port();
             let first = post_report_keys(&forge, &bus, &lock, vec![key.clone()], end).await;
             assert_eq!(first.is_ok(), status == 503, "{status}: {first:?}");
             assert_eq!(
@@ -839,20 +835,17 @@ mod tests {
                 .await
                 .unwrap();
             let pending = bus.state_get(&key).await.unwrap();
-            let calls = gh.calls();
+            let calls = gh.requests();
             if status == 503 {
                 let saved: ReportPost = serde_json::from_str(&pending.unwrap().value).unwrap();
                 assert!(saved.needs_reconciliation());
                 assert_eq!(saved.writer.as_deref(), Some("maker"));
-                assert!(calls.iter().any(|call| call.contains("per_page=")));
-                assert_eq!(gh.sent_bodies("-X POST"), [post.body.clone()]);
+                assert!(calls.iter().any(|call| call.size.is_some()));
+                assert_eq!(gh.posts(), [post.body.clone()]);
             } else {
                 assert!(pending.is_none(), "{status}");
                 assert_eq!(calls.len(), 4);
-                assert_eq!(
-                    gh.sent_bodies("-X POST"),
-                    [post.body.clone(), post.body.clone()]
-                );
+                assert_eq!(gh.posts(), [post.body.clone(), post.body.clone()]);
             }
         }
         lock.release().await;
@@ -861,7 +854,6 @@ mod tests {
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn forgejo_comment_windows_resume_and_settle_a_marker_before_the_tail() {
-        use crate::exec::fake::FakeGh;
         use crate::forge::forgejo::ForgejoForge;
         use crate::forge::http::scripted::Scripted;
         use std::sync::Arc;
@@ -903,7 +895,7 @@ mod tests {
                 .page(&second, &marker.to_string(), 1, None)
                 .status(&third, 500),
         );
-        let forge: forge::Adapter<'_, FakeGh> = forge::Adapter::Forgejo(
+        let forge: forge::Adapter<'_, crate::testutil::forgejo::NoGh> = forge::Adapter::Forgejo(
             ForgejoForge::with_transport(
                 script.clone(),
                 settings.resolved_repo(REPO),
@@ -941,8 +933,7 @@ mod tests {
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn offset_comment_scan_revisits_a_marker_shifted_by_deletion() {
-        use crate::exec::fake::FakeGh;
-        use crate::forge::github::GithubForge;
+        use crate::exec::fake::{CommentPage, GithubCommentFixture};
 
         let Some(hub) = crate::live_tests::hub() else {
             return;
@@ -960,12 +951,12 @@ mod tests {
         )
         .to_string();
         let moved = serde_json::json!([test_comment(21, end, &post.body)]).to_string();
-        let gh = FakeGh::default()
-            .once("&page=1", &comments)
-            .on("&page=1", &moved)
-            .once("&page=2", &comments) // Offset ignored once.
-            .on("&page=2", "[]");
-        let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+        let gh = GithubCommentFixture::default()
+            .page_once(CommentPage::Offset(1), &comments)
+            .page(CommentPage::Offset(1), &moved)
+            .page_once(CommentPage::Offset(2), &comments) // Offset ignored once.
+            .page(CommentPage::Offset(2), "[]");
+        let forge = gh.port();
         for read in 0..25 {
             let entry = bus.state_get(&key).await.unwrap().unwrap();
             let check = reconcile_batch(&forge, &bus, &lock, &key, &entry, &mut post, end)
@@ -1006,17 +997,16 @@ mod tests {
         lock.release().await;
         retry_report(&bus, &forge, "test", end, end).await.unwrap();
         assert!(bus.state_get(&key).await.unwrap().is_none());
-        let calls = gh.calls();
+        let calls = gh.requests();
         assert_eq!(calls.len(), 27);
-        assert!(calls[1..25].iter().all(|call| call.contains("&page=2")));
-        assert!(calls[25..].iter().all(|call| call.contains("&page=1")));
+        assert!(calls[1..25].iter().all(|call| call.page == Some(2)));
+        assert!(calls[25..].iter().all(|call| call.page == Some(1)));
     }
 
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn deletion_between_offset_reads_keeps_the_resend_pending() {
-        use crate::exec::fake::FakeGh;
-        use crate::forge::github::GithubForge;
+        use crate::exec::fake::{CommentPage, GithubCommentFixture};
 
         let Some(hub) = crate::live_tests::hub() else {
             return;
@@ -1041,17 +1031,17 @@ mod tests {
         let first = serde_json::to_string(&first).unwrap();
         let tail = serde_json::to_string(&shifted[99..]).unwrap();
         let shifted = serde_json::to_string(&shifted).unwrap();
-        let gh = FakeGh::default()
-            .once(
-                "&page=1",
+        let gh = GithubCommentFixture::default()
+            .page_once(
+                CommentPage::Offset(1),
                 &format!("HTTP/2 200\nLink: <{url}?per_page=100&page=2>; rel=\"next\"\n\n{first}"),
             )
-            .on("&page=1", &format!("HTTP/2 200\n\n{shifted}"))
-            .on(
-                "&page=2",
+            .page(CommentPage::Offset(1), &format!("HTTP/2 200\n\n{shifted}"))
+            .page(
+                CommentPage::Offset(2),
                 &format!("HTTP/2 200\nLink: <{url}?per_page=99&page=1>; rel=\"prev\"\n\n{tail}"),
             );
-        let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+        let forge = gh.port();
 
         let error = retry_report(&bus, &forge, "operator", end, end)
             .await
@@ -1071,19 +1061,18 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(gh.sent_bodies("POST").is_empty());
-        let calls = gh.calls();
+        assert!(gh.posts().is_empty());
+        let calls = gh.requests();
         assert_eq!(calls.len(), 3);
-        assert!(calls[0].contains("&page=1"));
-        assert!(calls[1].contains("per_page=99") && calls[1].contains("&page=2"));
-        assert!(calls[2].contains("&page=1"));
+        assert!(calls[0].page == Some(1));
+        assert!(calls[1].size == Some(99) && calls[1].page == Some(2));
+        assert!(calls[2].page == Some(1));
     }
 
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn github_resend_requires_verified_coverage_and_can_resend_after_twenty_comments() {
-        use crate::exec::fake::FakeGh;
-        use crate::forge::github::GithubForge;
+        use crate::exec::fake::{CommentPage, GithubCommentFixture};
 
         let Some(hub) = crate::live_tests::hub() else {
             return;
@@ -1100,11 +1089,11 @@ mod tests {
             .map(|id| test_comment(id, end, "unrelated"))
             .collect();
         let body = serde_json::to_string(&comments).unwrap();
-        let gh = FakeGh::default()
-            .once("per_page=100", &body)
-            .on("per_page=100", &format!("HTTP/2 200\n\n{body}"))
-            .on("POST", "{}");
-        let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+        let gh = GithubCommentFixture::default()
+            .page_once(CommentPage::Size(100), &body)
+            .page(CommentPage::Size(100), &format!("HTTP/2 200\n\n{body}"))
+            .post("{}");
+        let forge = gh.port();
 
         let error = retry_report(&bus, &forge, "operator", end, end)
             .await
@@ -1114,7 +1103,7 @@ mod tests {
             bus.state_get(&key).await.unwrap().unwrap().revision,
             revision
         );
-        assert!(gh.sent_bodies("POST").is_empty());
+        assert!(gh.posts().is_empty());
 
         retry_report(&bus, &forge, "operator", end, end)
             .await
@@ -1131,13 +1120,13 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(gh.sent_bodies("POST"), [post.body]);
-        let calls = gh.calls();
+        assert_eq!(gh.posts(), [post.body]);
+        let calls = gh.requests();
         assert_eq!(calls.len(), 3);
         assert!(
             calls[..2]
                 .iter()
-                .all(|call| call.contains("per_page=100") && call.contains("--include"))
+                .all(|call| call.size == Some(100) && call.included)
         );
         lock.release().await;
     }
@@ -1145,8 +1134,7 @@ mod tests {
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn a_verified_101_comment_range_resends_once_across_recovery_calls() {
-        use crate::exec::fake::FakeGh;
-        use crate::forge::github::GithubForge;
+        use crate::exec::fake::{CommentPage, GithubCommentFixture};
 
         let Some(hub) = crate::live_tests::hub() else {
             return;
@@ -1166,21 +1154,19 @@ mod tests {
         let tail = serde_json::to_string(&comments[99..]).unwrap();
         let api = crate::exec::GITHUB_API_BASE;
         let url = format!("{api}/repos/example/{REPO}/issues/{ISSUE}/comments");
-        let gh = FakeGh::default()
-            .on(
-                "per_page=100",
+        let gh = GithubCommentFixture::default()
+            .page(CommentPage::Size(100),
                 &format!("HTTP/2 200\nLink: <{url}?per_page=100&page=2>; rel=\"next\"\n\n{first}"),
             )
-            .once("per_page=99", &tail)
-            .on(
-                "per_page=99",
+            .page_once(CommentPage::Size(99), &tail)
+            .page(CommentPage::Size(99),
                 &format!(
                     "HTTP/2 200\nLink: <{url}?per_page=99&page=1>; rel=\"prev\", <{url}?per_page=99&page=2>; rel=\"last\"\n\n{tail}"
                 ),
             )
-            .on("user", r#"{"login":"maker"}"#)
-            .on("POST", "{}");
-        let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+            .writer("maker")
+            .post( "{}");
+        let forge = gh.port();
         let error = retry_report(&bus, &forge, "operator", end, end)
             .await
             .unwrap_err();
@@ -1201,7 +1187,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(gh.sent_bodies("POST").is_empty());
+        assert!(gh.posts().is_empty());
 
         let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
             .await
@@ -1216,21 +1202,20 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(gh.sent_bodies("POST"), [post.body]);
-        let calls = gh.calls();
+        assert_eq!(gh.posts(), [post.body]);
+        let calls = gh.requests();
         assert_eq!(calls.len(), 6);
         let (reads, _) = calls[..4].as_chunks::<2>();
         for [first, next] in reads {
-            assert!(first.contains("per_page=100") && first.contains("&page=1"));
-            assert!(next.contains("per_page=99") && next.contains("&page=2"));
+            assert!(first.size == Some(100) && first.page == Some(1));
+            assert!(next.size == Some(99) && next.page == Some(2));
         }
     }
 
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn incomplete_github_pagination_keeps_the_report_pending() {
-        use crate::exec::fake::FakeGh;
-        use crate::forge::github::GithubForge;
+        use crate::exec::fake::{CommentPage, GithubCommentFixture};
 
         let Some(hub) = crate::live_tests::hub() else {
             return;
@@ -1253,39 +1238,34 @@ mod tests {
         let short_last = serde_json::to_string(&comments[196..200]).unwrap();
         let api = crate::exec::GITHUB_API_BASE;
         let url = format!("{api}/repos/example/{REPO}/issues/{ISSUE}/comments");
-        let gh = FakeGh::default()
-            .once(
-                "per_page=100",
+        let gh = GithubCommentFixture::default()
+            .page_once(CommentPage::Size(100),
                 &format!("HTTP/2 200\nLink: <{url}?page=2>; rel=\"next\", <{url}?page=3>; rel=\"last\"\n\n{first}"),
             )
-            .once("per_page=100", &format!("HTTP/2 200\n\n{first}"))
-            .on(
-                "per_page=100",
+            .page_once(CommentPage::Size(100), &format!("HTTP/2 200\n\n{first}"))
+            .page(CommentPage::Size(100),
                 &format!("HTTP/2 200\nLink: <{url}?per_page=100&page=2>; rel=\"next\"\n\n{first}"),
             )
-            .once("per_page=99", &format!(
+            .page_once(CommentPage::Size(99), &format!(
                 "HTTP/2 200\nLink: <{url}?page=1>; rel=\"prev\"\n\n{second}"
             ))
-            .once("per_page=99", &format!("HTTP/2 200\n\n{second}"))
-            .once("per_page=99", &format!("HTTP/2 200\n\n{second}"))
-            .once(
-                "per_page=99",
+            .page_once(CommentPage::Size(99), &format!("HTTP/2 200\n\n{second}"))
+            .page_once(CommentPage::Size(99), &format!("HTTP/2 200\n\n{second}"))
+            .page_once(CommentPage::Size(99),
                 &format!(
                     "HTTP/2 200\nLink: <{url}?per_page=99&page=1>; rel=\"prev\", <{url}?per_page=99&page=3>; rel=\"last\"\n\n{second}"
                 ),
             )
-            .on(
-                "per_page=99",
+            .page(CommentPage::Size(99),
                 &format!("HTTP/2 200\nLink: <{url}?per_page=99&page=3>; rel=\"next\"\n\n{second}"),
             )
-            .once("per_page=98", &format!(
+            .page_once(CommentPage::Size(98), &format!(
                 "HTTP/2 200\nLink: <{url}?page=2>; rel=\"prev\"\n\n{short_last}"
             ))
-            .on(
-                "per_page=98",
+            .page(CommentPage::Size(98),
                 &format!("HTTP/2 200\nLink: <{url}?per_page=98&page=2>; rel=\"prev\"\n\n{last}"),
             );
-        let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+        let forge = gh.port();
 
         for calls in [3, 5, 7, 9] {
             let error = retry_report(&bus, &forge, "operator", end, end)
@@ -1296,7 +1276,7 @@ mod tests {
             assert_eq!(saved.revision, revision);
             let pending: ReportPost = serde_json::from_str(&saved.value).unwrap();
             assert_eq!(pending.action(&[], "maker"), PostAction::Reconcile);
-            assert_eq!(gh.calls().len(), calls);
+            assert_eq!(gh.requests().len(), calls);
         }
 
         retry_report(&bus, &forge, "operator", end, end)
@@ -1308,16 +1288,15 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(gh.sent_bodies("POST").is_empty());
-        let calls = gh.calls();
+        assert!(gh.posts().is_empty());
+        let calls = gh.requests();
         assert_eq!(calls.len(), 12);
-        assert!(calls[11].contains("per_page=98") && calls[11].contains("&page=3"));
+        assert!(calls[11].size == Some(98) && calls[11].page == Some(3));
     }
 
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn resend_read_limit_leaves_report_pending_and_the_hourly_lease_available() {
-        use crate::exec::fake::FakeGh;
         use crate::forge::forgejo::ForgejoForge;
         use crate::forge::http::scripted::Scripted;
         use std::sync::Arc;
@@ -1342,7 +1321,7 @@ mod tests {
             from += TimeDelta::days(1) - TimeDelta::seconds(1);
         }
         let script = Arc::new(script);
-        let forge: forge::Adapter<'_, FakeGh> = forge::Adapter::Forgejo(
+        let forge: forge::Adapter<'_, crate::testutil::forgejo::NoGh> = forge::Adapter::Forgejo(
             ForgejoForge::with_transport(
                 script.clone(),
                 settings.resolved_repo(REPO),

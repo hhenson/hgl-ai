@@ -26,7 +26,7 @@ pub mod write;
 
 pub use types::{
     Asked, Checks, Comment, FAILED, FileList, Merge, RateLimit, Review, Stop, Submission,
-    hold_active, label_tier, landing_read_error, parse_land_pull, parse_time,
+    hold_active, label_tier, landing_read_error, parse_land_pull, parse_time, same_account,
 };
 pub use write::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Fence, ForgeWrite, Gitlink,
@@ -45,6 +45,7 @@ use hgl_ai_bus::Bus;
 use crate::exec::Gh;
 use crate::guard::Guard;
 use crate::{Error, Result, Settings};
+use types::issue_comment_batch;
 
 /// Supported forge providers behind the functional [`Forge`] port (FORGE-2).
 pub use hgl_ai_config::ForgeProvider;
@@ -1908,9 +1909,31 @@ impl<'a, G> Adapter<'a, G> {
     }
 }
 
-impl<G: Gh> Adapter<'_, G> {
+/// Read and post issue comments for durable report reconciliation.
+pub trait IssueComments: Sync {
+    fn comment_writer(&self) -> impl Future<Output = Result<String>> + Send;
+
+    fn issue_comment_batch(
+        &self,
+        repo: &str,
+        number: u64,
+        since: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
+        position: Option<CommentPosition>,
+        read: CommentRead,
+    ) -> impl Future<Output = Result<IssueCommentBatch>> + Send;
+
+    fn post_issue_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> impl Future<Output = Result<CommentOutcome>> + Send;
+}
+
+impl<G: Gh> IssueComments for Adapter<'_, G> {
     /// The authenticated account that ordinary issue comments use on this adapter.
-    pub async fn comment_writer(&self) -> Result<String> {
+    async fn comment_writer(&self) -> Result<String> {
         let user = match self {
             Self::Github(f) => f.comment_user().await?,
             Self::Forgejo(f) => f.comment_user().await?,
@@ -1925,7 +1948,7 @@ impl<G: Gh> Adapter<'_, G> {
     }
 
     /// One bounded read in the outstanding write's reconciliation range.
-    pub async fn issue_comment_batch(
+    async fn issue_comment_batch(
         &self,
         repo: &str,
         number: u64,
@@ -1947,6 +1970,14 @@ impl<G: Gh> Adapter<'_, G> {
                 f.comment_window(repo, number, from, observed_at).await
             }
         }
+    }
+    async fn post_issue_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<CommentOutcome> {
+        self.post_comment_unless_declined(repo, number, body).await
     }
 }
 
@@ -1978,28 +2009,6 @@ pub enum CommentProgress {
 pub struct IssueCommentBatch {
     pub comments: Vec<Comment>,
     pub progress: CommentProgress,
-}
-
-fn issue_comment_batch(
-    body: &str,
-    progress: impl FnOnce(&[u64]) -> CommentProgress,
-) -> Result<IssueCommentBatch> {
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_str(body).map_err(|_| crate::invalid("invalid issue comment page"))?;
-    let ids: Option<Vec<_>> = rows
-        .iter()
-        .map(|row| {
-            row["body"].as_str()?;
-            row["user"]["login"]
-                .as_str()
-                .filter(|login| !login.is_empty())?;
-            row["id"].as_u64().filter(|id| *id != 0)
-        })
-        .collect();
-    Ok(IssueCommentBatch {
-        progress: ids.as_deref().map_or(CommentProgress::Incomplete, progress),
-        comments: rows.iter().map(Comment::from_rest).collect(),
-    })
 }
 
 /// The credential a Git push of `repo`'s branch to `url` is made with: the repository

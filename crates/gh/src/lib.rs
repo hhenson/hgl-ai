@@ -29,7 +29,7 @@ pub mod backlog;
 pub mod batch;
 pub mod bot;
 pub mod bot_request;
-pub mod build_speed;
+pub use coord::build_speed;
 pub mod builds;
 pub mod buildwatch;
 pub use hgl_ai_release::bump;

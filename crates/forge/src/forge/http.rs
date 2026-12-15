@@ -171,6 +171,10 @@ pub(crate) fn next_link_checked(reply: &Reply, api_base: &str) -> Result<Option<
     pagination_link_checked(reply, api_base, "next")
 }
 
+pub(crate) fn has_pagination_links(reply: &Reply) -> bool {
+    reply.header_values("link").next().is_some()
+}
+
 pub(crate) fn pagination_link_checked(
     reply: &Reply,
     api_base: &str,
