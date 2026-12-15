@@ -184,7 +184,7 @@ impl Options {
             heartbeat_every: Duration::from_secs(30),
             report_every: Duration::from_secs(86400),
             disk_alert_every: cfg.disk_alert_every(),
-            usage_every: Duration::from_secs(15 * 60),
+            usage_every: Duration::from_secs(hgl_ai_proto::usage::COLLECTION_INTERVAL_SECS),
             usage_min_every: Duration::from_secs(60),
             usage_sources: usage::configured_sources(cfg),
             seat_retry: Duration::from_secs(30),

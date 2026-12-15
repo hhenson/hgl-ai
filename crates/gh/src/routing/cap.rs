@@ -1190,6 +1190,9 @@ impl PendingState {
             &mut self.prior_tasks,
         )
         .await?;
+        let rotation =
+            super::rotation::blocked_seat_for(bus, s, hosts, &note.recipient, chrono::Utc::now())
+                .await;
         Ok(check_admission(
             s,
             hosts,
@@ -1200,6 +1203,7 @@ impl PendingState {
             over_cap,
             second_task,
             ready,
+            rotation.as_deref(),
         ))
     }
 }
@@ -1215,6 +1219,7 @@ fn check_admission(
     over_cap: Option<&str>,
     second_task: Option<&str>,
     ready: &BTreeSet<(&str, &str)>,
+    rotation: Option<&str>,
 ) -> std::result::Result<(), String> {
     if let Some(task) = note.task() {
         let foreign: BTreeSet<_> = work
@@ -1238,13 +1243,21 @@ fn check_admission(
             .pending
             .iter()
             .find(|a| a.task.issue == task.issue && a.task.repo == repo)
-            && a.seat != note.recipient
         {
+            if a.seat == note.recipient {
+                // The pending holder branch also exempts a resend from the rotation gate
+                // (hgl-ai#2188): an assignment accepted below the limit may still be in
+                // transit after usage rises or its reading goes stale.
+                return Ok(());
+            }
             return Err(format!(
                 "task {repo}#{} is already held by {}",
                 task.issue, a.seat
             ));
         }
+    }
+    if let Some(why) = rotation {
+        return Err(why.to_string());
     }
     if let Some(why) = repo_refusal(s, hosts, snapshot, repo, note, over_cap) {
         return Err(why);
@@ -1306,6 +1319,11 @@ async fn assignment<F: Forge>(
                 task.issue, a.seat
             ))
         });
+    }
+    if let Some(why) =
+        super::rotation::blocked_seat_for(bus, s, hosts, &note.recipient, chrono::Utc::now()).await
+    {
+        return Ok(Preflight::Refused(why));
     }
     if let Some(why) = repo_refusal(s, hosts, &snapshot, &repo, note, over_cap) {
         return Ok(Preflight::Refused(why));
@@ -1575,5 +1593,70 @@ mod tests {
         row.pulls[0].clean = true;
         work.recount(&s, &[], "demo", &mut row);
         assert_eq!(row.count, 0);
+    }
+    #[test]
+    fn pending_holder_is_exempt_from_rotation_on_resend_and_recheck() {
+        let s = crate::testutil::settings();
+        let snapshot = Snapshot::default();
+        let ready = BTreeSet::new();
+        let w1 = Seat::new("w1").unwrap();
+        let mut note = Note::new(s.controller.clone(), w1.clone(), Kind::Assign, "work");
+        note.repo = Some("demo".into());
+        note.issue = 7;
+
+        // No pending assignment: a new assignment is refused by the rotation gate.
+        let empty = Work::default();
+        let err = check_admission(
+            &s,
+            &[],
+            &snapshot,
+            &empty,
+            "demo",
+            &note,
+            None,
+            None,
+            &ready,
+            Some("seat w1 is out of rotation: profile claude-e-hn all-models week is 90% used (rotation limit 85%)"),
+        )
+        .unwrap_err();
+        assert!(err.contains("out of rotation"), "{err}");
+
+        // An assignment to the same recipient already in transit is exempt, as in the
+        // preflight pending-holder branch.
+        let mut work = Work::default();
+        fold(&mut work.pending, 1, &note);
+        assert_eq!(
+            check_admission(
+                &s,
+                &[],
+                &snapshot,
+                &work,
+                "demo",
+                &note,
+                None,
+                None,
+                &ready,
+                Some("seat w1 is out of rotation"),
+            ),
+            Ok(())
+        );
+        // Another recipient's pending holder is still a refusal.
+        let w2 = Seat::new("w2").unwrap();
+        let mut foreign = note.clone();
+        foreign.recipient = w2;
+        let err = check_admission(
+            &s,
+            &[],
+            &snapshot,
+            &work,
+            "demo",
+            &foreign,
+            None,
+            None,
+            &ready,
+            Some("seat w2 is out of rotation"),
+        )
+        .unwrap_err();
+        assert!(err.contains("already held by w1"), "{err}");
     }
 }

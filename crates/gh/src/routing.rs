@@ -14,6 +14,7 @@ mod checks;
 pub(crate) mod class;
 pub(crate) mod events;
 pub(crate) mod ready;
+pub(crate) mod rotation;
 mod sets;
 pub(crate) mod stamp;
 mod watchdog;
