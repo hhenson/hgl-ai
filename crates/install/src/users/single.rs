@@ -266,6 +266,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             }
             // Only the lander publishes the controller's runbook (hgl-ai#721).
             if role != Role::Lander {
+                deny.push(format!("$KV.{KV_STATE}.{}", hgl_ai_proto::LANDER_KEYS));
                 let k = hgl_ai_proto::runbook::KEY;
                 deny.extend([
                     format!("$KV.{KV_STATE}.{k}"),

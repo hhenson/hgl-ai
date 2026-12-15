@@ -17,6 +17,7 @@ use super::{Ctx, EXIT_OK, NotReady};
 
 mod bump;
 mod crossing;
+pub(super) use crossing::serve_landings;
 pub(crate) use crossing::{review_recipe_helper, stage_review};
 mod pr;
 mod release_back;
@@ -473,6 +474,7 @@ impl GateArgs {
         LandOpts {
             gate: Opts {
                 pinned_main: None,
+                checked_ask: None,
                 train: false,
                 hygiene_read: self.hygiene_read,
                 no_update: self.no_update,

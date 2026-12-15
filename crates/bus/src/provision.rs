@@ -303,6 +303,9 @@ impl Bus {
                 history,
                 max_age,
                 max_value_size: MAX_VALUE_BYTES as i32,
+                // Enable explicit message TTLs for lander purge markers. Zero
+                // disables automatic markers on expiry. State has no max age.
+                limit_markers: (bucket == KV_STATE).then_some(Duration::ZERO),
                 ..Default::default()
             };
             let update = self.js.update_key_value(config.clone()).await.map(drop);

@@ -382,6 +382,7 @@ mod tests {
         OperatorInbox::observe(
             queue::Refreshed {
                 stream: "stream1".into(),
+                first: 1,
                 asks,
                 caught_up: true,
             },

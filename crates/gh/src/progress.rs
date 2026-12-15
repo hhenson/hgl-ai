@@ -32,6 +32,65 @@ pub struct RequestFailure {
     pub why: String,
 }
 
+/// Both mains advanced with the reviewed head but the PR head changed.
+/// Keep the outcome across lease release until the ask can save its notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HeadMoved {
+    pub ask: String,
+    pub reason: String,
+}
+
+/// A submission revision belongs only to the HGL_STATE stream that issued it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SubmissionId {
+    pub store: i128,
+    pub revision: u64,
+}
+
+/// The exact commit about to be pushed. Its parents are base and Progress.head.
+/// The mirror staging ref can disappear independently of either main.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Staged {
+    pub base: String,
+    pub merge: String,
+    /// Positive proof the provider cannot yet have submitted the primary
+    /// push. Older dispatches lack this proof and must be reconciled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_push: bool,
+    /// Older journals have only a numeric `submission`. Ignore that field
+    /// because a stop for that revision could belong to a previous store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<SubmissionId>,
+    /// Primary accepted this exact dispatch. The mirror can still be behind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary_confirmed: bool,
+    /// A service taking over a direct push can first see main at or past
+    /// the merge. Keep that ask's checkpoint distinct from the first parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_on: Option<String>,
+}
+
+impl Staged {
+    pub fn pushed(&self) -> bool {
+        self.primary_confirmed || self.adopted_on.is_some()
+    }
+
+    pub fn ask_main(&self) -> &str {
+        self.adopted_on.as_deref().unwrap_or(&self.base)
+    }
+}
+
+/// Both mains contain this merge but the PR closed or changed head or base without
+/// acknowledging it. The push identity outlives the ask, even after its
+/// history expires. It does not claim that the forge marked the PR merged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClosedStage {
+    pub ask: String,
+    pub merge: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retargeted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Progress {
     /// The head the merge is (or was) for.
@@ -55,11 +114,21 @@ pub struct Progress {
     /// before dispatch. Older records lack this proof even when `sent` is false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) pre_dispatch: bool,
+    /// The exact service request that crossed the dispatch fence. A replacement
+    /// ask for the same PR and head cannot claim an earlier staged result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) service_ask: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) staged: Option<Box<Staged>>,
     /// The id GitHub gave the accepted request, to poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<RequestFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) head_moved: Option<Box<HeadMoved>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) closed_stage: Option<ClosedStage>,
     /// The recorded request failed and read-back confirmed refusal (intent row 6).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retired: bool,
@@ -114,8 +183,12 @@ impl Progress {
             by,
             sent: false,
             pre_dispatch: true,
+            service_ask: None,
+            staged: None,
             uuid: None,
             last_failure: None,
+            head_moved: None,
+            closed_stage: None,
             retired: false,
             branch: None,
             pins: false,
@@ -163,6 +236,22 @@ impl Progress {
         self.merge.as_deref()
     }
 
+    pub(crate) fn pending_dispatch(&self) -> bool {
+        self.service_ask.is_some() && self.merge.is_none() && self.closed_stage.is_none()
+    }
+
+    pub(crate) fn verified_closure(&self) -> Option<&ClosedStage> {
+        self.closed_stage.as_ref().filter(|closed| {
+            !self.pre_dispatch
+                && self.by == Lander::Controller
+                && closed.ask.starts_with(hgl_ai_proto::LANDER_ASK_PREFIX)
+                && self.service_ask.as_ref() == Some(&closed.ask)
+                && self.staged.as_ref().is_none_or(|s| s.merge == closed.merge)
+                && hgl_ai_proto::check_head(&self.head).is_ok()
+                && hgl_ai_proto::check_head(&closed.merge).is_ok()
+        })
+    }
+
     /// Record `m` as this landing's merge: its head and merge commit.
     pub fn set_merged(&mut self, m: &LandedMerge) {
         self.head = m.head().to_string();
@@ -208,6 +297,27 @@ pub fn key(repo: &str, pr: u64) -> String {
     format!("landing.{repo}.{pr}")
 }
 
+/// Previous heads pushed to both mains but never acknowledged. Kept apart
+/// from the live intent so that its refusal or retirement cannot erase them.
+pub(crate) type ClosedPushes = std::collections::BTreeMap<String, String>;
+
+pub(super) fn closed_key(repo: &str, pr: u64) -> String {
+    format!("landing.{repo}.closed-{pr}")
+}
+
+pub(crate) async fn closed_pushes(bus: &Bus, repo: &str, pr: u64) -> Result<ClosedPushes> {
+    let Some(entry) = bus.state_get(&closed_key(repo, pr)).await? else {
+        return Ok(ClosedPushes::new());
+    };
+    let pushes: ClosedPushes = serde_json::from_str(&entry.value)
+        .map_err(|_| crate::invalid("unreadable closed landing history"))?;
+    for (head, merge) in &pushes {
+        hgl_ai_proto::check_head(head)?;
+        hgl_ai_proto::check_head(merge)?;
+    }
+    Ok(pushes)
+}
+
 pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
     #[cfg(test)]
     fault(bus, "read").await?;
@@ -249,9 +359,12 @@ pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
     }
 }
 
-/// Retired failure diagnostics are the only stored records that do not count as active.
+/// A verified closure guards later adoption but has no merge or steps in flight.
 pub async fn record_exists(bus: &Bus, repo: &str, pr: u64) -> Result<bool> {
-    Ok(read(bus, repo, pr).await?.is_some())
+    Ok(!matches!(
+        super::state_of(read(bus, repo, pr).await?.as_ref()),
+        super::State::None | super::State::Closed
+    ))
 }
 
 /// Write the record, fenced by the landing lock ([`LandLock::record_write`]): refused once
@@ -271,6 +384,12 @@ pub(crate) async fn write(
             "merged"
         } else if p.sent {
             "sent"
+        } else if p.pending_dispatch()
+            && p.staged
+                .as_ref()
+                .is_some_and(|s| !s.before_push && !s.pushed())
+        {
+            "start_push"
         } else {
             "intent"
         },
@@ -286,7 +405,7 @@ pub(crate) async fn delete(bus: &Bus, lock: &LandLock, repo: &str, pr: u64) -> R
 }
 
 /// A test's injected hub failure: `test.fault.<what>` set fails the read or write `what`
-/// once it is reached (`read`; `intent`, `sent`, `merged` writes; `step` writes).
+/// once it is reached (`read`; `intent`, `start_push`, `sent`, `merged` writes; `step` writes).
 #[cfg(test)]
 pub(crate) async fn fault(bus: &Bus, what: &str) -> Result<()> {
     // An unreadable hub injects nothing: the operation itself meets it.

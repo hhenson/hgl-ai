@@ -546,6 +546,18 @@ impl LandLock {
     /// mirror after committing `landing.<repo>.t`, so a superseded holder cannot overwrite
     /// the mirror either.
     pub async fn write_under_fence(&self, bus: &Bus, key: &str, value: &str) -> Result<()> {
+        self.write_under_fence_seq(bus, key, value)
+            .await
+            .map(|_| ())
+    }
+
+    /// As write_under_fence, returning the new revision of the external key.
+    pub(crate) async fn write_under_fence_seq(
+        &self,
+        bus: &Bus,
+        key: &str,
+        value: &str,
+    ) -> Result<u64> {
         let Some(f) = &self.fence else {
             return Err(Error::Invalid(format!(
                 "{key}: {} is not a landing lock; a fenced write runs only under one",
@@ -561,9 +573,7 @@ impl LandLock {
                 f.prefix
             )));
         }
-        self.fenced_put(bus, f, key, Some(value), false)
-            .await
-            .map(|_| ())
+        self.fenced_put(bus, f, key, Some(value), false).await
     }
 
     async fn fenced_put(
