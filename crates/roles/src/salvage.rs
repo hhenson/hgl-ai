@@ -37,8 +37,21 @@ impl Service {
             .confine_existing(&dir)
             .map_err(|e| BusError::Nats(e.to_string()))?;
         let matches_generation = || -> hgl_ai_bus::Result<bool> {
-            let file = hgl_ai_tree::read_task_or_removing(&dir)
-                .map_err(|e| BusError::Nats(e.to_string()))?;
+            let file = match hgl_ai_tree::read_task_or_removing(&dir) {
+                Ok(file) => file,
+                // Recursive removal can unlink both markers before its final
+                // rmdir fails. Nothing here identifies the audit any more.
+                // Leave the directory alone and let the bridge check the hub
+                // generation independently against its durable journal.
+                Err(hgl_ai_tree::TreeError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound
+                        && tree.review
+                        && tree.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0 =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(BusError::Nats(e.to_string())),
+            };
             Ok((file.seq, &file.created_at, file.handoff_seq)
                 == (tree.seq, &tree.created_at, tree.handoff_seq))
         };

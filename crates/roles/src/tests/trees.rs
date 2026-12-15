@@ -639,6 +639,10 @@ async fn audit_deregistration_survives_restart_and_preserves_a_replacement() {
         .tree_put(&trees.record(&dir, &replacement, 0))
         .await
         .unwrap();
+    // The second removal lost its last marker before the final rmdir failed.
+    // The journal still identifies the exact registration to delete.
+    let partial = trees.layout().task_dir(&name, &task(10), true).unwrap();
+    std::fs::create_dir(&partial).unwrap();
     h.bus.set_tree_del_down(false);
     let (tx, j) = h.start(&["r1"]);
     h.bus
