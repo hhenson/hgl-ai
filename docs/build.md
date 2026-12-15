@@ -203,10 +203,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   over 60 s, where the Linux step runs, as in a seat's turn sandbox, leaves its step *not run* with that
   error and stops no other step (hgl-ai#1842).
 - For `sdk:hgraph-sdks`, configure both `hgraph-sdks` and `hgraph-deps`.
-  The native builder account needs write access to the SDK directory, its
+  To provision, the native builder account needs write access to the SDK directory, its
   parent and the dependency prefix. A missing prefix needs micromamba on PATH.
-  At first start the builder marks whole existing installations once.
-  `builder list` shows marked tags as of the latest builder heartbeat.
+  At first start the builder marks existing installations once if it can write.
+  A read-only cache serves tags with matching stamps and markers. A private
+  staging directory that the builder cannot enter disables provisioning
+  but leaves those tags available. On first start with a legacy read-only
+  cache the builder keeps matching stamps in memory and rechecks them at use.
+  Restart after granting write access to persist markers and provision new tags.
+  `builder list` shows the tags and flags read-only caches at the latest heartbeat.
   Remove `HGL_HGRAPH_SDK` and `HGL_HGRAPH_DEPS` from service drop-ins.
   Builder steps discard inherited values before applying the recipe environment.
   - Only the active recipe authorizes provisioning. `HGL_HGRAPH_TAG_FILE`
@@ -585,9 +590,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     before that preference. Gate requests use an older builder that reports no
     keys only when none advertises them. With none, the request is
     refused at submit time naming the missing key. A build that
-    still does not run for a missing SDK (on any step) is asked again once, on another
-    builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without
-    `--builder`; a detached or in-turn request gets the not-run receipt. The gate records
+    still does not run for a missing SDK during preparation or on any step
+    gets one retry from the gate or a waiting `build run --platform` without
+    `--builder`. A detached or in-turn request gets the not-run receipt.
+    The new builder must advertise every SDK key the selected steps need.
+    Without step results it must cover every SDK the plan could select.
+    If a read-only cache lacks the tag selected at checkout, the retry stays
+    on a peer that advertises the tag or provisioning. The gate records
     the retry with its request, so the retry's own missing SDK is the verdict for any gate
     client, and acts on a not-run only once its final summary is written. Without that
     summary (its builder gone, or its record), the retry needs every key the job may need,

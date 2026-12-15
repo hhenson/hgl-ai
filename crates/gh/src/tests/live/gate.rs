@@ -963,6 +963,66 @@ async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
     missing_sdk_retry(None, None).await;
 }
 
+#[tokio::test]
+async fn a_missing_sdk_tag_gate_retry_skips_other_read_only_tags() {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    use hgl_ai_proto::build::{BuildStatus, builder_inbox};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let recipe = "repo = 'demo'\n[[step]]\nname = 'check'\nrun = 'true'\nneeds = ['sdk:hgraph-sdks', 'sdk:hgraph-deps']\n[[step]]\nname = 'runtime'\nrun = 'true'\npaths = ['src/**']\nneeds = ['sdk:runtime']";
+    store::recipe_put(&r.b, recipe, None).await.unwrap();
+    let mut lane = super::train::parked_builder(&r).await;
+    lane.busy = 0;
+    lane.sdks = Some(["hgraph-sdks".into(), "hgraph-deps".into()].into());
+    lane.hgraph_sdk_tags = Some(["1.2.3".into()].into());
+    r.b.builder_put(&lane).await.unwrap();
+    let builds = controller_builds();
+    let request = async || {
+        verdict_state(Some(&r.b), Some(&builds), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap()
+    };
+    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of parked (")));
+    let reason = "sdk:hgraph-sdks: read-only SDK cache lacks tag 1.2.4";
+    let mut run = not_run_before_its_summary(&r, &builds, "parked", reason).await;
+    run.status = BuildStatus::NotRun;
+    run.reason = Some(reason.into());
+    store::run_put(&r.b, &run).await.unwrap();
+    lane.label = "other".into();
+    lane.inbox = builder_inbox("other").unwrap();
+    r.b.builder_put(&lane).await.unwrap();
+    assert!(matches!(request().await, VerdictState::Missing(Some(s)) if s.contains("tag 1.2.4")));
+    // The checkout failed before reporting its path selection. Even an idle
+    // peer with the right tag must cover the possibly selected runtime step.
+    lane.hgraph_sdk_tags = Some(["1.2.4".into()].into());
+    r.b.builder_put(&lane).await.unwrap();
+    assert!(matches!(request().await, VerdictState::Missing(Some(s)) if s.contains("tag 1.2.4")));
+    lane.label = "writer".into();
+    lane.inbox = builder_inbox("writer").unwrap();
+    lane.busy = lane.slots;
+    lane.hgraph_sdk_tags = None;
+    lane.provisions = lane.sdks.clone().unwrap();
+    lane.sdks.as_mut().unwrap().insert("runtime".into());
+    r.b.builder_put(&lane).await.unwrap();
+    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of writer (")));
+    let retry = store::runs(&r.b, None, false, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.host == "writer")
+        .unwrap();
+    let id = format!("sdk-retry-{}", retry.id);
+    assert!(
+        r.b.retained_note(Some(&lane.inbox), 1, &id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(!hgl_ai_build::request::automatic(&retry.id, Some(&id)));
+}
+
 /// r22: the same when each build's first not-run step lacks a tool and a later one the
 /// SDK (a gate build keeps going): the masked SDK is still retried once, and the retry's
 /// is still the verdict for a fresh coordinator.

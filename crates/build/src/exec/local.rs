@@ -28,6 +28,7 @@ pub struct Local {
     root: PathBuf,
     cxx_cache_bytes: u64,
     sdk: BTreeMap<String, String>,
+    sdk_adoption: hgraph_sdk::Adoption,
     git: Git,
     require_seatbelt: bool,
     proxy_port: u16,
@@ -69,6 +70,7 @@ impl Local {
             root,
             cxx_cache_bytes: 0,
             sdk,
+            sdk_adoption: Default::default(),
             git,
             require_seatbelt: false,
             proxy_port: hgl_ai_config::network::DEFAULTS.egress.proxy_port.get(),
@@ -686,7 +688,7 @@ impl Local {
         if let Some(cache) = hgraph_sdk::Cache::configured(self)
             && let Some(inventory) = cache.inventory()
         {
-            if cache.deps_ready() {
+            if !inventory.is_empty() || cache.deps_ready() {
                 grant(&cache.deps, false)?;
             }
             for tag in inventory.keys() {
@@ -1396,8 +1398,8 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
 
-    fn hgraph_inventory(&self) -> Option<BTreeMap<String, String>> {
-        hgraph_sdk::Cache::configured(self)?.inventory()
+    fn hgraph_sdks(&self) -> Option<super::HgraphInventory> {
+        hgraph_sdk::Cache::configured(self)?.inspect()
     }
 
     fn provision_hgraph_sdk(
@@ -1982,7 +1984,7 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
         let mut p = Probe {
-            hgraph_sdk_tags: self.hgraph_inventory().map(|m| m.into_keys().collect()),
+            hgraph_sdks: self.hgraph_sdks(),
             free_gb: free_gb(&self.root),
             ..Probe::default()
         };

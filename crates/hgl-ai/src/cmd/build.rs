@@ -1777,7 +1777,19 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             next.label
         );
         let note = request::note(sender(&cfg)?, &next, &job)?;
-        bus.send_with_id(&note, &format!("auto-build-{}", job.id))
+        // The queue re-offer path only knows recipe keys, so pin a tag retry
+        // to the peer selected from its advertised tags and provisioning access.
+        let prefix = if s
+            .reason
+            .as_deref()
+            .and_then(request::missing_hgraph_tag)
+            .is_some()
+        {
+            "sdk-retry"
+        } else {
+            "auto-build"
+        };
+        bus.send_with_id(&note, &format!("{prefix}-{}", job.id))
             .await?;
         b = next;
     }

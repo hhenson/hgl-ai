@@ -679,9 +679,7 @@ impl Lane {
         let mut sdks: BTreeSet<_> = self.exec.sdk_names().into_iter().collect();
         // Admission also considers configured keys. Suppress a broken local
         // cache here as well as in the on-demand capabilities.
-        if self.exec.kind() == "local"
-            && probe.hgraph_sdk_tags.is_none()
-            && sdks.remove("hgraph-sdks")
+        if self.exec.kind() == "local" && probe.hgraph_sdks.is_none() && sdks.remove("hgraph-sdks")
         {
             sdks.remove("hgraph-deps");
         }
@@ -738,12 +736,18 @@ impl Lane {
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
             sdks: Some(sdks),
-            provisions: if probe.hgraph_sdk_tags.is_some() {
+            provisions: if probe
+                .hgraph_sdks
+                .as_ref()
+                .is_some_and(|sdk| sdk.can_provision)
+            {
                 ["hgraph-sdks".to_owned(), "hgraph-deps".to_owned()].into()
             } else {
                 BTreeSet::new()
             },
-            hgraph_sdk_tags: probe.hgraph_sdk_tags,
+            hgraph_sdk_tags: probe
+                .hgraph_sdks
+                .map(|sdk| sdk.commits.into_keys().collect()),
             updated_at: utc_now_stamp(),
             restarts: self.restarts.get().cloned(),
             outgoing: self
@@ -4547,10 +4551,49 @@ time = "2m"
     }
 
     #[test]
-    fn broken_sdk_prefixes_do_not_route_jobs_by_configured_keys() {
+    fn read_only_sdk_serves_installed_tags_without_offering_provisioning() {
+        use std::fs;
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("sdk");
-        let deps = dir.path().join("external");
+        let root = dir.path().canonicalize().unwrap().join("sdk");
+        let deps = root.join("deps");
+        let sdk = root.join("hgraph-sdk-1.2.3");
+        fs::create_dir_all(deps.join("bin")).unwrap();
+        for tool in ["bin/cmake", "bin/ninja"] {
+            fs::write(deps.join(tool), "").unwrap();
+        }
+        fs::create_dir(&sdk).unwrap();
+        let sha = "a".repeat(40);
+        fs::write(
+            sdk.join("hgl-sdk.txt"),
+            format!(
+                "tag=1.2.3\ncommit={sha}\narrow=off\ndependencies={}\n",
+                deps.display()
+            ),
+        )
+        .unwrap();
+        fs::write(deps.join(".hgl-ai-complete"), deps.to_str().unwrap()).unwrap();
+        fs::write(sdk.join(".hgl-ai-complete"), sha).unwrap();
+        let lane = sdk_lane(&dir, &root, &deps);
+        let keys = ["hgraph-sdks".to_string(), "hgraph-deps".to_string()].into();
+        let original = root.metadata().unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&root, readonly).unwrap();
+        *lane.probe.lock().unwrap() = lane.exec.probe(&[]).unwrap();
+        let installed = lane.record();
+        fs::remove_file(sdk.join(".hgl-ai-complete")).unwrap();
+        lane.probe.lock().unwrap().hgraph_sdks = lane.exec.hgraph_sdks();
+        let damaged = lane.record();
+        fs::set_permissions(&root, original).unwrap();
+        assert_eq!(crate::request::serves(&installed, &keys), Some(true));
+        assert_eq!(installed.hgraph_sdk_tags, Some(["1.2.3".into()].into()));
+        assert!(installed.provisions.is_empty());
+        assert_eq!(crate::request::serves(&damaged, &keys), Some(false));
+        lane.probe.lock().unwrap().hgraph_sdks = lane.exec.hgraph_sdks();
+        assert_eq!(lane.record().provisions, keys);
+    }
+
+    fn sdk_lane(dir: &tempfile::TempDir, root: &std::path::Path, deps: &std::path::Path) -> Lane {
         let ex = crate::exec::local::Local::new(
             dir.path().join("builder"),
             [
@@ -4560,13 +4603,21 @@ time = "2m"
             .into(),
             Default::default(),
         );
-        let lane = Lane::new(
+        Lane::new(
             "lab1".into(),
             hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
             Arc::new(ex),
             1,
             dir.path().join("logs"),
-        );
+        )
+    }
+
+    #[test]
+    fn broken_sdk_prefixes_do_not_route_jobs_by_configured_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdk");
+        let deps = dir.path().join("external");
+        let lane = sdk_lane(&dir, &root, &deps);
         let record = || {
             *lane.probe.lock().unwrap() = lane.exec.probe(&[]).unwrap();
             lane.record()
