@@ -630,9 +630,9 @@ mod tests {
         assert!(!dir.exists(), "not made again");
     }
 
-    /// Review 6123735075 (P1, probe 3): what changes between the first look and the lock is
-    /// seen under the lock: a `task.json` taken away, the task directory or its build
-    /// swapped for a symlink. No action, in either mode.
+    /// Review 6123735075 (P1, probe 3). Lock acquisition rejects a task directory
+    /// swapped for a symlink. The checks under the lock catch a missing `task.json`
+    /// or a linked build directory. Both modes leave all three trees untouched.
     #[test]
     fn everything_is_checked_again_under_the_lock() {
         type Swap = fn(&Path, &Path);
@@ -640,7 +640,7 @@ mod tests {
             ("unowned: no readable task.json", |task, _| {
                 std::fs::rename(task.join("task.json"), task.join("task.removing.json")).unwrap();
             }),
-            ("a symlink or not a directory", |task, outside| {
+            ("must be a real directory", |task, outside| {
                 std::fs::rename(task, task.with_extension("moved")).unwrap();
                 std::os::unix::fs::symlink(outside, task).unwrap();
             }),
@@ -659,11 +659,23 @@ mod tests {
                     swap(task, &outside)
                 });
                 assert_eq!(r.removed().len(), 0, "swap {i} {mode:?}: {}", r.render());
-                assert!(r.render().contains(why), "swap {i}: {}", r.render());
                 untouched(&outside);
                 let kept = if i == 1 {
+                    assert_eq!(
+                        r.lines,
+                        [Line::Skip {
+                            path: "w1/demo-1".into(),
+                            reason: format!("turn lock: {} {why}", dir.display()),
+                        }],
+                        "swap {i} {mode:?}"
+                    );
                     dir.with_extension("moved")
                 } else {
+                    assert!(
+                        r.render().contains(why),
+                        "swap {i} {mode:?}: {}",
+                        r.render()
+                    );
                     dir.clone()
                 };
                 assert!(
