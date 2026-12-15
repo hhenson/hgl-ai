@@ -236,8 +236,11 @@ impl TriggerSkip {
 }
 
 /// Per-step ccache outcomes, independent of Cargo freshness.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CxxStats {
+    /// First-parent main commit selected for the step, even if all calls bypass ccache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
     pub hits: u32,
     pub misses: u32,
     pub uncacheable: u32,
@@ -495,8 +498,8 @@ pub struct Summary {
     /// Previous builder when the coordinator found free capacity on a peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reoffered_from: Option<String>,
-    /// How long the job waited, from its note's stamp (whole seconds) to the start of its
-    /// execution on the builder, in milliseconds (hgl-ai#1321). `None` for a local run.
+    /// Wait before this attempt, in milliseconds. Absent for a local run or
+    /// recovery without a recorded queue entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_ms: Option<u64>,
     /// A queued builder job's place in its builder's queue, 1 first (hgl-ai#1530).
@@ -759,8 +762,7 @@ pub struct BuildJob {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full: bool,
     /// A gate build the coordinator asked for at a pull request's Ready (hgl-ai#1741), ahead
-    /// of any landing's need. A builder starts the jobs it holds that are not so marked
-    /// first, so a landing's build is never behind one asked at Ready. Only on a gate
+    /// of any landing's need. Landing gates precede these, then ordinary work. Only on a gate
     /// build; a builder that does not know the field treats the job as any other.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_ready: bool,
@@ -926,8 +928,7 @@ impl BuilderRestarts {
 /// How many recent jobs [`QueueTime`] covers.
 pub const QUEUE_WINDOW: usize = 32;
 
-/// A builder's queue time over its last [`QUEUE_WINDOW`] jobs: from the note's stamp to the
-/// start of execution, in milliseconds (hgl-ai#1321).
+/// A builder's queue time over its last [`QUEUE_WINDOW`] measured starts, in milliseconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueTime {
     /// Jobs it covers.
@@ -1539,6 +1540,12 @@ pub fn check_worktree_source(source: &str) -> Result<(), ProtoError> {
 }
 
 impl BuildJob {
+    /// The builder and coordinator rank landing gates, Ready gates, then
+    /// ordinary work, preserving stream order within each class.
+    pub fn queue_order(&self, seq: u64) -> (bool, bool, u64) {
+        (self.verdict.is_none(), self.at_ready, seq)
+    }
+
     /// The key this gate build's verdict goes in under recipe revision `recipe`: cold and
     /// full each select a distinct key beside the warm path-chosen one. `None` for a job
     /// that is no gate build.
@@ -2885,72 +2892,23 @@ mod tests {
     }
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
-        BuildJob {
-            measurement: false,
-            worktree_trigger: None,
-            at_ready: false,
-            v: BUILD_VERSION,
-            id: id.into(),
-            repo: "hgl-ai".into(),
-            head: "a".repeat(40),
-            base: Some("main".into()),
-            train_base: Vec::new(),
-            issue: 1383,
-            steps: None,
-            recipe_rev: Some(1),
-            keep_going: false,
-            cold: false,
-            worktree: false,
-            source: None,
-            verdict: None,
-            full: false,
-            reply_to: reply_seat(id).unwrap(),
-            notify: notify.map(|s| Seat::new(s).unwrap()),
-            requester: "w18".into(),
-        }
+        crate::build_fixture::job(id, "hgl-ai", "w18", notify)
+    }
+
+    #[test]
+    fn both_gate_classes_precede_routine_work_in_stream_order() {
+        let ordinary = sample_job("20261211-120000-aaaaaa", None);
+        let mut landing = ordinary.clone();
+        landing.verdict = Some("linux".into());
+        let mut ready = landing.clone();
+        ready.at_ready = true;
+        let mut jobs = [(1, &ordinary), (3, &ready), (2, &ready), (4, &landing)];
+        jobs.sort_by_key(|(seq, job)| job.queue_order(*seq));
+        assert_eq!(jobs.map(|(seq, _)| seq), [4, 2, 3, 1]);
     }
 
     fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
-        Summary {
-            reused: None,
-            builder_job: true,
-            slot: None,
-            worktree: job.worktree,
-            reoffered_from: None,
-            queued_ms: None,
-            queue_position: None,
-            source_head: None,
-            checkout_sha: None,
-            tree: None,
-            v: BUILD_VERSION,
-            id: job.id.clone(),
-            repo: job.repo.clone(),
-            head: Some(job.head.clone()),
-            base: job.base.clone(),
-            base_sha: None,
-            dirty: false,
-            host: host.into(),
-            platform: Platform::Linux,
-            executor: "local".into(),
-            proxy: None,
-            requester: Some(job.requester.clone()),
-            issue: None,
-            status,
-            reason: None,
-            not_run_cause: None,
-            recipe_rev: job.recipe_rev,
-            started_at: "20261207T120000Z".into(),
-            ended_at: Some("20261207T120100Z".into()),
-            wall_ms: 60_000,
-            log_dir: "logs".into(),
-            steps: vec![],
-            total_steps: None,
-            errors: vec![],
-            errors_total: 0,
-            tests: Tests::default(),
-            warnings_total: 0,
-            warnings: BTreeMap::new(),
-        }
+        crate::build_fixture::summary(job, host, status, 60_000)
     }
 
     /// hgl-ai#1712: a running build's elapsed time counts on from its start between the

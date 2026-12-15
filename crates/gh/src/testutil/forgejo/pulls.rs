@@ -4,9 +4,11 @@ use super::*;
 pub(crate) struct Pull {
     pub head: String,
     pub base: Option<String>,
+    pub base_ref: Option<String>,
     pub head_repo: Option<String>,
     pub author: Option<String>,
     pub draft: bool,
+    pub stale_conflict: bool,
     pub merged: Option<String>,
     pub title: String,
     pub body: Option<String>,
@@ -114,11 +116,11 @@ impl Repo {
         json!({
             "id": n, "number": n, "state": if self.closed(n) { "closed" } else { "open" },
             // Forgejo marks a pull request whose title has the WIP prefix as a draft.
-            "merged": merged.is_some(), "mergeable": true, "draft": p.draft || p.title.starts_with("WIP: "),
+            "merged": merged.is_some(), "mergeable": !p.stale_conflict, "draft": p.draft || p.title.starts_with("WIP: "),
             "merge_commit_sha": merged, "title": p.title, "body": p.body.as_deref().unwrap_or("A change."),
             "html_url": format!("{web}/{}/pulls/{n}", self.full),
             "head": {"ref": branch, "sha": head, "repo": {"full_name": p.head_repo.as_ref().unwrap_or(&self.full)}},
-            "base": {"ref": "main", "sha": base, "repo": {"full_name": self.full}},
+            "base": {"ref": p.base_ref.as_deref().unwrap_or("main"), "sha": base, "repo": {"full_name": self.full}},
             "labels": self.issue_labels(n), "user": {"login": p.author.as_deref().unwrap_or(if self.has_local() {"hgl-bot"} else {"octo"})},
             "changed_files": p.files.len(), "additions": stats("additions"), "deletions": stats("deletions"),
             "merged_at": merged.as_ref().map(|_| "2026-12-04T10:00:00Z"),

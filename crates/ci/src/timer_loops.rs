@@ -18,6 +18,11 @@ const CHECK: CountCheck = CountCheck {
 const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     // Heartbeats
     (
+        "crates/gh/src/land/service.rs",
+        "watch",
+        "lander heartbeat and missed input recovery (#2152)",
+    ),
+    (
         "crates/build/src/service/ownership.rs",
         "lane_loop",
         "builder lease refresher",

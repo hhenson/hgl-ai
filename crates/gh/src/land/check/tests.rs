@@ -421,6 +421,7 @@ fn each_removed_prerequisite_is_named() {
         refused(&f, 7, Status::Fails, &format!("{at} owner question"));
 
         let ask = |head: &str| LandAsk {
+            stream: "1".into(),
             repo: repo_key(&c.repo),
             pr: c.pr,
             head: head.into(),

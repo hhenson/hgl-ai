@@ -46,6 +46,19 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
         unreachable!()
     }
+    fn cxx_store(
+        &self,
+        _: &Workspace,
+        repo: &str,
+        url: &str,
+        _: &Cancel,
+    ) -> Option<crate::exec::CxxStore> {
+        let mut store = crate::exec::CxxStore::new(Path::new(url), repo, 1 << 20);
+        store.seed = store
+            .select(&format!("{} {}", "b".repeat(40), "c".repeat(40)))
+            .unwrap();
+        Some(store)
+    }
     fn stage_ccache(
         &self,
         ws: &Workspace,
@@ -326,11 +339,65 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
     }
 }
 
+#[test]
+fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
+    let recipe = Recipe::parse(include_str!("../../tests/fixtures/ccache.toml")).unwrap();
+    let lane = tempfile::tempdir().unwrap();
+    for (active, fails, seeded) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active,
+        });
+        let cache = b.tmp.path().join("ccache");
+        let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            assert_eq!(step.cxx_seed.is_some(), seeded);
+            assert_eq!(
+                step.env.iter().any(|(k, _)| k == "CCACHE_REMOTE_STORAGE"),
+                seeded
+            );
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("object"), "data").unwrap();
+            let scratch = step.scratch.as_deref().unwrap();
+            std::fs::create_dir_all(scratch).unwrap();
+            std::fs::write(Path::new(scratch).join("ccache.stats"), "# bypassed\n").unwrap();
+            if fails && step.name == "sdk-sanitize" {
+                return StepRun {
+                    exit: Some(2),
+                    ..Default::default()
+                };
+            }
+            pass()
+        });
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status == BuildStatus::Fail, fails);
+        assert_eq!(cache.exists(), !active || fails);
+        assert_eq!(
+            crate::summary::render(&s).contains(&format!(
+                "ccache 0/0 1 uncacheable selected seed {}",
+                "b".repeat(40)
+            )),
+            seeded
+        );
+    }
+    crate::exec::CxxStore::new(lane.path(), "demo", 0)
+        .select(&format!("{} {}", "b".repeat(40), "c".repeat(40)))
+        .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn deps_only_steps_recheck_the_selected_sdk() {
     let b = Build::new(&[("consumer", &["sdk:hgraph-deps"])]);
     let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
     let ctx = super::StepContext {
+        seed: None,
         cxx_tools: Default::default(),
         started: tokio::time::Instant::now().into_std(),
         build_stop: &Cancel::default(),
@@ -1092,6 +1159,50 @@ fn pooled_build(
 }
 
 #[test]
+fn only_dispatchable_waiters_can_hold_up_other_builds() {
+    for (group, busy, peer_can_start) in [
+        ("default", 0, true), // the backfill takes the waiter's group
+        ("lint", 7, true),    // the backfill takes the last slot
+        ("lint", 0, false),   // the waiter is still first in line
+    ] {
+        let mut host = super::admission::Host::new((12 + busy) << 30, 32, true);
+        let _clock = host.script_clock();
+        let peer = host.build().client(|| {});
+        let mut held = peer.take(8 << 30, false);
+        let mut steps = ["a", "b", "c", "d", "e", "f", "g"]
+            .into_iter()
+            .take(busy as usize)
+            .map(|name| (name, 1, Some(name)))
+            .collect::<Vec<_>>();
+        steps.extend([("large", 8, None), ("backfill", 4, Some(group))]);
+        let build = pooled_build(&host, &steps);
+        let release = Gate::new();
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            if step.name.len() == 1 {
+                release.wait();
+            }
+            pass()
+        });
+        let mut observed = None;
+        let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+            if held.is_some() && s.steps.iter().any(|st| st.name == "backfill") {
+                // The large step now fits, but can it actually dispatch?
+                drop(held.take());
+                observed = Some(peer.take(8 << 30, false).is_some());
+                for _ in 0..busy {
+                    release.open();
+                }
+            }
+        });
+        assert_eq!(observed, Some(peer_can_start), "{group}, {busy} busy");
+        assert_eq!(
+            statuses(&result.summary),
+            vec![StepStatus::Pass; steps.len()]
+        );
+    }
+}
+
+#[test]
 fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
     use super::admission::Host;
     let host = Host::new(12 << 30, 32, true);
@@ -1662,18 +1773,43 @@ fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
 
 #[test]
 fn failure_delivered_in_progress_prevents_the_next_launch() {
-    let mut build = Build::new(&[("fails", &[]), ("prepared", &[])]);
+    check_progress_rollback(
+        Build::new(&[("fails", &[]), ("prepared", &[])]),
+        None,
+        || {},
+    );
+}
+
+#[test]
+fn failure_delivered_in_progress_keeps_the_unlaunched_steps_wait() {
+    let mut host = super::admission::Host::new(2 << 30, 32, true);
+    let time = host.script_clock();
+    let held = host.build().client(|| {}).take(1 << 30, false).unwrap();
+    let build = pooled_build(&host, &[("fails", 1, None), ("prepared", 1, Some("other"))]);
+    check_progress_rollback(build, Some(7000), || {
+        host.wait_for_queued();
+        time(7);
+        drop(held);
+    });
+}
+
+fn check_progress_rollback(
+    mut build: Build,
+    expected_wait: Option<u64>,
+    on_start: impl FnOnce() + Send,
+) {
     build.opts.gate = true;
     let release = Gate::new();
     let delivered = Gate::new();
     let hook = std::sync::Mutex::new(None);
-    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let first = std::sync::Mutex::new(Some(on_start));
     let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
         assert_eq!(step.name, "fails");
         let tx = delivered.tx.clone();
         *hook.lock().unwrap() = Some(cancel.hook(move || tx.send(()).unwrap()));
         // Only the retry's failure is final; it fails at once.
-        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        if let Some(on_start) = first.lock().unwrap().take() {
+            on_start();
             release.wait();
         }
         StepRun {
@@ -1681,9 +1817,11 @@ fn failure_delivered_in_progress_prevents_the_next_launch() {
             ..Default::default()
         }
     });
+    let mut published_wait = None;
     let summary = build
         .run::<2>(&exec, &Cancel::default(), |s| {
             if statuses(s) == [StepStatus::Running; 2] {
+                published_wait = s.steps[1].admission_wait_ms;
                 release.open();
                 delivered.wait();
             }
@@ -1692,6 +1830,8 @@ fn failure_delivered_in_progress_prevents_the_next_launch() {
     assert_eq!(statuses(&summary), [StepStatus::Fail, StepStatus::Skipped]);
     assert_eq!(summary.steps[1].reason.as_deref(), Some("earlier failure"));
     assert!(summary.steps[1].start_offset_ms.is_none());
+    assert_eq!(published_wait, expected_wait);
+    assert_eq!(summary.steps[1].admission_wait_ms, published_wait);
 }
 
 #[test]

@@ -16,6 +16,49 @@ use hgl_ai_proto::{Kind, Note, Seat, utc_now_stamp};
 use crate::recipe::{Need, Recipe};
 use crate::store::{self, StoreError};
 
+/// Recovery cursor saved before the run CAS. Only a matching committed
+/// handoff makes this envelope evidence of an outstanding replacement.
+pub const REOFFER_PENDING: &str = "reoffer.pending";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PendingReoffer {
+    pub id: String,
+    pub revision: u64,
+    pub through: u64,
+    pub from: String,
+    pub note: Note,
+}
+
+impl PendingReoffer {
+    pub fn matches(&self, m: &BuildMove) -> bool {
+        self.id == m.job.id
+            && self.through == m.through
+            && m.from.as_ref() == Some(&self.from)
+            && m.to
+                .as_deref()
+                .and_then(|to| hgl_ai_proto::build::builder_inbox(to).ok())
+                .as_ref()
+                == Some(&self.note.recipient)
+            && self.note.kind == Kind::Build
+            && !m.job.worktree
+            && m.job.check(&self.note).is_ok()
+            && serde_json::from_str(&self.note.body).ok().as_ref() == Some(&m.job)
+    }
+}
+
+/// A delivery must describe the same queued request on its current owner.
+pub fn matches_queued(s: &Summary, job: &BuildJob, label: &str) -> bool {
+    s.builder_job
+        && s.status == BuildStatus::Queued
+        && s.id == job.id
+        && s.host == label
+        && s.repo == job.repo
+        && s.head.as_ref() == Some(&job.head)
+        && s.base == job.base
+        && s.requester.as_ref() == Some(&job.requester)
+        && s.issue == (job.issue > 0).then_some(job.issue)
+}
+
 /// The run CAS fences the old writer and records the destination before it can
 /// be dispatched. The journal keeps that fence when later summaries are trimmed.
 pub async fn movement(bus: &Bus, id: &str) -> Result<Option<BuildMove>, StoreError> {
@@ -111,8 +154,44 @@ pub fn missing_sdk_local_reason(name: &str) -> String {
     )
 }
 
-/// The SDK key a [`missing_sdk_reason`] names.
+/// Check the numeric release tag used by both checkout and retry selection.
+pub fn hgraph_release(tag: &str) -> bool {
+    tag.len() <= 64
+        && tag.split('.').count() == 3
+        && tag
+            .split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+const MISSING_TAG: &str = "read-only SDK cache lacks tag ";
+
+/// The cache miss reason the builder includes in its SDK refusal.
+pub fn missing_tag_reason(tag: &str) -> String {
+    format!("{MISSING_TAG}{tag}")
+}
+
+/// The driver reports selection failures before any step runs. The same
+/// build-level reason also reaches gate clients through the verdict alone.
+pub fn missing_hgraph_tag(reason: &str) -> Option<&str> {
+    let tag = reason
+        .strip_prefix("sdk:hgraph-sdks: ")?
+        .strip_prefix(MISSING_TAG)?;
+    hgraph_release(tag).then_some(tag)
+}
+
+/// A tag-specific retry needs a verified installation or a provisioner.
+pub fn serves_hgraph_tag(b: &BuilderRecord, tag: &str) -> bool {
+    b.provisions.contains("hgraph-sdks")
+        || b.hgraph_sdk_tags
+            .as_ref()
+            .is_some_and(|tags| tags.contains(tag))
+}
+
+/// The SDK key named by a missing prefix or tag.
 pub fn missing_sdk(reason: &str) -> Option<&str> {
+    if missing_hgraph_tag(reason).is_some() {
+        return Some("hgraph-sdks");
+    }
     let rest = reason.strip_prefix("needs sdk:")?;
     let (name, hint) = rest.split_once(':')?;
     (hint
@@ -122,7 +201,7 @@ pub fn missing_sdk(reason: &str) -> Option<&str> {
     .then_some(name)
 }
 
-/// The SDK keys a finished build did not run for: its not-run steps' [`missing_sdk`] keys.
+/// SDK keys missing during build preparation or in a not-run step.
 pub fn summary_missing_sdks(s: &Summary) -> BTreeSet<String> {
     if s.status != BuildStatus::NotRun {
         return BTreeSet::new();
@@ -130,7 +209,9 @@ pub fn summary_missing_sdks(s: &Summary) -> BTreeSet<String> {
     s.steps
         .iter()
         .filter(|st| st.status == hgl_ai_proto::build::StepStatus::NotRun)
-        .filter_map(|st| st.reason.as_deref().and_then(missing_sdk))
+        .filter_map(|st| st.reason.as_deref())
+        .chain(s.reason.as_deref())
+        .filter_map(missing_sdk)
         .map(str::to_owned)
         .collect()
 }
@@ -404,10 +485,17 @@ pub fn reroute(
     if summary_missing_sdks(done).is_empty() {
         return None;
     }
-    let needs = retry_needs(needs, &summary_sdk_needs(recipe, done));
+    let mut selected = summary_sdk_needs(recipe, done);
+    // Preparation can fail before the builder records its path selection.
+    if done.steps.is_empty() {
+        selected.extend(needs.all());
+    }
+    let needs = retry_needs(needs, &selected);
+    let tag = done.reason.as_deref().and_then(missing_hgraph_tag);
     let c: Vec<_> = builders
         .iter()
         .filter(|b| b.label != done.host && serves(b, &needs.hard) == Some(true))
+        .filter(|b| tag.is_none_or(|tag| serves_hgraph_tag(b, tag)))
         .cloned()
         .collect();
     choose_serving(&c, platform, None, change, &needs)
@@ -504,6 +592,60 @@ pub fn note_to(sender: Seat, inbox: Seat, job: &BuildJob) -> Result<Note, StoreE
 mod tests {
     use super::*;
     use hgl_ai_proto::build::{StepStatus, StepSummary};
+
+    #[test]
+    fn checkout_tag_miss_retries_only_on_a_matching_peer_or_provisioner() {
+        let mut original = builder("original", 0, Some(&["hgraph-sdks", "hgraph-deps"]));
+        original.hgraph_sdk_tags = Some(keys(&["1.2.3"]));
+        let done = crate::summary::not_run(
+            queued(&job(), &original),
+            format!("sdk:hgraph-sdks: {}", missing_tag_reason("1.2.4")),
+        );
+        assert!(done.steps.is_empty());
+        assert_eq!(summary_missing_sdks(&done), keys(&["hgraph-sdks"]));
+        assert_eq!(
+            missing_hgraph_tag(&done.not_run_reason().unwrap()),
+            Some("1.2.4")
+        );
+        assert_eq!(
+            missing_hgraph_tag("sdk:hgraph-sdks: read-only SDK cache lacks tag ../x"),
+            None
+        );
+        let mut peer = original.clone();
+        peer.label = "other".into();
+        let retry = |peer: BuilderRecord| {
+            reroute(
+                &[original.clone(), peer],
+                &recipe(),
+                &done,
+                Platform::Macos,
+                None,
+                &needs(&["hgraph-sdks", "hgraph-deps"], &[]),
+            )
+            .map(|b| b.label)
+        };
+        assert_eq!(retry(peer.clone()), None);
+        peer.hgraph_sdk_tags = None;
+        assert_eq!(retry(peer.clone()), None);
+        peer.hgraph_sdk_tags = Some(keys(&["1.2.4"]));
+        assert_eq!(retry(peer.clone()).as_deref(), Some("other"));
+        let mut complete = peer.clone();
+        complete.label = "complete".into();
+        complete.busy = complete.slots;
+        complete.sdks.as_mut().unwrap().insert("runtime".into());
+        let selected = reroute(
+            &[peer.clone(), complete],
+            &recipe(),
+            &done,
+            Platform::Macos,
+            None,
+            &needs(&["hgraph-sdks"], &["hgraph-deps", "runtime"]),
+        );
+        assert_eq!(selected.unwrap().label, "complete");
+        peer.hgraph_sdk_tags = Some(keys(&[]));
+        peer.provisions = keys(&["hgraph-sdks", "hgraph-deps"]);
+        assert_eq!(retry(peer).as_deref(), Some("other"));
+    }
 
     #[test]
     fn a_provisioner_can_take_a_cold_job() {

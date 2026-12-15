@@ -193,7 +193,7 @@ pub(crate) async fn tasks<F: Forge>(
     let mut deliveries = BTreeMap::<String, Vec<Delivery>>::new();
     let mut complete = true;
     for builder in &builders {
-        let jobs = match bus.builder_inbox_jobs(&builder.inbox, true).await {
+        let jobs = match bus.builder_deliveries(&builder.inbox).await {
             Ok(jobs) => jobs,
             Err(e) => {
                 tracing::warn!(lane = %builder.label, "cannot read task deliveries: {e}");
@@ -201,7 +201,14 @@ pub(crate) async fn tasks<F: Forge>(
                 continue;
             }
         };
-        for (seq, job, stamp, sender) in jobs {
+        for hgl_ai_bus::BuildDelivery {
+            seq,
+            job,
+            dispatched_at: stamp,
+            sender,
+            ..
+        } in jobs
+        {
             deliveries
                 .entry(job.id.clone())
                 .or_default()

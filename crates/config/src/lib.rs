@@ -841,11 +841,12 @@ impl Github {
 
     /// Repositories whose ordinary ready and receipt notes go to the coordinator.
     pub fn routes_notes(&self, repo: &str) -> bool {
-        self.repos.iter().any(|r| r == repo)
+        let repo = hgl_ai_proto::repo_key(repo);
+        self.repos.iter().any(|r| r == &repo)
             && self
                 .review_pools
-                .get(repo)
-                .is_some_and(|pool| pool.automatic(repo, &self.spec_repos))
+                .get(&repo)
+                .is_some_and(|pool| pool.automatic(&repo, &self.spec_repos))
     }
 
     /// The clone URL of `repo` (`clone_url` with `{owner}` and `{repo}` filled in).

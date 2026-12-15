@@ -289,8 +289,8 @@ impl Fake {
     }
 
     #[cfg(feature = "integration-tests")]
-    pub fn landing(repos: Arc<Repos>, owner: &str, api: &'static str) -> Arc<Self> {
-        let fake = Self::memory(std::iter::once(format!("{owner}/alpha")), "hgl-bot", api);
+    pub fn landing(repos: Arc<Repos>, owner: &str, repo: &str, api: &'static str) -> Arc<Self> {
+        let fake = Self::memory(std::iter::once(format!("{owner}/{repo}")), "hgl-bot", api);
         fake.set(|s| {
             s.local = Some(repos);
             for n in [7, 8] {

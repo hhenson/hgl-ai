@@ -99,9 +99,7 @@ fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
         .build()
         .unwrap();
     let locks = rt.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
-            .await
-            .unwrap();
+        let bus = hub.bus().await;
         bus.provision_with(hgl_ai_bus::ProvisionOptions {
             locks_max_age: Duration::from_secs(12),
         })

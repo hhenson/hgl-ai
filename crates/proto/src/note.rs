@@ -278,6 +278,7 @@ impl Note {
     /// The send-time refusals that protect the bus without breaking delivery of retained
     /// notes:
     ///
+    /// - An invalid task repository name (hgl-ai#2225).
     /// - A prose review request (hgl-ai#1709): only a `review` note binds the reviewer's
     ///   task to its head, so a `note` opening with `Review request` is refused.
     /// - A `Land:` ask to `operator` whose first line disagrees with the stamped envelope
@@ -285,6 +286,9 @@ impl Note {
     ///
     /// Not part of [`Note::validate`]: retained notes are still delivered.
     pub fn check_send(&self) -> Result<(), ProtoError> {
+        if let Some(repo) = &self.repo {
+            check_task_repo(repo)?;
+        }
         if self.kind == Kind::Note && is_review_request(&self.body) {
             return Err(ProtoError::Note(
                 "a review request is a `review` note: send it with --kind review and the full \
@@ -561,6 +565,29 @@ mod tests {
         note.branch = Some("codex/q241b-landing-fence".into());
         note.kind = Kind::Review;
         assert!(note.validate().is_err());
+    }
+
+    #[test]
+    fn sends_require_bare_repositories_but_retained_notes_still_decode() {
+        let mut note = Note::new(
+            Seat::new("controller").unwrap(),
+            Seat::new("worker").unwrap(),
+            Kind::Closed,
+            "closed",
+        );
+        note.issue = 1;
+        for repo in ["owner/demo", ".demo", "demo.", "demo..test"] {
+            note.repo = Some(repo.into());
+            note.validate().unwrap();
+            assert!(
+                note.check_send()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("bare repository")
+            );
+        }
+        note.repo = Some("demo.test".into());
+        note.check_send().unwrap();
     }
 
     /// hgl-ai#1709: a review request sent as a prose note leaves the reviewer's task at its

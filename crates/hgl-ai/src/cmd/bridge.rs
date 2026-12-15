@@ -1006,6 +1006,25 @@ mod tests {
         assert!(!retired_launchd_slot(Slot::B, &journal));
     }
 
+    #[tokio::test]
+    async fn bridge_task_reads_load_with_invalid_coordinator_syntax() {
+        let mut cfg = Config::new("worker");
+        cfg.github.coord_seat = "bad seat".into();
+        cfg.github.repos = vec!["demo".into()];
+        cfg.github.review_pools.insert(
+            "demo".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![Seat::new("reviewer").unwrap()],
+                ..Default::default()
+            },
+        );
+        assert!(cfg.github.routes_notes("demo"));
+        assert!(Settings::from_config(&cfg).is_err());
+        let reads = GhTitle::new(&cfg).settings.unwrap();
+        assert!(reads.review_pools.is_empty());
+        assert_eq!(reads.owner_for("demo"), cfg.github.owner);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn launchd_hup_waits_for_the_replacement_to_be_selected() {
         use std::{future::poll_fn, task::Poll};
