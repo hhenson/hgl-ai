@@ -1215,6 +1215,7 @@ mod tests {
             "$KV.HGL_STATE.caps".into(),
             // The operator inbox snapshot suppresses owner pages (hgl-ai#2110).
             "$KV.HGL_STATE.coord.operator".into(),
+            "$KV.HGL_STATE.coord.task-heads".into(),
             "hgl.events.decision-routing".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),

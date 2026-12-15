@@ -202,6 +202,13 @@ pub mod verdict;
 pub use hgl_ai_forge::{Error, GateRules, Result, Settings, short};
 pub(crate) use hgl_ai_forge::{invalid, io_err, redacted_gh_error};
 
+fn store_err(e: hgl_ai_build_client::store::StoreError) -> Error {
+    match e {
+        hgl_ai_build_client::store::StoreError::Bus(b) => Error::Bus(b),
+        other => Error::Invalid(other.to_string()),
+    }
+}
+
 #[cfg(test)]
 use std::time::Duration;
 

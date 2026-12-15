@@ -188,7 +188,7 @@ async fn completion_job(bus: &Bus, record: &RunRecord) -> Result<Option<BuildJob
         || completion.summary != record.summary
         || !request::owns_delivery(bus, &completion.job, &record.summary.host, proof.delivery)
             .await
-            .map_err(crate::builds::store_err)?
+            .map_err(crate::store_err)?
     {
         return Ok(None);
     }
@@ -455,7 +455,7 @@ pub async fn read(
         },
     )
     .await
-    .map_err(crate::builds::store_err)?;
+    .map_err(crate::store_err)?;
     let included: BTreeSet<_> = runs.iter().map(|run| run.id.as_str()).collect();
     coverage.historical_gap |= !archived.covers_window;
     missing_runs.extend(

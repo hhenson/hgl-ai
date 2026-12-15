@@ -36,6 +36,7 @@ mod idle;
 pub(crate) mod nightly;
 pub mod operator;
 mod repo_idle;
+pub(crate) mod superseded;
 mod tiers;
 mod unread_ready;
 
@@ -654,6 +655,20 @@ where
                     HoldChange::Set(v) => hold = Some(v),
                     HoldChange::Clear => hold = None,
                     HoldChange::Keep => {}
+                }
+                if scan_error.is_none()
+                    && let Some(b) = bus
+                    && !hold
+                        .as_deref()
+                        .is_some_and(|h| table::hold_active(h, Utc::now()))
+                    && let Err(e) =
+                        Box::pin(superseded::tasks(forge::by_repo(gh, s, b), s, b, &infos)).await
+                {
+                    if matches!(e, Error::RateLimited(_)) {
+                        scan_error = Some(e);
+                    } else {
+                        tracing::warn!("checking superseded task builds: {e}");
+                    }
                 }
                 if let Some(Error::RateLimited(m)) = scan_error {
                     hold = Some(
