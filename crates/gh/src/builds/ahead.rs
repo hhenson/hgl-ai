@@ -76,6 +76,7 @@ impl Position {
 
     fn want<'a>(&'a self, repo: &'a str, name: &'a str, recipe: u64) -> Want<'a> {
         Want {
+            forge: None,
             repo,
             pr: self.pr,
             name,
@@ -557,6 +558,7 @@ impl<'a> Replacement<'a> {
         let mut states = Vec::new();
         for name in &self.names {
             let want = Want {
+                forge: Some(forge),
                 repo,
                 pr,
                 name,

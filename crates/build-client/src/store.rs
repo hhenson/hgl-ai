@@ -303,6 +303,83 @@ pub fn cancelled(reason: &str) -> bool {
     matches!(reason, CANCELLED | SUPERSEDED | CLOSED | LOST)
 }
 
+pub enum QueueOrigin {
+    Dispatch,
+    Requeue(String),
+    /// The oldest retained queue write, with no preceding start in history.
+    LowerBound(String),
+}
+
+impl QueueOrigin {
+    pub fn stamp<'a>(&'a self, dispatched: &'a str) -> &'a str {
+        match self {
+            Self::Dispatch => dispatched,
+            Self::Requeue(at) | Self::LowerBound(at) => at,
+        }
+    }
+}
+
+/// Queue origin at the observed revision. Older builders stamped first intake
+/// late and kept the previous execution start on shutdown. Only a transition
+/// back to queued resets the dispatch clock, never rank updates or handoffs.
+pub fn queue_origin(revision: u64, history: &[hgl_ai_bus::BuildEntry]) -> Option<QueueOrigin> {
+    #[derive(serde::Deserialize)]
+    struct State {
+        status: BuildStatus,
+        reason: Option<String>,
+        rolled_back_claim: Option<u64>,
+        claim_base: Option<u64>,
+    }
+    let mut entries = history
+        .iter()
+        .rev()
+        .skip_while(|e| e.revision > revision)
+        .peekable();
+    if entries.peek()?.revision != revision {
+        return None;
+    }
+    let mut since = None;
+    let mut truncated = history.len() >= hgl_ai_bus::BUILD_HISTORY as usize;
+    let mut retry = false;
+    let mut rollback = None;
+    let mut copies: Option<(u64, &[u8])> = None;
+    for entry in entries {
+        // Releasing retirement fences a delayed stop by copying the run
+        // verbatim. Only follow adjacent copies of the exact rolled-back
+        // claim, never progress, a new claim or an unmarked legacy row.
+        if let Some((base, bytes)) = copies
+            && entry.revision > base
+            && entry.value == bytes
+        {
+            continue;
+        }
+        copies = None;
+        let state: State = serde_json::from_slice(&entry.value).ok()?;
+        if state.status == BuildStatus::Running && rollback.take() == Some(entry.revision) {
+            copies = state.claim_base.map(|base| (base, entry.value.as_slice()));
+            continue;
+        }
+        if state.status != BuildStatus::Queued {
+            truncated = false;
+            retry = true;
+            break;
+        }
+        rollback = state.rolled_back_claim;
+        retry |= state.reason.as_deref() == Some(SHUTDOWN_REQUEUE);
+        since = Some(entry.created);
+    }
+    let since = since?;
+    if !truncated && !retry {
+        return Some(QueueOrigin::Dispatch);
+    }
+    let at = hgl_ai_proto::utc_stamp(chrono::DateTime::from_timestamp(since, 0)?);
+    Some(if truncated {
+        QueueOrigin::LowerBound(at)
+    } else {
+        QueueOrigin::Requeue(at)
+    })
+}
+
 /// The queued run revision written when a builder stops an unfinished job on shutdown.
 pub const SHUTDOWN_REQUEUE: &str = "stopped by the builder's shutdown; the job is queued again";
 pub const CARGO_CACHE_MISS: &str =
@@ -330,8 +407,35 @@ pub async fn run_update_revision(bus: &Bus, s: &Summary, revision: u64) -> Resul
         .await?)
 }
 
-// Advertise support on the exact running revision. A registry entry may
-// already name a new builder while the outgoing one still owns the job.
+/// Undo a provisional Running CAS before execution. The CAS and rollback
+/// marker use the latest revision, including a retirement fence on replay.
+pub async fn rollback_claim(
+    bus: &Bus,
+    queued: &Summary,
+    claimed: u64,
+    seq: u64,
+) -> Result<(), StoreError> {
+    #[derive(serde::Serialize)]
+    struct Rollback {
+        #[serde(flatten)]
+        live: LiveRun,
+        rolled_back_claim: u64,
+    }
+    let bytes = serde_json::to_vec(&Rollback {
+        live: LiveRun {
+            summary: bounded(queued),
+            stop_delivery: Some(seq),
+        },
+        rolled_back_claim: claimed,
+    })
+    .map_err(|e| StoreError::Other(e.to_string()))?;
+    bus.build_update_revision(&run_key(&queued.id), &bytes, claimed)
+        .await?;
+    Ok(())
+}
+
+// Bind queued progress and running stop support to the exact delivery.
+// A registry entry may already name a different builder.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LiveRun {
     #[serde(flatten)]
@@ -342,7 +446,8 @@ struct LiveRun {
 
 fn progress_bytes(summary: Summary, seq: u64) -> Result<Vec<u8>, StoreError> {
     serde_json::to_vec(&LiveRun {
-        stop_delivery: (summary.status == BuildStatus::Running).then_some(seq),
+        stop_delivery: matches!(summary.status, BuildStatus::Queued | BuildStatus::Running)
+            .then_some(seq),
         summary,
     })
     .map_err(|e| StoreError::Other(e.to_string()))
@@ -354,7 +459,22 @@ pub async fn claim_running(
     revision: u64,
     seq: u64,
 ) -> Result<u64, StoreError> {
-    let bytes = progress_bytes(bounded(s), seq)?;
+    // Only one claim can win against this revision. Fence copies retain
+    // that identity, even if a later start has the same delivery and summary.
+    #[derive(serde::Serialize)]
+    struct Claim {
+        #[serde(flatten)]
+        live: LiveRun,
+        claim_base: u64,
+    }
+    let bytes = serde_json::to_vec(&Claim {
+        live: LiveRun {
+            summary: bounded(s),
+            stop_delivery: Some(seq),
+        },
+        claim_base: revision,
+    })
+    .map_err(|e| StoreError::Other(e.to_string()))?;
     Ok(bus
         .build_update_revision(&run_key(&s.id), &bytes, revision)
         .await?)
@@ -547,13 +667,36 @@ pub async fn cancel(
     running_reason: Option<&str>,
     allowed: impl Fn(&Summary) -> bool,
 ) -> Result<Summary, StoreError> {
+    cancel_checked(bus, id, None, running_reason, |s, _| {
+        std::future::ready(Ok(allowed(s)))
+    })
+    .await
+}
+
+/// Bind an automatic stop to the revision observed before checking the
+/// forge and ownership. On conflict the caller needs a fresh observation.
+pub async fn cancel_checked<F: Future<Output = Result<bool, StoreError>>>(
+    bus: &Bus,
+    id: &str,
+    observed: Option<u64>,
+    running_reason: Option<&str>,
+    allowed: impl Fn(&Summary, Option<u64>) -> F,
+) -> Result<Summary, StoreError> {
     const CONFLICTS: usize = 16;
     for attempt in 0..CONFLICTS {
         let Some((live, revision)) = live_revision(bus, id).await? else {
             return Err(StoreError::Other(format!("no build {id}")));
         };
+        if let Some(expected) = observed
+            && revision != expected
+        {
+            return Err(StoreError::Bus(hgl_ai_bus::BusError::Conflict {
+                key: run_key(id),
+                expected,
+            }));
+        }
         let s = live.summary;
-        if !allowed(&s) {
+        if !allowed(&s, live.stop_delivery).await? {
             return Err(StoreError::Other(format!(
                 "not allowed to cancel build {id}"
             )));
@@ -588,7 +731,7 @@ pub async fn cancel(
         };
         match result {
             Err(StoreError::Bus(hgl_ai_bus::BusError::Conflict { .. }))
-                if attempt + 1 < CONFLICTS => {}
+                if observed.is_none() && attempt + 1 < CONFLICTS => {}
             other => return other,
         }
     }
@@ -880,7 +1023,9 @@ pub async fn run_put_queued(
     if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
         return Ok(false);
     }
-    run_update_revision(bus, &value, revision).await?;
+    let bytes = progress_bytes(bounded(&value), seq)?;
+    bus.build_update_revision(&run_key(&value.id), &bytes, revision)
+        .await?;
     Ok(true)
 }
 
