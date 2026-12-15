@@ -3628,6 +3628,7 @@ mod tests {
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
             running_version: String::new(),
+            running_commit: None,
             started_at: String::new(),
             pid: None,
             projected_bases: true,

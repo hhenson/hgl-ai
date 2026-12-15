@@ -818,6 +818,10 @@ needs = ['tool:dirname', 'tool:hgl-missing-fixture']
     let initial = advertised(&rig, &mut presence, "sh").await;
     assert_eq!(initial.running_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(
+        initial.running_commit.as_deref(),
+        option_env!("HGL_AI_BUILD_COMMIT")
+    );
+    assert_eq!(
         initial.recipe_schema,
         Some(hgl_ai_build::preflight::RECIPE_SCHEMA)
     );
