@@ -18,6 +18,55 @@ use crate::service::{self, Service, Spec};
 use crate::sys::{Cmd, System, shell_quote};
 use crate::{Result, io_at, load_config, other, save_config};
 
+pub(crate) const LANDER_UNIT: &str = "hgl-ai-lander.service";
+pub(crate) const LANDER_CONFIG: &str = "/etc/hgl-ai/landing.toml";
+
+// Separate from specs(): the hub account must neither read landing.toml nor
+// start the lander on install. Like the helper, use [hub] token_file there.
+fn install_lander(root: &mut Root<'_>) -> Result<()> {
+    let user = &root.sys.env().install.lander_user;
+    if root.sys.env().os != Os::Linux || user.is_empty() {
+        return Ok(());
+    }
+    let unit = format!(
+        "[Unit]\n\
+         Description=hgl-ai Land ask service\n\
+         After=network-online.target hgl-ai-hub.service\n\
+         ConditionPathExists={LANDER_CONFIG}\n\n\
+         [Service]\n\
+         User={user}\n\
+         UMask=0077\n\
+         Environment=PATH=/usr/local/bin:/usr/bin:/bin\n\
+         UnsetEnvironment=HGL_AI_HUB_CREDENTIAL\n\
+         ExecStartPre=/usr/local/bin/hgl-ai --config {LANDER_CONFIG} doctor --landing preflight\n\
+         ExecStart=/usr/local/bin/hgl-ai --config {LANDER_CONFIG} land serve\n\
+         Restart=on-failure\n\
+         RestartSec=10\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    );
+    // The root step checks for the restricted config at application time.
+    // Link a complete file without replacing even a concurrently added unit.
+    let publish = r#"test -f "$1" || exit 0
+if test -e "$2" || test -L "$2"; then exit 0; fi
+t=$(mktemp "$2.XXXXXX")
+trap 'rm -f "$t"' EXIT
+printf '%s' "$3" > "$t"
+chmod 0644 "$t"
+ln -T "$t" "$2""#;
+    root.step(
+        "install the disabled lander only with landing.toml, keeping any existing unit",
+        Cmd::new("sh").args([
+            "-ec",
+            publish,
+            "sh",
+            LANDER_CONFIG,
+            &format!("/etc/systemd/system/{LANDER_UNIT}"),
+            &unit,
+        ]),
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct SystemOpts {
     pub user: String,
@@ -838,6 +887,7 @@ mv -f "$t" "$1""#;
         )?;
         names.push(spec.service);
     }
+    install_lander(&mut root)?;
     let start = |root: &mut Root, s: Service| -> Result<()> {
         match os {
             Os::Linux => {
@@ -1387,6 +1437,38 @@ mod tests {
         // Enter at the token prompt: keep the current one.
         f.secrets.borrow_mut().push_back(String::new());
         f
+    }
+
+    #[test]
+    fn lander_unit_is_conditional_separate_and_never_started_by_install() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = fake(d.path(), Os::Linux, true);
+        f.env.install.lander_user = "fixture-landing".into();
+        let script = install(&f, &opts(true)).unwrap().unwrap();
+        for expected in [
+            "test -f \"$1\" || exit 0",
+            "test -e \"$2\" || test -L \"$2\"",
+            "ln -T \"$t\" \"$2\"",
+            "/etc/systemd/system/hgl-ai-lander.service",
+            "User=fixture-landing\nUMask=0077",
+            "UnsetEnvironment=HGL_AI_HUB_CREDENTIAL",
+            "ExecStartPre=/usr/local/bin/hgl-ai --config /etc/hgl-ai/landing.toml doctor --landing preflight",
+            "ExecStart=/usr/local/bin/hgl-ai --config /etc/hgl-ai/landing.toml land serve\nRestart=on-failure",
+        ] {
+            assert!(script.contains(expected), "{expected}");
+        }
+        assert!(
+            !script
+                .lines()
+                .any(|l| l.contains("systemctl") && l.contains(LANDER_UNIT))
+        );
+        let mac = fake(d.path(), Os::MacOs, true);
+        assert!(
+            !install(&mac, &opts(true))
+                .unwrap()
+                .unwrap()
+                .contains(LANDER_UNIT)
+        );
     }
 
     fn opts(print: bool) -> SystemOpts {

@@ -746,7 +746,7 @@ fn parse_commit_parents(commit: &Value, what: &str) -> Result<Vec<String>> {
 }
 
 /// Read a private role credential file without echoing its path or contents on failure.
-pub(super) fn read_role_token(path: &std::path::Path) -> Result<String> {
+pub fn read_role_token(path: &std::path::Path) -> Result<String> {
     let err = || Error::Auth("could not read forge role credential".into());
     let raw = super::private_text::read(path).ok_or_else(err)?;
     let trimmed = raw.trim();

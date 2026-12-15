@@ -43,22 +43,22 @@ In practice:
   runtime holds it). The only role that approves, asks for merges and updates configured
   submodule pins. Judges receipts, adds a few probes of its own, sends back or approves,
   and asks for one landing at a time against the current `main`.
-  The fleet works on the forge (Forgejo, design.md §12). Its `main` is protected and only
-  the lander moves it: when every gate holds at the exact head, the controller sends the
-  operator a Land ask (protocol §4, `Land: REPO#PR head SHA`) and the operator merges it on
-  the forge. `hgl-ai land pending` lists the open asks. No admin merges or bypasses (HPH,
-  2026-11-29, "I don't like the having to force to merge", hgl-ai#342).
-  After each merge the controller reconciles, as `gh land` did when it landed:
-  1. It checks on the forge that the pull request merged at the asked head, and that
-     `hgl-ai land pending` no longer lists the ask.
-  2. It checks that `landed.log` has the landing's line. The operator's lander tooling,
-     outside hgl-ai, appends it with a `landed_via` naming the forge and the operator. If the
-     line is missing, the controller asks the operator for it.
-  3. It sends `landed` or `closed` to the task's seat, then raises any configured pins.
+  After the gates pass at the exact head, send the Land ask to `operator`
+  (protocol §4, `Land: REPO#PR head SHA`). A reason to stop landing must
+  be a record the gate reads, such as a `hold` label, a dispatch hold or an
+  open owner question. Not having asked is not a hold.
+  - On [served repositories](install-profiles.md#lander-service), the service
+    lands. Never wait for the operator. Act on refusal notes, withdraw stale
+    asks and let the service finish partial work. Check the merged head,
+    ledger, forge/hub/mirror main, notification and applicable pins. Never
+    repeat a service notification or run a competing landing.
+  - Elsewhere the operator merges. Verify the head on the forge, the closed
+    ask in `hgl-ai land pending` and the operator's `landed.log` entry.
+    Request missing records, send `landed` or `closed` and raise applicable pins.
+    Read forge `main` directly when hub state lags (hgl-ai#1592).
 
-  Nothing updates hub `main` after a forge merge today (hgl-ai#1592). `hgl-ai state get main`
-  and the `main=` stamp on notes are stale. Read forge `main` instead
-  (`git ls-remote origin main`).
+  Keep owner-authored merges and publication with the owner. No admin
+  merges or bypasses (hgl-ai#342).
 - **Screen** (seat and hub role `screen`; the first-stage controller,
   hgl-ai#1751). The bridge checks a fast model's shadow decisions against
   active rules, the note kind, the sender role and the decision log. It

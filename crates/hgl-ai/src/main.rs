@@ -94,6 +94,12 @@ enum Command {
     Init,
     /// Check configuration, hub, agent CLIs, skills, services and disk.
     Doctor {
+        /// Read-only landing service checks, isolated from the general probes and fixes.
+        #[arg(long, value_parser = ["preflight", "lander", "coord", "protection"], conflicts_with_all = ["local", "builder_runtime", "fix", "landing_released"])]
+        landing: Option<String>,
+        /// Verify a switched-off repository has no landing lease, without taking it.
+        #[arg(long, value_name = "REPO", value_parser = cmd::repo_arg, conflicts_with_all = ["local", "builder_runtime", "fix"])]
+        landing_released: Option<String>,
         /// Check readiness here, omitting remote builders and release preflight.
         #[arg(long, conflicts_with_all = ["builder_runtime", "fix"])]
         local: bool,
@@ -476,6 +482,8 @@ fn dispatch(
             Ok(0)
         }),
         Command::Doctor {
+            landing,
+            landing_released,
             local,
             builder_runtime,
             fix,
@@ -486,6 +494,8 @@ fn dispatch(
             fix,
             watch,
             local,
+            landing,
+            landing_released,
         )),
         Command::Event(a) => Box::pin(cmd::event::run(ctx, a)),
         Command::Scheduler(a) => Box::pin(cmd::scheduler::run(ctx, a)),
@@ -528,6 +538,24 @@ mod tests {
     use super::Cli;
     use clap::{CommandFactory, Parser, error::ErrorKind};
     use hgl_ai_proto::Role;
+
+    #[test]
+    fn lander_doctor_modes_exclude_general_probes_and_repairs() {
+        for args in [
+            ["--landing", "lander"],
+            ["--landing", "coord"],
+            ["--landing", "preflight"],
+            ["--landing", "protection"],
+            ["--landing-released", "one"],
+        ] {
+            let parse = |extra| {
+                Cli::try_parse_from(["hgl-ai", "doctor"].into_iter().chain(args).chain(extra))
+            };
+            assert!(parse(None).is_ok());
+            assert!(parse(Some("--fix")).is_err());
+            assert!(parse(Some("--local")).is_err());
+        }
+    }
 
     #[test]
     fn version_only_abbreviates_a_stamped_build() {
