@@ -228,6 +228,7 @@ struct Inner {
     ended_put_attempts: AtomicU64,
     ended_read_delay: Mutex<Duration>,
     ended_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    ended_read_held: tokio::sync::Notify,
     /// The next inbox fetch panics.
     inbox_broken: AtomicBool,
     /// Lease refreshes and takes fail as if the hub did not answer.
@@ -1026,6 +1027,11 @@ impl FakeBus {
     }
 
     #[cfg(feature = "integration-tests")]
+    pub async fn ended_read_held(&self) {
+        self.0.ended_read_held.notified().await;
+    }
+
+    #[cfg(feature = "integration-tests")]
     pub fn delay_ended_reads(&self, delay: Duration) {
         *g(&self.0.ended_read_delay) = delay;
     }
@@ -1741,6 +1747,7 @@ impl TaskBus for FakeBus {
     async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
         let gate = g(&self.0.ended_gate).clone();
         if let Some(gate) = gate {
+            self.0.ended_read_held.notify_one();
             gate.acquire().await.unwrap().forget();
         }
         let delay = *g(&self.0.ended_read_delay);

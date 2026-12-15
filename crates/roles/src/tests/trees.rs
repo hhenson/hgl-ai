@@ -614,23 +614,46 @@ async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_handover_recovers_completion_without_the_first_hosts_journal() {
-    wide_review_handover(false, true).await;
+    wide_review_handover(AuditFault::End).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_handover_retires_the_original_after_failed_journal() {
-    wide_review_handover(true, false).await;
+    wide_review_handover(AuditFault::Journal).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_handover_recovers_from_the_marked_registration_alone() {
-    wide_review_handover(true, true).await;
+    wide_review_handover(AuditFault::Both).await;
 }
 
-async fn wide_review_handover(journal_blocked: bool, end_blocked: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_keeps_the_generation_when_task_json_is_unreadable() {
+    wide_review_handover(AuditFault::TaskFile).await;
+}
+
+enum AuditFault {
+    End,
+    Journal,
+    Both,
+    TaskFile,
+}
+
+async fn wide_review_handover(fault: AuditFault) {
     let h = harness();
     let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
-    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let journal_blocked = matches!(fault, AuditFault::Journal | AuditFault::Both);
+    let end_blocked = matches!(fault, AuditFault::End | AuditFault::Both);
+    let unreadable = matches!(fault, AuditFault::TaskFile);
+    let damage = if unreadable {
+        "mv ../task.json ../saved.json && printf broken > ../task.json || exit 1"
+    } else {
+        ""
+    };
+    h.script(
+        "claude",
+        &format!("{damage}\ncat '{}'", fixture("claude-ok.jsonl")),
+    );
     let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
     let mut review = note(
         Kind::Review,
@@ -648,27 +671,63 @@ async fn wide_review_handover(journal_blocked: bool, end_blocked: bool) {
         std::fs::create_dir_all(&obstruction).unwrap();
     }
     h.bus.ended_down(false, end_blocked);
+    let seq = h.bus.push("r1", review.clone());
+    if unreadable {
+        // Cleanup can remain pending in the original host's journal. Lose
+        // the ACK so the successor must resolve the same delivery.
+        h.bus.fail_ack(seq, 1);
+    }
     let (tx, j) = h.start(&["r1"]);
-    let seq = h.bus.push("r1", review);
     h.bus.wait_until(|| h.bus.ended_put_attempts() > 0).await;
     stop(tx, j).await;
     assert_eq!(
         h.bus.ended("r1", "demo", issue),
         (!end_blocked).then_some(seq)
     );
-    assert_eq!(h.bus.last_ack_attempt(seq), None);
     assert_eq!(journal.exists(), !journal_blocked);
     assert!(dir.join("task.json").is_file());
+    if unreadable {
+        assert_eq!(
+            std::fs::read_to_string(dir.join("task.json")).unwrap(),
+            "broken"
+        );
+        assert!(h.bus.last_ack_attempt(seq).is_some());
+        h.bus.redeliver("r1", seq, review);
+    } else {
+        assert_eq!(h.bus.last_ack_attempt(seq), None);
+    }
 
     // The same service redelivers to the seat on a new host. Only the
     // first host has the worktree and can retire its registration.
     let other = h.other_host("build-2");
     h.bus.ended_down(false, false);
+    let pending_end = matches!(fault, AuditFault::Both).then(|| h.bus.hold_ended_reads());
     let (tx, j) = h.start_with(&other, &["r1"]);
+    let original = if let Some(reads) = pending_end {
+        // The successor holds the lease but has not yet seen the end.
+        // Let the original host recover its journal before either can
+        // act on the shared marker.
+        h.bus.ended_read_held().await;
+        std::fs::remove_dir(&obstruction).unwrap();
+        let original = h.start(&["r1"]);
+        h.bus.ended_read_held().await;
+        assert!(journal.exists());
+        assert_eq!(h.bus.ended("r1", "demo", issue), None);
+        assert_eq!(h.bus.trees()[&key].assign_done_seq, Some(seq));
+        reads.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        Some(original)
+    } else {
+        None
+    };
     h.bus
         .wait_until(|| h.bus.events(seq).contains(&Ev::Ack))
         .await;
-    stop(tx, j).await;
+    let successor = if matches!(fault, AuditFault::End) {
+        stop(tx, j).await;
+        None
+    } else {
+        Some((tx, j, h.bus.lease_holder("seat.r1").unwrap()))
+    };
     assert_eq!(h.bus.ended("r1", "demo", issue), Some(seq));
     assert_eq!(h.calls("claude").len(), 1);
     assert!(!h.root.join("build-2/data/bridge/cleanup/r1.json").exists());
@@ -677,21 +736,30 @@ async fn wide_review_handover(journal_blocked: bool, end_blocked: bool) {
             .join(format!("build-2/work/r1/demo-{issue}-review"))
             .exists()
     );
-    assert_eq!(
-        h.bus.trees()[&key].assign_done_seq,
-        Some(seq),
-        "the original generation must still owe cleanup after the successor ACK"
-    );
-    if journal_blocked {
-        std::fs::remove_dir(&obstruction).unwrap();
-    }
-
-    let (tx, j) = h.start(&["r1"]);
+    let (tx, j) = original.unwrap_or_else(|| {
+        assert_eq!(
+            h.bus.trees()[&key].assign_done_seq,
+            Some(seq),
+            "the original generation must still owe cleanup after the successor ACK"
+        );
+        if journal_blocked {
+            std::fs::remove_dir(&obstruction).unwrap();
+        }
+        if unreadable {
+            std::fs::rename(dir.join("saved.json"), dir.join("task.json")).unwrap();
+        }
+        h.start(&["r1"])
+    });
     h.bus.wait_until(|| !h.bus.trees().contains_key(&key)).await;
     stop(tx, j).await;
     assert!(!dir.exists());
     assert_eq!(std::fs::read_to_string(journal).unwrap(), "[]");
     assert_eq!(h.calls("claude").len(), 1);
+    if let Some((tx, j, holder)) = successor {
+        assert!(holder.starts_with("build-2 "));
+        assert_eq!(h.bus.lease_holder("seat.r1"), Some(holder));
+        stop(tx, j).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

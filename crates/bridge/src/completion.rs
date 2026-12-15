@@ -485,12 +485,22 @@ impl<B: BusApi> Bridge<B> {
                                 && n.task().as_ref() == Some(task)
                         })
                         .max_by_key(|d| d.seq())
-                    && !self.complete_audit(seat, task, d).await
                 {
                     let seq = d.seq();
-                    st.deferred
-                        .push((d.clone(), Instant::now() + self.opts.hub_retry));
-                    ds.retain(|item| item.seq() != seq);
+                    let recorded = match &out.audit_tree {
+                        Some(tree) if tree.task == *task => {
+                            self.finish_audit_cleanup(seat, tree, seq).await
+                        }
+                        _ => {
+                            tracing::warn!(%task, "completed audit has no matching registration");
+                            false
+                        }
+                    };
+                    if !recorded {
+                        st.deferred
+                            .push((d.clone(), Instant::now() + self.opts.hub_retry));
+                        ds.retain(|item| item.seq() != seq);
+                    }
                 }
                 if end.is_none()
                     && let Target::Tree {

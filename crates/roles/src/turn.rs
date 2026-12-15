@@ -462,6 +462,7 @@ impl<B: BusApi> Execution<'_, B, Bridge<B>> {
         TurnOut {
             outcome,
             binding_idx,
+            audit_tree: draft.audit_tree,
         }
     }
 
@@ -1041,6 +1042,9 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                 return Err(Outcome::PrepFailed(format!(
                     "registering the task's families and class: {e}"
                 )));
+            }
+            if rec.review && rec.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0 {
+                draft.audit_tree = Some((&rec).into());
             }
         }
         let session_key = r

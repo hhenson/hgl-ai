@@ -314,7 +314,7 @@ impl<B: BusApi> Bridge<B> {
                     });
                 }
                 if done {
-                    if self.complete_audit(seat, &task, &d).await {
+                    if self.replay_audit(seat, &task, seq).await {
                         self.ack_direct(seat, st, &d).await;
                     } else {
                         st.deferred.push((d, Instant::now() + self.opts.hub_retry));
@@ -1033,46 +1033,14 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Replay only completion on a redelivered cumulative review. A successful
-    /// hub write with a failed journal write still has its original task file.
-    pub(super) async fn complete_audit(
-        &self,
-        seat: &SeatRt,
-        task: &TaskKey,
-        d: &B::Delivery,
-    ) -> bool {
-        let seq = d.seq();
+    /// On redelivery only the journal or shared completion proof applies. A
+    /// task file read now could fail or identify a replacement at the same head.
+    async fn replay_audit(&self, seat: &SeatRt, task: &TaskKey, seq: u64) -> bool {
         let saved = lock(&seat.cleanup).audit(task, seq);
         if let Some(tree) = saved {
             return self.finish_audit_cleanup(seat, &tree, seq).await;
         }
-        let file = self.roles.task_file(seat.name(), task, true);
-        if let Ok(Some(file)) = &file
-            && file.review
-            && file.seat == *seat.name()
-            && file.task() == *task
-            && file.head.is_some()
-            && file.head == d.note().head
-            && file.effective_seq().is_some_and(|start| start <= seq)
-        {
-            let tree = DisplacedTree {
-                seat: seat.name().clone(),
-                task: task.clone(),
-                review: true,
-                created_at: file.created_at.clone(),
-                seq: file.seq,
-                handoff_seq: file.handoff_seq,
-            };
-            return self.finish_audit_cleanup(seat, &tree, seq).await;
-        }
-        // Cleanup already finished, a replacement took over, or the marker
-        // cannot be read. Preserve completion even in the last case and retry.
-        let completed = self.bus.ended_put(seat.name(), task, seq).await;
-        if let Err(error) = file {
-            tracing::warn!(%task, seq, %error, "cannot read completed audit tree");
-            return false;
-        }
-        completed.is_ok()
+        self.bus.ended_put(seat.name(), task, seq).await.is_ok()
     }
 
     /// A successor may have acknowledged the Review before this host could
@@ -1099,11 +1067,11 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
             };
+            let tree = DisplacedTree::from(&record);
             if record.key() == key
                 && let Some(seq) = record.assign_done_seq
-                && record.seq.max(record.handoff_seq) <= Some(seq)
-                && let Err(error) =
-                    lock(&seat.cleanup).begin_audit(&DisplacedTree::from(&record), seq)
+                && Self::audit_matches(seat, &tree, seq)
+                && let Err(error) = lock(&seat.cleanup).begin_audit(&tree, seq)
             {
                 // begin_audit keeps the generation in memory for retry.
                 tracing::warn!(%key, %error, "cannot journal recovered audit");
@@ -1112,13 +1080,42 @@ impl<B: BusApi> Bridge<B> {
         complete
     }
 
+    /// With only the local seat lock, never publish completion or consume
+    /// the shared registration until the lease holder has recorded the end.
+    pub(super) async fn retire_ended_audits(&self, seat: &SeatRt) {
+        self.recover_audits(seat).await;
+        let owed = lock(&seat.cleanup).list();
+        for item in owed {
+            let Some(tree) = item.audit else { continue };
+            if Self::audit_matches(seat, &tree, item.end)
+                && let Ok(Some(end)) = self.bus.ended_get(seat.name(), &tree.task).await
+                && end >= item.end
+                && lock(&seat.cleanup).begin_audit(&tree, item.end).is_ok()
+            {
+                self.retire_audit(seat, &tree).await;
+            }
+        }
+    }
+
+    fn audit_matches(seat: &SeatRt, tree: &DisplacedTree, seq: u64) -> bool {
+        &tree.seat == seat.name()
+            && tree.review
+            && tree.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0
+            && tree
+                .seq
+                .max(tree.handoff_seq)
+                .is_some_and(|start| start <= seq)
+    }
+
     /// The same operation runs at completion and after a restart. Generation
     /// checks on both stores protect a replacement even at the same head.
-    async fn finish_audit_cleanup(&self, seat: &SeatRt, tree: &DisplacedTree, seq: u64) -> bool {
-        if &tree.seat != seat.name()
-            || !tree.review
-            || tree.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT == 0
-        {
+    pub(super) async fn finish_audit_cleanup(
+        &self,
+        seat: &SeatRt,
+        tree: &DisplacedTree,
+        seq: u64,
+    ) -> bool {
+        if !Self::audit_matches(seat, tree, seq) {
             tracing::warn!(task = %tree.task, "invalid audit cleanup identity");
             return false;
         }
@@ -1156,6 +1153,14 @@ impl<B: BusApi> Bridge<B> {
             tracing::warn!(task = %tree.task, seq, ?marked, ?journal, ?completed, "audit completion pending");
             return false;
         }
+        self.retire_audit(seat, tree).await;
+        // The journal owns any remaining cleanup. HGL_ENDED outlives the
+        // journal and covers a lost acknowledgement after cleanup succeeded.
+        true
+    }
+
+    async fn retire_audit(&self, seat: &SeatRt, tree: &DisplacedTree) {
+        let key = hgl_ai_proto::tree_key(&self.cfg.host, seat.name(), &tree.task, true);
         let result: hgl_ai_bus::Result<()> = async {
             self.roles
                 .salvage_generation(self, seat.name(), tree)
@@ -1170,9 +1175,6 @@ impl<B: BusApi> Bridge<B> {
                 tracing::warn!(task = %tree.task, %error, "audit cleanup remains pending")
             }
         }
-        // The journal owns any remaining cleanup. HGL_ENDED outlives the
-        // journal and covers a lost acknowledgement after cleanup succeeded.
-        true
     }
 
     /// Try again the removals the seat owes (a failed removal on `landed` or `closed`): each

@@ -41,6 +41,8 @@ pub(crate) struct Draft {
     pub soft_limit_cursor: Option<(u64, chrono::DateTime<chrono::Utc>)>,
     /// The turn's directory, replaced with `$TASK` in every field.
     pub task_dir: Option<String>,
+    /// Local completion state, never part of the published turn record.
+    pub audit_tree: Option<hgl_ai_bus::power::DisplacedTree>,
     /// CLI audit actions, merged at the end.
     audit: Vec<TurnAction>,
     /// What the runtime stream yielded.
@@ -123,6 +125,7 @@ impl Draft {
             failed_cursor: None,
             soft_limit_cursor: None,
             task_dir: None,
+            audit_tree: None,
             audit: Vec::new(),
             captured: Captured::default(),
         }
