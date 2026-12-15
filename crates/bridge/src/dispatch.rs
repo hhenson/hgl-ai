@@ -182,6 +182,21 @@ impl<B: BusApi> Bridge<B> {
         if self.hold_back(seat, st, &d).await {
             return;
         }
+        let wide_review = d.note().is_wide_review();
+        if wide_review {
+            // Completion relies on the coordinator's identity to retire an audit.
+            // Bridge shutdown returns deferred deliveries to the broker.
+            let Ok(coordinator) = self.cfg.github.coordinator(false) else {
+                tracing::debug!(%seq, "wide review held until github.coord_seat is valid");
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            };
+            if d.note().sender != coordinator {
+                tracing::warn!(%seq, "wide review from an unexpected seat; terminated");
+                let _ = d.term().await;
+                return;
+            }
+        }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
         if d.note().kind == Kind::Answer
             && hgl_ai_proto::SoftLimitAnswer::is_envelope(&d.note().body)
@@ -263,6 +278,15 @@ impl<B: BusApi> Bridge<B> {
         // Every note passes here before it can start a turn.
         let mut known_end = None;
         if let Some(task) = d.note().task() {
+            // Some legacy repository names (such as owner-qualified names) still
+            // have a usable end key. They must go through normal end suppression.
+            if d.note().kind.ends_task()
+                && hgl_ai_proto::check_task_repo(&task.repo).is_err()
+                && hgl_ai_bus::check_kv_key(&hgl_ai_proto::ended_key(seat.name(), &task)).is_err()
+            {
+                self.ack_ending(seat, st, d, &task).await;
+                return;
+            }
             match self.known_end(seat, &task, seq).await {
                 Ok(Some(end)) if seq < end => {
                     // Sent before its task ended, delivered after (hgl-ai#2): moot.
@@ -281,8 +305,8 @@ impl<B: BusApi> Bridge<B> {
                 Ok(Some(end)) if seq == end && d.note().kind.ends_task() => {
                     // The end it made is recorded: a redelivery after a lost ack. Whatever
                     // runs in the task now is a restart, newer than this note.
-                    tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, %task, "an ending note whose end is recorded already; acked");
-                    self.ack_direct(seat, st, &d).await;
+                    tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, %task, "an ending note whose end is recorded already");
+                    self.ack_ending(seat, st, d, &task).await;
                     return;
                 }
                 Ok(end) => {
@@ -296,7 +320,7 @@ impl<B: BusApi> Bridge<B> {
                     return;
                 }
             }
-            if d.note().is_wide_review() && d.note().sender.as_str() == self.cfg.github.coord_seat {
+            if wide_review {
                 let mut done =
                     known_end == Some(seq) || lock(&seat.cleanup).audit(&task, seq).is_some();
                 if !done {
@@ -751,6 +775,7 @@ impl<B: BusApi> Bridge<B> {
             self.ack_direct(seat, st, &d).await;
             return;
         };
+        let invalid_repo = hgl_ai_proto::check_task_repo(&task.repo).is_err();
         // A branch recorded in task.json is not enough: a turn may have checked out
         // another PR without updating that record yet.
         let mut matching = [note.kind != Kind::Landed; 2];
@@ -791,7 +816,7 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
             }
-            self.ack_direct(seat, st, &d).await;
+            self.ack_ending(seat, st, d, &task).await;
             return;
         }
         let mut protected = [false, true].into_iter().any(|review| {
@@ -894,7 +919,7 @@ impl<B: BusApi> Bridge<B> {
         let mut errors = Vec::new();
         let mut cleared = Vec::new();
         for review in [false, true] {
-            if !matching[review as usize] {
+            if invalid_repo || !matching[review as usize] {
                 continue;
             }
             let target = Target::Tree {
@@ -994,7 +1019,7 @@ impl<B: BusApi> Bridge<B> {
         }
         match recorded {
             Ok(()) => {
-                self.ack_direct(seat, st, &d).await;
+                self.ack_ending(seat, st, d, &task).await;
             }
             Err(e) => {
                 // Done again later, the note finds nothing left to remove and records the end.
@@ -1002,6 +1027,26 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
             }
         }
+    }
+
+    /// A retained ending note carries the outstanding report until publication succeeds.
+    async fn ack_ending(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+        d: Arc<B::Delivery>,
+        task: &TaskKey,
+    ) {
+        if hgl_ai_proto::check_task_repo(&task.repo).is_err()
+            && let Err(e) = self
+                .report_invalid_cleanup(seat.name(), task, d.seq())
+                .await
+        {
+            tracing::warn!(seq = d.seq(), seat = %seat.name(), "reporting a discarded cleanup: {e}");
+            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+            return;
+        }
+        self.ack_direct(seat, st, &d).await;
     }
 
     /// A branch-scoped landing can remove the assignment's tree while a
@@ -1178,10 +1223,21 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Try again the removals the seat owes (a failed removal on `landed` or `closed`): each
-    /// whose tree no turn uses now. Reported when it works.
+    /// whose tree no turn uses now. Invalid ordinary removals only retry their report.
     pub(super) async fn retry_cleanup(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
-        let owed = lock(&seat.cleanup).list();
-        for o in owed {
+        let (reports, owed) = {
+            let cleanup = lock(&seat.cleanup);
+            (cleanup.invalid_reports(), cleanup.list())
+        };
+        for (task, end) in reports {
+            match self.report_invalid_cleanup(seat.name(), &task, end).await {
+                Ok(()) => lock(&seat.cleanup).settle_invalid_report(&task, end),
+                Err(e) => {
+                    tracing::warn!(seq = end, seat = %seat.name(), "reporting a discarded cleanup: {e}")
+                }
+            }
+        }
+        for o in owed.into_iter().filter(|o| !o.is_invalid_removal()) {
             let task = o.task();
             let target = Target::Tree {
                 task: task.clone(),
@@ -1320,6 +1376,33 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         }
+    }
+
+    async fn report_invalid_cleanup(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        end: u64,
+    ) -> std::result::Result<(), BusError> {
+        let to = self.cfg.controller()?;
+        let id = format!("invalid-cleanup/{seat}/{end}");
+        // The report lives at least as long as the ending note. Reconcile it even
+        // after the broker has forgotten the publish ID for deduplication.
+        if self
+            .bus
+            .retained_note_on(&to.subject(), end.saturating_add(1), &id)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let repo = hgl_ai_proto::redact::single_line(&task.repo, 100);
+        let body = format!(
+            "[bridge] {}/{seat}: Cleanup: {repo}#{} (seq {end}) dropped because the repository name is invalid.",
+            self.cfg.host, task.issue
+        );
+        let note = hgl_ai_proto::Note::new(seat.clone(), to, Kind::Done, body);
+        self.bus.send_with_id(&note, &id).await
     }
 
     /// `runtime family/model`.

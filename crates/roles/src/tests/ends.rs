@@ -1,6 +1,80 @@
 use super::*;
 
 #[tokio::test(start_paused = true)]
+async fn invalid_repository_cleanups_are_reported_once_and_forgotten() {
+    let h = harness();
+    let old_end = h.bus.push("w2", note(Kind::Note, "w2", 1, "unserved"));
+    let path = h.root.join("data/bridge/cleanup/w1.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        serde_json::json!([
+            {"repo":"owner/demo","issue":7,"review":false,"end":old_end,"error":"invalid repo","tries":8},
+            {"repo":"owner/demo","issue":7,"review":true,"end":old_end,"error":"invalid repo","tries":8}
+        ]).to_string(),
+    )
+    .unwrap();
+
+    h.bus.lose_send_reply(Kind::Done, 1);
+    let (tx, bridge) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("owner/demo#7").is_empty())
+        .await;
+    assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
+    assert_ne!(std::fs::read_to_string(&path).unwrap(), "[]");
+    stop(tx, bridge).await;
+
+    h.bus.expire_dup_window();
+    let next_end = h.bus.push("w2", note(Kind::Note, "w2", 2, "unserved"));
+    let mut owed: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    owed.push(serde_json::json!({
+        "repo":"owner/demo", "issue":8, "review":false, "end":next_end,
+        "error":"invalid repo", "tries":1
+    }));
+    std::fs::write(&path, serde_json::to_vec(&owed).unwrap()).unwrap();
+    let (tx, bridge) = h.start(&["w1"]);
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("owner/demo#8").is_empty())
+        .await;
+    assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
+    assert_eq!(h.bus.sent_containing("owner/demo#8").len(), 1);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[]");
+    stop(tx, bridge).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_repository_closed_preserves_legacy_end_suppression() {
+    let h = harness();
+    let mut older = note(Kind::Note, "w1", 7, "an older note");
+    older.repo = Some("owner/demo".into());
+    let earlier = h.bus.push("w2", note(Kind::Note, "w2", 1, "unserved"));
+    let mut close = note(Kind::Closed, "w1", 7, "closed");
+    close.repo.clone_from(&older.repo);
+    h.bus.lose_send_reply(Kind::Done, 1);
+    let (tx, bridge) = h.start(&["w1"]);
+    let end = h.bus.push("w1", close.clone());
+    h.bus
+        .wait_until(|| !h.bus.sent_containing("owner/demo#7").is_empty())
+        .await;
+    assert!(h.bus.events(end).is_empty());
+    assert_eq!(h.bus.ended("w1", "owner/demo", 7), Some(end));
+    stop(tx, bridge).await;
+
+    h.bus.expire_dup_window();
+    let (tx, bridge) = h.start(&["w1"]);
+    h.bus.redeliver("w1", end, close);
+    h.bus
+        .wait_until(|| h.bus.events(end).contains(&Ev::Ack))
+        .await;
+    assert_eq!(h.bus.sent_containing("owner/demo#7").len(), 1);
+    h.bus.redeliver("w1", earlier, older);
+    assert_eq!(h.bus.wait_settled(earlier).await, [Ev::Ack]);
+    assert!(h.calls("codex").is_empty());
+    stop(tx, bridge).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_note_sent_before_its_task_ended_is_acked_without_a_turn() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));

@@ -550,6 +550,68 @@ async fn completed_wide_review_retires_only_its_audit_tree() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_waits_for_a_valid_coordinator_before_start_or_replay() {
+    for completed in [false, true] {
+        let h = harness();
+        let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
+        h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+        let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+        let mut wide = note(
+            Kind::Review,
+            "r1",
+            issue,
+            "[coord] Wide Astra review of five Sol-only landings in demo",
+        );
+        wide.sender = seat("coord");
+        wide.head = Some(head.trim().to_owned());
+        let dir = h.work().join(format!("r1/demo-{issue}-review"));
+        let key = format!("build-1.r1.demo-{issue}-review");
+        let seq = h.bus.push("r1", wide.clone());
+        if completed {
+            h.bus.fail_ack(seq, 1);
+            let (tx, j) = h.start(&["r1"]);
+            h.bus
+                .wait_until(|| h.bus.last_ack_attempt(seq).is_some())
+                .await;
+            stop(tx, j).await;
+            assert_eq!(h.bus.ended("r1", "demo", issue), Some(seq));
+            assert!(h.bus.events(seq).is_empty());
+            assert_eq!(h.calls("claude").len(), 1);
+            assert!(!dir.exists());
+            assert!(!h.bus.trees().contains_key(&key));
+            h.bus.redeliver("r1", seq, wide);
+        }
+
+        let mut invalid = h.cfg.clone();
+        invalid.github.coord_seat = "bad seat".into();
+        let (tx, j) = h.start_with(&invalid, &["r1"]);
+        // A later ordinary review on the same seat can finish while the audit is held.
+        let mut ordinary = note(Kind::Review, "r1", 5, "Review demo#5");
+        ordinary.head = Some(head.trim().to_owned());
+        let ordinary_seq = h.bus.push("r1", ordinary);
+        assert_eq!(h.bus.wait_settled(ordinary_seq).await, [Ev::Ack]);
+        stop(tx, j).await;
+        assert_eq!(h.bus.events(seq), [Ev::Nak(h.opts.nak_delay)]);
+        assert_eq!(h.bus.ended("r1", "demo", issue), completed.then_some(seq));
+        assert_eq!(h.calls("claude").len(), 1 + usize::from(completed));
+        assert!(!dir.exists());
+        assert!(!h.bus.trees().contains_key(&key));
+
+        // Shutdown returns the held delivery. After reloading fixed settings,
+        // it can run for the first time or settle from its durable end.
+        let (tx, j) = h.start(&["r1"]);
+        h.bus
+            .wait_until(|| h.bus.events(seq).contains(&Ev::Ack))
+            .await;
+        stop(tx, j).await;
+        assert_eq!(h.bus.ended("r1", "demo", issue), Some(seq));
+        assert_eq!(h.calls("claude").len(), 2);
+        assert!(!dir.exists());
+        assert!(!h.bus.trees().contains_key(&key));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
     for journal_blocked in [true, false] {
         let h = harness();

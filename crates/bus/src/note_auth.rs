@@ -100,15 +100,17 @@ pub(super) fn signed_by(public: &str, headers: &HeaderMap, payload: &[u8], publi
 
 #[derive(Clone)]
 pub(super) struct Intake {
-    coord: Seat,
+    coord: Option<Seat>,
     restricted: Option<std::sync::Arc<Restricted>>,
 }
 
 impl Default for Intake {
     fn default() -> Self {
         Self {
-            coord: Seat::new(&hgl_ai_config::Github::default().coord_seat)
-                .expect("default coordinator seat"),
+            coord: Some(
+                Seat::new(&hgl_ai_config::Github::default().coord_seat)
+                    .expect("default coordinator seat"),
+            ),
             restricted: None,
         }
     }
@@ -116,14 +118,18 @@ impl Default for Intake {
 
 struct Restricted {
     repos: Vec<String>,
-    coord: Seat,
     controller: Seat,
     seats: BTreeMap<Seat, KeyPair>,
 }
 
 impl Intake {
     pub(super) fn new(cfg: &Config) -> Result<Self> {
-        let coord = Seat::new(&cfg.github.coord_seat)?;
+        let coord = Seat::new(&cfg.github.coord_seat).ok();
+        if coord.is_none() {
+            tracing::warn!(
+                "invalid github.coord_seat; coordinator-authenticated intake is disabled"
+            );
+        }
         let Some(policy) = &cfg.single_user else {
             return Ok(Self {
                 coord,
@@ -131,22 +137,23 @@ impl Intake {
             });
         };
         Ok(Self {
-            coord: coord.clone(),
+            coord,
             restricted: Some(std::sync::Arc::new(Restricted {
                 repos: cfg.github.repos.clone(),
-                coord,
                 controller: cfg.controller()?,
                 seats: policy.signing_keys()?,
             })),
         })
     }
 
-    pub(super) fn coord(&self) -> &Seat {
-        &self.coord
+    pub(super) fn coord(&self) -> Option<&Seat> {
+        self.coord.as_ref()
     }
 
     pub(super) fn set_coord(&mut self, coord: Seat) {
-        self.coord = coord;
+        if self.restricted.is_none() {
+            self.coord = Some(coord);
+        }
     }
 
     pub(super) fn parse(
@@ -181,7 +188,7 @@ impl Intake {
         headers: Option<&HeaderMap>,
         published: i64,
     ) -> std::result::Result<(Note, bool), String> {
-        let parsed = super::parse_delivery_note(subject, payload, allow_unknown, &self.coord);
+        let parsed = super::parse_delivery_note(subject, payload, allow_unknown, self.coord());
         let Some(restricted) = &self.restricted else {
             return parsed.map(|note| (note, false));
         };
@@ -202,8 +209,7 @@ impl Intake {
         let acl_authenticated = (note.sender.is_owner()
             && subject == note.recipient.owner_subject())
             || subject == note.recipient.builder_subject()
-            || (subject == note.recipient.build_recovery_subject()
-                && note.sender == restricted.coord);
+            || subject == note.recipient.build_recovery_subject();
         if !acl_authenticated {
             let key = restricted.seats.get(&note.sender).ok_or(refused)?;
             let headers = headers.ok_or(refused)?;
@@ -220,13 +226,14 @@ impl Intake {
                 {
                     return Err(refused.into());
                 }
-                let coord = restricted.seats.get(&restricted.coord).ok_or(refused)?;
+                let coord = self.coord().ok_or(refused)?;
+                let coord_key = restricted.seats.get(coord).ok_or(refused)?;
                 verified(
-                    coord,
+                    coord_key,
                     headers,
                     payload,
                     published,
-                    Some((&restricted.coord, origin.as_str())),
+                    Some((coord, origin.as_str())),
                 )
                 .ok_or(refused)?;
             } else {
@@ -296,6 +303,7 @@ mod tests {
         let key = KeyPair::new_user();
         let seat = Seat::new("controller").unwrap();
         let mut cfg = Config::new("client");
+        cfg.github.coord_seat = "bad seat".into();
         cfg.github.repos = vec!["sample".into()];
         cfg.single_user = Some(SingleUser {
             seat_keys: [(seat.clone(), key.public_key())].into(),
@@ -354,6 +362,46 @@ mod tests {
         assert!(parse(&note, None).is_ok());
         note.repo = Some("foreign/sample".into());
         assert!(parse(&note, None).is_err());
+    }
+
+    #[test]
+    fn invalid_coordinator_disables_authenticated_forwarding_without_a_default() {
+        let sender = Seat::new("worker").unwrap();
+        let sender_key = KeyPair::new_user();
+        let coord_key = KeyPair::new_user();
+        let mut cfg = Config::new("client");
+        let coord = Seat::new(&cfg.github.coord_seat).unwrap();
+        cfg.single_user = Some(SingleUser {
+            seat_keys: [
+                (sender.clone(), sender_key.public_key()),
+                (coord.clone(), coord_key.public_key()),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let configured = Intake::new(&cfg).unwrap();
+        cfg.github.coord_seat = "bad seat".into();
+        let invalid = Intake::new(&cfg).unwrap();
+
+        let mut note = Note::new(sender, cfg.controller().unwrap(), Kind::Ready, "ready");
+        note.head = Some("a".repeat(40));
+        let bytes = serde_json::to_vec(&note).unwrap();
+        let id = note.msg_id();
+        let stamp = 101;
+        let origin = sender_key.public_key();
+        let mut headers = HeaderMap::new();
+        headers.insert(async_nats::header::NATS_MESSAGE_ID, id.as_str());
+        headers.insert(ORIGINAL_KEY, origin.as_str());
+        headers.insert(
+            SIGNATURE,
+            sign(&coord_key, &id, stamp, &bytes, Some((&coord, &origin))).unwrap(),
+        );
+        let subject = note.subject();
+        let parse = |intake: &Intake| {
+            intake.parse_with_provenance(false, &subject, &bytes, Some(&headers), stamp)
+        };
+        assert_eq!(parse(&configured).unwrap(), (note, true));
+        assert!(parse(&invalid).is_err());
     }
 }
 
@@ -428,6 +476,8 @@ mod build_protected {
             ..Default::default()
         });
         let restricted = Intake::new(&cfg).unwrap();
+        cfg.github.coord_seat = "bad seat".into();
+        let invalid_coord = Intake::new(&cfg).unwrap();
 
         let id = "20261207-120000-abcdef";
         let job = sample_job(id, "hgl-ai", "w18");
@@ -487,6 +537,21 @@ mod build_protected {
         recovery_ref.head = Some(job.head.clone());
         recovery_ref.base = job.base.clone();
         recovery_ref.issue = job.issue;
+
+        for mut recovery in [recovery_expired.clone(), recovery_ref.clone()] {
+            recovery.sender = Seat::new(&hgl_ai_config::Github::default().coord_seat).unwrap();
+            let bytes = serde_json::to_vec(&recovery).unwrap();
+            assert!(
+                invalid_coord
+                    .parse(
+                        &recovery.recipient.build_recovery_subject(),
+                        &bytes,
+                        None,
+                        100
+                    )
+                    .is_err()
+            );
+        }
 
         // Valid protected notes accepted by both unrestricted and restricted intake without seat signatures
         for (subject, note) in [

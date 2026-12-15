@@ -1,15 +1,17 @@
 //! Removals a seat still owes (PROTO-14): a tree whose removal on `landed` or `closed`
 //! failed (a salvage patch that could not be written, a directory that would not go). The
 //! end stays recorded in `HGL_ENDED`, so the task's older notes stay moot; the removal is
-//! kept here, apart from it, and tried again until it works, then reported.
+//! kept here, apart from it, and tried again. Invalid repository names are kept only
+//! until their discard report is published.
 //!
 //! Kept in `<data_dir>/bridge/cleanup/<seat>.json`, so a restarted bridge goes on trying.
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use hgl_ai_bus::power::DisplacedTree;
-use hgl_ai_proto::TaskKey;
+use hgl_ai_proto::{TaskKey, check_task_repo};
 use serde::{Deserialize, Serialize};
 
 /// Largest file read back; a larger one is ignored.
@@ -43,6 +45,10 @@ impl Owed {
             issue: self.issue,
         }
     }
+
+    pub fn is_invalid_removal(&self) -> bool {
+        self.audit.is_none() && check_task_repo(&self.repo).is_err()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -74,6 +80,21 @@ impl Cleanup {
 
     pub fn is_empty(&self) -> bool {
         self.owed.is_empty()
+    }
+
+    /// Invalid removals owe only a report. Both tree types for an ending note share one.
+    pub fn invalid_reports(&self) -> BTreeSet<(TaskKey, u64)> {
+        self.owed
+            .iter()
+            .filter(|o| o.is_invalid_removal())
+            .map(|o| (o.task(), o.end))
+            .collect()
+    }
+
+    pub fn settle_invalid_report(&mut self, task: &TaskKey, end: u64) {
+        self.owed
+            .retain(|o| !(o.is_invalid_removal() && o.end == end && o.task() == *task));
+        self.save_logged();
     }
 
     pub fn audit(&self, task: &TaskKey, seq: u64) -> Option<DisplacedTree> {
@@ -207,6 +228,34 @@ fn read(path: &Path) -> std::io::Result<Vec<Owed>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settling_an_invalid_report_keeps_the_audit_journal() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("cleanup/r1.json");
+        let task = TaskKey {
+            repo: "owner/demo".into(),
+            issue: hgl_ai_proto::WIDE_REVIEW_BIT | 7,
+        };
+        let tree = DisplacedTree {
+            seat: hgl_ai_proto::Seat::new("r1").unwrap(),
+            task: task.clone(),
+            review: true,
+            created_at: "20261215T000000Z".into(),
+            seq: Some(11),
+            handoff_seq: None,
+        };
+        let mut cleanup = Cleanup::load(path.clone());
+        cleanup.begin_audit(&tree, 12).unwrap();
+        assert!(cleanup.invalid_reports().is_empty());
+        cleanup.owe(&task, true, 12, "invalid repo");
+        assert_eq!(cleanup.invalid_reports(), [(task.clone(), 12)].into());
+        cleanup.settle_invalid_report(&task, 12);
+
+        let saved = Cleanup::load(path);
+        assert!(saved.invalid_reports().is_empty());
+        assert_eq!(saved.audit(&task, 12), Some(tree));
+    }
 
     #[test]
     fn owed_removals_survive_a_restart() {
