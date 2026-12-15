@@ -1494,13 +1494,20 @@ pub fn http_status(stderr: &str) -> Option<u16> {
 
 /// The error for a failed run: a rate limit, refused credentials, or the command's message.
 pub(crate) fn failure(shown: String, out: &Output) -> Error {
-    let status = http_status(&out.stderr);
-    let msg = first_lines(&format!("{}\n{}", out.stderr, out.stdout));
+    command_failure(shown, &out.stderr, &out.stdout, None)
+}
+
+fn command_failure(shown: String, stderr: &str, body: &str, response: Option<u16>) -> Error {
+    let status = response.or_else(|| http_status(stderr));
+    let msg = first_lines(&format!("{stderr}\n{body}"));
+    // A message can quote another response, including a rate limit or auth error.
+    // GitHub also uses 403 for quota failures, distinguished by their text.
+    let check_text = matches!(response, None | Some(403));
     // HTTP 429 is a rate limit whatever its message says (r5 on #241, round 2, finding 9).
-    if is_rate_limit_text(&msg) || status == Some(429) {
+    if status == Some(429) || (check_text && is_rate_limit_text(&msg)) {
         return Error::RateLimited(msg);
     }
-    if is_auth_text(&msg) {
+    if response == Some(401) || (check_text && is_auth_text(&msg)) {
         return Error::Auth(format!(
             "`gh {shown}`: {msg}; run `gh auth login` or set GH_TOKEN"
         ));
@@ -1538,6 +1545,25 @@ pub fn flatten(pages: Vec<Value>) -> Vec<Value> {
 pub async fn get<G: Gh>(gh: &G, path: &str) -> Result<Value> {
     let t = text(gh, s(&["api", path])).await?;
     serde_json::from_str(&t).map_err(|e| Error::Response {
+        what: path.into(),
+        msg: e.to_string(),
+    })
+}
+
+/// Read a gate input with its response status. The CLI can print the server's
+/// multiline message verbatim on stderr, including conflicting HTTP codes.
+pub(crate) async fn get_with_status<G: Gh>(gh: &G, path: &str) -> Result<Value> {
+    let out = gh.exec(s(&["api", "--include", "--", path]), None).await?;
+    let (headers, body) = split_included(&out.stdout);
+    if !out.ok {
+        return Err(command_failure(
+            format!("api {path}"),
+            &out.stderr,
+            body,
+            headers.and_then(conditional::status_of),
+        ));
+    }
+    serde_json::from_str(body).map_err(|e| Error::Response {
         what: path.into(),
         msg: e.to_string(),
     })

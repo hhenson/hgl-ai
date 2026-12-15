@@ -83,14 +83,16 @@ fn front_github(
     )
 }
 
+const FRONT_PULL: &str = "api --include -- repos/hhenson/alpha/pulls/7";
+
 fn merged_front_github(head: &str, main: &str, open: &str, comments: &str) -> FakeGh {
-    let mut gh = FakeGh::default()
+    let gh = FakeGh::default()
         .on("merge-async --input", MERGED_ASYNC)
-        .on("-X POST", "{}");
-    // The gate and approval checks read the open PR before the merge read-back.
-    for _ in 0..7 {
-        gh = gh.once("api repos/hhenson/alpha/pulls/7", open);
-    }
+        .on("-X POST", "{}")
+        // Two entry reads precede the merge read-back. Label checks read separately.
+        .once(FRONT_PULL, open)
+        .once(FRONT_PULL, open)
+        .on("api repos/hhenson/alpha/pulls/7", open);
     front_github(
         gh,
         head,
@@ -817,15 +819,10 @@ async fn front_polls_queued_merges_and_retires_the_intent() {
             .on(poll, reply)
             .on("-X POST", "{}");
         let readback = if expected == GateKind::Merged {
-            // Two entry reads and two label-guard reads precede the PUT.
             gh = gh
-                .once("api repos/hhenson/alpha/pulls/7", &open)
-                .once("api repos/hhenson/alpha/pulls/7", &open)
-                .once("api repos/hhenson/alpha/pulls/7", &open)
-                .once("api repos/hhenson/alpha/pulls/7", &open)
-                .once("api repos/hhenson/alpha/pulls/7", &open)
-                .once("api repos/hhenson/alpha/pulls/7", &open)
-                .once("api repos/hhenson/alpha/pulls/7", &open);
+                .once(FRONT_PULL, &open)
+                .once(FRONT_PULL, &open)
+                .on("api repos/hhenson/alpha/pulls/7", &open);
             &merged
         } else {
             &open
