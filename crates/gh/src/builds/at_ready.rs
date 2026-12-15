@@ -501,11 +501,13 @@ async fn resume<P: Ports>(
 fn coordinator_run(d: &Dispatch, attempt: &Attempt, run: &hgl_ai_proto::build::Summary) -> bool {
     // Ready can publish an interrupted coordinator ahead intent. An
     // explicit --ahead has an ordinary requester without either tag.
-    (!attempt.ahead
-        || run
-            .requester
-            .as_deref()
-            .is_some_and(|r| r.ends_with(", ahead") || r.ends_with(", at Ready")))
+    matches!(run.status, BuildStatus::Queued | BuildStatus::Running)
+        && !store::cancelling(run)
+        && (!attempt.ahead
+            || run
+                .requester
+                .as_deref()
+                .is_some_and(|r| r.ends_with(", ahead") || r.ends_with(", at Ready")))
         && run.builder_job
         && !run.worktree
         && run.id == attempt.id
@@ -513,6 +515,33 @@ fn coordinator_run(d: &Dispatch, attempt: &Attempt, run: &hgl_ai_proto::build::S
         && run.issue == Some(attempt.pr)
         && run.head.as_ref() == Some(&d.asked.head)
         && run.base.as_ref() == Some(&d.asked.main)
+}
+
+/// Ready can reach a restored pair before the end-of-look sweep. Invalidate
+/// any delayed stop before permitting adoption, preserving claim metadata.
+pub(super) async fn release_retirement(
+    bus: &Bus,
+    pair: &str,
+    d: &mut Dispatch,
+    revision: u64,
+    lock: Option<&super::LandLock>,
+) -> Result<u64> {
+    let Some(attempt) = d.owned() else {
+        return Ok(revision);
+    };
+    let key = hgl_ai_proto::build::run_key(&attempt.id);
+    let Some(raw) = bus.build_get(&key).await? else {
+        return Ok(revision);
+    };
+    let run = serde_json::from_slice::<hgl_ai_proto::build::Summary>(&raw.value)
+        .map_err(|_| invalid("unreadable retiring gate run"))?;
+    if !coordinator_run(d, &attempt, &run) {
+        return Ok(revision);
+    }
+    bus.build_update_revision(&key, &raw.value, raw.revision)
+        .await?;
+    d.retiring = false;
+    save_dispatch(bus, pair, d, revision, lock).await
 }
 
 /// Discover unsettled attempts even after a retry has replaced a dispatch.
@@ -541,8 +570,6 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
         };
         for attempt in d.previous.iter().cloned().chain(d.owned()) {
             if let Ok(Some((run, revision))) = store::run_revision(at.bus, &attempt.id).await
-                && matches!(run.status, BuildStatus::Queued | BuildStatus::Running)
-                && !store::cancelling(&run)
                 && coordinator_run(&d, &attempt, &run)
             {
                 owed.entry(key(repo, attempt.pr)).or_default().push((
@@ -578,7 +605,7 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
             let Some(e) = at.bus.state_get(&dispatch_key).await? else {
                 continue;
             };
-            let Ok(d) = serde_json::from_str::<Dispatch>(&e.value) else {
+            let Ok(mut d) = serde_json::from_str::<Dispatch>(&e.value) else {
                 continue;
             };
             let active = d.owned().as_ref() == Some(&attempt);
@@ -596,22 +623,8 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                     return Ok(());
                 }
                 if restored {
-                    // Invalidate any delayed stop before permitting adoption.
-                    // Preserve the complete run, including its claim metadata.
-                    let key = hgl_ai_proto::build::run_key(id);
-                    if active
-                        && d.retiring
-                        && let Some(raw) = at.bus.build_get(&key).await?
-                        && raw.revision == revision
-                    {
-                        at.bus
-                            .build_update_revision(&key, &raw.value, revision)
-                            .await?;
-                        let released = Dispatch {
-                            retiring: false,
-                            ..d.clone()
-                        };
-                        save_dispatch(at.bus, &dispatch_key, &released, e.revision, None).await?;
+                    if active && d.retiring {
+                        release_retirement(at.bus, &dispatch_key, &mut d, e.revision, None).await?;
                     }
                     return Ok(());
                 }

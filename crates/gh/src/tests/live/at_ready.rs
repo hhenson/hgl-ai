@@ -1620,14 +1620,26 @@ async fn ready_publication_of_an_unsent_ahead_intent_is_still_coordinator_owned(
 
 #[tokio::test]
 async fn restored_head_releases_retirement_and_fences_a_delayed_stop() {
+    restore_during_stop(false).await;
+}
+
+#[tokio::test]
+async fn fresh_ready_at_a_restored_head_reuses_the_running_build() {
+    restore_during_stop(true).await;
+}
+
+async fn restore_during_stop(fresh_ready: bool) {
     let Some(t) = Rig::start().await else { return };
     let b = &t.r.b;
     let run = running_ready(&t).await;
-    let moved = t.forge(MERGE, &t.r.m1);
+    let key = b.state_keys("gate.build.").await.unwrap().remove(0);
+    let h2 = commit_on(&t.r.seed, "feature", &t.r.m1, "g.txt", "two\n");
+    t.ready(&h2, "[codex] Ready two").await;
+    let moved = t.forge(&h2, &t.r.m1);
     let pause = b.pause_write_fixture(&hgl_ai_proto::build::run_key(&run.id), 0);
     let restore = async {
         pause.wait().await;
-        let key = b.state_keys("gate.build.").await.unwrap().remove(0);
+        assert!(t.ledger().await.contains(&h2));
         let raw = b.state_get(&key).await.unwrap().unwrap().value;
         // The old gate writer requires this field and must fail closed.
         #[derive(serde::Deserialize)]
@@ -1636,13 +1648,26 @@ async fn restored_head_releases_retirement_and_fences_a_delayed_stop() {
             _sent: bool,
         }
         assert!(serde_json::from_str::<Legacy>(&raw).is_err());
+        if fresh_ready {
+            t.ready(&t.r.head, "[codex] Ready restored head").await;
+        }
         t.look(&t.forge(&t.r.head, &t.r.m1)).await;
+        if fresh_ready {
+            assert!(t.ledger().await.contains(&t.r.head));
+        }
+        let jobs = t.jobs().await;
+        let ids: Vec<_> = jobs
+            .iter()
+            .filter(|(j, _)| j.head == t.r.head)
+            .map(|(j, _)| &j.id)
+            .collect();
+        assert_eq!(ids, [&run.id]);
         let landing = t.landing(&t.r.head, &t.r.m1).await;
         assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&run.id)));
         pause.wait().await;
     };
     tokio::join!(t.look(&moved), restore);
-    assert_eq!(t.jobs().await.len(), 1);
+    assert_eq!(t.jobs().await.len(), 2);
     assert_eq!(
         hgl_ai_build::store::run_get(b, &run.id).await.unwrap(),
         Some(run)

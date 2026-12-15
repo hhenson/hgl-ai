@@ -1251,7 +1251,7 @@ async fn resolve(
     let inspect = matches!(requests, Requests::InspectAhead | Requests::RefillStatus(_));
     let refill = inspect || matches!(requests, Requests::Ahead(b, _) if b.spare_only);
     let entry = bus.state_get(pair).await?;
-    let revision = entry.as_ref().map_or(0, |e| e.revision);
+    let mut revision = entry.as_ref().map_or(0, |e| e.revision);
     let legacy;
     let source = if entry.is_none() {
         legacy = bus.state_get(&w.train_slot()).await?;
@@ -1261,10 +1261,20 @@ async fn resolve(
     };
     let mut dispatch = None;
     if let Some(e) = source {
-        let d: Dispatch = serde_json::from_str(&e.value)
+        let mut d: Dispatch = serde_json::from_str(&e.value)
             .map_err(|_| Error::Invalid("unreadable gate build request".into()))?;
         let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
         if w.matches(&d.asked) && (d.exhausted || e.created > cutoff) {
+            // Ready has confirmed this PR's head. Reconcile its interrupted
+            // stop before treating the ID as lost. A different PR sharing
+            // the same pair cannot establish that the original head returned.
+            if d.retiring
+                && d.pr == Some(w.pr)
+                && d.repo.as_deref() == Some(w.repo)
+                && builds.is_some_and(|b| b.at_ready && b.ahead.is_none())
+            {
+                revision = at_ready::release_retirement(bus, pair, &mut d, revision, lock).await?;
+            }
             dispatch = Some(d);
         }
     }
