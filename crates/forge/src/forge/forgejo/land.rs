@@ -822,8 +822,16 @@ impl ForgejoForge<'_> {
                 "landing target or acknowledgement changed",
             )));
         }
-        let finished = self
-            .finish_moved(target, &staged, &r, guard, Some(&pr))
+        if recovery.is_none()
+            && let Some(journal) = self.landing_journal
+        {
+            guard.confirm_lock("taking over the direct landing").await?;
+            journal
+                .adopt(target, &parents[0], &staged)
+                .await
+                .map_err(unfinished)?;
+        }
+        let finished = Box::pin(self.finish_moved(target, &staged, &r, guard, Some(&pr)))
             .await
             .map_err(unfinished)?;
         match finished {

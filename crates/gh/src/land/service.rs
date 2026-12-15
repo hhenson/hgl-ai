@@ -360,7 +360,7 @@ impl Attempt<'_> {
             Err(e) => return Err(e),
         };
         let mut lease = Some(lock);
-        let result = match self.locked(r, ask.filter(|_| open), &mut lease).await {
+        let result = match Box::pin(self.locked(r, ask.filter(|_| open), &mut lease)).await {
             Err(Error::LandingHeadMoved(reason)) => {
                 r.repair_move = !matches!(
                     progress::read(bus, &r.repo, r.pr).await,
@@ -387,13 +387,14 @@ impl Attempt<'_> {
             return Ok(());
         }
         let key = r.key();
-        if let Some(p) = progress::read(bus, &r.repo, r.pr).await?
-            && p.service_ask.as_ref() == Some(&key)
-            && p.pending_dispatch()
-        {
+        let p = progress::read(bus, &r.repo, r.pr)
+            .await?
+            .filter(|p| p.head == r.head && p.service_ask.as_ref() == Some(&key))
+            .ok_or_else(|| crate::invalid("missing head move dispatch owner"))?;
+        if p.pending_dispatch() {
             let staged = p
                 .staged
-                .filter(|s| r.main.as_ref() == Some(&s.base))
+                .filter(|s| r.main.as_deref() == Some(s.ask_main()))
                 .ok_or_else(|| crate::invalid("missing head move dispatch identity"))?;
             let target = forge::LandingTarget::new(self.s, &r.repo, r.pr, &r.head)?;
             Journal {
@@ -408,6 +409,8 @@ impl Attempt<'_> {
                 &forge::LandingCheckpoint::HeadMoved(r.reason.clone()),
             )
             .await?;
+        } else if p.verified_closure().is_none() || !p.head_moved.is_some_and(|m| m.ask == key) {
+            return Err(crate::invalid("missing head move checkpoint"));
         }
         r.repair_move = false;
         r.save(bus).await
@@ -455,7 +458,7 @@ impl Attempt<'_> {
                 }
                 let staged = p
                     .staged
-                    .filter(|stage| r.main.as_ref() == Some(&stage.base))
+                    .filter(|stage| r.main.as_deref() == Some(stage.ask_main()))
                     .ok_or_else(|| crate::invalid("missing or inconsistent dispatch identity"))?;
                 hgl_ai_proto::check_head(&staged.merge)?;
                 hgl_ai_proto::check_head(&staged.base)?;
@@ -498,6 +501,19 @@ impl Attempt<'_> {
                     if let Some(recovery) = &journal.recovery {
                         if let Some(closed) = recovery.closed.get() {
                             return self.finish_closed(r, lock, closed).await;
+                        }
+                        // A direct push was already verified on primary at
+                        // handoff. Two later stale reads cannot undo it.
+                        if recovery.staged.adopted_on.is_some() {
+                            return r
+                                .finish(
+                                    s,
+                                    bus,
+                                    now(),
+                                    State::Partial,
+                                    "awaiting confirmation of the direct push",
+                                )
+                                .await;
                         }
                         // Both mains exclude this commit. Retire only this
                         // dispatch, before asking for a verdict on a new base.
@@ -726,18 +742,30 @@ pub(crate) async fn dispatch_active(
     head: &str,
     owner: &str,
 ) -> Result<bool> {
+    Ok(dispatch_owner(bus, repo, pr, head, owner)
+        .await?
+        .is_some_and(|r| r.active || r.repair_move))
+}
+
+async fn dispatch_owner(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    owner: &str,
+) -> Result<Option<Record>> {
     if !owner.starts_with(hgl_ai_proto::LANDER_ASK_PREFIX) {
         return Err(crate::invalid("invalid dispatch owner key"));
     }
     let Some(entry) = bus.state_get(owner).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let prior: Record =
         serde_json::from_str(&entry.value).map_err(|_| crate::invalid("invalid dispatch owner"))?;
     if prior.key() != owner || prior.repo != repo || prior.pr != pr || prior.head != head {
         return Err(crate::invalid("landing intent owner mismatch"));
     }
-    Ok(prior.active)
+    Ok(Some(prior))
 }
 
 fn deferral(report: &check::Report) -> Option<(State, String)> {
@@ -776,6 +804,44 @@ impl forge::LandingJournal for Journal<'_> {
         self.recovery
             .as_ref()
             .map(|r| (r.staged.base.as_str(), r.staged.merge.as_str()))
+    }
+
+    fn adopt<'a>(
+        &'a self,
+        target: &'a forge::LandingTarget,
+        base: &'a str,
+        merge: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let (repo, pr) = (&target.repo, target.number);
+            let main = dispatch_owner(self.bus, repo, pr, &target.head, self.ask)
+                .await?
+                .filter(|r| r.active && !r.done())
+                .and_then(|r| r.main)
+                .ok_or_else(|| crate::invalid("missing active ask for direct landing"))?;
+            hgl_ai_proto::check_head(&main)?;
+            let p = progress::read(self.bus, repo, pr)
+                .await?
+                .filter(|p| {
+                    p.head == target.head
+                        && p.by == Lander::Controller
+                        && !p.pre_dispatch
+                        && !p.sent
+                        && p.merge().is_none()
+                        && p.service_ask.is_none()
+                        && p.staged.is_none()
+                        && p.closed_stage.is_none()
+                        && p.head_moved.is_none()
+                })
+                .ok_or_else(|| crate::invalid("missing direct landing intent"))?;
+            let stage = progress::Staged {
+                base: base.into(),
+                merge: merge.into(),
+                adopted_on: Some(main),
+            };
+            let change = intent::dispatch(&p, Some((self.ask.into(), stage)));
+            intent::change(self.bus, self.lock, repo, pr, &change).await
+        })
     }
 
     fn record<'a>(
@@ -817,16 +883,10 @@ impl forge::LandingJournal for Journal<'_> {
                     p.head == target.head
                         && p.by == Lander::Controller
                         && !p.pre_dispatch
-                        && match (&p.service_ask, &p.staged) {
-                            (Some(owner), Some(s)) => owner == self.ask && s.merge == merge,
-                            // A prior direct Land can leave an unbound intent.
-                            // Its provider just verified the stage and both mains.
-                            (None, None) => self.recovery.is_none(),
-                            _ => false,
-                        }
+                        && p.service_ask.as_deref() == Some(self.ask)
+                        && p.staged.as_ref().is_some_and(|s| s.merge == merge)
                 })
                 .ok_or_else(|| crate::invalid("missing matching landing intent"))?;
-            p.service_ask.get_or_insert_with(|| self.ask.into());
             let closure = match outcome {
                 forge::LandingCheckpoint::Marked(_) => None,
                 forge::LandingCheckpoint::HeadMoved(reason) => {

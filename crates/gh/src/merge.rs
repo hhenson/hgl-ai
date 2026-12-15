@@ -187,6 +187,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                     crate::progress::Staged {
                         base: self.main.into(),
                         merge: merge.into(),
+                        adopted_on: None,
                     },
                 ))
             } else {

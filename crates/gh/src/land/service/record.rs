@@ -55,8 +55,12 @@ impl Record {
     /// Waiting for another verdict no longer owns the repository.
     pub fn staging_only(&mut self) {
         self.active = false;
-        self.state = State::Waiting;
-        self.partial_since = None;
+        // Releasing a dispatch ends a partial push, not a prior refusal.
+        // Keep that verdict until a new check replaces it.
+        if self.state == State::Partial {
+            self.state = State::Waiting;
+            self.partial_since = None;
+        }
     }
 
     pub fn new(ask: &LandAsk, now: DateTime<Utc>) -> Self {

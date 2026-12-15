@@ -575,6 +575,15 @@ pub trait LandingJournal: Sync {
     /// Original base and merge, only for the ask that dispatched this push.
     fn recovery_stage(&self) -> Option<(&str, &str)>;
 
+    /// Bind a prior direct push to the service ask after verifying its
+    /// parents and primary history, before any mirror repair or forge mark.
+    fn adopt<'a>(
+        &'a self,
+        target: &'a LandingTarget,
+        base: &'a str,
+        merge: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
     fn record<'a>(
         &'a self,
         target: &'a LandingTarget,

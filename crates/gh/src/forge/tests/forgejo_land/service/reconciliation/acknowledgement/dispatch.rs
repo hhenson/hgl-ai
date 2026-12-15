@@ -1,8 +1,7 @@
 //! Cross the service/direct Land boundary while the shared intent is unresolved.
 use super::*;
 
-#[tokio::test]
-async fn service_can_finish_a_direct_landing_that_stopped_before_acknowledgement() {
+async fn direct_before_ack() -> (Rig, String) {
     let r = Rig::new().await;
     r.receipt(&r.head).await;
     r.fx.fake.on(
@@ -19,10 +18,145 @@ async fn service_can_finish_a_direct_landing_that_stopped_before_acknowledgement
     let main = r.fx.repos.main();
     r.verdict(&main, "pass").await;
     r.ask().await;
+    (r, main)
+}
+
+#[tokio::test]
+async fn service_can_finish_a_direct_landing_that_stopped_before_acknowledgement() {
+    let (r, main) = Box::pin(direct_before_ack()).await;
     r.round().await;
     r.round().await;
     r.assert_once().await;
     assert_after_steps(&r, &main, true).await;
+}
+
+#[tokio::test]
+async fn direct_handoff_preserves_the_old_merge_across_a_lost_head_move_write() {
+    let (mut r, main) = Box::pin(direct_before_ack()).await;
+    let old = r.head.clone();
+    let (arrived, held) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    r.fx.fake
+        .on(Method::Post, "pulls/7/merge", 2, Hook::Hold(arrived, wait));
+    let mut pass = Box::pin(r.round());
+    tokio::select! {
+        _ = &mut pass => panic!("missed handoff to the service"),
+        result = held => result.unwrap(),
+    }
+    let bound = intent(&r).await;
+    let stage = bound.staged.as_ref().unwrap();
+    assert_eq!(stage.base, r.fx.repos.base);
+    assert_eq!(stage.merge, main);
+    assert_eq!(stage.adopted_on.as_ref(), Some(&main));
+    assert_eq!(bound.head, old);
+    assert!(bound.pending_dispatch());
+    let replacement = r.fx.repos.push_to_pull(7);
+    r.b.state_put("test.fault.intent", "1").await.unwrap();
+    resume.send(()).unwrap();
+    pass.await;
+    assert_eq!(r.fx.fake.merged(7).as_ref(), Some(&main));
+    let record = &r.records().await[0];
+    assert_eq!(record["state"], "head_moved");
+    assert_eq!(record["repair_move"], true);
+    assert_eq!(r.notices().await.len(), 1);
+    r.head = replacement;
+    // Another service and a direct retry arrive while writes still fail.
+    r.round().await;
+    assert_eq!(r.records().await[0]["repair_move"], true);
+    assert_eq!(
+        direct_land(&r).await.outcome.kind(),
+        crate::gate::Kind::Blocked
+    );
+    assert_eq!(intent(&r).await, bound);
+    assert_after_steps(&r, &main, false).await;
+    r.b.state_del("test.fault.intent").await.unwrap();
+    r.round().await;
+    r.round().await;
+    assert!(r.records().await[0].get("repair_move").is_none());
+    for _ in 0..2 {
+        assert_eq!(
+            direct_land(&r).await.outcome.kind(),
+            crate::gate::Kind::Blocked
+        );
+        assert_after_steps(&r, &main, false).await;
+    }
+    let p = intent(&r).await;
+    assert_eq!(p.head, old);
+    assert_eq!(p.verified_closure().unwrap().merge, main);
+    assert_eq!(r.notices().await.len(), 1);
+    assert_eq!(posts(&r), 2);
+}
+
+#[tokio::test]
+async fn direct_handoff_requires_a_durable_binding_before_the_mark() {
+    let (r, main) = Box::pin(direct_before_ack()).await;
+    let prior = intent(&r).await;
+    r.b.state_put("test.fault.intent", "1").await.unwrap();
+    r.round().await;
+    assert_eq!(intent(&r).await, prior);
+    assert_eq!(posts(&r), 1);
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert_after_steps(&r, &main, false).await;
+    r.b.state_del("test.fault.intent").await.unwrap();
+    r.round().await;
+    r.assert_once().await;
+    assert_eq!(posts(&r), 2);
+}
+
+#[tokio::test]
+async fn interrupted_direct_handoff_cannot_be_reclassified_as_staging_only() {
+    let (r, main) = Box::pin(direct_before_ack()).await;
+    r.fx.fake.on(
+        Method::Post,
+        "pulls/7/merge",
+        2,
+        Hook::Fail(Reply::new(500, "{}")),
+    );
+    r.round().await;
+    let bound = intent(&r).await;
+    let repos = &r.fx.repos;
+    for host in [&repos.forge, &repos.mirror] {
+        git(host, &["update-ref", "refs/heads/main", &repos.base, &main]);
+    }
+    r.round().await;
+    assert_eq!(r.records().await[0]["state"], "partial");
+    assert_eq!(intent(&r).await, bound);
+    assert_eq!(posts(&r), 2);
+    assert!(logged(&r.b, 7).await.is_empty());
+    for host in [&repos.forge, &repos.mirror] {
+        git(host, &["update-ref", "refs/heads/main", &main, &repos.base]);
+    }
+    r.withdraw().await;
+    r.round().await;
+    r.assert_once().await;
+    assert_eq!(posts(&r), 3);
+}
+
+#[tokio::test]
+async fn staging_only_keeps_a_refusal_across_the_thirty_minute_boundary() {
+    let r = Box::pin(staged_only()).await;
+    let key = intent(&r).await.service_ask.unwrap();
+    // The previous refusal survives the in-progress dispatch checkpoint.
+    let mut prior = r.records().await.remove(0);
+    assert_eq!(prior["active"], true);
+    prior["state"] = json!("refused");
+    prior["refused_since"] = json!("1970-01-01T00:00:00Z");
+    r.b.state_put(&key, &prior.to_string()).await.unwrap();
+    r.fx.fake.set(|repo| repo.set_labels(7, &["freeze"]));
+    for second in [1800, 1801] {
+        r.at(second).await;
+        let current = &r.records().await[0];
+        assert_eq!(current["active"], false);
+        assert_eq!(current["state"], "refused");
+        assert_eq!(current["refused_since"], prior["refused_since"]);
+        assert_eq!(
+            current["last_check"],
+            json!(DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(second))
+        );
+    }
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert_eq!(r.fx.repos.mirror_main(), r.fx.repos.base);
+    assert_eq!(posts(&r), 0);
 }
 
 #[tokio::test]

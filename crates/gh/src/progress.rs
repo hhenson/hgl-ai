@@ -46,6 +46,16 @@ pub(crate) struct HeadMoved {
 pub(crate) struct Staged {
     pub base: String,
     pub merge: String,
+    /// A service taking over a direct push can first see main at or past
+    /// the merge. Keep that ask's checkpoint distinct from the first parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_on: Option<String>,
+}
+
+impl Staged {
+    pub fn ask_main(&self) -> &str {
+        self.adopted_on.as_deref().unwrap_or(&self.base)
+    }
 }
 
 /// Both mains contain this merge but the PR closed or changed head or base without
