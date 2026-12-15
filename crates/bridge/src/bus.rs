@@ -27,26 +27,11 @@ pub enum BuildDelivery {
     Rejected(String),
 }
 
-pub trait BusApi: Registry + Send + Sync + 'static {
-    /// This bridge's connection for operations that need JetStream directly.
-    /// In-memory test buses have no hub.
-    fn jetstream_hub(&self) -> Option<&hgl_ai_bus::Bus> {
-        None
-    }
-
+pub trait InboxBus: Send + Sync {
     type Inbox: InboxApi<Delivery = Self::Delivery>;
     type Delivery: DeliveryApi;
-    type Lease: LeaseApi;
-
-    #[cfg(feature = "test-util")]
-    fn seat_lease_stop(&self, _seat: &Seat, _finished: bool) {}
-
     #[cfg(feature = "test-util")]
     fn delivery_queued(&self, _seq: u64) {}
-
-    #[cfg(feature = "test-util")]
-    fn soft_limit_applied(&self, _warning: &str) {}
-
     fn inbox(&self, seat: &Seat) -> impl Future<Output = Result<Self::Inbox>> + Send;
     fn routing_last(
         &self,
@@ -55,11 +40,6 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     fn screen_delivery(
         &self,
         log: &hgl_ai_proto::screen::ScreenLog,
-    ) -> impl Future<Output = Result<()>> + Send;
-    fn screen_turn(
-        &self,
-        trigger: hgl_ai_proto::Kind,
-        seq: u64,
     ) -> impl Future<Output = Result<()>> + Send;
     /// Write the inbox watchdog's record for `seat`.
     fn inbox_held(
@@ -152,8 +132,48 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     ) -> impl Future<Output = Result<BuildDelivery>> + Send {
         async { Ok(BuildDelivery::Other) }
     }
-    fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
     fn send_with_id(&self, note: &Note, id: &str) -> impl Future<Output = Result<()>> + Send;
+}
+
+pub trait LeaseBus: Send + Sync {
+    type Lease: LeaseApi;
+    #[cfg(feature = "test-util")]
+    fn seat_lease_stop(&self, _seat: &Seat, _finished: bool) {}
+    /// How long a lease lives without a refresh (`HGL_LOCKS`' `max_age`).
+    fn lease_max_age(&self) -> impl Future<Output = Result<Duration>> + Send;
+    /// Take the lease `name` in `HGL_LOCKS` (create-if-absent; `BusError::Held` when held).
+    fn lock_acquire(
+        &self,
+        name: &str,
+        holder: &str,
+    ) -> impl Future<Output = Result<Self::Lease>> + Send;
+    /// Take over the lease `name` from `stale`, a holder known to be dead.
+    fn lock_take_over(
+        &self,
+        name: &str,
+        holder: &str,
+        stale: &str,
+    ) -> impl Future<Output = Result<Self::Lease>> + Send;
+}
+
+pub trait CheckoutBus: Registry {
+    /// Before republishing a local tree, skip malformed data but propagate read failures.
+    fn tree_record(&self, key: &str) -> impl Future<Output = Result<Option<TreeRecord>>> + Send;
+}
+
+pub trait StateRead: Send + Sync {
+    fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
+}
+
+pub trait PromptBus: StateRead {
+    fn precheck_rules_get(&self) -> impl Future<Output = Result<Option<(String, u64)>>> + Send;
+    /// The live host records (`HGL_HOSTS`).
+    fn hosts(&self) -> impl Future<Output = Result<Vec<HostRecord>>> + Send;
+}
+
+pub trait EventBus: Send + Sync {
+    #[cfg(feature = "test-util")]
+    fn soft_limit_applied(&self, _warning: &str) {}
     /// Publish one hub event on its kind's subject (hub.md 2, 6); the id is the message
     /// id, so a retried publish is dropped.
     fn publish_event(&self, event: &hgl_ai_proto::Event)
@@ -168,6 +188,15 @@ pub trait BusApi: Registry + Send + Sync + 'static {
             }
         }
     }
+}
+
+pub trait NoteBus: StateRead + EventBus {
+    /// This bridge's connection for operations that need JetStream directly.
+    /// In-memory test buses have no hub.
+    fn jetstream_hub(&self) -> Option<&hgl_ai_bus::Bus> {
+        None
+    }
+    fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
     /// Send and report the stream sequence (the turn send endpoint, hgl-ai#475).
     fn send_receipt(
         &self,
@@ -181,9 +210,59 @@ pub trait BusApi: Registry + Send + Sync + 'static {
             })
         }
     }
-    fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
-    /// Write one `HGL_STATE` key (the controller's failed-event cursor).
-    fn state_put(&self, key: &str, value: &str) -> impl Future<Output = Result<()>> + Send;
+}
+
+pub trait CompletionBus: StateRead + Registry {
+    fn screen_turn(
+        &self,
+        trigger: hgl_ai_proto::Kind,
+        seq: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn provider_turn(
+        &self,
+        event: &ProviderTurnUsage,
+        turn_id: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// Publish one completed turn's record to `HGL_TURNS` (hgl-ai#728).
+    fn turn_put(
+        &self,
+        rec: &hgl_ai_proto::turns::TurnRecord,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+pub trait TaskBus: Send + Sync {
+    fn repair_tree_assignment(
+        &self,
+        rec: &TreeRecord,
+        seq: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn assign_done_get(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+    ) -> impl Future<Output = Result<Option<u64>>> + Send;
+    fn assign_done_put(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        seq: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// The stream sequence of the note that ended `task` for `seat` (`HGL_ENDED`), if any.
+    fn ended_get(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+    ) -> impl Future<Output = Result<Option<u64>>> + Send;
+    /// Record that `task` ended for `seat` at `seq`; a later end already recorded stands.
+    fn ended_put(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        seq: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+pub trait HistoryBus: StateRead {
     /// Events of `filter` published since `since`, oldest first, with their stream
     /// sequence and publish time; used to put failed runs in the controller's batch.
     fn history_events(
@@ -202,7 +281,11 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     ) -> impl Future<
         Output = Result<Option<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>>,
     > + Send;
-    fn precheck_rules_get(&self) -> impl Future<Output = Result<Option<(String, u64)>>> + Send;
+    /// Write one `HGL_STATE` key (the controller's failed-event cursor).
+    fn state_put(&self, key: &str, value: &str) -> impl Future<Output = Result<()>> + Send;
+}
+
+pub trait HostBus: Send + Sync {
     fn host_put(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
     fn main_event(
         &self,
@@ -236,70 +319,29 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     fn host_del_if_unchanged(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
     /// The live host whose bridge serves `seat` (PROTO-6).
     fn bridge_host(&self, seat: &Seat) -> impl Future<Output = Result<Option<String>>> + Send;
-    /// The live host records (`HGL_HOSTS`).
-    fn hosts(&self) -> impl Future<Output = Result<Vec<HostRecord>>> + Send;
     fn usage_put(&self, rec: UsageRecord) -> impl Future<Output = Result<()>> + Send;
-    /// Publish one completed turn's record to `HGL_TURNS` (hgl-ai#728).
-    fn turn_put(
-        &self,
-        rec: &hgl_ai_proto::turns::TurnRecord,
-    ) -> impl Future<Output = Result<()>> + Send;
     fn quota_refusal(
         &self,
         event: &QuotaRefusal,
         turn_id: &str,
     ) -> impl Future<Output = Result<()>> + Send;
-    fn provider_turn(
-        &self,
-        event: &ProviderTurnUsage,
-        turn_id: &str,
-    ) -> impl Future<Output = Result<()>> + Send;
-    /// How long a lease lives without a refresh (`HGL_LOCKS`' `max_age`).
-    fn lease_max_age(&self) -> impl Future<Output = Result<Duration>> + Send;
-    /// Take the lease `name` in `HGL_LOCKS` (create-if-absent; `BusError::Held` when held).
-    fn lock_acquire(
-        &self,
-        name: &str,
-        holder: &str,
-    ) -> impl Future<Output = Result<Self::Lease>> + Send;
-    /// Take over the lease `name` from `stale`, a holder known to be dead.
-    fn lock_take_over(
-        &self,
-        name: &str,
-        holder: &str,
-        stale: &str,
-    ) -> impl Future<Output = Result<Self::Lease>> + Send;
-    /// Before republishing a local tree, skip malformed data but propagate read failures.
-    fn tree_record(&self, key: &str) -> impl Future<Output = Result<Option<TreeRecord>>> + Send;
-    fn repair_tree_assignment(
-        &self,
-        rec: &TreeRecord,
-        seq: u64,
-    ) -> impl Future<Output = Result<()>> + Send;
-    fn assign_done_get(
-        &self,
-        seat: &Seat,
-        task: &TaskKey,
-    ) -> impl Future<Output = Result<Option<u64>>> + Send;
-    fn assign_done_put(
-        &self,
-        seat: &Seat,
-        task: &TaskKey,
-        seq: u64,
-    ) -> impl Future<Output = Result<()>> + Send;
-    /// The stream sequence of the note that ended `task` for `seat` (`HGL_ENDED`), if any.
-    fn ended_get(
-        &self,
-        seat: &Seat,
-        task: &TaskKey,
-    ) -> impl Future<Output = Result<Option<u64>>> + Send;
-    /// Record that `task` ended for `seat` at `seq`; a later end already recorded stands.
-    fn ended_put(
-        &self,
-        seat: &Seat,
-        task: &TaskKey,
-        seq: u64,
-    ) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// The seat loop owns the whole connection. Turn phases take only their own capabilities.
+pub trait BusApi:
+    InboxBus
+    + LeaseBus
+    + CheckoutBus
+    + StateRead
+    + PromptBus
+    + EventBus
+    + NoteBus
+    + CompletionBus
+    + TaskBus
+    + HistoryBus
+    + HostBus
+    + 'static
+{
 }
 
 /// A held lease: refreshed at its revision (`BusError::LeaseLost` once it is not ours),
@@ -364,15 +406,9 @@ async fn remember_bridge_seen(bus: &hgl_ai_bus::Bus, host: &str, stamp: &str) {
     }
 }
 
-impl BusApi for hgl_ai_bus::Bus {
-    fn jetstream_hub(&self) -> Option<&hgl_ai_bus::Bus> {
-        Some(self)
-    }
-
+impl InboxBus for hgl_ai_bus::Bus {
     type Inbox = hgl_ai_bus::Inbox;
     type Delivery = hgl_ai_bus::Delivery;
-    type Lease = hgl_ai_bus::Lease;
-
     async fn inbox(&self, seat: &Seat) -> Result<Self::Inbox> {
         hgl_ai_bus::Bus::inbox(self, seat).await
     }
@@ -381,9 +417,6 @@ impl BusApi for hgl_ai_bus::Bus {
     }
     async fn screen_delivery(&self, log: &hgl_ai_proto::screen::ScreenLog) -> Result<()> {
         self.screen_delivery(log).await
-    }
-    async fn screen_turn(&self, trigger: hgl_ai_proto::Kind, seq: u64) -> Result<()> {
-        self.screen_turn(trigger, seq).await
     }
     async fn inbox_held(&self, seat: &Seat, rec: &hgl_ai_bus::InboxHeld) -> Result<()> {
         self.inbox_held_put(seat, rec).await
@@ -482,28 +515,104 @@ impl BusApi for hgl_ai_bus::Bus {
             ReceiptCheck::Invalid(why) => Ok(BuildDelivery::Rejected(why)),
         }
     }
-    async fn send(&self, note: &Note) -> Result<()> {
-        hgl_ai_bus::Bus::send(self, note).await.map(|_| ())
-    }
     async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
         hgl_ai_bus::Bus::send_with_id(self, note, id)
             .await
             .map(|_| ())
     }
-    async fn publish_event(&self, event: &hgl_ai_proto::Event) -> Result<()> {
-        self.publish_hub_event(event).await.map(drop)
+}
+
+impl LeaseBus for hgl_ai_bus::Bus {
+    type Lease = hgl_ai_bus::Lease;
+    async fn lease_max_age(&self) -> Result<Duration> {
+        hgl_ai_bus::Bus::locks_max_age(self).await
     }
-    async fn send_receipt(&self, note: &Note) -> Result<hgl_ai_bus::SendReceipt> {
-        hgl_ai_bus::Bus::send(self, note).await
+    async fn lock_acquire(&self, name: &str, holder: &str) -> Result<Self::Lease> {
+        hgl_ai_bus::Bus::lock_acquire(self, name, holder).await
     }
+    async fn lock_take_over(&self, name: &str, holder: &str, stale: &str) -> Result<Self::Lease> {
+        hgl_ai_bus::Bus::lock_take_over(self, name, holder, stale).await
+    }
+}
+
+impl CheckoutBus for hgl_ai_bus::Bus {
+    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
+        self.tree_for_republish(key).await
+    }
+}
+
+impl StateRead for hgl_ai_bus::Bus {
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
         Ok(hgl_ai_bus::Bus::state_get(self, key)
             .await?
             .map(|e| e.value))
     }
-    async fn state_put(&self, key: &str, value: &str) -> Result<()> {
-        hgl_ai_bus::Bus::state_put(self, key, value).await.map(drop)
+}
+
+impl PromptBus for hgl_ai_bus::Bus {
+    async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
+        hgl_ai_bus::Bus::precheck_rules_get(self).await
     }
+    async fn hosts(&self) -> Result<Vec<HostRecord>> {
+        hgl_ai_bus::Bus::hosts(self).await
+    }
+}
+
+impl EventBus for hgl_ai_bus::Bus {
+    async fn publish_event(&self, event: &hgl_ai_proto::Event) -> Result<()> {
+        self.publish_hub_event(event).await.map(drop)
+    }
+}
+
+impl NoteBus for hgl_ai_bus::Bus {
+    fn jetstream_hub(&self) -> Option<&hgl_ai_bus::Bus> {
+        Some(self)
+    }
+    async fn send(&self, note: &Note) -> Result<()> {
+        hgl_ai_bus::Bus::send(self, note).await.map(|_| ())
+    }
+    async fn send_receipt(&self, note: &Note) -> Result<hgl_ai_bus::SendReceipt> {
+        hgl_ai_bus::Bus::send(self, note).await
+    }
+}
+
+impl CompletionBus for hgl_ai_bus::Bus {
+    async fn screen_turn(&self, trigger: hgl_ai_proto::Kind, seq: u64) -> Result<()> {
+        self.screen_turn(trigger, seq).await
+    }
+    async fn provider_turn(&self, event: &ProviderTurnUsage, turn_id: &str) -> Result<()> {
+        self.usage_provider_turn(event, turn_id).await.map(drop)
+    }
+    async fn turn_put(&self, rec: &hgl_ai_proto::turns::TurnRecord) -> Result<()> {
+        hgl_ai_bus::Bus::turn_put(self, rec).await.map(drop)
+    }
+}
+
+impl TaskBus for hgl_ai_bus::Bus {
+    async fn repair_tree_assignment(&self, rec: &TreeRecord, seq: u64) -> Result<()> {
+        hgl_ai_bus::Bus::repair_tree_assignment(self, rec, seq).await
+    }
+    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+        hgl_ai_bus::Bus::assign_done_get(self, seat, task).await
+    }
+    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        hgl_ai_bus::Bus::assign_done_put(self, seat, task, seq)
+            .await
+            .map(drop)
+    }
+    async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+        Ok(hgl_ai_bus::Bus::ended_get(self, seat, task)
+            .await?
+            .map(|r| r.seq))
+    }
+    async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        hgl_ai_bus::Bus::ended_put(self, seat, task, seq)
+            .await
+            .map(drop)
+    }
+}
+
+impl HistoryBus for hgl_ai_bus::Bus {
     async fn history_events(
         &self,
         filter: &str,
@@ -541,9 +650,12 @@ impl BusApi for hgl_ai_bus::Bus {
             }
         }
     }
-    async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
-        hgl_ai_bus::Bus::precheck_rules_get(self).await
+    async fn state_put(&self, key: &str, value: &str) -> Result<()> {
+        hgl_ai_bus::Bus::state_put(self, key, value).await.map(drop)
     }
+}
+
+impl HostBus for hgl_ai_bus::Bus {
     async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         hgl_ai_bus::Bus::host_put(self, rec).await?;
         remember_bridge_seen(self, &rec.host, &rec.updated_at).await;
@@ -610,9 +722,6 @@ impl BusApi for hgl_ai_bus::Bus {
     async fn bridge_host(&self, seat: &Seat) -> Result<Option<String>> {
         hgl_ai_bus::Bus::bridge_host(self, seat).await
     }
-    async fn hosts(&self) -> Result<Vec<HostRecord>> {
-        hgl_ai_bus::Bus::hosts(self).await
-    }
     async fn usage_put(&self, mut rec: UsageRecord) -> Result<()> {
         match self.usage_account_label(&rec.account).await {
             Ok(label) => rec.label = label,
@@ -625,49 +734,12 @@ impl BusApi for hgl_ai_bus::Bus {
         }
         Ok(())
     }
-    async fn turn_put(&self, rec: &hgl_ai_proto::turns::TurnRecord) -> Result<()> {
-        hgl_ai_bus::Bus::turn_put(self, rec).await.map(drop)
-    }
     async fn quota_refusal(&self, event: &QuotaRefusal, turn_id: &str) -> Result<()> {
         self.usage_quota_refusal(event, turn_id).await.map(drop)
     }
-    async fn provider_turn(&self, event: &ProviderTurnUsage, turn_id: &str) -> Result<()> {
-        self.usage_provider_turn(event, turn_id).await.map(drop)
-    }
-    async fn lease_max_age(&self) -> Result<Duration> {
-        hgl_ai_bus::Bus::locks_max_age(self).await
-    }
-    async fn lock_acquire(&self, name: &str, holder: &str) -> Result<Self::Lease> {
-        hgl_ai_bus::Bus::lock_acquire(self, name, holder).await
-    }
-    async fn lock_take_over(&self, name: &str, holder: &str, stale: &str) -> Result<Self::Lease> {
-        hgl_ai_bus::Bus::lock_take_over(self, name, holder, stale).await
-    }
-    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
-        self.tree_for_republish(key).await
-    }
-    async fn repair_tree_assignment(&self, rec: &TreeRecord, seq: u64) -> Result<()> {
-        hgl_ai_bus::Bus::repair_tree_assignment(self, rec, seq).await
-    }
-    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
-        hgl_ai_bus::Bus::assign_done_get(self, seat, task).await
-    }
-    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
-        hgl_ai_bus::Bus::assign_done_put(self, seat, task, seq)
-            .await
-            .map(drop)
-    }
-    async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
-        Ok(hgl_ai_bus::Bus::ended_get(self, seat, task)
-            .await?
-            .map(|r| r.seq))
-    }
-    async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
-        hgl_ai_bus::Bus::ended_put(self, seat, task, seq)
-            .await
-            .map(drop)
-    }
 }
+
+impl BusApi for hgl_ai_bus::Bus {}
 
 impl LeaseApi for hgl_ai_bus::Lease {
     fn claim(&self) -> Claim {

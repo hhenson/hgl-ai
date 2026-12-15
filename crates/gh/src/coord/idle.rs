@@ -312,6 +312,11 @@ async fn check(
                 .map(|seat| seat.seat.clone()),
         );
     }
+    excluded.extend(
+        crate::routing::rotation::blocked_hosts_for(bus, settings, &hosts, now)
+            .await
+            .into_keys(),
+    );
     snapshot.observe(now, interval.saturating_mul(2), &hosts, &trees, &excluded);
     snapshot.observe_controller(now, previous_revision);
     // Persist idle start times and the controller batch before considering delivery.

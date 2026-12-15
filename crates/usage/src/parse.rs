@@ -99,7 +99,7 @@ pub fn claude_login(json: &str) -> Result<Login, String> {
 
 static CLAUDE_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^Current (?P<what>week|session)(?: \((?P<scope>[^)]*)\))?\s*:\s*(?P<pct>\d+(?:\.\d+)?)\s*% used(?:\s*·\s*resets\s+(?P<reset>.+?))?\s*$",
+        r"^Current (?P<what>week|session)(?: \((?P<scope>[^)]*)\))?\s*:\s*(?P<pct>\d+(?:\.\d+)?)\s*% used(?:\s*·\s*day\s+\d+\s+of\s+\d+)?(?:\s*·\s*resets\s+(?P<reset>.+?))?\s*$",
     )
     .unwrap()
 });
@@ -472,6 +472,20 @@ mod tests {
                 b("all", "week", 20.0, Some("20261204T060000Z")),
                 b("fable", "week", 2.0, Some("20261204T060000Z")),
             ]
+        );
+        assert!(p.unparsed.is_empty(), "{:?}", p.unparsed);
+    }
+
+    #[test]
+    fn claude_all_models_week_with_day_of_week_progress_parses() {
+        let p = claude_usage(
+            "Current week (all models): 49% used · day 3 of 7 · resets Dec 19, 8am (Asia/Dubai)\n",
+            at("2026-12-14T17:52:00Z"),
+        );
+        // Dec 19, 8am in Asia/Dubai (UTC+4) is 04:00 UTC.
+        assert_eq!(
+            p.buckets,
+            vec![b("all", "week", 49.0, Some("20261219T040000Z"))]
         );
         assert!(p.unparsed.is_empty(), "{:?}", p.unparsed);
     }

@@ -61,7 +61,7 @@ impl Publisher {
         Ok(Some(Arc::new(Self {
             notes: Bus::connect(cfg).await?,
             writer,
-            settings: Settings::from_config(cfg)?,
+            settings: Settings::for_task_reads(cfg)?,
             assigners: cfg.bridge.review_recipe_assigners.clone(),
         })))
     }
