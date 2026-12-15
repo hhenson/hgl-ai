@@ -298,9 +298,10 @@ repository per day.
 - The Queue tab shows the open ready-labelled issues without a forge assignee and
   live implementor seats without a running turn or current implementation tree.
   When the latest backlog reading still shows unassigned issues, the coordinator
-  alerts the controller at 30 minutes of observed seat idleness and posts an
-  owner status report at 60 minutes. Seats in `[github.implementor_pool] exclude`
-  raise no idle alert. Alerts wait during `hold` or `drain`.
+  sends the controller one note when the nonempty set of seats idle for at least
+  30 minutes changes and posts an owner status report per seat at 60 minutes.
+  Dispatch holds and `[github.implementor_pool] exclude` remove seats from idle
+  alerts. Alerts wait during the forge rate-limit hold or `drain`.
   The console viewer needs read access to `HGL_STATE/dispatch.idle`.
 - `caps` holds the coordinator observation time, cadence, note cursor, pending assignments
   and per-repository limits, counts, tasks without PRs and PR heads with reasons.
