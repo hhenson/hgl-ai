@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use futures::FutureExt as _;
 use hgl_ai_bridge::bus::NoteBus;
 use hgl_ai_bridge::note_send::{Draft, Handler, ImportedRecipe, ReviewRecipe, Sent, refusal};
+use hgl_ai_proto::build::PrRecipe;
 use hgl_ai_proto::{Kind, Note, NotePriority, ReadyAuthors, Seat};
 use hgl_ai_tree::{Git, TaskFile};
 
@@ -76,6 +77,8 @@ pub type AssignmentPublisher =
 pub struct NotePublishers {
     pub assign: AssignmentPublisher,
     pub route_review: fn(&hgl_ai_config::Github, &mut Note) -> Result<(), String>,
+    pub stage_review:
+        fn(Seat, PrRecipe) -> futures::future::BoxFuture<'static, Result<u64, String>>,
 }
 
 impl TurnContext {
@@ -525,6 +528,28 @@ impl<B: NoteBus> Handler for TurnHandler<'_, B> {
             importer.import(task, draft).await
         })
     }
+
+    fn import_pr_review(
+        &self,
+        request: PrRecipe,
+    ) -> futures::future::BoxFuture<'_, Result<u64, String>> {
+        Box::pin(async move {
+            let (cfg, publishers) = self.publishers.ok_or("no review staging helper")?;
+            let seat = &self.context.seat;
+            if self.context.task.is_some()
+                || seat != &self.context.controller
+                || cfg
+                    .seat(seat.as_str())
+                    .is_none_or(|s| s.role != hgl_ai_proto::Role::Controller)
+            {
+                return Err("PR review imports require a controller inbox turn".into());
+            }
+            if !cfg.github.landing_via_sudo {
+                return Err("the bridge has landing_via_sudo disabled".into());
+            }
+            (publishers.stage_review)(seat.clone(), request).await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -657,6 +682,60 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn only_the_controller_inbox_can_stage_a_pr_as_its_own_seat() {
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.controller = "lead".into();
+        cfg.github.landing_via_sudo = true;
+        cfg.seats.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "lead", "role": "controller", "runtime": "codex", "headless": true
+            }))
+            .unwrap(),
+        );
+        let bus = FakeBus::default();
+        let policy = NotePublishers {
+            assign: |_, _, _, _| unreachable!(),
+            route_review: |_, _| unreachable!(),
+            stage_review: |sender, request| {
+                Box::pin(async move {
+                    assert_eq!(sender, seat("lead"));
+                    assert_eq!(request.source_repo(), "source");
+                    Ok(73)
+                })
+            },
+        };
+        let request = PrRecipe {
+            repo: "demo".into(),
+            source_repo: Some("source".into()),
+            pr: 7,
+            head: "a".repeat(40),
+        };
+        let stage = async |context: &TurnContext, config: &hgl_ai_config::Config| {
+            TurnHandler {
+                context,
+                publishers: Some((config, policy)),
+                bus: &bus,
+                review: None,
+            }
+            .import_pr_review(request.clone())
+            .await
+        };
+        let mut ctx = task_ready_context(&cfg.github, &request.head);
+        ctx.seat = ctx.controller.clone();
+        assert!(stage(&ctx, &cfg).await.is_err());
+        ctx.task = None;
+        assert_eq!(stage(&ctx, &cfg).await.unwrap(), 73);
+        cfg.github.landing_via_sudo = false;
+        assert!(stage(&ctx, &cfg).await.is_err());
+        cfg.github.landing_via_sudo = true;
+        cfg.seats[0].role = hgl_ai_proto::Role::Implementor;
+        assert!(stage(&ctx, &cfg).await.is_err());
+        cfg.seats[0].role = hgl_ai_proto::Role::Controller;
+        ctx.seat = seat("w1");
+        assert!(stage(&ctx, &cfg).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn already_routed_ready_must_fit_the_controller_inbox() {
         let mut g = hgl_ai_config::Github::default();
         g.repos.push("demo".into());
@@ -697,6 +776,7 @@ mod tests {
         let cfg = hgl_ai_config::Config::new("test");
         let policy = NotePublishers {
             assign: |_, _, _, _| unreachable!(),
+            stage_review: |_, _| unreachable!(),
             route_review: |_, note| {
                 assert_eq!(note.repo.as_deref(), Some("demo"));
                 assert_eq!(note.issue, 1);

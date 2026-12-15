@@ -4,6 +4,7 @@ use super::*;
 use anyhow::Context as _;
 use hgl_ai_config::forge_install::ForgeRole;
 use hgl_ai_install::LANDING_HELPER as HELPER;
+use hgl_ai_proto::build::PrRecipe;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::process::Stdio;
@@ -161,7 +162,7 @@ pub(super) async fn run(
 /// the recipe target, pull request, head, seat and optional source repository.
 pub(crate) fn review_recipe_helper(
     lander: &str,
-    request: &hgl_ai_gh::review_recipe::PrRecipe,
+    request: &PrRecipe,
     seat: &hgl_ai_proto::Seat,
 ) -> tokio::process::Command {
     let mut cmd = sudo_helper(lander);
@@ -176,6 +177,52 @@ pub(crate) fn review_recipe_helper(
         cmd.arg(source_repo);
     }
     cmd
+}
+
+/// The controller's bridge runs outside the turn's user namespace. Only the
+/// host's checked profile can select the account for this fixed helper.
+pub(crate) async fn stage_review(seat: Seat, request: PrRecipe) -> Result<u64, String> {
+    use hgl_ai_bridge::note_send::{indeterminate_review, refusal};
+
+    check_target(&request.repo, request.pr, &request.head).map_err(|e| e.to_string())?;
+    if let Some(source) = &request.source_repo {
+        check_repo(source).map_err(|e| e.to_string())?;
+    }
+    let profile = hgl_ai_config::install::InstallProfile::load().map_err(|e| e.to_string())?;
+    let helper = review_recipe_helper(&profile.lander_user, &request, &seat)
+        .env_clear()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("running the review recipe helper: {e}"))?;
+    // Once started, the helper can lose the hub acknowledgement or exit
+    // after publishing but before writing a complete receipt.
+    let output = helper
+        .wait_with_output()
+        .await
+        .map_err(indeterminate_review)?;
+    if !output.status.success() {
+        return Err(indeterminate_review(format!(
+            "review recipe helper {}: {}",
+            output.status,
+            refusal(String::from_utf8_lossy(&output.stderr))
+        )));
+    }
+    review_revision(&request, &output.stdout)
+        .ok_or_else(|| indeterminate_review("unexpected review recipe helper response"))
+}
+
+// The installed helper prints the same receipt as a direct PR import.
+fn review_revision(request: &PrRecipe, stdout: &[u8]) -> Option<u64> {
+    let PrRecipe { repo, pr, head, .. } = request;
+    std::str::from_utf8(stdout)
+        .ok()?
+        .trim()
+        .strip_prefix(&format!("review-recipe.{repo} revision "))?
+        .strip_suffix(&format!(" (#{pr} at {head})"))?
+        .parse()
+        .ok()
+        .filter(|revision| *revision > 0)
 }
 
 fn sudo_helper(lander: &str) -> tokio::process::Command {
@@ -1082,6 +1129,27 @@ other = "/nonexistent/other.token"
             );
         }
         assert!(stale_helper_command("owner/repo", false, false, "landing_fixture").is_err());
+    }
+
+    #[test]
+    fn review_helper_receipt_must_match_the_request() {
+        let request = PrRecipe {
+            repo: "demo".into(),
+            source_repo: None,
+            pr: 7,
+            head: HEAD.into(),
+        };
+        let receipt = format!("review-recipe.demo revision 42 (#7 at {HEAD})\n");
+        assert_eq!(review_revision(&request, receipt.as_bytes()), Some(42));
+        for wrong in [
+            receipt.replace(HEAD, MAIN),
+            receipt.replace("#7", "#8"),
+            receipt.replace("demo", "other"),
+            receipt.replace("42", "0"),
+            receipt.repeat(2),
+        ] {
+            assert_eq!(review_revision(&request, wrong.as_bytes()), None);
+        }
     }
 
     #[test]

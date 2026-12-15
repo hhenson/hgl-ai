@@ -457,8 +457,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   SHA is the full head of open PR N in the source repository, or an earlier commit of
   its branch that the source's `main` lacks. A controller, lander or
   admin credential stores it directly. A seat credential, such as the controller's
-  tree-less turn, hands it to the landing helper (`landing_via_sudo`). Only review
-  revisions: activation stays with `build recipe activate` after the merge. The command
+  tree-less turn, hands it to the landing helper (`landing_via_sudo`). In a controller
+  turn the authenticated bridge supplies the seat, checks the host install profile
+  and invokes the helper outside the turn's sandbox. Upgrade the bridge with the CLI.
+  If staging reports an indeterminate outcome, check the review revisions for the
+  importing seat, target repository, source repository, PR and full head before
+  retrying. A lost reply can follow a successful write.
+  Activation stays with `build recipe activate` after the merge. The command
   returns a revision in `review-recipe.<repo>`, whose first line records the importing
   seat (`# imported-by: SEAT`). A revision read from a commit records its full head on
   the next line (`# head: SHA`), and the PR after it when one was named (`# pr: N`).
