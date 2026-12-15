@@ -643,6 +643,7 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
 
 fn step(name: &str, script: &str, time: Duration) -> StepSpec {
     StepSpec {
+        cxx_seed: None,
         limit_slice: false,
         track_profile: false,
         slice: Default::default(),

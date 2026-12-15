@@ -26,6 +26,7 @@ pub struct Local {
     platform: Platform,
     /// `<work_root>/builder`: clones and job directories.
     root: PathBuf,
+    cxx_cache_bytes: u64,
     sdk: BTreeMap<String, String>,
     git: Git,
     require_seatbelt: bool,
@@ -66,6 +67,7 @@ impl Local {
         Local {
             platform: Platform::current().unwrap_or(Platform::Linux),
             root,
+            cxx_cache_bytes: 0,
             sdk,
             git,
             require_seatbelt: false,
@@ -79,6 +81,11 @@ impl Local {
             toolchain_host: None,
             probe_observer: None,
         }
+    }
+
+    pub(crate) fn cxx_cache_gib(mut self, gib: u32) -> Self {
+        self.cxx_cache_bytes = u64::from(gib) << 30;
+        self
     }
 
     pub fn proxy_port(mut self, port: std::num::NonZeroU16) -> Self {
@@ -599,6 +606,13 @@ impl Local {
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
+        // Only this job's pinned payload is visible. A lost grant must
+        // leave ccache free to miss and invoke the compiler normally.
+        if let Some(seed) = &step.cxx_seed
+            && let Err(error) = run.grant(seed, false)
+        {
+            tracing::warn!(%error, "C++ seed unavailable to profiled step");
+        }
         if let Some(tmp) = &step.scratch {
             if ws.job.is_none() {
                 run.grant_prepared_scratch(Path::new(tmp))?;
@@ -1496,6 +1510,7 @@ impl Executor for Local {
         let script = r#"host=$(rustc -vV | sed -n 's/^host: //p')
 cargo fetch --offline --locked --target "$host""#;
         let step = StepSpec {
+            cxx_seed: None,
             limit_slice: false,
             track_profile: false,
             slice: Default::default(),
@@ -1539,6 +1554,16 @@ cargo fetch --offline --locked --target "$host""#;
             }
         }
         self.plain_sources(ws, sources, log_dir, cancel)
+    }
+
+    fn cxx_store(
+        &self,
+        ws: &Workspace,
+        repo: &str,
+        url: &str,
+        cancel: &Cancel,
+    ) -> Option<super::CxxStore> {
+        self.open_store(ws, repo, url, cancel)
     }
 
     fn stage_ccache(
@@ -2706,6 +2731,7 @@ mod tests {
         let tmp = cwd.join("tmp");
         std::fs::create_dir(&tmp).unwrap();
         let step = StepSpec {
+            cxx_seed: None,
             limit_slice: false,
             track_profile: false,
             slice: Default::default(),
@@ -2778,6 +2804,7 @@ touch "$TMPDIR/proof""#
             slot: false,
         };
         let mut step = StepSpec {
+            cxx_seed: None,
             name: "sdk".into(),
             cwd: ".".into(),
             script: "true".into(),
@@ -2837,6 +2864,7 @@ touch "$TMPDIR/proof""#
             slot: false,
         };
         let step = StepSpec {
+            cxx_seed: None,
             limit_slice: false,
             track_profile: false,
             slice: Default::default(),

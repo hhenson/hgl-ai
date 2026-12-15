@@ -8,6 +8,7 @@
 pub(crate) mod fetch;
 pub mod launch;
 pub mod local;
+pub use local::ccache::CxxStore;
 pub mod record;
 pub use hgl_ai_cap::remote_helper;
 pub(crate) mod remote_owner;
@@ -266,6 +267,8 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
+    /// Read-only grant selected by the supervisor, independent of recipe variables.
+    pub cxx_seed: Option<PathBuf>,
     /// Apply the kill limit to the recorded step slice and its nested scopes.
     pub limit_slice: bool,
     /// Verify and drain the per-step macOS profile before releasing the permit.
@@ -471,6 +474,16 @@ pub trait Executor: Send + Sync {
         _cancel: &Cancel,
     ) -> Result<Vec<(String, String)>, String> {
         Ok(Vec::new())
+    }
+    /// Only a native builder lane has a supervisor-owned cache store.
+    fn cxx_store(
+        &self,
+        _ws: &Workspace,
+        _repo: &str,
+        _url: &str,
+        _cancel: &Cancel,
+    ) -> Option<CxxStore> {
+        None
     }
     /// Optional compiler cache. Foreground and remote executors default to off.
     fn stage_ccache(

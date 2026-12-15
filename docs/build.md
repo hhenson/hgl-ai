@@ -297,6 +297,36 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   even when they use different tool archives. Repository and mode namespaces
   separate their objects. Each build starts fresh, including in a warm slot.
 
+  A native lane also keeps up to `[builder] cxx_cache_gib` GiB of seeds and
+  candidates (default 96, zero disables reads and collection). After all
+  selected cache steps pass, the supervisor moves the build's cache out of
+  the job and records the pre-step tree. It rejects links, special files
+  and caches that ccache trimmed during the build. On macOS, steps with
+  tracked profiles drain before publication. With session cleanup alone,
+  the supervisor makes private APFS clones of the checked files so an
+  open writer cannot change them. If cloning fails it skips publication.
+  Only active-recipe builds qualify. A worktree or `--recipe-rev` run,
+  including a review import, cannot contribute a candidate.
+  A cache the supervisor does not take stays in the job for ordinary slot cleanup.
+
+  Before steps start, the supervisor fetches forge `main` through the lane's
+  checkout transport. A matching tree on its first-parent history advances
+  the seed only to a newer commit. The step summary names the selected
+  seed even if all compiler calls bypass ccache.
+  ccache reads this seed through its read-only file backend and stores hits
+  in the fresh cache too. A failed lookup leaves ordinary compilation available.
+  Eviction starts with the oldest candidates and skips all active readers.
+
+  The supervisor keeps `builder/cxx-store` across lane takeovers. An
+  incompatible index starts empty. An unindexed entry that is still in
+  use or cannot be removed consumes the whole collection budget until a
+  sweep reclaims it. Existing seeds remain readable. A profiled macOS step
+  gets read-only access to its selected seed's `cache` directory alone,
+  outside its work and cache grants. Each publication uses a fresh random
+  directory name so a surviving process's grant cannot reach a later cache.
+  On native Linux, steps run as the store owner, so another change's step
+  can write the store as it can the SDK prefix (hgl-ai#2175).
+
   CMake uses `CMAKE_CXX_COMPILER_LAUNCHER`. Add `direct = true` for drivers
   invoking the step's `CXX` directly. GCC keys also cover the resolved
   front end and assembler.
