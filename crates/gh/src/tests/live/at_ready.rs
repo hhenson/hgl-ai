@@ -12,7 +12,7 @@ use super::train::parked_builder;
 use super::*;
 use crate::builds::at_ready::{self, Clock, Ports, Pull};
 use crate::builds::{GateBuilds, VerdictState};
-use crate::testutil::forgejo::Fixture;
+use crate::testutil::forgejo::{Fixture, Hook};
 
 struct Scripted(Mutex<DateTime<Utc>>);
 
@@ -1634,7 +1634,6 @@ async fn another_pr_joins_the_restored_run_before_retirement_confirmation() {
 
 async fn delayed_retirement(other_landing: bool) {
     use crate::forge::http::Method;
-    use crate::testutil::forgejo::Hook;
     use tokio::sync::oneshot;
 
     let Some(t) = Rig::start().await else { return };
@@ -1700,17 +1699,47 @@ async fn delayed_retirement(other_landing: bool) {
 
 #[tokio::test]
 async fn ready_retries_a_failed_origin_read_and_replaces_a_superseded_run() {
-    retry_shared_ready(false).await;
+    retry_shared_ready(false, forgejo_bad_gateway()).await;
 }
 
 #[tokio::test]
 async fn ready_retries_a_failed_origin_read_and_joins_the_restored_run() {
-    retry_shared_ready(true).await;
+    retry_shared_ready(true, forgejo_bad_gateway()).await;
 }
 
-async fn retry_shared_ready(restored: bool) {
-    use crate::forge::http::{Method, Reply};
-    use crate::testutil::forgejo::Hook;
+fn forgejo_bad_gateway() -> Hook {
+    Hook::Fail(crate::forge::http::Reply::new(502, "Bad Gateway"))
+}
+
+// Use the actual GitHub open-head error for the failing read. All other
+// reads follow the same script as the Forgejo recovery cases.
+async fn github_bad_gateway() -> Hook {
+    use crate::builds::OpenHead;
+
+    let gh = entry_reads_gh(0, |gh| {
+        gh.push_fail_once("pulls/7", "gh: Bad Gateway (HTTP 502)")
+    });
+    let s = settings();
+    let forge = crate::forge::for_repo(&gh, &s, "demo").unwrap();
+    let error = forge.open_head("demo", 7).await.unwrap_err();
+    assert!(
+        matches!(&error, Error::Command { msg, .. } if crate::exec::http_status(msg) == Some(502))
+    );
+    Hook::After(Box::new(move |_| Err(error)))
+}
+
+#[tokio::test]
+async fn github_502_during_retirement_retries_and_replaces_a_superseded_run() {
+    retry_shared_ready(false, github_bad_gateway().await).await;
+}
+
+#[tokio::test]
+async fn github_502_during_retirement_retries_and_joins_the_restored_run() {
+    retry_shared_ready(true, github_bad_gateway().await).await;
+}
+
+async fn retry_shared_ready(restored: bool, failure: Hook) {
+    use crate::forge::http::Method;
     use hgl_ai_build::store;
 
     let Some(t) = Rig::start().await else { return };
@@ -1732,12 +1761,7 @@ async fn retry_shared_ready(restored: bool) {
     let seq = t.ready_for(8, &t.r.head, "[codex] Ready").await;
     // Only the originating PR lookup in PR 8's ask fails. The sweep
     // then sees either the restored head or the confirmed replacement.
-    fx.api.on(
-        Method::Get,
-        "pulls/7",
-        1,
-        Hook::Fail(Reply::new(502, "Bad Gateway")),
-    );
+    fx.api.on(Method::Get, "pulls/7", 1, failure);
     if restored {
         let head = t.r.head.clone();
         fx.api.change_on_read("pulls/7", 2, move |r| {
@@ -1772,7 +1796,6 @@ async fn retry_shared_ready(restored: bool) {
 #[tokio::test]
 async fn a_failed_confirmation_after_retirement_defers_the_stop_to_the_next_look() {
     use crate::forge::http::{Method, Reply};
-    use crate::testutil::forgejo::Hook;
     use hgl_ai_build::store;
 
     let Some(t) = Rig::start().await else { return };
