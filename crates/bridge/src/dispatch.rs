@@ -182,6 +182,21 @@ impl<B: BusApi> Bridge<B> {
         if self.hold_back(seat, st, &d).await {
             return;
         }
+        let wide_review = d.note().is_wide_review();
+        if wide_review {
+            // Completion relies on the coordinator's identity to retire an audit.
+            // Bridge shutdown returns deferred deliveries to the broker.
+            let Ok(coordinator) = self.cfg.github.coordinator(false) else {
+                tracing::debug!(%seq, "wide review held until github.coord_seat is valid");
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            };
+            if d.note().sender != coordinator {
+                tracing::warn!(%seq, "wide review from an unexpected seat; terminated");
+                let _ = d.term().await;
+                return;
+            }
+        }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
         if d.note().kind == Kind::Answer
             && hgl_ai_proto::SoftLimitAnswer::is_envelope(&d.note().body)
@@ -305,7 +320,7 @@ impl<B: BusApi> Bridge<B> {
                     return;
                 }
             }
-            if d.note().is_wide_review() && d.note().sender.as_str() == self.cfg.github.coord_seat {
+            if wide_review {
                 let mut done =
                     known_end == Some(seq) || lock(&seat.cleanup).audit(&task, seq).is_some();
                 if !done {
