@@ -521,7 +521,11 @@ async fn resume<P: Ports>(
     Ok(())
 }
 
-fn coordinator_run(d: &Dispatch, attempt: &Attempt, run: &hgl_ai_proto::build::Summary) -> bool {
+pub(super) fn coordinator_run(
+    d: &Dispatch,
+    attempt: &Attempt,
+    run: &hgl_ai_proto::build::Summary,
+) -> bool {
     // Ready can publish an interrupted coordinator ahead intent. An
     // explicit --ahead has an ordinary requester without either tag.
     matches!(run.status, BuildStatus::Queued | BuildStatus::Running)
