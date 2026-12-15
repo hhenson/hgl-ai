@@ -482,12 +482,15 @@ async fn a_reoffer_preserves_the_original_submitter_and_measurement() {
     let load = request::load(b, source).await.unwrap();
     assert_eq!(load.queued.len(), 3);
     for q in &load.queued {
-        assert!(reoffer::commit(b, &load, q, &peer).await.unwrap());
+        assert!(reoffer::commit(b, &load, q, &peer, 0).await.unwrap());
         reoffer::recover(b, &fx.s.coord_seat).await.unwrap();
     }
-    let moved = b.builder_inbox_jobs(&peer.inbox, true).await.unwrap();
+    let moved = b.builder_deliveries(&peer.inbox).await.unwrap();
     assert_eq!(moved.len(), 3);
-    for (seq, job, _, sender) in moved {
+    for hgl_ai_bus::BuildDelivery {
+        seq, job, sender, ..
+    } in moved
+    {
         assert_eq!(sender, fx.s.coord_seat);
         assert!(jobs.contains(&job));
         assert!(
@@ -536,12 +539,9 @@ async fn a_pinned_task_can_be_stopped_after_sleep_handoff() {
     crate::power::recover_build(b, &t.s, &source, &active)
         .await
         .unwrap();
-    let (seq, moved, _, _) = b
-        .builder_inbox_jobs(&spare.inbox, true)
-        .await
-        .unwrap()
-        .remove(0);
-    assert_eq!(moved, job);
+    let moved = b.builder_deliveries(&spare.inbox).await.unwrap().remove(0);
+    let seq = moved.seq;
+    assert_eq!(moved.job, job);
     let mut run = request::queued(&job, &spare);
     run.status = BuildStatus::Running;
     assert!(store::run_put_claimed(b, &run, &job, seq).await.unwrap());
@@ -709,7 +709,7 @@ async fn replaced_task_head_stops_only_the_authors_unmarked_jobs_on_its_branch()
     }
     let mut run = request::queued(&jobs[0], &builder);
     run.status = BuildStatus::Running;
-    let seq = b.builder_inbox_jobs(&builder.inbox, true).await.unwrap()[0].0;
+    let seq = b.builder_deliveries(&builder.inbox).await.unwrap()[0].seq;
     assert!(
         store::run_put_claimed(b, &run, &jobs[0], seq)
             .await
@@ -1563,11 +1563,12 @@ async fn a_landing_replaces_a_sleeping_queued_ready_at_landing_priority() {
     spare.busy = 0;
     b.builder_put(&spare).await.unwrap();
     let state = t.landing(&t.r.head, &t.r.m1).await;
-    let (_, replacement, _, _) = b
-        .builder_inbox_jobs(&spare.inbox, true)
+    let replacement = b
+        .builder_deliveries(&spare.inbox)
         .await
         .unwrap()
-        .remove(0);
+        .remove(0)
+        .job;
     assert!(matches!(state, VerdictState::Building(msg) if msg.contains(&replacement.id)));
     assert!(!replacement.at_ready);
     assert_ne!(replacement.id, old.id);
