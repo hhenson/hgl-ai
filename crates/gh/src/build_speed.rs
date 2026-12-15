@@ -70,8 +70,11 @@ struct Coverage {
     unreadable_rows: usize,
     missing_requests: usize,
     missing_runs: usize,
+    legacy_runs: usize,
     pending_runs: usize,
     historical_gap: bool,
+    #[serde(skip)]
+    request_history_expired: bool,
     scan_changed: bool,
     complete: bool,
 }
@@ -205,6 +208,7 @@ pub async fn read(
     let repos = repositories(release_repo);
     let keys = bus.build_keys("run.").await?;
     let mut coverage = Coverage {
+        request_history_expired: observed_at - hgl_ai_bus::NOTES_MAX_AGE > windows.end,
         historical_gap: observed_at - hgl_ai_bus::NOTES_MAX_AGE > windows.previous_start
             || (keys.len() >= store::RUN_RETENTION
                 && keys
@@ -238,7 +242,7 @@ pub async fn read(
         if row_index(run, &repos).is_none() || !can_end_in(run, windows.end) {
             continue;
         }
-        let pending = matches!(run.status, BuildStatus::Running | BuildStatus::Paused);
+        let pending = awaiting_terminal(run);
         if !pending && !matches!(run.status, BuildStatus::Pass | BuildStatus::Fail) {
             continue;
         }
@@ -249,7 +253,7 @@ pub async fn read(
             .await?
             .filter(|job| matches_run(job, run))
         {
-            include_gate(&mut runs, &mut coverage, record.summary, &job);
+            include_gate(&mut runs, &mut coverage, record.summary, &job, true);
         } else {
             candidates.insert(run.id.clone(), record.summary);
         }
@@ -280,7 +284,7 @@ pub async fn read(
                     .is_some_and(|run| matches_run(&job, run))
                     && let Some(run) = candidates.remove(&job.id)
                 {
-                    include_gate(&mut runs, &mut coverage, run, &job);
+                    include_gate(&mut runs, &mut coverage, run, &job, false);
                 } else if windows.contains(message.time)
                     && repos.iter().any(|r| r.eq_ignore_ascii_case(&job.repo))
                     && job
@@ -299,13 +303,32 @@ pub async fn read(
         },
     )
     .await?;
+    // Read the archive after the live inventory. Trim archives an execution by completion
+    // hour before removing its run, even if it started before both report windows.
+    let archived = hgl_ai_build_client::flakes::archived_gate_ids(
+        bus,
+        windows.previous_start,
+        windows.end,
+        |repo, platform| {
+            repos.iter().any(|r| r.eq_ignore_ascii_case(repo)) && PLATFORMS.contains(&platform)
+        },
+    )
+    .await
+    .map_err(crate::builds::store_err)?;
+    let included: BTreeSet<_> = runs.iter().map(|run| run.id.as_str()).collect();
+    missing_runs.extend(
+        archived
+            .into_iter()
+            .filter(|id| !included.contains(id.as_str())),
+    );
     coverage.missing_runs = missing_runs.len();
     coverage.missing_requests = candidates.len();
-    coverage.pending_runs += candidates.values().filter(|r| !r.status.is_final()).count();
+    coverage.pending_runs += candidates.values().filter(|r| awaiting_terminal(r)).count();
     coverage.complete &= !coverage.historical_gap
         && !coverage.scan_changed
         && coverage.missing_requests == 0
         && coverage.missing_runs == 0
+        && coverage.legacy_runs == 0
         && coverage.pending_runs == 0;
     let mut report = aggregate(windows, release_repo, &runs);
     if !coverage.complete {
@@ -315,17 +338,32 @@ pub async fn read(
     Ok(report)
 }
 
-fn include_gate(runs: &mut Vec<Summary>, coverage: &mut Coverage, run: Summary, job: &BuildJob) {
+fn awaiting_terminal(run: &Summary) -> bool {
+    store::active(run.status) || store::is_orphan_stop(run)
+}
+
+fn include_gate(
+    runs: &mut Vec<Summary>,
+    coverage: &mut Coverage,
+    run: Summary,
+    job: &BuildJob,
+    proved: bool,
+) {
     if job.verdict.is_none() {
         return;
     }
-    if !run.status.is_final() {
+    if awaiting_terminal(&run) && !proved {
         coverage.pending_runs += 1;
-    } else if completion(&run).is_some() {
-        runs.push(run);
-    } else {
-        coverage.complete = false;
-        coverage.unreadable_rows += 1;
+    } else if matches!(run.status, BuildStatus::Pass | BuildStatus::Fail) {
+        if completion(&run).is_some() {
+            if !proved {
+                coverage.legacy_runs += 1;
+            }
+            runs.push(run);
+        } else {
+            coverage.complete = false;
+            coverage.unreadable_rows += 1;
+        }
     }
 }
 
@@ -395,7 +433,7 @@ fn aggregate(windows: Windows, release_repo: &str, runs: &[Summary]) -> Report {
 impl Report {
     pub(crate) fn awaiting_completions(&self) -> bool {
         self.coverage.scan_changed
-            || (self.coverage.pending_runs != 0 && !self.coverage.historical_gap)
+            || (self.coverage.pending_runs != 0 && !self.coverage.request_history_expired)
     }
 
     pub fn freeze_lift(&self) -> bool {
@@ -448,9 +486,9 @@ impl Report {
             .expect("writing to a String");
         }
         if !self.coverage.complete || self.coverage.unreadable_rows != 0 {
-            writeln!(body, "\nCoverage {}. Unreadable rows {}, unidentified requests {}, missing runs {}, pending runs {}, historical gap {}, inventory changed {}.",
+            writeln!(body, "\nCoverage {}. Unreadable rows {}, unidentified requests {}, missing runs {}, legacy runs {}, pending runs {}, historical gap {}, inventory changed {}.",
                 if self.coverage.complete { "complete for these repositories" } else { "partial" },
-                self.coverage.unreadable_rows, self.coverage.missing_requests, self.coverage.missing_runs,
+                self.coverage.unreadable_rows, self.coverage.missing_requests, self.coverage.missing_runs, self.coverage.legacy_runs,
                 self.coverage.pending_runs, self.coverage.historical_gap, self.coverage.scan_changed).expect("writing to a String");
         }
         if let Some(pass) = self.freeze_lift {

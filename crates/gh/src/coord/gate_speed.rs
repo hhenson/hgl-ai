@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::build_speed::{self, Windows};
 use crate::exec::{GhCli, GhLaunch};
 use crate::forge::write::CommentOutcome;
-use crate::forge::{self, Comment, Forge, ForgeWrite, Guarded};
+use crate::forge::{self, Comment, ForgeWrite};
 use crate::guard::Guard;
 use crate::lock::LandLock;
 use crate::tier::LANDING_REPO as REPO;
@@ -136,6 +136,7 @@ async fn evaluate(
                     report.markdown()
                 ),
                 writer: None,
+                prepared: false,
             };
             save_post(bus, lock, &key, rev, &queued).await?;
         }
@@ -161,8 +162,12 @@ fn pending_hours(
 #[derive(Deserialize, Serialize)]
 struct ReportPost {
     body: String,
-    /// Once reserved, this POST can commit even if its reply was lost.
+    /// The credential for this attempt, retained across a rotation.
     writer: Option<String>,
+    /// Preparation can be replayed. Once dispatched, the write can still commit even
+    /// if its reply was lost. Older records with a writer are in that latter state.
+    #[serde(default)]
+    prepared: bool,
 }
 
 impl ReportPost {
@@ -173,10 +178,26 @@ impl ReportPost {
                 && crate::bot::is_note_author(&comment.author, &[writer.to_owned()])
         }) {
             PostAction::Recorded
-        } else if self.writer.is_some() {
+        } else if self.needs_reconciliation() {
             PostAction::Reconcile
         } else {
             PostAction::Post
+        }
+    }
+
+    fn needs_reconciliation(&self) -> bool {
+        self.writer.is_some() && !self.prepared
+    }
+
+    fn observe_refusal(&mut self, result: &Result<CommentOutcome>) -> bool {
+        if matches!(
+            result,
+            Ok(CommentOutcome::Declined) | Err(crate::Error::RateLimited(_))
+        ) {
+            self.prepared = true;
+            true
+        } else {
+            false
         }
     }
 }
@@ -219,9 +240,7 @@ async fn post_reports(bus: &Bus, settings: &Settings, lock: &LandLock) -> Result
     let gh = GhCli::for_repo(settings, REPO, GhLaunch::Unattended)?;
     let forge = forge::for_repo(&gh, settings, REPO)?;
     let guard = Guard::new(Some(bus), Some(lock));
-    let comments = Guarded::new(&forge, guard)
-        .issue_comments(REPO, ISSUE)
-        .await?;
+    guard.check("reading the gate-speed comment writer").await?;
     let writer = forge.comment_writer().await?;
     let mut posted = 0;
     for key in keys {
@@ -230,6 +249,17 @@ async fn post_reports(bus: &Bus, settings: &Settings, lock: &LandLock) -> Result
         };
         let mut post: ReportPost = serde_json::from_str(&entry.value)
             .map_err(|_| invalid("invalid gate-speed report intent"))?;
+        let comments = if post.needs_reconciliation() {
+            match recent_comments(&forge, guard, entry.created).await {
+                Ok(comments) => comments,
+                Err(e) => {
+                    tracing::warn!(key, "reading gate-speed report reconciliation: {e}");
+                    continue;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         match post.action(&comments, &writer) {
             PostAction::Recorded => {}
             PostAction::Reconcile => {
@@ -243,19 +273,22 @@ async fn post_reports(bus: &Bus, settings: &Settings, lock: &LandLock) -> Result
                     continue;
                 }
                 posted += 1;
-                guard.check("posting gate-speed report").await?;
                 post.writer = Some(writer.clone());
-                let revision = save_post(bus, lock, &key, entry.revision, &post).await?;
-                match forge
+                post.prepared = true;
+                let prepared = save_post(bus, lock, &key, entry.revision, &post).await?;
+                guard.check("posting gate-speed report").await?;
+                post.prepared = false;
+                let revision = save_post(bus, lock, &key, prepared, &post).await?;
+                let result = forge
                     .post_comment_unless_declined(REPO, ISSUE, &post.body)
-                    .await
-                {
+                    .await;
+                if post.observe_refusal(&result) {
+                    save_post(bus, lock, &key, revision, &post).await?;
+                    return result.and(Err(invalid("forge declined the gate-speed report")));
+                }
+                match result {
                     Ok(CommentOutcome::Posted(_)) => {}
-                    Ok(CommentOutcome::Declined) => {
-                        post.writer = None;
-                        save_post(bus, lock, &key, revision, &post).await?;
-                        return Err(invalid("forge declined the gate-speed report"));
-                    }
+                    Ok(CommentOutcome::Declined) => unreachable!("a definite refusal was saved"),
                     Err(e) => {
                         tracing::warn!(key, "gate-speed report write outcome unknown: {e}");
                         continue;
@@ -267,6 +300,57 @@ async fn post_reports(bus: &Bus, settings: &Settings, lock: &LandLock) -> Result
         bus.state_del(&key).await?;
     }
     Ok(())
+}
+
+async fn recent_comments(
+    forge: &forge::Adapter<'_, GhCli>,
+    guard: Guard<'_>,
+    started_at: i64,
+) -> Result<Vec<Comment>> {
+    let since = DateTime::from_timestamp(started_at.saturating_sub(300), 0)
+        .ok_or_else(|| invalid("invalid gate-speed report dispatch time"))?;
+    guard.check("reconciling a gate-speed report").await?;
+    forge.issue_comments_since(REPO, ISSUE, since).await
+}
+
+/// Retry an indeterminate dispatch after the operator has independently established
+/// that its original sender stopped and that the request did not reach the forge.
+pub async fn retry_confirmed_unsent(bus: &Bus, settings: &Settings, end: &str) -> Result<()> {
+    let end = hgl_ai_proto::parse_stamp(end)
+        .filter(|at| at.timestamp().rem_euclid(HOUR as i64) == 0)
+        .ok_or_else(|| invalid("gate-speed retry needs a UTC hour end (YYYYMMDDTHH0000Z)"))?;
+    let key = format!("{REPORT_PREFIX}{}", utc_stamp(end));
+    let lock =
+        LandLock::acquire_named(bus, "lock.gate-speed", &settings.host, Duration::ZERO).await?;
+    let result = async {
+        let entry = bus
+            .state_get(&key)
+            .await?
+            .ok_or_else(|| invalid("no outstanding gate-speed report for that hour"))?;
+        let mut post: ReportPost = serde_json::from_str(&entry.value)
+            .map_err(|_| invalid("invalid gate-speed report intent"))?;
+        let Some(writer) = post.writer.as_ref().filter(|_| post.needs_reconciliation()) else {
+            return Err(invalid(
+                "the outstanding gate-speed report is already retryable",
+            ));
+        };
+        let gh = GhCli::for_repo(settings, REPO, GhLaunch::Unattended)?;
+        let forge = forge::for_repo(&gh, settings, REPO)?;
+        let comments =
+            recent_comments(&forge, Guard::new(Some(bus), Some(&lock)), entry.created).await?;
+        if post.action(&comments, writer) == PostAction::Recorded {
+            lock.confirm("retiring the recorded gate-speed report")
+                .await?;
+            bus.state_del(&key).await?;
+        } else {
+            post.prepared = true;
+            save_post(bus, &lock, &key, entry.revision, &post).await?;
+        }
+        Ok(())
+    }
+    .await;
+    lock.release().await;
+    result
 }
 
 #[derive(Deserialize, Serialize)]
@@ -383,6 +467,7 @@ mod tests {
         let mut post = ReportPost {
             body: format!("{marker}\nReport"),
             writer: None,
+            prepared: false,
         };
         let comment = |author: &str| Comment {
             author: author.into(),
@@ -399,6 +484,11 @@ mod tests {
             PostAction::Recorded
         );
         post.writer = Some("maker".into());
+        post.prepared = true;
+        let mut post: ReportPost =
+            serde_json::from_str(&serde_json::to_string(&post).unwrap()).unwrap();
+        assert_eq!(post.action(&[], "replacement"), PostAction::Post);
+        post.prepared = false;
         assert_eq!(post.action(&[], "replacement"), PostAction::Reconcile);
         assert_eq!(
             post.action(&[comment("replacement")], "replacement"),
@@ -408,6 +498,8 @@ mod tests {
             post.action(&[comment("Maker[bot]")], "replacement"),
             PostAction::Recorded
         );
+        assert!(post.observe_refusal(&Err(crate::Error::RateLimited("comment".into()))));
+        assert_eq!(post.action(&[], "replacement"), PostAction::Post);
     }
 
     #[cfg(feature = "integration-tests")]
@@ -443,6 +535,36 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // The ordinary durable can move past the page while the pre-upgrade console is
+        // running. Reopen the dedicated consumer only after the ordinary event is acked.
+        let ordinary_subject = hgl_ai_owner::event::status_subject();
+        let mut old_console = bus
+            .owner_feed(
+                hgl_ai_owner::FEED,
+                vec!["hgl.console.>".into(), "hgl.owner.>".into()],
+            )
+            .await
+            .unwrap();
+        let later_status = bus
+            .publish_event(&ordinary_subject, b"{}", "after-protected-page")
+            .await
+            .unwrap();
+        let ordinary = old_console
+            .next(Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary.seq, later_status.seq);
+        ordinary.ack().await.unwrap();
+        drop(old_console);
+        let mut upgraded_console = bus.gate_speed_feed().await.unwrap();
+        let delivered = upgraded_console
+            .next(Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered.seq, first.seq);
+        delivered.ack().await.unwrap();
         let pending = Page {
             end,
             repo: settings.release.repo.clone(),
@@ -460,11 +582,13 @@ mod tests {
                 .seq,
             first.seq
         );
-        assert!(
-            bus.owner_event_last(&hgl_ai_owner::event::status_subject())
+        assert_eq!(
+            bus.owner_event_last(&ordinary_subject)
                 .await
                 .unwrap()
-                .is_none()
+                .unwrap()
+                .seq,
+            later_status.seq
         );
         lock.release().await;
     }

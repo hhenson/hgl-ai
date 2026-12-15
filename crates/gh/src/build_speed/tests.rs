@@ -101,15 +101,16 @@ fn a_matching_iteration_request_is_excluded_and_a_gate_request_is_counted() {
     assert!(matches_run(&iteration, &run));
     let mut samples = Vec::new();
     let mut coverage = Coverage::default();
-    include_gate(&mut samples, &mut coverage, run.clone(), &iteration);
+    include_gate(&mut samples, &mut coverage, run.clone(), &iteration, false);
     assert!(samples.is_empty());
     job.verdict = Some("macos".into());
     assert!(!matches_run(&build_job(&note(&job)).unwrap(), &run));
     job.verdict = Some("linux".into());
     let gate = build_job(&note(&job)).unwrap();
     assert!(matches_run(&gate, &run));
-    include_gate(&mut samples, &mut coverage, run.clone(), &gate);
+    include_gate(&mut samples, &mut coverage, run.clone(), &gate, false);
     assert_eq!(samples, [run]);
+    assert_eq!(coverage.legacy_runs, 1);
 }
 
 #[test]
@@ -134,10 +135,118 @@ fn an_unpublished_gate_delays_the_hour_and_a_malformed_foreign_row_does_not() {
     })).unwrap();
     let mut coverage = Coverage::default();
     let mut runs = Vec::new();
-    include_gate(&mut runs, &mut coverage, run.clone(), &job);
+    include_gate(&mut runs, &mut coverage, run.clone(), &job, false);
     assert_eq!(coverage.pending_runs, 1);
     assert!(runs.is_empty());
+    run.status = BuildStatus::Stopped;
+    run.reason = Some(store::RESTARTED.into());
+    include_gate(&mut runs, &mut coverage, run.clone(), &job, false);
+    assert_eq!(coverage.pending_runs, 2);
     run.status = BuildStatus::Fail;
-    include_gate(&mut runs, &mut Coverage::default(), run.clone(), &job);
+    include_gate(&mut runs, &mut Coverage::default(), run.clone(), &job, true);
     assert_eq!(runs, [run]);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before_trim() {
+    use hgl_ai_proto::build::{BUILD_COMPLETION_VERSION, CompletionProvenance, run_key};
+
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = crate::live_tests::bus(&hub).await;
+    let now = Utc::now();
+    let end = now - TimeDelta::minutes(1);
+    let windows = Windows::new(end, Duration::from_secs(3600)).unwrap();
+    let fixture = |platform: &str, started: i64, elapsed: u64| {
+        let start = end - TimeDelta::minutes(started);
+        let mut run = recorded_run(
+            1,
+            RELEASE_REPO,
+            platform,
+            "pass",
+            &utc_stamp(end - TimeDelta::seconds(10)),
+            elapsed,
+        );
+        run.id = format!("{}-000000", start.format("%Y%m%d-%H%M%S"));
+        run.started_at = utc_stamp(start);
+        let job: BuildJob = serde_json::from_value(json!({
+            "v": BUILD_VERSION, "id": run.id, "repo": run.repo, "head": HEAD, "base": BASE,
+            "issue": 7, "reply_to": reply_seat(&run.id).unwrap(), "requester": "controller", "verdict": platform
+        })).unwrap();
+        (run, job)
+    };
+    let submit = async |job: &BuildJob| {
+        let note = request::note_to(
+            Seat::new("controller").unwrap(),
+            Seat::new("builder-worker").unwrap(),
+            job,
+        )
+        .unwrap();
+        bus.send(&note).await.unwrap().seq
+    };
+    let prove = async |run: &Summary, job: &BuildJob, delivery| {
+        let completion = BuildCompletion {
+            v: BUILD_COMPLETION_VERSION,
+            delivery,
+            job: job.clone(),
+            summary: run.clone(),
+        };
+        let bytes = serde_json::to_vec(&completion).unwrap();
+        let revision = bus
+            .build_put(&completion_delivery_key(delivery), &bytes)
+            .await
+            .unwrap();
+        let record = RunRecord {
+            summary: run.clone(),
+            completion: Some(CompletionProvenance {
+                delivery,
+                completion_rev: revision,
+                digest: completion_digest(&bytes),
+            }),
+            handoff: None,
+        };
+        bus.build_put(&run_key(&run.id), &serde_json::to_vec(&record).unwrap())
+            .await
+            .unwrap();
+    };
+    let (linux, linux_job) = fixture("linux", 11, 8);
+    let (mac, mac_job) = fixture("macos", 10, 8);
+    let linux_seq = submit(&linux_job).await;
+    let mac_seq = submit(&mac_job).await;
+    prove(&linux, &linux_job, linux_seq).await;
+    store::run_put(&bus, &mac).await.unwrap();
+    let report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+    assert_eq!(report.coverage.legacy_runs, 1);
+    assert_eq!(report.freeze_lift, None);
+    prove(&mac, &mac_job, mac_seq).await;
+    assert!(
+        read(&bus, windows, now, RELEASE_REPO)
+            .await
+            .unwrap()
+            .freeze_lift()
+    );
+
+    let (mut slow, slow_job) = fixture("linux", 150, 40);
+    let slow_seq = submit(&slow_job).await;
+    slow.status = BuildStatus::Stopped;
+    slow.reason = Some(store::RESTARTED.into());
+    store::run_put(&bus, &slow).await.unwrap();
+    let mut report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+    report.coverage.historical_gap = true;
+    assert!(report.awaiting_completions());
+    assert_eq!(report.freeze_lift, None);
+
+    slow.status = BuildStatus::Fail;
+    slow.reason = None;
+    prove(&slow, &slow_job, slow_seq).await;
+    let report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+    assert_eq!(report.rows[0].current.median_ms, Some(1_440_000.0));
+    assert_eq!(report.freeze_lift, Some(false));
+    assert_eq!(store::trim(&bus, 2).await.unwrap(), 1);
+    let report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+    assert_eq!(report.rows[0].current.median_ms, Some(480_000.0));
+    assert_eq!(report.coverage.missing_runs, 1);
+    assert_eq!(report.freeze_lift, None);
 }

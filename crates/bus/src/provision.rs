@@ -151,6 +151,21 @@ impl Bus {
             .await
             .map_err(|e| nats(&format!("provisioning stream {STREAM_OWNER}"), e))?;
         self.js
+            .get_stream(STREAM_OWNER)
+            .await
+            .map_err(|e| nats("opening the owner stream for gate-speed provisioning", e))?
+            .create_consumer(pull::Config {
+                durable_name: Some(hgl_ai_proto::GATE_SPEED_FEED.into()),
+                filter_subject: hgl_ai_proto::GATE_SPEED_PAGE.into(),
+                deliver_policy: DeliverPolicy::All,
+                ack_policy: AckPolicy::Explicit,
+                max_ack_pending: 1,
+                ack_wait: Duration::from_secs(60),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats("provisioning the protected gate-speed page feed", e))?;
+        self.js
             .create_or_update_stream(stream::Config {
                 name: STREAM_USAGE.to_string(),
                 description: Some("hgl-ai subscription usage history".to_string()),

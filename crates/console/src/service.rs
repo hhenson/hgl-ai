@@ -426,8 +426,7 @@ pub async fn fold_batch(
             Ok(Applied::Status) => {
                 // Its notification state on the hub before the ack (rule 12): a write that
                 // fails hands the status back, and nothing after it folds until it goes.
-                let notice = on_status_from(app, &m.subject, &m.payload);
-                if let Err(e) = record_notification(app, m.seq, notice, bus).await {
+                if let Err(e) = tell_status(app, m.seq, &m.payload, bus).await {
                     tracing::warn!(
                         seq = m.seq,
                         "recording a status notification failed, retrying: {e}"
@@ -459,20 +458,47 @@ pub async fn fold_batch(
     Ok(msgs.len())
 }
 
-async fn fold_loop(app: Arc<App>, bus: Arc<Bus>) {
+/// The protected feed holds an undelivered page across a rollback. Its receipt key is
+/// separate from the ordinary status checkpoint, whose sequence may advance independently.
+async fn fold_gate_speed_page(
+    app: &App,
+    bus: &Bus,
+    feed: &mut hgl_ai_bus::Feed,
+) -> hgl_ai_bus::Result<()> {
+    const ACK_KEY: &str = "gate-speed.page.delivered";
+    let Some(message) = feed.next(Duration::from_secs(5)).await? else {
+        return Ok(());
+    };
+    let Some(notice) = on_status_from(app, GATE_SPEED_PAGE, &message.payload)
+        .filter(|_| message.subject == GATE_SPEED_PAGE)
+    else {
+        tracing::warn!(seq = message.seq, "invalid protected gate-speed page");
+        return message.ack().await;
+    };
+    if bus.console_get::<u64>(ACK_KEY).await? != Some(message.seq) {
+        if !notify(app, notice).await {
+            return message.nak(Duration::from_secs(60)).await;
+        }
+        bus.console_put(ACK_KEY, &message.seq).await?;
+    }
+    message.ack().await
+}
+
+async fn fold_loop(app: Arc<App>, bus: Arc<Bus>, gate_speed: bool) {
     loop {
-        let filters = vec![format!("{CONSOLE_PREFIX}.>"), format!("{OWNER_PREFIX}.>")];
-        let mut protected = filters.clone();
-        protected.push(GATE_SPEED_PAGE.into());
-        let (opened, gate_speed) = match bus.owner_feed(owner::FEED, protected).await {
-            Ok(feed) => (Ok(feed), true),
-            // The ordinary owner channel must still serve during a rolling hub upgrade.
-            Err(_) => (bus.owner_feed(owner::FEED, filters).await, false),
+        let opened = if gate_speed {
+            bus.gate_speed_feed().await
+        } else {
+            bus.owner_feed(
+                owner::FEED,
+                vec![format!("{CONSOLE_PREFIX}.>"), format!("{OWNER_PREFIX}.>")],
+            )
+            .await
         };
         let mut feed = match opened {
             Ok(f) => f,
             Err(e) => {
-                tracing::warn!("opening the owner feed: {e}");
+                tracing::warn!(gate_speed, "opening the owner feed: {e}");
                 tokio::time::sleep(RECONNECT).await;
                 continue;
             }
@@ -485,8 +511,17 @@ async fn fold_loop(app: Arc<App>, bus: Arc<Bus>) {
                 }
                 heartbeat = tokio::time::Instant::now() + Duration::from_secs(60);
             }
-            if let Err(e) = fold_batch(&app, &bus, &mut feed, Duration::from_secs(5)).await {
-                tracing::warn!("owner feed: {e}");
+            let result = if gate_speed {
+                fold_gate_speed_page(&app, &bus, &mut feed)
+                    .await
+                    .map_err(hgl_ai_owner::Error::from)
+            } else {
+                fold_batch(&app, &bus, &mut feed, Duration::from_secs(5))
+                    .await
+                    .map(|_| ())
+            };
+            if let Err(e) = result {
+                tracing::warn!(gate_speed, "owner feed: {e}");
                 tokio::time::sleep(RECONNECT).await;
                 break;
             }
@@ -791,8 +826,9 @@ pub async fn start_background(app: Arc<App>) {
     let fold_bus = bus.clone();
     tokio::spawn(async move {
         restore_disk(&fold_app, fold_bus.as_ref()).await;
-        fold_loop(fold_app, fold_bus).await;
+        fold_loop(fold_app, fold_bus, false).await;
     });
+    tokio::spawn(fold_loop(app.clone(), bus.clone(), true));
     tokio::spawn(tick_loop(app.clone(), bus.clone()));
     tokio::spawn(batch_loop(app.clone(), bus.clone()));
     tokio::spawn(p1_loop(app, bus));

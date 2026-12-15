@@ -2350,6 +2350,13 @@ mod tests {
                 format!("$KV.{KV_STATE}.{}", hgl_ai_proto::GATE_SPEED_CONSOLE),
                 Role::Console,
             ),
+            (
+                format!(
+                    "$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{}",
+                    hgl_ai_proto::GATE_SPEED_FEED
+                ),
+                Role::Console,
+            ),
         ] {
             for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
                 let p = permissions(role).unwrap();

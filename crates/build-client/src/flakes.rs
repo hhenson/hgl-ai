@@ -8,7 +8,9 @@ use chrono::{DateTime, NaiveDate, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_config::OwnerTimeZone;
-use hgl_ai_proto::build::{Platform, StepStatus, Summary, check_build_id, check_repo, run_key};
+use hgl_ai_proto::build::{
+    BuildStatus, Platform, StepStatus, Summary, check_build_id, check_repo, run_key,
+};
 use hgl_ai_proto::parse_stamp;
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +27,9 @@ struct Sample {
     repo: String,
     platform: Platform,
     steps: BTreeMap<String, bool>,
+    /// Older archives omitted gate identity, so their matching rows are possible gates.
+    #[serde(default)]
+    possible_gate: Option<bool>,
 }
 
 impl Sample {
@@ -45,13 +50,50 @@ impl Sample {
             })
             .map(|st| (st.name.clone(), st.status == StepStatus::Pass && st.flaky))
             .collect();
-        (!steps.is_empty()).then(|| Self {
+        let possible_gate = s.builder_job
+            && !s.worktree
+            && s.base.is_some()
+            && s.issue.is_some_and(|issue| issue > 0)
+            && matches!(s.status, BuildStatus::Pass | BuildStatus::Fail);
+        (possible_gate || !steps.is_empty()).then(|| Self {
             ended,
             repo: s.repo.clone(),
             platform: s.platform,
             steps,
+            possible_gate: Some(possible_gate),
         })
     }
+}
+
+/// Detect potential gate executions already archived by the count-based trim. The archive
+/// is absence evidence only: its rows cannot supply durations or authorize a page.
+pub async fn archived_gate_ids(
+    bus: &Bus,
+    after: DateTime<Utc>,
+    through: DateTime<Utc>,
+    include: impl Fn(&str, Platform) -> bool,
+) -> Result<Vec<String>, StoreError> {
+    let mut ids = Vec::new();
+    let last = through.timestamp().div_euclid(3600);
+    let first = after.timestamp().div_euclid(3600).max(last - HOURS + 1);
+    for hour in first..=last {
+        let mut shard = 0;
+        while let Some(entry) = bus.state_get(&key(hour, shard)).await? {
+            let records = decode(&entry.value)?;
+            if generation(&records) != Some(hour) {
+                break;
+            }
+            ids.extend(records.into_iter().filter_map(|(id, row)| {
+                (row.possible_gate != Some(false)
+                    && row.ended > after.timestamp()
+                    && row.ended <= through.timestamp()
+                    && include(&row.repo, row.platform))
+                .then_some(id)
+            }));
+            shard += 1;
+        }
+    }
+    Ok(ids)
 }
 
 type Samples = BTreeMap<String, Sample>;
@@ -385,6 +427,7 @@ mod tests {
             repo: "demo".into(),
             platform: Platform::Linux,
             steps: (0..100).map(|n| (format!("{n:040}"), false)).collect(),
+            possible_gate: Some(false),
         };
         let full = (0..250)
             .map(|n| (format!("run{n}"), sample.clone()))

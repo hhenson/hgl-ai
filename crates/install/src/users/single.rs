@@ -312,6 +312,10 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 format!("$JS.API.CONSUMER.CREATE.{STREAM_OWNER}.>"),
                 format!("$JS.API.CONSUMER.DURABLE.CREATE.{STREAM_OWNER}.*"),
                 format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.console"),
+                format!(
+                    "$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{}",
+                    hgl_ai_proto::GATE_SPEED_FEED
+                ),
                 format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{SLACK_FEED}"),
                 format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{SLACK_STATUS_FEED}"),
                 format!("$JS.ACK.{STREAM_OWNER}.>"),
@@ -328,6 +332,14 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             ]);
         }
         Role::Console => {
+            allow.push(format!(
+                "$JS.API.CONSUMER.INFO.{STREAM_OWNER}.{}",
+                hgl_ai_proto::GATE_SPEED_FEED
+            ));
+            allow.push(format!(
+                "$JS.ACK.{STREAM_OWNER}.{}.>",
+                hgl_ai_proto::GATE_SPEED_FEED
+            ));
             allow.push(format!(
                 "$KV.{KV_STATE}.{}",
                 hgl_ai_proto::GATE_SPEED_CONSOLE

@@ -679,6 +679,16 @@ impl Bus {
         Ok(Feed { consumer })
     }
 
+    /// Open the separately provisioned page feed without changing the ordinary owner durable.
+    pub async fn gate_speed_feed(&self) -> Result<Feed> {
+        let consumer = self
+            .js
+            .get_consumer_from_stream(hgl_ai_proto::GATE_SPEED_FEED, STREAM_OWNER)
+            .await
+            .map_err(|e| nats("opening the protected gate-speed page feed", e))?;
+        Ok(Feed { consumer })
+    }
+
     /// The messages of `stream` on `filter` stored since `since`, oldest first, at most
     /// `max` (the newest `max` when there are more). Nothing is acknowledged.
     pub async fn history(

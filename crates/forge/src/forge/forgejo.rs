@@ -919,6 +919,24 @@ impl<'a> ForgejoForge<'a> {
         serde_json::from_str(&reply.body).map_err(|_| resp("comment writer", "invalid JSON"))
     }
 
+    pub(super) async fn comments_since(
+        &self,
+        repo: &str,
+        number: u64,
+        since: &str,
+    ) -> Result<Vec<Comment>> {
+        let api = self.repo_api(repo)?;
+        Ok(self
+            .list(
+                "recent issue comments",
+                &format!("{api}/issues/{number}/comments?since={since}"),
+            )
+            .await?
+            .iter()
+            .map(Comment::from_rest)
+            .collect())
+    }
+
     pub(super) async fn intake_issues(&self, repo: &str) -> Result<Vec<Value>> {
         let api = self.repo_api(repo)?;
         self.list(

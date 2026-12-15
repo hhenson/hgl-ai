@@ -1043,6 +1043,23 @@ impl<G: Gh> GithubForge<'_, G> {
         self.get("user").await
     }
 
+    pub(super) async fn comments_since(
+        &self,
+        repo: &str,
+        number: u64,
+        since: &str,
+    ) -> Result<Vec<Comment>> {
+        let path = format!(
+            "repos/{}/issues/{number}/comments?per_page=100&since={since}",
+            self.full(repo)
+        );
+        let pages = self.get_pages(&path).await?;
+        Ok(exec::flatten(pages)
+            .iter()
+            .map(Comment::from_rest)
+            .collect())
+    }
+
     async fn get(&self, relative: &str) -> Result<Value> {
         let scoped = self.scoped_gh();
         exec::get(&scoped, &self.endpoint(relative)).await

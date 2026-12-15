@@ -41,6 +41,13 @@ pub(super) fn rows() -> Vec<Row> {
             [No, No, No, R, No, No, No, No, No],
         ),
         row(
+            Target::ProvisionedFeed {
+                stream: STREAM_OWNER.into(),
+                consumer: hgl_ai_proto::GATE_SPEED_FEED.into(),
+            },
+            [No, No, No, R, No, No, No, No, No],
+        ),
+        row(
             Target::Feed {
                 stream: STREAM_OWNER.into(),
                 consumer: SLACK_FEED.into(),

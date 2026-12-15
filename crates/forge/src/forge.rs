@@ -1858,6 +1858,21 @@ impl<G: Gh> Adapter<'_, G> {
             .map(str::to_owned)
             .ok_or_else(|| crate::invalid("forge did not identify the comment writer"))
     }
+
+    /// Find comments in the outstanding write's reconciliation range. Both providers
+    /// apply their bounded pagination and a server-side time filter.
+    pub async fn issue_comments_since(
+        &self,
+        repo: &str,
+        number: u64,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<Comment>> {
+        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        match self {
+            Self::Github(f) => f.comments_since(repo, number, &since).await,
+            Self::Forgejo(f) => f.comments_since(repo, number, &since).await,
+        }
+    }
 }
 
 /// The credential a Git push of `repo`'s branch to `url` is made with: the repository

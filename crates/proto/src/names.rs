@@ -34,8 +34,10 @@ pub const KEY_COORD_OPERATOR: &str = "coord.operator";
 pub const GATE_SPEED_KEYS: &str = "coord.gate-speed.>";
 /// Coordinator-authenticated page in the owner stream.
 pub const GATE_SPEED_PAGE: &str = "hgl.gate-speed.page";
+/// Dedicated owner stream consumer for freeze-lift notifications.
+pub const GATE_SPEED_FEED: &str = "gate-speed-console";
 /// Console-only heartbeat once the upgraded owner feed is open.
-pub const GATE_SPEED_CONSOLE: &str = "console.gate-speed.v1";
+pub const GATE_SPEED_CONSOLE: &str = "console.gate-speed.v2";
 
 /// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
 /// thread, written by the bridges and the coordinator, read by no caller of the port.
