@@ -21,6 +21,7 @@ async fn setup(tag: &str) -> (Hub, Bus, BuildJob) {
         .unwrap();
     let id = new_build_id();
     let job = BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),

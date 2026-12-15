@@ -36,6 +36,9 @@ pub const LANDER_KEYS: &str = "controller.runbook.lander.>";
 pub const LANDER_HEARTBEAT: &str = "controller.runbook.lander.heartbeat";
 pub const LANDER_ASK_PREFIX: &str = "controller.runbook.lander.ask.";
 
+/// Evidence for stopping task builds of replaced PR heads. Only the coordinator writes it.
+pub const KEY_COORD_TASK_HEADS: &str = "coord.task-heads";
+
 /// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
 /// thread, written by the bridges and the coordinator, read by no caller of the port.
 pub const KEY_FORGE_FINDINGS: &str = "forge.findings";

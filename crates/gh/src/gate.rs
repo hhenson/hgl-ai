@@ -2190,10 +2190,11 @@ async fn fill<F: Forge>(
             );
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
-                let st = Box::pin(crate::builds::verdict_state_with(
+                let st = Box::pin(crate::builds::verdict_state_checked(
                     bus,
                     requests,
                     Some(&trees),
+                    Some(forge),
                     repo,
                     n,
                     name,
