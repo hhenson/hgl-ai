@@ -62,7 +62,7 @@ impl<'a> Order<'a> {
     pub fn arrange(&self, targets: &mut Vec<Target>, list: &[Candidate], preferred: &[u64]) {
         targets.sort_by_key(|t| {
             (
-                crate::train::priority(preferred, t.pr),
+                crate::gate::order::priority(preferred, t.pr),
                 self.places.get(&t.pr).map_or(usize::MAX, |p| p.0),
                 t.pr,
             )

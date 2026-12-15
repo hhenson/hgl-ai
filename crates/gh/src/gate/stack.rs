@@ -16,7 +16,7 @@ pub(crate) fn rank(
 ) -> (usize, usize, u64) {
     (
         commits.intersection(open).count(),
-        crate::train::priority(order, number),
+        super::order::priority(order, number),
         number,
     )
 }
@@ -52,7 +52,7 @@ pub(crate) async fn predecessor(
     let mut open: BTreeSet<_> = others.iter().map(|p| p.head.clone()).collect();
     open.insert(head.to_string());
     let order = match bus {
-        Some(bus) => crate::train::preferred_order(bus, repo).await?,
+        Some(bus) => super::order::Preference::read(bus, repo).await?.prs,
         None => Vec::new(),
     };
     let mine_rank = rank(&mine, &open, number, &order);

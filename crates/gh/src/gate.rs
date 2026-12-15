@@ -32,6 +32,7 @@ pub(crate) use crate::land::check as land_check;
 pub(crate) mod carry;
 pub(crate) mod clean;
 pub(crate) mod generated;
+pub(crate) mod order;
 pub(crate) mod owner_questions;
 pub(crate) mod policy;
 pub(crate) mod signoff;

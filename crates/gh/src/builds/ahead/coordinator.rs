@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::builds::{VerdictState, at_ready, reuse, tree_verdicts};
+use crate::gate::order::Preference;
 use crate::land::check::{Candidate, Candidates};
-use crate::train::Preference;
 
 mod manual;
 mod order;
