@@ -1,0 +1,303 @@
+#!/usr/bin/env -S -i /bin/sh
+[ "$#" = 1 ] || exit 2
+case $1 in check|install|rollback|status) ;; *) exit 2 ;; esac
+. /usr/local/libexec/hgl-ai-deploy-common.sh
+
+# Pin each directory entry without dereferencing it. Only open the private
+# link after checking its type and UID. The deploy user can change the source
+# inode during copy, but has no handle to the independently checked bytes.
+snapshot() {
+    private_dir "$stage"
+    /usr/bin/mkdir "$next/new"
+    for dest in $files; do
+        name=${dest##*/}
+        /usr/bin/ln -PT -- "$stage/$name" "$next/source"
+        [ ! -L "$next/source" ] && [ -f "$next/source" ] &&
+            [ "$(/usr/bin/stat -c %u "$next/source")" = "$deploy_uid" ] ||
+            die "wrong owner or type for $name"
+        case $name in hgl-ai) limit=536870912 ;; *) limit=1048576 ;; esac
+        size=$(/usr/bin/stat -c %s "$next/source")
+        [ "$size" -gt 0 ] && [ "$size" -le "$limit" ] || die "size limit for $name"
+        # A writer can still grow the pinned inode. Bound the read itself.
+        /usr/bin/head -c "$((size + 1))" "$next/source" > "$next/new/$name"
+        [ "$(/usr/bin/stat -c %s "$next/new/$name")" = "$size" ] || die "size changed for $name"
+        /usr/bin/chmod 0755 "$next/new/$name"
+        /usr/bin/rm "$next/source"
+    done
+    manifest "$next/new" > "$next/new/digests"
+}
+
+record_dispatch() {
+    kind=$1
+    want=$2
+    mode=$3
+    shift 3
+    rc=0
+    run_probe "$mode" "$server" "$script" "$@" > "$state/dispatch" || rc=$?
+    [ "$rc" = "$want" ] || die "$kind probe returned $rc, expected $want"
+}
+
+expect_args() {
+    printf '%s\000' "$@" | /usr/bin/cmp -s - "$state/dispatch" ||
+        die "wrong $kind dispatch"
+}
+
+landing_dispatch() {
+    expected=$2
+    route=$1
+    shift 2
+    record_dispatch "$route" 0 wrapper "$@"
+    # Expected words are fixed below, with no whitespace within an argument.
+    expect_args --config /etc/hgl-ai/landing.toml $expected
+}
+
+validate_landing() {
+    printf '%s\n' '#!/bin/sh' 'printf "%s\000" "$@"' > "$probe/record-args"
+    /usr/bin/chmod 0755 "$probe/record-args"
+    head=0123456789abcdef0123456789abcdef01234567
+    main=abcdef0123456789abcdef0123456789abcdef01
+    landing_dispatch landing 'gh check-train-local demo' --check-train demo
+    review="build recipe import --review --repo demo --pr 1 --head $head --imported-by probe"
+    landing_dispatch review "$review" --review-recipe demo 1 "$head" probe
+    landing_dispatch source "$review --source-repo upstream" --review-recipe demo 1 "$head" probe upstream
+    landing_dispatch merge "gh approve-and-merge demo 1 $head $main" demo 1 "$head" "$main"
+    landing_dispatch stale '--json gh release-stale-local demo --dry-run' --release-stale demo check json
+    landing_dispatch stale-check-text 'gh release-stale-local demo --dry-run' --release-stale demo check text
+    landing_dispatch stale 'gh release-stale-local demo' --release-stale demo release text
+    landing_dispatch stale-release-json '--json gh release-stale-local demo' --release-stale demo release json
+}
+
+validate_watcher() {
+    # The config query returns a private fixture directory. The terminal
+    # command records argv and gives the watermark branch a distinct result.
+    printf '%s\n' '#!/bin/sh' "data=$probe" > "$probe/record-args"
+    /usr/bin/cat >> "$probe/record-args" <<'EOF'
+if [ "$#" = 3 ] && [ "$1" = config ] && [ "$2" = path ] && [ "$3" = data-dir ]; then
+    echo "$data"
+    exit 0
+fi
+printf '%s\000' "$@"
+if [ -s "$data/buildwatch.last" ]; then exit 37; fi
+EOF
+    /usr/bin/chmod 0755 "$probe/record-args"
+    record_dispatch watcher 0 wrapper
+    expect_args build watch
+    printf '%s\n' 'fixture watermark' > "$probe/buildwatch.last"
+    /usr/bin/chmod 0644 "$probe/buildwatch.last"
+    record_dispatch watcher 37 wrapper
+    expect_args build watch --after 'fixture watermark'
+}
+
+validate_builder() {
+    for result in 0 38; do
+        printf '%s\n' '#!/bin/sh' 'printf "%s\000" "$@"' "exit $result" > "$probe/record-args"
+        /usr/bin/chmod 0755 "$probe/record-args"
+        record_dispatch builder "$result" builder FIXTURE=1 /usr/bin/true 'two words'
+        expect_args --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+            /usr/bin/env -i HOME=/work/home USER=ubuntu LOGNAME=ubuntu \
+            PATH=/usr/local/bin:/usr/bin:/bin RUSTUP_HOME=/opt/rustup GIT_TERMINAL_PROMPT=0 \
+            FIXTURE=1 /usr/bin/true 'two words'
+    done
+}
+
+validate_scripts() {
+    for dest in $files; do
+        name=${dest##*/}
+        [ "$dest" != "$binary" ] || continue
+        script=$probe/$name
+        /usr/bin/ln "$next/new/$name" "$script"
+        [ "$(/usr/bin/head -c 10 "$script")" = '#!/bin/sh' ] &&
+            as_service "$server" /bin/sh -n "$script" || die "invalid script $name"
+        case $name in
+            hgl-approve-and-merge) validate_landing ;;
+            hgl-buildwatch) validate_watcher ;;
+            hgl-builder-step) validate_builder ;;
+        esac
+        /usr/bin/rm "$script" "$probe/record-args"
+    done
+}
+
+# Compare a multiset of failed check names per account, including duplicates.
+# Never relay service-controlled detail, fixes or stderr to the deploy account.
+diagnose() {
+    id=$(version "$entry" "$1")
+    config=${entry#*:}
+    as_service "$entry" "$1" config check "$config" >/dev/null || die "$2 config check failed"
+    rc=0
+    /usr/bin/rm -f "$state/report"
+    as_service "$entry" "$1" --config "$config" doctor --json > "$state/report" || rc=$?
+    /usr/bin/jq -sce --argjson rc "$rc" '
+        select(length == 1) | .[0] |
+        select(type == "array" and length > 0 and all(.[];
+          (.name | type == "string" and length > 0 and length <= 256) and
+          (.level == "ok" or .level == "warn" or .level == "fail"))) |
+        map(select(.level == "fail").name) | sort |
+        select(if length > 0 then $rc == 1 else $rc == 0 end)
+    ' "$state/report" > "$state/$2" || die "$2 invalid doctor result"
+    # NoNewPrivileges makes sudo fail inside doctor. Never accept such a
+    # result on both sides without a matching independent, fixed probe.
+    /usr/bin/jq -er --arg user "${entry%%:*}" --arg trains "$trains" '
+        ($trains | split(" ") | map(split(":") | select(.[0] == $user) | .[2])) as $covered |
+        all(.[] | select(startswith("landing train ")) | ltrimstr("landing train ");
+            . as $repo | $covered | index($repo) != null)
+    ' "$state/$2" >/dev/null || die 'uncovered landing train'
+    printf '%s %s %s fail ' "${entry%%:*}" "$2" "$id"
+    /usr/bin/cat "$state/$2"
+}
+
+# The lock reserves a single directory. After a killed check, unlink only
+# our known files there. Never follow a replacement link or sweep siblings.
+clean_probe() {
+    if [ -e "$probe" ] || [ -L "$probe" ]; then
+        protected "$probe" d
+        /usr/bin/rm -f "$probe/hgl-ai" "$probe/hgl-approve-and-merge" \
+            "$probe/hgl-buildwatch" "$probe/hgl-builder-step" \
+            "$probe/record-args" "$probe/buildwatch.last"
+        /usr/bin/rmdir "$probe"
+    fi
+    /usr/bin/rm -f "$state/report" "$state/version" "$state/dispatch" "$state/setpriv"
+}
+
+check() {
+    case $phase in
+        grants-owed|grants-failed|landing-owed|landing-failed) verify_installed "$live" "$active"; return ;;
+        complete) ;;
+        *) die "incomplete $phase, rollback required" ;;
+    esac
+    match_set '' "$active"
+    check_trains || die 'installed landing check failed'
+    /usr/bin/rm -rf "$next"
+    /usr/bin/mkdir "$next"
+    snapshot
+    /usr/bin/mkdir -m 0711 "$probe"
+    trap clean_probe EXIT
+    validate_scripts
+    /usr/bin/ln "$next/new/hgl-ai" "$probe/hgl-ai"
+    candidate=
+    refused=0
+    for entry in $services; do
+        diagnose "$binary" installed
+        [ "$id" = "$installed" ] || die 'installed stamp changed'
+        diagnose "$probe/hgl-ai" candidate
+        candidate=${candidate:-$id}
+        [ "$candidate" = "$id" ] || die 'inconsistent candidate stamp'
+        /usr/bin/jq -en --slurpfile before "$state/installed" --slurpfile after "$state/candidate" '
+            def counts: group_by(.) | map({key: .[0], value: length}) | from_entries;
+            ($before[0] | counts) as $old |
+            all(($after[0] | counts | to_entries[]); .value <= ($old[.key] // 0))
+        ' >/dev/null || refused=1
+    done
+    [ "$refused" = 0 ] || die 'new doctor failure'
+    printf '%s\n' "$candidate" > "$next/commit"
+    sync_set "$next/new"
+    /usr/bin/sync "$next/commit" "$next" "$state"
+    /usr/bin/ln -s "${next##*/}" "$state/checked"
+    /usr/bin/sync "$state"
+    printf 'checked %s over %s\n' "$candidate" "$installed"
+}
+
+replace() {
+    for dest in $files; do
+        tmp=$(/usr/bin/mktemp "$dest.XXXXXXXX")
+        /usr/bin/install -m 0755 "$1/${dest##*/}" "$tmp"
+        /usr/bin/sync "$tmp"
+        /usr/bin/mv -fT "$tmp" "$dest"
+        /usr/bin/sync "${dest%/*}"
+    done
+    match_set '' "$1"
+}
+
+verify_installed() {
+    match_set '' "$2"
+    /usr/bin/sync "$1/journal" "$1"
+    publish_phase "$1" grants-owed
+    if ! as_service "$server" "$binary" --config "${server#*:}" server user apply --dry-run >/dev/null; then
+        publish_phase "$1" grants-failed
+        die 'files changed, installed server grant dry run failed; retry check'
+    fi
+    if [ -n "$trains" ]; then
+        publish_phase "$1" landing-owed
+        if ! check_trains; then
+            publish_phase "$1" landing-failed
+            die 'installed landing check failed; retry check or roll back'
+        fi
+    fi
+    publish_phase "$1" complete
+    echo 'verified installed'
+}
+
+# The live pointer commits the journal and both complete sets together
+# before any destination changes. Until completion only rollback can repair it.
+deploy() {
+    [ "$(/usr/bin/readlink "$state/checked")" = "${next##*/}" ] || die 'check required'
+    /usr/bin/rm "$state/checked"
+    /usr/bin/sync "$state"
+    [ "$phase" = complete ] || die "incomplete $phase"
+    match_set '' "$active"
+    match_set "$next/new" "$next/new"
+    /usr/bin/cp -a "$active" "$next/old"
+    match_set "$next/old" "$active"
+    candidate=$(/usr/bin/cat "$next/commit")
+    /usr/bin/cp "$live/journal" "$next/journal"
+    printf 'install %s over %s\n' "$candidate" "$installed" >> "$next/journal"
+    sync_set "$next/old"
+    sync_set "$next/new"
+    /usr/bin/sync "$next/journal"
+    publish_phase "$next" install
+    /usr/bin/sync "$state"
+    /usr/bin/ln -sfn "${next##*/}" "$state/switch"
+    /usr/bin/mv -Tf "$state/switch" "$state/live"
+    /usr/bin/sync "$state"
+    replace "$next/new"
+    verify_installed "$next" "$next/new"
+}
+
+rollback() {
+    # A stop after the journal rename only owes the grant check.
+    if [ "$action" = rollback ] && [ "$phase" = rollback ]; then
+        verify_installed "$live" "$live/old"
+        return
+    fi
+    [ "$action" = install ] || die 'no install to roll back'
+    match_set "$live/old" "$live/old"
+    publish_phase "$live" rollback
+    replace "$live/old"
+    /usr/bin/cp "$live/journal" "$live/restored"
+    printf 'rollback %s over %s\n' "$previous" "$installed" >> "$live/restored"
+    /usr/bin/sync "$live/restored"
+    /usr/bin/mv -Tf "$live/restored" "$live/journal"
+    /usr/bin/sync "$live"
+    verify_installed "$live" "$live/old"
+}
+
+lock_state
+probe=$base/probe
+case $1 in
+    check|rollback) /usr/bin/rm -f "$state/checked"; /usr/bin/sync "$state" ;;
+esac
+if [ "$1" != status ]; then clean_probe; fi
+read_profile
+identities
+current
+case $live in
+    "$state/a") next=$state/b ;;
+    "$state/b") next=$state/a ;;
+    *) die 'invalid slot' ;;
+esac
+case $1 in
+    check) check; exit ;;
+    status)
+        case $phase in
+            complete|grants-owed|grants-failed|landing-owed|landing-failed) ;;
+            *) /usr/bin/tail -n 5 "$live/journal"; die "incomplete $phase, rollback required" ;;
+        esac
+        match_set '' "$active"
+        printf 'installed %s\nprevious %s\n' "$installed" "$previous"
+        for dest in $files; do printf 'artifact %s\n' "${dest##*/}"; done
+        /usr/bin/tail -n 5 "$live/journal"
+        [ "$phase" = complete ] || die "$phase, retry check"
+        exit ;;
+    install) deploy ;;
+    rollback) rollback ;;
+esac
+/usr/bin/tail -n 1 "$state/live/journal"
