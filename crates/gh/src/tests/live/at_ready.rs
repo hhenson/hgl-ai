@@ -1619,6 +1619,63 @@ async fn ready_publication_of_an_unsent_ahead_intent_is_still_coordinator_owned(
 }
 
 #[tokio::test]
+async fn a_delayed_retirement_spares_the_restored_running_build() {
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let run = running_ready(&t).await;
+    let key = b.state_keys("gate.build.").await.unwrap().remove(0);
+    let fx = t.forge(MERGE, &t.r.m1);
+    let pause = b.pause_write_fixture(&key, 0);
+    let mut stop = Box::pin(t.look(&fx));
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = &mut stop => panic!("missed the retirement write"),
+    }
+    // Both reads saw the replacement. The restored look finishes
+    // before the old coordinator can mark the dispatch retiring.
+    assert_eq!(pulls_read(&fx), 2);
+    fx.api.set(|r| {
+        r.pull(7, &t.r.head);
+    });
+    t.look(&fx).await;
+    tokio::join!(stop, pause.wait());
+    assert_eq!(t.jobs().await[0].1.as_ref(), Some(&run));
+    let raw = b.state_get(&key).await.unwrap().unwrap().value;
+    let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(dispatch.get("retiring").is_none(), "{raw}");
+    let landing = t.landing(&t.r.head, &t.r.m1).await;
+    assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&run.id)));
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_confirmation_after_retirement_defers_the_stop_to_the_next_look() {
+    use crate::forge::http::{Method, Reply};
+    use crate::testutil::forgejo::Hook;
+    use hgl_ai_build::store;
+
+    let Some(t) = Rig::start().await else { return };
+    let run = running_ready(&t).await;
+    let fx = t.forge(MERGE, &t.r.m1);
+    fx.api.on(
+        Method::Get,
+        "pulls/7",
+        3,
+        Hook::Fail(Reply::new(502, "Server Error")),
+    );
+    t.look(&fx).await;
+    assert_eq!(t.jobs().await[0].1.as_ref(), Some(&run));
+    t.look(&fx).await;
+    let stopped = store::run_get(&t.r.b, &run.id).await.unwrap().unwrap();
+    assert_eq!(
+        store::stop_reason(&stopped),
+        Some(format!("superseded by a Ready at {}", &MERGE[..12]).as_str())
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn restored_head_releases_retirement_and_fences_a_delayed_stop() {
     restore_during_stop(First::Sweep).await;
 }

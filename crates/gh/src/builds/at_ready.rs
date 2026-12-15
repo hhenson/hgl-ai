@@ -651,11 +651,18 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 // Reacquire even an interrupted retirement. A concurrent
                 // restoration must defeat either this CAS or the run CAS.
                 if active {
-                    let retiring = Dispatch {
-                        retiring: true,
-                        ..d.clone()
-                    };
-                    save_dispatch(at.bus, &dispatch_key, &retiring, e.revision, None).await?;
+                    d.retiring = true;
+                    let fence = save_dispatch(at.bus, &dispatch_key, &d, e.revision, None).await?;
+                    // A restored look that finished before this write saw
+                    // no marker to release. Check again with it visible.
+                    let confirmed = at.ports.pull(repo, pr).await?;
+                    if confirmed.open && confirmed.head == head {
+                        release_retirement(at.bus, &dispatch_key, &mut d, fence, None).await?;
+                        return Ok(());
+                    }
+                    if !confirmed.open || confirmed.head != pull.head {
+                        return Ok(());
+                    }
                 }
                 let reason = format!("superseded by a Ready at {}", &pull.head[..12]);
                 store::cancel_checked(at.bus, id, Some(revision), Some(&reason), |run, _| {

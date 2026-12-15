@@ -211,6 +211,8 @@ impl Bus {
             },
             _ => nats(&format!("writing state {key}"), e),
         };
+        #[cfg(feature = "integration-tests")]
+        self.before_write(key).await;
         self.guarded(&self.kv_subject(KV_STATE, key), async {
             if value.is_empty() {
                 store
