@@ -9,8 +9,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use hgl_ai_build_client::store;
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
-    BuildCompletion, BuildJob, BuildStatus, Platform, RunRecord, Summary, check_repo,
-    completion_delivery_key, completion_digest, is_builder_inbox, verdict_platform,
+    BUILD_VERSION, BuildCompletion, BuildJob, BuildStatus, Platform, RunRecord, Summary,
+    check_repo, completion_delivery_key, completion_digest, is_builder_inbox, verdict_platform,
 };
 use hgl_ai_proto::{
     Kind, Note, STREAM_NOTES, SUBJECT_PREFIX, check_publisher, parse_stamp, utc_stamp,
@@ -147,8 +147,6 @@ fn submitted_at(id: &str) -> Option<DateTime<Utc>> {
 fn can_end_in(run: &Summary, end: DateTime<Utc>) -> bool {
     run.base.is_some()
         && run.issue.is_some_and(|issue| issue > 0)
-        && run.builder_job
-        && !run.worktree
         && run.reused.is_none()
         && parse_stamp(&run.started_at).is_none_or(|start| start <= end)
 }
@@ -223,15 +221,16 @@ pub async fn read(
             Ok::<_, hgl_ai_bus::BusError>((key, bus.build_get(key).await?))
         }))
         .buffer_unordered(32);
-    let mut candidates = HashMap::new();
-    let mut runs = Vec::new();
+    // A usable row can account for a retained request without contributing a sample.
+    let mut inventory = HashMap::new();
     while let Some((key, entry)) = reads.try_next().await? {
         let Some(entry) = entry else {
             coverage.scan_changed = true;
             continue;
         };
+        let id = key.strip_prefix("run.").expect("run inventory key prefix");
         let record = match serde_json::from_slice::<RunRecord>(&entry.value) {
-            Ok(record) if key.strip_prefix("run.") == Some(&record.summary.id) => record,
+            Ok(record) if id == record.summary.id && record.summary.v == BUILD_VERSION => record,
             _ => {
                 coverage.unreadable_rows += 1;
                 coverage.complete &= !malformed_could_matter(&entry.value, &repos, windows);
@@ -239,7 +238,15 @@ pub async fn read(
             }
         };
         let run = &record.summary;
-        if row_index(run, &repos).is_none() || !can_end_in(run, windows.end) {
+        if row_index(run, &repos).is_some() && run.builder_job && !run.worktree {
+            inventory.insert(id, record);
+        }
+    }
+    let mut candidates = HashMap::new();
+    let mut runs = Vec::new();
+    for (&id, record) in &inventory {
+        let run = &record.summary;
+        if !can_end_in(run, windows.end) {
             continue;
         }
         // A saved result of this execution can predate the confirmed orphan stop.
@@ -260,13 +267,13 @@ pub async fn read(
         if !pending && completion(run).is_some_and(|ended| !windows.contains(ended)) {
             continue;
         }
-        if let Some(job) = completion_job(bus, &record)
+        if let Some(job) = completion_job(bus, record)
             .await?
             .filter(|job| matches_run(job, run))
         {
-            include_gate(&mut runs, &mut coverage, record.summary, &job, true);
+            include_gate(&mut runs, &mut coverage, run.clone(), &job, true);
         } else {
-            candidates.insert(run.id.clone(), record.summary);
+            candidates.insert(id, run);
         }
     }
     // Inspect requests in both windows for missing runs, and go back far enough to
@@ -290,12 +297,13 @@ pub async fn read(
                 && message.subject == note.recipient.subject()
                 && let Some(job) = build_job(&note)
             {
-                if candidates
-                    .get(&job.id)
-                    .is_some_and(|run| matches_run(&job, run))
-                    && let Some(run) = candidates.remove(&job.id)
+                if inventory
+                    .get(job.id.as_str())
+                    .is_some_and(|record| matches_run(&job, &record.summary))
                 {
-                    include_gate(&mut runs, &mut coverage, run, &job, false);
+                    if let Some(run) = candidates.remove(job.id.as_str()) {
+                        include_gate(&mut runs, &mut coverage, run.clone(), &job, false);
+                    }
                 } else if windows.contains(message.time)
                     && repos.iter().any(|r| r.eq_ignore_ascii_case(&job.repo))
                     && job
@@ -303,9 +311,6 @@ pub async fn read(
                         .as_deref()
                         .and_then(verdict_platform)
                         .is_some_and(|p| PLATFORMS.contains(&p))
-                    && keys
-                        .binary_search(&hgl_ai_proto::build::run_key(&job.id))
-                        .is_err()
                 {
                     missing_runs.insert(job.id);
                 }

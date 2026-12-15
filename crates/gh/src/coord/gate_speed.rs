@@ -335,26 +335,8 @@ async fn post_reports(
                 }
                 posted += 1;
                 post.writer = Some(writer.clone());
-                post.prepared = true;
-                post.scan = None;
-                let prepared = save_post(bus, lock, &key, entry.revision, &post).await?;
-                guard.check("posting gate-speed report").await?;
-                post.prepared = false;
-                let revision = save_post(bus, lock, &key, prepared, &post).await?;
-                let result = forge
-                    .post_comment_unless_declined(REPO, ISSUE, &post.body)
-                    .await;
-                if post.observe_refusal(&result) {
-                    save_post(bus, lock, &key, revision, &post).await?;
-                    return result.and(Err(invalid("forge declined the gate-speed report")));
-                }
-                match result {
-                    Ok(CommentOutcome::Posted(_)) => {}
-                    Ok(CommentOutcome::Declined) => unreachable!("a definite refusal was saved"),
-                    Err(e) => {
-                        tracing::warn!(key, "gate-speed report write outcome unknown: {e}");
-                        continue;
-                    }
+                if !dispatch_report(&forge, bus, lock, &key, entry.revision, &mut post).await? {
+                    continue;
                 }
             }
         }
@@ -365,6 +347,47 @@ async fn post_reports(
         Err(invalid("gate speed has more comment batches to reconcile"))
     } else {
         Ok(())
+    }
+}
+
+/// Returns whether the caller can retire the report.
+async fn dispatch_report<G: crate::exec::Gh>(
+    forge: &forge::Adapter<'_, G>,
+    bus: &Bus,
+    lock: &LandLock,
+    key: &str,
+    revision: u64,
+    post: &mut ReportPost,
+) -> Result<bool> {
+    post.prepared = true;
+    post.scan = None;
+    let prepared = save_post(bus, lock, key, revision, post).await?;
+    let guard = Guard::new(Some(bus), Some(lock));
+    guard
+        .check("preparing to post the gate-speed report")
+        .await?;
+    post.prepared = false;
+    let revision = save_post(bus, lock, key, prepared, post).await?;
+    // A hold may arrive while the dispatch intent is being persisted.
+    if let Err(e) = guard.check("posting gate-speed report").await {
+        post.prepared = true;
+        save_post(bus, lock, key, revision, post).await?;
+        return Err(e);
+    }
+    let result = forge
+        .post_comment_unless_declined(REPO, ISSUE, &post.body)
+        .await;
+    if post.observe_refusal(&result) {
+        save_post(bus, lock, key, revision, post).await?;
+        return result.and(Err(invalid("forge declined the gate-speed report")));
+    }
+    match result {
+        Ok(CommentOutcome::Posted(_)) => Ok(true),
+        Ok(CommentOutcome::Declined) => unreachable!("a definite refusal was saved"),
+        Err(e) => {
+            tracing::warn!(key, "gate-speed report write outcome unknown: {e}");
+            Ok(false)
+        }
     }
 }
 
@@ -666,6 +689,82 @@ mod tests {
             stamp(from),
             stamp(from + TimeDelta::days(1)),
         )
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn a_hold_during_the_dispatch_save_leaves_the_report_retryable() {
+        use std::sync::Arc;
+
+        use crate::exec::fake::FakeGh;
+        use crate::forge::forgejo::ForgejoForge;
+        use crate::forge::http::{Method, Reply, scripted::Scripted};
+        use crate::guard::KEY_HOLD;
+
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let (end, key, mut post) = test_report();
+        post.writer = None;
+        let revision = save_post(&bus, &lock, &key, 0, &post).await.unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut settings = crate::testutil::settings();
+        crate::testutil::on_forgejo(&mut settings, REPO, d.path());
+        let script = Arc::new(Scripted::handler(crate::testutil::FORGEJO_API, |req| {
+            assert_eq!(req.method, Method::Post);
+            Ok(Reply::new(201, "{}"))
+        }));
+        let forge: forge::Adapter<'_, FakeGh> = forge::Adapter::Forgejo(
+            ForgejoForge::with_transport(
+                script.clone(),
+                settings.resolved_repo(REPO),
+                settings.role_credential_for(REPO),
+            )
+            .unwrap(),
+        );
+        post.writer = Some("maker".into());
+        let pause = bus.pause_write_fixture(&key, 1);
+        let result = {
+            let dispatch = dispatch_report(&forge, &bus, &lock, &key, revision, &mut post);
+            tokio::pin!(dispatch);
+            tokio::select! {
+                _ = pause.wait() => {}
+                _ = &mut dispatch => panic!("dispatch missed the write barrier"),
+            }
+            bus.state_put(KEY_HOLD, "operator hold").await.unwrap();
+            let (_, result) = tokio::join!(pause.wait(), dispatch);
+            result
+        };
+        assert!(matches!(result, Err(crate::Error::Held { .. })));
+        assert!(script.seen().is_empty());
+        let saved = bus.state_get(&key).await.unwrap().unwrap();
+        let mut recovered: ReportPost = serde_json::from_str(&saved.value).unwrap();
+        assert!(recovered.prepared);
+        assert!(recovered.scan.is_none());
+        assert!(matches!(
+            check_comments(
+                &forge,
+                &Guard::new(Some(&bus), Some(&lock)),
+                &recovered,
+                CommentScan::begin(saved.created).unwrap(),
+                end,
+            )
+            .await,
+            Err(crate::Error::Held { .. })
+        ));
+        assert!(script.seen().is_empty());
+        bus.state_del(KEY_HOLD).await.unwrap();
+        assert!(
+            dispatch_report(&forge, &bus, &lock, &key, saved.revision, &mut recovered)
+                .await
+                .unwrap()
+        );
+        assert_eq!(script.seen().len(), 1);
+        lock.release().await;
     }
 
     #[cfg(feature = "integration-tests")]

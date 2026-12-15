@@ -149,6 +149,61 @@ fn an_unpublished_gate_delays_the_hour_and_a_malformed_foreign_row_does_not() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn an_in_window_gate_delivery_requires_a_usable_matching_run_row() {
+    use hgl_ai_proto::build::run_key;
+
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = crate::live_tests::bus(&hub).await;
+    let now = Utc::now();
+    let end = now + TimeDelta::minutes(1);
+    let windows = Windows::new(end, Duration::from_secs(3600)).unwrap();
+    let mut run = recorded_run(1, RELEASE_REPO, "linux", "not-run", &utc_stamp(now), 0);
+    run.started_at = utc_stamp(now);
+    run.id = format!("{}-000001", now.format("%Y%m%d-%H%M%S"));
+    let job: BuildJob = serde_json::from_value(json!({
+        "v": BUILD_VERSION, "id": run.id, "repo": run.repo, "head": HEAD, "base": BASE,
+        "issue": 7, "reply_to": reply_seat(&run.id).unwrap(), "requester": "controller", "verdict": "linux"
+    }))
+    .unwrap();
+    let note = request::note_to(
+        Seat::new("controller").unwrap(),
+        Seat::new("builder-worker").unwrap(),
+        &job,
+    )
+    .unwrap();
+    bus.send(&note).await.unwrap();
+
+    let key = run_key(&run.id);
+    let mut foreign = run.clone();
+    foreign.repo = "other".into();
+    let mut mismatched = run.clone();
+    mismatched.head = Some(BASE.into());
+    for row in [
+        None,
+        Some(br#"{"repo":"other"}"#.to_vec()),
+        Some(serde_json::to_vec(&foreign).unwrap()),
+        Some(serde_json::to_vec(&mismatched).unwrap()),
+    ] {
+        if let Some(row) = row {
+            bus.build_put(&key, &row).await.unwrap();
+        }
+        let report = read(&bus, windows, end, RELEASE_REPO).await.unwrap();
+        assert_eq!(report.coverage.missing_runs, 1);
+        assert!(!report.coverage.complete);
+        assert_eq!(report.freeze_lift, None);
+        assert!(!report.awaiting_completions());
+    }
+    store::run_put(&bus, &run).await.unwrap();
+    let report = read(&bus, windows, end, RELEASE_REPO).await.unwrap();
+    assert!(report.coverage.complete);
+    assert_eq!(report.coverage.missing_runs, 0);
+    assert_eq!(report.rows[0].current.count, 0);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before_trim() {
     use hgl_ai_proto::build::{BUILD_COMPLETION_VERSION, CompletionProvenance, run_key};
 
