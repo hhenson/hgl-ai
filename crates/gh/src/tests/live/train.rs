@@ -6267,6 +6267,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         base: "main".into(),
         note: Some(NoteState::Ready),
         ready_families: Vec::new(),
+        ready_signers: Vec::new(),
         ready_at: None,
         ready_cleared: None,
         carried_ready_at: None,

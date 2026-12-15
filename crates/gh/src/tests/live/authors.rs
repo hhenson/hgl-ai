@@ -123,7 +123,10 @@ async fn coordinator_preserves_authorship_through_moves_removal_and_new_heads() 
         .unwrap();
     let key = crate::authors::key("alpha", 7);
     let first = b.state_get(&key).await.unwrap().unwrap();
-    assert_eq!(first.value, "family claude\nfamily gpt\ntask 980\n");
+    assert_eq!(
+        first.value,
+        "family claude w1 -\nfamily gpt w1 -\ntask 980\n"
+    );
 
     b.send(&stamped_ready(HEAD)).await.unwrap();
     tree.branch = Some("codex/980-sibling".into());
@@ -305,7 +308,7 @@ async fn stale_stamp_does_not_hold_a_later_ready() {
             .unwrap()
             .unwrap()
             .value,
-        "family claude\nfamily gpt\ntask 980\n"
+        "family claude w1 -\nfamily gpt w1 -\ntask 980\n"
     );
     assert_claude_blocked(&gate(&b).await);
 }
@@ -341,7 +344,7 @@ async fn controller_addressed_ready_survives_a_routing_mode_change() {
             .unwrap()
             .unwrap()
             .value,
-        "family claude\nfamily gpt\ntask 980\n"
+        "family claude w1 -\nfamily gpt w1 -\ntask 980\n"
     );
     assert_claude_blocked(&gate(&b).await);
     let (notes, _) = b
@@ -409,7 +412,7 @@ async fn task_ready_preserves_families_but_only_pr_ready_binds_the_pull_request(
             .unwrap()
             .unwrap()
             .value,
-        "family claude\nfamily gpt\ntask 980\n"
+        "family claude w1 -\nfamily gpt w1 -\ntask 980\n"
     );
 
     let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
@@ -465,7 +468,7 @@ async fn manual_routing_still_records_ready_stamps(coord: Option<Seat>) {
             .unwrap()
             .unwrap()
             .value,
-        "family gpt\ntask 980\n"
+        "family gpt w1 -\ntask 980\n"
     );
 
     let mut shared = settings();
@@ -481,7 +484,7 @@ async fn manual_routing_still_records_ready_stamps(coord: Option<Seat>) {
             .unwrap()
             .unwrap()
             .value,
-        "family claude\nfamily gpt\ntask 980\n"
+        "family claude w1 -\nfamily gpt w1 -\ntask 980\n"
     );
     assert_claude_blocked(&gate(&b).await);
 }
@@ -639,4 +642,95 @@ async fn a_superseded_dispatch_cannot_overwrite_the_landing_review() {
     assert_eq!(b.state_get(&key).await.unwrap().unwrap().value, "null");
     first.release().await;
     second.release().await;
+}
+
+#[tokio::test]
+async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() {
+    use crate::land::check;
+    use crate::testutil::forgejo::{Fixture, git::Repos};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let git = Repos::new();
+    let head = git.head(7);
+    let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
+    let fx = Fixture::with_clone_url("alpha", &remote.url);
+    fx.api.set(|r| {
+        r.main = git.base.clone();
+        r.pull(7, &head);
+        r.change_file(7, "src/lib.rs", "", "new line");
+        r.issue(980);
+    });
+
+    // w1's task tree, w2's Ready after handoff and w3's signed comment
+    // contribute the same family. None of the trees remain at gate time.
+    register_author(&b, "alpha", Family::Gpt).await;
+    let trees = b.trees().await.unwrap();
+    crate::authors::record_round(&b, &[], &trees).await.unwrap();
+    b.tree_del(&trees[0].key()).await.unwrap();
+    let mut ready = stamped_ready(&head);
+    ready.sender = Seat::new("w2").unwrap();
+    crate::authors::record_ready(&b, &ready).await.unwrap();
+    let signed = format!("[codex] (w3) Ready: alpha#7 at {head} (family gpt, model gpt-6.2-sol)");
+    let pr = info(7, &head, "branch", &[comment(1, &signed)]);
+    crate::authors::record_round(&b, &[pr], &[]).await.unwrap();
+    assert!(b.trees().await.unwrap().is_empty());
+
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+        let facts = crate::gate::Facts {
+            pr: crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
+                .await
+                .unwrap(),
+            simple: true,
+            authors: Some(Ok(vec![Family::Gpt])),
+            ..Default::default()
+        };
+        let dispatch = crate::gate::DispatchReview {
+            settings: &fx.s,
+            facts: &facts,
+            closes: None,
+        };
+        for sender in ["w1", "w2", "w3", "r4"] {
+            let mut body = crate::testutil::json("receipt.json");
+            body["head"] = head.clone().into();
+            body["main"] = git.base.clone().into();
+            body["family"] = "gpt".into();
+            body["model"] = "gpt-6.2-sol".into();
+            body["reviewer"] = sender.into();
+            let mut clean = Note::new(
+                Seat::new(sender).unwrap(),
+                fx.s.controller.clone(),
+                Kind::Receipt,
+                body.to_string(),
+            );
+            clean.repo = Some("alpha".into());
+            clean.issue = 7;
+            clean.head = Some(head.clone());
+            clean.receipt_identity = Some((
+                hgl_ai_proto::Role::Reviewer,
+                "gpt".into(),
+                "gpt-6.2-sol".into(),
+            ));
+            b.send(&clean).await.unwrap();
+            let independent = sender == "r4";
+            assert_eq!(
+                dispatch
+                    .confirm(&forge, &b, "alpha", &git.base)
+                    .await
+                    .is_ok(),
+                independent,
+                "{sender}"
+            );
+            let report = Box::pin(check::check(&forge, &fx.s, &b, "alpha", 7, Some(&head)))
+                .await
+                .unwrap();
+            assert_eq!(
+                report.lines[1].status == check::Status::Holds,
+                independent,
+                "{sender}: {}",
+                report.text()
+            );
+        }
+    })
+    .await;
 }

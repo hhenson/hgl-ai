@@ -207,7 +207,9 @@ In practice:
   count. A new head starts with Sol again. A second-family recommendation is advisory.
   Other work, including mixed-family work, requires a clean receipt from a family
   outside the authors' families at that head or by the carry rules below.
-  The bridges record authors' families in `HGL_TREES`. Set
+  The bridges record authors' families in `HGL_TREES`. Both gates exclude every
+  recorded contributor seat from Sol and Astra review, including after handoff,
+  a role change or tree retirement. Set
   `[github.gate.<repo>] review_receipt = false` to exempt a repository.
   An architect can sign off on an owner-bar PR they authored.
   The gate needs evidence of an implementation family before adding the signer's
