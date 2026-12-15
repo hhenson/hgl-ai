@@ -51,7 +51,12 @@ impl std::fmt::Display for ClassifiedError {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("`gh {args}` failed: {msg}")]
-    Command { args: String, msg: String },
+    Command {
+        args: String,
+        msg: String,
+        /// Status reported on stderr before formatting the diagnostic with stdout.
+        http_status: Option<u16>,
+    },
     #[error("GitHub API rate limit reached: {0}")]
     RateLimited(String),
     #[error("GraphQL reserve reached during discovery, retry after {}", .0.reset_at)]

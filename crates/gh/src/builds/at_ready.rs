@@ -224,14 +224,12 @@ fn transient(e: &Error) -> bool {
 /// when checking another PR's retirement. Keep the claim for `resume` while
 /// the cursor and the sweep continue.
 fn retry_claim(e: &Error) -> bool {
-    let status_line = match e {
-        Error::Response { msg, .. } => msg.as_str(),
-        // exec::failure can append the response body to the command's
-        // diagnostic. Only the diagnostic supplies the HTTP status.
-        Error::Command { msg, .. } => msg.split_once(" / ").map_or(msg.as_str(), |(line, _)| line),
+    let status = match e {
+        Error::Response { msg, .. } => crate::exec::http_status(msg),
+        Error::Command { http_status, .. } => *http_status,
         _ => return transient(e),
     };
-    matches!(crate::exec::http_status(status_line), Some(500..=599))
+    matches!(status, Some(500..=599))
 }
 
 /// Serve it beside the coordinator's rounds, until the process ends. `sender` is the seat
@@ -921,18 +919,18 @@ mod tests {
         assert!(!retry_claim(&response("HTTP 404 not found")));
         assert!(!retry_claim(&response("HTTP 422")));
         assert!(!retry_claim(&response("invalid pull request")));
-        let command = |msg: &str| Error::Command {
+    }
+
+    #[test]
+    fn github_ready_claims_use_the_status_from_stderr() {
+        let command = |http_status| Error::Command {
             args: "api pulls/7".into(),
-            msg: msg.into(),
+            msg: "gh: upstream (HTTP 502) / not found (HTTP 404)".into(),
+            http_status,
         };
-        assert!(retry_claim(&command("gh: Bad Gateway (HTTP 502)")));
-        assert!(retry_claim(&command(
-            "gh: Bad Gateway (HTTP 502) / upstream error"
-        )));
-        assert!(!retry_claim(&command("gh: Not Found (HTTP 404)")));
-        assert!(!retry_claim(&command(
-            "gh: Not Found (HTTP 404) / upstream (HTTP 502)"
-        )));
+        assert!(retry_claim(&command(Some(502))));
+        assert!(!retry_claim(&command(Some(404))));
+        assert!(!retry_claim(&command(None)));
     }
 
     #[test]
