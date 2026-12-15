@@ -319,6 +319,130 @@ async fn notified_head_move_never_attributes_the_merge_to_the_replacement() {
 }
 
 #[tokio::test]
+async fn withdrawn_primary_push_survives_a_stale_read_before_mirror_repair() {
+    let (r, main) = Box::pin(stopped_after_primary()).await;
+    let repos = &r.fx.repos;
+    let dispatched = intent(&r).await;
+    let partial = r.records().await[0]["partial_since"].clone();
+    r.withdraw().await;
+    primary(repos, &main, &repos.base);
+    r.round().await;
+    assert_eq!(r.records().await[0]["state"], "partial");
+    assert_eq!(r.records().await[0]["primary_merge"], main);
+    assert_eq!(r.records().await[0]["partial_since"], partial);
+    assert_eq!(intent(&r).await, dispatched);
+    assert_eq!(repos.staged(7).as_ref(), Some(&main));
+    assert_eq!(repos.main(), repos.base);
+    assert_eq!(repos.mirror_main(), repos.base);
+    assert_eq!(posts(&r), 0);
+    assert!(logged(&r.b, 7).await.is_empty());
+    primary(repos, &repos.base, &main);
+    r.round().await;
+    r.round().await;
+    r.assert_once().await;
+    assert_eq!(posts(&r), 1);
+    assert_after_steps(&r, &main, true).await;
+}
+
+#[tokio::test]
+async fn primary_proof_survives_either_checkpoint_loss_and_a_missing_stage() {
+    use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
+    for lose_ask in [false, true] {
+        let r = Rig::new().await;
+        r.receipt(&r.head).await;
+        r.ask().await;
+        let repos = &r.fx.repos;
+        let lock = repos.mirror.join("refs/heads/main.lock");
+        std::fs::write(&lock, "").unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut pass = Box::pin(BEFORE_HOLDS.scope(barrier.clone(), r.round()));
+        tokio::select! {
+            _ = &mut pass => panic!("missed dispatch"),
+            _ = barrier.wait() => {}
+        }
+        let key = intent(&r).await.service_ask.unwrap();
+        if lose_ask {
+            let active = r.b.state_get(&key).await.unwrap().unwrap();
+            r.b.state_put(&key, &active.value).await.unwrap();
+        } else {
+            r.b.state_put("test.fault.intent", "1").await.unwrap();
+        }
+        tokio::join!(barrier.wait(), pass);
+        std::fs::remove_file(lock).unwrap();
+        if !lose_ask {
+            r.b.state_del("test.fault.intent").await.unwrap();
+        }
+        let main = repos.main();
+        assert_ne!(main, repos.base);
+        assert_eq!(repos.mirror_main(), repos.base);
+        let dispatched = intent(&r).await;
+        assert_eq!(dispatched.staged.as_ref().unwrap().pushed(), lose_ask);
+        assert_eq!(
+            r.records().await[0]["primary_merge"].as_str(),
+            (!lose_ask).then_some(main.as_str())
+        );
+        git(
+            &repos.mirror,
+            &["update-ref", "-d", "refs/landing/7", &main],
+        );
+        r.withdraw().await;
+        primary(repos, &main, &repos.base);
+        r.round().await;
+        assert_eq!(r.records().await[0]["state"], "partial");
+        assert_eq!(intent(&r).await, dispatched);
+        assert_eq!(posts(&r), 0);
+        primary(repos, &repos.base, &main);
+        r.round().await;
+        r.round().await;
+        r.assert_once().await;
+        assert_eq!(posts(&r), 1);
+        assert_after_steps(&r, &main, true).await;
+    }
+}
+
+#[tokio::test]
+async fn withdrawn_missing_stage_releases_a_peer_only_after_both_mains_exclude_it() {
+    let mut r = Box::pin(staged_only()).await;
+    let repos = r.fx.repos.clone();
+    let dispatched = intent(&r).await;
+    let staged = repos.staged(7).unwrap();
+    git(
+        &repos.mirror,
+        &["update-ref", "-d", "refs/landing/7", &staged],
+    );
+    r.withdraw().await;
+    queue_peer(&mut r, &repos.base).await;
+    git(
+        &repos.mirror,
+        &["update-ref", "-d", "refs/heads/main", &repos.base],
+    );
+    r.round().await;
+    assert_eq!(intent(&r).await, dispatched);
+    assert_eq!(repos.main(), repos.base);
+    assert_eq!(repos.staged(8), None);
+    git(
+        &repos.mirror,
+        &["update-ref", "refs/heads/main", &repos.base, ""],
+    );
+    r.round().await;
+    r.round().await;
+    let records = r.records().await;
+    let old = records.iter().find(|v| v["pr"] == 7).unwrap();
+    assert_eq!(old["state"], "closed");
+    assert_eq!(old["active"], false);
+    assert!(
+        crate::progress::read(&r.b, "alpha", 7)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(posts(&r), 0);
+    assert!(logged(&r.b, 7).await.is_empty());
+    assert_landed_once(&r.fx, 8, &repos.base);
+    assert_eq!(repos.landings(), 1);
+}
+
+#[tokio::test]
 async fn staging_alone_leaves_the_ask_waiting_without_fencing_a_peer() {
     let mut r = Box::pin(staged_only()).await;
     let repos = r.fx.repos.clone();

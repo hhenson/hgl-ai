@@ -23,6 +23,10 @@ pub(super) struct Record {
     pub state: State,
     pub reason: String,
     pub main: Option<String>,
+    /// Positive evidence from the push or a later primary history read.
+    /// A partial verdict alone can also mean that a ref was unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_merge: Option<String>,
     pub first_check: DateTime<Utc>,
     pub last_check: DateTime<Utc>,
     /// First observed refusal in this episode. Older records start the
@@ -73,6 +77,7 @@ impl Record {
             state: State::Waiting,
             reason: String::new(),
             main: None,
+            primary_merge: None,
             first_check: now,
             last_check: now,
             refused_since: None,

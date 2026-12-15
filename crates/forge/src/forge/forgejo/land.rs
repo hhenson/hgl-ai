@@ -519,6 +519,12 @@ impl ForgejoForge<'_> {
                 _ => return Err(invalid(CHANGED)),
             }
         }
+        if let Some(journal) = self.landing_journal {
+            journal
+                .primary_confirmed(target, &merge)
+                .await
+                .map_err(unfinished)?;
+        }
         match self
             .finish_moved(target, &merge, &r, guard, None)
             .await
@@ -787,6 +793,19 @@ impl ForgejoForge<'_> {
             .await
             .map_err(|_| Error::LandingIncomplete("cannot verify the primary main".into()))?
             .ok_or_else(|| Error::LandingIncomplete("cannot verify a missing main ref".into()))?;
+        if !primary {
+            // A vanished stage need not be present in a fresh workspace.
+            // Exclusion needs both full histories, but no parent objects
+            // for a commit that is on neither host.
+            if recovery.is_some()
+                && (pr.merged || r.main_holds(&r.mirror, &staged).await? != Some(false))
+            {
+                return Err(Error::LandingIncomplete(
+                    "cannot verify the staged merge on the forge's main".into(),
+                ));
+            }
+            return Ok(false);
+        }
         let parents =
             r.ws.parents_of(&staged)
                 .await
@@ -802,18 +821,13 @@ impl ForgejoForge<'_> {
             }
             return Ok(false);
         }
-        if !primary {
-            // Mirror main advances only after the primary push. For the
-            // dispatched ask this distinguishes a stale read from staging
-            // alone, even while the PR still shows its original head.
-            if recovery.is_some()
-                && (pr.merged || r.main_holds(&r.mirror, &staged).await? != Some(false))
-            {
-                return Err(Error::LandingIncomplete(
-                    "cannot verify the staged merge on the forge's main".into(),
-                ));
-            }
-            return Ok(false);
+        if recovery.is_some()
+            && let Some(journal) = self.landing_journal
+        {
+            journal
+                .primary_confirmed(target, &staged)
+                .await
+                .map_err(unfinished)?;
         }
         self.admitted(&target.repo, guard, "finishing an earlier landing")
             .await?;

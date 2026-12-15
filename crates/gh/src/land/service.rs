@@ -401,6 +401,7 @@ impl Attempt<'_> {
                 bus,
                 lock,
                 ask: &key,
+                primary: &Default::default(),
                 recovery: None,
             }
             .record(
@@ -462,6 +463,12 @@ impl Attempt<'_> {
                     .ok_or_else(|| crate::invalid("missing or inconsistent dispatch identity"))?;
                 hgl_ai_proto::check_head(&staged.merge)?;
                 hgl_ai_proto::check_head(&staged.base)?;
+                if r.primary_merge
+                    .as_ref()
+                    .is_some_and(|sha| sha != &staged.merge)
+                {
+                    return Err(crate::invalid("primary checkpoint does not match dispatch"));
+                }
                 recovery = Some(Recovery {
                     staged,
                     closed: std::sync::OnceLock::new(),
@@ -481,10 +488,12 @@ impl Attempt<'_> {
                 .finish(s, bus, now(), state, "no outstanding landing")
                 .await;
         }
+        let primary = std::sync::OnceLock::new();
         let journal = Journal {
             bus,
             lock,
             ask: &key,
+            primary: &primary,
             recovery,
         };
         let adapter = landing_forge(self.gh, s, &r.repo, Some(bus))?.with_landing_journal(&journal);
@@ -495,23 +504,27 @@ impl Attempt<'_> {
         // any result left on the second host.
         if resume && (ask.is_some() || journal.recovery.is_some()) {
             let target = forge::LandingTarget::new(s, &r.repo, r.pr, &r.head)?;
-            match adapter.resume_landing(&target, guard).await {
+            let result = adapter.resume_landing(&target, guard).await;
+            if let Some(merge) = primary.get() {
+                r.primary_merge = Some(merge.clone());
+            }
+            match result {
                 Ok(true) => ask = None,
                 Ok(false) => {
                     if let Some(recovery) = &journal.recovery {
                         if let Some(closed) = recovery.closed.get() {
                             return self.finish_closed(r, lock, closed).await;
                         }
-                        // A direct push was already verified on primary at
-                        // handoff. Two later stale reads cannot undo it.
-                        if recovery.staged.adopted_on.is_some() {
+                        // A later stale view cannot undo a confirmed push,
+                        // whether dispatched here or adopted from direct Land.
+                        if recovery.staged.pushed() || r.primary_merge.is_some() {
                             return r
                                 .finish(
                                     s,
                                     bus,
                                     now(),
                                     State::Partial,
-                                    "awaiting confirmation of the direct push",
+                                    "awaiting confirmation of the primary push",
                                 )
                                 .await;
                         }
@@ -626,6 +639,7 @@ impl Attempt<'_> {
             repo: &r.repo,
             pr: r.pr,
             key: &key,
+            primary: &primary,
             checked_ask,
         };
         let opts = LandOpts {
@@ -653,6 +667,9 @@ impl Attempt<'_> {
             Some(&front),
         ))
         .await;
+        if let Some(merge) = primary.into_inner() {
+            r.primary_merge = Some(merge);
+        }
         let (state, reason) = match result {
             Ok(l) if l.outcome.is_landed() => (State::Landed, "landed"),
             Ok(l)
@@ -796,10 +813,55 @@ pub(super) struct Journal<'a> {
     pub(super) bus: &'a Bus,
     pub(super) lock: &'a LandLock,
     pub(super) ask: &'a str,
+    pub(super) primary: &'a std::sync::OnceLock<String>,
     pub(super) recovery: Option<Recovery>,
 }
 
 impl forge::LandingJournal for Journal<'_> {
+    fn primary_confirmed<'a>(
+        &'a self,
+        target: &'a forge::LandingTarget,
+        merge: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // Save the same proof with a partial ask if the journal write
+            // fails. A successful journal survives loss of the ask CAS.
+            self.primary.get_or_init(|| merge.to_owned());
+            if self.recovery.as_ref().is_some_and(|r| r.staged.pushed()) {
+                return Ok(());
+            }
+            let (repo, pr) = (&target.repo, target.number);
+            let mut p = progress::read(self.bus, repo, pr)
+                .await?
+                .filter(|p| {
+                    p.head == target.head
+                        && p.by == Lander::Controller
+                        && !p.pre_dispatch
+                        && p.pending_dispatch()
+                        && p.service_ask.as_deref() == Some(self.ask)
+                })
+                .ok_or_else(|| crate::invalid("missing primary dispatch owner"))?;
+            let staged = p
+                .staged
+                .as_mut()
+                .filter(|s| s.merge == merge)
+                .ok_or_else(|| crate::invalid("missing primary dispatch identity"))?;
+            staged.primary_confirmed = true;
+            let change = intent::Change::Write(Box::new(p));
+            if let Err(e) = intent::change(self.bus, self.lock, repo, pr, &change).await {
+                if matches!(e, Error::LeaseLost(_)) {
+                    return Err(e);
+                }
+                // Replication of the verified push is still owed under this lease.
+                self.lock
+                    .confirm("replicating after a journal error")
+                    .await?;
+                tracing::warn!(repo, pr, "could not journal the primary push");
+            }
+            Ok(())
+        })
+    }
+
     fn recovery_stage(&self) -> Option<(&str, &str)> {
         self.recovery
             .as_ref()
@@ -837,6 +899,7 @@ impl forge::LandingJournal for Journal<'_> {
             let stage = progress::Staged {
                 base: base.into(),
                 merge: merge.into(),
+                primary_confirmed: true,
                 adopted_on: Some(main),
             };
             let change = intent::dispatch(&p, Some((self.ask.into(), stage)));
@@ -942,12 +1005,13 @@ struct Current<'a> {
     repo: &'a str,
     pr: u64,
     key: &'a str,
+    primary: &'a std::sync::OnceLock<String>,
     checked_ask: Option<CheckedAsk>,
 }
 
 impl FrontCheck for Current<'_> {
-    fn ask_key(&self) -> Option<&str> {
-        Some(self.key)
+    fn service_dispatch(&self) -> Option<(&str, &std::sync::OnceLock<String>)> {
+        Some((self.key, self.primary))
     }
 
     fn current<'a>(

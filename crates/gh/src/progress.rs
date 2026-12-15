@@ -46,6 +46,9 @@ pub(crate) struct HeadMoved {
 pub(crate) struct Staged {
     pub base: String,
     pub merge: String,
+    /// Primary accepted this exact dispatch. The mirror can still be behind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary_confirmed: bool,
     /// A service taking over a direct push can first see main at or past
     /// the merge. Keep that ask's checkpoint distinct from the first parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -53,6 +56,10 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
+    pub fn pushed(&self) -> bool {
+        self.primary_confirmed || self.adopted_on.is_some()
+    }
+
     pub fn ask_main(&self) -> &str {
         self.adopted_on.as_deref().unwrap_or(&self.base)
     }

@@ -1176,6 +1176,15 @@ held lock, or a pin merge recorded since the first scan, is `WAIT`, the source `
 read point and the merge request cannot be excluded; the third read point then blocks with
 everything kept.
 
+Before replication the service records primary confirmation on the exact
+dispatch. The ask also saves the merge SHA with its partial result. Either
+checkpoint keeps recovery active across withdrawal or a stale primary read.
+A partial result alone can mean an unreadable ref. Without push evidence or
+a forge acknowledgement, the service can retire a dispatch once both main
+histories exclude its SHA, even if the temporary stage has disappeared.
+Repair and acknowledgement still require the original base and head as
+the merge's ordered parents.
+
 If both hosts hold the staged merge and the original head closes or changes
 base without acknowledgement, the service keeps `closed_stage` in the PR's
 landing record. This closed state preserves the ask and merge SHA after the
