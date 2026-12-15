@@ -476,7 +476,7 @@ mod live_tests {
                 reviewer: "r22".into(),
                 model: "gpt-6.2-sol".into(),
             };
-            SolApproval::record(&b, repo, pr, Some(approval))
+            SolApproval::record(&b, repo, pr, 0, Some(approval))
                 .await
                 .unwrap();
         }

@@ -2281,6 +2281,10 @@ pub async fn record_ask_review(
     verified_main: Option<&str>,
 ) -> Result<()> {
     let LandAsk { repo, pr, head, .. } = ask;
+    // A replacement must still own the revision it validated against. On
+    // conflict refuse publication so a retry checks the new target afresh.
+    let record = bus.state_get(&policy::SolApproval::key(repo, *pr)).await?;
+    let revision = record.as_ref().map_or(0, |r| r.revision);
     let mut asks = queue::history(bus, s).await?;
     // The queue coalesces by head. The review decision also depends on
     // the base verified by the build citations (or live main without builds).
@@ -2290,7 +2294,7 @@ pub async fn record_ask_review(
         if base.is_none() {
             base = Some(forge.main_head(repo).await?);
         }
-        if let Some(record) = bus.state_get(&policy::SolApproval::key(repo, *pr)).await?
+        if let Some(record) = record
             && let Some(saved) = serde_json::from_str::<Option<policy::SolApproval>>(&record.value)
                 .map_err(|_| crate::invalid("invalid Sol approval"))?
             && saved.head == *head
@@ -2322,8 +2326,14 @@ pub async fn record_ask_review(
             ));
         }
         approval = report.sol;
+    } else if revision != 0
+        && let Some(verified) = verified_main
+        && forge.main_head(repo).await? != verified
+    {
+        // A retry without retained Sol evidence must not clear a newer approval either.
+        return Err(crate::invalid("main changed after Land verification"));
     }
-    policy::SolApproval::record(bus, repo, *pr, approval).await
+    policy::SolApproval::record(bus, repo, *pr, revision, approval).await
 }
 
 /// Read every fact of `repo#pr` at `asked` (else its present head) and of the repository's

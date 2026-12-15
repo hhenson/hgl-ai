@@ -304,13 +304,14 @@ impl SolApproval {
         bus: &hgl_ai_bus::Bus,
         repo: &str,
         pr: u64,
+        revision: u64,
         approval: Option<Self>,
     ) -> crate::Result<()> {
-        let key = Self::key(repo, pr);
-        if approval.is_some() || bus.state_get(&key).await?.is_some() {
-            bus.state_put(
-                &key,
+        if approval.is_some() || revision != 0 {
+            bus.state_update(
+                &Self::key(repo, pr),
                 &serde_json::to_string(&approval).expect("approval encodes"),
+                revision,
             )
             .await?;
         }

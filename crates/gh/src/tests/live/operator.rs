@@ -530,7 +530,7 @@ async fn a_duplicate_land_ask_keeps_its_sol_approval() {
         reviewer: "r2".into(),
         model: "gpt-6.2-sol".into(),
     };
-    SolApproval::record(&b, "alpha", 7, Some(original))
+    SolApproval::record(&b, "alpha", 7, 0, Some(original))
         .await
         .unwrap();
     let before = b.state_get(&key).await.unwrap().unwrap();
@@ -555,15 +555,16 @@ async fn a_duplicate_land_ask_keeps_its_sol_approval() {
 async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
     use crate::gate::policy::SolApproval;
     use crate::testutil::forgejo::git::Repos;
+    use tokio::sync::oneshot;
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let git = Repos::new();
     let head = git.head(7);
-    let main = git.advance_main();
+    let first = "d".repeat(40);
     let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
     let fx = Fixture::with_clone_url("alpha", &remote.url);
     fx.api.set(|r| {
-        r.main = main.clone();
+        r.main = git.base.clone();
         r.pull(7, &head);
         r.change_file(7, "src/lib.rs", "", "new line");
         r.issue(980);
@@ -573,7 +574,7 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
         .unwrap();
     let mut body = crate::testutil::json("receipt.json");
     body["head"] = head.clone().into();
-    body["main"] = main.clone().into();
+    body["main"] = git.base.clone().into();
     body["family"] = "gpt".into();
     body["model"] = "gpt-6.2-sol".into();
     let mut receipt = Note::new(
@@ -592,17 +593,17 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
     ));
     b.send(&receipt).await.unwrap();
     let mut approval = SolApproval {
-        main: git.base.clone(),
+        main: first.clone(),
         head: head.clone(),
         reviewer: "r1".into(),
         model: "gpt-6.2-sol".into(),
     };
-    SolApproval::record(&b, "alpha", 7, Some(approval.clone()))
+    SolApproval::record(&b, "alpha", 7, 0, Some(approval.clone()))
         .await
         .unwrap();
     b.send(&control(
         "alpha",
-        &format!("Land: alpha#7 head {head} onto main {}", git.base),
+        &format!("Land: alpha#7 head {head} onto main {first}"),
     ))
     .await
     .unwrap();
@@ -610,9 +611,37 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
         .await
         .unwrap()
         .remove(0);
-    ask.body = format!("Land: alpha#7 head {head} onto main {main}");
+    ask.body = format!("Land: alpha#7 head {head} onto main {}", git.base);
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+        // Pause the first replacement after it read main over Git. Let the
+        // next base win and publish its ask before the first one resumes.
+        let (arrived, held) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        fx.api
+            .on(Method::Get, "issues/980", 1, Hook::Hold(arrived, wait));
+        let replace = async |ask: &land::queue::LandAsk, base: &str| {
+            Box::pin(land::check::record_ask_review(
+                &forge,
+                &fx.s,
+                &b,
+                ask,
+                Some(base),
+            ))
+            .await
+        };
+        let mut delayed = Box::pin(replace(&ask, &git.base));
+        tokio::select! {
+            result = &mut delayed => panic!("missed the issue read: {result:?}"),
+            arrived = held => arrived.unwrap(),
+        }
+        let main = git.advance_main();
+        fx.api.set(|r| {
+            r.commit(&main, &git.base);
+            r.main = main.clone();
+        });
+        let mut newest = ask.clone();
+        newest.body = format!("Land: alpha#7 head {head} onto main {main}");
         let report = Box::pin(land::check::check(
             &forge,
             &fx.s,
@@ -630,15 +659,16 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
             "{}",
             report.text()
         );
-        Box::pin(land::check::record_ask_review(
-            &forge,
-            &fx.s,
-            &b,
-            &ask,
-            Some(&main),
-        ))
-        .await
-        .unwrap();
+        replace(&newest, &main).await.unwrap();
+        b.send(&control("alpha", &newest.body)).await.unwrap();
+        resume.send(()).unwrap();
+        assert!(matches!(
+            delayed.await,
+            Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+        ));
+        let retry = replace(&ask, &git.base).await.unwrap_err();
+        assert!(retry.to_string().contains("main changed"), "{retry}");
+        replace(&newest, &main).await.unwrap();
         let saved = b
             .state_get(&SolApproval::key("alpha", 7))
             .await
