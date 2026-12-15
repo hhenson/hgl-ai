@@ -1512,6 +1512,65 @@ async fn running_ready(t: &Rig) -> hgl_ai_proto::build::Summary {
 }
 
 #[tokio::test]
+async fn replay_after_retirement_release_keeps_the_provisional_claims_queue_age() {
+    use hgl_ai_build::{fleet_health, store};
+    use hgl_ai_proto::build::run_key;
+
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let restored = t.forge(&t.r.head, &t.r.m1);
+    t.ready(&t.r.head, "[codex] Ready").await;
+    t.look(&restored).await;
+    let (job, run) = t.jobs().await.remove(0);
+    let queued = run.unwrap();
+    let key = run_key(&job.id);
+    let inbox = builder_inbox(&queued.host).unwrap();
+    let delivery = b.builder_deliveries(&inbox).await.unwrap().remove(0);
+    assert_eq!(delivery.job.id, job.id);
+    let seq = delivery.seq;
+    let mut running = queued.clone();
+    running.status = BuildStatus::Running;
+    let base = b.build_revision(&key).await.unwrap();
+    let claim = store::claim_running(b, &running, base, seq).await.unwrap();
+
+    // Crash before the second gate check. Interrupt the retirement after
+    // the dispatch CAS, then restore the head before builder replay.
+    let stop = b.pause_write_fixture(&key, 0);
+    let moved = t.forge(MERGE, &t.r.m1);
+    tokio::select! {
+        _ = stop.wait() => {}
+        () = t.look(&moved) => panic!("missed the retirement stop"),
+    }
+    t.look(&restored).await;
+    let fence = b.build_revision(&key).await.unwrap();
+    assert_ne!(fence, claim);
+    assert!(store::rollback_claim(b, &queued, claim, seq).await.is_err());
+    store::rollback_claim(b, &queued, fence, seq).await.unwrap();
+    let history = b.build_history(&key).await.unwrap();
+    let latest = history.last().unwrap();
+    let row: serde_json::Value = serde_json::from_slice(&latest.value).unwrap();
+    assert_eq!(row["stop_delivery"], seq);
+    assert_eq!(row["rolled_back_claim"], fence);
+    assert!(matches!(
+        store::queue_origin(latest.revision, &history),
+        Some(store::QueueOrigin::Dispatch)
+    ));
+
+    let now = hgl_ai_proto::parse_stamp(&delivery.dispatched_at).unwrap() + TimeDelta::seconds(960);
+    let snapshot = fleet_health::read(b, now).await.unwrap();
+    let findings = fleet_health::evaluate(
+        &Default::default(),
+        Duration::from_secs(3600),
+        &snapshot,
+        now,
+    );
+    assert!(findings.iter().any(|f| matches!(f,
+        fleet_health::Finding::QueuedBuild { build_id, elapsed_secs: 960, .. } if build_id == &job.id
+    )));
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn a_landing_on_a_sleeping_run_takes_ownership_before_waiting() {
     let Some(t) = Rig::start().await else { return };
     let b = &t.r.b;

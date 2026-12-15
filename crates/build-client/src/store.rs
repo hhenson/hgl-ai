@@ -330,6 +330,7 @@ pub fn queue_origin(revision: u64, history: &[hgl_ai_bus::BuildEntry]) -> Option
         status: BuildStatus,
         reason: Option<String>,
         rolled_back_claim: Option<u64>,
+        claim_base: Option<u64>,
     }
     let mut entries = history
         .iter()
@@ -343,11 +344,21 @@ pub fn queue_origin(revision: u64, history: &[hgl_ai_bus::BuildEntry]) -> Option
     let mut truncated = history.len() >= hgl_ai_bus::BUILD_HISTORY as usize;
     let mut retry = false;
     let mut rollback = None;
+    let mut copies: Option<(u64, &[u8])> = None;
     for entry in entries {
+        // Releasing retirement fences a delayed stop by copying the run
+        // verbatim. Only follow adjacent copies of the exact rolled-back
+        // claim, never progress, a new claim or an unmarked legacy row.
+        if let Some((base, bytes)) = copies
+            && entry.revision > base
+            && entry.value == bytes
+        {
+            continue;
+        }
+        copies = None;
         let state: State = serde_json::from_slice(&entry.value).ok()?;
-        // The second gate check can undo exactly one provisional claim.
-        // Never skip a real start or another writer's intervening revision.
         if state.status == BuildStatus::Running && rollback.take() == Some(entry.revision) {
+            copies = state.claim_base.map(|base| (base, entry.value.as_slice()));
             continue;
         }
         if state.status != BuildStatus::Queued {
@@ -398,8 +409,8 @@ pub async fn run_update_revision(bus: &Bus, s: &Summary, revision: u64) -> Resul
         .await?)
 }
 
-/// Undo a provisional Running CAS before execution. The CAS and the history
-/// marker refer to the same revision, even on recovery after a restart.
+/// Undo a provisional Running CAS before execution. The CAS and rollback
+/// marker use the latest revision, including a retirement fence on replay.
 pub async fn rollback_claim(
     bus: &Bus,
     queued: &Summary,
@@ -450,7 +461,22 @@ pub async fn claim_running(
     revision: u64,
     seq: u64,
 ) -> Result<u64, StoreError> {
-    let bytes = progress_bytes(bounded(s), seq)?;
+    // Only one claim can win against this revision. Fence copies retain
+    // that identity, even if a later start has the same delivery and summary.
+    #[derive(serde::Serialize)]
+    struct Claim {
+        #[serde(flatten)]
+        live: LiveRun,
+        claim_base: u64,
+    }
+    let bytes = serde_json::to_vec(&Claim {
+        live: LiveRun {
+            summary: bounded(s),
+            stop_delivery: Some(seq),
+        },
+        claim_base: revision,
+    })
+    .map_err(|e| StoreError::Other(e.to_string()))?;
     Ok(bus
         .build_update_revision(&run_key(&s.id), &bytes, revision)
         .await?)
