@@ -1,6 +1,6 @@
 //! Hourly gate speed from retained run summaries and the requests that identify gates.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -11,7 +11,7 @@ use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildCompletion, BuildJob, BuildStatus, CompletionProvenance, Platform,
     RunRecord, Summary, builder_label, check_repo, completion_delivery_key, completion_digest,
-    is_builder_inbox, verdict_platform,
+    is_builder_inbox, run_key, verdict_platform,
 };
 use hgl_ai_proto::{
     Kind, Note, STREAM_NOTES, SUBJECT_PREFIX, Seat, check_publisher, parse_stamp, utc_stamp,
@@ -253,6 +253,23 @@ async fn refused(bus: &Bus, delivery: &Delivery, label: &str) -> hgl_ai_bus::Res
     }))
 }
 
+async fn builder_ack_floor(
+    bus: &Bus,
+    inbox: &Seat,
+    ack_floors: &mut HashMap<Seat, u64>,
+) -> hgl_ai_bus::Result<u64> {
+    if let Some(&floor) = ack_floors.get(inbox) {
+        return Ok(floor);
+    }
+    let floor = match bus.inbox_info(inbox).await {
+        Ok(info) if info.filter_subjects.contains(&inbox.subject()) => info.ack_floor,
+        Ok(_) | Err(BusError::ConsumerNotFound(_)) => 0,
+        Err(e) => return Err(e),
+    };
+    ack_floors.insert(inbox.clone(), floor);
+    Ok(floor)
+}
+
 /// A request in retained history can already have been ACKed. A builder durable's
 /// floor and builder-bound refusal are independent evidence about recovery.
 async fn can_recover(
@@ -281,20 +298,7 @@ async fn can_recover(
         if !orphan {
             return Ok(true);
         }
-        let floor = match ack_floors.get(&delivery.inbox) {
-            Some(floor) => *floor,
-            None => {
-                let floor = match bus.inbox_info(&delivery.inbox).await {
-                    Ok(info) if info.filter_subjects.contains(&delivery.inbox.subject()) => {
-                        info.ack_floor
-                    }
-                    Ok(_) | Err(BusError::ConsumerNotFound(_)) => 0,
-                    Err(e) => return Err(e),
-                };
-                ack_floors.insert(delivery.inbox.clone(), floor);
-                floor
-            }
-        };
+        let floor = builder_ack_floor(bus, &delivery.inbox, ack_floors).await?;
         if delivery.seq > floor && !refused(bus, delivery, label).await? {
             return Ok(true);
         }
@@ -346,7 +350,7 @@ pub async fn read(
     .buffer_unordered(32);
     // A usable row can account for a retained request without contributing a sample.
     let mut inventory = HashMap::new();
-    let mut unproved = BTreeSet::new();
+    let mut unproved = BTreeMap::new();
     let mut unreadable = BTreeSet::new();
     let mut runs = Vec::new();
     while let Some((id, evidence)) = reads.try_next().await? {
@@ -364,7 +368,7 @@ pub async fn read(
             Err(e) => return Err(e.into()),
         };
         if proved.is_none() {
-            unproved.insert(id);
+            unproved.insert(id, entry.revision);
         }
         if let Some(BuildCompletion { summary, job, .. }) = proved {
             let relevant =
@@ -379,14 +383,14 @@ pub async fn read(
                 if in_window {
                     include_gate(&mut runs, &mut coverage, summary.clone(), &job, true);
                 }
-                inventory.insert(id, (summary, entry.revision, true));
+                inventory.insert(id, (summary, true));
             }
         } else if let Some(record) =
             record.filter(|r| id == r.summary.id && r.summary.v == BUILD_VERSION)
         {
             let run = record.summary;
             if row_index(&run, &repos).is_some() && run.builder_job && !run.worktree {
-                inventory.insert(id, (run, entry.revision, false));
+                inventory.insert(id, (run, false));
             }
         } else {
             coverage.unreadable_rows += usize::from(unreadable.insert(id));
@@ -394,7 +398,7 @@ pub async fn read(
         }
     }
     let mut candidates = HashMap::new();
-    for (&id, (run, _, proved)) in &inventory {
+    for (&id, (run, proved)) in &inventory {
         if *proved || !possible_gate_run(run) {
             continue;
         }
@@ -427,7 +431,7 @@ pub async fn read(
     let mut deliveries: HashMap<String, Vec<Delivery>> = HashMap::new();
     let mut legacy_jobs = HashMap::new();
     let since = (unproved
-        .iter()
+        .keys()
         .find_map(|id| submitted_at(id))
         .map_or(windows.previous_start, |at| at.min(windows.previous_start))
         - REQUEST_GRACE)
@@ -451,7 +455,7 @@ pub async fn read(
                         .as_deref()
                         .and_then(verdict_platform)
                         .is_some_and(|p| PLATFORMS.contains(&p));
-                if gate && unproved.contains(job.id.as_str()) {
+                if gate && unproved.contains_key(job.id.as_str()) {
                     deliveries
                         .entry(job.id.clone())
                         .or_default()
@@ -464,7 +468,7 @@ pub async fn read(
                 }
                 if inventory
                     .get(job.id.as_str())
-                    .is_some_and(|(run, _, _)| matches_run(&job, run))
+                    .is_some_and(|(run, _)| matches_run(&job, run))
                 {
                     if candidates
                         .get(job.id.as_str())
@@ -481,6 +485,7 @@ pub async fn read(
         },
     )
     .await?;
+    let mut ack_floors = HashMap::new();
     let mut recovered =
         stream::iter(deliveries.iter().map(|(id, known)| async move {
             (id.as_str(), delivered_run(bus, windows, known).await)
@@ -498,12 +503,28 @@ pub async fn read(
             Err(e) => return Err(e),
         };
         let in_window = completion(&run).is_none_or(|end| windows.contains(end));
+        let publishing = (in_window || candidates.contains_key(id))
+            && inventory.get(id).is_some_and(|(saved, _)| {
+                awaiting_terminal(saved) && matches_run(&delivery.job, saved)
+            })
+            && delivery.at >= oldest_request
+            && delivery.seq > builder_ack_floor(bus, &delivery.inbox, &mut ack_floors).await?;
+        // The builder stores its proof before the run CAS and ACKs afterward.
+        // Recheck the scanned revision after observing the delivery's settlement.
+        if bus.build_revision(&run_key(id)).await? != unproved[id] {
+            coverage.scan_changed = true;
+            continue;
+        }
         let candidate = candidates.remove(id).is_some();
         let legacy = legacy_jobs.remove(id).is_some();
+        if publishing {
+            coverage.pending_runs += 1;
+            continue;
+        }
         // A different request with the same build ID can still be missing.
         let missing = missing_deliveries.remove(&delivery.seq).is_some();
         if (in_window || candidate || legacy || missing)
-            && inventory.get(id).is_none_or(|(saved, _, _)| *saved != run)
+            && inventory.get(id).is_none_or(|(saved, _)| *saved != run)
         {
             coverage.unreadable_rows += usize::from(unreadable.insert(id));
             coverage.complete = false;
@@ -524,7 +545,6 @@ pub async fn read(
         );
     }
     let mut missing_runs: BTreeSet<_> = missing_deliveries.into_values().collect();
-    let mut ack_floors = HashMap::new();
     for (id, run) in candidates {
         if !awaiting_terminal(run) {
             coverage.missing_requests += 1;
@@ -565,13 +585,7 @@ pub async fn read(
             coverage.pending_runs += 1;
             continue;
         }
-        if orphan
-            && !known.is_empty()
-            && bus
-                .build_revision(&hgl_ai_proto::build::run_key(id))
-                .await?
-                != inventory[id].1
-        {
+        if orphan && !known.is_empty() && bus.build_revision(&run_key(id)).await? != unproved[id] {
             // A recovered result can have been written before its delivery was ACKed.
             coverage.scan_changed = true;
         }

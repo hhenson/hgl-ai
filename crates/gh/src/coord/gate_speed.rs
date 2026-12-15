@@ -1417,6 +1417,179 @@ mod tests {
 
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
+    async fn an_inflight_terminal_cas_holds_the_cursor_until_the_page_can_be_reserved() {
+        use hgl_ai_build_client::{request, store};
+        use hgl_ai_proto::build::{
+            BUILD_VERSION, BuildJob, BuildStatus, Summary, reply_seat, run_key,
+        };
+        use serde_json::json;
+
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let writer = crate::live_tests::bus(&hub).await;
+        let settings = crate::testutil::settings();
+        let end = hour_ending(Utc::now().timestamp()).unwrap() + TimeDelta::hours(1);
+        let through = utc_stamp(end - TimeDelta::hours(1));
+        let stamp = utc_stamp(end);
+        let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        bus.state_put(CURSOR_KEY, &through).await.unwrap();
+
+        let recipient = hgl_ai_proto::Seat::new("builder-gate-worker").unwrap();
+        let mut inbox = bus.inbox(&recipient).await.unwrap();
+        let fixture =
+            |index: u32, platform: &str| {
+                let started = end - TimeDelta::minutes(9);
+                let id = format!("{}-{index:06x}", started.format("%Y%m%d-%H%M%S"));
+                let job: BuildJob = serde_json::from_value(json!({
+                "v": BUILD_VERSION, "id": id, "repo": settings.release.repo,
+                "head": "1".repeat(40), "base": "2".repeat(40), "issue": 7,
+                "reply_to": reply_seat(&id).unwrap(), "requester": "controller", "verdict": platform
+            })).unwrap();
+                let run: Summary = serde_json::from_value(json!({
+                "v": BUILD_VERSION, "id": id, "repo": job.repo, "head": job.head, "base": job.base,
+                "issue": job.issue, "builder_job": true, "executor": "local", "platform": platform,
+                "host": "gate-worker", "status": "pass", "started_at": utc_stamp(started),
+                "ended_at": utc_stamp(started + TimeDelta::minutes(8)), "wall_ms": 480_000,
+                "steps": [], "log_dir": ""
+            })).unwrap();
+                (job, run)
+            };
+        let submit = async |job: &BuildJob| {
+            let note =
+                request::note_to(settings.controller.clone(), recipient.clone(), job).unwrap();
+            bus.send(&note).await.unwrap().seq
+        };
+        let (mac_job, mac) = fixture(1, "macos");
+        let seq = submit(&mac_job).await;
+        let mac_note = inbox
+            .fetch(1, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(mac_note.seq, seq);
+        assert!(
+            store::run_put_claimed(&writer, &mac, &mac_job, seq)
+                .await
+                .unwrap()
+        );
+        mac_note.ack().await.unwrap();
+
+        let (job, linux) = fixture(2, "linux");
+        let seq = submit(&job).await;
+        let linux_note = inbox
+            .fetch(1, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(linux_note.seq, seq);
+        let running = Summary {
+            status: BuildStatus::Running,
+            ended_at: None,
+            wall_ms: 0,
+            ..linux.clone()
+        };
+        store::run_put(&writer, &running).await.unwrap();
+        let key = run_key(&job.id);
+        let running_revision = bus.build_revision(&key).await.unwrap();
+        let assert_waiting = async |result: Result<()>| {
+            assert!(
+                matches!(&result, Err(crate::Error::Invalid(message)) if message.contains("awaits terminal run records")),
+                "{result:?}"
+            );
+            assert_eq!(
+                bus.state_get(CURSOR_KEY).await.unwrap().unwrap().value,
+                through
+            );
+            assert!(bus.state_get(PAGE_KEY).await.unwrap().is_none());
+            assert!(bus.state_keys(REPORT_PREFIX).await.unwrap().is_empty());
+        };
+        assert_waiting(evaluate(&bus, &settings, end, end, &lock).await).await;
+
+        let before_cas = writer.pause_write_fixture(&key, 0);
+        let publish = async {
+            assert!(
+                store::run_put_claimed(&writer, &linux, &job, seq)
+                    .await
+                    .unwrap()
+            );
+            linux_note.ack().await.unwrap();
+        };
+        tokio::pin!(publish);
+        tokio::select! {
+            _ = before_cas.wait() => {}
+            () = &mut publish => panic!("missed terminal run CAS"),
+        }
+        assert!(
+            store::completion_result(&bus, &linux.host, &job, seq)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(bus.build_revision(&key).await.unwrap(), running_revision);
+        assert_waiting(evaluate(&bus, &settings, end, end, &lock).await).await;
+
+        // Read the Running revision, then let the terminal CAS and ACK finish before
+        // that same evaluation checks whether the delivery can still publish.
+        let after_read = bus.pause_write_fixture(&format!("after-read:{key}"), 0);
+        let (stale, ()) = tokio::join!(evaluate(&bus, &settings, end, end, &lock), async {
+            after_read.wait().await;
+            tokio::join!(&mut publish, before_cas.wait());
+            assert!(bus.inbox_info(&recipient).await.unwrap().ack_floor >= seq);
+            after_read.wait().await;
+        });
+        assert_waiting(stale).await;
+
+        evaluate(&bus, &settings, end, end, &lock).await.unwrap();
+        let reservation = bus.state_get(PAGE_KEY).await.unwrap().unwrap();
+        let page: Page = serde_json::from_str(&reservation.value).unwrap();
+        assert_eq!(page.end, end);
+        assert!(!page.sent);
+        assert_eq!(
+            bus.state_get(CURSOR_KEY).await.unwrap().unwrap().value,
+            stamp
+        );
+        assert_eq!(
+            bus.state_keys(REPORT_PREFIX).await.unwrap(),
+            [format!("{REPORT_PREFIX}{stamp}")]
+        );
+        evaluate(&bus, &settings, end, end, &lock).await.unwrap();
+        assert_eq!(
+            bus.state_get(PAGE_KEY).await.unwrap().unwrap().revision,
+            reservation.revision
+        );
+        publish_page(&bus, &settings, &lock).await.unwrap();
+        let page = bus
+            .owner_event_last(GATE_SPEED_PAGE)
+            .await
+            .unwrap()
+            .unwrap();
+        publish_page(&bus, &settings, &lock).await.unwrap();
+        assert_eq!(
+            bus.owner_event_last(GATE_SPEED_PAGE)
+                .await
+                .unwrap()
+                .unwrap()
+                .seq,
+            page.seq
+        );
+
+        // The same unbound row is now settled because its delivery was ACKed.
+        store::run_put(&writer, &running).await.unwrap();
+        let windows = Windows::new(end, Duration::from_secs(HOUR)).unwrap();
+        let report = build_speed::read(&bus, windows, end, &settings.release.repo)
+            .await
+            .unwrap();
+        assert!(!report.awaiting_completions());
+        assert!(!report.freeze_lift());
+        lock.release().await;
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
     async fn live_gate_speed_recovers_the_outbox_and_replays_the_page_once() {
         let Some(hub) = crate::live_tests::hub() else {
             return;
