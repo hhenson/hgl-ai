@@ -1927,3 +1927,6 @@ async fn empty_branch_prefix_consistently_refuses_across_warning_gate_and_landin
     assert_eq!(fx.repos.staged(7), None);
     assert_eq!(fx.fake.merged(7), None);
 }
+
+#[cfg(feature = "integration-tests")]
+mod service;

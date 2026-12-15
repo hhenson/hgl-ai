@@ -1,0 +1,465 @@
+//! Land asks trigger the delegated operation. Neither a note nor a service
+//! checkpoint supplies landing options, a base, or evidence for the gate.
+use super::*;
+use crate::exec::GhCli;
+use chrono::{DateTime, Utc};
+use futures::StreamExt;
+use hgl_ai_bus::upgrade;
+use queue::LandAsk;
+use record::{Record, State};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod record;
+
+/// The gate may rely on item 6 only at the checked pair on Forgejo.
+/// Revalidate the trigger after staging, just before committing to dispatch.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckedAsk {
+    head: [u8; 40],
+    main: [u8; 40],
+    forgejo: bool,
+    stream: i128,
+    seq: u64,
+}
+
+impl CheckedAsk {
+    pub(crate) fn git_clean(self, head: &str, main: &str) -> bool {
+        self.forgejo && self.head == head.as_bytes() && self.main == main.as_bytes()
+    }
+
+    pub(crate) async fn confirm(
+        self,
+        s: &Settings,
+        bus: &Bus,
+        repo: &str,
+        pr: u64,
+        head: &str,
+        main: &str,
+    ) -> Result<()> {
+        let stream = self.stream.to_string();
+        let view = queue::History::from_ask(stream.clone(), self.seq)
+            .refresh(bus, s)
+            .await?;
+        if self.head != head.as_bytes()
+            || self.main != main.as_bytes()
+            || !view.caught_up
+            || view.stream != stream
+            || !view
+                .asks
+                .iter()
+                .any(|a| a.seq == self.seq && a.repo == repo && a.pr == pr && a.head == head)
+        {
+            return Err(Error::LandingStopped("Land ask changed".into()));
+        }
+        Ok(())
+    }
+}
+
+pub const MAX_HELPER_TIME: Duration = Duration::from_secs(18 * 60);
+
+pub fn serves(s: &Settings, repo: &str) -> bool {
+    s.repos.iter().any(|r| r == repo) && s.gates.get(repo).is_some_and(|g| g.lander_serves)
+}
+
+pub struct Service<'a> {
+    s: &'a Settings,
+    bus: &'a Bus,
+    clients: BTreeMap<String, GhCli>,
+    history: queue::History,
+    digest: String,
+}
+
+impl<'a> Service<'a> {
+    pub fn new(s: &'a Settings, bus: &'a Bus, clients: BTreeMap<String, GhCli>) -> Result<Self> {
+        let tables = serde_json::to_vec(&s.gates).map_err(|_| crate::invalid("gate tables"))?;
+        Ok(Self {
+            s,
+            bus,
+            clients,
+            history: queue::History::default(),
+            digest: hex::encode(Sha256::digest(tables)),
+        })
+    }
+
+    pub async fn run(&mut self) -> Result<()> {
+        let result = self.watch().await;
+        if result.is_err() {
+            // A failed subscription may still leave the state bucket writable.
+            self.heartbeat(Utc::now(), BTreeSet::from(["hub"])).await?;
+        }
+        result
+    }
+
+    async fn watch(&mut self) -> Result<()> {
+        let mut changes = self
+            .bus
+            .landing_changes(&self.s.review_inboxes())
+            .await?
+            .ready_chunks(256);
+        let mut beat = tokio::time::interval(Duration::from_secs(60));
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending = false;
+        loop {
+            if !pending {
+                tokio::select! {
+                    _ = beat.tick() => {},
+                    event = changes.next() => check_watch(event)?,
+                }
+            }
+            // Keep pulling during slow Git work. Coalesce changes into one
+            // follow-up pass, and never cancel a landing on a watch error.
+            pending = false;
+            let mut round = Box::pin(self.round(Utc::now()));
+            loop {
+                tokio::select! {
+                    result = &mut round => { result?; break; }
+                    event = changes.next() => {
+                        if let Err(e) = check_watch(event) {
+                            round.await?;
+                            return Err(e);
+                        }
+                        pending = true;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn round(&mut self, now: DateTime<Utc>) -> Result<()> {
+        let mut errors = BTreeSet::new();
+        if let Err(e) = self.scan(now, &mut errors).await {
+            errors.insert(match e {
+                Error::Bus(_) => "hub",
+                _ => "lander records",
+            });
+        }
+        self.heartbeat(now, errors).await
+    }
+
+    async fn heartbeat(&self, now: DateTime<Utc>, errors: BTreeSet<&'static str>) -> Result<()> {
+        let heartbeat = serde_json::json!({
+            "process": std::process::id(), "version": env!("CARGO_PKG_VERSION"),
+            "last_round": now, "gate_digest": self.digest, "errors": errors,
+        });
+        self.bus
+            .state_put("lander.heartbeat", &heartbeat.to_string())
+            .await?;
+        Ok(())
+    }
+
+    async fn scan(
+        &mut self,
+        now: DateTime<Utc>,
+        errors: &mut BTreeSet<&'static str>,
+    ) -> Result<()> {
+        let Ok(view) = self.history.refresh(self.bus, self.s).await else {
+            errors.insert("fold");
+            return Ok(());
+        };
+        if !view.caught_up {
+            errors.insert("fold changed");
+            return Ok(());
+        }
+        let mut saved = BTreeMap::new();
+        for (key, value) in self.bus.landing_records().await? {
+            let r: Record = serde_json::from_slice(&value)
+                .map_err(|_| crate::invalid("unreadable lander record"))?;
+            if key != r.key() || r.pr == 0 || hgl_ai_proto::check_head(&r.head).is_err() {
+                return Err(crate::invalid("invalid lander record"));
+            }
+            if serves(self.s, &r.repo) {
+                saved.insert(key, r);
+            }
+        }
+        // The fold is oldest first. A terminal result for this stream and ask
+        // saves even the confirm read, including after a restart.
+        let mut work = Vec::new();
+        for ask in &view.asks {
+            if !serves(self.s, &ask.repo) {
+                continue;
+            }
+            let r = Record::new(&view.stream, ask, now);
+            if saved
+                .remove(&r.key())
+                .is_some_and(|old| old.matches(ask) && old.done())
+            {
+                continue;
+            }
+            work.push((r, Some(ask)));
+        }
+        let recovery = saved.into_values().filter(|r| r.active).map(|r| (r, None));
+        for (mut r, ask) in recovery.chain(work) {
+            let _unit = upgrade::work().unit().await;
+            let Some(gh) = self.clients.get(&r.repo) else {
+                errors.insert("configuration");
+                continue;
+            };
+            let mut pass = Attempt {
+                gh,
+                errors,
+                s: self.s,
+                bus: self.bus,
+                now,
+            };
+            if let Err(e) = Box::pin(pass.run(&mut r, ask)).await {
+                let source = match e {
+                    Error::Bus(_) => "hub",
+                    Error::Held { .. } | Error::LeaseLost(_) | Error::Locked(_) => continue,
+                    _ => "forge",
+                };
+                errors.insert(source);
+                if source == "forge" && !r.done() && r.state != State::Partial {
+                    r.state = State::Waiting;
+                    r.reason = "forge unavailable".into();
+                    r.last_check = now;
+                    r.save(self.bus).await?;
+                }
+                tracing::warn!(repo = %r.repo, pr = r.pr, source, "landing deferred");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_watch(event: Option<Vec<hgl_ai_bus::Result<()>>>) -> Result<()> {
+    for change in event.ok_or_else(|| crate::invalid("landing watch ended"))? {
+        change?;
+    }
+    Ok(())
+}
+
+struct Attempt<'a> {
+    errors: &'a mut BTreeSet<&'static str>,
+    gh: &'a GhCli,
+    s: &'a Settings,
+    bus: &'a Bus,
+    now: DateTime<Utc>,
+}
+
+impl Attempt<'_> {
+    async fn run(&mut self, r: &mut Record, ask: Option<&LandAsk>) -> Result<()> {
+        let (s, bus, now) = (self.s, self.bus, self.now);
+        r.reload(bus).await?;
+        if r.done() {
+            return Ok(());
+        }
+        if r.state == State::Partial {
+            r.notify(s, bus, now).await?;
+        }
+        if crate::guard::hold_now(bus).await?.is_some() {
+            if !r.active {
+                r.finish(s, bus, now, State::Waiting, "forge hold").await?;
+            }
+            return Ok(());
+        }
+        let open = if let Some(ask) = ask {
+            queue::confirm(bus, ask, &mut |repo| {
+                landing_forge(self.gh, s, repo, Some(bus)).map_err(Box::new)
+            })
+            .await?
+        } else {
+            false
+        };
+        if !open && !r.active {
+            return r
+                .finish(s, bus, now, State::Closed, "closed or moved")
+                .await;
+        }
+        let who = holder(s, &format!("land serve {}#{}", r.repo, r.pr));
+        let lock = match LandLock::acquire(bus, &r.repo, &who, Duration::ZERO).await {
+            Ok(lock) => lock,
+            Err(Error::Locked(_)) if !r.active => {
+                return r
+                    .finish(s, bus, now, State::Waiting, "landing lock held")
+                    .await;
+            }
+            Err(e) => return Err(e),
+        };
+        let mut lease = Some(lock);
+        let result = self.locked(r, ask.filter(|_| open), &mut lease).await;
+        if let Some(lock) = lease {
+            lock.release().await;
+        }
+        result
+    }
+
+    async fn locked(
+        &mut self,
+        r: &mut Record,
+        ask: Option<&LandAsk>,
+        lease: &mut Option<LandLock>,
+    ) -> Result<()> {
+        let (s, bus, now) = (self.s, self.bus, self.now);
+        r.reload(bus).await?;
+        if r.done() {
+            return Ok(());
+        }
+        let lock = lease.as_ref().expect("acquired");
+        let resume = r.active
+            && progress::read(bus, &r.repo, r.pr)
+                .await?
+                .is_some_and(|p| p.head == r.head && p.by == Lander::Controller);
+        if ask.is_none() && !resume {
+            let state = if progress::landed(bus, &r.repo, r.pr, None).await? {
+                State::Landed
+            } else {
+                State::Closed
+            };
+            return r.finish(s, bus, now, state, "no outstanding landing").await;
+        }
+        let adapter = landing_forge(self.gh, s, &r.repo, Some(bus))?;
+        let forge = forge::Guarded::new(&adapter, Guard::new(Some(bus), Some(lock)));
+        let mut stop = None;
+        if let Some(trigger) = ask {
+            let (report, unread) = Box::pin(check::read_report(
+                &forge,
+                s,
+                bus,
+                &r.repo,
+                r.pr,
+                Some(&r.head),
+                Some(trigger),
+            ))
+            .await?;
+            r.main = report.main.clone();
+            if let Some(source) = unread {
+                self.errors.insert(source);
+                if !r.active {
+                    r.finish(s, bus, now, State::Waiting, source).await?;
+                }
+                return Ok(());
+            }
+            stop = deferral(&report);
+            if let Some((state, why)) = stop
+                && !resume
+            {
+                return r.finish(s, bus, now, state, why).await;
+            }
+        }
+        let main = forge.landing_main_head(&r.repo).await?;
+        hgl_ai_proto::check_head(&main)?;
+        if ask.is_some() && r.main.as_deref() != Some(&main) {
+            if !resume {
+                return r.finish(s, bus, now, State::Waiting, "main moved").await;
+            }
+            stop = Some((State::Waiting, "main moved"));
+        }
+        // Save before entry. Recovery may finish a prior merge, but an open
+        // branch still has to pass the same report and the fresh ask check.
+        if r.state != State::Partial {
+            r.state = State::Waiting;
+            r.reason = "landing in progress".into();
+        }
+        r.active = true;
+        r.last_check = now;
+        r.save(bus).await?;
+        let checked_ask = if ask.is_some() && stop.is_none() {
+            Some(CheckedAsk {
+                head: r.head.as_bytes().try_into().expect("validated SHA"),
+                main: main.as_bytes().try_into().expect("validated SHA"),
+                forgejo: !s.github_serves(&r.repo),
+                stream: r
+                    .stream
+                    .parse()
+                    .map_err(|_| crate::invalid("invalid notes stream"))?,
+                seq: r.seq,
+            })
+        } else {
+            None
+        };
+        let front = Current {
+            s,
+            bus,
+            repo: &r.repo,
+            pr: r.pr,
+            checked_ask,
+        };
+        let opts = LandOpts {
+            gate: Opts {
+                pinned_main: Some(main.as_bytes().try_into().expect("validated SHA")),
+                checked_ask,
+                no_update: true,
+                merge_until: Some(
+                    tokio::time::Instant::now() + MAX_HELPER_TIME - Duration::from_secs(1),
+                ),
+                ..Default::default()
+            },
+            lock_wait: Duration::ZERO,
+            ..Default::default()
+        };
+        let result = Box::pin(land_acquired(
+            self.gh,
+            s,
+            bus,
+            &r.repo,
+            r.pr,
+            &r.head,
+            &opts,
+            lease.take().expect("acquired"),
+            Some(&front),
+        ))
+        .await;
+        let (state, reason) = match result {
+            Ok(l) if l.outcome.is_landed() => (State::Landed, "landed"),
+            Ok(l) if l.outcome.kind() == Kind::Partial => {
+                (State::Partial, "after-steps incomplete")
+            }
+            Err(Error::LandingIncomplete(_)) => {
+                (State::Partial, "forge acknowledgement incomplete")
+            }
+            Err(Error::LandingStopped(_)) => (State::Waiting, "landing stopped before completion"),
+            Err(e) => return Err(e),
+            Ok(_) if ask.is_none() => (State::Closed, "no longer open"),
+            Ok(_) if stop.is_some() => stop.expect("deferred"),
+            Ok(l) if matches!(l.outcome.kind(), Kind::Wait | Kind::Hold | Kind::Behind) => {
+                (State::Waiting, "gate deferred")
+            }
+            Ok(l) => (State::Refused, l.outcome.failure.reason()),
+        };
+        r.finish(s, bus, now, state, reason).await
+    }
+}
+
+fn deferral(report: &check::Report) -> Option<(State, &'static str)> {
+    use check::Status;
+    if report.ready_for_ask() {
+        return None;
+    }
+    let mut waiting = "incomplete report";
+    for line in &report.lines {
+        match (line.item, line.status) {
+            (8, _) | (_, Status::Holds) => {}
+            (5 | 9, Status::Missing) => waiting = line.name,
+            _ => return Some((State::Refused, line.name)),
+        }
+    }
+    Some((State::Waiting, waiting))
+}
+
+struct Current<'a> {
+    s: &'a Settings,
+    bus: &'a Bus,
+    repo: &'a str,
+    pr: u64,
+    checked_ask: Option<CheckedAsk>,
+}
+
+impl FrontCheck for Current<'_> {
+    fn current<'a>(
+        &'a self,
+        lock: &'a LandLock,
+        pr: &'a gate::Pr,
+        main: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let Some(ask) = self.checked_ask else {
+                return Ok(false);
+            };
+            ask.confirm(self.s, self.bus, self.repo, self.pr, &pr.head, main)
+                .await?;
+            lock.confirm("checking the open Land ask").await?;
+            Ok(true)
+        })
+    }
+}

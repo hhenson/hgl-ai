@@ -132,6 +132,14 @@ pub struct Report {
 }
 
 impl Report {
+    /// The delegated path already has an ask (item 8). Require the same
+    /// seven checks as the batch rule and the batch decision itself.
+    pub(super) fn ready_for_ask(&self) -> bool {
+        self.lines.len() == NAMES.len()
+            && ready_items(&self.lines, true)
+            && self.lines[8].status == Status::Holds
+    }
+
     pub fn text(&self) -> String {
         let mut out = self.summary.clone();
         for line in &self.lines {
@@ -2186,6 +2194,20 @@ pub async fn check<F: Forge>(
     pr: u64,
     asked: Option<&str>,
 ) -> Result<Report> {
+    Ok(read_report(forge, s, bus, repo, pr, asked, None).await?.0)
+}
+
+// The command prints missing reads. An unattended pass also needs to tell
+// an unavailable input from a verdict that has not arrived yet.
+pub(super) async fn read_report<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    asked: Option<&str>,
+    trigger: Option<&LandAsk>,
+) -> Result<(Report, Option<&'static str>)> {
     if let Some(asked) = asked {
         check_head(asked)
             .map_err(|_| Error::Invalid("HEAD must be a full 40-hex commit".into()))?;
@@ -2193,7 +2215,11 @@ pub async fn check<F: Forge>(
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
     let hosts = bus.hosts().await?;
-    let shared = shared_facts(bus, s, repo, &rules, &hosts, queue::history(bus, s).await?).await?;
+    let asks = match trigger {
+        Some(ask) => vec![ask.clone()],
+        None => queue::history(bus, s).await?,
+    };
+    let shared = shared_facts(bus, s, repo, &rules, &hosts, asks).await?;
     let target = forge.land_pull(repo, pr).await?;
     let open = forge.open_pr_heads(repo).await.map_err(|e| reason(&e));
     let evidence = read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?;
@@ -2266,7 +2292,27 @@ pub async fn check<F: Forge>(
             Ok(others)
         }
     };
-    Ok(report(&facts, &others, &shared))
+    let unread = std::iter::once(&facts)
+        .chain(others.iter().flatten())
+        .find_map(|f| {
+            if f.main.is_err() || f.merges.is_err() || f.changes.is_err() {
+                Some("forge Git")
+            } else if f.pull.is_err()
+                || f.threads.is_err()
+                || f.comparison.is_err()
+                || f.rest.predecessor.is_err()
+                || f.rest.checks.is_err()
+            {
+                Some("forge")
+            } else if f.verdicts.is_err() || f.owner_question.is_err() {
+                Some("hub or forge")
+            } else {
+                None
+            }
+        })
+        .or_else(|| others.is_err().then_some("forge pull list"))
+        .or_else(|| shared.holds.is_err().then_some("hub"));
+    Ok((report(&facts, &others, &shared), unread))
 }
 
 #[cfg(test)]

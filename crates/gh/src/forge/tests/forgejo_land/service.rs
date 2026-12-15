@@ -1,0 +1,593 @@
+//! Full service rounds over the scripted Forgejo, two Git repositories
+//! and real JetStream. A fresh Service on each pass exercises restart.
+use super::*;
+use crate::{
+    Settings,
+    land::service::Service,
+    live_tests::{Hub, forge_gate::GitHttp, hub_with_auth},
+};
+use chrono::{DateTime, Utc};
+use hgl_ai_install::{
+    nats::Auth,
+    users::{Registry, Role},
+};
+use hgl_ai_proto::{Kind as NoteKind, Note, Seat, build::verdict_key};
+use std::collections::BTreeMap;
+
+struct Rig {
+    fx: Fx,
+    s: Settings,
+    b: Bus,
+    seat: Bus,
+    lander: Bus,
+    _hub: Hub,
+    _http: GitHttp,
+    head: String,
+    rev: u64,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        Self::with_accounts(false).await
+    }
+
+    async fn with_accounts(accounts: bool) -> Self {
+        let mut users = Registry::default();
+        let admin = users.issue("admin", Role::Admin, false).unwrap();
+        let worker = users.issue("worker", Role::Seat, false).unwrap();
+        let landing = users.issue("lander", Role::Lander, false).unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&users)
+        } else {
+            Auth::Users(&users)
+        };
+        let hub = hub_with_auth(&auth).unwrap();
+        let connect = async |c: &str| {
+            Bus::connect_with(&hub.url, hgl_ai_bus::parse_credential(c).unwrap())
+                .await
+                .unwrap()
+        };
+        let b = connect(&admin).await;
+        b.provision().await.unwrap();
+        let seat = connect(&worker).await;
+        let lander = connect(&landing).await;
+        let mut s = settings();
+        let fx = Fx::owned(&s.owner);
+        let head = fx.repos.head(7);
+        s.repos = vec!["alpha".into()];
+        s.pins.clear();
+        s.resolved_repos
+            .insert("alpha".into(), fx.forge().resolved().clone());
+        s.repo_credentials.insert(
+            "alpha".into(),
+            RoleCredential {
+                role: Some("lander".into()),
+                token_file: Some(fx.tok.clone()),
+                landing_token_file: Some(fx.tok.clone()),
+            },
+        );
+        let bare = &fx.repos.forge;
+        git(bare, &["config", "http.receivepack", "true"]);
+        git(bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        let http = GitHttp::serve(
+            bare,
+            "org/alpha.git",
+            forge::git_read_header(&s, "alpha").unwrap(),
+        )
+        .await;
+        s.resolved_repos.get_mut("alpha").unwrap().clone_url = http.url.clone();
+        s.landing_mirrors
+            .insert("alpha".into(), fx.repos.mirror.display().to_string());
+        let g = s.gates.entry("alpha".into()).or_default();
+        g.lander_serves = true;
+        g.verdicts = vec!["linux".into()];
+        let recipe = "repo = 'alpha'\n[[step]]\nname = 'test'\nrun = 'true'\n";
+        let (_, rev) = hgl_ai_build::store::recipe_put(&b, recipe, None)
+            .await
+            .unwrap();
+        crate::authors::record(&b, "alpha", 7, [7], [hgl_ai_proto::Family::Gpt])
+            .await
+            .unwrap();
+        let r = Self {
+            fx,
+            s,
+            b,
+            seat,
+            lander,
+            _hub: hub,
+            _http: http,
+            head,
+            rev,
+        };
+        r.verdict(&r.fx.repos.base, "pass").await;
+        r
+    }
+
+    async fn verdict(&self, main: &str, result: &str) {
+        let key = verdict_key("alpha", 7, "linux", &self.head, main, self.rev);
+        self.b
+            .verdict_put(&key, &format!("{} {main} {result}", self.head))
+            .await
+            .unwrap();
+    }
+
+    async fn receipt(&self, head: &str) {
+        let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
+        receipt.head = head.into();
+        receipt.main = self.fx.repos.base.clone();
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            self.s.controller.clone(),
+            NoteKind::Receipt,
+            serde_json::to_string(&receipt).unwrap(),
+        );
+        note.repo = Some("alpha".into());
+        note.issue = 7;
+        note.head = Some(head.into());
+        self.b.send(&note).await.unwrap();
+    }
+
+    async fn ask(&self) {
+        let mut note = Note::new(
+            self.s.controller.clone(),
+            Seat::new("operator").unwrap(),
+            NoteKind::Note,
+            format!(
+                "Land: alpha#7 head {}, --closes 999 --hygiene-read --dry-run",
+                self.head
+            ),
+        );
+        note.repo = Some("alpha".into());
+        note.issue = 7;
+        note.head = Some(self.head.clone());
+        self.seat.send(&note).await.unwrap();
+    }
+
+    async fn withdraw(&self) {
+        let mut n = Note::new(
+            self.s.controller.clone(),
+            Seat::new("operator").unwrap(),
+            NoteKind::Note,
+            "Land update: alpha#7 withdrawn.",
+        );
+        n.repo = Some("alpha".into());
+        n.issue = 7;
+        n.head = Some(self.head.clone());
+        self.b.send(&n).await.unwrap();
+    }
+
+    async fn heartbeat(&self) -> Value {
+        serde_json::from_str(
+            &self
+                .b
+                .state_get("lander.heartbeat")
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+        )
+        .unwrap()
+    }
+
+    async fn round(&self) {
+        self.at(0).await;
+    }
+
+    async fn at(&self, seconds: i64) {
+        let now = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(seconds);
+        let mut service = Service::new(
+            &self.s,
+            &self.lander,
+            BTreeMap::from([("alpha".into(), crate::exec::GhCli::no_github())]),
+        )
+        .unwrap();
+        forge::test_transport::CURRENT
+            .scope(self.fx.fake.clone(), Box::pin(service.round(now)))
+            .await
+            .unwrap();
+    }
+
+    async fn notices(&self) -> Vec<String> {
+        self.b
+            .read_page(std::slice::from_ref(&self.s.controller), 1, 100)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|n| n.note.kind == NoteKind::Note)
+            .map(|n| n.note.body)
+            .collect()
+    }
+
+    async fn records(&self) -> Vec<Value> {
+        self.b
+            .landing_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, v)| serde_json::from_slice(&v).unwrap())
+            .collect()
+    }
+
+    async fn assert_once(&self) {
+        let main = assert_landed_once(&self.fx, 7, &self.fx.repos.base);
+        assert_eq!(self.fx.repos.landings(), 1);
+        assert_eq!(logged(&self.b, 7).await, std::slice::from_ref(&main));
+        assert!(
+            self.b
+                .state_get(crate::state::KEY_MAIN)
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .contains(&main)
+        );
+        assert!(self.b.build_keys("run.").await.unwrap().is_empty());
+        let notes = self
+            .b
+            .read_page(&[Seat::broadcast()], 1, 100)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|m| m.note.kind == NoteKind::Landed)
+                .count(),
+            1
+        );
+        assert_eq!(self.records().await[0]["state"], "landed");
+    }
+}
+
+#[tokio::test]
+async fn service_lands_with_existing_verdicts_and_starts_no_build() {
+    let r = Rig::new().await;
+    r.fx.fake
+        .set(|s| s.pulls.get_mut(&7).unwrap().stale_conflict = true);
+    r.receipt(&r.head).await;
+    r.ask().await;
+    r.round().await;
+    let heartbeat = r.heartbeat().await;
+    assert_eq!(heartbeat["errors"], json!([]));
+    assert_eq!(heartbeat["gate_digest"].as_str().unwrap().len(), 64);
+    let forge = &r.fx.repos.forge;
+    assert_eq!(
+        git(forge, &["rev-parse", "main^{tree}"]),
+        git(forge, &["rev-parse", &format!("{}^{{tree}}", r.head)])
+    );
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn seat_claiming_controller_can_trigger_only_an_independently_landable_head() {
+    let r = Rig::new().await;
+    assert!(r.seat.state_put("lander.heartbeat", "false").await.is_err());
+    assert!(r.seat.state_put("lander.ask.1.1", "false").await.is_err());
+    r.ask().await;
+    r.round().await;
+    r.round().await;
+    assert_eq!(r.records().await[0]["reason"], "receipt");
+    assert_eq!(r.notices().await.len(), 1);
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    r.receipt(&r.head).await;
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn service_refuses_incomplete_or_failed_evidence_once() {
+    for case in [
+        "old receipt",
+        "failed build",
+        "finding",
+        "hold",
+        "sign-off",
+        "closing",
+        "conflict",
+    ] {
+        let mut r = Rig::new().await;
+        r.receipt(if case == "old receipt" {
+            &r.fx.repos.base
+        } else {
+            &r.head
+        })
+        .await;
+        match case {
+            "failed build" => r.verdict(&r.fx.repos.base, "fail").await,
+            "finding" => {
+                r.fx.fake.thread(7, "r5");
+            }
+            "hold" => r.fx.fake.set(|s| s.set_labels(7, &["hold"])),
+            "sign-off" => r.s.gates.get_mut("alpha").unwrap().owner_bar = true,
+            "closing" => r
+                .fx
+                .fake
+                .set(|s| s.pulls.get_mut(&7).unwrap().body = Some("Does not close #999.".into())),
+            "conflict" => {
+                let git_repos = &r.fx.repos;
+                git(
+                    &git_repos.work,
+                    &["checkout", "-q", "--detach", &git_repos.base],
+                );
+                std::fs::write(git_repos.work.join("b.txt"), "conflicting\n").unwrap();
+                git(&git_repos.work, &["add", "."]);
+                git(&git_repos.work, &["commit", "-q", "-m", "conflict"]);
+                git(
+                    &git_repos.work,
+                    &[
+                        "push",
+                        "-q",
+                        git_repos.forge.to_str().unwrap(),
+                        "HEAD:refs/heads/main",
+                    ],
+                );
+            }
+            _ => {}
+        }
+        let before = r.fx.repos.main();
+        r.ask().await;
+        r.round().await;
+        r.round().await;
+        let records = r.records().await;
+        assert_eq!(r.fx.repos.main(), before, "{case}");
+        assert_eq!(records[0]["state"], "refused", "{case}: {records:?}");
+        assert_eq!(r.notices().await.len(), 1, "{case}: {records:?}");
+    }
+}
+
+#[tokio::test]
+async fn stale_ask_is_cached_across_restart_and_withdrawn_or_disabled_asks_are_skipped() {
+    let mut r = Rig::new().await;
+    r.ask().await;
+    r.s.gates.get_mut("alpha").unwrap().lander_serves = false;
+    r.round().await;
+    assert!(r.fx.fake.calls().is_empty());
+    r.s.gates.get_mut("alpha").unwrap().lander_serves = true;
+    r.fx.repos.push_to_pull(7);
+    r.round().await;
+    let reads = r.fx.fake.calls().len();
+    assert_eq!(r.records().await[0]["state"], "closed");
+    r.round().await;
+    assert_eq!(reads, r.fx.fake.calls().len());
+    r.head = r.fx.repos.head(7);
+    r.ask().await;
+    r.withdraw().await;
+    r.round().await;
+    assert_eq!(reads, r.fx.fake.calls().len());
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+}
+
+#[tokio::test]
+async fn service_resumes_after_main_moves_and_alerts_once_after_ten_minutes() {
+    let r = Rig::new().await;
+    r.ask().await;
+    r.receipt(&r.head).await;
+    for i in 1..=3 {
+        r.fx.fake.on(
+            Method::Post,
+            "pulls/7/merge",
+            i,
+            Hook::Fail(Reply::new(500, "{}")),
+        );
+    }
+    r.round().await;
+    let moved = r.fx.repos.main();
+    assert_ne!(moved, r.fx.repos.base);
+    assert_eq!(r.records().await[0]["state"], "partial");
+    r.at(599).await;
+    assert!(r.notices().await.is_empty());
+    r.at(600).await;
+    r.at(601).await;
+    r.assert_once().await;
+    assert_eq!(r.fx.repos.main(), moved);
+    assert_eq!(r.notices().await.len(), 1);
+}
+
+#[tokio::test]
+async fn service_waits_for_the_new_tree_after_main_advances() {
+    let r = Rig::new().await;
+    r.ask().await;
+    r.receipt(&r.head).await;
+    let main = r.fx.repos.advance_main();
+    r.round().await;
+    assert_eq!(r.records().await[0]["state"], "waiting");
+    assert_eq!(r.fx.repos.main(), main);
+    assert!(r.notices().await.is_empty());
+    assert!(r.b.build_keys("run.").await.unwrap().is_empty());
+    r.verdict(&main, "pass").await;
+    r.round().await;
+    assert_landed_once(&r.fx, 7, &main);
+}
+
+#[tokio::test]
+async fn service_cannot_stage_without_second_host_and_reuses_the_provider_alert() {
+    let mut r = Rig::new().await;
+    r.s.landing_mirrors.insert(
+        "alpha".into(),
+        r.fx._dir.path().join("missing").display().to_string(),
+    );
+    r.receipt(&r.head).await;
+    r.ask().await;
+    r.round().await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    let notices = r.notices().await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("second host"));
+}
+
+#[tokio::test]
+async fn service_and_gh_land_contend_for_the_same_lease_on_one_tip() {
+    use tokio::sync::oneshot;
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let (arrived, held) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    r.fx.fake
+        .on(Method::Post, "pulls/7/merge", 1, Hook::Hold(arrived, wait));
+    let mut first = Box::pin(r.round());
+    tokio::select! {
+        _ = &mut first => panic!("service did not reach the merge acknowledgement"),
+        result = held => result.unwrap(),
+    }
+    r.round().await;
+    let attempt = Box::pin(crate::land::land(
+        &crate::exec::GhCli::no_github(),
+        &r.s,
+        &r.b,
+        "alpha",
+        7,
+        &r.head,
+        &crate::land::LandOpts {
+            lock_wait: std::time::Duration::ZERO,
+            ..Default::default()
+        },
+    ))
+    .await;
+    assert!(matches!(attempt, Err(Error::Locked(_))), "{attempt:?}");
+    resume.send(()).unwrap();
+    first.await;
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn withdrawal_while_staging_stops_dispatch() {
+    use tokio::sync::oneshot;
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let (arrived, held) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    r.fx.fake.on(Method::Get, "", 2, Hook::Hold(arrived, wait));
+    let mut first = Box::pin(r.round());
+    tokio::select! {
+        _ = &mut first => panic!("service did not stage"),
+        result = held => result.unwrap(),
+    }
+    r.withdraw().await;
+    resume.send(()).unwrap();
+    first.await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert!(r.notices().await.is_empty());
+}
+
+#[tokio::test]
+async fn lander_receives_ask_receipt_verdict_and_main_wakeups() {
+    use futures::StreamExt;
+    let r = Rig::with_accounts(true).await;
+    let mut changes = r
+        .lander
+        .landing_changes(&r.s.review_inboxes())
+        .await
+        .unwrap();
+    r.ask().await;
+    changes.next().await.unwrap().unwrap();
+    r.receipt(&r.head).await;
+    changes.next().await.unwrap().unwrap();
+    r.verdict(&r.fx.repos.base, "pass").await;
+    changes.next().await.unwrap().unwrap();
+    r.b.state_put(crate::state::KEY_MAIN, "changed")
+        .await
+        .unwrap();
+    changes.next().await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn unreadable_forge_defers_until_a_healthy_round() {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    r.fx.fake
+        .on(Method::Get, "pulls/7", 1, Hook::Fail(Reply::new(500, "{}")));
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert_eq!(r.heartbeat().await["errors"], json!(["forge"]));
+    assert!(r.notices().await.is_empty());
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn service_finishes_the_journal_after_landed_notes_close_the_ask() {
+    let r = Rig::with_accounts(true).await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    r.b.state_put("test.fault.notes-done", "stop")
+        .await
+        .unwrap();
+    r.round().await;
+    assert_eq!(r.records().await[0]["state"], "partial");
+    assert!(
+        crate::land::queue::history(&r.b, &r.s)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    r.b.state_del("test.fault.notes-done").await.unwrap();
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn service_rejects_a_head_pushed_after_the_report_passed() {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let (arrived, held) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    r.fx.fake.on(Method::Get, "", 2, Hook::Hold(arrived, wait));
+    let mut first = Box::pin(r.round());
+    tokio::select! {
+        _ = &mut first => panic!("service did not stage"),
+        result = held => result.unwrap(),
+    }
+    r.fx.repos.push_to_pull(7);
+    resume.send(()).unwrap();
+    first.await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert_eq!(r.records().await[0]["state"], "closed");
+}
+
+#[tokio::test]
+async fn daemon_wakes_on_an_ask_after_the_initial_round() {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    let mut heartbeat = r.b.state_watch(&["lander.heartbeat"]).await.unwrap();
+    let mut service = Service::new(
+        &r.s,
+        &r.lander,
+        BTreeMap::from([("alpha".into(), crate::exec::GhCli::no_github())]),
+    )
+    .unwrap();
+    let serve = forge::test_transport::CURRENT.scope(r.fx.fake.clone(), Box::pin(service.run()));
+    tokio::select! {
+        result = serve => panic!("daemon exited: {result:?}"),
+        _ = async {
+            heartbeat.next().await.unwrap().unwrap();
+            assert!(r.fx.fake.calls().is_empty());
+            r.ask().await;
+            heartbeat.next().await.unwrap().unwrap();
+        } => {}
+    }
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn unreadable_hub_hold_does_not_authorize_a_landing() {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    r.b.state_put(hgl_ai_proto::dispatch_hold::KEY, "{")
+        .await
+        .unwrap();
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert_eq!(r.heartbeat().await["errors"], json!(["hub"]));
+    assert!(r.notices().await.is_empty());
+}

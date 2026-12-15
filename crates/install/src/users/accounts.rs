@@ -164,6 +164,7 @@ pub const WRITE_NARROWED: &[&str] = &[
     "authors.>",
     hgl_ai_proto::capacity::KEY,
     hgl_ai_proto::KEY_COORD_OPERATOR,
+    hgl_ai_proto::LANDER_KEYS,
     "idle-intake.>",
     "idle-intake-ack.>",
     "controller.runbook",

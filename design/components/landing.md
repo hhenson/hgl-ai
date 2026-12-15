@@ -11,6 +11,22 @@ gives the right to merge to named identities. hgl-ai sets all of these from its 
 **Ours.** The lander: the train and the checks the forge cannot express. The pin updater
 and the recipe refresher, which act after a merge. The forge does the merge.
 
+## Land asks
+
+`hgl-ai land serve` uses the landing helper's credentials. It serves entries
+in `github.repos` with `github.gate.<repo>.lander_serves = true`. The switch
+defaults off and excludes `train` and `coordinator_lands`.
+
+The service checks open asks oldest first. Under the landing lease it requires
+`land check` items 1–7 and 9, then runs the delegated gate at the same head
+and main. On Forgejo the Git result for that pair settles mergeability. The
+service rechecks the ask before dispatch and resumes the landing journal
+even after the landed notes close the ask.
+
+Only the lander writes `lander.heartbeat` and `lander.ask.<stream>.<seq>`.
+Waiting is silent. The controller hears each refusal reason once per ask
+and gets one alert if a partial landing lasts ten minutes.
+
 ## The train
 
 The lander works like a merge queue. Each approved change is built on `main` plus the

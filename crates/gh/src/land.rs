@@ -14,6 +14,7 @@ pub mod check;
 pub mod citations;
 pub(crate) mod history;
 pub mod queue;
+pub mod service;
 
 use std::time::{Duration, Instant};
 

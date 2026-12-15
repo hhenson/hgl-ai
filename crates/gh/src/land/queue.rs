@@ -268,6 +268,16 @@ pub(crate) struct Refreshed {
 }
 
 impl History {
+    /// Recheck an already folded trigger without replaying the entire inbox
+    /// under the landing lease. Include the original ask in the replay.
+    pub(super) fn from_ask(stream: String, seq: u64) -> Self {
+        Self {
+            stream,
+            through: seq.saturating_sub(1),
+            ..Self::default()
+        }
+    }
+
     pub(crate) async fn refresh(&mut self, bus: &Bus, settings: &Settings) -> Result<Refreshed> {
         let (stream, first, last) = bus.notes_window().await?;
         if self.stream != stream || self.open.values().any(|ask| ask.seq < first) {

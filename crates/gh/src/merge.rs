@@ -83,6 +83,7 @@ struct GateLandingChecks<'a, F> {
     guard: Guard<'a>,
     dispatch: Option<(&'a crate::lock::LandLock, &'a crate::progress::Progress)>,
     automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
+    checked_ask: Option<(&'a Settings, crate::land::service::CheckedAsk)>,
     /// The review bot's login, for the gate's rule on which threads block.
     review_bot: &'a str,
     carried: &'a [String],
@@ -159,6 +160,21 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
     }
 
     async fn before_dispatch(&self) -> Result<()> {
+        if let Some((s, ask)) = self.checked_ask {
+            let bus = self
+                .guard
+                .bus()
+                .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
+            ask.confirm(
+                s,
+                bus,
+                &self.target.repo,
+                self.target.number,
+                &self.target.head,
+                self.main,
+            )
+            .await?;
+        }
         if let (Some(bus), Some((lock, record))) = (self.guard.bus(), self.dispatch) {
             crate::intent::change(
                 bus,
@@ -196,6 +212,7 @@ pub(crate) async fn approved_request<F: Forge>(
         lock,
         None,
         automatic,
+        None,
         review_bot,
         &[],
         &[],
@@ -212,6 +229,7 @@ pub(crate) async fn approved_request_with<F: Forge>(
     lock: Option<&crate::lock::LandLock>,
     record: Option<&crate::progress::Progress>,
     automatic: Option<(&Settings, &str, Option<u64>)>,
+    checked_ask: Option<(&Settings, crate::land::service::CheckedAsk)>,
     review_bot: &str,
     carried: &[String],
     declared_closing: &[IssueRef],
@@ -231,6 +249,7 @@ pub(crate) async fn approved_request_with<F: Forge>(
         guard,
         dispatch,
         automatic,
+        checked_ask,
         review_bot,
         carried,
         declared_closing,
@@ -771,6 +790,7 @@ mod tests {
             guard: Guard::new(None, None),
             dispatch: None,
             automatic: None,
+            checked_ask: None,
             review_bot: "reviewer",
             carried: &[],
             declared_closing: &[],

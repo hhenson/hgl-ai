@@ -20,7 +20,7 @@ use crate::{Error, land, state, store};
 pub(crate) struct Hub {
     inner: TestHub,
     _dir: Option<tempfile::TempDir>,
-    url: String,
+    pub(crate) url: String,
     /// The port of a killed hub, held so no other hub started by a parallel test can take
     /// it: the client reconnects to whatever listens there, and a different server id
     /// makes the outcome depend on the other test's timing (hgl-ai#1257, hgl-ai#196).
@@ -52,7 +52,7 @@ pub(crate) fn hub() -> Option<Hub> {
     })
 }
 
-fn hub_with_auth(auth: &hgl_ai_install::nats::Auth<'_>) -> Option<Hub> {
+pub(crate) fn hub_with_auth(auth: &hgl_ai_install::nats::Auth<'_>) -> Option<Hub> {
     use hgl_ai_install::nats::render_conf;
     hgl_ai_test_hub::nats_server(cfg!(feature = "integration-tests"))?;
     let dir = tempfile::tempdir().unwrap();
@@ -712,7 +712,7 @@ mod fleet_health;
 #[path = "tests/live/forge_findings.rs"]
 mod forge_findings;
 #[path = "tests/live/forge_gate.rs"]
-mod forge_gate;
+pub(crate) mod forge_gate;
 #[path = "tests/live/forge_routing.rs"]
 mod forge_routing;
 #[path = "tests/live/forge_write.rs"]

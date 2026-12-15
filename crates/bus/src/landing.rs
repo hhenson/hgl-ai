@@ -1,0 +1,85 @@
+//! Non-consuming landing wakeups. Ephemeral pulls work through role accounts'
+//! imports, including where a KV push watch would deliver to the hub's inbox.
+use super::*;
+
+impl Bus {
+    /// Subscribe before taking the snapshot. These are hints only, never evidence.
+    pub async fn landing_changes(
+        &self,
+        inboxes: &[Seat],
+    ) -> Result<impl futures::Stream<Item = Result<()>> + use<>> {
+        let notes = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?;
+        let state = self.store(&self.state, KV_STATE).await?;
+        let verdicts = self.store(&self.verdicts, KV_VERDICTS).await?;
+        let mut subjects: Vec<_> = inboxes.iter().map(Seat::subject).collect();
+        subjects.push(Seat::new("operator").expect("operator").subject());
+        subjects.push(Seat::broadcast().subject());
+        subjects.sort();
+        subjects.dedup();
+        let mut streams = Vec::new();
+        for (stream, filters) in [
+            (&notes, subjects),
+            (&state.stream, vec![format!("{}main", state.prefix)]),
+            (&verdicts.stream, vec![format!("{}>", verdicts.prefix)]),
+        ] {
+            let consumer = reader::open(
+                stream,
+                pull::Config {
+                    filter_subjects: filters,
+                    deliver_policy: DeliverPolicy::New,
+                    ack_policy: AckPolicy::None,
+                    headers_only: true,
+                    inactive_threshold: Duration::from_secs(120),
+                    memory_storage: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| nats("opening landing watch", e))?;
+            streams.push(
+                consumer
+                    .stream()
+                    .max_messages_per_batch(64)
+                    .heartbeat(Duration::from_secs(5))
+                    .expires(Duration::from_secs(20))
+                    .messages()
+                    .await
+                    .map_err(|e| nats("watching landing inputs", e))?,
+            );
+        }
+        Ok(futures::stream::select_all(streams).map(|m| {
+            m.map(|_| ())
+                .map_err(|e| nats("watching landing inputs", e))
+        }))
+    }
+
+    /// Read the last service record for each ask in one bounded pass. The writer
+    /// re-reads its individual key and uses CAS before acting.
+    pub async fn landing_records(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let store = self.store(&self.state, KV_STATE).await?;
+        let mut records = Vec::new();
+        kv_read::read(
+            self,
+            store,
+            "lander.ask.>",
+            DeliverPolicy::LastPerSubject,
+            false,
+            |msg| {
+                if kv_read::is_put(msg.headers.as_ref()) {
+                    let key = msg
+                        .subject
+                        .strip_prefix(&store.prefix)
+                        .ok_or_else(|| nats("reading lander records", "unexpected subject"))?;
+                    records.push((key.to_owned(), msg.payload.to_vec()));
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(records)
+    }
+}

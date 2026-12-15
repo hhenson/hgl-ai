@@ -294,6 +294,8 @@ pub(crate) use hgl_ai_forge::RECEIPT_CARRY_REPO;
 pub struct Opts {
     /// Main pinned by the fixed-command helper. Its requested head can advance by a verified update.
     pub pinned_main: Option<[u8; 40]>,
+    /// The service's checked trigger and local Git result (#2120).
+    pub checked_ask: Option<crate::land::service::CheckedAsk>,
     /// Evaluate explicit failures even while review or receipt carry is pending.
     pub train: bool,
     pub hygiene_read: bool,
@@ -1133,7 +1135,10 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             }
         };
     }
-    if ms == "DIRTY" || f.train_conflict {
+    let git_clean = opts
+        .checked_ask
+        .is_some_and(|proof| proof.git_clean(head, main));
+    if (ms == "DIRTY" && !git_clean) || f.train_conflict {
         return done(Kind::Conflict, format!("{line} conflicts CONFLICT"), false);
     }
     if rules.verdicts_skipped {
@@ -1233,7 +1238,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             false,
         );
     }
-    if pr.mergeable != Some(true) {
+    if pr.mergeable != Some(true) && !git_clean {
         let m = match pr.mergeable {
             None => "not computed yet",
             _ => "false",
@@ -3323,6 +3328,7 @@ async fn merge_step<F: Forge>(
         lock,
         rec.as_ref(),
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
+        opts.checked_ask.map(|ask| (s, ask)),
         &s.review_bot,
         carried,
         declared_closing,
@@ -3330,6 +3336,12 @@ async fn merge_step<F: Forge>(
     .await
     {
         Ok(a) => a,
+        Err(e @ Error::LandingStopped(_)) if opts.checked_ask.is_some() => {
+            if begun.fresh {
+                change(&Change::Delete).await?;
+            }
+            return Err(e);
+        }
         // Stopped before it was sent: a fresh intent has no request in, and goes; one found
         // there is kept as it was.
         Err(Error::Held { until, .. }) => {

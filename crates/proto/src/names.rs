@@ -30,6 +30,8 @@ pub const KEY_DECISIONS: &str = "decisions.log";
 /// The coordinator's operator inbox snapshot (hgl-ai#2110). It suppresses
 /// owner pages, so only the coordinator writes it.
 pub const KEY_COORD_OPERATOR: &str = "coord.operator";
+/// Landing service heartbeat and per-ask results.
+pub const LANDER_KEYS: &str = "lander.>";
 
 /// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
 /// thread, written by the bridges and the coordinator, read by no caller of the port.

@@ -73,7 +73,7 @@ fn unfinished(e: Error) -> Error {
         Error::LeaseLost(_) => "the landing lock was lost".to_owned(),
         e => e.to_string(),
     };
-    invalid(format!(
+    Error::LandingIncomplete(format!(
         "main moved to the staged merge, and finishing the landing stopped ({what}); landing it again finishes it"
     ))
 }
