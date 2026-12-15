@@ -548,17 +548,18 @@ pub async fn cancel(
     running_reason: Option<&str>,
     allowed: impl Fn(&Summary) -> bool,
 ) -> Result<Summary, StoreError> {
-    cancel_checked(bus, id, running_reason, |s, _| {
+    cancel_checked(bus, id, None, running_reason, |s, _| {
         std::future::ready(Ok(allowed(s)))
     })
     .await
 }
 
-/// Check external ownership against the delivery of the exact revision
-/// we are about to stop. A claim, move or progress write repeats the check.
+/// Bind an automatic stop to the revision observed before checking the
+/// forge and ownership. On conflict the caller needs a fresh observation.
 pub async fn cancel_checked<F: Future<Output = Result<bool, StoreError>>>(
     bus: &Bus,
     id: &str,
+    observed: Option<u64>,
     running_reason: Option<&str>,
     allowed: impl Fn(&Summary, Option<u64>) -> F,
 ) -> Result<Summary, StoreError> {
@@ -567,6 +568,14 @@ pub async fn cancel_checked<F: Future<Output = Result<bool, StoreError>>>(
         let Some((live, revision)) = live_revision(bus, id).await? else {
             return Err(StoreError::Other(format!("no build {id}")));
         };
+        if let Some(expected) = observed
+            && revision != expected
+        {
+            return Err(StoreError::Bus(hgl_ai_bus::BusError::Conflict {
+                key: run_key(id),
+                expected,
+            }));
+        }
         let s = live.summary;
         if !allowed(&s, live.stop_delivery).await? {
             return Err(StoreError::Other(format!(
@@ -603,7 +612,7 @@ pub async fn cancel_checked<F: Future<Output = Result<bool, StoreError>>>(
         };
         match result {
             Err(StoreError::Bus(hgl_ai_bus::BusError::Conflict { .. }))
-                if attempt + 1 < CONFLICTS => {}
+                if observed.is_none() && attempt + 1 < CONFLICTS => {}
             other => return other,
         }
     }

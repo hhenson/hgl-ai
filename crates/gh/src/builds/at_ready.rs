@@ -499,12 +499,13 @@ async fn resume<P: Ports>(
 }
 
 fn coordinator_run(d: &Dispatch, attempt: &Attempt, run: &hgl_ai_proto::build::Summary) -> bool {
-    // An explicit --ahead has an ordinary requester, not the coordinator tag.
+    // Ready can publish an interrupted coordinator ahead intent. An
+    // explicit --ahead has an ordinary requester without either tag.
     (!attempt.ahead
         || run
             .requester
             .as_deref()
-            .is_some_and(|r| r.ends_with(", ahead")))
+            .is_some_and(|r| r.ends_with(", ahead") || r.ends_with(", at Ready")))
         && run.builder_job
         && !run.worktree
         && run.id == attempt.id
@@ -523,7 +524,9 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
         String,
         String,
         Attempt,
-        Option<(hgl_ai_proto::build::Summary, u64)>,
+        u64,
+        bool,
+        Option<hgl_ai_proto::build::Summary>,
     );
     let mut owed: BTreeMap<String, Vec<Outstanding>> = BTreeMap::new();
     for dispatch_key in at.bus.state_keys("gate.build.").await? {
@@ -546,7 +549,9 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                     dispatch_key.clone(),
                     d.asked.head.clone(),
                     attempt,
-                    (run.status == BuildStatus::Queued).then_some((run, revision)),
+                    revision,
+                    d.retiring && d.asked.id == run.id,
+                    (run.status == BuildStatus::Queued).then_some(run),
                 ));
             }
         }
@@ -560,11 +565,12 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 continue;
             }
         };
-        for (dispatch_key, head, attempt, queued) in builds {
+        for (dispatch_key, head, attempt, revision, retiring, queued) in builds {
             let id = &attempt.id;
             let moved =
                 pull.open && hgl_ai_proto::check_head(&pull.head).is_ok() && pull.head != head;
-            if !moved && (pull.open || attempt.ahead || queued.is_none()) {
+            let restored = retiring && pull.open && pull.head == head;
+            if !restored && !moved && (pull.open || attempt.ahead || queued.is_none()) {
                 continue;
             }
             // A replacement may have archived this attempt or a landing
@@ -589,12 +595,32 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 if current.open != pull.open || current.head != pull.head {
                     return Ok(());
                 }
+                if restored {
+                    // Invalidate any delayed stop before permitting adoption.
+                    // Preserve the complete run, including its claim metadata.
+                    let key = hgl_ai_proto::build::run_key(id);
+                    if active
+                        && d.retiring
+                        && let Some(raw) = at.bus.build_get(&key).await?
+                        && raw.revision == revision
+                    {
+                        at.bus
+                            .build_update_revision(&key, &raw.value, revision)
+                            .await?;
+                        let released = Dispatch {
+                            retiring: false,
+                            ..d.clone()
+                        };
+                        save_dispatch(at.bus, &dispatch_key, &released, e.revision, None).await?;
+                    }
+                    return Ok(());
+                }
                 // A sent Ready can be adopted only after a builder claim.
                 // Fence unsent adoption, then compete with the claim on
                 // exactly the queued revision. Never carry a stop across a
                 // successful claim into a recovered or landing-owned run.
                 if !attempt.ahead
-                    && let Some((run, revision)) = queued
+                    && let Some(run) = queued
                 {
                     if active && !d.sent {
                         let fenced = Dispatch {
@@ -609,20 +635,18 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                         .map(drop)
                         .map_err(super::store_err);
                 }
-                // A running Ready or any ahead job can be adopted without
-                // a run write. Retirement of this ID is irreversible.
-                if active && !d.retiring {
+                // Reacquire even an interrupted retirement. A concurrent
+                // restoration must defeat either this CAS or the run CAS.
+                if active {
                     let retiring = Dispatch {
                         retiring: true,
-                        recover_send: false,
-                        sent: true,
                         ..d.clone()
                     };
                     save_dispatch(at.bus, &dispatch_key, &retiring, e.revision, None).await?;
                 }
                 let reason = format!("superseded by a Ready at {}", &pull.head[..12]);
-                store::cancel(at.bus, id, Some(&reason), |run| {
-                    coordinator_run(&d, &attempt, run)
+                store::cancel_checked(at.bus, id, Some(revision), Some(&reason), |run, _| {
+                    std::future::ready(Ok(coordinator_run(&d, &attempt, run)))
                 })
                 .await
                 .map(drop)

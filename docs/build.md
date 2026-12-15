@@ -969,10 +969,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     that stop and the next look checks the running job afresh. For a running
     Ready or an ahead job, the coordinator confirms the PR head and open state
     and marks the attempt `retiring` by compare-and-set. A landing either takes
-    ownership first or asks for its own job. A retry carries earlier unsettled
-    coordinator attempts and their PRs in the same dispatch write. The next
-    look can finish their stops even
-    after a crash. For an interrupted, unsent Ready at a restored head,
+    ownership first, including while paused for sleep, or asks for its own job.
+    A retry carries earlier unsettled coordinator attempts and their PRs in the
+    same dispatch write. The next look can finish their stops after a crash.
+    If the original head returns before the stop commits, the coordinator
+    advances the run revision to invalidate delayed stops before it releases
+    retirement. Upgrade gate writers before the coordinator. A dispatch with
+    a retirement or earlier attempts uses `fenced_sent` in place of `sent`
+    so older writers reject it and cannot adopt the job or discard history.
+    For an interrupted, unsent Ready at a restored head,
     `recover_send` tells the next Ready to send the original note if missing.
     A builder starts the jobs it holds that are not `at_ready`
     first, so a landing's build is never behind one asked at Ready; a landing that finds
@@ -985,13 +990,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     by the current implementor. `HGL_STATE/coord.task-heads` records a job
     only when its head matches the unique open PR on its registered branch.
     A later round confirms the replacement head with the forge and rechecks
-    the submitter, branch and delivery before stopping that job. Heads never
+    the submitter, branch and delivery before stopping that job. Reoffers and
+    sleep handoffs trace back to the original delivery. A concurrent run
+    write defers the stop until the next round confirms the head. Heads never
     observed on the PR, worktree snapshots and named-step runs are left alone.
     The receipt keeps the task number. `build run --measurement` on a pushed
     build requests a separate execution that survives pushes. These jobs
-    use version 6. Placement, retries and reoffers require a builder heartbeat
-    advertising `measurement_jobs`. Without one the client refuses the request
-    before publishing.
+    use version 6. For detached measurements specify `--platform auto` or
+    a platform explicitly. Placement, retries, reoffers and sleep handoffs
+    require a builder heartbeat advertising `measurement_jobs`. Without one
+    the client refuses the request before publishing and sleep expiry reports
+    `not-run`.
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` and
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list

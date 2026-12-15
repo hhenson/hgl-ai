@@ -346,13 +346,7 @@ enum RecipeCmd {
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Cmd::Run(mut a) => {
-            if a.platform.is_none()
-                && in_turn()
-                && let Some(head) = pushed_task_head(&a)
-            {
-                a.platform = Some(Target::Auto);
-                a.head = Some(head);
-            }
+            route_pushed_build(&mut a, in_turn())?;
             if a.platform.is_some() {
                 run_remote(ctx, *a).await
             } else if worktree_enabled(ctx)? {
@@ -1482,6 +1476,20 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         );
     }
     Ok(EXIT_OK)
+}
+
+fn route_pushed_build(a: &mut RunArgs, turn: bool) -> anyhow::Result<()> {
+    if a.platform.is_none()
+        && turn
+        && let Some(head) = pushed_task_head(a)
+    {
+        a.platform = Some(Target::Auto);
+        a.head = Some(head);
+    }
+    if a.measurement && a.platform.is_none() {
+        anyhow::bail!("--measurement requires a pushed build (use --platform auto)");
+    }
+    Ok(())
 }
 
 /// Only clean, published task commits travel. Leave local options, unknown
@@ -3567,6 +3575,14 @@ mod tests {
         RunCli::try_parse_from(std::iter::once("run").chain(args.iter().copied()))
             .unwrap()
             .a
+    }
+
+    #[test]
+    fn detached_measurement_never_falls_back_to_a_snapshot() {
+        let mut local = run_args(&["--measurement", "--detach"]);
+        assert!(route_pushed_build(&mut local, true).is_err());
+        let mut remote = run_args(&["--measurement", "--detach", "--platform", "auto"]);
+        route_pushed_build(&mut remote, true).unwrap();
     }
 
     /// hgl-ai#1797: only an implementor's whole-recipe foreground build in a turn.

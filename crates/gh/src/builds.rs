@@ -104,6 +104,7 @@ struct Dispatch {
     /// before checkout. This is a scheduling hint, never a verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tree: Option<String>,
+    #[serde(alias = "fenced_sent")]
     sent: bool,
     /// Cancellation fenced an unsent Ready job against landing adoption.
     /// Until the run is cancelled a Ready retry must still verify delivery.
@@ -1202,6 +1203,39 @@ async fn committed(
     .map_err(store_err)
 }
 
+async fn take_over(
+    bus: &Bus,
+    pair: &str,
+    mut taken: Dispatch,
+    revision: u64,
+    lock: Option<&LandLock>,
+    queued: bool,
+) -> Result<VerdictState> {
+    // A queued low-priority delivery competes with the stop on the run,
+    // even during sleep. A landing re-asks it at landing priority. If the
+    // builder claimed it first, re-read and adopt the running dispatch.
+    if queued && (taken.at_ready && taken.sent || taken.ahead_priority) {
+        match store::cancel_queued(bus, &taken.asked.id).await {
+            Ok(_)
+            | Err(
+                store::StoreError::Other(_) | store::StoreError::Bus(BusError::Conflict { .. }),
+            ) => {}
+            Err(e) => return Err(store_err(e)),
+        }
+    } else {
+        taken.asked_ahead = false;
+        // The retained delivery still has low priority if requeued.
+        taken.ahead_priority = true;
+        taken.at_ready = false;
+        save_dispatch(bus, pair, &taken, revision, lock).await?;
+    }
+    // Re-read the run and dispatch before joining.
+    Err(Error::Bus(BusError::Conflict {
+        key: pair.into(),
+        expected: revision,
+    }))
+}
+
 async fn resolve(
     bus: &Bus,
     requests: Requests<'_>,
@@ -1298,6 +1332,9 @@ async fn resolve(
     let mut lacked = std::collections::BTreeSet::new();
     let mut lacked_run = None;
     if let Some((id, label)) = observed {
+        let queued = run
+            .as_ref()
+            .is_some_and(|s| s.status == BuildStatus::Queued);
         // The builder writes its verdict before its final run record: a caller that can
         // ask again acts on a not-run once that summary says which steps lacked what,
         // while its builder lives (hgl-ai#1690 r22). A read-only one reads it as before.
@@ -1375,6 +1412,15 @@ async fn resolve(
                 .iter()
                 .any(|b| b.label == label && !b.power.awake())
         {
+            // A sleeping builder can resume or hand off this very ID.
+            // A landing must own it before waiting through the grace period.
+            if let Some(d) = &dispatch
+                && (d.asked_ahead || d.at_ready)
+                && !matches!(requests, Requests::Manual(..))
+                && builds.is_some_and(|b| !b.at_ready)
+            {
+                return take_over(bus, pair, d.clone(), revision, lock, queued).await;
+            }
             return Ok(VerdictState::Building(format!("paused {id} on {label}")));
         } else if ours.is_some_and(|v| v.expired(&now)) {
             lost = Some(format!("{id} on {label} ran past its bound"));
@@ -1416,38 +1462,10 @@ async fn resolve(
             // started is cancelled and asked again as the landing's, ahead of them in the
             // builder's queue. One that has started is waited for as it is.
             // Unsent Ready intents can be adopted in place (hgl-ai#1809).
-            if (d.at_ready && d.sent || d.ahead_priority)
+            if (d.at_ready && d.sent || d.asked_ahead || d.ahead_priority && queued)
                 && builds.is_some_and(|b| !b.at_ready)
-                && run
-                    .as_ref()
-                    .is_some_and(|s| s.status == BuildStatus::Queued)
             {
-                return match store::cancel_queued(bus, id).await {
-                    // Read again: a cancelled run is lost and the landing asks; one the
-                    // builder claimed first runs and the landing waits for it.
-                    Ok(_)
-                    | Err(
-                        store::StoreError::Other(_)
-                        | store::StoreError::Bus(BusError::Conflict { .. }),
-                    ) => Err(Error::Bus(BusError::Conflict {
-                        key: pair.to_string(),
-                        expected: revision,
-                    })),
-                    Err(e) => Err(store_err(e)),
-                };
-            }
-            if (d.asked_ahead || d.at_ready && d.sent) && builds.is_some_and(|b| !b.at_ready) {
-                // Take ownership before joining a running coordinator build.
-                let mut taken = dispatch.expect("observed request");
-                taken.asked_ahead = false;
-                // The retained delivery still has low priority if requeued.
-                taken.ahead_priority = true;
-                taken.at_ready = false;
-                save_dispatch(bus, pair, &taken, revision, lock).await?;
-                return Err(Error::Bus(BusError::Conflict {
-                    key: pair.into(),
-                    expected: revision,
-                }));
+                return take_over(bus, pair, d.clone(), revision, lock, queued).await;
             }
             // A running job already proves delivery.
             let unsent = !d.sent
@@ -1732,13 +1750,14 @@ async fn save_dispatch(
     lock: Option<&LandLock>,
 ) -> Result<u64> {
     confirm_dispatch(bus, lock).await?;
-    Ok(bus
-        .state_update(
-            key,
-            &serde_json::to_string(d).expect("dispatch encodes"),
-            revision,
-        )
-        .await?)
+    // Pre-retirement writers require a boolean "sent". Fail closed on
+    // protected pairs so they cannot adopt a retiring ID or erase history.
+    let mut value = serde_json::to_value(d).expect("dispatch encodes");
+    if d.retiring || !d.previous.is_empty() {
+        value["fenced_sent"] = value["sent"].take();
+        value.as_object_mut().unwrap().remove("sent");
+    }
+    Ok(bus.state_update(key, &value.to_string(), revision).await?)
 }
 
 /// `hgl-ai build gate`: every local build verdict `repo#pr` needs, for its head on the
