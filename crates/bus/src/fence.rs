@@ -413,6 +413,8 @@ impl Bus {
         token: u64,
     ) -> Result<u64> {
         check_state_key(key)?;
+        #[cfg(feature = "integration-tests")]
+        self.before_write(key).await;
         let server = self.fence_server()?;
         let write = match value {
             Some(v) => KvWrite::Put(v.as_bytes()),

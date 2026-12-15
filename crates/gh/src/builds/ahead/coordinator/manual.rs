@@ -43,8 +43,9 @@ impl Snapshot {
         prefix: usize,
     ) -> Result<Option<String>> {
         for t in &self.targets[..prefix] {
-            if let Head::Blocked(reason) =
-                current_head(forge, repo, t.pr, t.expected.as_deref(), false).await?
+            if let Some(reason) = current_head(forge, repo, t.pr, t.expected.as_deref(), false)
+                .await?
+                .prefix_block(repo, t.pr)
             {
                 return Ok(Some(reason));
             }
@@ -103,8 +104,19 @@ impl Replacement<'_> {
         let (bus, repo) = (self.bus, self.repo);
         let (saved, _) = load(bus, repo).await?;
         let mut report = Report::default();
+        let preference = Preference::for_gate(bus, repo, s.train_allowed(repo)).await?;
+        if !saved.matches_order(&preference) {
+            report.messages.push(format!(
+                "Landing order changed to {:?}. Waiting for a fresh projection.",
+                preference.prs
+            ));
+            return Ok(report.wait_for_refresh());
+        }
         if !saved.order(targets, &mut report) {
             return Ok(report);
+        }
+        if let Some(message) = divergence(&preference.prs, &saved.positions) {
+            report.messages.push(message);
         }
         let (entry, revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
         let record: Record = entry
@@ -135,6 +147,7 @@ impl Replacement<'_> {
                 Head::Current {
                     head,
                     draft: is_draft,
+                    ..
                 } => {
                     draft = is_draft;
                     head
@@ -144,6 +157,10 @@ impl Replacement<'_> {
                     return Ok(report);
                 }
             };
+            if preference.dropped(pr, &head) {
+                report.stopped = Some(format!("#{pr} dropped from the train at this head"));
+                return Ok(report);
+            }
             if !draft
                 && let Some(i) = saved
                     .targets
@@ -253,6 +270,12 @@ impl Replacement<'_> {
             return Ok(report);
         }
         confirm_main(forge, repo, main).await?;
+        if Preference::for_gate(bus, repo, s.train_allowed(repo)).await? != preference {
+            report
+                .messages
+                .push("Landing order changed during manual gate".into());
+            return Ok(report.wait_for_refresh());
+        }
         positions.sort_by_key(|pos| targets.iter().position(|t| t.pr == pos.pr));
         report.positions = positions;
         for pos in report.positions.iter_mut().filter(|p| !p.skip) {

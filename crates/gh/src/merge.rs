@@ -96,6 +96,19 @@ struct GateLandingChecks<'a, F> {
 impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
     async fn check_stack(&self) -> Result<Option<String>> {
         let checked = Guarded::new(self.forge, self.guard);
+        let preference = match self.guard.bus() {
+            Some(bus) => {
+                let train = self
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| r.settings.train_allowed(&self.target.repo));
+                crate::gate::order::Preference::for_gate(bus, &self.target.repo, train).await?
+            }
+            None => Default::default(),
+        };
+        if preference.dropped(self.target.number, &self.target.head) {
+            return Ok(Some("dropped from the train at this head".into()));
+        }
         if let Some(pr) = Box::pin(crate::gate::stack::predecessor(
             &checked,
             &self.target.repo,
@@ -103,6 +116,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
             &self.target.head,
             self.main,
             None,
+            &preference,
         ))
         .await?
         {

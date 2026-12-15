@@ -132,7 +132,9 @@ struct Entry {
     /// The ask was made; until then a look after [`RESUME`] makes it.
     #[serde(default)]
     asked: bool,
-    /// `main` the verdicts were asked on.
+    /// An unasked claim with a main and no verdict names was deferred to
+    /// the projection. Keep the strict ledger schema readable by older
+    /// coordinators, which resume all unasked claims after RESUME.
     #[serde(default)]
     main: String,
     /// Joined builds write verdicts under their original head and base.
@@ -175,6 +177,28 @@ fn conflict(e: &Error) -> bool {
     matches!(e, Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
 }
 
+/// A decision based on a pull read applies only to the observed revision.
+/// Even an identical claim can be a replacement. Reload without replaying it.
+async fn replace_if_current(
+    bus: &Bus,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+    next: Ledger,
+) -> Result<bool> {
+    match save(bus, &next, *revision).await {
+        Ok(r) => {
+            *ledger = next;
+            *revision = r;
+            Ok(true)
+        }
+        Err(e) if conflict(&e) => {
+            (*ledger, *revision) = load(bus).await?;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Apply `change` to the newest record and write it, again on a lost compare-and-set
 /// (another coordinator's write): nothing a look keeps is lost to a writer that came
 /// between its read and its write.
@@ -187,18 +211,8 @@ async fn commit(
     for _ in 0..8 {
         let mut next = ledger.clone();
         change(&mut next);
-        match save(bus, &next, *revision).await {
-            Ok(r) => {
-                *ledger = next;
-                *revision = r;
-                return Ok(());
-            }
-            Err(e) if conflict(&e) => {
-                let (fresh, r) = load(bus).await?;
-                *ledger = fresh;
-                *revision = r;
-            }
-            Err(e) => return Err(e),
+        if replace_if_current(bus, ledger, revision, next).await? {
+            return Ok(());
         }
     }
     Err(Error::Bus(hgl_ai_bus::BusError::Conflict {
@@ -428,20 +442,22 @@ async fn handle<P: Ports>(
     };
     let mut next = ledger.clone();
     next.prs.insert(name.clone(), claim);
-    match save(at.bus, &next, *revision).await {
-        Ok(r) => {
-            *ledger = next;
-            *revision = r;
-        }
-        Err(e) if conflict(&e) => {
-            let (fresh, r) = load(at.bus).await?;
-            *ledger = fresh;
-            *revision = r;
-            return Ok(());
-        }
-        Err(e) => return Err(e),
+    if !replace_if_current(at.bus, ledger, revision, next).await? {
+        return Ok(());
     }
     ask(at, ledger, revision, &name).await
+}
+
+async fn retire_claim(
+    bus: &Bus,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+    name: &str,
+) -> Result<()> {
+    let mut next = ledger.clone();
+    next.prs.remove(name);
+    replace_if_current(bus, ledger, revision, next).await?;
+    Ok(())
 }
 
 /// Ask for the builds of the claim `name` and record that it was asked.
@@ -461,17 +477,12 @@ async fn ask<P: Ports>(
         Err(e) => {
             // A claim that can ask no more is let go, so a later Ready may try again.
             if !retry_claim(&e) {
-                let head = claim.head.clone();
-                commit(at.bus, ledger, revision, |l| {
-                    if l.prs.get(name).is_some_and(|e| e.head == head && !e.asked) {
-                        l.prs.remove(name);
-                    }
-                })
-                .await?;
+                retire_claim(at.bus, ledger, revision, name).await?;
             }
             return Err(e);
         }
     };
+    let deferred = builds.deferred.into_inner();
     let names: Vec<String> = states.into_iter().map(|(n, _)| n).collect();
     let reused = builds
         .reused
@@ -479,7 +490,10 @@ async fn ask<P: Ports>(
         .unwrap_or_else(|e| e.into_inner());
     commit(at.bus, ledger, revision, |l| {
         if let Some(e) = l.prs.get_mut(name).filter(|e| e.head == claim.head) {
-            e.asked = true;
+            if e.asked {
+                return;
+            }
+            e.asked = !deferred;
             e.main.clone_from(&main);
             e.reused.clone_from(&reused);
             e.names.clone_from(&names);
@@ -497,18 +511,34 @@ async fn resume<P: Ports>(
     revision: &mut u64,
 ) -> Result<()> {
     let now = at.clock.now();
-    for (name, claim) in ledger.prs.clone() {
+    for name in ledger.prs.keys().cloned().collect::<Vec<_>>() {
+        let Some(claim) = ledger.prs.get(&name) else {
+            continue;
+        };
         let (repo, pr) = split(&name)?;
-        let due = parse_stamp(&claim.at).is_some_and(|t| now - t >= RESUME && now - t <= KEEP);
+        let deferred = !claim.asked && !claim.main.is_empty() && claim.names.is_empty();
+        let due = parse_stamp(&claim.at)
+            .is_some_and(|t| (deferred || now - t >= RESUME) && now - t <= KEEP);
         if claim.asked || !due || !wants(s, repo) {
+            continue;
+        }
+        // This read only saves an unnecessary ask. The gate takes the
+        // queue lease and checks the projection again before admission.
+        if deferred
+            && s.gate_ahead(repo)
+            && super::ahead::defer_ready(at.bus, repo, pr, &claim.head, s.train_allowed(repo))
+                .await?
+        {
             continue;
         }
         // PC-1 again: the pull request may have moved on while the claim waited.
         // A failed recheck belongs to this claim just like a failed ask.
         let result = match at.ports.pull(repo, pr).await {
-            Ok(head) if head.open && head.head == claim.head => {
-                ask(at, ledger, revision, &name).await
+            Ok(head) if !head.open => {
+                retire_claim(at.bus, ledger, revision, &name).await?;
+                continue;
             }
+            Ok(head) if head.head == claim.head => ask(at, ledger, revision, &name).await,
             Ok(_) => continue,
             Err(e) => Err(e),
         };

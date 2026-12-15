@@ -4144,6 +4144,7 @@ async fn excluded_built_car_requires_fresh_ready_and_safe_history() {
         why: "legacy".into(),
         at: "20261129T000000Z".into(),
         restore_head: Some(own.clone()),
+        dropped_head: None,
         contaminated_head: None,
         contaminated_ahead: vec![],
         yielded: None,
@@ -4253,6 +4254,7 @@ async fn excluded_built_car_requires_fresh_ready_and_safe_history() {
     let legacy_pruned = vec![train::Left {
         infrastructure: None,
         restore_head: Some(ahead.clone()),
+        dropped_head: None,
         contaminated_head: None,
         contaminated_ahead: vec![],
         yielded: None,
