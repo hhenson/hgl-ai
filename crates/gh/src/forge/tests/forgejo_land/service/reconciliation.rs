@@ -236,10 +236,86 @@ async fn restart_after_primary_mirrors_the_old_head_and_releases_the_repository(
 }
 
 #[tokio::test]
+async fn closed_replacement_releases_a_waiting_peer_after_primary_only() {
+    recover_closed_replacement(false).await;
+}
+
+#[tokio::test]
+async fn closed_replacement_releases_a_waiting_peer_after_both_pushes() {
+    recover_closed_replacement(true).await;
+}
+
+async fn recover_closed_replacement(mirrored: bool) {
+    let (mut r, main) = Box::pin(stopped_after_primary()).await;
+    let repos = &r.fx.repos;
+    let original = r.head.clone();
+    let owner = intent(&r).await.service_ask.unwrap();
+    if mirrored {
+        git(
+            &repos.mirror,
+            &["update-ref", "refs/heads/main", &main, &repos.base],
+        );
+    }
+    let replacement = repos.push_to_pull(7);
+    r.fx.fake.set(|repo| repo.issue(7).closed = true);
+    r.withdraw().await;
+
+    // A separate, fully reviewed ask is already queued when we restart.
+    r.head = repos.head(8);
+    crate::authors::record(&r.b, "alpha", 8, [8], [hgl_ai_proto::Family::Gpt])
+        .await
+        .unwrap();
+    for reviewer in [SOL, ASTRA] {
+        r.review_for(8, &r.head, reviewer).await;
+    }
+    r.verdict_for(8, &r.head, &main, "pass").await;
+    r.ask_for(8).await;
+    r.round().await;
+    r.round().await;
+    let p = intent(&r).await;
+    assert_eq!(p.head, original);
+    assert_eq!(p.head_moved.expect("old ask was not journaled").ask, owner);
+    let records = r.records().await;
+    let old = records.iter().find(|v| v["pr"] == 7).unwrap();
+    assert_eq!(old["state"], "head_moved");
+    assert_eq!(old["active"], false);
+    assert_eq!(repos.staged(7), None);
+    assert_landed_once(&r.fx, 8, &main);
+    assert_eq!(repos.landings(), 2);
+    assert_eq!(repos.head(7), replacement);
+    assert!(r.fx.fake.set(|repo| repo.issue(7).closed));
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert!(
+        !r.fx
+            .fake
+            .calls()
+            .iter()
+            .any(|c| c.method == Method::Post && c.path.ends_with("/pulls/7/merge"))
+    );
+    let notices = r.notices().await;
+    let changes: Vec<_> = notices
+        .iter()
+        .filter(|n| n.contains("before acknowledgement"))
+        .collect();
+    assert_eq!(changes.len(), 1, "{notices:?}");
+    assert!(changes[0].contains("closed unmerged"), "{notices:?}");
+    for sha in [&main, &original, &replacement] {
+        assert!(changes[0].contains(crate::short(sha)));
+    }
+}
+
+#[tokio::test]
 async fn restart_after_primary_preserves_a_divergent_mirror_and_a_later_primary() {
-    let (r, main) = stopped_after_primary().await;
+    for closed in [false, true] {
+        recover_divergent_mirror(closed).await;
+    }
+}
+
+async fn recover_divergent_mirror(closed: bool) {
+    let (r, main) = Box::pin(stopped_after_primary()).await;
     let repos = &r.fx.repos;
     repos.push_to_pull(7);
+    r.fx.fake.set(|repo| repo.issue(7).closed = closed);
     let later = repos.advance_main();
     let divergent = repos.head(8);
     git(
@@ -268,6 +344,7 @@ async fn restart_after_primary_preserves_a_divergent_mirror_and_a_later_primary(
     assert_eq!(repos.mirror_main(), main);
     assert_eq!(repos.staged(7), None);
     assert_eq!(r.fx.fake.merged(7), None);
+    assert_eq!(r.fx.fake.set(|repo| repo.issue(7).closed), closed);
     assert_eq!(r.records().await[0]["state"], "head_moved");
 }
 

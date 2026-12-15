@@ -33,13 +33,13 @@ use chrono::Utc;
 use hgl_ai_config::CommitIdentity;
 use serde_json::{Value, json};
 
-use super::{ForgejoForge, MAX_JSON, check_sha, pull_ref, resp, sha_at};
+use super::{ForgejoForge, MAX_JSON, check_sha, pull_ref, resp};
 use crate::forge::git::{GitEndpoint, GitWorkspace};
 use crate::forge::http::Method;
 use crate::forge::release_back::basic_git_auth;
 use crate::forge::{
-    Asked, Forge, IssueRef, LandingAttempt, LandingChecks, LandingTarget, Merge, ReviewState,
-    Submission, closing,
+    Asked, Forge, IssueRef, LandingAttempt, LandingChecks, LandingTarget, Merge, PullRequest,
+    ReviewState, Submission, closing,
 };
 use crate::guard::Guard;
 use crate::{Error, Result, invalid};
@@ -87,19 +87,32 @@ enum Finished {
     HeadMoved(String),
 }
 
+fn acknowledged(pr: &PullRequest, merge: &str) -> bool {
+    pr.merged
+        && pr
+            .merge_commit
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case(merge))
+}
+
 /// The answer for [`Finished::HeadMoved`]: what landed and what is left, never "again".
-fn head_moved(target: &LandingTarget, merge: &str, now: &str, shown: bool) -> Finished {
-    let left = if shown {
+fn head_moved(target: &LandingTarget, merge: &str, live: &PullRequest) -> Result<Finished> {
+    if live.base != "main" || (live.merged && !acknowledged(live, merge)) {
+        return Err(invalid("unconfirmed head change at acknowledgement"));
+    }
+    let left = if live.merged {
         "The forge marked the PR merged without the new head. Please reopen it."
+    } else if live.state == "closed" {
+        "The PR remains closed unmerged."
     } else {
         "The PR is left open."
     };
-    Finished::HeadMoved(format!(
+    Ok(Finished::HeadMoved(format!(
         "main moved to {} on both hosts with the reviewed head {}. The PR was pushed to {} before acknowledgement. {left} The new head needs its own review and landing.",
         crate::short(merge),
         crate::short(&target.head),
-        crate::short(now),
-    ))
+        crate::short(&live.head),
+    )))
 }
 
 /// The Git side of one landing: an isolated workspace and the two remotes.
@@ -571,11 +584,11 @@ impl ForgejoForge<'_> {
         // 4. The pull request shown merged by this commit, only while it is at the head that
         // landed: one pushed since is not marked (Forgejo would mark it whatever its head).
         guard.check("marking the pull request merged").await?;
-        let finished = match self.head_now(&target.repo, target.number).await? {
-            now if !now.eq_ignore_ascii_case(&target.head) => {
-                head_moved(target, merge, &now, false)
-            }
-            _ => self.mark_merged(target, merge, &r.lander).await?,
+        let live = self.fetch_pr(&target.repo, target.number).await?;
+        let finished = if live.head.eq_ignore_ascii_case(&target.head) {
+            self.mark_merged(target, merge, &r.lander).await?
+        } else {
+            head_moved(target, merge, &live)?
         };
         self.checkpoint_finished(target, merge, r, guard, &finished)
             .await?;
@@ -644,17 +657,12 @@ impl ForgejoForge<'_> {
         });
         let sent = self.send_as(lander, Method::Post, &path, Some(&body)).await;
         // Whatever the request answered, the pull request read now says (PC-10).
-        let pr = self.pr_value(&target.repo, target.number, MAX_JSON).await?;
-        let merged = pr.get("merged").and_then(Value::as_bool) == Some(true)
-            && sha_at(&pr, "/merge_commit_sha").is_some_and(|m| m.eq_ignore_ascii_case(merge));
-        let now = sha_at(&pr, "/head/sha")
-            .map(str::to_ascii_lowercase)
-            .ok_or_else(|| resp("pull request", "no head"))?;
+        let pr = self.fetch_pr(&target.repo, target.number).await?;
         // A push between the check and the mark.
-        if !now.eq_ignore_ascii_case(&target.head) {
-            return Ok(head_moved(target, merge, &now, merged));
+        if !pr.head.eq_ignore_ascii_case(&target.head) {
+            return head_moved(target, merge, &pr);
         }
-        if merged {
+        if acknowledged(&pr, merge) {
             return Ok(Finished::Marked);
         }
         match sent? {
@@ -674,10 +682,10 @@ impl ForgejoForge<'_> {
         }
         let head = target.head.to_ascii_lowercase();
         guard.check("reading an earlier landing").await?;
-        let pr = self.landing_pull(target).await?;
+        let pr = self.fetch_pr(&target.repo, target.number).await?;
         let changed = !pr.head.eq_ignore_ascii_case(&head);
         let recovery_base = self.head_move_journal.and_then(|j| j.recovery_base());
-        if (changed && recovery_base.is_none()) || (!changed && !pr.open) {
+        if (changed && recovery_base.is_none()) || (!changed && pr.state != "open") {
             return Ok(false);
         }
         let r = self.remotes().await?;
@@ -710,7 +718,9 @@ impl ForgejoForge<'_> {
             // Mirror main advances only after the primary push. For the
             // dispatched ask this distinguishes a stale read from staging
             // alone, even while the PR still shows its original head.
-            if recovery_base.is_some() && (!pr.open || r.main_holds(&r.mirror, &staged).await?) {
+            if recovery_base.is_some()
+                && (pr.state == "closed" || r.main_holds(&r.mirror, &staged).await?)
+            {
                 return Err(Error::LandingIncomplete(
                     "cannot verify the staged merge on the forge's main".into(),
                 ));
@@ -720,14 +730,16 @@ impl ForgejoForge<'_> {
         self.admitted(&target.repo, guard, "finishing an earlier landing")
             .await?;
         let finished = if changed {
-            // The service may have stopped between the two pushes. Finish
-            // only the verified old merge. A closed PR can already have
-            // been acknowledged, so wait for both hosts in that case.
+            // Closing a replacement does not acknowledge the old merge.
+            // Only an actual acknowledgement requires both hosts to
+            // confirm it without a repair.
             if !r.main_holds(&r.mirror, &staged).await? {
-                if !pr.open
-                    || pr.number != target.number
+                let live = self.fetch_pr(&target.repo, target.number).await?;
+                if pr.merged
+                    || live.merged
                     || pr.base != "main"
-                    || hgl_ai_proto::check_head(&pr.head).is_err()
+                    || live.base != "main"
+                    || !live.head.eq_ignore_ascii_case(&pr.head)
                 {
                     return Err(unfinished(invalid(
                         "second host main does not hold the staged merge",
@@ -738,20 +750,14 @@ impl ForgejoForge<'_> {
                     .map_err(unfinished)?;
             }
             // Read back the replacement for the notice. Never mark it merged.
-            let live =
-                super::parse_pr(&self.pr_value(&target.repo, target.number, MAX_JSON).await?)?;
-            if live.number != target.number
-                || live.base != "main"
-                || !live.head.eq_ignore_ascii_case(&pr.head)
-                || (live.merged && live.merge_commit.as_deref() != Some(&staged))
-                || (!live.merged && live.state != "open")
-            {
+            let live = self.fetch_pr(&target.repo, target.number).await?;
+            if !live.head.eq_ignore_ascii_case(&pr.head) {
                 return Err(unfinished(invalid(
                     "unconfirmed head change at acknowledgement",
                 )));
             }
             guard.check("recording the recovered head change").await?;
-            let finished = head_moved(target, &staged, &live.head, live.merged);
+            let finished = head_moved(target, &staged, &live).map_err(unfinished)?;
             self.checkpoint_finished(target, &staged, &r, guard, &finished)
                 .await?;
             finished
