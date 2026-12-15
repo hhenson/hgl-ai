@@ -28,13 +28,15 @@ fn fail(name: impl Into<String>, reason: &str) -> Check {
     Check::fail(name, reason, GUIDE)
 }
 
-pub async fn released(cfg: &Config, repo: &str, bus: &Bus) -> Check {
+pub async fn released(s: &Settings, repo: &str, bus: &Bus) -> Check {
     let name = "lander lease";
+    // A free lease is insufficient if a remaining source can land this wrapper.
+    if let Err(c) = scope(s) {
+        return c;
+    }
     if hgl_ai_proto::repo_key(repo) != repo
-        || !cfg.github.repos.iter().any(|r| r == repo)
-        || cfg
-            .github
-            .gate
+        || !s.repos.iter().any(|r| r == repo)
+        || s.gates
             .get(repo)
             .is_some_and(|g| g.lander_serves || g.train || g.coordinator_lands)
     {
@@ -59,26 +61,27 @@ fn lease_check(key: &str, held: Option<bool>) -> Check {
     }
 }
 
-fn gate_digest(cfg: &Config) -> Option<String> {
-    // L1 hashes the full ordered Settings::gates cloned from github.gate.
-    serde_json::to_vec(&cfg.github.gate)
+fn gate_digest(s: &Settings) -> Option<String> {
+    serde_json::to_vec(&s.gates)
         .ok()
         .map(|bytes| hex::encode(Sha256::digest(bytes)))
 }
 
-fn served(cfg: &Config) -> Result<Vec<&str>, Check> {
-    let mut repos = Vec::new();
-    for (repo, gate) in &cfg.github.gate {
-        if gate.lander_serves {
-            if !cfg.github.repos.contains(repo) || gate.train || gate.coordinator_lands {
-                return Err(fail(
-                    format!("lander runner {repo}"),
-                    "require github.repos membership, train and coordinator_lands off",
-                ));
-            }
-            repos.push(repo.as_str());
+fn scope(s: &Settings) -> Result<Vec<&str>, Check> {
+    for (repo, gate) in &s.gates {
+        if gate.lander_serves && !s.repos.contains(repo) {
+            return Err(fail(
+                format!("lander runner {repo}"),
+                "missing from github.repos",
+            ));
         }
     }
+    s.lander_repos()
+        .map_err(|e| fail("lander runner", &e.to_string()))
+}
+
+fn served(s: &Settings) -> Result<Vec<&str>, Check> {
+    let repos = scope(s)?;
     if repos.is_empty() {
         return Err(fail("lander runner", "no served repositories"));
     }
@@ -95,12 +98,12 @@ pub fn modes() -> [&'static str; 4] {
 }
 
 pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
-    let repos = match served(cfg) {
-        Ok(repos) => repos,
-        Err(c) => return vec![c],
-    };
     let Ok(s) = Settings::from_config(cfg) else {
         return vec![fail("lander settings", "invalid landing settings")];
+    };
+    let repos = match served(&s) {
+        Ok(repos) => repos,
+        Err(c) => return vec![c],
     };
     let Some(commit) = BUILD_COMMIT else {
         return vec![fail("lander binary", "missing build commit")];
@@ -121,7 +124,7 @@ pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
         ));
     }
     if matches!(mode, "preflight" | "protection") {
-        let Some(digest) = gate_digest(cfg) else {
+        let Some(digest) = gate_digest(&s) else {
             return vec![fail("lander gate digest", "cannot digest gate tables")];
         };
         out.push(Check::ok("lander gate digest", digest));
@@ -165,7 +168,7 @@ pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
     out.push(publication(hub.state(), entry.as_ref(), now, preflight));
     if !preflight {
         let beat = entry.and_then(|e| serde_json::from_str(&e.value).ok());
-        out.extend(heartbeat(beat, now, commit, unit.as_ref(), cfg, &targets));
+        out.extend(heartbeat(beat, now, commit, unit.as_ref(), &s, &targets));
     }
     out
 }
@@ -243,6 +246,7 @@ struct Heartbeat {
     process: u32,
     invocation: String,
     targets: BTreeMap<String, String>,
+    mirrors: BTreeMap<String, String>,
     running_commit: String,
     last_round: DateTime<Utc>,
     errors: Vec<String>,
@@ -254,7 +258,7 @@ fn heartbeat(
     now: DateTime<Utc>,
     commit: &str,
     unit: Option<&Unit>,
-    cfg: &Config,
+    s: &Settings,
     targets: &BTreeMap<String, String>,
 ) -> Vec<Check> {
     let name = "lander heartbeat";
@@ -267,6 +271,18 @@ fn heartbeat(
         fail(name, "service reported errors")
     } else if b.targets != *targets {
         fail(name, "service destinations or served repositories differ")
+    } else if b.mirrors.keys().ne(targets.keys())
+        || (unit.is_some()
+            && b.mirrors
+                .iter()
+                .any(|(repo, loaded)| s.landing_mirror_digest(repo).as_ref() != Some(loaded)))
+    {
+        // Only the installed lander probes the mirror. The coordinator need
+        // not have access to the staging configuration or its credentials.
+        fail(
+            name,
+            "service staging mirrors differ from the probed routes",
+        )
     } else if b.process <= 1
         || !valid_invocation(&b.invocation)
         || unit.is_some_and(|u| b.process != u.pid || b.invocation != u.invocation)
@@ -282,7 +298,7 @@ fn heartbeat(
             ),
         )
     };
-    let gates = match gate_digest(cfg) {
+    let gates = match gate_digest(s) {
         Some(local) if local == b.gate_digest => Check::ok("lander gate digest", local),
         _ => fail(
             "lander gate digest",

@@ -366,6 +366,10 @@ async fn empty_round_publishes_one_heartbeat_readable_by_both_doctor_roles() {
         r.s.resolved_repo(r.fx.repo).landing_route()
     );
     assert_eq!(
+        beat["mirrors"][r.fx.repo],
+        hex::encode(Sha256::digest(r.s.landing_mirror(r.fx.repo).unwrap()))
+    );
+    assert_eq!(
         beat["invocation"],
         json!(std::env::var("INVOCATION_ID").ok())
     );
@@ -376,6 +380,46 @@ async fn empty_round_publishes_one_heartbeat_readable_by_both_doctor_roles() {
     r.round().await;
     assert!(read(&coord).await.unwrap().revision > first.revision);
     assert!(!recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());
+}
+
+#[tokio::test]
+async fn removing_the_wrapper_before_its_pin_source_blocks_restart_and_handback() {
+    let mut r = Rig::new().await;
+    r.s.wrapper = "wrapper".into();
+    r.s.repos.push(r.s.wrapper.clone());
+    r.s.pins.push(hgl_ai_config::Pin {
+        path: "alpha".into(),
+        repo: Some("alpha".into()),
+        from: None,
+        submodule: None,
+    });
+    let mut wrapper = r.s.resolved_repo("alpha");
+    wrapper.repo = r.s.wrapper.clone();
+    r.s.resolved_repos.insert("wrapper".into(), wrapper);
+    r.s.gates
+        .insert("wrapper".into(), r.s.gates["alpha"].clone());
+    r.s.landing_mirrors
+        .insert("wrapper".into(), "fixture".into());
+    r.round().await;
+    let beat = r.heartbeat().await;
+    assert_eq!(
+        beat["targets"]["wrapper"],
+        r.s.resolved_repo("wrapper").landing_route()
+    );
+    assert_eq!(
+        beat["mirrors"]["wrapper"],
+        r.s.landing_mirror_digest("wrapper").unwrap()
+    );
+    r.s.gates.get_mut("wrapper").unwrap().lander_serves = false;
+    assert!(Service::new(&r.s, &r.lander, BTreeMap::new()).is_err());
+    let release = async |settings: &Settings| {
+        hgl_ai_install::doctor::lander::released(settings, "wrapper", &r.lander).await
+    };
+    let refused = release(&r.s).await;
+    assert_eq!(refused.level, hgl_ai_install::doctor::Level::Fail);
+    assert!(refused.detail.contains("pin source"));
+    r.s.gates.get_mut("alpha").unwrap().lander_serves = false;
+    assert_eq!(release(&r.s).await.level, hgl_ai_install::doctor::Level::Ok);
 }
 
 #[tokio::test]
@@ -676,6 +720,7 @@ async fn service_and_gh_land_contend_for_the_same_lease_on_one_tip() {
     let mut off = hgl_ai_config::Config::new("fixture");
     off.github.repos = vec![r.fx.repo.into()];
     off.github.gate.clear();
+    let off = Settings::from_config(&off).unwrap();
     let released = || hgl_ai_install::doctor::lander::released(&off, r.fx.repo, &r.lander);
     assert_eq!(released().await.level, hgl_ai_install::doctor::Level::Fail);
     r.round().await;

@@ -538,13 +538,7 @@ fn bind_targets(
 
 fn service_settings(cfg: &hgl_ai_config::Config) -> anyhow::Result<(Settings, Vec<String>)> {
     let mut s = Settings::from_config(cfg)?;
-    let repos: Vec<_> = cfg
-        .github
-        .repos
-        .iter()
-        .filter(|repo| land::service::serves(&s, repo))
-        .cloned()
-        .collect();
+    let repos: Vec<_> = s.lander_repos()?.into_iter().map(str::to_owned).collect();
     anyhow::ensure!(
         !repos.is_empty(),
         "land serve needs an enabled repository in github.repos"
@@ -552,7 +546,8 @@ fn service_settings(cfg: &hgl_ai_config::Config) -> anyhow::Result<(Settings, Ve
     for repo in &repos {
         authorize_repo(cfg, repo)?;
         land::service::check_provider(&s, repo).map_err(lift)?;
-        bind_targets(cfg, &mut s, repo, true)?;
+        // Pin wrappers must have their own opt-in and pass this same loop.
+        bind_landing_credentials(cfg, &mut s, repo)?;
     }
     Ok((s, repos))
 }
@@ -990,6 +985,30 @@ other = "/nonexistent/other.token"
                 Some("/nonexistent/lander.token".into())
             );
         }
+        cfg.github
+            .gate
+            .entry("alpha".into())
+            .or_default()
+            .lander_serves = true;
+        assert!(service_settings(&cfg).is_err(), "unserved pin wrapper");
+        cfg.github
+            .gate
+            .entry("wrapper".into())
+            .or_default()
+            .lander_serves = true;
+        let (service, repos) = service_settings(&cfg).unwrap();
+        assert_eq!(repos, ["alpha", "wrapper"]);
+        assert!(
+            service
+                .role_credential_for("wrapper")
+                .landing_token_file
+                .is_some()
+        );
+        cfg.github.gate.get_mut("wrapper").unwrap().lander_serves = false;
+        assert!(
+            service_settings(&cfg).is_err(),
+            "wrapper removed before its source"
+        );
         assert!(s.role_credential_for("beta").landing_token_file.is_none());
         let mut no_pins = land();
         no_pins.no_pins = true;

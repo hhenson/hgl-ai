@@ -26,19 +26,40 @@ fn rollback_requires_positive_evidence_of_an_absent_lease() {
 
 #[test]
 fn served_requires_membership_and_one_runner() {
-    let mut cfg = config();
-    assert_eq!(served(&cfg).unwrap(), ["one"]);
-    cfg.github.gate.get_mut("one").unwrap().train = true;
-    assert!(served(&cfg).is_err());
-    let g = cfg.github.gate.get_mut("one").unwrap();
+    let mut s = Settings::from_config(&config()).unwrap();
+    assert_eq!(served(&s).unwrap(), ["one"]);
+    s.gates.get_mut("one").unwrap().train = true;
+    assert!(served(&s).is_err());
+    let g = s.gates.get_mut("one").unwrap();
     g.train = false;
     g.coordinator_lands = true;
-    assert!(served(&cfg).is_err());
-    cfg.github.gate.get_mut("one").unwrap().coordinator_lands = false;
-    cfg.github.repos.clear();
-    assert!(served(&cfg).is_err());
-    cfg.github.gate.clear();
-    assert!(served(&cfg).is_err());
+    assert!(served(&s).is_err());
+    s.gates.get_mut("one").unwrap().coordinator_lands = false;
+    s.repos.clear();
+    assert!(served(&s).is_err());
+    s.gates.clear();
+    assert!(served(&s).is_err());
+}
+
+#[test]
+fn a_served_pin_source_keeps_its_wrapper_in_every_doctor_check() {
+    let mut s = Settings::from_config(&config()).unwrap();
+    s.wrapper = "wrapper".into();
+    s.repos.push(s.wrapper.clone());
+    s.pins.push(hgl_ai_config::Pin {
+        path: "one".into(),
+        repo: Some("one".into()),
+        from: None,
+        submodule: None,
+    });
+    assert!(served(&s).is_err());
+    s.gates.insert(s.wrapper.clone(), s.gates["one"].clone());
+    assert_eq!(served(&s).unwrap(), ["one", "wrapper"]);
+    s.gates.get_mut("wrapper").unwrap().lander_serves = false;
+    assert!(served(&s).is_err());
+    assert!(scope(&s).is_err());
+    s.gates.get_mut("one").unwrap().lander_serves = false;
+    assert!(scope(&s).unwrap().is_empty());
 }
 
 #[test]
@@ -67,7 +88,9 @@ fn preflight_records_the_baseline_but_runtime_needs_a_fresh_hub_write() {
 
 #[test]
 fn heartbeat_binds_running_binary_process_time_and_full_gate_map() {
-    let mut cfg = config();
+    let mut s = Settings::from_config(&config()).unwrap();
+    s.landing_mirrors
+        .insert("one".into(), "ssh://backup.example/one.git".into());
     let commit = "a".repeat(40);
     let now = DateTime::from_timestamp(500, 0).unwrap();
     let unit = Unit {
@@ -77,28 +100,31 @@ fn heartbeat_binds_running_binary_process_time_and_full_gate_map() {
     let targets = BTreeMap::from([("one".into(), "target".into())]);
     let good = json!({
         "invocation": unit.invocation, "targets": targets,
+        "mirrors": {"one": s.landing_mirror_digest("one")},
         "process": 42, "running_commit": commit, "last_round": now,
-        "gate_digest": hex::encode(Sha256::digest(serde_json::to_vec(&cfg.github.gate).unwrap())),
+        "gate_digest": hex::encode(Sha256::digest(serde_json::to_vec(&s.gates).unwrap())),
         "errors": [],
     });
-    let check = |v, cfg: &Config| {
+    let check = |v, settings: &Settings| {
         heartbeat(
             serde_json::from_value(v).ok(),
             now,
             &commit,
             Some(&unit),
-            cfg,
+            settings,
             &targets,
         )
     };
-    assert!(!any_fail(&check(good.clone(), &cfg)));
-    assert!(any_fail(&check(Value::Null, &cfg)));
+    assert!(!any_fail(&check(good.clone(), &s)));
+    assert!(any_fail(&check(Value::Null, &s)));
     for (field, value) in [
         ("process", json!(43)),
         ("invocation", json!("2".repeat(32))),
         ("invocation", Value::Null),
         ("targets", json!({"one":"other"})),
         ("targets", json!({"one":"target", "old":"target"})),
+        ("mirrors", json!({})),
+        ("mirrors", Value::Null),
         ("running_commit", json!("b".repeat(40))),
         ("last_round", json!(now - chrono::Duration::seconds(121))),
         ("last_round", json!(now + chrono::Duration::seconds(1))),
@@ -107,10 +133,10 @@ fn heartbeat_binds_running_binary_process_time_and_full_gate_map() {
     ] {
         let mut bad = good.clone();
         bad[field] = value;
-        assert!(any_fail(&check(bad, &cfg)), "{field}");
+        assert!(any_fail(&check(bad, &s)), "{field}");
     }
-    cfg.github.gate.entry("unserved".into()).or_default();
-    assert!(any_fail(&check(good, &cfg)));
+    s.gates.entry("unserved".into()).or_default();
+    assert!(any_fail(&check(good, &s)));
 }
 
 #[test]
@@ -134,6 +160,61 @@ fn unit_must_be_active_under_the_installed_account() {
             Output::success(&response)
         });
         assert_eq!(active_unit(&f).map(|u| u.pid), expected);
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn mirror_only_change_fails_the_running_lander_check_even_with_identical_main() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Two independent git:// routes advertise the same main over Git protocol v0.
+    let sha = "a".repeat(40);
+    let mut s = Settings::from_config(&config()).unwrap();
+    let unit = Unit {
+        pid: 42,
+        invocation: "1".repeat(32),
+    };
+    let now = DateTime::UNIX_EPOCH;
+    let targets = BTreeMap::from([("one".into(), s.resolved_repo("one").landing_route())]);
+    let mut loaded = None;
+    let original = TcpListener::bind(crate::nats::loopback(0)).await.unwrap();
+    let replacement = TcpListener::bind(crate::nats::loopback(0)).await.unwrap();
+    for (changed, listener) in [(false, original), (true, replacement)] {
+        let url = format!("git://{}/one.git", listener.local_addr().unwrap());
+        let line = format!("{sha} refs/heads/main\0\n");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).await.unwrap();
+            let size = usize::from_str_radix(std::str::from_utf8(&header).unwrap(), 16).unwrap();
+            stream.read_exact(&mut vec![0; size - 4]).await.unwrap();
+            let reply = format!("{:04x}{line}0000", line.len() + 4);
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+        s.landing_mirrors.insert("one".into(), url);
+        let probe = mirror("one", s.landing_mirror("one")).await;
+        assert_eq!(probe.detail, sha);
+        server.await.unwrap();
+        let digest = loaded.get_or_insert_with(|| s.landing_mirror_digest("one").unwrap());
+        let beat = json!({
+            "process": unit.pid, "invocation": unit.invocation, "running_commit": sha,
+            "last_round": now, "errors": [], "gate_digest": gate_digest(&s),
+            "targets": targets, "mirrors": {"one": digest},
+        });
+        let checks = heartbeat(
+            serde_json::from_value(beat).ok(),
+            now,
+            &sha,
+            Some(&unit),
+            &s,
+            &targets,
+        );
+        assert_eq!(any_fail(&checks), changed);
+        if changed {
+            assert!(checks[0].detail.contains("mirrors differ"));
+        }
     }
 }
 

@@ -88,7 +88,7 @@ async fn landing_handoff(sys: &dyn System, cfg: &Config, repo: &str) -> Vec<doct
             fix,
         )];
     };
-    let mut checks = vec![doctor::lander::released(cfg, repo, &hub.bus).await];
+    let mut checks = vec![doctor::lander::released(&settings, repo, &hub.bus).await];
     if !doctor::any_fail(&checks) {
         checks.push(
             match service::recovery_pending(&hub.bus, &settings, repo).await {

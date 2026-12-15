@@ -192,15 +192,21 @@ pub struct Service<'a> {
     clients: BTreeMap<String, GhCli>,
     digest: String,
     targets: BTreeMap<String, String>,
+    mirrors: BTreeMap<String, String>,
     invocation: Option<String>,
 }
 
 impl<'a> Service<'a> {
     pub fn new(s: &'a Settings, bus: &'a Bus, clients: BTreeMap<String, GhCli>) -> Result<Self> {
         let mut targets = BTreeMap::new();
-        for repo in s.repos.iter().filter(|repo| serves(s, repo)) {
+        let mut mirrors = BTreeMap::new();
+        for repo in s.lander_repos()? {
             check_provider(s, repo)?;
-            targets.insert(repo.clone(), s.resolved_repo(repo).landing_route());
+            targets.insert(repo.to_owned(), s.resolved_repo(repo).landing_route());
+            let mirror = s
+                .landing_mirror_digest(repo)
+                .ok_or_else(|| crate::invalid(format!("missing staging mirror for {repo}")))?;
+            mirrors.insert(repo.to_owned(), mirror);
         }
         let tables = serde_json::to_vec(&s.gates).map_err(|_| crate::invalid("gate tables"))?;
         Ok(Self {
@@ -209,6 +215,7 @@ impl<'a> Service<'a> {
             clients,
             digest: hex::encode(Sha256::digest(tables)),
             targets,
+            mirrors,
             invocation: std::env::var("INVOCATION_ID").ok(),
         })
     }
@@ -295,7 +302,7 @@ impl<'a> Service<'a> {
         let heartbeat = serde_json::json!({
             "process": std::process::id(), "version": env!("CARGO_PKG_VERSION"),
             "running_commit": upgrade::BUILD_COMMIT,
-            "invocation": self.invocation, "targets": self.targets,
+            "invocation": self.invocation, "targets": self.targets, "mirrors": self.mirrors,
             "last_round": now, "gate_digest": self.digest, "errors": errors,
         });
         self.bus

@@ -531,10 +531,17 @@ recovery under exclusive control. Follow the [landing protocol](protocol.md)
 and repeat the stopped-runner check. Never clear records to pass it.
 
 Set `lander_serves = true` only in `[github.gate.hgl-ai]`, with `train` and
-`coordinator_lands` false. List hgl-ai in `github.repos`. Match the complete
-gate map across the landing, controller, coordinator and authorized protection
-check configurations. Reload affected readers. Run the following read-only
-checks with the reviewed binary and each role's actual configuration.
+`coordinator_lands` false. List hgl-ai in `github.repos`. Stop this single-repo
+exercise if hgl-ai is a pin source for another repository. Pin sync can
+also land a wrapper PR. Before any later source opt-in, complete exclusive
+handover of its `github.wrapper` first. The wrapper needs its own listing,
+service opt-in, primary and mirror checks and verified protection. Keep it
+served until every served source that can update it has been handed back.
+
+Match the complete gate map across the landing, controller, coordinator and
+authorized protection check configurations. Reload affected readers. Run the
+following read-only checks with the reviewed binary and each role's actual
+configuration.
 Stop on any failure or differing served list, target hash (API, owner,
 repository and Git push URL), lander identity, build commit or gate digest.
 Compare the repository ID returned to the administrator and to the lander.
@@ -546,7 +553,7 @@ this check on its loaded settings before processing asks.
 | --- | --- |
 | `doctor --landing protection` as the existing Forge administrator | GET main protection on the working forge for each served repository. Push and both allowlist switches on, push and merge users each exactly the configured lander, both team lists empty, deploy-key pushes off and administrators bound. |
 | `doctor --landing preflight` as the installed lander | Fixed landing config, lander hub role and heartbeat key readable, authenticated distinct non-admin Forge identities, profile reads main, isolated landing Git workspace reads mirror `refs/heads/main` without global or system Git config or credential helpers. Compare those SHAs with forge main. |
-| `doctor --landing lander` as the installed lander | Repeat preflight and require active system unit under that account, matching MainPID, InvocationID and full running commit, no heartbeat errors, `last_round` age 0–120 seconds and matching gate digest and loaded targets. |
+| `doctor --landing lander` as the installed lander | Repeat preflight and require active system unit under that account, matching MainPID, InvocationID and full running commit, no heartbeat errors, `last_round` age 0–120 seconds and matching gate digest, loaded targets and staging mirror routes. |
 | `doctor --landing coord` as the running coordinator with its own hub key | Same fresh heartbeat and running commit, SHA-256 of the full JSON gate map matches `gate_digest`, no competing runner in the served tables. |
 
 The #2153 inventory has **both the lander and owner** in both user lists.
@@ -575,7 +582,10 @@ queue empty and all asks paused through these checks.
    identities with the baseline. Require the same new revision in both outputs
    (higher than any prior revision), both times after start and matching
    `MainPID` and `InvocationID`. Verify the heartbeat's `targets` map covers
-   exactly the intended served set with the checked Git routes. If the revision
+   exactly the intended served set with the checked Git routes. The lander
+   doctor compares the heartbeat's `mirrors` map with the SHA-256 of each
+   exact mirror URL it probed. A route change requires restart and new
+   evidence even when both mirrors have identical main. If the revision
    changes between checks, capture a consistent pair again. Recheck that
    start, PID and invocation are unchanged. Save both outputs with the agreed full commit
    and gate digest. A restart invalidates this evidence. Keep fixture and
@@ -637,7 +647,8 @@ health.
    the unit at boot if this was the last repository. Save a fresh
    `doctor --landing-released hgl-ai` result on #2148 with the same lander
    configuration, identity and hub checks as above. Require lease release
-   and no outstanding asks or recovery work before proceeding.
+   and no outstanding asks or recovery work before proceeding. The release
+   check also refuses a wrapper still reachable by a served pin source.
 
    Reload the affected readers. If other repositories remain, repeat
    protection and preflight for the reduced set, start the unit and repeat
