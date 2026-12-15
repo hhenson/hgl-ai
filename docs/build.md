@@ -1641,10 +1641,14 @@ Activate the recipe and enable the compiler schedule before landing the
 compiler test split. Verify both platforms dispatch and run `test-full`
 and `sdk-full` (`macos-sdk-full` on macOS). These steps replace `test`
 and the plain SDK sample on nightly and release builds. Older checkouts
-already run the full suite without the new flags. The runtime sanitizer
-build, its ctest and the SDK sanitizer also run on PRs touching native
-inputs. Check both a runtime change and a parser-only change against the
-PR base when verifying the rollout.
+already run the full suite without the new flags. On PRs touching native
+inputs, the runtime sanitizer build and ctest run alongside the SDK
+sanitizer sample from `gate.txt`. Nightly and release builds replace that
+sample with `sdk-sanitize-full` (`macos-sdk-sanitize-full` on macOS).
+Sanitized macOS Core runs on PR changes to native generation or Core inputs,
+including parser sources, and on all other triggers. Check a runtime change,
+a gate list edit and a parser-only change against the PR base when verifying
+rollout.
 
 ### Earlier builder timer proposal (hgl-ai#766, superseded)
 
