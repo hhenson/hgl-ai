@@ -43,6 +43,7 @@ pub const APPROVAL_BODY: &str = "Approved by the hgl-ai landing gate.";
 
 const DEFAULT_WEB_BASE: &str = exec::GITHUB_WEB_BASE;
 const DEFAULT_API_BASE: &str = exec::GITHUB_API_BASE;
+const COMMENT_VERIFY_PAGE_SIZE: usize = 100;
 
 /// The values of `mergeable_state` GitHub defines; any other is a failed read.
 const MERGEABLE_STATES: [&str; 8] = [
@@ -1056,7 +1057,12 @@ impl<G: Gh> GithubForge<'_, G> {
 
         let verify = matches!(read, CommentRead::VerifyResend);
         let limit = if verify {
-            100
+            // Sizes 100, 99, 98, ... make offset pages overlap. The previous
+            // last ID must appear again to prove that deletions did not leave a gap.
+            COMMENT_VERIFY_PAGE_SIZE
+                .checked_sub((page.get() - 1) as usize)
+                .filter(|&size| size > 0)
+                .ok_or_else(|| invalid("GitHub comment verification exceeded its offset range"))?
         } else {
             super::COMMENT_SCAN_PAGE_SIZE
         };
@@ -1084,8 +1090,14 @@ impl<G: Gh> GithubForge<'_, G> {
             let has_next = if status == Some("200") {
                 match http::next_link_checked(&reply, self.api_base()) {
                     Ok(Some(_)) => Some(true),
-                    // GitHub omits Link when the first page contains the complete range.
-                    Ok(None) if page.get() > 1 || reply.header_values("link").next().is_none() => {
+                    Ok(None) if reply.header_values("link").next().is_none() => Some(false),
+                    Ok(None)
+                        if page.get() > 1
+                            && matches!(
+                                http::pagination_link_checked(&reply, self.api_base(), "prev"),
+                                Ok(Some(_))
+                            ) =>
+                    {
                         Some(false)
                     }
                     _ => None,
@@ -1103,16 +1115,23 @@ impl<G: Gh> GithubForge<'_, G> {
             } else {
                 Some(ids.len() == limit)
             };
-            if ids.first().is_some_and(|id| *id <= after_id)
-                || !ids.windows(2).all(|ids| ids[0] < ids[1])
-                || ids.len() > limit
-            {
+            let continuous = if verify && page.get() > 1 {
+                ids.binary_search(&after_id).is_ok()
+            } else {
+                ids.first().is_none_or(|id| *id > after_id)
+            };
+            if !continuous || !ids.windows(2).all(|ids| ids[0] < ids[1]) || ids.len() > limit {
                 CommentProgress::Incomplete
             } else {
                 match (has_next, page.checked_add(1), ids.last()) {
                     (Some(false), _, _) => CommentProgress::End,
-                    (Some(true), Some(page), Some(&after_id)) => {
-                        CommentProgress::More(CommentPosition::Offset { page, after_id })
+                    (Some(true), Some(page), Some(&last_id))
+                        if ids.len() == limit && last_id > after_id =>
+                    {
+                        CommentProgress::More(CommentPosition::Offset {
+                            page,
+                            after_id: last_id,
+                        })
                     }
                     _ => CommentProgress::Incomplete,
                 }

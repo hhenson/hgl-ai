@@ -292,6 +292,16 @@ async fn post_reports(
     }
     let gh = GhCli::for_repo(settings, REPO, GhLaunch::Unattended)?;
     let forge = forge::for_repo(&gh, settings, REPO)?;
+    post_report_keys(&forge, bus, lock, keys, now).await
+}
+
+async fn post_report_keys<G: crate::exec::Gh>(
+    forge: &forge::Adapter<'_, G>,
+    bus: &Bus,
+    lock: &LandLock,
+    keys: Vec<String>,
+    now: DateTime<Utc>,
+) -> Result<()> {
     let guard = Guard::new(Some(bus), Some(lock));
     guard.check("reading the gate-speed comment writer").await?;
     let writer = forge.comment_writer().await?;
@@ -304,7 +314,7 @@ async fn post_reports(
         let mut post: ReportPost = serde_json::from_str(&entry.value)
             .map_err(|_| invalid("invalid gate-speed report intent"))?;
         let action = if post.needs_reconciliation() {
-            match reconcile_batch(&forge, bus, lock, &key, &entry, &mut post, now).await {
+            match reconcile_batch(forge, bus, lock, &key, &entry, &mut post, now).await {
                 Ok(CommentCheck::Recorded) => PostAction::Recorded,
                 Ok(CommentCheck::Unresolved(progress)) => {
                     more_to_scan |= matches!(progress, CommentProgress::More(_));
@@ -335,7 +345,7 @@ async fn post_reports(
                 }
                 posted += 1;
                 post.writer = Some(writer.clone());
-                if !dispatch_report(&forge, bus, lock, &key, entry.revision, &mut post).await? {
+                if !dispatch_report(forge, bus, lock, &key, entry.revision, &mut post).await? {
                     continue;
                 }
             }
@@ -488,13 +498,7 @@ async fn retry_report<G: crate::exec::Gh>(
     for _ in 0..MAX_RESEND_READS {
         match check_comments(forge, &guard, &post, scan, now, CommentRead::VerifyResend).await? {
             CommentCheck::Recorded => outcome = Some(true),
-            CommentCheck::Unresolved(CommentProgress::End) => {
-                // A deletion between offset reads can shift an unseen marker onto a
-                // page we have already read. A marker found on any page still settles.
-                if !matches!(scan.position, Some(CommentPosition::Offset { .. })) {
-                    outcome = Some(false);
-                }
-            }
+            CommentCheck::Unresolved(CommentProgress::End) => outcome = Some(false),
             CommentCheck::Unresolved(CommentProgress::More(position)) => {
                 scan.position = Some(position);
                 continue;
@@ -956,19 +960,21 @@ mod tests {
         let first: Vec<_> = (1..=100)
             .map(|id| test_comment(id, end, "unrelated"))
             .collect();
-        // Deleting ID 1 between requests moves the existing marker onto page one.
-        let mut shifted = first[1..].to_vec();
+        // Two deletions move the marker before even the overlapping second page.
+        let mut shifted = first[2..].to_vec();
         shifted.push(test_comment(101, end, &post.body));
+        shifted.push(test_comment(102, end, "unrelated"));
         let api = crate::exec::GITHUB_API_BASE;
         let link = format!(
             "<{api}/repos/example/{REPO}/issues/{ISSUE}/comments?per_page=100&page=2>; rel=\"next\""
         );
         let first = serde_json::to_string(&first).unwrap();
+        let tail = serde_json::to_string(&shifted[99..]).unwrap();
         let shifted = serde_json::to_string(&shifted).unwrap();
         let gh = FakeGh::default()
             .once("&page=1", &format!("HTTP/2 200\nLink: {link}\n\n{first}"))
             .on("&page=1", &format!("HTTP/2 200\n\n{shifted}"))
-            .on("&page=2", "HTTP/2 200\n\n[]");
+            .on("&page=2", &format!("HTTP/2 200\n\n{tail}"));
         let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
 
         let error = retry_report(&bus, &forge, "operator", end, end)
@@ -984,10 +990,16 @@ mod tests {
             .await
             .unwrap();
         assert!(bus.state_get(&key).await.unwrap().is_none());
+        assert!(
+            retry_report(&bus, &forge, "operator", end, end)
+                .await
+                .is_err()
+        );
+        assert!(gh.sent_bodies("POST").is_empty());
         let calls = gh.calls();
         assert_eq!(calls.len(), 3);
         assert!(calls[0].contains("&page=1"));
-        assert!(calls[1].contains("&page=2"));
+        assert!(calls[1].contains("per_page=99") && calls[1].contains("&page=2"));
         assert!(calls[2].contains("&page=1"));
     }
 
@@ -1052,6 +1064,88 @@ mod tests {
                 .all(|call| call.contains("per_page=100") && call.contains("--include"))
         );
         lock.release().await;
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn a_verified_101_comment_range_resends_once_across_recovery_calls() {
+        use crate::exec::fake::FakeGh;
+        use crate::forge::github::GithubForge;
+
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let (end, key, post) = test_report();
+        let revision = save_post(&bus, &lock, &key, 0, &post).await.unwrap();
+        lock.release().await;
+
+        let comments: Vec<_> = (1..=101)
+            .map(|id| test_comment(id, end, "unrelated"))
+            .collect();
+        let first = serde_json::to_string(&comments[..100]).unwrap();
+        let tail = serde_json::to_string(&comments[99..]).unwrap();
+        let api = crate::exec::GITHUB_API_BASE;
+        let url = format!("{api}/repos/example/{REPO}/issues/{ISSUE}/comments");
+        let gh = FakeGh::default()
+            .on(
+                "per_page=100",
+                &format!("HTTP/2 200\nLink: <{url}?per_page=100&page=2>; rel=\"next\"\n\n{first}"),
+            )
+            .once("per_page=99", &tail)
+            .on(
+                "per_page=99",
+                &format!("HTTP/2 200\nLink: <{url}?per_page=99&page=1>; rel=\"prev\"\n\n{tail}"),
+            )
+            .on("user", r#"{"login":"maker"}"#)
+            .on("POST", "{}");
+        let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+        let error = retry_report(&bus, &forge, "operator", end, end)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("check incomplete"));
+        assert_eq!(
+            bus.state_get(&key).await.unwrap().unwrap().revision,
+            revision
+        );
+
+        retry_report(&bus, &forge, "operator", end, end)
+            .await
+            .unwrap();
+        let entry = bus.state_get(&key).await.unwrap().unwrap();
+        let prepared: ReportPost = serde_json::from_str(&entry.value).unwrap();
+        assert!(prepared.prepared);
+        assert!(
+            retry_report(&bus, &forge, "operator", end, end)
+                .await
+                .is_err()
+        );
+        assert!(gh.sent_bodies("POST").is_empty());
+
+        let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        post_report_keys(&forge, &bus, &lock, vec![key.clone()], end)
+            .await
+            .unwrap();
+        lock.release().await;
+        assert!(bus.state_get(&key).await.unwrap().is_none());
+        assert!(
+            retry_report(&bus, &forge, "operator", end, end)
+                .await
+                .is_err()
+        );
+        assert_eq!(gh.sent_bodies("POST"), [post.body]);
+        let calls = gh.calls();
+        assert_eq!(calls.len(), 6);
+        let (reads, _) = calls[..4].as_chunks::<2>();
+        for [first, next] in reads {
+            assert!(first.contains("per_page=100") && first.contains("&page=1"));
+            assert!(next.contains("per_page=99") && next.contains("&page=2"));
+        }
     }
 
     #[cfg(feature = "integration-tests")]
