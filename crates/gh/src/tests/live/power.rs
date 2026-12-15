@@ -196,6 +196,7 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
     #[derive(Clone, Copy, PartialEq)]
     enum Case {
         NoSpare,
+        LegacySpare,
         Stop,
         FailedStop,
         Sealed,
@@ -208,6 +209,7 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
     let replacement = builder("spare");
     for case in [
         Case::NoSpare,
+        Case::LegacySpare,
         Case::Stop,
         Case::FailedStop,
         Case::Sealed,
@@ -220,10 +222,15 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
         let id = hgl_ai_proto::build::new_build_id();
         let reply = hgl_ai_proto::build::reply_seat(&id).unwrap();
         let job = BuildJob {
+            measurement: case == Case::LegacySpare,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
-            v: 1,
+            v: if case == Case::LegacySpare {
+                hgl_ai_proto::build::MEASUREMENT_BUILD_VERSION
+            } else {
+                1
+            },
             id: id.clone(),
             repo: "demo".into(),
             head: HEAD.into(),
@@ -235,7 +242,7 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
             cold: false,
             worktree: false,
             source: None,
-            verdict: Some("macos".into()),
+            verdict: (case != Case::LegacySpare).then(|| "macos".into()),
             full: false,
             reply_to: reply.clone(),
             notify: None,

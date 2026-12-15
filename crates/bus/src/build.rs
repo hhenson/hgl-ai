@@ -427,7 +427,7 @@ impl Bus {
             .builder_inbox_jobs(inbox, false)
             .await?
             .into_iter()
-            .map(|(_, job, stamp)| (job, stamp))
+            .map(|(_, job, stamp, _)| (job, stamp))
             .collect())
     }
 
@@ -438,7 +438,7 @@ impl Bus {
         const FETCH_CONCURRENCY: usize = 16;
         let mut pending = BTreeMap::new();
         for b in builders {
-            for (seq, job, stamp) in self.builder_inbox_jobs(&b.inbox, true).await? {
+            for (seq, job, stamp, _) in self.builder_inbox_jobs(&b.inbox, true).await? {
                 if self.build_revision(&run_key(&job.id)).await? == 0
                     && self
                         .build_movement(&job.id)
@@ -490,15 +490,18 @@ impl Bus {
             .builder_inbox_jobs(inbox, true)
             .await?
             .into_iter()
-            .filter_map(|(_, job, _)| job.worktree.then_some(job.id))
+            .filter_map(|(_, job, _, _)| job.worktree.then_some(job.id))
             .collect())
     }
 
-    async fn builder_inbox_jobs(
+    /// Read build deliveries with sequence, submission time and verified sender. Including
+    /// delivered jobs starts at the acknowledgement floor, so check the run
+    /// and delivery owner before acting on a job.
+    pub async fn builder_inbox_jobs(
         &self,
         inbox: &Seat,
         include_delivered: bool,
-    ) -> Result<Vec<(u64, BuildJob, String)>> {
+    ) -> Result<Vec<(u64, BuildJob, String, Seat)>> {
         let (stream, info) = self.inbox_consumer(inbox).await?;
         let mut seq = match info {
             Some(i) if include_delivered && i.num_ack_pending > 0 => {
@@ -542,7 +545,7 @@ impl Bus {
                 && let Ok(job) = serde_json::from_str::<BuildJob>(&note.body)
                 && job.check(&note).is_ok()
             {
-                jobs.push((msg.sequence, job, note.created_at));
+                jobs.push((msg.sequence, job, note.created_at, note.sender));
             }
         }
         Ok(jobs)
@@ -1309,6 +1312,7 @@ mod tests {
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
         BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             v: BUILD_VERSION,
