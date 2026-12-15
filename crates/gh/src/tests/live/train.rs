@@ -6786,7 +6786,7 @@ async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
     assert!(landed.line.contains("reviewed head receipt r1/claude"));
 }
 
-fn test_car(pr: u64, head: &str) -> train::Car {
+pub(super) fn test_car(pr: u64, head: &str) -> train::Car {
     train::Car {
         pr,
         own: head.into(),
