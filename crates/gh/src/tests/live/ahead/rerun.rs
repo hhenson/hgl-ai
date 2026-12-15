@@ -25,6 +25,168 @@ async fn gate_request(bus: &Bus, job: &BuildJob) -> u64 {
 }
 
 #[tokio::test]
+async fn rerun_skips_only_unrepresentable_mac_aliases() {
+    use hgl_ai_proto::build::{Platform, StepStatus, StepSummary, reply_seat, verdict_key};
+    let t = Rig::manual(false).await;
+    let bus = &t.r.b;
+    let report = t.ask("7").await;
+    let mut gate = t.jobs().await.remove(0);
+    let mut run = t.run(&gate).await;
+    let repo = "example-test-repo-name";
+    let (_, recipe) = runs::recipe_put(bus, &GATE_RECIPE.replace("demo", repo), None)
+        .await
+        .unwrap();
+    run.platform = Platform::Macos;
+    run.tree = Some(report.positions[0].tree.clone());
+    run.base_sha.clone_from(&gate.base);
+    run.total_steps = Some(1);
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    run.recipe_rev = Some(recipe);
+    gate.repo = repo.into();
+    run.repo = repo.into();
+    for (pr, name, len) in [(12, "macos", 64), (123, "mac", 65), (1234, "mac", 66)] {
+        let alias = verdict_key(repo, pr, "macos", &gate.head, &t.main, recipe);
+        assert_eq!(alias.len(), len);
+        gate.issue = pr;
+        gate.verdict = Some(name.into());
+        gate.id = format!("20261214-111111-{pr:06x}");
+        gate.reply_to = reply_seat(&gate.id).unwrap();
+        run.issue = Some(pr);
+        run.id.clone_from(&gate.id);
+        run.status = BuildStatus::Fail;
+        run.steps[0].status = StepStatus::Fail;
+        let mut job = gate.clone();
+        job.at_ready = false;
+        job.verdict = None;
+        job.id = format!("20261214-222222-{pr:06x}");
+        job.reply_to = reply_seat(&job.id).unwrap();
+        // A normal --issue dispatch checks placement even without a gate.
+        assert!(
+            !runs::rerun::needs_projection(bus, &job, run.platform)
+                .await
+                .unwrap()
+        );
+        assert!(
+            runs::verdict_put_claimed(bus, &gate, &run, None, pr)
+                .await
+                .unwrap()
+        );
+        assert!(runs::run_put_claimed(bus, &run, &gate, pr).await.unwrap());
+        run.id.clone_from(&job.id);
+        run.status = BuildStatus::Pass;
+        run.steps[0].status = StepStatus::Pass;
+        assert!(
+            runs::run_put_claimed(bus, &run, &job, pr + 1)
+                .await
+                .unwrap()
+        );
+        let hint = runs::rerun::key(repo, pr, &gate.id);
+        assert_eq!(bus.verdict_get(&hint).await.unwrap().unwrap().value, job.id);
+        let state =
+            crate::builds::verdict_state(Some(bus), None, repo, pr, name, &gate.head, &t.main)
+                .await
+                .unwrap();
+        assert!(matches!(state, VerdictState::Pass(raw) if raw.contains(&job.id)));
+        let mut fx = Fixture::with_clone_url(repo, &t.git.url);
+        fx.s.gates.entry(repo.into()).or_default().verdicts = vec![name.into()];
+        fx.api.set(|r| {
+            r.main.clone_from(&t.main);
+            r.pull(pr, &gate.head);
+        });
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, repo).unwrap();
+            let ids = [job.id.clone(), gate.id.clone()].into_iter().collect();
+            crate::land::citations::verify(&forge, &fx.s, bus, repo, pr, &gate.head, &ids)
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn rerun_compaction_keeps_citations_and_the_winner_during_interrupted_publication() {
+    use hgl_ai_proto::build::{StepStatus, StepSummary, reply_seat, run_key};
+    let t = Rig::manual(false).await;
+    let bus = &t.r.b;
+    let report = t.ask("7").await;
+    let mut job = t.jobs().await.remove(0);
+    let mut run = t.run(&job).await;
+    run.tree = Some(report.positions[0].tree.clone());
+    run.base_sha.clone_from(&job.base);
+    run.total_steps = Some(1);
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    run.status = BuildStatus::Fail;
+    assert!(
+        runs::verdict_put_claimed(bus, &job, &run, None, 41)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, &run, &job, 41).await.unwrap());
+    let failed = job.id.clone();
+    let hint = runs::rerun::key("demo", 7, &failed);
+    job.at_ready = false;
+    job.verdict = None;
+    run.status = BuildStatus::Pass;
+    run.steps[0].status = StepStatus::Pass;
+    let id = |seq: u64| format!("20261214-123456-{seq:06x}");
+    for seq in 42..=60 {
+        job.id = id(seq);
+        job.reply_to = reply_seat(&job.id).unwrap();
+        run.id.clone_from(&job.id);
+        if seq <= 43 {
+            assert!(runs::run_put_claimed(bus, &run, &job, seq).await.unwrap());
+        } else {
+            let pause = bus.pause_write_fixture(&run_key(&job.id), 0);
+            tokio::select! {
+                _ = pause.wait() => {}
+                result = runs::run_put_claimed(bus, &run, &job, seq) => panic!("missed run CAS: {result:?}"),
+            }
+        }
+    }
+    let value = bus.verdict_get(&hint).await.unwrap().unwrap().value;
+    assert!(value.split_whitespace().count() <= 8, "{value}");
+    assert!(!value.contains(&id(42)));
+    runs::trim(bus, 0).await.unwrap();
+    assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Pass(raw) if raw.contains(&id(43))));
+    let fx = t.queue_forge(false);
+    let ask = format!(
+        "Land: demo#7 head {}\nBuilds: {} {}\nEarlier failure {failed}",
+        t.r.head,
+        t.r.name,
+        id(42)
+    );
+    verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runs::run_put_claimed(bus, &run, &job, 60).await.unwrap());
+    assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Pass(raw) if raw.contains(&job.id)));
+    // Land needs the winner (60) and the cited run (42), never the other
+    // candidates. Trap a read of the previous winner, still in the index.
+    let reader = crate::live_tests::bus(&t.r.h).await;
+    let pause = reader.pause_write_fixture(&format!("before-read:{}", run_key(&id(43))), 0);
+    tokio::select! {
+        _ = pause.wait() => panic!("read an uncited older candidate"),
+        result = verify_ask(&fx, &reader, 7, &t.r.head, ask.clone()) => { result.unwrap().unwrap(); }
+    }
+    // The reverse link alone must never authorize a compacted citation.
+    let key = run_key(&id(42));
+    let mut row: Value =
+        serde_json::from_slice(&bus.build_get(&key).await.unwrap().unwrap().value).unwrap();
+    row["completion"]["digest"] = json!("0".repeat(64));
+    bus.build_put(&key, &serde_json::to_vec(&row).unwrap())
+        .await
+        .unwrap();
+    assert!(verify_ask(&fx, bus, 7, &t.r.head, ask).await.is_err());
+    bus.verdict_del(&hint).await.unwrap();
+    runs::trim(bus, 0).await.unwrap();
+    assert!(runs::run_get(bus, &id(42)).await.unwrap().is_none());
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn rerun_prefers_the_targets_reusable_pass_before_shared_failure() {
     use hgl_ai_proto::build::reply_seat;
     let t = Rig::manual(false).await;

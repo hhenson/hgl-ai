@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use hgl_ai_build_client::store;
+use hgl_ai_build_client::store::{self, rerun::completion_confirms};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{
     Kind, Note, Seat,
@@ -17,7 +17,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::queue;
-use crate::builds::rerun::{Failures, completion_confirms, failures};
+use crate::builds::rerun::{Failures, failures};
 use crate::forge::{self, Forge};
 use crate::land::history::{self, Prediction};
 use crate::{Result, Settings, invalid};
@@ -247,9 +247,9 @@ async fn confirmed_verdicts(
             cold_full_verdict_key,
         ] {
             let key = key_for(&run.repo, pr, name, head, base, recipe);
-            if let Some(v) = Box::pin(store::recorded_verdict(bus, &key, head, base))
+            if let Some(v) = Box::pin(store::rerun::optional_verdict(bus, &key, head, base))
                 .await
-                .map_err(|_| invalid(format!("cannot read verdict for {}", run.id)))?
+                .map_err(crate::store_err)?
                 && v.word == VerdictWord::Pass
                 && v.id.as_ref() == Some(&run.id)
                 && v.builder.as_ref() == Some(&run.host)
@@ -393,11 +393,10 @@ async fn verify_inner(
             } else {
                 BTreeSet::new()
             };
-            for (name, replacements) in &failed {
+            for (name, replacement) in &failed {
                 if clean_pass
-                    && let Some(r) = replacements
-                        .iter()
-                        .find(|r| r.confirms(&id, entry.revision))
+                    && let Some(r) = replacement
+                    && Box::pin(r.confirms(bus, &record, &entry)).await?
                 {
                     verdicts.insert(name.clone());
                     detail.push_str(&format!(" supersedes {}", r.failed));
@@ -443,7 +442,10 @@ async fn verify_inner(
             } else if !clean_pass {
                 errors.push(detail);
             } else {
-                match Box::pin(completion_confirms(bus, &record, entry.revision)).await? {
+                match Box::pin(completion_confirms(bus, &record, entry.revision))
+                    .await
+                    .map_err(crate::store_err)?
+                {
                     Ok(_) => builds.push(detail),
                     Err(why) => errors.push(format!(
                         "{detail} no matching builder verdict or completion: {why}"

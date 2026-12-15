@@ -5,6 +5,23 @@ use hgl_ai_proto::build::{
     Platform, StepSelection, StepStatus, check_build_id, verdict_key, verdict_platform,
 };
 
+mod verify;
+pub use verify::completion_confirms;
+
+/// Optional platform aliases can exceed the state key limit even when the
+/// configured name fits. Storage failures on representable keys still matter.
+pub async fn optional_verdict(
+    bus: &Bus,
+    key: &str,
+    head: &str,
+    base: &str,
+) -> Result<Option<VerdictValue>, StoreError> {
+    if hgl_ai_proto::check_state_key(key).is_err() {
+        return Ok(None);
+    }
+    recorded_verdict(bus, key, head, base).await
+}
+
 fn candidate(job: &BuildJob) -> bool {
     job.verdict.is_none()
         && !job.worktree
@@ -28,13 +45,18 @@ impl Failure {
     }
 }
 
-/// Keep verified candidates until PR cleanup deletes the protected index.
-/// Land can recover historical failures from the verdict after normal trim.
-pub(super) async fn retained(bus: &Bus, run: &Summary, bytes: &[u8]) -> Result<bool, StoreError> {
+fn links(bytes: &[u8]) -> Vec<String> {
     #[derive(serde::Deserialize)]
     struct Links {
-        retries: Option<Vec<String>>,
+        retries: Vec<String>,
     }
+    serde_json::from_slice::<Links>(bytes)
+        .map(|links| links.retries)
+        .unwrap_or_default()
+}
+
+/// A compacted pass is still citable until PR cleanup deletes the index.
+pub(super) async fn retained(bus: &Bus, run: &Summary, bytes: &[u8]) -> Result<bool, StoreError> {
     let Some(pr) = run.issue else {
         return Ok(false);
     };
@@ -45,14 +67,14 @@ pub(super) async fn retained(bus: &Bus, run: &Summary, bytes: &[u8]) -> Result<b
     {
         return Ok(false);
     }
-    if let Ok(Links { retries: Some(ids) }) = serde_json::from_slice(bytes) {
-        for id in ids {
-            if check_build_id(&id).is_ok()
-                && let Some(e) = bus.verdict_get(&key(&run.repo, pr, &id)).await?
-                && e.value.split_whitespace().any(|id| id == run.id)
-            {
-                return Ok(true);
-            }
+    // A run can link at most the two mac aliases.
+    for id in links(bytes).into_iter().take(2) {
+        let index = key(&run.repo, pr, &id);
+        if check_build_id(&id).is_ok()
+            && hgl_ai_proto::check_state_key(&index).is_ok()
+            && bus.verdict_get(&index).await?.is_some()
+        {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -108,7 +130,7 @@ pub async fn failures(
     let alias = (platform == Platform::Macos).then_some("mac");
     for name in std::iter::once(platform.as_str()).chain(alias) {
         let key = verdict_key(&job.repo, job.issue, name, &job.head, base, recipe);
-        if let Some(v) = recorded_verdict(bus, &key, &job.head, base).await?
+        if let Some(v) = optional_verdict(bus, &key, &job.head, base).await?
             && v.recipe == Some(recipe)
             && v.tree.is_some()
             && v.id
@@ -156,19 +178,52 @@ pub fn key(repo: &str, pr: u64, failed: &str) -> String {
     format!("{}rerun.{failed}", verdict_prefix(repo, pr))
 }
 
-/// Append before the run CAS. A stalled publisher cannot hide an older winner.
-async fn append(bus: &Bus, key: &str, id: &str) -> Result<(), StoreError> {
+// Limit both the serialized value (8 * 22 bytes plus separators) and the
+// number of run lookups. The run's reverse link handles older citations.
+const MAX_CANDIDATES: usize = 8;
+
+fn candidates(hints: &str) -> impl Iterator<Item = &str> {
+    hints
+        .split_whitespace()
+        .rev()
+        .take(MAX_CANDIDATES)
+        .filter(|id| check_build_id(id).is_ok())
+}
+
+#[test]
+fn a_nearly_full_legacy_index_bounds_both_reads_and_the_next_write() {
+    let newest = "20261214-123456-000002";
+    let hints = format!("{}{newest}", "20261214-123456-000001 ".repeat(45_589));
+    assert_eq!(hints.len(), 1_048_569);
+    let ids: Vec<_> = candidates(&hints).collect();
+    assert_eq!(ids[0], newest);
+    assert_eq!(ids.len(), MAX_CANDIDATES);
+    assert_eq!(ids.join(" ").len(), 183);
+}
+
+/// Append before the run CAS. Under pressure, evict the oldest non-winner.
+/// A stalled publisher must never push the last verified pass out of view.
+async fn append(bus: &Bus, key: &str, id: &str, failure: &Failure) -> Result<(), StoreError> {
     for _ in 0..16 {
         let entry = bus.verdict_get(key).await?;
-        let (mut ids, rev) = entry.map(|e| (e.value, e.revision)).unwrap_or_default();
-        if ids.split_whitespace().any(|s| s == id) {
+        let (value, rev) = entry.map(|e| (e.value, e.revision)).unwrap_or_default();
+        let mut ids: Vec<_> = candidates(&value).collect();
+        if ids.contains(&id) {
             return Ok(());
         }
-        if !ids.is_empty() {
-            ids.push(' ');
+        if ids.len() == MAX_CANDIDATES {
+            let winner = Box::pin(failure.winner(bus, &value))
+                .await?
+                .and_then(|(v, _)| v.id);
+            let evict = ids
+                .iter()
+                .rposition(|&old| Some(old) != winner.as_deref())
+                .unwrap_or(ids.len() - 1);
+            ids.remove(evict);
         }
-        ids.push_str(id);
-        match bus.verdict_update(key, &ids, rev).await {
+        ids.reverse();
+        ids.push(id);
+        match bus.verdict_update(key, &ids.join(" "), rev).await {
             Ok(_) => return Ok(()),
             Err(BusError::Conflict { .. }) => continue,
             Err(e) => return Err(e.into()),
@@ -196,7 +251,7 @@ pub(super) async fn index(
             && covers(&stored.recipe, job, run, &fail)
         {
             let id = &fail.completion.job.id;
-            append(bus, &key(&job.repo, job.issue, id), &job.id).await?;
+            append(bus, &key(&job.repo, job.issue, id), &job.id, &fail).await?;
             indexed.push(id.clone());
         }
     }
