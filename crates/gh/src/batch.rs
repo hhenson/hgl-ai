@@ -219,7 +219,12 @@ impl<G: Gh> Service<'_, G> {
         for member in &batch.members {
             if reviews.has_candidate(member.pr, &member.head)
                 && reviews
-                    .clean(git.path(), &batch.main, &self.current_member(member).await?)
+                    .clean(
+                        &crate::forge::for_repo(self.gh, self.settings, self.repo)?,
+                        git.path(),
+                        &batch.main,
+                        &self.current_member(member).await?,
+                    )
                     .await?
             {
                 clean.push(&member.at);

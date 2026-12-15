@@ -79,7 +79,7 @@ pub(super) fn leave(sets: &mut BTreeMap<String, Waiting>, repo: &str, pr: u64) -
 pub(super) struct Candidate {
     pub member: Member,
     pub authors: Vec<Family>,
-    /// Seats of its pool and tier that may review it: never its authors' family, never one
+    /// Seats of its pool and tier that may review it: eligible under ROLE-11, never one
     /// of its implementors, capable of its class.
     pub seats: Vec<Seat>,
 }

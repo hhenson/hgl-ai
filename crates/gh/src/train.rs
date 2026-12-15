@@ -2942,7 +2942,7 @@ async fn alert_stalled_author(
     Ok(())
 }
 
-/// Ask the reviewer of the original clean receipt to review only the merge.
+/// GPT work restarts at Sol. Other work can ask the original reviewer about the merge.
 /// Persist the envelope first so a retry uses the same message ID.
 #[allow(clippy::too_many_arguments)]
 pub async fn request_review<G: crate::exec::Gh>(
@@ -2954,7 +2954,6 @@ pub async fn request_review<G: crate::exec::Gh>(
     snapshot: &mut Snapshot,
     index: usize,
 ) -> Result<()> {
-    use crate::state;
     use hgl_ai_proto::{Kind, Note, Verdict};
     key(repo)?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
@@ -2992,17 +2991,21 @@ pub async fn request_review<G: crate::exec::Gh>(
             write(bus, repo, lock, snapshot).await?;
             return Ok(());
         }
-        let trees = bus.trees().await?;
-        let issue = state::pr_task(&trees, repo, &pr.branch, car.pr);
-        let authors = state::author_families(&trees, repo, issue);
+        use crate::gate::policy::{self, Model};
+        let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
+        let gpt = policy::gpt(&authors);
         let hosts = bus.hosts().await?;
         let receipts = crate::gate::receipts_on_main(gh, settings, bus, repo, car.pr).await?;
         // Coordinator routing and the train share review requests. Do not
         // start another review tree for a request or authenticated receipt
         // already recorded at this head.
         let mut from = 1;
+        let sol = |r: &crate::gate::SeenReceipt| {
+            Model::parse(r.receipt.family, &r.receipt.model) == Some(Model::Sol)
+        };
         let mut routed = receipts.iter().any(|r| {
             r.receipt.head == car.head
+                && (!gpt || sol(r))
                 && r.sender == r.receipt.reviewer.as_str()
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
@@ -3014,6 +3017,7 @@ pub async fn request_review<G: crate::exec::Gh>(
                     && n.issue == car.pr
                     && n.head.as_deref() == Some(car.head.as_str())
                     && ((n.kind == Kind::Review
+                        && (!gpt || Model::Sol.serves(&hosts, &n.recipient))
                         && (n.sender == settings.controller || n.sender == settings.coord_seat))
                         || (n.kind == Kind::Note
                             && n.sender == settings.controller
@@ -3037,7 +3041,35 @@ pub async fn request_review<G: crate::exec::Gh>(
                 && !authors.contains(&r.receipt.family)
                 && crate::state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
         });
-        let (recipient, kind, body) = if let Some(receipt) = routable {
+        let (recipient, kind, body) = if gpt {
+            // Only reuse a live Sol seat in a flat automatic pool. Hand
+            // tiered and manual routes to the controller for a fresh choice.
+            let prior = receipts.iter().rev().find(|r| {
+                let seat = &r.receipt.reviewer;
+                r.receipt.head == car.own
+                    && sol(r)
+                    && r.receipt.verdict == Verdict::Clean
+                    && Model::Sol.serves(&hosts, seat)
+                    && !hgl_ai_proto::HostRecord::sleeping_seat(&hosts, seat)
+                    && settings.review_pools.get(repo).is_some_and(|pool| {
+                        pool.automatic(repo, &settings.spec_repos)
+                            && !pool.has_tiers()
+                            && pool.seats.contains(seat)
+                    })
+            });
+            let (to, kind, action) = match prior {
+                Some(r) => (r.receipt.reviewer.clone(), Kind::Review, "Review"),
+                None => (settings.controller.clone(), Kind::Note, "Review handoff"),
+            };
+            (
+                to,
+                kind,
+                format!(
+                    "[{}] {action}: {repo}#{} at {}\n\nFull Sol review at the new head. Follow ROLE-11 for the Astra final unless simple or small.\n",
+                    settings.controller_runtime, car.pr, car.head
+                ),
+            )
+        } else if let Some(receipt) = routable {
             (
                 receipt.receipt.reviewer.clone(),
                 Kind::Review,

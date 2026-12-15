@@ -17,7 +17,7 @@ use super::{Ctx, EXIT_OK, NotReady};
 
 mod bump;
 mod crossing;
-pub(crate) use crossing::review_recipe_helper;
+pub(crate) use crossing::{review_recipe_helper, stage_review};
 mod pr;
 mod release_back;
 

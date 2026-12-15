@@ -462,6 +462,7 @@ impl<B: BusApi> Execution<'_, B, Bridge<B>> {
         TurnOut {
             outcome,
             binding_idx,
+            audit_tree: draft.audit_tree,
         }
     }
 
@@ -1042,6 +1043,9 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     "registering the task's families and class: {e}"
                 )));
             }
+            if rec.review && rec.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0 {
+                draft.audit_tree = Some((&rec).into());
+            }
         }
         let session_key = r
             .profile
@@ -1289,7 +1293,7 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
             coord,
             ready_destination,
             land_check: self.land_check.clone(),
-            triage: seat.config().role == Role::Triage,
+            role: seat.config().role,
             handed_on: Default::default(),
             ready_sent: Default::default(),
         };

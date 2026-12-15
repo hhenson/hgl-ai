@@ -55,6 +55,25 @@ pub struct ReviewRecipe {
     pub repo: Option<String>,
 }
 
+/// A review import without a checkout. The bridge supplies the controller seat
+/// and the lander reads the recipe at this commit from the forge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrRecipe {
+    /// Repository whose recipe will be staged.
+    pub repo: String,
+    /// Repository containing the pull request, when different from `repo`.
+    pub source_repo: Option<String>,
+    pub pr: u64,
+    pub head: String,
+}
+
+impl PrRecipe {
+    pub fn source_repo(&self) -> &str {
+        self.source_repo.as_deref().unwrap_or(&self.repo)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ImportedRecipe {
     pub repo: String,

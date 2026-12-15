@@ -472,6 +472,36 @@ impl<B: BusApi> Bridge<B> {
             Outcome::Clean => {
                 seat.exhausted_told.store(false, Ordering::Relaxed);
                 let mut ds = ds;
+                // A cumulative review has no PR whose Landed could retire its
+                // checkout. Retire only its own generation after a clean turn.
+                if end.is_none()
+                    && let Target::Tree { task, review: true } = &r.target
+                    && let Some(d) = ds
+                        .iter()
+                        .filter(|d| {
+                            let n = d.note();
+                            n.is_wide_review()
+                                && n.sender.as_str() == self.cfg.github.coord_seat
+                                && n.task().as_ref() == Some(task)
+                        })
+                        .max_by_key(|d| d.seq())
+                {
+                    let seq = d.seq();
+                    let recorded = match &out.audit_tree {
+                        Some(tree) if tree.task == *task => {
+                            self.finish_audit_cleanup(seat, tree, seq).await
+                        }
+                        _ => {
+                            tracing::warn!(%task, "completed audit has no matching registration");
+                            false
+                        }
+                    };
+                    if !recorded {
+                        st.deferred
+                            .push((d.clone(), Instant::now() + self.opts.hub_retry));
+                        ds.retain(|item| item.seq() != seq);
+                    }
+                }
                 if end.is_none()
                     && let Target::Tree {
                         task,

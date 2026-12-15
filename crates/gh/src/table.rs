@@ -115,8 +115,7 @@ static READY_LABEL_MARKUP: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) enum ReadyFamily {
     None,
     Declared(Family),
-    /// A declaration whose whole value is not a family name as written: nothing is recorded
-    /// from the comment, and no other field of it stands in.
+    /// An invalid declaration supplies no family. The signer still contributed.
     Invalid,
 }
 
@@ -434,6 +433,7 @@ pub struct PrInfo {
     pub note: Option<NoteState>,
     /// Families from every trusted Ready in either comment window, at any head.
     pub ready_families: Vec<Family>,
+    pub(crate) ready_signers: Vec<(String, Option<Family>)>,
     /// `created_at` of the `Ready` comment at this head that still stands
     /// ([`crate::bot::ready_mark`]): its place in Ready order (WORK-6).
     pub ready_at: Option<String>,
@@ -585,6 +585,7 @@ pub(crate) fn pr_info(
         .and_then(|m| {
             crate::bot::ready_mark_for_train(&notes, &head, Some(&m.own), gap.as_deref()).at
         });
+    let mut ready_signers = Vec::new();
     let mut ready_families: Vec<Family> = comments
         .iter()
         .filter(|comment| crate::bot::is_note_author(&comment.author, note_authors))
@@ -594,14 +595,18 @@ pub(crate) fn pr_info(
             if state != NoteState::Ready || head.is_none() {
                 return None;
             }
-            match ready_family(&comment.body) {
+            let family = match ready_family(&comment.body) {
                 ReadyFamily::Declared(family) => Some(family),
                 ReadyFamily::None => None,
                 ReadyFamily::Invalid => {
-                    tracing::warn!("{repo}#{number}: a Ready comment declares an invalid family; nothing recorded from it");
+                    tracing::warn!("{repo}#{number}: ignoring invalid Ready family declaration");
                     None
                 }
+            };
+            if let Some(seat) = crate::bot::ready_signer(comment) {
+                ready_signers.push((seat, family));
             }
+            family
         })
         .collect();
     ready_families.sort();
@@ -639,6 +644,7 @@ pub(crate) fn pr_info(
         base: p.base.clone(),
         note: note_state(&notes),
         ready_families,
+        ready_signers,
         ready_at: mark.at,
         ready_cleared: mark.cleared,
         carried_ready_at,
