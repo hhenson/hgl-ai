@@ -4999,6 +4999,16 @@ esac
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert_eq!(entries[0]["pr"], 7);
     assert_eq!(entries[0]["seq"], seqs[0]);
+    let (stream, _) = bus.notes_tail().await.unwrap();
+    assert_eq!(entries[0]["stream"], stream);
+    let identity = format!("ask seq {}, stream {stream}", seqs[0]);
+    let text = hub
+        .cmd(&["land", "pending"])
+        .env("PATH", dir)
+        .env("GH_CONFIG_DIR", dir)
+        .output()
+        .unwrap();
+    assert!(ok(&text).contains(&identity));
     assert!(
         entries[0]["body"]
             .as_str()
@@ -5027,6 +5037,7 @@ esac
         .unwrap();
     let report = &statuses[0].1.body;
     assert!(report.contains("Land asks waiting over 30 min"), "{report}");
+    assert!(report.contains(&identity), "{report}");
     assert!(report.contains("alpha#7"), "{report}");
     assert!(report.contains("alpha#11"), "{report}");
 

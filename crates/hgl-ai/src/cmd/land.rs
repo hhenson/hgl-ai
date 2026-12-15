@@ -20,6 +20,8 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
+    /// Serve open Land asks for the repositories enabled in the lander configuration.
+    Serve,
     /// List open Land asks, oldest first, with their age at the current head.
     Pending,
     /// Check every cited build against the live landing tree before a hand landing.
@@ -50,6 +52,7 @@ enum Cmd {
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
+        Cmd::Serve => Box::pin(super::gh::serve_landings(ctx)).await,
         Cmd::Check { repo, pr, head } => {
             if let Some(head) = &head {
                 hgl_ai_proto::check_head(head)

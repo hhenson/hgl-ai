@@ -2300,7 +2300,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             ));
         }
         checks.check_review().await?;
-        checks.before_dispatch().await?;
+        checks.before_dispatch(None).await?;
         let asked = self.submit_merge_raw(target).await?;
         Ok((asked, attempt))
     }

@@ -168,6 +168,7 @@ async fn same_patch_survives_interruption_after_dispatch_before_acknowledgement(
         Some(&prior),
         None,
         None,
+        None,
         "",
         &[],
         &[],

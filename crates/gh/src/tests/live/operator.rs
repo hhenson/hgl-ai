@@ -293,6 +293,63 @@ async fn withdrawal_beyond_the_sampled_tail_prevents_paging() {
 }
 
 #[tokio::test]
+async fn reused_sequence_in_a_new_stream_has_its_own_projection_and_page() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let fx = current();
+    let now = start() + TimeDelta::minutes(31);
+    let mut history = History::default();
+    let mut first = None;
+    for replace in [false, true] {
+        if replace {
+            let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+            let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+            js.delete_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+            js.create_stream(stream.cached_info().config.clone())
+                .await
+                .unwrap();
+        }
+        let seq = bus.send(&ask("alpha")).await.unwrap().seq;
+        let (stream, _) = bus.notes_tail().await.unwrap();
+        check_with(&bus, &fx, now, &mut history).await.unwrap();
+        let saved = snapshot(&bus).await;
+        assert_eq!(saved.stream, stream);
+        assert_eq!(saved.open[0].seq, seq);
+        assert!(saved.open[0].alerted);
+        let page = bus
+            .owner_event_last(&status_subject())
+            .await
+            .unwrap()
+            .unwrap();
+        check(&bus, &fx, now).await.unwrap();
+        assert_eq!(
+            bus.owner_event_last(&status_subject())
+                .await
+                .unwrap()
+                .unwrap()
+                .seq,
+            page.seq
+        );
+        let pending = land::queue::at(land::queue::history(&bus, &fx.s).await.unwrap(), now);
+        assert_eq!(pending[0].seq, seq);
+        assert_eq!(json!(&pending[0])["stream"], stream);
+        let identity = format!("ask seq {seq}, stream {stream}");
+        assert!(pending[0].line().contains(&identity));
+        assert!(
+            land::queue::status_warning(&pending)
+                .unwrap()
+                .contains(&identity)
+        );
+        if let Some((old, original, alert)) = first {
+            assert_ne!(stream, old);
+            assert_eq!(seq, original);
+            assert_ne!(page.seq, alert);
+        }
+        first = Some((stream, seq, page.seq));
+    }
+}
+
+#[tokio::test]
 async fn replacing_the_notes_stream_during_final_refresh_prevents_paging() {
     let Some(h) = hub() else { return };
     let bus = bus(&h).await;
