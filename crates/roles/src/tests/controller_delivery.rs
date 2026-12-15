@@ -930,7 +930,7 @@ async fn a_near_limit_mixed_record_keeps_its_restart_date() {
 /// unconfirmed ack keeps it.
 #[tokio::test(start_paused = true)]
 async fn a_confirmed_direct_ack_retires_an_adopted_date() {
-    use hgl_ai_bridge::BusApi;
+    use hgl_ai_bridge::bus::TaskBus;
     use hgl_ai_bus::InboxHeld;
 
     let mut h = harness();

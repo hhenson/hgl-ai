@@ -273,7 +273,7 @@ pub(crate) async fn can_schedule(
     if let Some(entry) = ledger.prs.get(&key(repo, pr)).filter(|e| e.head == head) {
         return Ok(!entry.asked && parse_stamp(&entry.at).is_some_and(|t| now - t <= KEEP));
     }
-    let inbox = [s.coord_seat.clone(), s.controller.clone()];
+    let inbox = s.review_inboxes();
     let mut from = ledger.cursor.max(1);
     loop {
         let (notes, last) = bus.read_page(&inbox, from, PAGE).await?;
@@ -312,7 +312,7 @@ async fn serve(
         sender,
         clock,
     };
-    let inbox = [s.coord_seat.clone(), s.controller.clone()];
+    let inbox = s.review_inboxes();
     let (mut ledger, mut revision) = load(bus).await?;
     loop {
         let from = ledger.cursor.max(1);

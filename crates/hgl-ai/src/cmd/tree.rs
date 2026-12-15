@@ -386,7 +386,7 @@ impl GhClosed {
     pub fn new(cfg: &Config, launch: GhLaunch) -> Self {
         GhClosed {
             cfg: cfg.clone(),
-            settings: Settings::from_config(cfg).ok(),
+            settings: Settings::for_task_reads(cfg).ok(),
             launch,
             rt: tokio::runtime::Handle::current(),
         }

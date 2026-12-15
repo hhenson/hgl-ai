@@ -24,6 +24,8 @@ pub struct Deps {
     pub closed: Arc<dyn IsClosed + Send + Sync>,
     pub pr: Arc<dyn hgl_ai_tree::clean::GitHubPulls + Send + Sync>,
     pub title: Arc<dyn IssueTitle + Send + Sync>,
+    pub pulls: Arc<dyn crate::TaskPulls>,
+    pub ready: Arc<dyn crate::ReadyLookup>,
 }
 
 pub struct Service {
@@ -31,7 +33,7 @@ pub struct Service {
     pub(crate) deps: Deps,
     pub(crate) disk_alert: DiskWatcher,
     review_importer: Option<Arc<dyn crate::ReviewImporter>>,
-    assignments: Option<crate::AssignmentPublisher>,
+    publishers: Option<crate::NotePublishers>,
     land_check: Option<Arc<dyn crate::LandCheck>>,
 }
 
@@ -44,14 +46,14 @@ impl Service {
         trees: Trees,
         deps: Deps,
         review_importer: Option<Arc<dyn crate::ReviewImporter>>,
-        assignments: Option<crate::AssignmentPublisher>,
+        publishers: Option<crate::NotePublishers>,
         land_check: Option<Arc<dyn crate::LandCheck>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             trees: Arc::new(trees),
             deps,
             review_importer,
-            assignments,
+            publishers,
             land_check,
             disk_alert: DiskWatcher::default(),
         })
@@ -189,7 +191,7 @@ impl<B: BusApi> RoleService<B> for Service {
                 trees: &self.trees,
                 deps: &self.deps,
                 review_importer: self.review_importer.as_deref(),
-                assignments: self.assignments,
+                publishers: self.publishers,
                 land_check: self.land_check.clone(),
             }
             .turn(job)

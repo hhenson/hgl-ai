@@ -12,9 +12,21 @@ use hgl_ai_proto::{
     KV_USAGE, ProviderTurnUsage, QuotaRefusal, Runtime, STREAM_USAGE, UsageLabel, UsageRecord,
     check_account, check_label, parse_stamp, usage_key, usage_label_key, utc_now_stamp,
 };
+use serde::{Deserialize, Serialize};
 
 /// Quota events link back to the last observation on the same subject, or 0 if none.
 const OBSERVATION_SEQUENCE: &str = "Hgl-Usage-Observation-Sequence";
+/// Profile-to-account identity keys in `HGL_USAGE`: `profile.<host>.<name>`.
+const PROFILE_PREFIX: &str = "profile.";
+
+/// The account a profile most recently reported on a host, ordered by its observation
+/// time. Its `observed_at` is the report whose account observation must be readable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageProfile {
+    pub runtime: Runtime,
+    pub account: String,
+    pub observed_at: String,
+}
 
 use crate::{
     APPEND_ATTEMPTS, Bus, BusError, MAX_VALUE_BYTES, Result, backoff, keys, live_entry, missing,
@@ -58,6 +70,59 @@ impl Bus {
         Ok(Some(record))
     }
 
+    /// Keep the account a host's profile most recently reported, ordered by observation
+    /// time and separately from account observations (hgl-ai#2188): a login change replaces
+    /// the profile's current account on that host, and two hosts binding the same profile
+    /// name keep their own identities.
+    async fn remember_profile(&self, store: &kv::Store, rec: &UsageRecord) -> Result<()> {
+        let Some(profile) = &rec.profile else {
+            return Ok(());
+        };
+        let key = format!("{PROFILE_PREFIX}{}.{profile}", rec.host);
+        let new_at = parse_stamp(&rec.observed_at);
+        let identity = UsageProfile {
+            runtime: rec.runtime,
+            account: rec.account.clone(),
+            observed_at: rec.observed_at.clone(),
+        };
+        let value =
+            serde_json::to_vec(&identity).map_err(|e| nats(&format!("encoding {key}"), e))?;
+        let kv_subject = self.kv_subject(KV_USAGE, &key);
+        let held = live_entry(store, &key).await?;
+        if let Some(previous) = held
+            .as_ref()
+            .and_then(|entry| serde_json::from_slice::<UsageProfile>(&entry.value).ok())
+            && let Some(old_at) = parse_stamp(&previous.observed_at)
+        {
+            let same = previous.runtime == rec.runtime && previous.account == rec.account;
+            if new_at.is_none_or(|new_at| old_at > new_at || (old_at == new_at && same)) {
+                return Ok(());
+            }
+        }
+        let expected = held.as_ref().map_or(0, |entry| entry.revision);
+        self.guarded(&kv_subject, async {
+            if expected == 0 {
+                store
+                    .create(&key, value.clone().into())
+                    .await
+                    .map_err(|e| match e.kind() {
+                        kv::CreateErrorKind::AlreadyExists => conflict(&key, 0),
+                        _ => nats(&format!("writing usage {key}"), e),
+                    })
+            } else {
+                store
+                    .update(&key, value.clone().into(), expected)
+                    .await
+                    .map_err(|e| match e.kind() {
+                        kv::UpdateErrorKind::WrongLastRevision => conflict(&key, expected),
+                        _ => nats(&format!("writing usage {key}"), e),
+                    })
+            }
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// Write `HGL_USAGE/<runtime>.<account>` if `rec` is newer than what it holds
     /// (compare-and-set on `observed_at`, so of several hosts reporting one login the
     /// newest observation stays), then publish it to the history.
@@ -68,6 +133,15 @@ impl Bus {
         let store = self.store(&self.usage, KV_USAGE).await?;
         let kv_subject = self.kv_subject(KV_USAGE, &key);
         for attempt in 0..APPEND_ATTEMPTS {
+            if let Err(e) = self.remember_profile(store, rec).await {
+                match e {
+                    BusError::Conflict { .. } => {
+                        tokio::time::sleep(backoff(attempt)).await;
+                        continue;
+                    }
+                    e => return Err(e),
+                }
+            }
             let held = live_entry(store, &key).await?;
             // Only a valid record under its own key is an observation that won the key; any
             // other value is overwritten and never reaches the history.
@@ -345,7 +419,7 @@ impl Bus {
         let store = self.store(&self.usage, KV_USAGE).await?;
         let suffix = format!(".{account}");
         let names = keys(self, store, |k| {
-            k.ends_with(&suffix) && !k.starts_with("label.")
+            k.ends_with(&suffix) && !k.starts_with("label.") && !k.starts_with(PROFILE_PREFIX)
         })
         .await?;
         let mut gone = Vec::new();
@@ -613,6 +687,39 @@ impl Bus {
         }
     }
 
+    /// The current account of each `(host, profile)` identity written with collected
+    /// profile observations. Independent of which observation currently wins
+    /// `HGL_USAGE/<runtime>.<account>`.
+    pub async fn usage_profile_accounts(&self) -> Result<BTreeMap<(String, String), UsageProfile>> {
+        let store = self.store(&self.usage, KV_USAGE).await?;
+        let names = keys(self, store, |k| k.starts_with(PROFILE_PREFIX)).await?;
+        let mut out = BTreeMap::new();
+        for key in names {
+            let Some(entry) = live_entry(store, &key).await? else {
+                continue;
+            };
+            let Some(rest) = key.strip_prefix(PROFILE_PREFIX) else {
+                continue;
+            };
+            let Some((host, profile)) = rest.split_once('.') else {
+                continue;
+            };
+            if host.is_empty() || profile.is_empty() || host.contains('.') || profile.contains('.')
+            {
+                continue;
+            }
+            let Ok(identity) = serde_json::from_slice::<UsageProfile>(&entry.value) else {
+                tracing::warn!(key, "skipping an unreadable usage profile mapping");
+                continue;
+            };
+            if check_account(&identity.account).is_err() {
+                continue;
+            }
+            out.insert((host.to_string(), profile.to_string()), identity);
+        }
+        Ok(out)
+    }
+
     /// Every usage record, ordered by key, with the owner's labels in force (a label set
     /// or removed after a record was written shows at once).
     pub async fn usage(&self) -> Result<Vec<UsageRecord>> {
@@ -668,6 +775,9 @@ impl Bus {
             let Some(e) = live_entry(store, &key).await? else {
                 continue;
             };
+            if key.starts_with(PROFILE_PREFIX) {
+                continue;
+            }
             if let Some(account) = key.strip_prefix("label.") {
                 match serde_json::from_slice::<UsageLabel>(&e.value) {
                     Ok(l) => {
