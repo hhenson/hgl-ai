@@ -33,9 +33,15 @@ impl Gh for NoGh {
 
 /// A smart-HTTP Git remote serving one bare repository through `git http-backend`. A
 /// request whose `Authorization` is not `expected` gets 401; each request's value is kept.
+#[derive(Default)]
+struct GitReads {
+    headers: Vec<Option<String>>,
+    fetches: usize,
+}
+
 struct GitHttp {
     url: String,
-    seen: Arc<Mutex<Vec<Option<String>>>>,
+    seen: Arc<Mutex<GitReads>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -46,7 +52,7 @@ impl GitHttp {
         let root = bare.parent().unwrap().to_path_buf();
         let name = bare.file_name().unwrap().to_str().unwrap().to_owned();
         let prefix = format!("/{path}");
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::new(Mutex::new(GitReads::default()));
         let record = seen.clone();
         let task = tokio::spawn(async move {
             loop {
@@ -62,7 +68,11 @@ impl GitHttp {
     }
 
     fn seen(&self) -> Vec<Option<String>> {
-        self.seen.lock().unwrap().clone()
+        self.seen.lock().unwrap().headers.clone()
+    }
+
+    fn fetches(&self) -> usize {
+        self.seen.lock().unwrap().fetches
     }
 }
 
@@ -79,7 +89,7 @@ async fn answer(
     name: &str,
     prefix: &str,
     expected: &str,
-    record: &Mutex<Vec<Option<String>>>,
+    record: &Mutex<GitReads>,
 ) {
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
@@ -117,7 +127,14 @@ async fn answer(
         }
     }
     let auth = headers.get("authorization").cloned();
-    record.lock().unwrap().push(auth.clone());
+    {
+        let mut reads = record.lock().unwrap();
+        reads.headers.push(auth.clone());
+        // One discovery per fetch, independent of upload-pack negotiation rounds.
+        if method == "GET" && target.ends_with("/info/refs?service=git-upload-pack") {
+            reads.fetches += 1;
+        }
+    }
     if auth.as_deref() != Some(expected) {
         let _ = conn
             .write_all(
@@ -694,7 +711,7 @@ async fn forgejo_gate_precheck_and_land_check_read_landing_tree_with_profile_hea
         );
 
         // 4. Land check (`check` and `current_facts`): reuses the ahead pass over the remote.
-        let before = remote.seen().len();
+        let before = remote.fetches();
         let rep = Box::pin(crate::land::check::check(
             &forge,
             &fx.s,
@@ -712,9 +729,10 @@ async fn forgejo_gate_precheck_and_land_check_read_landing_tree_with_profile_hea
             "land check gate line should hold: {}",
             rep.text()
         );
-        assert!(
-            remote.seen().len() > before,
-            "land check read the landing tree from the forge remote"
+        assert_eq!(
+            remote.fetches() - before,
+            1,
+            "land check should fetch the commits in one batch and reuse the tree"
         );
 
         let before = remote.seen().len();
@@ -982,9 +1000,10 @@ async fn land_check_shares_ancestry_across_target_and_peers() {
         repo.pull(4, &peer);
     });
 
+    r.b.state_put("train.order.demo", "9 4").await.unwrap();
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
-        Box::pin(crate::land::check::check(
+        let report = Box::pin(crate::land::check::check(
             &forge,
             &fx.s,
             &r.b,
@@ -994,6 +1013,8 @@ async fn land_check_shares_ancestry_across_target_and_peers() {
         ))
         .await
         .unwrap();
+        let gate = report.lines.iter().find(|l| l.name == "gate").unwrap();
+        assert!(gate.record.contains("not stacked"), "{}", report.text());
     })
     .await;
 
