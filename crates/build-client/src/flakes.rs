@@ -83,10 +83,15 @@ pub async fn archived_gate_ids(
     let oldest = observed_at.timestamp().div_euclid(3600) - HOURS + 1;
     let last = through.timestamp().div_euclid(3600);
     let first = after.timestamp().div_euclid(3600).max(oldest);
+    let mut covers_window = after.timestamp() >= oldest * 3600 - 1;
     for hour in first..=last {
         let mut shard = 0;
-        while let Some(entry) = bus.state_get(&key(hour, shard)).await? {
-            let records = decode(&entry.value)?;
+        while let (Some(bytes), _) = bus.state_last_bytes(&key(hour, shard)).await? {
+            shard += 1;
+            let Ok(records) = serde_json::from_slice::<Samples>(&bytes) else {
+                covers_window = false;
+                continue;
+            };
             if generation(&records) != Some(hour) {
                 break;
             }
@@ -97,13 +102,12 @@ pub async fn archived_gate_ids(
                     && include(&row.repo, row.platform))
                 .then_some(id)
             }));
-            shard += 1;
         }
     }
     Ok(ArchivedGateRuns {
         ids,
         // The sample timestamps have whole-second precision and the lower bound is exclusive.
-        covers_window: after.timestamp() >= oldest * 3600 - 1,
+        covers_window,
     })
 }
 

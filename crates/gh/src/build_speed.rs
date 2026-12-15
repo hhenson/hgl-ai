@@ -6,14 +6,15 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
-use hgl_ai_build_client::store;
-use hgl_ai_bus::Bus;
+use hgl_ai_build_client::{request, store};
+use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildCompletion, BuildJob, BuildStatus, Platform, RunRecord, Summary,
-    check_repo, completion_delivery_key, completion_digest, is_builder_inbox, verdict_platform,
+    builder_label, check_repo, completion_delivery_key, completion_digest, is_builder_inbox,
+    verdict_platform,
 };
 use hgl_ai_proto::{
-    Kind, Note, STREAM_NOTES, SUBJECT_PREFIX, check_publisher, parse_stamp, utc_stamp,
+    Kind, Note, STREAM_NOTES, SUBJECT_PREFIX, Seat, check_publisher, parse_stamp, utc_stamp,
 };
 use serde::Serialize;
 
@@ -73,8 +74,6 @@ struct Coverage {
     legacy_runs: usize,
     pending_runs: usize,
     historical_gap: bool,
-    #[serde(skip)]
-    request_history_expired: bool,
     scan_changed: bool,
     complete: bool,
 }
@@ -144,11 +143,8 @@ fn submitted_at(id: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.and_utc())
 }
 
-fn can_end_in(run: &Summary, end: DateTime<Utc>) -> bool {
-    run.base.is_some()
-        && run.issue.is_some_and(|issue| issue > 0)
-        && run.reused.is_none()
-        && parse_stamp(&run.started_at).is_none_or(|start| start <= end)
+fn possible_gate_run(run: &Summary) -> bool {
+    run.base.is_some() && run.issue.is_some_and(|issue| issue > 0) && run.reused.is_none()
 }
 
 fn malformed_could_matter(bytes: &[u8], repos: &[&str], windows: Windows) -> bool {
@@ -187,10 +183,72 @@ async fn completion_job(bus: &Bus, record: &RunRecord) -> Result<Option<BuildJob
     let Ok(completion) = serde_json::from_slice::<BuildCompletion>(&entry.value) else {
         return Ok(None);
     };
-    Ok((completion.delivery == proof.delivery
-        && completion.check().is_ok()
-        && completion.summary == record.summary)
-        .then_some(completion.job))
+    if completion.delivery != proof.delivery
+        || completion.check().is_err()
+        || completion.summary != record.summary
+        || !request::owns_delivery(bus, &completion.job, &record.summary.host, proof.delivery)
+            .await
+            .map_err(crate::builds::store_err)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(completion.job))
+}
+
+struct Delivery {
+    job: BuildJob,
+    inbox: Seat,
+    seq: u64,
+    at: DateTime<Utc>,
+}
+
+/// A request in retained history can already have been ACKed. A builder durable's
+/// floor only proves settlement when it covers this inbox and delivery sequence.
+async fn can_recover(
+    bus: &Bus,
+    id: &str,
+    orphan: bool,
+    oldest: DateTime<Utc>,
+    deliveries: &[Delivery],
+    ack_floors: &mut HashMap<Seat, u64>,
+) -> Result<bool> {
+    if deliveries.is_empty() {
+        return Ok(false);
+    }
+    let movement = bus.build_movement(id).await?;
+    for delivery in deliveries {
+        let Some(label) = builder_label(&delivery.inbox) else {
+            continue;
+        };
+        if delivery.at < oldest
+            || movement
+                .as_ref()
+                .is_some_and(|m| !m.owns_delivery(&delivery.job, label, delivery.seq))
+        {
+            continue;
+        }
+        if !orphan {
+            return Ok(true);
+        }
+        let floor = match ack_floors.get(&delivery.inbox) {
+            Some(floor) => *floor,
+            None => {
+                let floor = match bus.inbox_info(&delivery.inbox).await {
+                    Ok(info) if info.filter_subjects.contains(&delivery.inbox.subject()) => {
+                        info.ack_floor
+                    }
+                    Ok(_) | Err(BusError::ConsumerNotFound(_)) => 0,
+                    Err(e) => return Err(e.into()),
+                };
+                ack_floors.insert(delivery.inbox.clone(), floor);
+                floor
+            }
+        };
+        if delivery.seq > floor {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Read the same retained run records as `build list`. Look up the actual gate jobs:
@@ -205,9 +263,9 @@ pub async fn read(
         .map_err(|_| invalid("invalid [github.release].repo for gate speed"))?;
     let repos = repositories(release_repo);
     let keys = bus.build_keys("run.").await?;
+    let oldest_request = observed_at - hgl_ai_bus::NOTES_MAX_AGE;
     let mut coverage = Coverage {
-        request_history_expired: observed_at - hgl_ai_bus::NOTES_MAX_AGE > windows.end,
-        historical_gap: observed_at - hgl_ai_bus::NOTES_MAX_AGE > windows.previous_start
+        historical_gap: oldest_request > windows.previous_start
             || (keys.len() >= store::RUN_RETENTION
                 && keys
                     .get(keys.len().saturating_sub(store::RUN_RETENTION))
@@ -239,14 +297,14 @@ pub async fn read(
         };
         let run = &record.summary;
         if row_index(run, &repos).is_some() && run.builder_job && !run.worktree {
-            inventory.insert(id, record);
+            inventory.insert(id, (record, entry.revision));
         }
     }
     let mut candidates = HashMap::new();
     let mut runs = Vec::new();
-    for (&id, record) in &inventory {
+    for (&id, (record, _)) in &inventory {
         let run = &record.summary;
-        if !can_end_in(run, windows.end) {
+        if !possible_gate_run(run) {
             continue;
         }
         // A saved result of this execution can predate the confirmed orphan stop.
@@ -261,6 +319,9 @@ pub async fn read(
             continue;
         }
         let pending = awaiting_terminal(run);
+        if pending && parse_stamp(&run.started_at).is_some_and(|at| at > windows.end) {
+            continue;
+        }
         if !pending && !matches!(run.status, BuildStatus::Pass | BuildStatus::Fail) {
             continue;
         }
@@ -279,6 +340,7 @@ pub async fn read(
     // Inspect requests in both windows for missing runs, and go back far enough to
     // identify retained candidates whose jobs were queued before either window.
     let mut missing_runs = BTreeSet::new();
+    let mut deliveries: HashMap<String, Vec<Delivery>> = HashMap::new();
     let since = candidates
         .keys()
         .min()
@@ -299,10 +361,23 @@ pub async fn read(
             {
                 if inventory
                     .get(job.id.as_str())
-                    .is_some_and(|record| matches_run(&job, &record.summary))
+                    .is_some_and(|(record, _)| matches_run(&job, &record.summary))
                 {
-                    if let Some(run) = candidates.remove(job.id.as_str()) {
-                        include_gate(&mut runs, &mut coverage, run.clone(), &job, false);
+                    if let Some(run) = candidates.get(job.id.as_str()) {
+                        if awaiting_terminal(run) && job.verdict.is_some() {
+                            deliveries
+                                .entry(job.id.clone())
+                                .or_default()
+                                .push(Delivery {
+                                    inbox: note.recipient,
+                                    seq: message.seq,
+                                    at: message.time,
+                                    job,
+                                });
+                        } else {
+                            include_gate(&mut runs, &mut coverage, (*run).clone(), &job, false);
+                            candidates.remove(job.id.as_str());
+                        }
                     }
                 } else if windows.contains(message.time)
                     && repos.iter().any(|r| r.eq_ignore_ascii_case(&job.repo))
@@ -319,6 +394,55 @@ pub async fn read(
         },
     )
     .await?;
+    let mut ack_floors = HashMap::new();
+    for (id, run) in candidates {
+        if !awaiting_terminal(run) {
+            coverage.missing_requests += 1;
+            continue;
+        }
+        let orphan = store::is_orphan_stop(run);
+        let known = deliveries.get(id).map_or(&[][..], Vec::as_slice);
+        if can_recover(bus, id, orphan, oldest_request, known, &mut ack_floors).await? {
+            coverage.pending_runs += 1;
+            continue;
+        }
+        let last_request = known
+            .iter()
+            .map(|delivery| delivery.at)
+            .max()
+            .or_else(|| submitted_at(id))
+            .or_else(|| parse_stamp(&run.started_at));
+        if !orphan
+            && known.is_empty()
+            && last_request.is_some_and(|at| at > oldest_request)
+            && windows.end >= oldest_request
+        {
+            // A fresh active row may have appeared during the request scan.
+            coverage.pending_runs += 1;
+            continue;
+        }
+        if orphan
+            && !known.is_empty()
+            && bus
+                .build_revision(&hgl_ai_proto::build::run_key(id))
+                .await?
+                != inventory[id].1
+        {
+            // A recovered result can have been written before its delivery was ACKed.
+            coverage.scan_changed = true;
+        }
+        if !orphan
+            && last_request
+                .is_some_and(|at| at <= windows.previous_start - hgl_ai_bus::NOTES_MAX_AGE)
+        {
+            continue;
+        }
+        if known.is_empty() {
+            coverage.missing_requests += 1;
+        } else {
+            missing_runs.insert(id.to_owned());
+        }
+    }
     // Read the archive after the live inventory. Trim archives an execution by completion
     // hour before removing its run, even if it started before both report windows.
     let archived = hgl_ai_build_client::flakes::archived_gate_ids(
@@ -341,13 +465,6 @@ pub async fn read(
             .filter(|id| !included.contains(id.as_str())),
     );
     coverage.missing_runs = missing_runs.len();
-    coverage.missing_requests = candidates.len();
-    // An orphan can recover through a matching request, which the note scan joins above.
-    // A stopped row with no delivery is a coverage gap, not outstanding work.
-    coverage.pending_runs += candidates
-        .values()
-        .filter(|r| store::active(r.status))
-        .count();
     coverage.complete &= !coverage.historical_gap
         && !coverage.scan_changed
         && coverage.missing_requests == 0
@@ -379,7 +496,11 @@ fn include_gate(
     if awaiting_terminal(&run) && !proved {
         coverage.pending_runs += 1;
     } else if matches!(run.status, BuildStatus::Pass | BuildStatus::Fail) {
-        if completion(&run).is_some() {
+        if let Some(ended) = completion(&run) {
+            if parse_stamp(&run.started_at).is_none_or(|start| start > ended) {
+                coverage.complete = false;
+                coverage.unreadable_rows += 1;
+            }
             if !proved {
                 coverage.legacy_runs += 1;
             }
@@ -456,8 +577,7 @@ fn aggregate(windows: Windows, release_repo: &str, runs: &[Summary]) -> Report {
 
 impl Report {
     pub(crate) fn awaiting_completions(&self) -> bool {
-        self.coverage.scan_changed
-            || (self.coverage.pending_runs != 0 && !self.coverage.request_history_expired)
+        self.coverage.scan_changed || self.coverage.pending_runs != 0
     }
 
     pub fn freeze_lift(&self) -> bool {

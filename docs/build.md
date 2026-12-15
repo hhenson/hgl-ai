@@ -885,20 +885,27 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   checks that each page contains the previous page's last comment. A scan
   that follows a next link also needs a valid previous link on its final
   page before it can rearm a resend. Any last link on that page must point
-  to the page itself. A marker found on any page still settles the report.
+  to the page itself. Earlier links that advertised more rows still count
+  toward coverage. A full page without an explicit last link requires
+  another overlapping read. A marker found on any page still settles the report.
   Windows outside carry-in archive retention, trimmed carry-ins, legacy samples,
   and unreadable or missing inputs produce partial coverage in the table and
-  JSON. An orphan with a retained delivery can still publish its result. An
-  orphan whose delivery is gone makes the affected window partial, and later
-  hours continue.
+  JSON. An orphan can publish a saved result while its delivery is still
+  recoverable. A settled or expired delivery makes the affected coverage
+  partial and allows later hours to advance.
 
   The first fully covered hour with authenticated builder completions and a release
   repository median strictly under 15 minutes on both platforms pages the owner.
   Provision the `gate-speed` tick consumer and the protected owner feed, reload
   hub grants, and upgrade the console before enabling the example schedule.
-  The upgraded console reports readiness from its dedicated page feed. That feed
-  retains undelivered pages across a console rollback. The coordinator keeps the
-  one-time page record under `coord.gate-speed.lift`.
+  The upgraded console reports the status of its dedicated page feed. Configure
+  at least one notification channel. The feed keeps a page pending until a
+  channel accepts it, including across a console rollback. A failed checkpoint
+  retries in the same process without notifying again. A crash between channel
+  acceptance and the checkpoint can still replay the page on channels without
+  idempotency. The coordinator keeps the one-time page record under
+  `coord.gate-speed.lift`. During the reviewed rollout, verify a live report
+  comment in Forge and confirm receipt through the configured owner channel.
 
   Upgrade all recipe readers, including builders, landers and clients, before
   activating a recipe with `flakes`. Older readers reject the unknown field.

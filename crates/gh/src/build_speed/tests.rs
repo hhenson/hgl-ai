@@ -283,13 +283,41 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
             .freeze_lift()
     );
 
+    bus.state_put(
+        &request::move_key(&mac.id),
+        &serde_json::to_string(&request::BuildMove {
+            through: mac_seq,
+            job: mac_job.clone(),
+            to: Some("peer".into()),
+            from: Some(mac.host.clone()),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let moved = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+    assert_eq!(moved.coverage.legacy_runs, 1);
+    assert_eq!(moved.freeze_lift, None);
+    bus.state_del(&request::move_key(&mac.id)).await.unwrap();
+
+    let broker = async_nats::jetstream::new(async_nats::connect(bus.url()).await.unwrap());
+    let notes = broker.get_stream(STREAM_NOTES).await.unwrap();
+    let (mut inverted, inverted_job) = fixture("linux", 61, 40);
+    inverted.started_at = utc_stamp(end + TimeDelta::minutes(1));
+    let inverted_seq = submit(&inverted_job, "inverted-start").await;
+    prove(&inverted, &inverted_job, inverted_seq).await;
+    let report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+    assert_eq!(report.rows[0].current.median_ms, Some(1_440_000.0));
+    assert!(!report.coverage.complete);
+    assert_eq!(report.freeze_lift, None);
+    assert!(notes.delete_message(inverted_seq).await.unwrap());
+    bus.build_del(&run_key(&inverted.id)).await.unwrap();
+
     let (mut slow, slow_job) = fixture("linux", 150, 40);
     let old_delivery = submit(&slow_job, "orphaned-delivery").await;
     slow.status = BuildStatus::Stopped;
     slow.reason = Some(store::RESTARTED.into());
     store::run_put(&bus, &slow).await.unwrap();
-    let broker = async_nats::jetstream::new(async_nats::connect(bus.url()).await.unwrap());
-    let notes = broker.get_stream(STREAM_NOTES).await.unwrap();
     assert!(notes.delete_message(old_delivery).await.unwrap());
     let unresolved = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
     assert_eq!(unresolved.coverage.missing_requests, 1);
@@ -324,4 +352,85 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
     assert_eq!(outside_archive.coverage.missing_runs, 0);
     assert!(outside_archive.coverage.historical_gap);
     assert_eq!(outside_archive.freeze_lift, None);
+
+    let shard = bus.state_keys("build.flakes.").await.unwrap().remove(0);
+    bus.state_put(&shard, "{bad archive").await.unwrap();
+    let damaged = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+    assert!(damaged.coverage.historical_gap);
+    assert!(!damaged.coverage.complete);
+    assert!(!damaged.awaiting_completions());
+    assert_eq!(damaged.freeze_lift, None);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn settled_orphans_and_expired_active_runs_release_the_hourly_cursor() {
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = crate::live_tests::bus(&hub).await;
+    let now = Utc::now();
+    let end = now + TimeDelta::minutes(1);
+    let windows = Windows::new(end, Duration::from_secs(3600)).unwrap();
+    let started = now - TimeDelta::minutes(15);
+    let mut orphan = recorded_run(1, RELEASE_REPO, "linux", "stopped", &utc_stamp(now), 0);
+    orphan.started_at = utc_stamp(started);
+    orphan.id = format!("{}-000001", started.format("%Y%m%d-%H%M%S"));
+    orphan.reason = Some(store::RESTARTED.into());
+    orphan.host = "settled".into();
+    let job: BuildJob = serde_json::from_value(json!({
+        "v": BUILD_VERSION, "id": orphan.id, "repo": orphan.repo, "head": HEAD, "base": BASE,
+        "issue": 7, "reply_to": reply_seat(&orphan.id).unwrap(), "requester": "controller", "verdict": "linux"
+    })).unwrap();
+    let recipient = Seat::new("builder-settled").unwrap();
+    let mut inbox = bus.inbox(&recipient).await.unwrap();
+    let note = request::note_to(Seat::new("controller").unwrap(), recipient.clone(), &job).unwrap();
+    store::run_put(&bus, &orphan).await.unwrap();
+    let seq = bus.send(&note).await.unwrap().seq;
+    let delivery = inbox
+        .fetch(1, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(delivery.seq, seq);
+    assert!(
+        read(&bus, windows, end, RELEASE_REPO)
+            .await
+            .unwrap()
+            .awaiting_completions()
+    );
+    delivery.ack().await.unwrap();
+    assert!(bus.inbox_info(&recipient).await.unwrap().ack_floor >= seq);
+    let report = read(&bus, windows, end, RELEASE_REPO).await.unwrap();
+    assert!(!report.awaiting_completions());
+    assert!(!report.coverage.complete);
+
+    let old_start = now - TimeDelta::days(20);
+    let mut old = recorded_run(
+        2,
+        RELEASE_REPO,
+        "macos",
+        "running",
+        &utc_stamp(old_start),
+        0,
+    );
+    old.id = format!("{}-000002", old_start.format("%Y%m%d-%H%M%S"));
+    old.started_at = utc_stamp(old_start);
+    old.ended_at = None;
+    store::run_put(&bus, &old).await.unwrap();
+
+    let expired = Windows::new(
+        old_start + hgl_ai_bus::NOTES_MAX_AGE,
+        Duration::from_secs(3600),
+    )
+    .unwrap();
+    let report = read(&bus, expired, end, RELEASE_REPO).await.unwrap();
+    assert!(!report.awaiting_completions());
+    assert_eq!(report.coverage.missing_requests, 1);
+    assert!(!report.coverage.complete);
+    let later = end + TimeDelta::hours(3);
+    let recent = Windows::new(later, Duration::from_secs(3600)).unwrap();
+    let report = read(&bus, recent, later, RELEASE_REPO).await.unwrap();
+    assert!(!report.awaiting_completions());
+    assert!(report.coverage.complete);
 }

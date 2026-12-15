@@ -38,6 +38,8 @@ pub const GATE_SPEED_PAGE: &str = "hgl.gate-speed.page";
 pub const GATE_SPEED_FEED: &str = "gate-speed-console";
 /// Console-only heartbeat once the upgraded owner feed is open.
 pub const GATE_SPEED_CONSOLE: &str = "console.gate-speed.v2";
+/// The protected feed is available and urgent delivery awaits a configured channel.
+pub const GATE_SPEED_NO_CHANNEL: &str = "no-notification-channel";
 
 /// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
 /// thread, written by the bridges and the coordinator, read by no caller of the port.

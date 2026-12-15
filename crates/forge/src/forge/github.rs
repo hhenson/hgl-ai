@@ -1040,10 +1040,14 @@ impl<'a, G> GithubForge<'a, G> {
     }
 }
 
-fn comment_page_has_next(reply: &Reply, api_base: &str, page: NonZeroU32) -> Option<bool> {
+fn comment_pagination(
+    reply: &Reply,
+    api_base: &str,
+    page: NonZeroU32,
+) -> Option<(bool, Option<u32>)> {
     let page = page.get();
     if reply.header_values("link").next().is_none() {
-        return (page == 1).then_some(false);
+        return (page == 1).then_some((false, None));
     }
     let linked_page = |relation| -> Result<Option<u32>> {
         let Some(target) = http::pagination_link_checked(reply, api_base, relation)? else {
@@ -1072,11 +1076,12 @@ fn comment_page_has_next(reply: &Reply, api_base: &str, page: NonZeroU32) -> Opt
     }
     if let Some(next) = next {
         return (Some(next) == page.checked_add(1) && last.is_none_or(|last| last >= next))
-            .then_some(true);
+            .then_some((true, last));
     }
     // A terminal page in a paginated response has a previous page. If a last
     // link is present, it must agree that we have reached it.
-    (page > 1 && previous.is_some() && last.is_none_or(|last| last == page)).then_some(false)
+    (page > 1 && previous.is_some() && last.is_none_or(|last| last == page))
+        .then_some((false, last))
 }
 
 impl<G: Gh> GithubForge<'_, G> {
@@ -1089,12 +1094,19 @@ impl<G: Gh> GithubForge<'_, G> {
         repo: &str,
         number: u64,
         since: DateTime<Utc>,
-        page: NonZeroU32,
-        after_id: u64,
+        position: Option<super::CommentPosition>,
         read: super::CommentRead,
     ) -> Result<super::IssueCommentBatch> {
         use super::{CommentPosition, CommentProgress, CommentRead};
 
+        let (page, after_id, min_count) = match position {
+            Some(CommentPosition::Offset {
+                page,
+                after_id,
+                min_count,
+            }) => (page, after_id, min_count),
+            _ => (NonZeroU32::MIN, 0, 0),
+        };
         let verify = matches!(read, CommentRead::VerifyResend);
         let limit = if verify {
             // Sizes 100, 99, 98, ... make offset pages overlap. The previous
@@ -1111,7 +1123,7 @@ impl<G: Gh> GithubForge<'_, G> {
             "repos/{}/issues/{number}/comments?per_page={limit}&since={since}&page={page}",
             self.full(repo),
         );
-        let (body, has_next) = if verify {
+        let (body, pagination) = if verify {
             // Obtain pagination metadata in the same bounded read as the comments.
             let raw = self
                 .gh
@@ -1127,41 +1139,54 @@ impl<G: Gh> GithubForge<'_, G> {
                 .and_then(|head| head.lines().next())
                 .and_then(|line| line.split_whitespace().nth(1));
             let reply = Reply::from_included(&raw);
-            let has_next = if status == Some("200") {
-                comment_page_has_next(&reply, self.api_base(), page)
+            let pagination = if status == Some("200") {
+                comment_pagination(&reply, self.api_base(), page)
             } else {
                 None
             };
-            (reply.body, has_next)
+            (reply.body, pagination)
         } else {
             (self.read_bounded(&path, 4 << 20).await?, None)
         };
         super::issue_comment_batch(&body, |ids| {
-            let has_next = if verify {
-                has_next
-            } else {
-                Some(ids.len() == limit)
-            };
             let continuous = if verify && page.get() > 1 {
                 ids.binary_search(&after_id).is_ok()
             } else {
                 ids.first().is_none_or(|id| *id > after_id)
             };
             if !continuous || !ids.windows(2).all(|ids| ids[0] < ids[1]) || ids.len() > limit {
-                CommentProgress::Incomplete
-            } else {
-                match (has_next, page.checked_add(1), ids.last()) {
-                    (Some(false), _, _) => CommentProgress::End,
-                    (Some(true), Some(page), Some(&last_id))
-                        if ids.len() == limit && last_id > after_id =>
-                    {
-                        CommentProgress::More(CommentPosition::Offset {
-                            page,
-                            after_id: last_id,
-                        })
-                    }
-                    _ => CommentProgress::Incomplete,
+                return CommentProgress::Incomplete;
+            }
+            let mut min_count = min_count;
+            if verify {
+                let Some((has_next, last)) = pagination else {
+                    return CommentProgress::Incomplete;
+                };
+                if has_next {
+                    // Link page numbers describe offsets at this read's page size.
+                    let promised = last.map_or(u64::from(page.get()), |last| u64::from(last - 1));
+                    min_count = min_count.max(promised * limit as u64 + 1);
+                } else if ids.len() < limit || last.is_some() {
+                    let covered = u64::from(page.get() - 1) * limit as u64 + ids.len() as u64;
+                    return if covered >= min_count {
+                        CommentProgress::End
+                    } else {
+                        CommentProgress::Incomplete
+                    };
                 }
+                // A full page without an explicit last link needs one more overlapping read.
+            } else if ids.len() < limit {
+                return CommentProgress::End;
+            }
+            match (page.checked_add(1), ids.last()) {
+                (Some(page), Some(&last_id)) if ids.len() == limit && last_id > after_id => {
+                    CommentProgress::More(CommentPosition::Offset {
+                        page,
+                        after_id: last_id,
+                        min_count,
+                    })
+                }
+                _ => CommentProgress::Incomplete,
             }
         })
     }

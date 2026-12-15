@@ -1496,9 +1496,17 @@ async fn an_unreadable_comment_answer_is_posted_and_a_lost_one_is_read_back_on_r
 }
 
 #[tokio::test]
-async fn gate_speed_http_429_is_a_definite_refusal_and_can_be_retried() {
+async fn gate_speed_http_401_and_429_are_definite_refusals() {
     let fx = Fx::new();
     let forge = fx.forge(None);
+    fx.fake.set(|f| f.comment_status = 401);
+    assert!(matches!(
+        forge
+            .post_comment_unless_declined("alpha", 7, "gate speed")
+            .await
+            .unwrap(),
+        CommentOutcome::Declined
+    ));
     fx.fake.set(|f| f.comment_status = 429);
     let result = forge
         .post_comment_unless_declined("alpha", 7, "gate speed")

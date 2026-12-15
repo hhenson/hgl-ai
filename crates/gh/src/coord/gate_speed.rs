@@ -65,15 +65,16 @@ async fn drive(
     now: DateTime<Utc>,
     lock: &LandLock,
 ) -> Result<()> {
-    let upgraded = bus
+    let console = bus
         .state_get(GATE_SPEED_CONSOLE)
         .await?
-        .is_some_and(|entry| {
-            (0..=180).contains(&now.timestamp().saturating_sub(entry.created))
-                && entry.value == "ready"
-        });
-    if !upgraded {
-        return Err(invalid("gate speed awaits the upgraded console owner feed"));
+        .filter(|entry| (0..=180).contains(&now.timestamp().saturating_sub(entry.created)));
+    match console.as_ref().map(|entry| entry.value.as_str()) {
+        Some("ready") => {}
+        Some(hgl_ai_proto::GATE_SPEED_NO_CHANNEL) => {
+            tracing::warn!("gate-speed pages await console notification configuration");
+        }
+        _ => return Err(invalid("gate speed awaits the upgraded console owner feed")),
     }
     // Neither a forge hold nor a lost POST blocks evaluation or the page.
     let evaluated = evaluate(bus, settings, end, now, lock).await;
@@ -927,6 +928,7 @@ mod tests {
         post.scan.as_mut().unwrap().position = Some(CommentPosition::Offset {
             page: std::num::NonZeroU32::new(2).unwrap(),
             after_id: 20,
+            min_count: 0,
         });
         save_post(&bus, &lock, &key, entry.revision, &post)
             .await
@@ -1171,20 +1173,30 @@ mod tests {
         let revision = save_post(&bus, &lock, &key, 0, &post).await.unwrap();
         lock.release().await;
 
-        let mut comments: Vec<_> = (1..=198)
+        let mut comments: Vec<_> = (1..=200)
             .map(|id| test_comment(id, end, "unrelated"))
             .collect();
-        comments.push(test_comment(199, end, &post.body));
+        comments.push(test_comment(201, end, &post.body));
         let first = serde_json::to_string(&comments[..100]).unwrap();
         let second = serde_json::to_string(&comments[99..198]).unwrap();
         let last = serde_json::to_string(&comments[196..]).unwrap();
+        let short_last = serde_json::to_string(&comments[196..200]).unwrap();
         let api = crate::exec::GITHUB_API_BASE;
         let url = format!("{api}/repos/example/{REPO}/issues/{ISSUE}/comments");
         let gh = FakeGh::default()
+            .once(
+                "per_page=100",
+                &format!("HTTP/2 200\nLink: <{url}?page=2>; rel=\"next\", <{url}?page=3>; rel=\"last\"\n\n{first}"),
+            )
+            .once("per_page=100", &format!("HTTP/2 200\n\n{first}"))
             .on(
                 "per_page=100",
                 &format!("HTTP/2 200\nLink: <{url}?per_page=100&page=2>; rel=\"next\"\n\n{first}"),
             )
+            .once("per_page=99", &format!(
+                "HTTP/2 200\nLink: <{url}?page=1>; rel=\"prev\"\n\n{second}"
+            ))
+            .once("per_page=99", &format!("HTTP/2 200\n\n{second}"))
             .once("per_page=99", &format!("HTTP/2 200\n\n{second}"))
             .once(
                 "per_page=99",
@@ -1196,13 +1208,16 @@ mod tests {
                 "per_page=99",
                 &format!("HTTP/2 200\nLink: <{url}?per_page=99&page=3>; rel=\"next\"\n\n{second}"),
             )
+            .once("per_page=98", &format!(
+                "HTTP/2 200\nLink: <{url}?page=2>; rel=\"prev\"\n\n{short_last}"
+            ))
             .on(
                 "per_page=98",
                 &format!("HTTP/2 200\nLink: <{url}?per_page=98&page=2>; rel=\"prev\"\n\n{last}"),
             );
         let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
 
-        for calls in [2, 4] {
+        for calls in [3, 5, 7, 9] {
             let error = retry_report(&bus, &forge, "operator", end, end)
                 .await
                 .unwrap_err();
@@ -1225,8 +1240,8 @@ mod tests {
         );
         assert!(gh.sent_bodies("POST").is_empty());
         let calls = gh.calls();
-        assert_eq!(calls.len(), 7);
-        assert!(calls[6].contains("per_page=98") && calls[6].contains("&page=3"));
+        assert_eq!(calls.len(), 12);
+        assert!(calls[11].contains("per_page=98") && calls[11].contains("&page=3"));
     }
 
     #[cfg(feature = "integration-tests")]

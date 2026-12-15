@@ -1871,11 +1871,7 @@ impl<G: Gh> Adapter<'_, G> {
     ) -> Result<IssueCommentBatch> {
         match self {
             Self::Github(f) => {
-                let (page, after_id) = match position {
-                    Some(CommentPosition::Offset { page, after_id }) => (page, after_id),
-                    _ => (std::num::NonZeroU32::MIN, 0),
-                };
-                f.comment_page_since(repo, number, since, page, after_id, read)
+                f.comment_page_since(repo, number, since, position, read)
                     .await
             }
             Self::Forgejo(f) => {
@@ -1903,6 +1899,8 @@ pub enum CommentPosition {
     Offset {
         page: std::num::NonZeroU32,
         after_id: u64,
+        #[serde(default)]
+        min_count: u64,
     },
 }
 
