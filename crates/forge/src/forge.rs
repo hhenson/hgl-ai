@@ -559,6 +559,15 @@ pub struct PullReview {
     pub body: String,
 }
 
+/// Record an exceptional post-push result before the provider drops the staged ref.
+pub trait HeadMoveJournal: Sync {
+    fn record<'a>(
+        &'a self,
+        target: &'a LandingTarget,
+        reason: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+}
+
 /// Domain checks invoked by [`Forge::merge_at_head`] before submitting the merge write.
 ///
 /// Providers run any provider-specific preparation (such as GitHub's landing gate approval)
@@ -1814,6 +1823,14 @@ pub fn for_repo<'a, G: Gh>(
 }
 
 impl<'a, G> Adapter<'a, G> {
+    /// Cover both the initial push and completion of an earlier staged landing.
+    pub fn with_head_move_journal(mut self, journal: &'a dyn HeadMoveJournal) -> Self {
+        if let Self::Forgejo(f) = &mut self {
+            f.head_move_journal = Some(journal);
+        }
+        self
+    }
+
     /// Give the provider the hub for its own records (FORGE-5's finding records). A
     /// provider that keeps none ignores it; no caller reads them.
     pub fn with_hub(self, hub: Option<&'a Bus>) -> Self {

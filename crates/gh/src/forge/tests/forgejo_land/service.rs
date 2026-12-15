@@ -1124,6 +1124,79 @@ async fn delayed_acknowledgement_after_queue_confirmation_finishes_once() {
 }
 
 #[tokio::test]
+async fn partial_resume_head_move_survives_a_lost_ask_checkpoint() {
+    // With an open ask the service resumes directly. After withdrawal the
+    // delegated lander may still finish the push that already moved main.
+    for withdrawn in [false, true] {
+        resume_before_checkpoint(withdrawn).await;
+    }
+}
+
+async fn resume_before_checkpoint(withdrawn: bool) {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let (stream, seq) = r.b.notes_tail().await.unwrap();
+    let key = format!("{}{stream}.{seq}", hgl_ai_proto::LANDER_ASK_PREFIX);
+    r.fx.fake.on(
+        Method::Post,
+        "pulls/7/merge",
+        1,
+        Hook::Fail(Reply::new(500, "{}")),
+    );
+    r.round().await;
+    let main = r.fx.repos.main();
+    let partial = r.b.state_get(&key).await.unwrap().unwrap();
+    assert_eq!(r.records().await[0]["state"], "partial");
+    assert_eq!(r.fx.repos.staged(7).as_ref(), Some(&main));
+    if withdrawn {
+        r.withdraw().await;
+    }
+    let repos = r.fx.repos.clone();
+    r.fx.fake.on(
+        Method::Post,
+        "pulls/7/merge",
+        2,
+        Hook::Before(Box::new(move || {
+            repos.push_to_pull(7);
+        })),
+    );
+    // Delegation checkpoints the active record once before entering land.
+    let pause = r.lander.pause_write_fixture(&key, usize::from(withdrawn));
+    let mut pass = Box::pin(r.round());
+    tokio::select! {
+        _ = &mut pass => panic!("no ask checkpoint"),
+        _ = pause.wait() => {}
+    }
+    assert!(r.fx.fake.merged(7).is_some());
+    assert_eq!(r.fx.repos.staged(7), None);
+    let p = crate::progress::read(&r.b, "alpha", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.head_moved.unwrap().ask, key);
+    // Lose the CAS to an unchanged partial record, then restart after withdrawal.
+    r.b.state_put(&key, &partial.value).await.unwrap();
+    pause.wait().await;
+    pass.await;
+    assert!(r.notices().await.is_empty());
+    if !withdrawn {
+        r.withdraw().await;
+    }
+    r.round().await;
+    r.round().await;
+    assert_eq!(r.records().await[0]["state"], "head_moved");
+    let notices = r.notices().await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("reopen"));
+    assert!(notices[0].contains(crate::short(&r.fx.repos.head(7))));
+    assert_eq!(r.fx.repos.landings(), 1);
+    assert_eq!(r.fx.repos.main(), main);
+    assert_eq!(r.fx.repos.mirror_main(), main);
+    assert_eq!(r.fx.repos.staged(7), None);
+}
+
+#[tokio::test]
 async fn post_push_head_move_survives_restart_and_reports_reopening_once() {
     use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
     for (shown, before_save) in [(false, false), (true, false), (true, true)] {
@@ -1171,6 +1244,9 @@ async fn post_push_head_move_survives_restart_and_reports_reopening_once() {
         );
         assert_eq!(r.fx.repos.mirror_main(), main);
         assert_eq!(r.fx.fake.merged(7).is_some(), shown);
+        // A failed journal write keeps the staged ref even though both
+        // hosts advanced. The ask checkpoint can still deliver the notice.
+        assert_eq!(r.fx.repos.staged(7).is_some(), !shown);
         assert_eq!(r.records().await[0]["owed"], !before_save);
         if shown {
             r.withdraw().await;

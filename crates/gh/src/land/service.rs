@@ -23,10 +23,6 @@ pub struct CheckedAsk {
 }
 
 impl CheckedAsk {
-    pub(crate) fn key(self) -> String {
-        record::key(&self.stream.to_string(), self.seq)
-    }
-
     pub(crate) fn git_clean(self, head: &str, main: &str) -> bool {
         self.head == head.as_bytes() && self.main == main.as_bytes()
     }
@@ -408,7 +404,14 @@ impl Attempt<'_> {
                 .finish(s, bus, now(), state, "no outstanding landing")
                 .await;
         }
-        let adapter = landing_forge(self.gh, s, &r.repo, Some(bus))?;
+        let key = r.key();
+        let journal = Journal {
+            bus,
+            lock,
+            ask: &key,
+        };
+        let adapter =
+            landing_forge(self.gh, s, &r.repo, Some(bus))?.with_head_move_journal(&journal);
         let guard = Guard::new(Some(bus), Some(lock));
         let forge = forge::Guarded::new(&adapter, guard);
         // A dispatched Git push may already be in main even though Forgejo
@@ -502,6 +505,7 @@ impl Attempt<'_> {
             bus,
             repo: &r.repo,
             pr: r.pr,
+            key: &key,
             checked_ask,
         };
         let opts = LandOpts {
@@ -573,15 +577,58 @@ fn deferral(report: &check::Report) -> Option<(State, String)> {
     Some((State::Waiting, waiting))
 }
 
+/// Bound to the exact service ask under the same lease as the provider write.
+pub(super) struct Journal<'a> {
+    pub(super) bus: &'a Bus,
+    pub(super) lock: &'a LandLock,
+    pub(super) ask: &'a str,
+}
+
+impl forge::HeadMoveJournal for Journal<'_> {
+    fn record<'a>(
+        &'a self,
+        target: &'a forge::LandingTarget,
+        reason: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut p = progress::read(self.bus, &target.repo, target.number)
+                .await?
+                .filter(|p| {
+                    p.head == target.head && p.by == Lander::Controller && p.merge().is_none()
+                })
+                .ok_or_else(|| crate::invalid("missing matching landing intent"))?;
+            p.pre_dispatch = false;
+            p.head_moved = Some(progress::HeadMoved {
+                ask: self.ask.into(),
+                reason: reason.into(),
+            });
+            p.updated_at = hgl_ai_proto::utc_now_stamp();
+            intent::change(
+                self.bus,
+                self.lock,
+                &target.repo,
+                target.number,
+                &intent::Change::Write(Box::new(p)),
+            )
+            .await
+        })
+    }
+}
+
 struct Current<'a> {
     s: &'a Settings,
     bus: &'a Bus,
     repo: &'a str,
     pr: u64,
+    key: &'a str,
     checked_ask: Option<CheckedAsk>,
 }
 
 impl FrontCheck for Current<'_> {
+    fn ask_key(&self) -> Option<&str> {
+        Some(self.key)
+    }
+
     fn current<'a>(
         &'a self,
         lock: &'a LandLock,

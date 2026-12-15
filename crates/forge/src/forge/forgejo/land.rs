@@ -82,20 +82,18 @@ fn unfinished(e: Error) -> Error {
 enum Finished {
     /// The pull request shows the landing.
     Marked,
-    /// The pull request was pushed to `now` in the window between the last check and the
-    /// move: the reviewed head is in `main` on both hosts, and the pull request is not (or is
-    /// wrongly, when `shown`) marked merged. Not retried: the new head needs its own review.
-    HeadMoved { now: String, shown: bool },
+    /// Both hosts have the reviewed head. The new head needs its own review.
+    HeadMoved(String),
 }
 
 /// The answer for [`Finished::HeadMoved`]: what landed and what is left, never "again".
-fn head_moved(target: &LandingTarget, merge: &str, now: &str, shown: bool) -> Error {
+fn head_moved(target: &LandingTarget, merge: &str, now: &str, shown: bool) -> Finished {
     let left = if shown {
         "The forge marked the PR merged without the new head. Please reopen it."
     } else {
         "The PR is left open."
     };
-    Error::LandingHeadMoved(format!(
+    Finished::HeadMoved(format!(
         "main moved to {} on both hosts with the reviewed head {}. The PR was pushed to {} before acknowledgement. {left} The new head needs its own review and landing.",
         crate::short(merge),
         crate::short(&target.head),
@@ -488,7 +486,7 @@ impl ForgejoForge<'_> {
             .map_err(unfinished)?
         {
             Finished::Marked => Ok(Merge::Merged { uuid: None }),
-            Finished::HeadMoved { now, shown } => Err(head_moved(target, &merge, &now, shown)),
+            Finished::HeadMoved(reason) => Err(Error::LandingHeadMoved(reason)),
         }
     }
 
@@ -549,10 +547,24 @@ impl ForgejoForge<'_> {
         guard.check("marking the pull request merged").await?;
         let finished = match self.head_now(&target.repo, target.number).await? {
             now if !now.eq_ignore_ascii_case(&target.head) => {
-                Finished::HeadMoved { now, shown: false }
+                head_moved(target, merge, &now, false)
             }
             _ => self.mark_merged(target, merge, &r.lander).await?,
         };
+        // A restart can see a closed PR even though the new head never landed.
+        // Keep the staged evidence if journaling fails and still let the caller
+        // checkpoint the notice directly.
+        if let Finished::HeadMoved(reason) = &finished
+            && let Some(journal) = self.head_move_journal
+            && journal.record(target, reason).await.is_err()
+        {
+            tracing::warn!(
+                repo = target.repo,
+                number = target.number,
+                "could not journal the post-push head change"
+            );
+            return Ok(finished);
+        }
         // 5. Both `main`s hold the merge: its staged ref is done with. A ref left behind is
         // harmless (it is in `main`), and is not an error of the landing.
         if let Err(e) =
@@ -592,7 +604,7 @@ impl ForgejoForge<'_> {
             .ok_or_else(|| resp("pull request", "no head"))?;
         // A push between the check and the mark.
         if !now.eq_ignore_ascii_case(&target.head) {
-            return Ok(Finished::HeadMoved { now, shown: merged });
+            return Ok(head_moved(target, merge, &now, merged));
         }
         if merged {
             return Ok(Finished::Marked);
@@ -656,7 +668,7 @@ impl ForgejoForge<'_> {
             .map_err(unfinished)?
         {
             Finished::Marked => Ok(true),
-            Finished::HeadMoved { now, shown } => Err(head_moved(target, &staged, &now, shown)),
+            Finished::HeadMoved(reason) => Err(Error::LandingHeadMoved(reason)),
         }
     }
 
