@@ -1278,9 +1278,7 @@ async fn resolve(
             }),
         None => None,
     };
-    let retiring = dispatch
-        .as_ref()
-        .is_some_and(|d| d.retiring && !(d.recover_send && builds.is_some_and(|b| b.at_ready)));
+    let retiring = dispatch.as_ref().is_some_and(|d| d.retiring);
     let builds = builds.filter(|_| {
         !matches!(requests, Requests::Manual(..))
             || retiring
@@ -1522,7 +1520,6 @@ async fn resolve(
                 }
                 d.sent = true;
                 d.recover_send = false;
-                d.retiring = false;
                 save_dispatch(bus, pair, &d, revision, lock).await?;
                 return Ok(VerdictState::Building(d.asked.report()));
             }

@@ -964,11 +964,14 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     ends `stopped` with reason `superseded by a Ready at <12-digit head>`.
     A stopped gate writes `not-run` with its reason. A gate that still needs
     the verdict asks again. A change to main alone leaves the job in place.
-    A closure still cancels only queued Ready jobs here. After confirming the
-    PR head and open state, the coordinator marks the attempt `retiring` by
-    compare-and-set. A landing either takes ownership first or asks for its
-    own job. A retry carries earlier unsettled coordinator attempts and their
-    PRs in the same dispatch write. The next look can finish their stops even
+    A closure still cancels only queued Ready jobs here. A queued Ready stop
+    applies only to the observed run revision. A builder claim wins against
+    that stop and the next look checks the running job afresh. For a running
+    Ready or an ahead job, the coordinator confirms the PR head and open state
+    and marks the attempt `retiring` by compare-and-set. A landing either takes
+    ownership first or asks for its own job. A retry carries earlier unsettled
+    coordinator attempts and their PRs in the same dispatch write. The next
+    look can finish their stops even
     after a crash. For an interrupted, unsent Ready at a restored head,
     `recover_send` tells the next Ready to send the original note if missing.
     A builder starts the jobs it holds that are not `at_ready`
@@ -986,7 +989,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     observed on the PR, worktree snapshots and named-step runs are left alone.
     The receipt keeps the task number. `build run --measurement` on a pushed
     build requests a separate execution that survives pushes. These jobs
-    use version 6 so older builders and reoffer processes reject them.
+    use version 6. Placement, retries and reoffers require a builder heartbeat
+    advertising `measurement_jobs`. Without one the client refuses the request
+    before publishing.
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` and
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list

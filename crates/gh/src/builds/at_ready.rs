@@ -519,7 +519,12 @@ fn coordinator_run(d: &Dispatch, attempt: &Attempt, run: &hgl_ai_proto::build::S
 /// landing adoption compete on the same revision, after a fresh forge read.
 /// A crash after retirement leaves the attempt visible for the next look.
 async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
-    type Outstanding = (String, String, Attempt, BuildStatus);
+    type Outstanding = (
+        String,
+        String,
+        Attempt,
+        Option<(hgl_ai_proto::build::Summary, u64)>,
+    );
     let mut owed: BTreeMap<String, Vec<Outstanding>> = BTreeMap::new();
     for dispatch_key in at.bus.state_keys("gate.build.").await? {
         let Some(e) = at.bus.state_get(&dispatch_key).await? else {
@@ -532,7 +537,7 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
             continue;
         };
         for attempt in d.previous.iter().cloned().chain(d.owned()) {
-            if let Ok(Some(run)) = store::run_get(at.bus, &attempt.id).await
+            if let Ok(Some((run, revision))) = store::run_revision(at.bus, &attempt.id).await
                 && matches!(run.status, BuildStatus::Queued | BuildStatus::Running)
                 && !store::cancelling(&run)
                 && coordinator_run(&d, &attempt, &run)
@@ -541,7 +546,7 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                     dispatch_key.clone(),
                     d.asked.head.clone(),
                     attempt,
-                    run.status,
+                    (run.status == BuildStatus::Queued).then_some((run, revision)),
                 ));
             }
         }
@@ -555,11 +560,11 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 continue;
             }
         };
-        for (dispatch_key, head, attempt, status) in builds {
+        for (dispatch_key, head, attempt, queued) in builds {
             let id = &attempt.id;
             let moved =
                 pull.open && hgl_ai_proto::check_head(&pull.head).is_ok() && pull.head != head;
-            if !moved && (pull.open || attempt.ahead || status != BuildStatus::Queued) {
+            if !moved && (pull.open || attempt.ahead || queued.is_none()) {
                 continue;
             }
             // A replacement may have archived this attempt or a landing
@@ -584,20 +589,40 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 if current.open != pull.open || current.head != pull.head {
                     return Ok(());
                 }
+                // A sent Ready can be adopted only after a builder claim.
+                // Fence unsent adoption, then compete with the claim on
+                // exactly the queued revision. Never carry a stop across a
+                // successful claim into a recovered or landing-owned run.
+                if !attempt.ahead
+                    && let Some((run, revision)) = queued
+                {
+                    if active && !d.sent {
+                        let fenced = Dispatch {
+                            sent: true,
+                            recover_send: true,
+                            ..d.clone()
+                        };
+                        save_dispatch(at.bus, &dispatch_key, &fenced, e.revision, None).await?;
+                    }
+                    return store::cancel_queued_revision(at.bus, run, revision)
+                        .await
+                        .map(drop)
+                        .map_err(super::store_err);
+                }
+                // A running Ready or any ahead job can be adopted without
+                // a run write. Retirement of this ID is irreversible.
                 if active && !d.retiring {
                     let retiring = Dispatch {
                         retiring: true,
-                        recover_send: d.recover_send || !d.sent && d.at_ready,
+                        recover_send: false,
                         sent: true,
                         ..d.clone()
                     };
                     save_dispatch(at.bus, &dispatch_key, &retiring, e.revision, None).await?;
                 }
-                let reason =
-                    moved.then(|| format!("superseded by a Ready at {}", &pull.head[..12]));
-                store::cancel(at.bus, id, reason.as_deref(), |run| {
+                let reason = format!("superseded by a Ready at {}", &pull.head[..12]);
+                store::cancel(at.bus, id, Some(&reason), |run| {
                     coordinator_run(&d, &attempt, run)
-                        && (moved || run.status == BuildStatus::Queued)
                 })
                 .await
                 .map(drop)
