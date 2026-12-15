@@ -2398,6 +2398,21 @@ fn only_the_linux_two_uid_check_needs_podman_for_hub_users() {
     let podman = Need::Tool("podman".into());
     assert_eq!(isolation.platforms.as_deref(), Some(&[Platform::Linux][..]));
     assert!(isolation.needs().contains(&podman));
+    for tool in [
+        "jq", "flock", "unshare", "setpriv", "prlimit", "mount", "setsid",
+    ] {
+        assert!(isolation.needs().contains(&Need::Tool(tool.into())));
+    }
+    for changed in [
+        "packaging/hub-deploy/common.sh",
+        "packaging/hub-deploy/hgl-ai-deploy",
+        "packaging/hgl-approve-and-merge",
+    ] {
+        assert!(
+            selected(&r, Platform::Linux, &[changed])
+                .contains(&"credential-isolation-integration".to_string())
+        );
+    }
     assert!(
         isolation
             .run_for(Platform::Linux)

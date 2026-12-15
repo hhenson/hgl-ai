@@ -39,8 +39,16 @@ absolute() {
 
 read_profile() {
     protected "$profile" f
-    deploy_user= home= stage= operator= server= services= files=
+    deploy_user= home= stage= operator= server= services= files= trains=
     while read -r key value arg extra || [ -n "$key" ]; do
+        if [ "$key" = train ]; then
+            account "$value"
+            account "$arg"
+            case $extra in ''|[.-]*|*[!a-z0-9_.-]*) die 'invalid train repository' ;; esac
+            [ "${#extra}" -le 100 ] || die 'long train repository'
+            trains="$trains $value:$arg:$extra"
+            continue
+        fi
         [ -z "$extra" ] || die 'extra field'
         case $key in
             server|service)
@@ -84,6 +92,13 @@ identities() {
         [ "$uid" != 0 ] && [ "$uid" != "$deploy_uid" ] && [ "$uid" != "$operator_uid" ] ||
             die 'roles overlap'
     done
+    for train in $trains; do
+        case " $services" in *" ${train%%:*}:"*) ;; *) die 'unknown train caller' ;; esac
+        rest=${train#*:}
+        uid=$(/usr/bin/id -u "${rest%%:*}")
+        [ "$uid" != 0 ] && [ "$uid" != "$deploy_uid" ] && [ "$uid" != "$operator_uid" ] ||
+            die 'unsafe lander'
+    done
 }
 
 private_dir() {
@@ -99,21 +114,49 @@ lock_state() {
     /usr/bin/flock -n 9 || die 'busy'
 }
 
-# GNU timeout sends KILL to the whole process group. Close the transaction
-# lock, use the registered identity and bound diagnostic files to 8 MiB.
-as_service() (
+as_service() { run_probe normal "$@"; }
+
+# The lifetime of the PID namespace is the timeout process's lifetime.
+# Its exit also tears down descendants that created their own sessions.
+run_probe() (
+    mode=$1
+    shift
     who=${1%%:*}
     shift
     record=$(/usr/bin/getent passwd "$who")
     uid=$(/usr/bin/id -u "$who")
     [ "$uid" != 0 ] && [ "$uid" != "$deploy_uid" ] || die 'unsafe service'
     service_home=$(printf '%s\n' "$record" | /usr/bin/cut -d: -f6)
-    exec /usr/bin/timeout --signal=KILL 120 /usr/bin/prlimit --fsize=8388608:8388608 -- \
-        /usr/bin/setpriv --reuid="$uid" --regid="$(/usr/bin/id -g "$who")" --init-groups --no-new-privs \
+    nnp=--no-new-privs
+    if [ "$mode" = train ]; then
+        # Only this fixed, installed read-only crossing may use setuid sudo.
+        nnp=
+        set -- /usr/bin/sudo -n -u "$1" -- "$prefix/usr/local/libexec/hgl-approve-and-merge" --check-train "$2"
+    fi
+    set -- /usr/bin/prlimit --fsize=8388608:8388608 -- \
+        /usr/bin/setpriv --reuid="$uid" --regid="$(/usr/bin/id -g "$who")" --init-groups $nnp \
         /usr/bin/env -i HOME="$service_home" USER="$who" LOGNAME="$who" \
         PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$uid" \
-        "$@" 9<&- </dev/null 2>/dev/null
+        "$@"
+    if [ "$mode" = wrapper ]; then
+        # Exercise the actual script without importing a recipe or landing.
+        # Only its private mount namespace sees echo in place of hgl-ai.
+        set -- /usr/bin/unshare --mount --propagation private /bin/sh -ec '
+            /usr/bin/mount -n --bind /usr/bin/echo "$1"
+            shift
+            exec "$@"
+        ' sh "$binary" "$@"
+    fi
+    exec /usr/bin/unshare --pid --fork --kill-child \
+        /usr/bin/timeout --signal=KILL 120 "$@" 9<&- </dev/null 2>/dev/null
 )
+
+check_trains() {
+    for train in $trains; do
+        rest=${train#*:}
+        run_probe train "${train%%:*}" "${rest%%:*}" "${rest#*:}" >/dev/null || return 1
+    done
+}
 
 version() {
     /usr/bin/rm -f "$state/version"
@@ -142,9 +185,23 @@ match_set() {
     [ "$actual" = "$expected" ] || die 'digest mismatch or incomplete deployment'
 }
 
+# GNU sync with file operands issues fsync on each file or directory.
+sync_set() {
+    for dest in $files; do /usr/bin/sync "$1/${dest##*/}"; done
+    /usr/bin/sync "$1/digests" "$1"
+}
+
+publish_phase() {
+    printf '%s\n' "$2" > "$1/phase.tmp"
+    /usr/bin/sync "$1/phase.tmp"
+    /usr/bin/mv -Tf "$1/phase.tmp" "$1/phase"
+    /usr/bin/sync "$1"
+}
+
 current() {
     live=$state/$(/usr/bin/readlink "$state/live")
     last=$(/usr/bin/tail -n 1 "$live/journal")
+    phase=$(/usr/bin/cat "$live/phase")
     read -r action installed over previous <<EOF
 $last
 EOF

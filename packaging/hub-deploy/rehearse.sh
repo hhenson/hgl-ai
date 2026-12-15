@@ -10,12 +10,21 @@ mkdir -p etc/hgl-ai usr/local/bin usr/local/libexec var/lib/hgl-ai-deploy/privat
 chmod 0711 usr usr/local usr/local/bin var var/lib var/lib/hgl-ai-deploy
 chmod 0700 stage var/lib/hgl-ai-deploy/private
 trap 'chown -R 0 stage' EXIT
-sed 's|^root=/$|root=.|' "$src/common.sh" > ./common.sh
+sed 's|^root=/$|root=.|; s|/usr/bin/sudo |./sudo |' "$src/common.sh" > ./common.sh
 sed 's|^\. /usr/local/libexec/hgl-ai-deploy-common.sh$|. ./common.sh|' "$src/hgl-ai-deploy" > ./deploy
 sed '/^        \/usr\/bin\/mv -fT "\$tmp"/a\
         exit 42
 ' ./deploy > ./interrupt
-chmod 0755 ./deploy ./interrupt
+sed '/mv -Tf .*restored.*journal/i\
+    exit 43
+' ./deploy > ./before-journal
+sed '/mv -Tf .*restored.*journal/a\
+    exit 44
+' ./deploy > ./after-journal
+sed '/publish_phase .* grants-owed/a\
+    exit 45
+' ./deploy > ./before-grants
+chmod 0755 ./deploy ./interrupt ./before-journal ./after-journal ./before-grants
 sed -n '/^bootstrap() {/,/^}/p; /^sudoers() {/,/^}/p; /^service_unit() {/,/^}/p' "$src/install.sh" > ./setup
 . ./common.sh
 . ./setup
@@ -38,6 +47,7 @@ home /private-home
 stage /stage
 server $(id -nu 2) /server
 service $(id -nu 3) /client
+train $(id -nu 3) $(id -nu 5) demo
 file /usr/local/bin/hgl-ai
 file /usr/local/libexec/hgl-approve-and-merge
 EOF
@@ -49,22 +59,49 @@ grep -F "User=$deploy_user" unit
 [ "$(grep -c "^$deploy_user ALL=" policy)" = 4 ]
 chown 1 stage
 other=./usr/local/libexec/hgl-approve-and-merge
+cat > ./sudo <<'EOF'
+#!/bin/sh
+set -eu
+[ "$(id -u)" = 3 ]
+grep -Eq '^NoNewPrivs:[[:space:]]+0$' /proc/self/status
+[ "$*" = "-n -u $(id -nu 5) -- ./usr/local/libexec/hgl-approve-and-merge --check-train demo" ]
+[ ! -e refuse-train ]
+EOF
+chmod 0755 ./sudo
+
+# Wait for a different session to hold the lock, then let the main process
+# exit. Namespace teardown must release it before the probe returns.
+mkfifo -m 0666 ready hold
+touch guard
+chmod 0644 guard
+as_service "$server" /bin/sh -ec '
+    setsid /bin/sh -ec "exec 8<guard; flock 8; echo ready > ready; read done < hold" &
+    read signal < ready
+    test "$signal" = ready
+'
+flock -n guard true
+
 cat > "$binary" <<'EOF'
 #!/bin/sh
 set -eu
 [ -z "${POISON-}" ]
+grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
 case $(id -u) in 2) config=/server ;; 3) config=/client ;; *) exit 5 ;; esac
 case "$*" in
     --version) echo 'hgl-ai 1 (aaaaaaaaaaaa)' ;;
     "config check $config") exit 0 ;;
     "--config $config doctor --json")
-        echo '[{"level":"fail","name":"existing","detail":"private"}]'
+        printf '[{"level":"fail","name":"existing","detail":"private"}'
+        if [ "$config" = /client ]; then printf ',{"level":"fail","name":"landing train demo"}'; fi
+        echo ']'
         exit 1 ;;
-    '--config /server server user apply --dry-run') [ "$0" = ./usr/local/bin/hgl-ai ] ;;
+    '--config /server server user apply --dry-run') [ "$0" = ./usr/local/bin/hgl-ai ] && [ ! -e refuse-grants ] ;;
     *) exit 9 ;;
 esac
 EOF
-echo original > "$other"
+sed 's|^cd /$|cd .|; s|    /usr/local/bin/hgl-ai --config|    ./usr/local/bin/hgl-ai --config|' \
+    "$src/../hgl-approve-and-merge" > "$other"
+echo '# original' >> "$other"
 chmod 0755 "$binary" "$other"
 sha256sum "$binary" "$other" > original
 (lock_state; bootstrap)
@@ -72,7 +109,8 @@ export POISON=1
 ./deploy status | grep '^installed aaaaaaaaaaaa$'
 refuse ./deploy rollback
 sed s/aaaaaaaaaaaa/bbbbbbbbbbbb/ "$binary" > good
-echo updated > stage/hgl-approve-and-merge
+sed s/original/updated/ "$other" > wrapper
+cp wrapper stage/hgl-approve-and-merge
 chown 1 stage/hgl-approve-and-merge
 cp good stage/hgl-ai
 refuse ./deploy check
@@ -90,6 +128,27 @@ stage_good() {
 }
 stage_good
 unshare --setuid 1 sh -ec 'test -w stage/hgl-ai && test ! -w usr/local/bin/hgl-ai && test ! -r var/lib/hgl-ai-deploy/private'
+./deploy status > out
+grep '^artifact hgl-ai$' out
+grep '^artifact hgl-approve-and-merge$' out
+touch refuse-train
+refuse ./deploy check
+grep 'installed landing check failed' out
+rm refuse-train
+sed 's/landing train demo/landing train other/' good > stage/hgl-ai
+refuse ./deploy check
+grep 'uncovered landing train' out
+truncate -s 536870913 stage/hgl-ai
+refuse ./deploy check
+grep 'size limit for hgl-ai' out
+stage_good
+echo broken > stage/hgl-approve-and-merge
+refuse ./deploy check
+grep 'invalid script' out
+sed 's/import --review/import --broken/' wrapper > stage/hgl-approve-and-merge
+refuse ./deploy check
+grep 'wrong review dispatch' out
+cp wrapper stage/hgl-approve-and-merge
 ./deploy check
 sed s/existing/different/ good > stage/hgl-ai
 refuse ./deploy check
@@ -115,7 +174,7 @@ sha256sum -c original
 echo unchecked > stage/hgl-ai
 ./deploy install
 cmp good "$binary"
-grep '^updated$' "$other"
+cmp wrapper "$other"
 ./deploy status > out
 grep '^installed bbbbbbbbbbbb$' out
 grep '^previous aaaaaaaaaaaa$' out
@@ -129,10 +188,47 @@ stage_good
 refuse ./interrupt install
 [ "$result" = 42 ]
 cmp good "$binary"
-grep '^original$' "$other"
+grep '^# original$' "$other"
 refuse ./deploy status
 grep 'incomplete' out
 refuse ./deploy check
+refuse ./before-journal rollback
+[ "$result" = 43 ]
+sha256sum -c original
+refuse ./deploy status
+grep 'incomplete rollback' out
+refuse ./after-journal rollback
+[ "$result" = 44 ]
+refuse ./deploy status
+grep 'incomplete rollback' out
 ./deploy rollback
 sha256sum -c original
 ./deploy status | grep '^rollback aaaaaaaaaaaa over bbbbbbbbbbbb$'
+
+./deploy check
+refuse ./before-grants install
+[ "$result" = 45 ]
+refuse ./deploy status
+grep grants-owed out
+inode=$(stat -c %i "$binary")
+touch refuse-grants
+refuse ./deploy check
+refuse ./deploy status
+grep grants-failed out
+rm refuse-grants
+touch refuse-train
+refuse ./deploy check
+refuse ./deploy status
+grep landing-failed out
+rm refuse-train
+./deploy check | grep '^verified installed$'
+[ "$(stat -c %i "$binary")" = "$inode" ]
+refuse ./deploy install
+touch refuse-grants
+refuse ./deploy rollback
+refuse ./deploy status
+grep grants-failed out
+rm refuse-grants
+./deploy check | grep '^verified installed$'
+sha256sum -c original
+refuse ./deploy rollback

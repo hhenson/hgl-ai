@@ -48,7 +48,12 @@ bootstrap() {
     match_set "$state/a/new" "$state/a/new"
     stamp=$(version "$server" "$binary")
     printf 'bootstrap %s over none\n' "$stamp" > "$state/a/journal"
+    sync_set "$state/a/new"
+    /usr/bin/sync "$state/a/journal"
+    publish_phase "$state/a" complete
+    /usr/bin/sync "$state" "$base"
     /usr/bin/ln -s a "$state/live"
+    /usr/bin/sync "$state"
 }
 
 sudoers() {
@@ -135,6 +140,7 @@ verify)
     /usr/sbin/visudo -c
     /usr/bin/systemd-analyze verify "$unit"
     /usr/bin/sudo -l -U "$deploy_user"
+    check_trains || die 'installed landing check failed'
     for entry in $services; do
         for path in "$home" "$stage" "$state" "$helper" "$library" "$profile" "$unit" "$policy" $files; do
             as_service "$entry" /usr/bin/test ! -w "$path" || die "writable by ${entry%%:*}: $path"
