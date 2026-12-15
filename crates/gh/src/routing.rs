@@ -433,7 +433,8 @@ impl History {
                 if pull.pr.row.head == head
                     && settings.is_review_inbox(&n.recipient)
                     && let Some(model) = Model::parse(receipt.family, &receipt.model)
-                    && crate::gate::land_check::Seats::from_hosts(hosts).accepts_review(n, &receipt)
+                    && crate::gate::land_check::Seats::from_hosts(hosts)
+                        .accepts_review(&item, &receipt)
                 {
                     past.stages
                         .insert(seq, (model, n.sender.clone(), receipt.verdict));
@@ -843,7 +844,13 @@ impl Facts<'_> {
         Some(handoff)
     }
 
+    #[cfg(test)]
     async fn plan(&self, gh: &impl Gh, n: &Note) -> Result<Action> {
+        self.plan_item(gh, &StreamNote::new(0, n.clone())).await
+    }
+
+    async fn plan_item(&self, gh: &impl Gh, item: &StreamNote) -> Result<Action> {
+        let n = &item.note;
         let (Some(mut key), Some(head)) = (n.task(), n.head.as_deref()) else {
             return Ok(self.forward());
         };
@@ -1111,7 +1118,7 @@ impl Facts<'_> {
                         let Some(model) =
                             Model::parse(receipt.family, &receipt.model).filter(|_| {
                                 crate::gate::land_check::Seats::from_hosts(&self.hosts)
-                                    .accepts_review(n, &receipt)
+                                    .accepts_review(item, &receipt)
                             })
                         else {
                             return Ok(self.forward());
@@ -2202,7 +2209,7 @@ async fn run<G: Gh>(
                         Action::Review { .. } | Action::MergeReviewCarried { .. }
                     ) {
                         let facts = Facts::load(bus, settings, infos).await?;
-                        let action = Box::pin(facts.plan(gh, &item.note)).await?;
+                        let action = Box::pin(facts.plan_item(gh, item)).await?;
                         if let Some(pr) = screen_review(bus, &item.note, &action).await? {
                             c.waiting.insert(seq, pr);
                             c.finish(seq, None);
@@ -2316,7 +2323,7 @@ async fn run<G: Gh>(
                 report_direct_ready(bus, settings, &facts.hosts, lease, &item).await?;
             }
             // Keep both planning sites off the routing pass's stack.
-            Box::pin(facts.plan(gh, n)).await?
+            Box::pin(facts.plan_item(gh, &item)).await?
         };
         if c.delta_retry.remove(&item.seq) {
             if matches!(action, Action::Review { .. } | Action::RetryDelta) {
@@ -2498,7 +2505,7 @@ impl<'r, G: Gh> Route<'r, G> {
                     Some(loaded) => loaded,
                     None => facts.insert(Facts::load(self.bus, self.settings, self.infos).await?),
                 };
-                loaded.plan(self.gh, &item.note).await?
+                loaded.plan_item(self.gh, &item).await?
             };
             if matches!(kind, ParkedKind::MergeWait) {
                 match &action {
@@ -2690,7 +2697,7 @@ impl<'r, G: Gh> Route<'r, G> {
                 let (notes, _) = self.bus.read_page(&inbox, m.seq, 1).await?;
                 let still_first = match notes.first().filter(|item| item.seq == m.seq) {
                     Some(item) if item.note.head.as_deref() == Some(m.head.as_str()) => {
-                        match f.plan(self.gh, &item.note).await? {
+                        match f.plan_item(self.gh, item).await? {
                             Action::Review {
                                 pr,
                                 first: Some(first),
@@ -2754,7 +2761,7 @@ impl<'r, G: Gh> Route<'r, G> {
                             *facts = Some(Facts::load(self.bus, self.settings, self.infos).await?);
                         }
                         let f = facts.as_ref().expect("loaded");
-                        let planned = f.plan(self.gh, &item.note).await?;
+                        let planned = f.plan_item(self.gh, &item).await?;
                         let action = f.set_member(&item.note, &m, &plan, planned);
                         Box::pin(self.dispatch_planned(c, revision, facts, &item, action, false))
                             .await?;
@@ -5298,7 +5305,12 @@ mod tests {
         f.trees[0].families = vec![Family::Gpt];
         for seat in &mut f.hosts[0].seats {
             seat.family = Family::Gpt;
-            seat.model = "gpt-6.3-astra".into();
+            seat.model = if seat.seat.as_str() == "r1" {
+                "gpt-6.2-sol"
+            } else {
+                "gpt-6.3-astra"
+            }
+            .into();
         }
         let mut sol = ready(7, &head);
         sol.kind = Kind::Receipt;

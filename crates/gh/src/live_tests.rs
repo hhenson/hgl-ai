@@ -88,6 +88,23 @@ pub(super) async fn bus(h: &Hub) -> Bus {
     b
 }
 
+/// Ordinary test hubs have no configured sender keys. Advertise the live
+/// identities used by the receipt checks there.
+async fn review_host(bus: &Bus, seats: &[(&str, &str, &str, &str)]) {
+    let seats: Vec<_> = seats.iter().map(|(seat, role, family, model)| {
+        serde_json::json!({"seat":seat,"role":role,"family":family,"model":model,"runtime":"codex"})
+    }).collect();
+    bus.host_put(
+        &serde_json::from_value(serde_json::json!({
+            "host":"review","updated_at":hgl_ai_proto::utc_now_stamp(),"memcap_gb":64,
+            "work_root_free_gb":100,"seats":seats
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+}
+
 const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
 
 /// Add complete, empty label and linked-issue replies to older train scripts.

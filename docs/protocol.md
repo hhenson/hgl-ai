@@ -916,8 +916,11 @@ standing Ready while it is retained.
   (14 days): `receipt` notes whose body holds this JSON (alone, or inside text or
   a fenced block) for the pull request, whose `reviewer` is the seat that sent
   the note. The bridge stamps the sender's role, family and model in the
-  envelope's `receipt_identity` field. A Sol or Astra clean must match this
-  stamp. Older unstamped receipts need a matching live reviewer record.
+  envelope's `receipt_identity` field. The stamp must match the receipt.
+  Only a signature verified against the configured sender key, directly or
+  through a verified coordinator attestation, lets a stamp override the live
+  seat records. Otherwise a stamped clean or legacy Sol or Astra clean needs
+  a live reviewer with the same family and model.
   The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
 

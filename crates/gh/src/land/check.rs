@@ -222,35 +222,46 @@ impl Seats {
         Some(records.iter().all(|r| *r == (role, family)))
     }
 
-    /// The bridge stamps the actual reviewer identity. For pre-upgrade
-    /// receipts require a matching live advertisement for a GPT stage.
+    /// A stamp can supersede the live advertisement only when intake
+    /// authenticated the sender. Ordinary envelopes are claims, like the body.
     pub(crate) fn accepts_review(
+        &self,
+        item: &StreamNote,
+        r: &hgl_ai_proto::ReviewReceipt,
+    ) -> bool {
+        self.review_identity(&item.note, r, item.signed_sender())
+    }
+
+    fn review_identity(
         &self,
         note: &hgl_ai_proto::Note,
         r: &hgl_ai_proto::ReviewReceipt,
+        signed_sender: bool,
     ) -> bool {
         if r.kind != ReceiptKind::Review {
             return false;
         }
         let seat = r.reviewer.as_str();
         let live = self.matches(seat, Role::Reviewer, r.family);
-        match &note.receipt_identity {
-            Some((role, family, model)) => {
-                *role == Role::Reviewer && family == r.family.as_str() && model == &r.model
+        if let Some((role, family, model)) = &note.receipt_identity {
+            if *role != Role::Reviewer || family != r.family.as_str() || model != &r.model {
+                return false;
             }
-            None if r.verdict == Verdict::Findings
-                || policy::Model::parse(r.family, &r.model).is_none() =>
-            {
-                live != Some(false)
-            }
-            None => {
-                live == Some(true)
-                    && self
-                        .models
-                        .get(seat)
-                        .is_some_and(|ms| ms.iter().all(|m| m == &r.model))
+            if signed_sender {
+                return true;
             }
         }
+        if r.verdict == Verdict::Findings
+            || (note.receipt_identity.is_none()
+                && policy::Model::parse(r.family, &r.model).is_none())
+        {
+            return live != Some(false);
+        }
+        live == Some(true)
+            && self
+                .models
+                .get(seat)
+                .is_some_and(|ms| ms.iter().all(|m| m == &r.model))
     }
 
     /// The seat's family when every record of it is an architect of one family.
@@ -333,18 +344,17 @@ pub fn evidence(
     seats: &Seats,
 ) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
-    for StreamNote {
-        seq, note, msg_id, ..
-    } in notes
-    {
-        if let Some(r) = crate::gate::bound_receipt(owner, &note, note.recipient == *controller) {
+    for item in notes {
+        let seq = item.seq;
+        let note = &item.note;
+        if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
             match r.kind {
-                ReceiptKind::Review if seats.accepts_review(&note, &r) => {
+                ReceiptKind::Review if seats.accepts_review(&item, &r) => {
                     entry.reviews.push(Review {
                         waiver_reason: crate::gate::waiver::reason(&r).map(str::to_owned),
-                        seq: crate::state::review_sequence(seq, msg_id.as_deref()),
+                        seq: crate::state::review_sequence(seq, item.msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
                         model: r.model,
                         family: r.family,
@@ -389,7 +399,7 @@ pub fn evidence(
         let Some(family) = seats.architect(note.sender.as_str()) else {
             continue;
         };
-        let Some((kind, repo, pr, head)) = plain(&note) else {
+        let Some((kind, repo, pr, head)) = plain(note) else {
             continue;
         };
         let entry = out.entry((repo, pr)).or_default();

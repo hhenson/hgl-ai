@@ -2093,7 +2093,7 @@ pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenRece
 async fn read_receipts(
     bus: &Bus,
     s: &Settings,
-    eligible: impl Fn(&hgl_ai_proto::Note, &ReviewReceipt) -> bool + Send,
+    eligible: impl Fn(&hgl_ai_bus::StreamNote, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
     read_receipts_for_owner(bus, s, &s.owner, eligible).await
 }
@@ -2102,7 +2102,7 @@ async fn read_receipts_for_owner(
     bus: &Bus,
     s: &Settings,
     owner: &str,
-    eligible: impl Fn(&hgl_ai_proto::Note, &ReviewReceipt) -> bool + Send,
+    eligible: impl Fn(&hgl_ai_bus::StreamNote, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
     let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
     let mut sources = BTreeSet::new();
@@ -2118,7 +2118,7 @@ async fn read_receipts_for_owner(
         from = last + 1;
         for sn in got {
             let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
-            if let Some(r) = receipt.filter(|r| eligible(&sn.note, r)) {
+            if let Some(r) = receipt.filter(|r| eligible(&sn, r)) {
                 let seq = if r.kind == ReceiptKind::Review {
                     state::review_sequence(sn.seq, sn.msg_id.as_deref())
                 } else {

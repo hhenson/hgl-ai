@@ -582,6 +582,7 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
     use tokio::sync::oneshot;
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
+    review_host(&b, &[("r1", "reviewer", "gpt", "gpt-6.2-sol")]).await;
     let git = Repos::new();
     let head = git.head(7);
     let first = "d".repeat(40);

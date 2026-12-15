@@ -99,17 +99,18 @@ fn pass(case: &Case) -> VerdictState {
 
 fn facts(r: &Recorded, case: &Case) -> Facts {
     let controller = Seat::new(&r.controller).unwrap();
-    let notes = case.notes.iter().map(|n| {
-        let mut note = n.note.clone();
-        // The historical fixture predates bridge-stamped receipt identities.
-        if let Some((role_name, family)) = case.seats.get(note.sender.as_str())
-            && let Some(r) = crate::state::parse_receipt(&note.body)
-        {
-            note.receipt_identity = Some((role(role_name), family.clone(), r.model));
+    let mut live = seats(case);
+    for n in &case.notes {
+        // The historical fixture predates model advertisements.
+        if let Some(r) = crate::state::parse_receipt(&n.note.body) {
+            live.models.insert(n.note.sender.to_string(), vec![r.model]);
         }
-        StreamNote::new(n.seq, note)
-    });
-    let evidence = evidence(notes, &r.owner, &controller, &seats(case))
+    }
+    let notes = case
+        .notes
+        .iter()
+        .map(|n| StreamNote::new(n.seq, n.note.clone()));
+    let evidence = evidence(notes, &r.owner, &controller, &live)
         .remove(&(repo_key(&case.repo), case.pr))
         .unwrap_or_default();
     Facts {
@@ -1995,13 +1996,14 @@ fn an_absent_reviewer_needs_a_matching_send_time_identity() {
     r.family = Family::Gpt;
     r.model = "gpt-6.3-astra".into();
     let seats = Seats::default();
-    assert!(!seats.accepts_review(&note, &r));
+    assert!(!seats.review_identity(&note, &r, true));
     note.receipt_identity = Some((Role::Implementor, "gpt".into(), r.model.clone()));
-    assert!(!seats.accepts_review(&note, &r));
+    assert!(!seats.review_identity(&note, &r, true));
     note.receipt_identity = Some((Role::Reviewer, "gpt".into(), r.model.clone()));
-    assert!(seats.accepts_review(&note, &r));
+    assert!(!seats.accepts_review(&StreamNote::new(1, note.clone()), &r));
+    assert!(seats.review_identity(&note, &r, true));
     r.model = "gpt-6.2-sol".into();
-    assert!(!seats.accepts_review(&note, &r));
+    assert!(!seats.review_identity(&note, &r, true));
 }
 
 #[test]
@@ -2039,7 +2041,8 @@ fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
             "",
         );
         note.receipt_identity = Some((Role::Reviewer, "gpt".into(), model.into()));
-        assert!(seats.accepts_review(&note, &r));
+        assert!(!seats.accepts_review(&StreamNote::new(1, note.clone()), &r));
+        assert!(seats.review_identity(&note, &r, true));
         rounds.record(
             OTHER,
             3,
@@ -2051,6 +2054,6 @@ fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
         assert_eq!(rounds.at(OTHER).verdict(), Some(Verdict::Findings));
         assert_eq!(rounds.follows_sol(OTHER, 4, "r3"), sender == "r2");
         r.model = "wrong".into();
-        assert!(!seats.accepts_review(&note, &r));
+        assert!(!seats.review_identity(&note, &r, true));
     }
 }

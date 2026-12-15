@@ -513,6 +513,14 @@ async fn both_gates_refuse_an_unreadable_contributor_tree() {
 async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
+    review_host(
+        &b,
+        &[
+            ("r1", "reviewer", "gpt", "gpt-6.2-sol"),
+            ("r2", "reviewer", "gpt", "gpt-6.3-astra"),
+        ],
+    )
+    .await;
     let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
     let main = "c".repeat(40);
     fx.api.set(|r| {
@@ -685,6 +693,17 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
         .unwrap();
     assert_eq!(authors.families, [Family::Gpt]);
     assert!(authors.seats.contains("w4"));
+    // The same unsigned stamp cannot override a missing seat (r5),
+    // implementor (r6), different family (r7), or different model (r8).
+    let mut records = ["w1", "w2", "w3", "w4", "r4"]
+        .map(|seat| (seat, "reviewer", "gpt", "gpt-6.2-sol"))
+        .to_vec();
+    records.extend([
+        ("r6", "implementor", "gpt", "gpt-6.2-sol"),
+        ("r7", "reviewer", "claude", "claude-opus-5-5"),
+        ("r8", "reviewer", "gpt", "gpt-6.3-astra"),
+    ]);
+    review_host(&b, &records).await;
 
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
@@ -701,7 +720,7 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
             facts: &facts,
             closes: None,
         };
-        for sender in ["w1", "w2", "w3", "w4", "r4"] {
+        for sender in ["w1", "w2", "w3", "w4", "r5", "r6", "r7", "r8", "r4"] {
             let mut body = crate::testutil::json("receipt.json");
             body["head"] = head.clone().into();
             body["main"] = git.base.clone().into();

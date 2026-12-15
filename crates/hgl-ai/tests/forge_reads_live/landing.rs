@@ -488,6 +488,10 @@ off_host_dir = "{}"
     }
 
     async fn review(&self, family: &str, model: &str) {
+        self.bus.host_put(&serde_json::from_value(json!({
+            "host":"review","updated_at":hgl_ai_proto::utc_now_stamp(),"memcap_gb":64,"work_root_free_gb":100,
+            "seats":[{"seat":"r1","role":"reviewer","family":family,"runtime":"codex","model":model}]
+        })).unwrap()).await.unwrap();
         let body = json!({
             "repo":REPO, "pr":self.pr, "head":self.head, "main":self.base,
             "reviewer":"r1", "family":family, "model":model,
