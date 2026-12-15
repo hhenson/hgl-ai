@@ -174,8 +174,24 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
         Ok(())
     }
 
-    async fn before_dispatch(&self) -> Result<()> {
+    async fn before_dispatch(&self, staged: Option<&str>) -> Result<()> {
         if let (Some(bus), Some((lock, record))) = (self.guard.bus(), self.dispatch) {
+            let service = if let Some((_, ask)) = self.checked_ask {
+                let merge = staged.ok_or_else(|| crate::invalid("missing staged service merge"))?;
+                hgl_ai_proto::check_head(merge)?;
+                if record.sent || record.service_ask.is_some() {
+                    return Err(crate::invalid("unresolved landing dispatch"));
+                }
+                Some((
+                    ask.key(),
+                    crate::progress::Staged {
+                        base: self.main.into(),
+                        merge: merge.into(),
+                    },
+                ))
+            } else {
+                None
+            };
             if self.review.is_some() {
                 let approval = self
                     .approval
@@ -195,7 +211,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                 lock,
                 &self.target.repo,
                 self.target.number,
-                &crate::intent::dispatch(record, self.checked_ask.map(|(_, ask)| ask.key())),
+                &crate::intent::dispatch(record, service),
             )
             .await?;
         }
@@ -264,6 +280,11 @@ pub(crate) async fn approved_request_with<F: Forge>(
     let guard = Guard::new(bus, lock.map(|l| l as _));
     let dispatch = match (bus, lock, record) {
         (Some(_), Some(lock), Some(record)) => Some((lock, record)),
+        _ if checked_ask.is_some() => {
+            return Err(crate::invalid(
+                "service dispatch requires a locked landing intent",
+            ));
+        }
         (Some(_), None, Some(_)) => {
             return Err(crate::invalid("dispatch requires the landing lock"));
         }

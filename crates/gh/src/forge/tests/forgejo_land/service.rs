@@ -1407,6 +1407,20 @@ async fn post_push_head_move_survives_restart_and_reports_reopening_once() {
         assert_eq!(record["state"], "head_moved");
         assert_eq!(record["owed"], false);
         assert_eq!(record["active"], false);
+        if !shown && !before_save {
+            // Only the ask checkpoint survived. Repair the push proof
+            // after the outage without publishing the notice again.
+            assert_eq!(record["repair_move"], true);
+            r.b.state_del("test.fault.intent").await.unwrap();
+            r.round().await;
+            assert_eq!(r.notices().await.len(), 1);
+        }
+        let p = crate::progress::read(&r.b, "alpha", 7)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.head, r.head);
+        assert_eq!(p.verified_closure().unwrap().merge, main);
         assert_eq!(r.fx.repos.landings(), 1);
         assert_eq!(r.fx.repos.main(), main);
     }

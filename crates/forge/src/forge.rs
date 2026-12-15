@@ -572,8 +572,8 @@ pub enum LandingCheckpoint {
 
 /// Record a post-push result before the provider drops the staged ref.
 pub trait LandingJournal: Sync {
-    /// Original base, only for recovery of the ask that dispatched this push.
-    fn recovery_base(&self) -> Option<&str>;
+    /// Original base and merge, only for the ask that dispatched this push.
+    fn recovery_stage(&self) -> Option<(&str, &str)>;
 
     fn record<'a>(
         &'a self,
@@ -617,8 +617,9 @@ pub trait LandingChecks: Sync {
 
     /// Persist the start of a potentially successful submission. Call after
     /// preflight, immediately before the merge request or push to main.
+    /// Supply the staged commit when pushing an already constructed merge.
     /// An error here must prevent that write.
-    fn before_dispatch(&self) -> impl Future<Output = Result<()>> + Send {
+    fn before_dispatch(&self, _staged: Option<&str>) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
 

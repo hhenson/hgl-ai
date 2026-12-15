@@ -80,6 +80,8 @@ pub enum State {
     New,
     /// Intent, sent: a request of it may be in.
     Sent,
+    /// Only service reconciliation can establish whether this push took effect.
+    Dispatched,
     /// Both mains advanced but the forge never acknowledged the push.
     Closed,
     Merged,
@@ -94,6 +96,7 @@ pub fn state_of(r: Option<&Progress>) -> State {
         Some(p) if p.merge().is_some() => State::Merged,
         Some(p) if p.verified_closure().is_some() => State::Closed,
         Some(p) if p.closed_stage.is_some() => State::Unreadable,
+        Some(p) if p.pending_dispatch() => State::Dispatched,
         Some(p) if p.sent => State::Sent,
         Some(_) => State::New,
     }
@@ -377,13 +380,16 @@ pub(crate) async fn archive_closure(
 
 /// Fence the last point before submission. Once this write succeeds, even
 /// losing the acknowledgement cannot let a retry change the carry marker.
-pub(crate) fn dispatch(p: &Progress, ask: Option<String>) -> Change {
-    if p.sent || (!p.pre_dispatch && (ask.is_none() || p.service_ask == ask)) {
+pub(crate) fn dispatch(p: &Progress, service: Option<(String, progress::Staged)>) -> Change {
+    if p.sent || (!p.pre_dispatch && service.is_none()) {
         return Change::Keep;
     }
     let mut p = p.clone();
     p.pre_dispatch = false;
-    p.service_ask = ask;
+    if let Some((ask, staged)) = service {
+        p.service_ask = Some(ask);
+        p.staged = Some(Box::new(staged));
+    }
     p.updated_at = hgl_ai_proto::utc_now_stamp();
     Change::Write(Box::new(p))
 }

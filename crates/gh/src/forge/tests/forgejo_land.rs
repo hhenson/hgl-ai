@@ -316,7 +316,7 @@ async fn a_push_during_review_revalidation_stops_before_main_moves() {
             self.0.push_to_pull(7);
             Ok(())
         }
-        async fn before_dispatch(&self) -> Result<()> {
+        async fn before_dispatch(&self, _: Option<&str>) -> Result<()> {
             panic!("a changed head must not reach dispatch")
         }
     }
@@ -430,7 +430,7 @@ async fn two_landers_race_one_tip_and_one_lands() {
 async fn failed_dispatch_record_stops_the_forgejo_push_to_main() {
     struct Stop;
     impl LandingChecks for Stop {
-        async fn before_dispatch(&self) -> Result<()> {
+        async fn before_dispatch(&self, _: Option<&str>) -> Result<()> {
             Err(crate::invalid("could not record dispatch"))
         }
     }

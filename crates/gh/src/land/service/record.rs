@@ -33,6 +33,10 @@ pub(super) struct Record {
     // or changed result must not replace it before the send is confirmed.
     #[serde(default)]
     pub owed: bool,
+    // A head move can be reported even when the per-PR checkpoint failed.
+    // Retain the ask until its push proof has also been saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair_move: bool,
     notified: BTreeSet<String>,
     #[serde(skip)]
     revision: u64,
@@ -43,6 +47,14 @@ pub(super) fn key(stream: &str, seq: u64) -> String {
 }
 
 impl Record {
+    /// The provider verified that neither main contains the staged merge.
+    /// Waiting for another verdict no longer owns the repository.
+    pub fn staging_only(&mut self) {
+        self.active = false;
+        self.state = State::Waiting;
+        self.partial_since = None;
+    }
+
     pub fn new(stream: &str, ask: &LandAsk, now: DateTime<Utc>) -> Self {
         Self {
             stream: stream.into(),
@@ -58,6 +70,7 @@ impl Record {
             partial_since: None,
             active: false,
             owed: false,
+            repair_move: false,
             notified: BTreeSet::new(),
             revision: 0,
         }
@@ -73,6 +86,10 @@ impl Record {
 
     pub fn done(&self) -> bool {
         matches!(self.state, State::Closed | State::Landed | State::HeadMoved)
+    }
+
+    pub fn outstanding(&self) -> bool {
+        self.active || self.owed || self.repair_move
     }
 
     pub async fn reload(&mut self, bus: &Bus) -> Result<()> {

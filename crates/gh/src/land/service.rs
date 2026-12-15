@@ -226,7 +226,7 @@ impl<'a> Service<'a> {
                 errors.insert("lander records");
                 continue;
             }
-            if (r.stream != view.stream || r.seq < view.first) && !r.active && !r.owed {
+            if (r.stream != view.stream || r.seq < view.first) && !r.outstanding() {
                 // Delete only the inactive revision in this snapshot.
                 if self.bus.retire_landing_record(&key, rev).await.is_err() {
                     errors.insert("hub");
@@ -244,7 +244,7 @@ impl<'a> Service<'a> {
             let r = Record::new(&view.stream, &ask, now);
             if saved
                 .remove(&r.key())
-                .is_some_and(|old| old.matches(&ask) && old.done() && !old.owed)
+                .is_some_and(|old| old.matches(&ask) && old.done() && !old.outstanding())
             {
                 continue;
             }
@@ -252,7 +252,7 @@ impl<'a> Service<'a> {
         }
         let recovery = saved
             .into_values()
-            .filter(|r| r.active || r.owed)
+            .filter(Record::outstanding)
             .map(|r| (r, None));
         for (r, ask) in recovery.chain(open) {
             batches.entry(r.repo.clone()).or_default().push((r, ask));
@@ -320,6 +320,13 @@ impl Attempt<'_> {
         let (s, bus, now) = (self.s, self.bus, self.now);
         r.reload(bus).await?;
         r.notify(s, bus, now()).await?;
+        if r.repair_move {
+            let who = holder(s, &format!("land serve {}#{}", r.repo, r.pr));
+            let lock = LandLock::acquire(bus, &r.repo, &who, Duration::ZERO).await?;
+            let result = Box::pin(self.repair_move(r, &lock)).await;
+            lock.release().await;
+            return result;
+        }
         if r.done() {
             return Ok(());
         }
@@ -355,6 +362,10 @@ impl Attempt<'_> {
         let mut lease = Some(lock);
         let result = match self.locked(r, ask.filter(|_| open), &mut lease).await {
             Err(Error::LandingHeadMoved(reason)) => {
+                r.repair_move = !matches!(
+                    progress::read(bus, &r.repo, r.pr).await,
+                    Ok(Some(p)) if p.head_moved.is_some() && p.verified_closure().is_some()
+                );
                 r.finish(s, bus, now(), State::HeadMoved, &reason).await
             }
             result => result,
@@ -363,6 +374,43 @@ impl Attempt<'_> {
             lock.release().await;
         }
         result
+    }
+
+    // The provider verified replication before returning HeadMoved. If only
+    // the ask CAS succeeded, finish the same checkpoint without a new mark,
+    // or another notice, even when the PR has changed again.
+    async fn repair_move(&self, r: &mut Record, lock: &LandLock) -> Result<()> {
+        use forge::LandingJournal;
+        let bus = self.bus;
+        r.reload(bus).await?;
+        if !r.repair_move || r.state != State::HeadMoved {
+            return Ok(());
+        }
+        let key = r.key();
+        if let Some(p) = progress::read(bus, &r.repo, r.pr).await?
+            && p.service_ask.as_ref() == Some(&key)
+            && p.pending_dispatch()
+        {
+            let staged = p
+                .staged
+                .filter(|s| r.main.as_ref() == Some(&s.base))
+                .ok_or_else(|| crate::invalid("missing head move dispatch identity"))?;
+            let target = forge::LandingTarget::new(self.s, &r.repo, r.pr, &r.head)?;
+            Journal {
+                bus,
+                lock,
+                ask: &key,
+                recovery: None,
+            }
+            .record(
+                &target,
+                &staged.merge,
+                &forge::LandingCheckpoint::HeadMoved(r.reason.clone()),
+            )
+            .await?;
+        }
+        r.repair_move = false;
+        r.save(bus).await
     }
 
     async fn locked(
@@ -379,7 +427,7 @@ impl Attempt<'_> {
         r.notify(s, bus, now()).await?;
         let lock = lease.as_ref().expect("acquired");
         let key = r.key();
-        let mut recovery_base = None;
+        let mut recovery = None;
         let mut ask = ask;
         let resume = if r.active
             && let Some(p) = progress::read(bus, &r.repo, r.pr).await?
@@ -405,7 +453,16 @@ impl Attempt<'_> {
                         .ok_or_else(|| crate::invalid("invalid closed landing checkpoint"))?;
                     return self.finish_closed(r, lock, closed).await;
                 }
-                recovery_base = r.main.clone();
+                let staged = p
+                    .staged
+                    .filter(|stage| r.main.as_ref() == Some(&stage.base))
+                    .ok_or_else(|| crate::invalid("missing or inconsistent dispatch identity"))?;
+                hgl_ai_proto::check_head(&staged.merge)?;
+                hgl_ai_proto::check_head(&staged.base)?;
+                recovery = Some(Recovery {
+                    staged,
+                    closed: std::sync::OnceLock::new(),
+                });
             }
             true
         } else {
@@ -425,10 +482,7 @@ impl Attempt<'_> {
             bus,
             lock,
             ask: &key,
-            recovery: recovery_base.as_deref().map(|base| Recovery {
-                base,
-                closed: std::sync::OnceLock::new(),
-            }),
+            recovery,
         };
         let adapter = landing_forge(self.gh, s, &r.repo, Some(bus))?.with_landing_journal(&journal);
         let guard = Guard::new(Some(bus), Some(lock));
@@ -436,13 +490,22 @@ impl Attempt<'_> {
         // Finish a prior push before any fresh report. Withdrawal or a
         // changed PR removes the trigger but the original ask still owns
         // any result left on the second host.
-        if resume && (ask.is_some() || recovery_base.is_some()) {
+        if resume && (ask.is_some() || journal.recovery.is_some()) {
             let target = forge::LandingTarget::new(s, &r.repo, r.pr, &r.head)?;
             match adapter.resume_landing(&target, guard).await {
                 Ok(true) => ask = None,
                 Ok(false) => {
-                    if let Some(closed) = journal.recovery.as_ref().and_then(|a| a.closed.get()) {
-                        return self.finish_closed(r, lock, closed).await;
+                    if let Some(recovery) = &journal.recovery {
+                        if let Some(closed) = recovery.closed.get() {
+                            return self.finish_closed(r, lock, closed).await;
+                        }
+                        // Both mains exclude this commit. Retire only this
+                        // dispatch, before asking for a verdict on a new base.
+                        intent::change(bus, lock, &r.repo, r.pr, &intent::Change::Delete).await?;
+                        r.staging_only();
+                        if ask.is_none() {
+                            return r.finish(s, bus, now(), State::Closed, "staged only").await;
+                        }
                     }
                 }
                 Err(Error::LandingIncomplete(_)) => {
@@ -694,8 +757,8 @@ fn deferral(report: &check::Report) -> Option<(State, String)> {
 
 /// Return a committed closure directly to the running pass. A restart
 /// reads the same result from Progress instead.
-pub(super) struct Recovery<'a> {
-    base: &'a str,
+pub(super) struct Recovery {
+    staged: Box<progress::Staged>,
     closed: std::sync::OnceLock<progress::ClosedStage>,
 }
 
@@ -704,12 +767,14 @@ pub(super) struct Journal<'a> {
     pub(super) bus: &'a Bus,
     pub(super) lock: &'a LandLock,
     pub(super) ask: &'a str,
-    pub(super) recovery: Option<Recovery<'a>>,
+    pub(super) recovery: Option<Recovery>,
 }
 
 impl forge::LandingJournal for Journal<'_> {
-    fn recovery_base(&self) -> Option<&str> {
-        self.recovery.as_ref().map(|r| r.base)
+    fn recovery_stage(&self) -> Option<(&str, &str)> {
+        self.recovery
+            .as_ref()
+            .map(|r| (r.staged.base.as_str(), r.staged.merge.as_str()))
     }
 
     fn record<'a>(
@@ -729,7 +794,7 @@ impl forge::LandingJournal for Journal<'_> {
                         target.number,
                         &target.head,
                         Ok((**pr).clone()),
-                        landing::Put::ReportedMerged,
+                        landing::Put::Replicated,
                     )
                     .await;
                     let Verdict::Confirmed(m, Found::Recorded(mut p)) = verdict else {
@@ -750,25 +815,37 @@ impl forge::LandingJournal for Journal<'_> {
                 .filter(|p| {
                     p.head == target.head
                         && p.by == Lander::Controller
-                        && p.service_ask
-                            .as_deref()
-                            .is_none_or(|owner| owner == self.ask)
+                        && !p.pre_dispatch
+                        && match (&p.service_ask, &p.staged) {
+                            (Some(owner), Some(s)) => owner == self.ask && s.merge == merge,
+                            // A prior direct Land can leave an unbound intent.
+                            // Its provider just verified the stage and both mains.
+                            (None, None) => self.recovery.is_none(),
+                            _ => false,
+                        }
                 })
                 .ok_or_else(|| crate::invalid("missing matching landing intent"))?;
+            p.service_ask.get_or_insert_with(|| self.ask.into());
             let closure = match outcome {
                 forge::LandingCheckpoint::Marked(_) => None,
                 forge::LandingCheckpoint::HeadMoved(reason) => {
-                    p.head_moved = Some(progress::HeadMoved {
+                    // The notification and the permanent proof of the old
+                    // push have different lifetimes. Archive it like a closure.
+                    p.closed_stage = Some(progress::ClosedStage {
+                        ask: self.ask.into(),
+                        merge: merge.into(),
+                        retargeted: false,
+                    });
+                    p.head_moved = Some(Box::new(progress::HeadMoved {
                         ask: self.ask.into(),
                         reason: reason.clone(),
-                    });
+                    }));
                     None
                 }
                 forge::LandingCheckpoint::Closed { retargeted } => {
                     let recovery = self
                         .recovery
                         .as_ref()
-                        .filter(|_| !p.pre_dispatch && p.service_ask.as_deref() == Some(self.ask))
                         .ok_or_else(|| crate::invalid("missing dispatched ask for closure"))?;
                     let closed = progress::ClosedStage {
                         ask: self.ask.into(),

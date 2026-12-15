@@ -499,27 +499,22 @@ async fn partial_deferrals_refresh_the_check_without_moving_the_recovery_base() 
     assert_eq!(held["last_check"], "1970-01-01T00:01:00Z");
     assert_eq!(held["reason"], "forge hold");
     r.b.state_del("hold").await.unwrap();
-    // With no stage visible, the report reads the advanced main and a failed list.
+    // Losing the stage must not divert recovery into a new report. Make
+    // the original acknowledgement fail again while both mains hold it.
     git(
         &repos.mirror,
         &["update-ref", "-d", "refs/landing/7", &main],
     );
-    let lists =
-        r.fx.fake
-            .calls()
-            .iter()
-            .filter(|c| c.path.ends_with("/pulls"))
-            .count();
     r.fx.fake.on(
-        Method::Get,
-        "pulls",
-        lists + 1,
+        Method::Post,
+        "pulls/7/merge",
+        2,
         Hook::Fail(Reply::new(502, "{}")),
     );
     r.at(120).await;
     let unread = &r.records().await[0];
     assert_eq!(unread["last_check"], "1970-01-01T00:02:00Z");
-    assert_eq!(unread["reason"], "forge pull list");
+    assert_eq!(unread["reason"], "forge acknowledgement incomplete");
     for record in [held, unread] {
         assert_eq!(record["active"], true);
         assert_eq!(record["state"], "partial");

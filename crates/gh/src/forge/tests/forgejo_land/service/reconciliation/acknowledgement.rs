@@ -1,6 +1,8 @@
 //! The stage, both main refs and the forge acknowledgement are distinct evidence.
 use super::*;
 
+mod dispatch;
+
 fn posts(r: &Rig) -> usize {
     r.fx.fake
         .calls()
@@ -236,6 +238,10 @@ async fn recovered_closure_survives_a_lost_ask_checkpoint_and_conflicting_restar
 }
 
 async fn direct_land(r: &Rig) -> crate::land::Landing {
+    try_direct_land(r).await.unwrap()
+}
+
+async fn try_direct_land(r: &Rig) -> crate::Result<crate::land::Landing> {
     forge::test_transport::CURRENT
         .scope(
             r.fx.fake.clone(),
@@ -254,14 +260,17 @@ async fn direct_land(r: &Rig) -> crate::land::Landing {
             )),
         )
         .await
-        .unwrap()
 }
 
 async fn assert_publication(r: &Rig, main: &str, published: bool) {
+    assert_eq!(posts(r), 0);
+    assert_after_steps(r, main, published).await;
+}
+
+async fn assert_after_steps(r: &Rig, main: &str, published: bool) {
     assert_eq!(r.fx.repos.main(), main);
     assert_eq!(r.fx.repos.mirror_main(), main);
     assert_eq!(r.fx.repos.landings(), 1);
-    assert_eq!(posts(r), 0);
     let expected = published.then_some(main.to_owned());
     assert_eq!(logged(&r.b, 7).await, expected.as_slice());
     let notes: Vec<_> =

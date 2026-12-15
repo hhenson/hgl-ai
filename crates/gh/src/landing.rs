@@ -84,6 +84,8 @@ pub enum Put {
     Accepted(Option<String>),
     /// GitHub reported it merged.
     ReportedMerged,
+    /// The service journal verified both main refs and the forge read-back.
+    Replicated,
 }
 
 /// How a confirmed merge stands on the hub: what is left of its landing.
@@ -356,6 +358,20 @@ fn verdict_with_history(
         ));
     }
     let intended = intended_of(&record);
+    // Entry (including direct Land) cannot infer replication from a PR
+    // response. Only the provider's checkpoint may advance this intent.
+    if let Some(p) = &record
+        && p.pending_dispatch()
+        && !(put == Put::Replicated
+            && merged_as_intended(&pr, &intended)
+            && p.staged.as_ref().is_some_and(|s| {
+                pr.merge_commit
+                    .as_ref()
+                    .is_some_and(|m| m.eq_ignore_ascii_case(&s.merge))
+            }))
+    {
+        return Verdict::Blocked("awaiting service reconciliation of the dispatched merge".into());
+    }
     // An archived push constrains only its head and its merge. It never
     // supplies a merge claim, a review receipt or eligibility for a new head.
     for (head, merge) in &history {
@@ -507,7 +523,7 @@ fn verdict_with_history(
             }
             Verdict::Wait(why)
         }
-        Put::ReportedMerged => Verdict::WaitAfterMerge {
+        Put::ReportedMerged | Put::Replicated => Verdict::WaitAfterMerge {
             why: format!(
                 "merge reported done, pull request not merged yet at {}",
                 short(&pr.head)

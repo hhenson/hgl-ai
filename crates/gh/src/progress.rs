@@ -40,7 +40,15 @@ pub(crate) struct HeadMoved {
     pub reason: String,
 }
 
-/// Both mains contain this merge but the PR closed or changed base without
+/// The exact commit about to be pushed. Its parents are base and Progress.head.
+/// The mirror staging ref can disappear independently of either main.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Staged {
+    pub base: String,
+    pub merge: String,
+}
+
+/// Both mains contain this merge but the PR closed or changed head or base without
 /// acknowledging it. The push identity outlives the ask, even after its
 /// history expires. It does not claim that the forge marked the PR merged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,13 +86,15 @@ pub struct Progress {
     /// ask for the same PR and head cannot claim an earlier staged result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) service_ask: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) staged: Option<Box<Staged>>,
     /// The id GitHub gave the accepted request, to poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<RequestFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) head_moved: Option<HeadMoved>,
+    pub(crate) head_moved: Option<Box<HeadMoved>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) closed_stage: Option<ClosedStage>,
     /// The recorded request failed and read-back confirmed refusal (intent row 6).
@@ -142,6 +152,7 @@ impl Progress {
             sent: false,
             pre_dispatch: true,
             service_ask: None,
+            staged: None,
             uuid: None,
             last_failure: None,
             head_moved: None,
@@ -193,12 +204,17 @@ impl Progress {
         self.merge.as_deref()
     }
 
+    pub(crate) fn pending_dispatch(&self) -> bool {
+        self.service_ask.is_some() && self.merge.is_none() && self.closed_stage.is_none()
+    }
+
     pub(crate) fn verified_closure(&self) -> Option<&ClosedStage> {
         self.closed_stage.as_ref().filter(|closed| {
             !self.pre_dispatch
                 && self.by == Lander::Controller
                 && closed.ask.starts_with(hgl_ai_proto::LANDER_ASK_PREFIX)
                 && self.service_ask.as_ref() == Some(&closed.ask)
+                && self.staged.as_ref().is_none_or(|s| s.merge == closed.merge)
                 && hgl_ai_proto::check_head(&self.head).is_ok()
                 && hgl_ai_proto::check_head(&closed.merge).is_ok()
         })

@@ -507,7 +507,7 @@ impl ForgejoForge<'_> {
                 return Ok(Merge::Refused { why, stop: None });
             }
         }
-        checks.before_dispatch().await?;
+        checks.before_dispatch(Some(&merge)).await?;
         if let Err(e) =
             r.ws.push_ref(&r.forge, &merge, "refs/heads/main", Some(main))
                 .await
@@ -641,7 +641,7 @@ impl ForgejoForge<'_> {
                 || pr.base.is_empty()
                 || self
                     .landing_journal
-                    .and_then(|j| j.recovery_base())
+                    .and_then(|j| j.recovery_stage())
                     .is_none()
             {
                 return Err(invalid("landing target or acknowledgement changed"));
@@ -744,53 +744,69 @@ impl ForgejoForge<'_> {
 
     /// [`Forge::resume_landing`]: an earlier attempt staged this head's merge and moved
     /// `main` to it (or past it), and stopped before the pull request showed it merged.
+    /// With a dispatched service stage, false without a closure checkpoint
+    /// means both mains exclude the commit. An inconclusive read must error.
     pub(super) async fn resume(&self, target: &LandingTarget, guard: Guard<'_>) -> Result<bool> {
+        let recovery = self.landing_journal.and_then(|j| j.recovery_stage());
         if self.landing_mirror.is_none() {
+            if recovery.is_some() {
+                return Err(Error::LandingIncomplete("missing landing mirror".into()));
+            }
             return Ok(false);
         }
         let head = target.head.to_ascii_lowercase();
         guard.check("reading an earlier landing").await?;
         let pr = self.fetch_pr(&target.repo, target.number).await?;
         let changed = !pr.head.eq_ignore_ascii_case(&head);
-        let recovery_base = self.landing_journal.and_then(|j| j.recovery_base());
-        if recovery_base.is_none() && (changed || pr.state != "open") {
+        if recovery.is_none() && (changed || pr.state != "open") {
             return Ok(false);
         }
         let r = self.remotes().await?;
         let staged_ref = landing_ref(target.number);
-        let staged = match r
-            .ws
-            .fetch_ref_history(&r.mirror, &staged_ref, "refs/hgl/staged")
-            .await
-        {
-            Ok(Some(staged)) => staged,
-            Ok(None) => return Ok(false),
+        let fetched =
+            r.ws.fetch_ref_history(&r.mirror, &staged_ref, "refs/hgl/staged")
+                .await;
+        let staged = match (fetched, recovery) {
+            // The temporary ref is a source of Git objects, never authority
+            // to replace the merge recorded before the primary push.
+            (Ok(_), Some((_, merge))) => merge.to_owned(),
+            (Ok(Some(staged)), None) => staged,
+            (Ok(None), None) => return Ok(false),
             // Not known whether `main` moved: the staged merge is what it is compared with.
-            Err(_) => {
+            (Err(_), _) => {
                 let step =
                     format!("could not be read for `{staged_ref}`; the landing is not finished");
                 return Err(self.second_host_failed(target, guard, &step, None).await);
             }
         };
-        let parents = r.ws.parents_of(&staged).await?;
-        if parents.len() != 2 || parents[1] != head {
-            return Ok(false);
-        }
-        if let Some(base) = recovery_base
-            && parents[0] != base
-        {
-            return Ok(false);
-        }
+        // Fetch primary history first so a missing stage can be recovered
+        // from main, even when main has advanced beyond this merge.
         guard.check("reading an earlier landing").await?;
         let primary = r
             .main_holds(&r.forge, &staged)
-            .await?
+            .await
+            .map_err(|_| Error::LandingIncomplete("cannot verify the primary main".into()))?
             .ok_or_else(|| Error::LandingIncomplete("cannot verify a missing main ref".into()))?;
+        let parents =
+            r.ws.parents_of(&staged)
+                .await
+                .map_err(|_| Error::LandingIncomplete("cannot verify the staged parents".into()))?;
+        if parents.len() != 2
+            || parents[1] != head
+            || recovery.is_some_and(|(base, _)| parents[0] != base)
+        {
+            if recovery.is_some() {
+                return Err(Error::LandingIncomplete(
+                    "dispatch parents do not match".into(),
+                ));
+            }
+            return Ok(false);
+        }
         if !primary {
             // Mirror main advances only after the primary push. For the
             // dispatched ask this distinguishes a stale read from staging
             // alone, even while the PR still shows its original head.
-            if recovery_base.is_some()
+            if recovery.is_some()
                 && (pr.merged || r.main_holds(&r.mirror, &staged).await? != Some(false))
             {
                 return Err(Error::LandingIncomplete(
