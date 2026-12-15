@@ -1319,10 +1319,14 @@ pub fn is_rate_limit_text(t: &str) -> bool {
     t.contains("rate limit") || t.contains("rate_limited") || t.contains("submitted too quickly")
 }
 
-/// Whether a failed run says the object does not exist (HTTP 404), as opposed to a failure
-/// that a retry may cure (HTTP 5xx, a timeout, an unreadable answer).
+/// Only consult diagnostic text when no status is available. A gateway
+/// failure can quote a different response, including "404 Not Found".
 pub fn is_not_found(e: &Error) -> bool {
     match e {
+        Error::Command {
+            http_status: Some(status),
+            ..
+        } => *status == 404,
         Error::Command { msg, .. } => {
             let m = msg.to_ascii_lowercase();
             m.contains("http 404") || m.contains("not found")
@@ -2424,6 +2428,8 @@ mod tests {
             http_status: http_status(m),
         };
         assert!(is_not_found(&cmd("gh: Not Found (HTTP 404)")));
+        assert!(is_not_found(&cmd("gh: Not Found")));
+        assert!(!is_not_found(&cmd("gh: upstream Not Found (HTTP 502)")));
         assert!(!is_not_found(&cmd("gh: Server Error (HTTP 502)")));
         assert!(!is_not_found(&Error::RateLimited("x".into())));
         assert!(is_read_only(&a("auth status --hostname github.com")));
