@@ -518,7 +518,8 @@ fn coordinator_run(d: &Dispatch, attempt: &Attempt, run: &hgl_ai_proto::build::S
 }
 
 /// Invalidate any delayed stop before permitting adoption of a restored
-/// pair, preserving claim metadata.
+/// pair. Copy the exact bytes so replay can recognize every fence on the
+/// same provisional claim and keep its delivery binding and queue age.
 pub(super) async fn release_retirement(
     bus: &Bus,
     pair: &str,
