@@ -600,6 +600,15 @@ async fn delayed_coordinator_delivery_cannot_cross_a_drop() {
 
 #[tokio::test]
 async fn a_dropped_tip_blocks_only_its_strict_descendants() {
+    dropped_branch("7 8 9").await;
+}
+
+#[tokio::test]
+async fn a_child_of_a_dropped_tip_cannot_block_a_divergent_peer() {
+    dropped_branch("7 9 8").await;
+}
+
+async fn dropped_branch(priority: &str) {
     let mut t = Rig::start(false).await;
     t.s.gates.get_mut("demo").unwrap().train = true;
     let shared = t.b.clone();
@@ -607,7 +616,7 @@ async fn a_dropped_tip_blocks_only_its_strict_descendants() {
     t.b = commit_on(&t.r.seed, "b", &shared, "sibling", "sibling");
     t.c = commit_on(&t.r.seed, "c", &t.r.head, "child", "child");
     let bus = &t.r.b;
-    bus.state_put("train.order.demo", "7 8 9").await.unwrap();
+    bus.state_put("train.order.demo", priority).await.unwrap();
     bus.state_put("train.demo", &json!({
         "cars":[], "left":[{"pr":7, "why":"dropped", "at":"20261212T100000Z", "dropped_head":t.r.head}]
     }).to_string()).await.unwrap();

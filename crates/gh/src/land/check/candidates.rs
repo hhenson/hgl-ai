@@ -301,8 +301,9 @@ impl Checkout {
             c.predecessors = open
                 .iter()
                 .filter(|p| {
-                    ranks[&p.number] < ranks[&c.pr]
-                        && stack::blocks(p, &c.head, &self.histories, order)
+                    let rank = &ranks[&p.number];
+                    rank.position < ranks[&c.pr].position
+                        && stack::blocks(p, &c.head, &self.histories, rank)
                 })
                 .map(|p| p.head.clone())
                 .collect();

@@ -1052,7 +1052,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     during the target and peer scan. With both modes enabled, admitted train
     heads keep the order established by the train, including its fixed front.
     An explicit drop excludes that head until readmission or a head change.
-    Its strict descendants still wait for it. Divergent peers can proceed.
+    Its strict descendants still wait for it. Neither the withdrawn tip nor
+    those descendants can block a divergent peer on shared history alone.
     A legacy drop without a recorded head cannot exclude a specific revision.
     Train writers hold the gate queue lease from protected prefix selection
     through commit. A successor settles an interrupted edit before admission.

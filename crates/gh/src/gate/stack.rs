@@ -4,6 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{Result, order::Preference, resp};
 use crate::forge::{Forge, OpenPrHead};
 
+pub(crate) struct Rank {
+    pub position: usize,
+    waits_for_drop: bool,
+}
+
 /// Only reachability forces a tip ahead of another. Among the currently
 /// eligible tips prefer the approved order, regardless of ancestry depth.
 /// Include every open tip so held ancestors still block their descendants.
@@ -11,7 +16,13 @@ pub(crate) fn ranks(
     open: &[OpenPrHead],
     histories: &BTreeMap<String, impl std::borrow::Borrow<BTreeSet<String>>>,
     order: &Preference,
-) -> Result<BTreeMap<u64, usize>> {
+) -> Result<BTreeMap<u64, Rank>> {
+    // Use only exact, still-open withdrawals. A cached history may also
+    // contain a dropped head that has since moved or closed.
+    let dropped: Vec<_> = open
+        .iter()
+        .filter(|p| order.dropped(p.number, &p.head))
+        .collect();
     let mut remaining: Vec<_> = open.iter().collect();
     remaining.sort_by_key(|p| (order.priority(p.number, &p.head), p.number));
     let mut ranks = BTreeMap::new();
@@ -26,25 +37,34 @@ pub(crate) fn ranks(
             })
             .ok_or_else(|| resp("open PRs", "cyclic tip ancestry"))?;
         let p = remaining.remove(i);
-        ranks.insert(p.number, ranks.len());
+        let history = histories[&p.head].borrow();
+        let waits_for_drop = dropped
+            .iter()
+            .any(|d| d.number == p.number || (d.head != p.head && history.contains(&d.head)));
+        ranks.insert(
+            p.number,
+            Rank {
+                position: ranks.len(),
+                waits_for_drop,
+            },
+        );
     }
     Ok(ranks)
 }
 
-/// A withdrawal removes a peer from shared-history ties. A child still
-/// contains the withdrawn changes and cannot land ahead of that tip.
+/// A withdrawal and its descendants lose shared-history ties. Their
+/// strict descendants must still wait for the commits they contain.
 pub(crate) fn blocks(
     earlier: &OpenPrHead,
     head: &str,
     histories: &BTreeMap<String, impl std::borrow::Borrow<BTreeSet<String>>>,
-    order: &Preference,
+    rank: &Rank,
 ) -> bool {
     let mine = histories[head].borrow();
     if earlier.head != head && mine.contains(&earlier.head) {
         return true;
     }
-    !order.dropped(earlier.number, &earlier.head)
-        && !mine.is_disjoint(histories[&earlier.head].borrow())
+    !rank.waits_for_drop && !mine.is_disjoint(histories[&earlier.head].borrow())
 }
 
 /// A speculative train position can include an open predecessor already ahead of it.
@@ -92,14 +112,14 @@ pub(crate) async fn predecessor(
         head: head.to_owned(),
     });
     let ranks = ranks(&others, &histories, order)?;
-    others.sort_by_key(|p| ranks[&p.number]);
+    others.sort_by_key(|p| ranks[&p.number].position);
     let mut ahead = None;
     for pr in others {
         if pr.number == number {
             break;
         }
         let other = pr.head.as_str();
-        if !blocks(&pr, head, &histories, order) {
+        if !blocks(&pr, head, &histories, &ranks[&pr.number]) {
             continue;
         }
         if let Some(base) = position.filter(|base| *base != main) {
