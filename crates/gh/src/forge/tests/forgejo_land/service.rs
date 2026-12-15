@@ -1251,6 +1251,81 @@ async fn retained_head_move_waits_for_both_mains_without_repairing_either() {
 }
 
 #[tokio::test]
+async fn changed_open_pull_waits_for_primary_to_confirm_the_mirrored_landing() {
+    use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let (stream, seq) = r.b.notes_tail().await.unwrap();
+    let key = format!("{}{stream}.{seq}", hgl_ai_proto::LANDER_ASK_PREFIX);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(BEFORE_HOLDS.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("no final hold read"),
+        _ = barrier.wait() => {}
+    }
+    // Change the head after confirmation. Both pushes finish, but Forgejo
+    // leaves the PR open and neither result checkpoint survives.
+    let repos = &r.fx.repos;
+    let new = repos.push_to_pull(7);
+    r.b.state_put("test.fault.intent", "1").await.unwrap();
+    let active = r.b.state_get(&key).await.unwrap().unwrap();
+    let pause = r.lander.pause_write_fixture(&key, 0);
+    tokio::select! {
+        _ = &mut pass => panic!("no ask checkpoint"),
+        _ = async { barrier.wait().await; pause.wait().await; } => {}
+    }
+    r.b.state_put(&key, &active.value).await.unwrap();
+    pause.wait().await;
+    pass.await;
+    r.b.state_del("test.fault.intent").await.unwrap();
+    let main = repos.main();
+    assert_eq!(repos.landings(), 1);
+    assert_eq!(repos.mirror_main(), main);
+    assert_eq!(repos.staged(7).as_ref(), Some(&main));
+    assert_eq!(r.fx.fake.merged(7), None);
+
+    git(
+        &repos.forge,
+        &["update-ref", "refs/heads/main", &repos.base, &main],
+    );
+    r.round().await;
+    let record = &r.records().await[0];
+    assert_eq!(record["state"], "partial");
+    assert_eq!(record["active"], true);
+    assert!(r.notices().await.is_empty());
+    assert_eq!(repos.staged(7).as_ref(), Some(&main));
+    assert_eq!(repos.mirror_main(), main);
+    git(
+        &repos.forge,
+        &["update-ref", "refs/heads/main", &main, &repos.base],
+    );
+    r.round().await;
+    r.round().await;
+    let notices = r.notices().await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("left open"));
+    assert!(notices[0].contains(crate::short(&new)));
+    let p = crate::progress::read(&r.b, "alpha", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(p.head_moved.unwrap().ask, key);
+    assert_eq!(r.records().await[0]["state"], "head_moved");
+    assert_eq!(repos.landings(), 1);
+    assert_eq!(repos.main(), main);
+    assert_eq!(repos.mirror_main(), main);
+    assert_eq!(repos.staged(7), None);
+    assert!(
+        !r.fx
+            .fake
+            .calls()
+            .iter()
+            .any(|c| c.method == Method::Post && c.path.ends_with("/pulls/7/merge"))
+    );
+}
+
+#[tokio::test]
 async fn post_push_head_move_survives_restart_and_reports_reopening_once() {
     use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
     for (shown, before_save) in [(false, false), (false, true), (true, false), (true, true)] {

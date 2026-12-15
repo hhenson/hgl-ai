@@ -682,9 +682,10 @@ impl ForgejoForge<'_> {
         }
         guard.check("reading an earlier landing").await?;
         if !r.main_holds(&r.forge, &staged).await? {
-            // A closed PR cannot resolve a missing acknowledgement on its
-            // own. Keep the exact staged evidence until both hosts agree.
-            if changed && !pr.open {
+            // A changed PR may still be open because we never marked it.
+            // Mirror main advances only after the primary push, so it can
+            // distinguish a completed push from staging alone.
+            if changed && (!pr.open || r.main_holds(&r.mirror, &staged).await?) {
                 return Err(Error::LandingIncomplete(
                     "cannot verify the staged merge on the forge's main".into(),
                 ));
