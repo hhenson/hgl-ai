@@ -156,11 +156,17 @@ impl Record {
         }
         let id = format!("{}/{digest}", self.key());
         // The retained id closes the publish/checkpoint gap past broker deduplication.
-        if bus
-            .retained_note(Some(&s.controller), self.seq, &id)
-            .await?
-            .is_none()
-        {
+        let (stream, first, _) = bus.notes_window().await?;
+        let from = if stream == self.stream {
+            self.seq
+        } else {
+            first.max(1)
+        };
+        let retained = bus.retained_note(Some(&s.controller), from, &id).await?;
+        if bus.notes_tail().await?.0 != stream {
+            return Err(crate::invalid("Notes stream changed during notice lookup"));
+        }
+        if retained.is_none() {
             let mut note = Note::new(
                 s.controller.clone(),
                 s.controller.clone(),

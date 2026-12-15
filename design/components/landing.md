@@ -27,6 +27,10 @@ Only Forgejo supports the conditional push required here. Specification
 repositories require `owner_bar`. The lander writes `heartbeat` and
 `ask.<stream>.<seq>` under `controller.runbook.lander.`, protected by
 the existing lander-only grant even before a reload.
+Once the ask leaves Notes retention, the service keeps its record until
+recovery and notice delivery finish. It then purges that revision with a
+one-second marker TTL. Hub provisioning enables explicit TTLs on
+`HGL_STATE` while leaving the bucket and other keys without an expiry.
 Waiting is silent. The controller hears each refusal reason once per ask
 and gets one alert if a partial landing lasts ten minutes.
 

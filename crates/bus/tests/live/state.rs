@@ -1,5 +1,43 @@
 use super::*;
 
+async fn lander_retirement_expires_only_the_observed_ask_and_its_marker(layout: Layout) {
+    use hgl_ai_proto::{KV_STATE, LANDER_ASK_PREFIX};
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    // Upgrade a populated state bucket and provision again as on restart.
+    let js = hub.raw().await;
+    let kv = js
+        .create_key_value(jetstream::kv::Config {
+            bucket: KV_STATE.into(),
+            history: hgl_ai_bus::STATE_HISTORY,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let other = kv.put("prs", "keep".into()).await.unwrap();
+    let clock = hub.ready().await;
+    hub.as_role(HubRole::Admin).await.provision().await.unwrap();
+    let lander = hub.as_role(HubRole::Lander).await;
+    let key = format!("{LANDER_ASK_PREFIX}1.42");
+    let old = lander.state_replace(&key, "inactive", 0).await.unwrap();
+    let new = lander.state_replace(&key, "owed", old).await.unwrap();
+    assert!(matches!(
+        lander.retire_landing_record(&key, old).await,
+        Err(BusError::Conflict { .. })
+    ));
+    assert_eq!(lander.state_get(&key).await.unwrap().unwrap().revision, new);
+    let done = lander.state_replace(&key, "done", new).await.unwrap();
+    lander.retire_landing_record(&key, done).await.unwrap();
+    assert!(lander.state_get(&key).await.unwrap().is_none());
+    redelivery_after(&clock, Duration::from_secs(2)).await;
+    assert_eq!(lander.state_last(&key).await.unwrap(), (None, 0));
+    assert_eq!(
+        lander.state_get("prs").await.unwrap().unwrap().revision,
+        other
+    );
+}
+
 async fn state_put_get_delete_with_revisions(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -878,6 +916,7 @@ async fn bridge_sightings_survive_presence_and_retire_on_relabel(layout: Layout)
 live_cases! { deployed_single_account: OldUsers; { coordination_reads_use_granted_subjects } }
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
+    lander_retirement_expires_only_the_observed_ask_and_its_marker,
     state_put_get_delete_with_revisions,
     state_exists_does_not_decode,
     the_fence_refuses_a_former_holder,

@@ -224,7 +224,7 @@ impl<'a> Service<'a> {
             }
             if (r.stream != view.stream || r.seq < view.first) && !r.active && !r.owed {
                 // Delete only the inactive revision in this snapshot.
-                if self.bus.state_update(&key, "", rev).await.is_err() {
+                if self.bus.retire_landing_record(&key, rev).await.is_err() {
                     errors.insert("hub");
                 }
             } else if serves(self.s, &r.repo) {
@@ -406,7 +406,21 @@ impl Attempt<'_> {
                 Err(e) => return Err(e),
             }
         }
-        if let Some(trigger) = ask {
+        // Forgejo returns false on an already acknowledged push. Use the
+        // report's own pull read so that a late acknowledgement cannot become
+        // an item 1 refusal and discard the outstanding journal.
+        let fresh = if let Some(trigger) = ask {
+            let pull = forge.land_pull(&r.repo, r.pr).await?;
+            if resume && pull.merged && pull.base == "main" && pull.head == r.head {
+                ask = None;
+                None
+            } else {
+                Some((trigger, pull))
+            }
+        } else {
+            None
+        };
+        if let Some(trigger) = fresh {
             let (report, unread) = Box::pin(check::read_report(
                 &forge,
                 s,

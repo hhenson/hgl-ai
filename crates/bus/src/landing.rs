@@ -3,6 +3,28 @@
 use super::*;
 
 impl Bus {
+    /// Roll up the observed inactive ask and expire the purge marker too.
+    /// LastPerSubject would otherwise deliver it on every subsequent round.
+    pub async fn retire_landing_record(&self, key: &str, revision: u64) -> Result<()> {
+        if !key.starts_with(hgl_ai_proto::LANDER_ASK_PREFIX) || revision == 0 {
+            return Err(nats("retiring lander record", "expected an ask revision"));
+        }
+        let store = self.store(&self.state, KV_STATE).await?;
+        self.guarded(&self.kv_subject(KV_STATE, key), async {
+            store
+                .purge_expect_revision_with_ttl(key, revision, Duration::from_secs(1))
+                .await
+                .map_err(|e| match e.kind() {
+                    kv::UpdateErrorKind::WrongLastRevision => BusError::Conflict {
+                        key: key.to_owned(),
+                        expected: revision,
+                    },
+                    _ => nats("retiring lander record", e),
+                })
+        })
+        .await
+    }
+
     /// Subscribe before taking the snapshot. These are hints only, never evidence.
     pub async fn landing_changes(
         &self,

@@ -2253,7 +2253,7 @@ pub(super) async fn read_report<F: Forge>(
     repo: &str,
     pr: u64,
     asked: Option<&str>,
-    trigger: Option<&LandAsk>,
+    trigger: Option<(&LandAsk, LandPull)>,
 ) -> Result<(Report, Option<&'static str>)> {
     if let Some(asked) = asked {
         check_head(asked)
@@ -2262,12 +2262,14 @@ pub(super) async fn read_report<F: Forge>(
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
     let hosts = bus.hosts().await?;
-    let asks = match trigger {
-        Some(ask) => vec![ask.clone()],
-        None => queue::history(bus, s).await?,
+    let (asks, target) = match trigger {
+        Some((ask, pull)) => (vec![ask.clone()], pull),
+        None => (
+            queue::history(bus, s).await?,
+            forge.land_pull(repo, pr).await?,
+        ),
     };
     let shared = shared_facts(bus, s, repo, &rules, &hosts, asks).await?;
-    let target = forge.land_pull(repo, pr).await?;
     let open = forge.open_pr_heads(repo).await.map_err(|e| reason(&e));
     let evidence = read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?;
 

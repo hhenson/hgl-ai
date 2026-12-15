@@ -173,6 +173,31 @@ impl Rig {
         self.at(0).await;
     }
 
+    fn hold_pull_read(
+        &self,
+        offset: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let count = self
+            .fx
+            .fake
+            .calls()
+            .iter()
+            .filter(|c| c.method == Method::Get && c.path.ends_with("/pulls/7"))
+            .count();
+        let (arrived, held) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        self.fx.fake.on(
+            Method::Get,
+            "pulls/7",
+            count + offset,
+            Hook::Hold(arrived, wait),
+        );
+        (held, resume)
+    }
+
     async fn at(&self, seconds: i64) {
         let now = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(seconds);
         let mut service = Service::new(
@@ -475,6 +500,15 @@ async fn service_and_gh_land_contend_for_the_same_lease_on_one_tip() {
 
 #[tokio::test]
 async fn withdrawal_while_staging_stops_dispatch() {
+    withdrawal_stops_dispatch(false).await;
+}
+
+#[tokio::test]
+async fn withdrawal_during_final_pull_read_stops_dispatch() {
+    withdrawal_stops_dispatch(true).await;
+}
+
+async fn withdrawal_stops_dispatch(at_final_read: bool) {
     use tokio::sync::oneshot;
     let r = Rig::new().await;
     r.receipt(&r.head).await;
@@ -487,11 +521,31 @@ async fn withdrawal_while_staging_stops_dispatch() {
         _ = &mut first => panic!("service did not stage"),
         result = held => result.unwrap(),
     }
+    let resume = if at_final_read {
+        // The provider confirms the target, then the gate reads it for holds.
+        let (held, release) = r.hold_pull_read(2);
+        resume.send(()).unwrap();
+        tokio::select! {
+            _ = &mut first => panic!("did not reach final pull read"),
+            result = held => result.unwrap(),
+        }
+        release
+    } else {
+        resume
+    };
     r.withdraw().await;
+    assert!(
+        crate::land::queue::history(&r.b, &r.s)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
     resume.send(()).unwrap();
     first.await;
     r.round().await;
     assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert_eq!(r.fx.fake.merged(7), None);
     assert!(r.notices().await.is_empty());
 }
 
@@ -708,6 +762,44 @@ async fn recovery_needs_no_open_pull_list_and_keeps_the_journal_through_a_hold()
 }
 
 #[tokio::test]
+async fn delayed_acknowledgement_after_queue_confirmation_finishes_once() {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    r.fx.fake.on(
+        Method::Post,
+        "pulls/7/merge",
+        1,
+        Hook::Fail(Reply::new(500, "{}")),
+    );
+    r.round().await;
+    assert_eq!(r.records().await[0]["state"], "partial");
+    let moved = r.fx.repos.main();
+    assert_ne!(moved, r.fx.repos.base);
+    // The queue still sees an open PR. Delay the recovery read until
+    // the provider has acknowledged the previous push.
+    let (held, resume) = r.hold_pull_read(2);
+    let mut pass = Box::pin(r.round());
+    tokio::select! {
+        _ = &mut pass => panic!("no recovery read"),
+        result = held => result.unwrap(),
+    }
+    assert!(
+        r.fx.forge()
+            .resume_landing(&r.fx.target(7), Guard::new(None, None))
+            .await
+            .unwrap()
+    );
+    r.withdraw().await;
+    resume.send(()).unwrap();
+    pass.await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), moved);
+    assert!(r.notices().await.is_empty());
+    r.assert_once().await;
+}
+
+#[tokio::test]
 async fn a_saved_refusal_is_delivered_even_after_withdrawal() {
     let r = Rig::new().await;
     r.ask().await;
@@ -725,6 +817,47 @@ async fn a_saved_refusal_is_delivered_even_after_withdrawal() {
     r.round().await;
     assert_eq!(r.records().await[0]["owed"], false);
     assert_eq!(r.notices().await.len(), 1);
+}
+
+#[tokio::test]
+async fn retained_refusal_in_a_replacement_stream_closes_the_publish_gap() {
+    let old = Rig::new().await;
+    old.withdraw().await;
+    old.ask().await;
+    let (stream, seq) = old.b.notes_tail().await.unwrap();
+    let key = format!("{}{stream}.{seq}", hgl_ai_proto::LANDER_ASK_PREFIX);
+    let pause = old
+        .lander
+        .pause_write_fixture(&old.s.controller.subject(), 0);
+    let mut pass = Box::pin(old.round());
+    tokio::select! {
+        _ = &mut pass => panic!("no refusal publish"),
+        _ = pause.wait() => {}
+    }
+    drop(pass);
+    // Restore the owed record against a new Notes stream starting at 1.
+    let r = Rig::new().await;
+    let saved = old.b.state_get(&key).await.unwrap().unwrap();
+    r.b.state_put(&key, &saved.value).await.unwrap();
+    let pause = r.lander.pause_write_fixture(&key, 0);
+    let mut pass = Box::pin(r.round());
+    tokio::select! {
+        _ = &mut pass => panic!("no notice checkpoint"),
+        _ = pause.wait() => {}
+    }
+    drop(pass);
+    assert!(r.b.notes_tail().await.unwrap().1 < seq);
+    assert_eq!(r.notices().await.len(), 1);
+    assert_eq!(r.records().await[0]["owed"], true);
+    // Detect an attempted send even inside JetStream's deduplication window.
+    let retry = r.lander.pause_write_fixture(&r.s.controller.subject(), 0);
+    tokio::select! {
+        _ = r.round() => {}
+        _ = retry.wait() => panic!("republished the retained refusal"),
+    }
+    assert_eq!(r.records().await[0]["owed"], false);
+    r.round().await;
+    assert!(r.records().await.is_empty());
 }
 
 #[tokio::test]
