@@ -863,6 +863,109 @@ async fn repeated_resume_failures_leave_other_claims_cancellations_and_verdicts_
     t.r.stop().await;
 }
 
+#[tokio::test]
+async fn a_bad_deferred_order_leaves_other_repositories_and_sweeps_live() {
+    let Some(mut t) = Rig::start().await else {
+        return;
+    };
+    let fx = t.forge(&t.r.head, &t.r.m1);
+    t.ready(&t.r.head, "[codex] Ready").await;
+    t.look(&fx).await;
+    let next = commit_on(&t.r.seed, "eight", &t.r.m1, "eight", "8");
+    fx.api.set(|r| {
+        r.pulls.get_mut(&7).unwrap().head = MERGE.into();
+        r.pull(8, &next);
+    });
+    t.s.repos.push("alpha".into());
+    let gate = t.s.gates.entry("alpha".into()).or_default();
+    gate.train = true;
+    gate.ahead = true;
+    gate.verdicts = vec![t.r.name.into()];
+    let at = hgl_ai_proto::utc_stamp(t.clock.now());
+    let mut ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    ledger["prs"]["alpha#7"] = serde_json::json!({
+        "head": t.r.head, "main":t.r.m1, "author":"w1", "at":at
+    });
+    ledger["prs"]["demo#8"] = serde_json::json!({
+        "head":next, "main":t.r.m1, "author":"w1", "at":at
+    });
+    t.put_ledger(ledger).await;
+    t.r.b.state_put("train.order.alpha", "8 8").await.unwrap();
+    t.look(&fx).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
+    assert_eq!(jobs[1].0.issue, 8);
+    let rev = t.r.rev().await;
+    let key = hgl_ai_proto::build::verdict_key("demo", 8, t.r.name, &next, &t.r.m1, rev);
+    let value = format!("{next} {} pass {} parked r{rev}", t.r.m1, jobs[1].0.id);
+    t.r.b.state_put(&key, &value).await.unwrap();
+    t.look(&fx).await;
+    let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    assert_eq!(ledger["prs"]["alpha#7"]["asked"], false);
+    assert!(ledger["prs"].get("demo#8").is_none(), "{ledger}");
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn repairing_the_order_immediately_releases_an_open_ready() {
+    let Some(mut t) = Rig::start().await else {
+        return;
+    };
+    let gate = t.s.gates.get_mut("demo").unwrap();
+    gate.train = true;
+    gate.ahead = true;
+    let fx = t.forge(&t.r.head, &t.r.m1);
+    let bus = &t.r.b;
+    bus.state_put("train.order.demo", "7 7").await.unwrap();
+    t.ready(&t.r.head, "[codex] Ready").await;
+    t.look(&fx).await;
+    assert!(t.jobs().await.is_empty());
+    let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    assert_eq!(ledger["prs"]["demo#7"]["asked"], false);
+    assert_eq!(ledger["prs"]["demo#7"]["main"], t.r.m1);
+    bus.state_put("train.order.demo", "7").await.unwrap();
+    t.look(&fx).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    t.look(&fx).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_released_closed_claim_retires_only_at_the_observed_revision() {
+    use crate::forge::http::Method;
+    let Some(t) = Rig::start().await else { return };
+    let fx = t.closed_forge(&t.r.head);
+    let claim = serde_json::json!({"prs":{"demo#7":{
+        "head":t.r.head, "author":"w1", "main":t.r.m1,
+        "at":hgl_ai_proto::utc_stamp(t.clock.now())
+    }}});
+    t.put_ledger(claim.clone()).await;
+    let (arrived, held) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    fx.api
+        .on(Method::Get, "pulls/7", 1, Hook::Hold(arrived, wait));
+    let mut look = Box::pin(t.look(&fx));
+    tokio::select! {
+        _ = &mut look => panic!("missed closure read"),
+        result = held => result.unwrap(),
+    }
+    // A new claim can have the very same head and second-resolution stamp.
+    t.put_ledger(claim).await;
+    let replacement = t.r.b.state_get(at_ready::KEY).await.unwrap().unwrap();
+    resume.send(()).unwrap();
+    look.await;
+    let current = t.r.b.state_get(at_ready::KEY).await.unwrap().unwrap();
+    assert_eq!(current.revision, replacement.revision);
+    t.look(&fx).await;
+    t.look(&fx).await;
+    assert_eq!(pulls_read(&fx), 2);
+    assert!(!t.ledger().await.contains("demo#7"));
+    assert!(t.jobs().await.is_empty());
+    t.r.stop().await;
+}
+
 /// The loser of a claim moves the cursor past the Ready and the winner stops after the
 /// claim: the claim is asked once, by a later look, not by the Ready.
 #[tokio::test]

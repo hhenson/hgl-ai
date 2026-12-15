@@ -611,6 +611,7 @@ async fn a_child_of_a_dropped_tip_cannot_block_a_divergent_peer() {
 async fn dropped_branch(priority: &str) {
     let mut t = Rig::start(false).await;
     t.s.gates.get_mut("demo").unwrap().train = true;
+    t.s.gates.get_mut("demo").unwrap().batch_landing = true;
     let shared = t.b.clone();
     t.r.head = commit_on(&t.r.seed, "feature", &shared, "withdrawn", "withdrawn");
     t.b = commit_on(&t.r.seed, "b", &shared, "sibling", "sibling");
@@ -639,7 +640,12 @@ async fn dropped_branch(priority: &str) {
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].base.as_ref(), Some(&t.main));
+    for (pr, head) in [(7, &t.r.head), (8, &t.b), (9, &t.c)] {
+        let tree = git(&t.r.seed, &["merge-tree", "--write-tree", &t.main, head]);
+        t.pass(pr, t.r.name, head, &t.main, &tree).await;
+    }
     fx.run(async {
+        use crate::land::check::{Status, check};
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
         let order = crate::gate::order::Preference::for_gate(bus, "demo", true)
             .await
@@ -652,6 +658,54 @@ async fn dropped_branch(priority: &str) {
                 blocker
             );
         }
+        let peer = check(&forge, &fx.s, bus, "demo", 8, Some(&t.b))
+            .await
+            .unwrap();
+        assert!(
+            peer.lines[..7].iter().all(|l| l.status == Status::Holds),
+            "{}",
+            peer.text()
+        );
+        assert_eq!(peer.lines[8].status, Status::Holds, "{}", peer.text());
+        assert!(peer.ready_too.is_empty());
+        let withdrawn = check(&forge, &fx.s, bus, "demo", 7, Some(&t.r.head))
+            .await
+            .unwrap();
+        assert_eq!(
+            withdrawn.lines[4].status,
+            Status::Missing,
+            "{}",
+            withdrawn.text()
+        );
+        assert!(withdrawn.lines[4].record.contains("dropped"));
+        assert_eq!(withdrawn.ready_too, [8]);
+
+        // Readmission at the same head supersedes the exact departure.
+        bus.state_put(
+            "train.demo",
+            &json!({
+                "cars":[{"pr":7, "head":t.r.head}],
+                "left":[{"pr":7, "why":"dropped", "dropped_head":t.r.head}]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+        let admitted = check(&forge, &fx.s, bus, "demo", 7, Some(&t.r.head))
+            .await
+            .unwrap();
+        assert!(
+            admitted.lines[..7]
+                .iter()
+                .all(|l| l.status == Status::Holds),
+            "{}",
+            admitted.text()
+        );
+        let peer = check(&forge, &fx.s, bus, "demo", 8, Some(&t.b))
+            .await
+            .unwrap();
+        assert_eq!(peer.ready_too, [7]);
+        assert!(peer.lines[4].record.contains("stacked on #7"));
     })
     .await;
     t.r.stop().await;

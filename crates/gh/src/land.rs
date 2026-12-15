@@ -14,6 +14,7 @@ pub mod check;
 pub mod citations;
 pub(crate) mod history;
 pub mod queue;
+pub mod service;
 
 use std::time::{Duration, Instant};
 
@@ -218,6 +219,11 @@ pub async fn land<G: Gh>(
 /// The caller that selected a front revalidates it under the landing lock
 /// on every open-PR attempt, after reconciliation and before the gate.
 pub(crate) trait FrontCheck: Sync {
+    /// A service ask still owns its recovery notice after withdrawal.
+    fn service_dispatch(&self) -> Option<(&str, &std::sync::OnceLock<String>)> {
+        None
+    }
+
     fn current<'a>(
         &'a self,
         lock: &'a LandLock,
@@ -413,8 +419,20 @@ async fn land_locked<G: Gh>(
     front: Option<&dyn FrontCheck>,
 ) -> Result<(Landing, String)> {
     let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
+    let journal = front
+        .and_then(FrontCheck::service_dispatch)
+        .map(|(ask, primary)| service::Journal {
+            bus,
+            lock,
+            ask,
+            primary,
+            recovery: None,
+        });
     let forge = match landing_forge(gh, s, repo, Some(bus)) {
-        Ok(f) => f,
+        Ok(f) => match &journal {
+            Some(journal) => f.with_landing_journal(journal),
+            None => f,
+        },
         Err(Error::Unsupported(op)) => {
             gate::alert_unsupported_once(s, bus, repo, number, head, &op).await;
             return Err(Error::Unsupported(op));

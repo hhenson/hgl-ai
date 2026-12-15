@@ -16,6 +16,44 @@ use crate::{Error, Result, invalid};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 
+pub(super) enum PushStatus {
+    Pushed,
+    Rejected,
+}
+
+// Require Git's complete, single-ref porcelain report for this exact update.
+// In particular a remote failure (no status received) is ambiguous.
+fn rejected(stdout: &[u8], refspec: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let (Some(to), Some(status), Some("Done"), None) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return false;
+    };
+    to.starts_with("To ")
+        && status
+            .strip_prefix(&format!("!\t{refspec}\t"))
+            .is_some_and(|s| s.starts_with("[remote rejected] (") || s.starts_with("[rejected] ("))
+}
+
+#[cfg(test)]
+#[test]
+fn only_an_explicit_rejection_for_the_requested_ref_excludes_a_push() {
+    let spec = "abc:refs/heads/main";
+    let report = |status: &str| format!("To origin\n!\t{spec}\t{status} (reason)\nDone\n");
+    for status in ["[rejected]", "[remote rejected]"] {
+        let text = report(status);
+        assert!(rejected(text.as_bytes(), spec));
+        assert!(!rejected(text.as_bytes(), "def:refs/heads/main"));
+        assert!(!rejected(text.trim_end_matches("Done\n").as_bytes(), spec));
+    }
+    assert!(!rejected(report("[remote failure]").as_bytes(), spec));
+    assert!(!rejected(b"", spec));
+}
+
 /// Provider-owned Git HTTP authentication. Credentials are passed only via scoped
 /// `GIT_CONFIG_*` environment variables, never in command arguments or error text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,9 +263,25 @@ impl GitWorkspace {
         target_ref: &str,
         expected_old: Option<&str>,
     ) -> Result<()> {
+        match self
+            .push_ref_status(endpoint, commit, target_ref, expected_old)
+            .await?
+        {
+            PushStatus::Pushed => Ok(()),
+            PushStatus::Rejected => Err(invalid("git push failed")),
+        }
+    }
+
+    pub(super) async fn push_ref_status(
+        &self,
+        endpoint: &GitEndpoint,
+        commit: &str,
+        target_ref: &str,
+        expected_old: Option<&str>,
+    ) -> Result<PushStatus> {
         hgl_ai_proto::check_head(commit)?;
         let refspec = format!("{commit}:{target_ref}");
-        let mut args = vec!["push", "--quiet"];
+        let mut args = vec!["push", "--quiet", "--porcelain"];
         let lease;
         if let Some(old) = expected_old {
             if !old.is_empty() {
@@ -239,8 +293,16 @@ impl GitWorkspace {
         args.push("--");
         args.push(&endpoint.url);
         args.push(&refspec);
-        self.run_checked(&args, Some(endpoint), None).await?;
-        Ok(())
+        let mut cmd = self.base_command(Some(endpoint))?;
+        cmd.env("LC_ALL", "C").args(args);
+        let out = exec_with_timeout(cmd, None, "push").await?;
+        if out.status.success() {
+            Ok(PushStatus::Pushed)
+        } else if out.status.code() == Some(1) && rejected(&out.stdout, &refspec) {
+            Ok(PushStatus::Rejected)
+        } else {
+            Err(invalid("git push failed"))
+        }
     }
 
     /// Read `full_ref` (for example `refs/heads/main`) on `endpoint` without fetching.

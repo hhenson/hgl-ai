@@ -31,22 +31,22 @@ impl Gh for NoGh {
     }
 }
 
-/// A smart-HTTP Git remote serving one bare repository through `git http-backend`. A
-/// request whose `Authorization` is not `expected` gets 401; each request's value is kept.
 #[derive(Default)]
 struct GitReads {
     headers: Vec<Option<String>>,
     fetches: usize,
 }
 
-struct GitHttp {
-    url: String,
+/// A smart-HTTP Git remote serving one bare repository through `git http-backend`. A
+/// request whose `Authorization` is not `expected` gets 401; each request's value is kept.
+pub(crate) struct GitHttp {
+    pub(crate) url: String,
     seen: Arc<Mutex<GitReads>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl GitHttp {
-    async fn serve(bare: &std::path::Path, path: &str, expected: String) -> Self {
+    pub(crate) async fn serve(bare: &std::path::Path, path: &str, expected: String) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/{path}", listener.local_addr().unwrap());
         let root = bare.parent().unwrap().to_path_buf();

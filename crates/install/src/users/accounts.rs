@@ -169,6 +169,7 @@ pub const WRITE_NARROWED: &[&str] = &[
     "idle-intake-ack.>",
     "controller.runbook",
     "controller.runbook.>",
+    hgl_ai_proto::LANDER_KEYS,
     "forge.findings.>",
     hgl_ai_proto::KEY_FORGE_FIXES,
     hgl_ai_proto::INBOX_RELEASE_KEYS,

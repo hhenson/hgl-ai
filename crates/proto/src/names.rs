@@ -27,6 +27,13 @@ pub const KV_STATE: &str = "HGL_STATE";
 /// The controller's decision log in `HGL_STATE` (OWN-8).
 pub const KEY_DECISIONS: &str = "decisions.log";
 
+/// Under the existing lander-only grant even before a grants reload. Runbook
+/// history is confined to the sibling r<N> keys.
+pub const LANDER_KEYS: &str = "controller.runbook.lander.>";
+pub const LANDER_HEARTBEAT: &str = "controller.runbook.lander.heartbeat";
+pub const LANDER_ASK_PREFIX: &str = "controller.runbook.lander.ask.";
+pub const LANDER_SUBMISSION_PREFIX: &str = "controller.runbook.lander.submission.";
+
 /// The coordinator's operator inbox snapshot (hgl-ai#2110). It suppresses
 /// owner pages, so only the coordinator writes it.
 pub const KEY_COORD_OPERATOR: &str = "coord.operator";

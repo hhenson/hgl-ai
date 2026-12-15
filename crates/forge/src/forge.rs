@@ -559,6 +559,50 @@ pub struct PullReview {
     pub body: String,
 }
 
+/// The PR read after both hosts confirmed the staged merge.
+pub enum LandingCheckpoint {
+    /// The forge acknowledged the exact merge at the original head.
+    Marked(Box<PullRequest>),
+    /// The original ask ended without acknowledgement. A base change
+    /// closes the ask while leaving the retargeted PR untouched.
+    Closed { retargeted: bool },
+    /// The PR acquired a new head that needs its own review.
+    HeadMoved(String),
+}
+
+/// Record a post-push result before the provider drops the staged ref.
+pub trait LandingJournal: Sync {
+    /// Original base and merge, only for the ask that dispatched this push.
+    fn recovery_stage(&self) -> Option<(&str, &str)>;
+
+    /// Durable proof the worker stopped before pushing or Git rejected
+    /// this exact attempt. The main histories must still be checked.
+    fn submission_excluded(&self) -> bool;
+
+    /// Retain the exact primary push before attempting replication.
+    fn primary_confirmed<'a>(
+        &'a self,
+        target: &'a LandingTarget,
+        merge: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+    /// Bind a prior direct push to the service ask after verifying its
+    /// parents and primary history, before any mirror repair or forge mark.
+    fn adopt<'a>(
+        &'a self,
+        target: &'a LandingTarget,
+        base: &'a str,
+        merge: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+    fn record<'a>(
+        &'a self,
+        target: &'a LandingTarget,
+        merge: &'a str,
+        outcome: &'a LandingCheckpoint,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+}
+
 /// Domain checks invoked by [`Forge::merge_at_head`] before submitting the merge write.
 ///
 /// Providers run any provider-specific preparation (such as GitHub's landing gate approval)
@@ -593,8 +637,15 @@ pub trait LandingChecks: Sync {
 
     /// Persist the start of a potentially successful submission. Call after
     /// preflight, immediately before the merge request or push to main.
+    /// Supply the staged commit when pushing an already constructed merge.
     /// An error here must prevent that write.
-    fn before_dispatch(&self) -> impl Future<Output = Result<()>> + Send {
+    fn before_dispatch(&self, _staged: Option<&str>) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Only for a pre-submission stop or a definite primary rejection.
+    /// A transport failure or missing status must leave submission pending.
+    fn push_stopped(&self) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
 
@@ -1814,6 +1865,14 @@ pub fn for_repo<'a, G: Gh>(
 }
 
 impl<'a, G> Adapter<'a, G> {
+    /// Cover both the initial push and completion of an earlier staged landing.
+    pub fn with_landing_journal(mut self, journal: &'a dyn LandingJournal) -> Self {
+        if let Self::Forgejo(f) = &mut self {
+            f.landing_journal = Some(journal);
+        }
+        self
+    }
+
     /// Give the provider the hub for its own records (FORGE-5's finding records). A
     /// provider that keeps none ignores it; no caller reads them.
     pub fn with_hub(self, hub: Option<&'a Bus>) -> Self {
@@ -2376,7 +2435,7 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     async fn resume_landing(&self, target: &LandingTarget, guard: Guard<'_>) -> Result<bool> {
         match self {
             Self::Github(f) => f.resume_landing(target, guard).await,
-            Self::Forgejo(f) => f.resume_landing(target, guard).await,
+            Self::Forgejo(f) => Box::pin(f.resume_landing(target, guard)).await,
         }
     }
 

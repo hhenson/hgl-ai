@@ -893,7 +893,7 @@ impl Forge for StubForge {
                 LandingAttempt::default(),
             ));
         }
-        checks.before_dispatch().await?;
+        checks.before_dispatch(None).await?;
         self.merge_calls.fetch_add(1, Ordering::SeqCst);
         self.write_calls.fetch_add(1, Ordering::SeqCst);
         let sub = match &*self.submit_merge_res.lock().unwrap() {
