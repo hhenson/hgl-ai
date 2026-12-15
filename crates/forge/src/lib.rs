@@ -304,6 +304,16 @@ fn repo_credentials(
 
 impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
+        Self::load(cfg, Some(cfg.github.routing_coordinator()?))
+    }
+
+    /// Task checkout and standing-comment reads do not route notes. Keep their
+    /// forge configuration usable independently of the typed Ready destination.
+    pub fn for_task_reads(cfg: &Config) -> Result<Settings> {
+        Self::load(cfg, None)
+    }
+
+    fn load(cfg: &Config, coordinator: Option<Seat>) -> Result<Settings> {
         let g = &cfg.github;
         g.validate_repo_names().map_err(invalid)?;
         if let Some(release) = &cfg.release {
@@ -347,24 +357,12 @@ impl Settings {
             .map(|s| s.binding.runtime.to_string())
             .unwrap_or_else(|| "claude".to_string());
         let controller = cfg.controller()?;
-        let coord_seat = Seat::new(g.coord_seat.clone())?;
-        if g.repos.iter().any(|repo| g.routes_notes(repo))
-            && (coord_seat.is_reserved() || coord_seat == controller)
-        {
-            return Err(invalid(
-                "github.coord_seat must be a separate seat for review routing",
-            ));
-        }
-        for (repo, pool) in &g.review_pools {
-            if pool
-                .all_seats()
-                .any(|seat| seat.is_reserved() || *seat == controller || *seat == coord_seat)
-            {
-                return Err(invalid(format!(
-                    "github.review_pools.{repo}: give reviewer seats"
-                )));
-            }
-        }
+        let review_pools = if coordinator.is_some() {
+            g.review_pools.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let coord_seat = coordinator.unwrap_or_else(|| controller.clone());
         let resolved_repos: BTreeMap<String, forge::ResolvedRepo> = cfg
             .resolve_forge_repos()
             .map_err(|e| invalid(e.to_string()))?
@@ -433,7 +431,7 @@ impl Settings {
             hold_below: g.hold_below,
             queue_priority: g.queue_priority.clone(),
             work_labels: g.work_labels.clone(),
-            review_pools: g.review_pools.clone(),
+            review_pools,
             spec_repos: g.spec_repos.clone(),
             global_paths: g.global_paths.clone(),
             hygiene_files: regexes("github.hygiene_files", &g.hygiene_files)?,
@@ -460,6 +458,25 @@ impl Settings {
             data_dir: cfg.data_dir()?,
             api_retry: Duration::from_secs(2),
         })
+    }
+
+    /// Manual deployments may have no separate coordinator inbox.
+    pub fn review_coordinator(&self) -> Option<&Seat> {
+        (self.coord_seat != self.controller && !self.coord_seat.is_reserved())
+            .then_some(&self.coord_seat)
+    }
+
+    pub fn is_review_inbox(&self, recipient: &Seat) -> bool {
+        recipient == &self.controller || Some(recipient) == self.review_coordinator()
+    }
+
+    /// Review history spans both destinations across changes in routing and sender pools.
+    pub fn review_inboxes(&self) -> Vec<Seat> {
+        let mut seats = vec![self.controller.clone()];
+        if let Some(coord) = self.review_coordinator() {
+            seats.push(coord.clone());
+        }
+        seats
     }
 
     pub fn work_labels(&self, repo: &str) -> &WorkLabels {
