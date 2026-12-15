@@ -334,8 +334,8 @@ pub(super) async fn wait_drained(
 }
 
 /// The host's open turns, including strays whose checkouts are gone.
-/// Read-only: nothing is created or followed through a link; an error (a missing
-/// directory, a replacement) counts as free.
+/// Resolve the configured work root like the bridge. The scan is read-only,
+/// skips linked children and counts missing or unreadable paths as free.
 #[cfg(not(unix))]
 fn open_turns(_work_root: &Path) -> usize {
     0
@@ -343,10 +343,10 @@ fn open_turns(_work_root: &Path) -> usize {
 
 #[cfg(unix)]
 fn open_turns(work_root: &Path) -> usize {
-    if !work_root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    let Ok(root) = work_root.canonicalize() else {
         return 0;
-    }
-    stable_open_turns(work_root) + legacy_open_turns(work_root)
+    };
+    stable_open_turns(&root) + legacy_open_turns(&root)
 }
 
 /// During the first handover the outgoing bridge still uses in-tree locks.
@@ -1643,6 +1643,7 @@ mod tests {
         let task = work.join("w1/demo-7");
         std::fs::create_dir_all(&task).unwrap();
         std::os::unix::fs::symlink(&task, work.join("w1/alias")).unwrap();
+        std::os::unix::fs::symlink(work.join("w1"), work.join("w2")).unwrap();
         let old = std::fs::File::create(task.join("turn.lock")).unwrap();
         old.try_lock().unwrap();
         assert_eq!(open_turns(work), 2, "old and new turns during handover");
@@ -1651,9 +1652,9 @@ mod tests {
         assert_eq!(open_turns(linked.path()), 0, "skip a linked clones parent");
         let alias = linked.path().join("work");
         std::os::unix::fs::symlink(work, &alias).unwrap();
-        assert_eq!(open_turns(&alias), 0, "skip a linked work root");
+        assert_eq!(open_turns(&alias), 2, "resolve only the configured root");
         held_file.unlock().unwrap();
-        assert_eq!(open_turns(work), 1, "only the old bridge is running");
+        assert_eq!(open_turns(&alias), 1, "only the old bridge is running");
         old.unlock().unwrap();
         assert_eq!(open_turns(work), 0);
     }

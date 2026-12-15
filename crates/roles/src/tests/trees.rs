@@ -68,6 +68,22 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
             ready: h.ready.clone(),
         },
     );
+    // Confinement alone accepts an in-root link. Salvage must not take
+    // the target seat's lock for a displaced record under another name.
+    let alias = Seat::new("w2").unwrap();
+    let linked = h.work().join(alias.as_str());
+    std::os::unix::fs::symlink(dir.parent().unwrap(), &linked).unwrap();
+    let mut displaced = generation.clone();
+    displaced.seat = alias.clone();
+    let error = roles
+        .salvage(&bridge, &alias, &displaced)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("must be a real directory"),
+        "{error}"
+    );
+    std::fs::remove_file(linked).unwrap();
     let path = FileLock::try_turn(&h.work(), &dir)
         .unwrap()
         .unwrap()

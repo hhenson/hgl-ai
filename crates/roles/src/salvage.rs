@@ -33,7 +33,8 @@ impl Service {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(BusError::Nats(e.to_string())),
         }
-        let dir = layout
+        // Preserve the requested spelling so the lock can reject a linked seat.
+        layout
             .confine_existing(&dir)
             .map_err(|e| BusError::Nats(e.to_string()))?;
         let matches_generation = || -> hgl_ai_bus::Result<bool> {

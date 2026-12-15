@@ -135,6 +135,7 @@ impl FileLock {
                 "turn lock names must be ASCII",
             ));
         }
+        check_turn_dirs(dir)?;
         // Seat names are lowercase. Repository names allow mixed ASCII case
         // and even individual directories can have case folding enabled.
         let task = task.to_ascii_lowercase();
@@ -283,7 +284,10 @@ impl FileLock {
             .as_os_str()
             .as_encoded_bytes();
         let acquire = || try_flock(&lock.file).map(|taken| taken.then_some(()));
-        if patient_turn(acquire).await?.is_none() {
+        let acquired = patient_turn(acquire).await?.is_some();
+        // A missing directory may have appeared while waiting for a stray.
+        check_turn_dirs(dir)?;
+        if !acquired {
             // Dispatch and salvage checked the generation of this exact
             // tree. Their evidence does not cover a case-folded sibling.
             if matches!(purpose, Purpose::Reap(_)) {
@@ -314,6 +318,7 @@ impl FileLock {
             if patient_turn(acquire).await?.is_none() {
                 return Ok(TurnLock::Busy("a process survived the reap".into()));
             }
+            check_turn_dirs(dir)?;
         }
         if matches!(purpose, Purpose::Start) {
             owner.set_len(0)?;
@@ -377,6 +382,28 @@ impl FileLock {
         use std::os::unix::fs::MetadataExt;
         self.file.metadata().ok().map(|m| (m.dev(), m.ino()))
     }
+}
+
+/// The lock names a lexical seat/task pair. Resolving a link below the
+/// configured root could give one working directory two independent locks.
+/// Check the seat first, even when the task is missing or a dangling link.
+fn check_turn_dirs(dir: &Path) -> std::io::Result<()> {
+    let dir = dir.components().as_path();
+    let seat = dir.parent().expect("validated seat and task");
+    for path in [seat, dir] {
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} must be a real directory", path.display()),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 async fn patient_turn<T>(
@@ -527,6 +554,39 @@ mod tests {
         let alias = root.path().join("w1/\u{212a}-7");
         let error = FileLock::try_turn(root.path(), &alias).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn linked_seats_and_tasks_cannot_start_a_second_turn_in_one_directory() {
+        use std::os::unix::fs::symlink;
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let inbox = root.join("w1/_inbox");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let held = start(root, &inbox).await;
+        held.input(b"first prompt").unwrap();
+        std::fs::create_dir(root.join("w2")).unwrap();
+        symlink(&inbox, root.join("w2/_inbox")).unwrap();
+        symlink(root.join("w1"), root.join("w3")).unwrap();
+        symlink(&inbox, root.join("w2/demo-7")).unwrap();
+        for alias in ["w2/_inbox", "w3/_inbox", "w2/demo-7"] {
+            let dir = root.join(alias);
+            assert_eq!(dir.canonicalize().unwrap(), inbox.canonicalize().unwrap());
+            for purpose in [
+                Purpose::Start,
+                Purpose::Inspect,
+                Purpose::Reap(Duration::ZERO),
+            ] {
+                assert!(
+                    matches!(
+                        FileLock::turn(root, &dir, purpose).await,
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput
+                    ),
+                    "accepted {alias}"
+                );
+            }
+        }
+        assert_eq!(std::fs::read(held.path()).unwrap(), b"first prompt");
     }
 
     #[tokio::test(start_paused = true)]

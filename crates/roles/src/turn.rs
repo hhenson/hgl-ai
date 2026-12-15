@@ -613,6 +613,13 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
         // The directory, its tree, and its turn lock.
         let (dir, held, file, start) = match &job.target {
             Target::Inbox => {
+                // Reject linked seats and inboxes before creating tmp/ or build/.
+                let inbox = self
+                    .trees
+                    .layout()
+                    .inbox_dir(&name)
+                    .map_err(|e| Outcome::PrepFailed(e.to_string()))?;
+                let held = take_lock(self.trees.layout().root(), &inbox).await?;
                 let trees = self.trees.clone();
                 let n = name.clone();
                 let dir = match tokio::task::spawn_blocking(move || trees.ensure_inbox(&n)).await {
@@ -620,7 +627,6 @@ impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
                     Ok(Err(e)) => return Err(Outcome::PrepFailed(e.to_string())),
                     Err(e) => return Err(Outcome::PrepFailed(e.to_string())),
                 };
-                let held = take_lock(self.trees.layout().root(), &dir).await?;
                 (dir, held, None, None)
             }
             Target::Tree { task, review } => {
