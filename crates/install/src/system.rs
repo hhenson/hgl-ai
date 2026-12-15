@@ -21,6 +21,16 @@ use crate::{Result, io_at, load_config, other, save_config};
 pub(crate) const LANDER_UNIT: &str = "hgl-ai-lander.service";
 pub(crate) const LANDER_CONFIG: &str = "/etc/hgl-ai/landing.toml";
 
+fn lander_unit_path() -> String {
+    format!("/etc/systemd/system/{LANDER_UNIT}")
+}
+
+// The account or landing configuration may already have been removed.
+// Teardown follows the installed unit, independently of startup opt-in.
+fn lander_installed(sys: &dyn System) -> bool {
+    sys.env().os == Os::Linux && sys.exists(Path::new(&lander_unit_path()))
+}
+
 // Separate from specs(): the hub account must neither read landing.toml nor
 // start the lander on install. Like the helper, use [hub] token_file there.
 fn install_lander(root: &mut Root<'_>) -> Result<()> {
@@ -61,7 +71,7 @@ ln -T "$t" "$2""#;
             publish,
             "sh",
             LANDER_CONFIG,
-            &format!("/etc/systemd/system/{LANDER_UNIT}"),
+            &lander_unit_path(),
             &unit,
         ]),
     )
@@ -207,6 +217,17 @@ impl Root<'_> {
     /// is quoted for a POSIX shell: the script runs as it reads.
     fn step(&mut self, why: &str, cmd: Cmd) -> Result<()> {
         self.attempt(why, cmd)?.map(drop)
+    }
+
+    /// Stop a saved teardown script on failure, just as an interactive
+    /// failure stops the caller before the next unit or a purge.
+    fn teardown_step(&mut self, why: &str, cmd: Cmd) -> Result<()> {
+        if self.print_only {
+            self.script.push(format!("# {why}\nsudo {cmd} || exit 1"));
+            Ok(())
+        } else {
+            self.step(why, cmd)
+        }
     }
 
     /// [`Self::step`] for a caller that goes on after a failed command: that failure
@@ -1224,6 +1245,12 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
         Service::Slack,
     ];
     if verb == "stop" {
+        if lander_installed(sys) {
+            root.teardown_step(
+                "stop the lander before the hub",
+                Cmd::new("systemctl").args(["stop", LANDER_UNIT]),
+            )?;
+        }
         svcs.reverse();
     }
     for s in svcs {
@@ -1278,6 +1305,14 @@ fn daemon_loaded(sys: &dyn System, s: Service) -> bool {
 const RELEASE_LOOKS: u32 = 50;
 const RELEASE_PAUSE: Duration = Duration::from_millis(100);
 
+fn remove_systemd_unit(root: &mut Root<'_>, unit: &str, path: &str) -> Result<()> {
+    root.teardown_step(
+        &format!("stop {unit}"),
+        Cmd::new("systemctl").args(["disable", "--now", unit]),
+    )?;
+    root.teardown_step(&format!("remove {path}"), Cmd::new("rm").args(["-f", path]))
+}
+
 /// Remove the server side's services; with `purge`, its user and home too. On macOS
 /// only a loaded daemon is booted out, and every installed plist is removed even if
 /// that fails; a daemon loaded after that is an error, and nothing is purged.
@@ -1301,6 +1336,9 @@ pub fn uninstall(
         Service::Hub,
     ];
     let mut failed = Vec::new();
+    if lander_installed(sys) {
+        remove_systemd_unit(&mut root, LANDER_UNIT, &lander_unit_path())?;
+    }
     for s in services {
         if os == Os::MacOs {
             service::checked_launchd_label(sys, s, true)?;
@@ -1311,14 +1349,7 @@ pub fn uninstall(
                 if s == Service::Slack && !sys.exists(Path::new(&path)) {
                     continue;
                 }
-                root.step(
-                    &format!("stop {}", s.unit()),
-                    Cmd::new("systemctl").args(["disable", "--now", &s.unit()]),
-                )?;
-                root.step(
-                    &format!("remove {path}"),
-                    Cmd::new("rm").args(["-f", &path]),
-                )?;
+                remove_systemd_unit(&mut root, &s.unit(), &path)?;
             }
             Os::MacOs => {
                 let state = service::system_state(sys, s);
@@ -1409,6 +1440,8 @@ mod tests {
     use super::*;
     use crate::Output;
     use crate::sys::fake::Fake;
+
+    mod lander;
 
     fn fake(d: &Path, os: Os, user_exists: bool) -> Fake {
         let f = Fake::new(d, os);

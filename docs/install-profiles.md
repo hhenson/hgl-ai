@@ -407,6 +407,11 @@ the following on #2148. Keep secrets and private paths out of the record.
    account, no hub credential override and `Restart=on-failure`. Verify
    disabled and inactive before the first switch.
 
+On Linux, `server stop` stops the installed lander before the hub.
+`server start` leaves lander startup to the operator. Both `server uninstall`
+and `server uninstall --purge` disable, stop and remove the lander unit
+before removing the hub. Complete the handback below before uninstalling.
+
 **Exclusive switch.** Stop new asks. Reconcile or withdraw open asks and
 finish outstanding journals and notifications under the sole current runner.
 Save fresh `hgl-ai --json land pending` output showing no hgl-ai asks on
