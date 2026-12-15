@@ -132,9 +132,9 @@ struct Entry {
     /// The ask was made; until then a look after [`RESUME`] makes it.
     #[serde(default)]
     asked: bool,
-    /// The main observed by the gate. An unasked claim with a main was
-    /// deferred to the projection. Keep the strict ledger schema readable
-    /// by older coordinators, which resume all unasked claims after RESUME.
+    /// An unasked claim with a main and no verdict names was deferred to
+    /// the projection. Keep the strict ledger schema readable by older
+    /// coordinators, which resume all unasked claims after RESUME.
     #[serde(default)]
     main: String,
     /// Joined builds write verdicts under their original head and base.
@@ -486,7 +486,7 @@ async fn resume<P: Ports>(
     let now = at.clock.now();
     for (name, claim) in ledger.prs.clone() {
         let (repo, pr) = split(&name)?;
-        let deferred = !claim.asked && !claim.main.is_empty();
+        let deferred = !claim.asked && !claim.main.is_empty() && claim.names.is_empty();
         let due = parse_stamp(&claim.at)
             .is_some_and(|t| (deferred || now - t >= RESUME) && now - t <= KEEP);
         if claim.asked || !due || !wants(s, repo) {
