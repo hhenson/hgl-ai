@@ -32,6 +32,7 @@ pub(crate) use crate::land::check as land_check;
 pub(crate) mod carry;
 pub(crate) mod clean;
 pub(crate) mod generated;
+pub(crate) mod order;
 pub(crate) mod owner_questions;
 pub(crate) mod policy;
 pub(crate) mod signoff;
@@ -2177,7 +2178,8 @@ async fn fill<F: Forge>(
         }
         Need::Predecessor => {
             f.predecessor = Some(
-                stack::predecessor(forge, repo, n, &head, main, f.verdict_base.as_deref()).await?,
+                stack::predecessor(forge, repo, n, &head, main, f.verdict_base.as_deref(), bus)
+                    .await?,
             );
         }
         Need::Parents => {

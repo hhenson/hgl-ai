@@ -999,17 +999,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     With `[github.gate.<repo>] ahead = false`, a single request asks on `main`
     and `--ahead` projects the supplied order up to the first conflict or invalid PR,
     cancelling obsolete queued jobs and listing superseded running ones.
-  - **Clean queue** (hgl-ai#2057, #2072). With `ahead` enabled, only the coordinator
-    projects PRs passing Land items 1–4 and 6–7. Unblocked PRs keep their
-    recorded places. A changed head keeps its place only for the same projected
-    tree. Holds remove a PR. New and returning PRs join at the back, breaking
-    simultaneous ties by PR number. A PR waits outside until its open
-    predecessors can join, including siblings that win a shared-history tie
-    and a lower-numbered pull request at the same commit.
-    A newly discovered predecessor missing from a queued car's prefix ejects
-    that dependent car. For shared unlanded history, projection and landing
-    break cycles by fewest open tips contained,
-    then lowest PR number. On each Ready watcher pass the coordinator fills
+  - **Clean queue** (hgl-ai#2057, #2072, #2274). With `ahead` enabled, only the coordinator
+    projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. The coordinator
+    takes eligible PRs in `train.order.<repo>` order, skipping unavailable PRs.
+    Unlisted PRs keep their recorded places. A changed head keeps an unlisted
+    place only for the same projected tree. New and returning unlisted PRs join
+    at the back, breaking simultaneous ties by PR number.
+    A PR waits for its open predecessors. For shared unlanded history, projection
+    and landing break cycles by fewest open tips contained, then train order,
+    then lowest PR number. An edit cannot put a child before its ancestor.
+    Edits share the gate queue lease. Manual gates wait for the coordinator to
+    refresh a projection made before an edit. On each Ready watcher pass the coordinator fills
     free builder slots in that order, even for one clean PR or an unchanged
     queue (hgl-ai#2111). Queued deliveries count against capacity before the
     next heartbeat. Trains and clean queues share a lease per platform.

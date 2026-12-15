@@ -99,8 +99,24 @@ pub struct Report {
 }
 
 enum Head {
-    Current { head: String, draft: bool },
+    Current {
+        head: String,
+        draft: bool,
+        held: bool,
+    },
     Blocked(String),
+}
+
+impl Head {
+    /// A held PR can still request a standalone check, but it cannot
+    /// contribute to the base of a coordinator gate.
+    fn prefix_block(self, repo: &str, pr: u64) -> Option<String> {
+        match self {
+            Self::Blocked(reason) => Some(reason),
+            Self::Current { held: true, .. } => Some(format!("{repo} #{pr}: held")),
+            Self::Current { .. } => None,
+        }
+    }
 }
 
 /// Missing, closed, draft and moved PRs end the prefix. A failed read
@@ -122,6 +138,7 @@ async fn current_head(
             return Ok(Head::Current {
                 head: p.head,
                 draft: p.draft,
+                held: p.held,
             });
         }
     };
@@ -232,8 +249,9 @@ async fn project(
 /// draft conversion. Even unpinned targets must still have the projected HEAD.
 async fn revalidate(forge: &impl Forge, repo: &str, main: &str, report: &mut Report) -> Result<()> {
     for (i, pos) in report.positions.iter().enumerate() {
-        if let Head::Blocked(reason) =
-            current_head(forge, repo, pos.pr, Some(&pos.head), false).await?
+        if let Some(reason) = current_head(forge, repo, pos.pr, Some(&pos.head), false)
+            .await?
+            .prefix_block(repo, pos.pr)
         {
             report.pin_changed = true;
             report.positions.truncate(i);

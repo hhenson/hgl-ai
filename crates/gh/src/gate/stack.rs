@@ -8,12 +8,18 @@ use crate::forge::Forge;
 /// A strict descendant includes every open tip its parent contains, plus
 /// its own. Diverged branches sharing an older tip used to block each other.
 /// Break those cycles by the same total order at projection and landing.
+/// An order edit can choose between siblings but never invert ancestry.
 pub(crate) fn rank(
     commits: &BTreeSet<String>,
     open: &BTreeSet<String>,
     number: u64,
-) -> (usize, u64) {
-    (commits.intersection(open).count(), number)
+    order: &[u64],
+) -> (usize, usize, u64) {
+    (
+        commits.intersection(open).count(),
+        super::order::priority(order, number),
+        number,
+    )
 }
 
 type CommitRange = Arc<BTreeSet<String>>;
@@ -52,6 +58,19 @@ impl CommitRanges {
     }
 }
 
+async fn read_range(
+    forge: &impl Forge,
+    repo: &str,
+    main: &str,
+    head: &str,
+    ranges: Option<&CommitRanges>,
+) -> Result<CommitRange> {
+    match ranges {
+        Some(ranges) => ranges.read(forge, repo, main, head).await,
+        None => forge.unlanded_commits(repo, main, head).await.map(Arc::new),
+    }
+}
+
 /// A speculative train position can include an open predecessor already ahead of it.
 /// Every landing, including the train front, checks against actual main.
 pub(crate) async fn predecessor(
@@ -61,6 +80,7 @@ pub(crate) async fn predecessor(
     head: &str,
     main: &str,
     position: Option<&str>,
+    bus: Option<&hgl_ai_bus::Bus>,
 ) -> Result<Option<u64>> {
     predecessor_with_ranges(
         forge,
@@ -68,10 +88,16 @@ pub(crate) async fn predecessor(
         number,
         head,
         main,
-        position,
-        &CommitRanges::default(),
+        PredecessorContext { position, bus },
+        None,
     )
     .await
+}
+
+#[derive(Default)]
+pub(crate) struct PredecessorContext<'a> {
+    pub position: Option<&'a str>,
+    pub bus: Option<&'a hgl_ai_bus::Bus>,
 }
 
 pub(crate) async fn predecessor_with_ranges(
@@ -80,8 +106,8 @@ pub(crate) async fn predecessor_with_ranges(
     number: u64,
     head: &str,
     main: &str,
-    position: Option<&str>,
-    ranges: &CommitRanges,
+    context: PredecessorContext<'_>,
+    ranges: Option<&CommitRanges>,
 ) -> Result<Option<u64>> {
     let mut others = Vec::new();
     for pr in forge.open_pr_heads(repo).await? {
@@ -96,13 +122,17 @@ pub(crate) async fn predecessor_with_ranges(
     if others.is_empty() {
         return Ok(None);
     }
-    let mine = ranges.read(forge, repo, main, head).await?;
+    let mine = read_range(forge, repo, main, head, ranges).await?;
     if mine.is_empty() {
         return Ok(None);
     }
     let mut open: BTreeSet<_> = others.iter().map(|p| p.head.clone()).collect();
     open.insert(head.to_string());
-    let mine_rank = rank(&mine, &open, number);
+    let order = match context.bus {
+        Some(bus) => super::order::Preference::read(bus, repo).await?.prs,
+        None => Vec::new(),
+    };
+    let mine_rank = rank(&mine, &open, number, &order);
     let mut ahead = None;
     for pr in others {
         let other = pr.head.as_str();
@@ -113,12 +143,12 @@ pub(crate) async fn predecessor_with_ranges(
             let theirs = if other == head {
                 &mine
             } else {
-                &ranges.read(forge, repo, main, other).await?
+                &read_range(forge, repo, main, other, ranges).await?
             };
             if theirs.contains(head) && other != head || mine.is_disjoint(theirs) {
                 continue;
             }
-            let other_rank = rank(theirs, &open, pr.number);
+            let other_rank = rank(theirs, &open, pr.number, &order);
             let (first, second) = if mine_rank < other_rank {
                 (number, pr.number)
             } else {
@@ -134,9 +164,9 @@ pub(crate) async fn predecessor_with_ranges(
                 continue;
             }
         }
-        if let Some(base) = position.filter(|base| *base != main) {
+        if let Some(base) = context.position.filter(|base| *base != main) {
             if ahead.is_none() {
-                ahead = Some(ranges.read(forge, repo, main, base).await?);
+                ahead = Some(read_range(forge, repo, main, base, ranges).await?);
             }
             if ahead.as_ref().is_some_and(|ahead| ahead.contains(other)) {
                 continue;
@@ -215,13 +245,13 @@ mod tests {
         fx.run(async {
             let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
             assert_eq!(
-                predecessor(&forge, "r", 9, &head, &main, None)
+                predecessor(&forge, "r", 9, &head, &main, None, None)
                     .await
                     .unwrap(),
                 Some(4)
             );
             assert_eq!(
-                predecessor(&forge, "r", 4, &peer, &main, None)
+                predecessor(&forge, "r", 4, &peer, &main, None, None)
                     .await
                     .unwrap(),
                 None
@@ -240,50 +270,6 @@ mod tests {
                 "{route}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn one_land_check_reads_each_commit_range_once_and_refreshes_open_heads() {
-        let (main, head, peer, shared) = (
-            "a".repeat(40),
-            "b".repeat(40),
-            "c".repeat(40),
-            "d".repeat(40),
-        );
-        let fx = Fixture::new(&["r"]);
-        fx.api.set(|r| {
-            r.main = main.clone();
-            r.pull(9, &head);
-            r.pull(4, &peer);
-            r.commit(&head, &shared);
-            r.commit(&peer, &shared);
-            r.commit(&shared, &main);
-        });
-        fx.run(async {
-            let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
-            let ranges = CommitRanges::default();
-            for (pr, candidate, expected) in [(9, &head, Some(4)), (4, &peer, None)] {
-                assert_eq!(
-                    predecessor_with_ranges(&forge, "r", pr, candidate, &main, None, &ranges)
-                        .await
-                        .unwrap(),
-                    expected,
-                );
-            }
-        })
-        .await;
-        let calls = fx.api.calls();
-        for sha in [&head, &peer] {
-            let route = format!("commits?sha={sha}");
-            assert_eq!(calls.iter().filter(|c| c.url.contains(&route)).count(), 1);
-        }
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|c| c.url.contains("pulls?state=open"))
-                .count(),
-            2,
-        );
     }
 
     #[tokio::test]
@@ -306,7 +292,7 @@ mod tests {
         fx.run(async {
             let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
             assert!(
-                predecessor(&forge, "r", 9, &head, &main, None)
+                predecessor(&forge, "r", 9, &head, &main, None, None)
                     .await
                     .is_err()
             );

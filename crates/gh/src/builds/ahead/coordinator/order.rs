@@ -1,4 +1,5 @@
-//! The persisted pins own the places. A receipt proves eligibility only.
+//! The approved order takes priority over persisted places. A receipt
+//! proves eligibility only.
 use super::*;
 
 pub(super) struct Order<'a> {
@@ -56,11 +57,16 @@ impl<'a> Order<'a> {
         }
     }
 
-    /// Preserve the unblocked survivors first. A newly required ancestor
-    /// displaces its dependents, never the independent cars ahead of it.
-    /// Break simultaneous joins by PR number, independent of note order.
-    pub fn arrange(&self, targets: &mut Vec<Target>, list: &[Candidate]) {
-        targets.sort_by_key(|t| (self.places.get(&t.pr).map_or(usize::MAX, |p| p.0), t.pr));
+    /// Take the first eligible PR in the approved order, then unlisted
+    /// survivors in their recorded order. Break new ties by PR number.
+    pub fn arrange(&self, targets: &mut Vec<Target>, list: &[Candidate], preferred: &[u64]) {
+        targets.sort_by_key(|t| {
+            (
+                crate::gate::order::priority(preferred, t.pr),
+                self.places.get(&t.pr).map_or(usize::MAX, |p| p.0),
+                t.pr,
+            )
+        });
         if list.iter().all(|c| c.predecessors.is_empty()) {
             return;
         }
@@ -73,7 +79,10 @@ impl<'a> Order<'a> {
                 .iter()
                 .find(|c| c.pr == t.pr)
                 .expect("target from list");
-            if self.places.get(&t.pr).is_some_and(|(_, pin)| *pin == t)
+            // An explicit reorder can move an ancestor behind its child.
+            // Resolve it in this pass instead of ejecting the child forever.
+            if !preferred.contains(&t.pr)
+                && self.places.get(&t.pr).is_some_and(|(_, pin)| *pin == t)
                 && !c.predecessors.is_subset(&prefix)
             {
                 return false;

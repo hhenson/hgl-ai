@@ -1697,9 +1697,16 @@ impl<F: Forge> Gather<'_, F> {
                 let changes = signoff::changes_in(dir, main, head)
                     .await
                     .map_err(|e| reason(&e));
-                let merges = match history::merge_tree(dir, head, main).await {
-                    Ok(Prediction::Conflict(paths)) => Ok(Merge::Conflict(paths)),
-                    Ok(_) => Ok(Merge::Clean),
+                let merges = match history::merge_tree(dir, main, head).await {
+                    Ok(Prediction::Clean(tree)) => {
+                        self.trees.remember(head, main, Some(tree));
+                        Ok(Merge::Clean)
+                    }
+                    Ok(Prediction::Conflict(paths)) => {
+                        self.trees.remember(head, main, None);
+                        Ok(Merge::Conflict(paths))
+                    }
+                    Ok(Prediction::Contained) => Ok(Merge::Clean),
                     Err(e) => Err(reason(&e)),
                 };
                 (changes, merges, bases_on_main(dir, main, &evidence).await)
@@ -2045,8 +2052,11 @@ impl<F: Forge> Gather<'_, F> {
                 pr,
                 head,
                 main,
-                None,
-                &self.stack_ranges,
+                stack::PredecessorContext {
+                    position: None,
+                    bus: Some(self.bus),
+                },
+                Some(&self.stack_ranges),
             )
             .await
             .map_err(|e| reason(&e)),

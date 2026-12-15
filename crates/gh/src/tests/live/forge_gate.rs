@@ -957,6 +957,62 @@ async fn forgejo_generated_carry_and_proof_fetch_with_profile_header() {
     r.stop().await;
 }
 
+#[tokio::test]
+async fn land_check_shares_ancestry_across_target_and_peers() {
+    use crate::testutil::forgejo::Fixture;
+
+    let r = GateRig::start_with_slots(0).await.unwrap();
+    let bare = r._tmp.path().join("origin.git");
+    git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let mut fx = Fixture::new(&["demo"]);
+    let owner = fx.s.owner_for("demo").to_owned();
+    let header = crate::forge::git_read_header(&fx.s, "demo").unwrap();
+    let remote = GitHttp::serve(&bare, &format!("{owner}/demo.git"), header).await;
+    fx.s.resolved_repos.get_mut("demo").unwrap().clone_url = remote.url.clone();
+
+    let shared = &r.head;
+    let head = commit_on(&r.seed, "target", shared, "target.txt", "target\n");
+    let peer = commit_on(&r.seed, "peer", shared, "peer.txt", "peer\n");
+    fx.api.set(|repo| {
+        repo.main = r.m1.clone();
+        repo.commit(shared, &r.m1);
+        repo.commit(&head, shared);
+        repo.commit(&peer, shared);
+        repo.pull(9, &head);
+        repo.pull(4, &peer);
+    });
+
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        Box::pin(crate::land::check::check(
+            &forge,
+            &fx.s,
+            &r.b,
+            "demo",
+            9,
+            Some(&head),
+        ))
+        .await
+        .unwrap();
+    })
+    .await;
+
+    let calls = fx.api.calls();
+    for sha in [&head, &peer] {
+        let route = format!("commits?sha={sha}");
+        assert_eq!(calls.iter().filter(|c| c.url.contains(&route)).count(), 1);
+    }
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.url.contains("pulls?state=open"))
+            .count(),
+        3,
+        "the peer scan and both stack guards read the open PR heads"
+    );
+    r.stop().await;
+}
+
 /// PR #1957 round 4 P2: `RECEIPT_CARRY_REPO` (`hgl-ai`) uses `receipt_carry_url` for
 /// same-tree verdict reuse during Trial E; remote fetches must carry repository-scoped
 /// credentials instead of using the credential-free local reader.

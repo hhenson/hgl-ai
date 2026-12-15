@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 use crate::builds::{VerdictState, at_ready, reuse, tree_verdicts};
+use crate::gate::order::Preference;
 use crate::land::check::{Candidate, Candidates};
 
 mod manual;
@@ -23,6 +24,8 @@ pub struct Coordinator {
 #[serde(default)]
 struct Snapshot {
     main: String,
+    /// Manual gates must not borrow a projection from before an order edit.
+    order_revision: u64,
     recipe: u64,
     targets: Vec<Target>,
     /// The buildable prefix, excluding path skips. A landing can change
@@ -108,6 +111,23 @@ fn key(repo: &str) -> String {
     format!("coord.ahead.{repo}")
 }
 
+/// The preference can include held, unreviewed or ejected PRs. Name the
+/// first discrepancy in the log before admission and in manual gate output.
+fn divergence(preferred: &[u64], positions: &[Position]) -> Option<String> {
+    let (i, pr) = preferred
+        .iter()
+        .enumerate()
+        .find(|(i, pr)| positions.get(*i).map(|p| p.pr) != Some(**pr))?;
+    let actual = positions.get(i).map_or_else(
+        || "the buildable queue ends here".to_owned(),
+        |pos| format!("the coordinator projects #{}", pos.pr),
+    );
+    Some(format!(
+        "Approved order has #{pr} at position {} but {actual}",
+        i + 1
+    ))
+}
+
 async fn load(bus: &Bus, repo: &str) -> Result<(Snapshot, u64)> {
     let (entry, rev) = bus.state_last(&key(repo)).await?;
     let saved = entry
@@ -149,7 +169,21 @@ impl Coordinator {
         let result = async {
             let (mut old, revision) = load(bus, repo).await?;
             let main = forge.main_head(repo).await?;
-            let list = self.candidates.read(forge, s, bus, repo, &main).await?;
+            let preference = Preference::read(bus, repo).await?;
+            if old.order_revision != preference.revision
+                && !old.positions.is_empty()
+                && let Some(message) = divergence(&preference.prs, &old.positions)
+            {
+                tracing::warn!(
+                    repo,
+                    order_revision = preference.revision,
+                    "Replacing stale projection. {message}"
+                );
+            }
+            let list = self
+                .candidates
+                .read(forge, s, bus, repo, &main, &preference.prs)
+                .await?;
             let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
             let record = entry
                 .map(|e| serde_json::from_str::<Record>(&e.value))
@@ -164,6 +198,7 @@ impl Coordinator {
             let recorded =
                 record.coordinator && (!record.targets.is_empty() || !record.running.is_empty());
             if !drift
+                && old.order_revision == preference.revision
                 && list.is_empty()
                 && old.targets.is_empty()
                 && old.failed.is_empty()
@@ -199,6 +234,7 @@ impl Coordinator {
                 revision,
                 forge,
                 s,
+                preference,
                 list: &list,
                 stream: self.candidates.stream().to_owned(),
                 candidates: &mut self.candidates,
@@ -209,6 +245,7 @@ impl Coordinator {
             let next =
                 Box::pin(request.reconcile(&mut round, main, &mut old, drift, active)).await?;
             if next != old {
+                round.confirm_order(bus, repo).await?;
                 request.save(&next, &mut round.revision).await?;
             }
             Ok(())
@@ -223,6 +260,7 @@ struct Round<'a, F> {
     revision: u64,
     forge: &'a F,
     s: &'a Settings,
+    preference: Preference,
     list: &'a [Candidate],
     stream: String,
     candidates: &'a mut Candidates,
@@ -232,11 +270,20 @@ struct Round<'a, F> {
 }
 
 impl<F: Forge> Round<'_, F> {
+    async fn confirm_order(&self, bus: &Bus, repo: &str) -> Result<()> {
+        if Preference::read(bus, repo).await?.revision != self.preference.revision {
+            return Err(Error::Locked(format!(
+                "{repo}: landing order changed during projection"
+            )));
+        }
+        Ok(())
+    }
+
     /// Holds, receipt changes and loss of sign-off need no head change.
     async fn confirm(&mut self, bus: &Bus, repo: &str, main: &str) -> Result<()> {
         let fresh = self
             .candidates
-            .read(self.forge, self.s, bus, repo, main)
+            .read(self.forge, self.s, bus, repo, main, &self.preference.prs)
             .await?;
         if fresh != self.list
             || self.candidates.stream() != self.stream
@@ -244,7 +291,7 @@ impl<F: Forge> Round<'_, F> {
         {
             return Err(Error::Locked(format!("{repo}: clean queue changed")));
         }
-        Ok(())
+        self.confirm_order(bus, repo).await
     }
 }
 
@@ -274,6 +321,7 @@ impl Replacement<'_> {
         let forge = round.forge;
         let mut next = Snapshot {
             main,
+            order_revision: round.preference.revision,
             recipe: self.recipe,
             names: self.names.clone(),
             skip_paths: round
@@ -316,7 +364,7 @@ impl Replacement<'_> {
         // Reproject the suffix after each eviction. A pending notice can
         // temporarily reinsert a failed member solely to recheck its tree.
         loop {
-            order.arrange(&mut next.targets, round.list);
+            order.arrange(&mut next.targets, round.list, &round.preference.prs);
             // Inspect even a cached rejection in prefix order. Any earlier
             // failure invalidates this tree and all other rejected followers.
             let cached = if !drift && old.main == next.main {
@@ -516,6 +564,11 @@ impl Replacement<'_> {
                 .targets
                 .iter()
                 .any(|t| next.failed.get(&t.pr).is_some_and(|f| !f.readmitted));
+            if (changed || drift || available || old.order_revision != next.order_revision)
+                && let Some(message) = divergence(&round.preference.prs, &report.positions)
+            {
+                tracing::warn!(repo, order_revision = next.order_revision, "{message}");
+            }
             if drift
                 || cleanup
                 || available
@@ -527,6 +580,7 @@ impl Replacement<'_> {
                 if report.pin_changed {
                     return Err(Error::Locked(report.stopped.unwrap_or_default()));
                 }
+                round.confirm_order(self.bus, repo).await?;
                 let mut queue = Queue::default();
                 Box::pin(queue.replace(self, &next.targets, &mut report, Some(&refill))).await?;
                 next.queue_revision = queue.revision.expect("replaced queue");
