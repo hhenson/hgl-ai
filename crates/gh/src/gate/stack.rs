@@ -31,6 +31,22 @@ pub(crate) fn ranks(
     Ok(ranks)
 }
 
+/// A withdrawal removes a peer from shared-history ties. A child still
+/// contains the withdrawn changes and cannot land ahead of that tip.
+pub(crate) fn blocks(
+    earlier: &OpenPrHead,
+    head: &str,
+    histories: &BTreeMap<String, impl std::borrow::Borrow<BTreeSet<String>>>,
+    order: &Preference,
+) -> bool {
+    let mine = histories[head].borrow();
+    if earlier.head != head && mine.contains(&earlier.head) {
+        return true;
+    }
+    !order.dropped(earlier.number, &earlier.head)
+        && !mine.is_disjoint(histories[&earlier.head].borrow())
+}
+
 /// A speculative train position can include an open predecessor already ahead of it.
 /// Every landing, including the train front, checks against actual main.
 pub(crate) async fn predecessor(
@@ -83,7 +99,7 @@ pub(crate) async fn predecessor(
             break;
         }
         let other = pr.head.as_str();
-        if histories[head].is_disjoint(&histories[other]) {
+        if !blocks(&pr, head, &histories, order) {
             continue;
         }
         if let Some(base) = position.filter(|base| *base != main) {

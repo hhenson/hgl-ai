@@ -597,3 +597,53 @@ async fn delayed_coordinator_delivery_cannot_cross_a_drop() {
     assert_eq!(jobs[0].base.as_ref(), Some(&t.main));
     t.r.stop().await;
 }
+
+#[tokio::test]
+async fn a_dropped_tip_blocks_only_its_strict_descendants() {
+    let mut t = Rig::start(false).await;
+    t.s.gates.get_mut("demo").unwrap().train = true;
+    let shared = t.b.clone();
+    t.r.head = commit_on(&t.r.seed, "feature", &shared, "withdrawn", "withdrawn");
+    t.b = commit_on(&t.r.seed, "b", &shared, "sibling", "sibling");
+    t.c = commit_on(&t.r.seed, "c", &t.r.head, "child", "child");
+    let bus = &t.r.b;
+    bus.state_put("train.order.demo", "7 8 9").await.unwrap();
+    bus.state_put("train.demo", &json!({
+        "cars":[], "left":[{"pr":7, "why":"dropped", "at":"20261212T100000Z", "dropped_head":t.r.head}]
+    }).to_string()).await.unwrap();
+    for (pr, head) in [(7, &t.r.head), (8, &t.b), (9, &t.c)] {
+        t.review(pr, head, Verdict::Clean).await;
+    }
+    let fx = t.queue_forge(false);
+    fx.api.set(|r| {
+        r.commit(&shared, &t.r.m1);
+        r.commit(&t.main, &t.r.m1);
+        r.commit(&t.r.head, &shared);
+        r.commit(&t.b, &shared);
+        r.commit(&t.c, &t.r.head);
+    });
+    t.look(&mut Coordinator::default(), &fx).await.unwrap();
+    assert_eq!(
+        t.snapshot().await["targets"],
+        json!([{"pr":8,"expected":t.b}])
+    );
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].base.as_ref(), Some(&t.main));
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        let order = crate::gate::order::Preference::for_gate(bus, "demo", true)
+            .await
+            .unwrap();
+        for (pr, head, blocker) in [(8, &t.b, None), (9, &t.c, Some(7))] {
+            assert_eq!(
+                crate::gate::stack::predecessor(&forge, "demo", pr, head, &t.main, None, &order)
+                    .await
+                    .unwrap(),
+                blocker
+            );
+        }
+    })
+    .await;
+    t.r.stop().await;
+}

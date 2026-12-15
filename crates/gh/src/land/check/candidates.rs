@@ -302,7 +302,7 @@ impl Checkout {
                 .iter()
                 .filter(|p| {
                     ranks[&p.number] < ranks[&c.pr]
-                        && !self.histories[&c.head].is_disjoint(&self.histories[&p.head])
+                        && stack::blocks(p, &c.head, &self.histories, order)
                 })
                 .map(|p| p.head.clone())
                 .collect();
