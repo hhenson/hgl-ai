@@ -1039,6 +1039,10 @@ impl<'a, G> GithubForge<'a, G> {
 }
 
 impl<G: Gh> GithubForge<'_, G> {
+    pub(super) async fn comment_user(&self) -> Result<Value> {
+        self.get("user").await
+    }
+
     async fn get(&self, relative: &str) -> Result<Value> {
         let scoped = self.scoped_gh();
         exec::get(&scoped, &self.endpoint(relative)).await

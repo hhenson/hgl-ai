@@ -2333,6 +2333,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gate_speed_grants_authenticate_page_state_and_console_readiness() {
+        let permits = |allow: &[String], deny: &[String], subject: &str| {
+            allow.iter().any(|pattern| nats_match(pattern, subject))
+                && !deny.iter().any(|pattern| nats_match(pattern, subject))
+        };
+        for (subject, writer) in [
+            (hgl_ai_proto::GATE_SPEED_PAGE.to_owned(), Role::Coord),
+            (format!("$KV.{KV_STATE}.coord.gate-speed.lift"), Role::Coord),
+            (
+                format!("$KV.{KV_STATE}.coord.gate-speed.report.example"),
+                Role::Coord,
+            ),
+            (
+                format!("$KV.{KV_STATE}.{}", hgl_ai_proto::GATE_SPEED_CONSOLE),
+                Role::Console,
+            ),
+        ] {
+            for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
+                let p = permissions(role).unwrap();
+                assert_eq!(
+                    permits(&p.publish_allow, &p.publish_deny, &subject),
+                    role == writer,
+                    "single-account {role} {subject}"
+                );
+                let allowed: Vec<_> = role_services(role)
+                    .into_iter()
+                    .map(|s| local_subject(&s.subject))
+                    .collect();
+                assert_eq!(
+                    permits(&allowed, &publish_deny(role), &local_subject(&subject)),
+                    role == writer,
+                    "role account {role} {subject}"
+                );
+            }
+        }
+    }
+
     /// hgl-ai#1362 (B2c.1): additive receipt and completion grants across every non-Admin
     /// role, both rendered account exports/imports and single-account permissions, with no
     /// wildcard coverage for any other role and all ordinary note/build grants preserved.

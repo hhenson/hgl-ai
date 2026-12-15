@@ -53,6 +53,14 @@ pub(super) fn rows() -> Vec<Row> {
             [R, RW, R, R, No, R, No, No, No],
         ),
         row(
+            keys(KV_STATE, hgl_ai_proto::GATE_SPEED_KEYS),
+            [R, RW, R, R, No, R, No, No, No],
+        ),
+        row(
+            keys(KV_STATE, hgl_ai_proto::GATE_SPEED_CONSOLE),
+            [R, R, R, RW, No, R, No, No, No],
+        ),
+        row(
             keys(KV_STATE, "idle-intake.>"),
             [R, RW, R, R, No, R, No, No, No],
         ),

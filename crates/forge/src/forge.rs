@@ -1843,6 +1843,23 @@ impl<'a, G> Adapter<'a, G> {
     }
 }
 
+impl<G: Gh> Adapter<'_, G> {
+    /// The authenticated account that ordinary issue comments use on this adapter.
+    pub async fn comment_writer(&self) -> Result<String> {
+        let user = match self {
+            Self::Github(f) => f.comment_user().await?,
+            Self::Forgejo(f) => f.comment_user().await?,
+        };
+        user["login"]
+            .as_str()
+            .filter(|login| {
+                !login.is_empty() && login.len() <= 100 && !login.chars().any(char::is_control)
+            })
+            .map(str::to_owned)
+            .ok_or_else(|| crate::invalid("forge did not identify the comment writer"))
+    }
+}
+
 /// The credential a Git push of `repo`'s branch to `url` is made with: the repository
 /// provider's answer ([`ForgeWrite::push_credential`]), so the push, the API writes and
 /// [`ForgeWrite::writer_login`] are one principal. A local path (a rehearsal or fixture

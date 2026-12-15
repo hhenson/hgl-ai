@@ -9,7 +9,8 @@ use futures::{StreamExt, TryStreamExt, stream};
 use hgl_ai_build_client::store;
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
-    BuildJob, BuildStatus, Platform, Summary, check_repo, is_builder_inbox, verdict_platform,
+    BuildCompletion, BuildJob, BuildStatus, Platform, RunRecord, Summary, check_repo,
+    completion_delivery_key, completion_digest, is_builder_inbox, verdict_platform,
 };
 use hgl_ai_proto::{
     Kind, Note, STREAM_NOTES, SUBJECT_PREFIX, check_publisher, parse_stamp, utc_stamp,
@@ -59,8 +60,20 @@ pub struct Report {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     target_ms: u64,
+    coverage: Coverage,
     freeze_lift: Option<bool>,
     rows: Vec<Row>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct Coverage {
+    unreadable_rows: usize,
+    missing_requests: usize,
+    missing_runs: usize,
+    pending_runs: usize,
+    historical_gap: bool,
+    scan_changed: bool,
+    complete: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,76 +116,217 @@ fn completion(run: &Summary) -> Option<DateTime<Utc>> {
     .flatten()
 }
 
-fn gate_job(note: &Note) -> Option<BuildJob> {
+fn build_job(note: &Note) -> Option<BuildJob> {
     if note.kind != Kind::Build || !is_builder_inbox(&note.recipient) {
         return None;
     }
     let job: BuildJob = serde_json::from_str(&note.body).ok()?;
-    (job.verdict.is_some() && job.check(note).is_ok()).then_some(job)
+    job.check(note).is_ok().then_some(job)
 }
 
 fn matches_run(job: &BuildJob, run: &Summary) -> bool {
     job.repo == run.repo
         && Some(job.issue) == run.issue
         && Some(job.head.as_str()) == run.head.as_deref()
-        && job.verdict.as_deref().and_then(verdict_platform) == Some(run.platform)
+        && job.base == run.base
+        && job
+            .verdict
+            .as_deref()
+            .is_none_or(|name| verdict_platform(name) == Some(run.platform))
 }
 
-fn take_gate(note: &Note, candidates: &mut HashMap<String, Summary>) -> Option<Summary> {
-    let job = gate_job(note)?;
-    if matches_run(&job, candidates.get(&job.id)?) {
-        candidates.remove(&job.id)
-    } else {
-        None
+fn submitted_at(id: &str) -> Option<DateTime<Utc>> {
+    NaiveDateTime::parse_from_str(id.get(..15)?, "%Y%m%d-%H%M%S")
+        .ok()
+        .map(|t| t.and_utc())
+}
+
+fn can_end_in(run: &Summary, end: DateTime<Utc>) -> bool {
+    run.base.is_some()
+        && run.issue.is_some_and(|issue| issue > 0)
+        && run.builder_job
+        && !run.worktree
+        && run.reused.is_none()
+        && parse_stamp(&run.started_at).is_none_or(|start| start <= end)
+}
+
+fn malformed_could_matter(bytes: &[u8], repos: &[&str], windows: Windows) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return true;
+    };
+    v["repo"]
+        .as_str()
+        .is_none_or(|name| repos.iter().any(|r| r.eq_ignore_ascii_case(name)))
+        && v["platform"].as_str() != Some("windows")
+        && v["builder_job"].as_bool() != Some(false)
+        && v["ended_at"]
+            .as_str()
+            .and_then(parse_stamp)
+            .is_none_or(|end| windows.contains(end))
+}
+
+/// The surviving run CAS binds the completion bytes to this execution. An orphan completion
+/// from a run that lost the publication race cannot establish gate provenance.
+async fn completion_job(bus: &Bus, record: &RunRecord) -> Result<Option<BuildJob>> {
+    if record.handoff.is_some() {
+        return Ok(None);
     }
+    let Some(proof) = &record.completion else {
+        return Ok(None);
+    };
+    let Some(entry) = bus
+        .build_get(&completion_delivery_key(proof.delivery))
+        .await?
+    else {
+        return Ok(None);
+    };
+    if entry.revision != proof.completion_rev || completion_digest(&entry.value) != proof.digest {
+        return Ok(None);
+    }
+    let Ok(completion) = serde_json::from_slice::<BuildCompletion>(&entry.value) else {
+        return Ok(None);
+    };
+    Ok((completion.delivery == proof.delivery
+        && completion.check().is_ok()
+        && completion.summary == record.summary)
+        .then_some(completion.job))
 }
 
 /// Read the same retained run records as `build list`. Look up the actual gate jobs:
 /// a base and a PR number also occur on non-gating iteration builds.
-pub async fn read(bus: &Bus, windows: Windows, release_repo: &str) -> Result<Report> {
+pub async fn read(
+    bus: &Bus,
+    windows: Windows,
+    observed_at: DateTime<Utc>,
+    release_repo: &str,
+) -> Result<Report> {
     check_repo(release_repo)
         .map_err(|_| invalid("invalid [github.release].repo for gate speed"))?;
     let repos = repositories(release_repo);
     let keys = bus.build_keys("run.").await?;
-    let mut reads = stream::iter(
-        keys.iter()
-            .filter_map(|key| key.strip_prefix("run."))
-            .map(|id| store::run_get(bus, id)),
-    )
-    .buffer_unordered(32);
+    let mut coverage = Coverage {
+        historical_gap: observed_at - hgl_ai_bus::NOTES_MAX_AGE > windows.previous_start
+            || (keys.len() >= store::RUN_RETENTION
+                && keys
+                    .get(keys.len().saturating_sub(store::RUN_RETENTION))
+                    .and_then(|k| submitted_at(k.trim_start_matches("run.")))
+                    .is_none_or(|first| first > windows.previous_start)),
+        complete: true,
+        ..Coverage::default()
+    };
+    let mut reads =
+        stream::iter(keys.iter().map(|key| async move {
+            Ok::<_, hgl_ai_bus::BusError>((key, bus.build_get(key).await?))
+        }))
+        .buffer_unordered(32);
     let mut candidates = HashMap::new();
-    while let Some(run) = reads.try_next().await.map_err(crate::builds::store_err)? {
-        if let Some(run) = run
-            && row_index(&run, &repos).is_some()
-            && completion(&run).is_some_and(|ended| windows.contains(ended))
+    let mut runs = Vec::new();
+    while let Some((key, entry)) = reads.try_next().await? {
+        let Some(entry) = entry else {
+            coverage.scan_changed = true;
+            continue;
+        };
+        let record = match serde_json::from_slice::<RunRecord>(&entry.value) {
+            Ok(record) if key.strip_prefix("run.") == Some(&record.summary.id) => record,
+            _ => {
+                coverage.unreadable_rows += 1;
+                coverage.complete &= !malformed_could_matter(&entry.value, &repos, windows);
+                continue;
+            }
+        };
+        let run = &record.summary;
+        if row_index(run, &repos).is_none() || !can_end_in(run, windows.end) {
+            continue;
+        }
+        let pending = matches!(run.status, BuildStatus::Running | BuildStatus::Paused);
+        if !pending && !matches!(run.status, BuildStatus::Pass | BuildStatus::Fail) {
+            continue;
+        }
+        if !pending && completion(run).is_some_and(|ended| !windows.contains(ended)) {
+            continue;
+        }
+        if let Some(job) = completion_job(bus, &record)
+            .await?
+            .filter(|job| matches_run(job, run))
         {
-            candidates.insert(run.id.clone(), run);
+            include_gate(&mut runs, &mut coverage, record.summary, &job);
+        } else {
+            candidates.insert(run.id.clone(), record.summary);
         }
     }
-    let mut runs = Vec::new();
-    // Start at the oldest candidate's submission, including builds queued before either window.
-    if let Some(id) = candidates.keys().min() {
-        let since = id
-            .get(..15)
-            .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y%m%d-%H%M%S").ok())
-            .map(|t| t.and_utc() - TimeDelta::minutes(5))
-            .unwrap_or(DateTime::UNIX_EPOCH);
-        bus.history_find(
-            STREAM_NOTES,
-            &format!("{SUBJECT_PREFIX}.*"),
-            since,
-            |message| {
-                if let Ok(note) = serde_json::from_slice::<Note>(&message.payload)
-                    && message.subject == note.recipient.subject()
+    // Inspect requests in both windows for missing runs, and go back far enough to
+    // identify retained candidates whose jobs were queued before either window.
+    let mut missing_runs = BTreeSet::new();
+    let since = candidates
+        .keys()
+        .min()
+        .and_then(|id| submitted_at(id))
+        .map_or(windows.previous_start, |at| at.min(windows.previous_start))
+        - TimeDelta::minutes(5);
+    bus.history_find(
+        STREAM_NOTES,
+        &format!("{SUBJECT_PREFIX}.*"),
+        since,
+        |message| {
+            if message.time > windows.end + TimeDelta::minutes(5) {
+                return true;
+            }
+            if let Ok(note) = serde_json::from_slice::<Note>(&message.payload)
+                && message.subject == note.recipient.subject()
+                && let Some(job) = build_job(&note)
+            {
+                if candidates
+                    .get(&job.id)
+                    .is_some_and(|run| matches_run(&job, run))
+                    && let Some(run) = candidates.remove(&job.id)
                 {
-                    runs.extend(take_gate(&note, &mut candidates));
+                    include_gate(&mut runs, &mut coverage, run, &job);
+                } else if windows.contains(message.time)
+                    && repos.iter().any(|r| r.eq_ignore_ascii_case(&job.repo))
+                    && job
+                        .verdict
+                        .as_deref()
+                        .and_then(verdict_platform)
+                        .is_some_and(|p| PLATFORMS.contains(&p))
+                    && keys
+                        .binary_search(&hgl_ai_proto::build::run_key(&job.id))
+                        .is_err()
+                {
+                    missing_runs.insert(job.id);
                 }
-                candidates.is_empty()
-            },
-        )
-        .await?;
+            }
+            false
+        },
+    )
+    .await?;
+    coverage.missing_runs = missing_runs.len();
+    coverage.missing_requests = candidates.len();
+    coverage.pending_runs += candidates.values().filter(|r| !r.status.is_final()).count();
+    coverage.complete &= !coverage.historical_gap
+        && !coverage.scan_changed
+        && coverage.missing_requests == 0
+        && coverage.missing_runs == 0
+        && coverage.pending_runs == 0;
+    let mut report = aggregate(windows, release_repo, &runs);
+    if !coverage.complete {
+        report.freeze_lift = None;
     }
-    Ok(aggregate(windows, release_repo, &runs))
+    report.coverage = coverage;
+    Ok(report)
+}
+
+fn include_gate(runs: &mut Vec<Summary>, coverage: &mut Coverage, run: Summary, job: &BuildJob) {
+    if job.verdict.is_none() {
+        return;
+    }
+    if !run.status.is_final() {
+        coverage.pending_runs += 1;
+    } else if completion(&run).is_some() {
+        runs.push(run);
+    } else {
+        coverage.complete = false;
+        coverage.unreadable_rows += 1;
+    }
 }
 
 fn summarize(runs: &[&Summary]) -> Stats {
@@ -221,6 +375,10 @@ fn aggregate(windows: Windows, release_repo: &str, runs: &[Summary]) -> Report {
         start: windows.start,
         end: windows.end,
         target_ms: TARGET_MS,
+        coverage: Coverage {
+            complete: true,
+            ..Coverage::default()
+        },
         freeze_lift: (windows.end - windows.start == TimeDelta::hours(1)).then(|| {
             rows.iter()
                 .filter(|row| row.repo == release_repo)
@@ -235,6 +393,11 @@ fn aggregate(windows: Windows, release_repo: &str, runs: &[Summary]) -> Report {
 }
 
 impl Report {
+    pub(crate) fn awaiting_completions(&self) -> bool {
+        self.coverage.scan_changed
+            || (self.coverage.pending_runs != 0 && !self.coverage.historical_gap)
+    }
+
     pub fn freeze_lift(&self) -> bool {
         self.freeze_lift == Some(true)
     }
@@ -283,6 +446,12 @@ impl Report {
                 hosts(previous),
             )
             .expect("writing to a String");
+        }
+        if !self.coverage.complete || self.coverage.unreadable_rows != 0 {
+            writeln!(body, "\nCoverage {}. Unreadable rows {}, unidentified requests {}, missing runs {}, pending runs {}, historical gap {}, inventory changed {}.",
+                if self.coverage.complete { "complete for these repositories" } else { "partial" },
+                self.coverage.unreadable_rows, self.coverage.missing_requests, self.coverage.missing_runs,
+                self.coverage.pending_runs, self.coverage.historical_gap, self.coverage.scan_changed).expect("writing to a String");
         }
         if let Some(pass) = self.freeze_lift {
             body.push_str(if pass {

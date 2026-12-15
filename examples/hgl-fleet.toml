@@ -17,7 +17,7 @@ tz = "UTC"
 grace = "12h"
 not_after = "12h"
 
-# Report the completed UTC hour after builders have had a minute to record results.
+# Enable after hub provisioning, the grant reload, and the upgraded console's feed heartbeat.
 [[scheduler.schedules]]
 name = "gate-speed"
 cron = "1 * * * *"

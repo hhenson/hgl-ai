@@ -911,6 +911,14 @@ impl<'a> ForgejoForge<'a> {
             .ok_or_else(|| not_found(what))
     }
 
+    pub(super) async fn comment_user(&self) -> Result<Value> {
+        let reply = self.send(http::Method::Get, "user", None).await?;
+        if reply.status != 200 {
+            return Err(write::refused("comment writer", reply.status));
+        }
+        serde_json::from_str(&reply.body).map_err(|_| resp("comment writer", "invalid JSON"))
+    }
+
     pub(super) async fn intake_issues(&self, repo: &str) -> Result<Vec<Value>> {
         let api = self.repo_api(repo)?;
         self.list(

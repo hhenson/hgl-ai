@@ -607,7 +607,10 @@ pub enum Applied {
 /// log. A failure leaves the message for redelivery; a refold makes the same notes,
 /// which the hub drops as duplicates.
 pub async fn apply(bus: &Bus, controller: &Seat, msg: &StreamMsg) -> Result<Applied> {
-    if msg.subject == event::status_subject() || digest::is_subject(&msg.subject) {
+    if msg.subject == event::status_subject()
+        || msg.subject == hgl_ai_proto::GATE_SPEED_PAGE
+        || digest::is_subject(&msg.subject)
+    {
         return Ok(Applied::Status);
     }
     let Some((_, id)) = event::parse_subject(&msg.subject) else {

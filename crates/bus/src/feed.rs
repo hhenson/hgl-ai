@@ -611,9 +611,10 @@ impl Bus {
         publish: Publish,
         previous: Option<u64>,
     ) -> Result<SendReceipt> {
-        let ok = [OWNER_PREFIX, CONSOLE_PREFIX]
-            .iter()
-            .any(|p| subject.strip_prefix(p).is_some_and(|r| r.starts_with('.')));
+        let ok = subject == hgl_ai_proto::GATE_SPEED_PAGE
+            || [OWNER_PREFIX, CONSOLE_PREFIX]
+                .iter()
+                .any(|p| subject.strip_prefix(p).is_some_and(|r| r.starts_with('.')));
         if !ok {
             return Err(BusError::Nats(format!(
                 "{subject} is not an owner-channel subject"

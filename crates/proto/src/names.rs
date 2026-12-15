@@ -30,6 +30,12 @@ pub const KEY_DECISIONS: &str = "decisions.log";
 /// The coordinator's operator inbox snapshot (hgl-ai#2110). It suppresses
 /// owner pages, so only the coordinator writes it.
 pub const KEY_COORD_OPERATOR: &str = "coord.operator";
+/// The coordinator's hourly cursor, forge outbox, and freeze-lift ledger.
+pub const GATE_SPEED_KEYS: &str = "coord.gate-speed.>";
+/// Coordinator-authenticated page in the owner stream.
+pub const GATE_SPEED_PAGE: &str = "hgl.gate-speed.page";
+/// Console-only heartbeat once the upgraded owner feed is open.
+pub const GATE_SPEED_CONSOLE: &str = "console.gate-speed.v1";
 
 /// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
 /// thread, written by the bridges and the coordinator, read by no caller of the port.

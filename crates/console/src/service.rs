@@ -9,7 +9,9 @@ use chrono::{DateTime, TimeZone, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_notify::{Notification, Priority as NPriority};
 use hgl_ai_owner::{self as owner, Applied, Priority, Thread};
-use hgl_ai_proto::{CONSOLE_PREFIX, Kind, Note, OWNER_PREFIX, Seat};
+use hgl_ai_proto::{
+    CONSOLE_PREFIX, GATE_SPEED_CONSOLE, GATE_SPEED_PAGE, Kind, Note, OWNER_PREFIX, Seat,
+};
 
 use crate::{App, Error};
 
@@ -71,20 +73,27 @@ pub fn on_new_question(app: &App, t: &Thread) -> Option<Notification> {
 
 /// Send the coordinator's marked status alerts to the owner at once.
 pub fn on_status(app: &App, payload: &[u8]) -> Option<Notification> {
+    on_status_from(app, &owner::event::status_subject(), payload)
+}
+
+fn on_status_from(app: &App, subject: &str, payload: &[u8]) -> Option<Notification> {
     let s: owner::Status = serde_json::from_slice(payload).ok()?;
     if s.v != owner::EVENT_VERSION || s.sender.as_str() != app.cfg.github.coord_seat {
         return None;
     }
-    let priority = match owner::disk_alert(payload) {
-        Some(owner::DiskAlert::Critical) => NPriority::Urgent,
-        Some(owner::DiskAlert::Low) => NPriority::High,
-        Some(owner::DiskAlert::Clear) => return None,
-        None => {
-            if serde_json::from_slice::<owner::event::OperatorAlert>(payload).is_err() {
-                let alert = serde_json::from_slice::<owner::event::GateSpeedAlert>(payload).ok()?;
-                hgl_ai_proto::parse_stamp(&alert.gate_speed_lift)?;
+    let priority = if subject == GATE_SPEED_PAGE {
+        let alert = serde_json::from_slice::<owner::event::GateSpeedAlert>(payload).ok()?;
+        hgl_ai_proto::parse_stamp(&alert.gate_speed_lift)?;
+        NPriority::Urgent
+    } else {
+        match owner::disk_alert(payload) {
+            Some(owner::DiskAlert::Critical) => NPriority::Urgent,
+            Some(owner::DiskAlert::Low) => NPriority::High,
+            Some(owner::DiskAlert::Clear) => return None,
+            None => {
+                serde_json::from_slice::<owner::event::OperatorAlert>(payload).ok()?;
+                NPriority::Urgent
             }
-            NPriority::Urgent
         }
     };
     // The title stops at the first sentence: bounded, one line.
@@ -113,7 +122,16 @@ pub async fn tell_status<S: DiskStore>(
     payload: &[u8],
     store: &S,
 ) -> Result<(), String> {
-    let Some(n) = on_status(app, payload) else {
+    record_notification(app, seq, on_status(app, payload), store).await
+}
+
+async fn record_notification<S: DiskStore>(
+    app: &App,
+    seq: u64,
+    notification: Option<Notification>,
+    store: &S,
+) -> Result<(), String> {
+    let Some(n) = notification else {
         return Ok(());
     };
     // One writer of the record at a time (PC-11): snapshot, write and memory together.
@@ -408,7 +426,8 @@ pub async fn fold_batch(
             Ok(Applied::Status) => {
                 // Its notification state on the hub before the ack (rule 12): a write that
                 // fails hands the status back, and nothing after it folds until it goes.
-                if let Err(e) = tell_status(app, m.seq, &m.payload, bus).await {
+                let notice = on_status_from(app, &m.subject, &m.payload);
+                if let Err(e) = record_notification(app, m.seq, notice, bus).await {
                     tracing::warn!(
                         seq = m.seq,
                         "recording a status notification failed, retrying: {e}"
@@ -443,7 +462,14 @@ pub async fn fold_batch(
 async fn fold_loop(app: Arc<App>, bus: Arc<Bus>) {
     loop {
         let filters = vec![format!("{CONSOLE_PREFIX}.>"), format!("{OWNER_PREFIX}.>")];
-        let mut feed = match bus.owner_feed(owner::FEED, filters).await {
+        let mut protected = filters.clone();
+        protected.push(GATE_SPEED_PAGE.into());
+        let (opened, gate_speed) = match bus.owner_feed(owner::FEED, protected).await {
+            Ok(feed) => (Ok(feed), true),
+            // The ordinary owner channel must still serve during a rolling hub upgrade.
+            Err(_) => (bus.owner_feed(owner::FEED, filters).await, false),
+        };
+        let mut feed = match opened {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!("opening the owner feed: {e}");
@@ -451,7 +477,14 @@ async fn fold_loop(app: Arc<App>, bus: Arc<Bus>) {
                 continue;
             }
         };
+        let mut heartbeat = tokio::time::Instant::now();
         loop {
+            if gate_speed && tokio::time::Instant::now() >= heartbeat {
+                if let Err(e) = bus.state_put(GATE_SPEED_CONSOLE, "ready").await {
+                    tracing::warn!("gate-speed console heartbeat: {e}");
+                }
+                heartbeat = tokio::time::Instant::now() + Duration::from_secs(60);
+            }
             if let Err(e) = fold_batch(&app, &bus, &mut feed, Duration::from_secs(5)).await {
                 tracing::warn!("owner feed: {e}");
                 tokio::time::sleep(RECONNECT).await;
@@ -1588,7 +1621,10 @@ pub(crate) mod tests {
             "body": "Compiler freeze-lift test passed on Linux and macOS.",
             "gate_speed_lift": "20261215T080000Z"
         });
-        let notice = |r: &serde_json::Value| on_status(&a, &serde_json::to_vec(r).unwrap());
+        let notice = |r: &serde_json::Value| {
+            on_status_from(&a, GATE_SPEED_PAGE, &serde_json::to_vec(r).unwrap())
+        };
+        assert!(on_status(&a, &serde_json::to_vec(&report).unwrap()).is_none());
         assert!(matches!(
             notice(&report).unwrap().priority,
             NPriority::Urgent

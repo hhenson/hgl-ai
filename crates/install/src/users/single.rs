@@ -227,6 +227,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 allow.push(format!("$KV.{KV_BUILD}.{COMPLETION_KEYS}"));
             }
             if role == Role::Coord {
+                allow.push(hgl_ai_proto::GATE_SPEED_PAGE.into());
                 allow.push(format!("$KV.{KV_BUILD}.nightly.>"));
                 allow.push(format!("{}.>", hgl_ai_proto::ROUTING_PREFIX));
                 allow.push(format!("$KV.{KV_METRICS}.>"));
@@ -244,6 +245,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 deny.push(verdicts);
             }
             if role != Role::Coord {
+                deny.push(format!("$KV.{KV_STATE}.{}", hgl_ai_proto::GATE_SPEED_KEYS));
                 deny.push(format!("$KV.{KV_STATE}.authors.>"));
                 deny.push(format!("$KV.{KV_STATE}.{}", hgl_ai_proto::capacity::KEY));
                 deny.push(format!(
@@ -252,6 +254,10 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 ));
                 deny.push(format!("$KV.{KV_STATE}.idle-intake.>"));
             }
+            deny.push(format!(
+                "$KV.{KV_STATE}.{}",
+                hgl_ai_proto::GATE_SPEED_CONSOLE
+            ));
             // FORGE-5's finding records: only the controller, the lander and the coordinator
             // write them; a seat or a builder reads them (hgl-ai#833).
             if !matches!(role, Role::Controller | Role::Lander | Role::Coord) {
@@ -322,6 +328,10 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             ]);
         }
         Role::Console => {
+            allow.push(format!(
+                "$KV.{KV_STATE}.{}",
+                hgl_ai_proto::GATE_SPEED_CONSOLE
+            ));
             allow.push(format!("$KV.{KV_BUILD}.run.>"));
             // `tick` notes to the controller, the owner's notes and thread events.
             allow.push(format!("{SUBJECT_PREFIX}.*"));

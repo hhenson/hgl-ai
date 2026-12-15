@@ -82,9 +82,8 @@ fn a_release_for_the_automation_repo_reports_it_once() {
 }
 
 #[test]
-fn requires_a_matching_gate_request_and_consumes_each_run_once() {
+fn a_matching_iteration_request_is_excluded_and_a_gate_request_is_counted() {
     let run = recorded_run(1, RELEASE_REPO, "linux", "pass", "20261215T070001Z", 14);
-    let mut candidates = HashMap::from([(run.id.clone(), run.clone())]);
     let mut job: BuildJob = serde_json::from_value(json!({
         "v": BUILD_VERSION, "id": run.id, "repo": run.repo, "head": HEAD, "base": BASE,
         "issue": 7, "reply_to": reply_seat(&run.id).unwrap(), "requester": "controller"
@@ -98,11 +97,47 @@ fn requires_a_matching_gate_request_and_consumes_each_run_once() {
         )
         .unwrap()
     };
-    assert!(take_gate(&note(&job), &mut candidates).is_none());
+    let iteration = build_job(&note(&job)).unwrap();
+    assert!(matches_run(&iteration, &run));
+    let mut samples = Vec::new();
+    let mut coverage = Coverage::default();
+    include_gate(&mut samples, &mut coverage, run.clone(), &iteration);
+    assert!(samples.is_empty());
     job.verdict = Some("macos".into());
-    assert!(take_gate(&note(&job), &mut candidates).is_none());
+    assert!(!matches_run(&build_job(&note(&job)).unwrap(), &run));
     job.verdict = Some("linux".into());
-    let gate = note(&job);
-    assert_eq!(take_gate(&gate, &mut candidates), Some(run));
-    assert!(take_gate(&gate, &mut candidates).is_none());
+    let gate = build_job(&note(&job)).unwrap();
+    assert!(matches_run(&gate, &run));
+    include_gate(&mut samples, &mut coverage, run.clone(), &gate);
+    assert_eq!(samples, [run]);
+}
+
+#[test]
+fn an_unpublished_gate_delays_the_hour_and_a_malformed_foreign_row_does_not() {
+    let end = parse_stamp("20261215T080000Z").unwrap();
+    let windows = Windows::new(end, Duration::from_secs(3600)).unwrap();
+    let repos = [RELEASE_REPO, LANDING_REPO];
+    assert!(!malformed_could_matter(
+        br#"{"repo":"other"}"#,
+        &repos,
+        windows
+    ));
+    assert!(malformed_could_matter(
+        br#"{"status":"broken"}"#,
+        &repos,
+        windows
+    ));
+    let mut run = recorded_run(1, RELEASE_REPO, "linux", "running", "20261215T075800Z", 14);
+    let job: BuildJob = serde_json::from_value(json!({
+        "v": BUILD_VERSION, "id": run.id, "repo": run.repo, "head": HEAD, "base": BASE,
+        "issue": 7, "reply_to": reply_seat(&run.id).unwrap(), "requester": "controller", "verdict": "linux"
+    })).unwrap();
+    let mut coverage = Coverage::default();
+    let mut runs = Vec::new();
+    include_gate(&mut runs, &mut coverage, run.clone(), &job);
+    assert_eq!(coverage.pending_runs, 1);
+    assert!(runs.is_empty());
+    run.status = BuildStatus::Fail;
+    include_gate(&mut runs, &mut Coverage::default(), run.clone(), &job);
+    assert_eq!(runs, [run]);
 }

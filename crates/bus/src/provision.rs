@@ -136,7 +136,11 @@ impl Bus {
             .create_or_update_stream(stream::Config {
                 name: STREAM_OWNER.to_string(),
                 description: Some("hgl-ai owner channel".to_string()),
-                subjects: vec![format!("{OWNER_PREFIX}.>"), format!("{CONSOLE_PREFIX}.>")],
+                subjects: vec![
+                    format!("{OWNER_PREFIX}.>"),
+                    format!("{CONSOLE_PREFIX}.>"),
+                    hgl_ai_proto::GATE_SPEED_PAGE.into(),
+                ],
                 retention: stream::RetentionPolicy::Limits,
                 discard: stream::DiscardPolicy::Old,
                 storage: stream::StorageType::File,

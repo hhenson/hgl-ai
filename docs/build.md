@@ -869,11 +869,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Windows include their end and exclude their start.
 
   The coordinator's `gate-speed` hub schedule posts the completed UTC hour
-  to hgl-ai#1794 at minute 1. The first hour with a release repository median
-  strictly under 15 minutes on both platforms pages the owner. Both platforms need
-  a sample in that hour. The hub stores the one-time page record under
-  `coord.gate-speed.lift`. Enable the schedule from `examples/hgl-fleet.toml`
-  after provisioning the `gate-speed` consumer and reloading the hub grants.
+  to hgl-ai#1794. It waits for gate builds already running at the cutoff to
+  publish their terminal records. After an outage it resumes unevaluated UTC
+  hours in order, independently of forge posting. An ambiguous comment write
+  stays in the outbox until its marker is visible under the original writer;
+  a definite refusal allows a retry. Older windows and unreadable or missing
+  inputs can have partial coverage, shown in the table and JSON.
+
+  The first fully covered hour with a release repository median strictly under
+  15 minutes on both platforms pages the owner. Both platforms need a sample.
+  Provision the `gate-speed` consumer and protected owner subject, reload the
+  hub grants, and upgrade the console before enabling the example schedule.
+  The coordinator requires the upgraded console's feed heartbeat and keeps the
+  one-time page record under `coord.gate-speed.lift`.
 
   Upgrade all recipe readers, including builders, landers and clients, before
   activating a recipe with `flakes`. Older readers reject the unknown field.
