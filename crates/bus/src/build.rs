@@ -56,6 +56,16 @@ pub struct BuildEntry {
     pub created: i64,
 }
 
+/// A replacement preserves the dispatch stamp but has its own JetStream publication time.
+pub struct BuildDelivery {
+    pub seq: u64,
+    pub sender: Seat,
+    pub job: BuildJob,
+    pub dispatched_at: String,
+    pub published_at: i64,
+    pub msg_id: Option<String>,
+}
+
 /// Queue and running work for both the CLI and console. A recorded build
 /// supersedes every delivery of the same ID, including during a handoff.
 #[derive(Default)]
@@ -75,7 +85,12 @@ impl Bus {
     pub async fn build_get(&self, key: &str) -> Result<Option<BuildEntry>> {
         check_kv_key(key)?;
         let store = self.build_store().await?;
-        Ok(live_entry_at(store, &self.url, key).await?.map(entry))
+        #[cfg(feature = "integration-tests")]
+        self.before_write(&format!("before-read:{key}")).await;
+        let value = live_entry_at(store, &self.url, key).await?.map(entry);
+        #[cfg(feature = "integration-tests")]
+        self.before_write(&format!("after-read:{key}")).await;
+        Ok(value)
     }
 
     /// Observe the current run and subsequent changes without a read/subscribe gap.
@@ -427,18 +442,64 @@ impl Bus {
             .builder_inbox_jobs(inbox, false)
             .await?
             .into_iter()
-            .map(|(_, job, stamp, _)| (job, stamp))
+            .map(|d| (d.job, d.dispatched_at))
             .collect())
     }
 
-    /// All lanes count, including sleeping, comparison and retired builders.
+    /// Builder inboxes with retained notes, even after their heartbeats expire.
+    pub async fn retained_builder_inboxes(&self) -> Result<BTreeMap<String, Seat>> {
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| nats("opening the notes stream", e))?;
+        let prefix = format!("{}.", hgl_ai_proto::SUBJECT_PREFIX);
+        let info = self.api_subject(&format!("STREAM.INFO.{STREAM_NOTES}"));
+        self.guarded(&info, async {
+            let mut subjects = stream
+                .info_with_subjects(format!("{prefix}*"))
+                .await
+                .map_err(|e| nats("listing builder inboxes", e))?;
+            let mut inboxes = BTreeMap::new();
+            while let Some((subject, _)) = subjects
+                .try_next()
+                .await
+                .map_err(|e| nats("listing builder inboxes", e))?
+            {
+                if let Some(name) = subject.strip_prefix(&prefix)
+                    && let Ok(inbox) = Seat::new(name)
+                    && let Some(label) = hgl_ai_proto::build::builder_label(&inbox)
+                {
+                    inboxes.insert(label.to_owned(), inbox);
+                }
+            }
+            Ok(inboxes)
+        })
+        .await
+    }
+
+    /// Pending and delivered requests, excluding expired notes. The ACK
+    /// floor is conservative, so callers must reconcile with run records.
+    pub async fn builder_deliveries(&self, inbox: &Seat) -> Result<Vec<BuildDelivery>> {
+        self.builder_inbox_jobs(inbox, true).await
+    }
+
     /// Include pulled jobs waiting for their first record. A trimmed run keeps
     /// a revision, and a move can outlive its run in the handoff journal.
-    pub async fn build_activity(&self, builders: &[BuilderRecord]) -> Result<BuildActivity> {
-        const FETCH_CONCURRENCY: usize = 16;
+    /// Reconcile against the run scan afterwards so a concurrent claim wins.
+    pub async fn unrecorded_builds(
+        &self,
+        builders: &[BuilderRecord],
+    ) -> Result<BTreeMap<String, (String, BuildJob, String)>> {
         let mut pending = BTreeMap::new();
         for b in builders {
-            for (seq, job, stamp, _) in self.builder_inbox_jobs(&b.inbox, true).await? {
+            for BuildDelivery {
+                seq,
+                job,
+                dispatched_at: stamp,
+                ..
+            } in self.builder_deliveries(&b.inbox).await?
+            {
                 if self.build_revision(&run_key(&job.id)).await? == 0
                     && self
                         .build_movement(&job.id)
@@ -449,6 +510,13 @@ impl Bus {
                 }
             }
         }
+        Ok(pending)
+    }
+
+    /// All lanes count, including sleeping, comparison and retired builders.
+    pub async fn build_activity(&self, builders: &[BuilderRecord]) -> Result<BuildActivity> {
+        const FETCH_CONCURRENCY: usize = 16;
+        let mut pending = self.unrecorded_builds(builders).await?;
         // Read the runs last, so a claim or move during the inbox scan
         // takes precedence. The visible list limit does not limit this scan.
         let mut activity = BuildActivity::default();
@@ -490,18 +558,18 @@ impl Bus {
             .builder_inbox_jobs(inbox, true)
             .await?
             .into_iter()
-            .filter_map(|(_, job, _, _)| job.worktree.then_some(job.id))
+            .filter_map(|d| d.job.worktree.then_some(d.job.id))
             .collect())
     }
 
     /// Read build deliveries with sequence, submission time and verified sender. Including
     /// delivered jobs starts at the acknowledgement floor, so check the run
     /// and delivery owner before acting on a job.
-    pub async fn builder_inbox_jobs(
+    async fn builder_inbox_jobs(
         &self,
         inbox: &Seat,
         include_delivered: bool,
-    ) -> Result<Vec<(u64, BuildJob, String, Seat)>> {
+    ) -> Result<Vec<BuildDelivery>> {
         let (stream, info) = self.inbox_consumer(inbox).await?;
         let mut seq = match info {
             Some(i) if include_delivered && i.num_ack_pending > 0 => {
@@ -545,7 +613,17 @@ impl Bus {
                 && let Ok(job) = serde_json::from_str::<BuildJob>(&note.body)
                 && job.check(&note).is_ok()
             {
-                jobs.push((msg.sequence, job, note.created_at, note.sender));
+                jobs.push(BuildDelivery {
+                    seq: msg.sequence,
+                    sender: note.sender,
+                    job,
+                    dispatched_at: note.created_at,
+                    published_at: msg.time.unix_timestamp(),
+                    msg_id: msg
+                        .headers
+                        .get(async_nats::header::NATS_MESSAGE_ID)
+                        .map(|v| v.as_str().to_owned()),
+                });
             }
         }
         Ok(jobs)

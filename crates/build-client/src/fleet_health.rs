@@ -8,12 +8,15 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Fleet;
-use hgl_ai_proto::build::{BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id};
+use hgl_ai_proto::build::{
+    BuildStatus, BuilderRecord, BuilderRestarts, Summary, check_build_id, run_key, verdict_platform,
+};
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{HostRecord, Seat, TaskKey, parse_stamp, utc_stamp};
 use serde::Serialize;
 
-use crate::store::{SHUTDOWN_REQUEUE, StoreError};
+use crate::request::{self, PendingReoffer, REOFFER_PENDING};
+use crate::store::{self, SHUTDOWN_REQUEUE, StoreError};
 
 mod priority;
 pub use priority::{EvidenceGap, PriorityAssignment, assigned_idle_incident};
@@ -21,6 +24,7 @@ pub use priority::{EvidenceGap, PriorityAssignment, assigned_idle_incident};
 const HEARTBEAT_LIMIT: TimeDelta = TimeDelta::minutes(5);
 const DRAIN_LIMIT: TimeDelta = TimeDelta::minutes(30);
 const REQUEUE_WINDOW: TimeDelta = TimeDelta::hours(1);
+const QUEUE_LIMIT: TimeDelta = TimeDelta::minutes(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -94,6 +98,11 @@ pub enum Finding {
     ShutdownRequeues {
         builder: String,
         build_ids: Vec<String>,
+    },
+    QueuedBuild {
+        builder: String,
+        build_id: String,
+        elapsed_secs: u64,
     },
     OverdueBuild {
         builder: String,
@@ -178,6 +187,8 @@ impl Finding {
             Self::ShutdownRequeues { builder, .. } => {
                 format!("shutdown-requeues:{}", clean(builder))
             }
+            // A re-offer changes the host, but the same job is still waiting.
+            Self::QueuedBuild { build_id, .. } => format!("queued-build:{}", clean(build_id)),
             Self::OverdueBuild {
                 builder, build_id, ..
             } => format!("overdue-build:{}:{}", clean(builder), clean(build_id)),
@@ -204,6 +215,10 @@ pub struct Snapshot {
     pub bridges: Vec<HostRecord>,
     pub builders: Vec<BuilderRecord>,
     pub runs: Vec<Summary>,
+    /// Build ID to (builder, dispatch stamp) before a first run exists.
+    pub awaiting_intake: BTreeMap<String, (String, String)>,
+    /// Live waits whose start may have fallen out of retained history.
+    pub truncated_waits: BTreeSet<String>,
     pub shutdown_requeues: Vec<ShutdownRequeue>,
     /// Current owner-priority assignments, joined by a reader with Forge access.
     pub priority: Vec<PriorityAssignment>,
@@ -211,43 +226,189 @@ pub struct Snapshot {
     pub priority_gaps: Vec<EvidenceGap>,
 }
 
+async fn run_keys(bus: &Bus) -> Result<BTreeSet<String>, StoreError> {
+    // The same prefix also contains run.e.<label> builder ownership records.
+    Ok(bus
+        .build_keys("run.")
+        .await?
+        .into_iter()
+        .filter(|key| {
+            key.strip_prefix("run.")
+                .is_some_and(|id| check_build_id(id).is_ok())
+        })
+        .collect())
+}
+
 /// Read the hub without changing fleet state. Read retained revisions so a build
 /// that has already resumed or finished still contributes its shutdown requeue.
 pub async fn read(bus: &Bus, now: DateTime<Utc>) -> Result<Snapshot, StoreError> {
-    let (bridges, builders, keys) = tokio::try_join!(
-        Box::pin(bus.hosts()),
-        Box::pin(bus.builders()),
-        Box::pin(bus.build_keys("run.")),
-    )?;
+    let (bridges, builders) = tokio::try_join!(Box::pin(bus.hosts()), Box::pin(bus.builders()))?;
     let cutoff = (now - REQUEUE_WINDOW).timestamp();
-    // The same prefix also contains run.e.<label> builder ownership records.
-    let run_keys = keys.iter().filter(|key| {
-        key.strip_prefix("run.")
-            .is_some_and(|id| check_build_id(id).is_ok())
-    });
-    let (runs, shutdown_requeues) = stream::iter(run_keys)
-        .map(|key| async move { read_run(bus, key, cutoff).await })
-        .buffered(16)
-        .try_fold(
-            (Vec::new(), Vec::new()),
-            |(mut runs, mut requeues), read| async {
-                if let Some((run, events)) = read {
-                    if run.status == BuildStatus::Running {
-                        runs.push(run);
-                    }
-                    requeues.extend(events);
+    let (_, cursor_revision) = bus.state_last(REOFFER_PENDING).await?;
+    let mut keys = run_keys(bus).await?;
+    let mut runs = Vec::new();
+    let mut awaiting_intake = BTreeMap::new();
+    let mut truncated_waits = BTreeSet::new();
+    let mut running = Vec::new();
+    let mut requeues = BTreeMap::new();
+    // Bracket the cursor and inbox observations with the run revision.
+    // A move can invalidate even a *missing* delivery. Revisit only changed
+    // IDs, including jobs that got their first record during the scan.
+    for pass in 0..3 {
+        let mut queued = BTreeMap::new();
+        let mut reads = stream::iter(&keys)
+            .map(|key| async move { Ok::<_, StoreError>((key, read_run(bus, key, cutoff).await?)) })
+            .buffered(16);
+        while let Some((key, (activity, events))) = reads.try_next().await? {
+            match activity {
+                Activity::Running(run, revision) => running.push((run, revision)),
+                Activity::Queued(q) => {
+                    queued.insert(q.run.id.clone(), q);
                 }
-                Ok((runs, requeues))
-            },
-        )
-        .await?;
-    Ok(Snapshot {
-        bridges,
-        builders,
-        runs,
-        shutdown_requeues,
-        ..Snapshot::default()
-    })
+                Activity::Inactive => {}
+            }
+            requeues.insert(key.clone(), events);
+        }
+        drop(reads);
+        // Discover jobs without a record on the first pass only.
+        let pending =
+            match_deliveries(bus, &builders, (pass == 0).then_some(&keys), &mut queued).await?;
+        // A move installs the first run before reserving the cursor. The
+        // source can then acknowledge before we scan it, even while the peer
+        // has no delivery. Include new keys if any move crossed discovery,
+        // including one whose cursor has already been cleared.
+        if pass == 0 && bus.state_last(REOFFER_PENDING).await?.1 != cursor_revision {
+            keys = run_keys(bus).await?.difference(&keys).cloned().collect();
+        } else {
+            keys.clear();
+        }
+        for (id, wait) in pending {
+            let key = run_key(&id);
+            if bus.build_revision(&key).await? == 0 {
+                awaiting_intake.insert(id, wait);
+            } else {
+                keys.insert(key);
+            }
+        }
+        for (id, mut q) in queued {
+            let key = run_key(&id);
+            if bus.build_revision(&key).await? != q.revision {
+                keys.insert(key);
+            } else if let (Some(stamp), Some(origin)) = (q.dispatch, q.origin) {
+                if matches!(origin, store::QueueOrigin::LowerBound(_)) {
+                    truncated_waits.insert(id);
+                }
+                q.run.started_at = origin.stamp(&stamp).to_owned();
+                runs.push(q.run);
+            }
+        }
+        // Running can still be a provisional claim, including on a retry.
+        // Confirm it after delivery reconciliation. Progress writes can
+        // change its revision without returning the job to the queue.
+        if !keys.is_empty() {
+            continue;
+        }
+        let mut confirmed = Vec::new();
+        for (mut run, revision) in running {
+            let key = run_key(&run.id);
+            let Some(latest) = bus.build_get(&key).await? else {
+                continue;
+            };
+            if latest.revision != revision {
+                run = decode_run(&key, &latest.value)?;
+            }
+            match run.status {
+                BuildStatus::Running => confirmed.push((run, latest.revision)),
+                BuildStatus::Queued => {
+                    keys.insert(key);
+                }
+                _ => {}
+            }
+        }
+        running = confirmed;
+        if keys.is_empty() {
+            runs.extend(running.into_iter().map(|(run, _)| run));
+            return Ok(Snapshot {
+                bridges,
+                builders,
+                runs,
+                awaiting_intake,
+                truncated_waits,
+                shutdown_requeues: requeues.into_values().flatten().collect(),
+                ..Snapshot::default()
+            });
+        }
+    }
+    // A failed read leaves the incident ledger intact for the next tick.
+    Err(StoreError::Other(
+        "queued builds changed throughout the fleet health scan".into(),
+    ))
+}
+
+struct QueuedRun {
+    run: Summary,
+    revision: u64,
+    origin: Option<store::QueueOrigin>,
+    /// Present only for a recoverable handoff or a matching live delivery.
+    dispatch: Option<String>,
+}
+
+async fn match_deliveries(
+    bus: &Bus,
+    builders: &[BuilderRecord],
+    discover: Option<&BTreeSet<String>>,
+    queued: &mut BTreeMap<String, QueuedRun>,
+) -> Result<BTreeMap<String, (String, String)>, StoreError> {
+    // A first delivery can outlive its heartbeat without any run record.
+    // On retries only the changed runs need their inboxes scanned again.
+    let mut inboxes = if discover.is_some() {
+        bus.retained_builder_inboxes().await?
+    } else {
+        BTreeMap::new()
+    };
+    let mut platforms: BTreeMap<_, _> = builders
+        .iter()
+        .map(|b| (b.label.clone(), b.platform))
+        .collect();
+    for q in queued.values() {
+        if let Ok(inbox) = hgl_ai_proto::build::builder_inbox(&q.run.host) {
+            inboxes.insert(q.run.host.clone(), inbox);
+            platforms
+                .entry(q.run.host.clone())
+                .or_insert(q.run.platform);
+        }
+    }
+    let mut pending = BTreeMap::new();
+    for (label, inbox) in inboxes {
+        for d in bus.builder_deliveries(&inbox).await? {
+            let job = &d.job;
+            // A terminated request can still sit above a held ACK floor.
+            if let Some(platform) = platforms.get(label.as_str())
+                && job
+                    .verdict
+                    .as_deref()
+                    .is_some_and(|v| verdict_platform(v) != Some(*platform))
+            {
+                continue;
+            }
+            if let Some(q) = queued.get_mut(&job.id) {
+                if q.dispatch.is_none()
+                    && request::matches_queued(&q.run, job, &label)
+                    && request::owns_delivery(bus, job, &label, d.seq).await?
+                {
+                    q.dispatch = Some(d.dispatched_at);
+                }
+            } else if let Some(known) = discover
+                && !known.contains(&run_key(&job.id))
+                && request::owns_delivery(bus, job, &label, d.seq).await?
+            {
+                pending
+                    .entry(job.id.clone())
+                    .or_insert((label.clone(), d.dispatched_at));
+            }
+        }
+    }
+    Ok(pending)
 }
 
 fn decode_run(key: &str, bytes: &[u8]) -> Result<Summary, StoreError> {
@@ -257,18 +418,29 @@ fn decode_run(key: &str, bytes: &[u8]) -> Result<Summary, StoreError> {
         .ok_or_else(|| StoreError::Other(format!("unreadable run {}", single_line(key, 80))))
 }
 
+enum Activity {
+    Running(Summary, u64),
+    Queued(QueuedRun),
+    Inactive,
+}
+
 async fn read_run(
     bus: &Bus,
     key: &str,
     cutoff: i64,
-) -> Result<Option<(Summary, Vec<ShutdownRequeue>)>, StoreError> {
+) -> Result<(Activity, Vec<ShutdownRequeue>), StoreError> {
     let Some(latest) = bus.build_get(key).await? else {
-        return Ok(None);
+        return Ok((Activity::Inactive, vec![]));
     };
     let run = decode_run(key, &latest.value)?;
     let mut requeues = Vec::new();
+    let history = if latest.created >= cutoff || run.status == BuildStatus::Queued {
+        bus.build_history(key).await?
+    } else {
+        vec![]
+    };
     if latest.created >= cutoff {
-        for entry in bus.build_history(key).await? {
+        for entry in &history {
             if entry.created < cutoff || entry.revision > latest.revision {
                 continue;
             }
@@ -285,7 +457,36 @@ async fn read_run(
             }
         }
     }
-    Ok(Some((run, requeues)))
+    if run.status == BuildStatus::Running {
+        return Ok((Activity::Running(run, latest.revision), requeues));
+    }
+    if run.status == BuildStatus::Queued {
+        // Even a revision that fell out of history needs reconciliation.
+        let origin = store::queue_origin(latest.revision, &history);
+        // Read the cursor after the run and before scanning the inbox. If
+        // recovery already cleared it, the replacement has been published.
+        let mut dispatch = None;
+        if let Ok(record) = serde_json::from_slice::<hgl_ai_proto::build::RunRecord>(&latest.value)
+            && let Some(m) = record.handoff
+            && m.to.as_ref() == Some(&run.host)
+            && request::matches_queued(&run, &m.job, &run.host)
+            && let Some(entry) = bus.state_get(REOFFER_PENDING).await?
+            && let Ok(p) = serde_json::from_str::<PendingReoffer>(&entry.value)
+            && p.matches(&m)
+        {
+            dispatch = Some(p.note.created_at);
+        }
+        return Ok((
+            Activity::Queued(QueuedRun {
+                run,
+                revision: latest.revision,
+                origin,
+                dispatch,
+            }),
+            requeues,
+        ));
+    }
+    Ok((Activity::Inactive, requeues))
 }
 
 /// Evaluate one snapshot against the fleet policy at an injected time.
@@ -318,18 +519,34 @@ pub fn evaluate(
             });
         }
     }
-    for run in &snapshot.runs {
-        if run.status == BuildStatus::Running
-            && let Some(started) = parse_stamp(&run.started_at)
-            && let Ok(elapsed) = (now - started).to_std()
-            && elapsed > turn_timeout
-        {
-            findings.push(Finding::OverdueBuild {
-                builder: run.host.clone(),
-                build_id: run.id.clone(),
-                elapsed_secs: elapsed.as_secs(),
-                timeout_secs: turn_timeout.as_secs(),
-            });
+    let recorded = snapshot
+        .runs
+        .iter()
+        .map(|r| (&r.id, &r.host, &r.started_at, r.status));
+    let pending = snapshot
+        .awaiting_intake
+        .iter()
+        .map(|(id, (host, stamp))| (id, host, stamp, BuildStatus::Queued));
+    for (id, host, stamp, status) in recorded.chain(pending) {
+        let Some(started) = parse_stamp(stamp) else {
+            continue;
+        };
+        let age = now - started;
+        match status {
+            BuildStatus::Queued if age > QUEUE_LIMIT => findings.push(Finding::QueuedBuild {
+                builder: host.clone(),
+                build_id: id.clone(),
+                elapsed_secs: age.num_seconds() as u64,
+            }),
+            BuildStatus::Running if age.to_std().is_ok_and(|d| d > turn_timeout) => {
+                findings.push(Finding::OverdueBuild {
+                    builder: host.clone(),
+                    build_id: id.clone(),
+                    elapsed_secs: age.num_seconds() as u64,
+                    timeout_secs: turn_timeout.as_secs(),
+                });
+            }
+            _ => {}
         }
     }
     priority::check(policy, snapshot, now, &mut findings);
@@ -580,6 +797,16 @@ impl fmt::Display for Finding {
                     .map(|id| clean(id))
                     .collect::<Vec<_>>()
                     .join(", ")
+            ),
+            Self::QueuedBuild {
+                builder,
+                build_id,
+                elapsed_secs,
+            } => write!(
+                f,
+                "build {} on {} has been queued for {elapsed_secs}s (over 15 minutes)",
+                clean(build_id),
+                clean(builder)
             ),
             Self::OverdueBuild {
                 builder,

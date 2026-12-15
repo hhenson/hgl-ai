@@ -4,17 +4,18 @@
 //! compares the findings, by incident key, with the faults `HGL_STATE/coord.fleet-health`
 //! holds. A key the ledger lacks is a new fault: one priority note to the controller, sent
 //! under an id fixed when the fault is recorded, so redelivery and restart never repeat it.
-//! A key still present is silent. A key no longer found is cleared and forgotten, so the
-//! same fault returning is a new one. A failed read changes nothing; a failed send leaves
-//! the fault unannounced and the tick is retried.
+//! A key still present is silent. A provisional claim or a truncated wait keeps
+//! an existing queue incident open. Other absent keys clear. A failed read changes nothing.
+//! A failed send leaves the fault unannounced and the tick is retried.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use hgl_ai_build_client::fleet_health::{self, Finding};
 use hgl_ai_bus::{Bus, TickClock, TickMessage, TickSource, TickSubscriber, UtcClock};
 use hgl_ai_config::Fleet;
+use hgl_ai_proto::build::BuildStatus;
 use hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH;
 use hgl_ai_proto::{Kind, Note, utc_stamp};
 use serde::{Deserialize, Serialize};
@@ -74,8 +75,8 @@ trait Hub {
     async fn nightlies(&self, _now: i64, through: i64, _out: &mut Vec<Finding>) -> Result<i64> {
         Ok(through)
     }
-    /// The shared evaluator's findings at `now`.
-    async fn findings(&self, now: DateTime<Utc>) -> Result<Vec<Finding>>;
+    /// Current findings and build IDs whose queue incident may still be active.
+    async fn findings(&self, now: DateTime<Utc>) -> Result<(Vec<Finding>, BTreeSet<String>)>;
     /// The ledger and its revision (0: none yet).
     async fn load(&self) -> Result<(Ledger, u64)>;
     /// Replace the ledger at `revision`; returns the new revision.
@@ -108,19 +109,27 @@ impl Hub for BusHub<'_> {
         super::nightly::health(self.bus, self.settings, now, through, out).await
     }
 
-    async fn findings(&self, now: DateTime<Utc>) -> Result<Vec<Finding>> {
+    async fn findings(&self, now: DateTime<Utc>) -> Result<(Vec<Finding>, BTreeSet<String>)> {
         if self.fleet.bridge_hosts.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         }
         let snapshot = fleet_health::read(self.bus, now)
             .await
             .map_err(|e| invalid(format!("reading fleet health: {e}")))?;
-        Ok(fleet_health::evaluate(
-            self.fleet,
-            self.turn_timeout,
-            &snapshot,
-            now,
-        ))
+        let findings = fleet_health::evaluate(self.fleet, self.turn_timeout, &snapshot, now);
+        // Running precedes the second gate check. A claim can roll back
+        // while we confirm another job. Wait for step evidence before
+        // clearing its queue incident, without raising a new one.
+        // Losing the start of a live wait to history trimming also cannot
+        // prove that an already reported wait ended.
+        let keep_queued = snapshot
+            .runs
+            .into_iter()
+            .filter(|r| r.status == BuildStatus::Running && r.steps.is_empty())
+            .map(|r| r.id)
+            .chain(snapshot.truncated_waits)
+            .collect();
+        Ok((findings, keep_queued))
     }
 
     async fn load(&self) -> Result<(Ledger, u64)> {
@@ -177,7 +186,7 @@ fn body(finding: &Finding, since: &str) -> String {
 /// One tick's comparison of the findings with the ledger.
 async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
     let (mut ledger, mut revision) = hub.load().await?;
-    let mut findings = hub.findings(now).await?;
+    let (mut findings, keep_queued) = hub.findings(now).await?;
     let through = hub
         .nightlies(now.timestamp(), ledger.nightly_through, &mut findings)
         .await?;
@@ -188,7 +197,12 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
     let since = utc_stamp(now);
     let migrated = ledger.migrate_nightly_keys();
     let before = ledger.active.len();
-    ledger.active.retain(|key, _| current.contains_key(key));
+    ledger.active.retain(|key, _| {
+        current.contains_key(key)
+            || key
+                .strip_prefix("queued-build:")
+                .is_some_and(|id| keep_queued.contains(id))
+    });
     let mut changed = migrated || ledger.active.len() != before;
     for key in current.keys() {
         if !ledger.active.contains_key(key) {
@@ -215,7 +229,10 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
         if fault.notified {
             continue;
         }
-        let finding = current[key];
+        let Some(&finding) = current.get(key) else {
+            // An unsent incident held across a claim has no current evidence.
+            continue;
+        };
         let result = async {
             if !hub.sent(&fault.note_id).await? {
                 hub.send(&fault.note_id, finding, &fault.since).await?;

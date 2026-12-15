@@ -3,31 +3,18 @@
 //! owner. Its embedded fence survives until the move journal is durable.
 use super::build_err;
 use crate::{Error, Result, invalid};
-use hgl_ai_build_client::request::live_builders;
 use hgl_ai_build_client::{
-    request::{self, BuildMove, Load, Queued},
+    request::{
+        self, BuildMove, Load, PendingReoffer as Pending, Queued, REOFFER_PENDING as PENDING,
+        live_builders,
+    },
     store,
 };
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::{
-    Kind, Note, Seat,
-    build::{BuildStatus, BuilderRecord, RunRecord, builder_inbox, run_key, verdict_platform},
+    Kind, Seat,
+    build::{BuilderRecord, RunRecord, builder_inbox, run_key, verdict_platform},
 };
-use serde::{Deserialize, Serialize};
-
-// Freeze the validated dispatch before the run CAS. The source note can
-// expire while we are down. Only a matching committed handoff authorizes
-// publication, and an uncommitted cursor is discarded on recovery.
-const PENDING: &str = "reoffer.pending";
-
-#[derive(Serialize, Deserialize)]
-struct Pending {
-    id: String,
-    revision: u64,
-    through: u64,
-    from: String,
-    note: Note,
-}
 
 /// Finish a committed move even if the destination has since filled or
 /// drained. Its normal admission and drain checks still apply. A later pass
@@ -63,25 +50,16 @@ pub(crate) async fn recover(bus: &Bus, sender: &Seat) -> Result<()> {
 }
 
 async fn publish(bus: &Bus, sender: &Seat, m: &BuildMove, pending: Pending) -> Result<()> {
-    let (Some(from), Some(to)) = (&m.from, &m.to) else {
-        return Err(invalid("incomplete build re-offer"));
-    };
-    let mut note = pending.note;
-    if pending.from != *from
-        || note.recipient != builder_inbox(to)?
-        || note.kind != Kind::Build
-        || m.job.worktree
-        || m.job.check(&note).is_err()
-        || serde_json::from_str(&note.body).ok().as_ref() != Some(&m.job)
-    {
+    if !pending.matches(m) {
         return Err(invalid("re-offer differs from committed automatic request"));
     }
+    let mut note = pending.note;
     let key = request::move_key(&m.job.id);
     let (previous, rev) = bus.state_last(&key).await?;
     if let Some(last) = &previous {
         let last: BuildMove = serde_json::from_str(&last.value)
             .map_err(|_| invalid("invalid previous build handoff"))?;
-        if last != *m && !last.owns_delivery(&m.job, from, m.through) {
+        if last != *m && !last.owns_delivery(&m.job, &pending.from, m.through) {
             return Ok(());
         }
     }
@@ -101,33 +79,34 @@ async fn publish(bus: &Bus, sender: &Seat, m: &BuildMove, pending: Pending) -> R
     Ok(())
 }
 
-fn movable(source: &Load, q: &Queued) -> bool {
+const GATE_WAIT_SECS: i64 = 5 * 60;
+
+fn movable(source: &Load, q: &Queued, now: i64) -> bool {
     let s = &q.run;
     let job = &q.job;
     let lane = &source.lane;
     if !q.automatic
         || job.worktree
-        || !s.builder_job
-        || s.status != BuildStatus::Queued
-        || s.repo != job.repo
-        || s.head.as_ref() != Some(&job.head)
-        || s.base != job.base
-        || s.requester.as_ref() != Some(&job.requester)
+        || !request::matches_queued(s, job, &lane.label)
         || s.platform != lane.platform
-        || s.issue != (job.issue > 0).then_some(job.issue)
         || job
             .verdict
             .as_deref()
             .is_some_and(|v| verdict_platform(v) != Some(lane.platform))
-        || s.reason.as_deref() == Some(store::SHUTDOWN_REQUEUE)
         || s.reason
             .as_deref()
             .is_some_and(|r| r.starts_with("attached to build "))
     {
         return false;
     }
-    // Do not split a shared admission rank or steal a slot the source
-    // already has for this job. Unranked jobs have publication order only.
+    // A nominally free slot can be stalled in cleanup or readmission.
+    // Only queued gates can outwait that reservation. Never split a rank.
+    let aged_gate = job.verdict.is_some()
+        && q.offered_at
+            .is_some_and(|at| now.saturating_sub(at) > GATE_WAIT_SECS);
+    if s.reason.as_deref() == Some(store::SHUTDOWN_REQUEUE) && !aged_gate {
+        return false;
+    }
     if let Some(place) = s.queue_position {
         if source
             .queued
@@ -136,15 +115,16 @@ fn movable(source: &Load, q: &Queued) -> bool {
         {
             return false;
         }
-        return !lane.ready() || place > lane.slots - lane.busy;
+        return aged_gate || !lane.ready() || place > lane.slots - lane.busy;
     }
     // Before intake, count distinct ranks ahead of this delivery. Repeated
     // subscribers on one rank need only one slot.
-    !lane.ready()
+    aged_gate
+        || !lane.ready()
         || source
             .queued
             .iter()
-            .filter(|other| (other.job.at_ready, other.seq) < (job.at_ready, q.seq))
+            .filter(|other| other.job.queue_order(other.seq) < job.queue_order(q.seq))
             .map(|other| {
                 (
                     other.run.queue_position,
@@ -156,6 +136,12 @@ fn movable(source: &Load, q: &Queued) -> bool {
             >= (lane.slots - lane.busy) as usize
 }
 
+// Normal intake advertises held jobs as "starting". They count against
+// committed capacity, but do not block admission to the remaining slots.
+fn available(b: &BuilderRecord) -> bool {
+    b.ready() && b.waiting.as_ref().is_none_or(|w| w.reason == "starting")
+}
+
 /// Reserve the restart cursor, then arbitrate with starts, queue updates and
 /// cancellation at the source revision. Exposed separately to interrupt tests
 /// exactly between the two durable writes and dispatch.
@@ -164,13 +150,14 @@ pub(crate) async fn commit(
     source: &Load,
     q: &Queued,
     dest: &BuilderRecord,
+    now: i64,
 ) -> Result<bool> {
     let job = &q.job;
     let old = &source.lane;
-    if !movable(source, q)
+    if !movable(source, q, now)
         || dest.label == old.label
         || dest.platform != old.platform
-        || !dest.ready()
+        || !available(dest)
         || !request::owns_delivery(bus, job, &old.label, q.seq)
             .await
             .map_err(build_err)?
@@ -238,7 +225,7 @@ pub(crate) async fn commit(
         b.label == dest.label
             && b.inbox == dest.inbox
             && b.platform == old.platform
-            && b.ready()
+            && available(b)
             && request::eligible(&recipe.recipe, job, b)
     });
     if let Some(peer) = peer {
@@ -278,6 +265,10 @@ pub(crate) async fn commit(
 }
 
 pub async fn sweep(bus: &Bus, sender: &Seat) -> Result<()> {
+    sweep_at(bus, sender, chrono::Utc::now().timestamp()).await
+}
+
+pub(crate) async fn sweep_at(bus: &Bus, sender: &Seat, now: i64) -> Result<()> {
     Box::pin(recover(bus, sender)).await?;
     let live = live_builders(bus).await?;
     let mut lanes = Vec::new();
@@ -286,7 +277,7 @@ pub async fn sweep(bus: &Bus, sender: &Seat) -> Result<()> {
             && matches!(lane.state.as_str(), "active" | "draining")
             && live
                 .iter()
-                .any(|b| b.label != lane.label && b.platform == lane.platform && b.ready())
+                .any(|b| b.label != lane.label && b.platform == lane.platform && available(b))
         {
             lanes.push(request::load(bus, lane.clone()).await.map_err(build_err)?);
         }
@@ -294,19 +285,18 @@ pub async fn sweep(bus: &Bus, sender: &Seat) -> Result<()> {
     let mut work = Vec::new();
     for lane in &lanes {
         for q in &lane.queued {
-            if movable(lane, q) {
+            if movable(lane, q, now) {
                 work.push((lane, q));
             }
         }
     }
-    work.sort_by_key(|(_, q)| (q.job.at_ready, q.seq));
+    work.sort_by_key(|(_, q)| q.job.queue_order(q.seq));
     if work.is_empty() {
         return Ok(());
     }
-    let mut peers =
-        request::committed(bus, live.into_iter().filter(BuilderRecord::ready).collect())
-            .await
-            .map_err(build_err)?;
+    let mut peers = request::committed(bus, live.into_iter().filter(available).collect())
+        .await
+        .map_err(build_err)?;
     for (source, q) in work {
         peers.sort_by_key(|b| {
             (
@@ -315,7 +305,7 @@ pub async fn sweep(bus: &Bus, sender: &Seat) -> Result<()> {
             )
         });
         for dest in peers.iter_mut() {
-            match Box::pin(commit(bus, source, q, dest)).await {
+            match Box::pin(commit(bus, source, q, dest, now)).await {
                 Ok(true) => {
                     Box::pin(recover(bus, sender)).await?;
                     dest.busy += 1;

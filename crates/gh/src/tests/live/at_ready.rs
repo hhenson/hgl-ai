@@ -482,12 +482,15 @@ async fn a_reoffer_preserves_the_original_submitter_and_measurement() {
     let load = request::load(b, source).await.unwrap();
     assert_eq!(load.queued.len(), 3);
     for q in &load.queued {
-        assert!(reoffer::commit(b, &load, q, &peer).await.unwrap());
+        assert!(reoffer::commit(b, &load, q, &peer, 0).await.unwrap());
         reoffer::recover(b, &fx.s.coord_seat).await.unwrap();
     }
-    let moved = b.builder_inbox_jobs(&peer.inbox, true).await.unwrap();
+    let moved = b.builder_deliveries(&peer.inbox).await.unwrap();
     assert_eq!(moved.len(), 3);
-    for (seq, job, _, sender) in moved {
+    for hgl_ai_bus::BuildDelivery {
+        seq, job, sender, ..
+    } in moved
+    {
         assert_eq!(sender, fx.s.coord_seat);
         assert!(jobs.contains(&job));
         assert!(
@@ -536,12 +539,9 @@ async fn a_pinned_task_can_be_stopped_after_sleep_handoff() {
     crate::power::recover_build(b, &t.s, &source, &active)
         .await
         .unwrap();
-    let (seq, moved, _, _) = b
-        .builder_inbox_jobs(&spare.inbox, true)
-        .await
-        .unwrap()
-        .remove(0);
-    assert_eq!(moved, job);
+    let moved = b.builder_deliveries(&spare.inbox).await.unwrap().remove(0);
+    let seq = moved.seq;
+    assert_eq!(moved.job, job);
     let mut run = request::queued(&job, &spare);
     run.status = BuildStatus::Running;
     assert!(store::run_put_claimed(b, &run, &job, seq).await.unwrap());
@@ -709,7 +709,7 @@ async fn replaced_task_head_stops_only_the_authors_unmarked_jobs_on_its_branch()
     }
     let mut run = request::queued(&jobs[0], &builder);
     run.status = BuildStatus::Running;
-    let seq = b.builder_inbox_jobs(&builder.inbox, true).await.unwrap()[0].0;
+    let seq = b.builder_deliveries(&builder.inbox).await.unwrap()[0].seq;
     assert!(
         store::run_put_claimed(b, &run, &jobs[0], seq)
             .await
@@ -1512,6 +1512,65 @@ async fn running_ready(t: &Rig) -> hgl_ai_proto::build::Summary {
 }
 
 #[tokio::test]
+async fn replay_after_retirement_release_keeps_the_provisional_claims_queue_age() {
+    use hgl_ai_build::{fleet_health, store};
+    use hgl_ai_proto::build::run_key;
+
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let restored = t.forge(&t.r.head, &t.r.m1);
+    t.ready(&t.r.head, "[codex] Ready").await;
+    t.look(&restored).await;
+    let (job, run) = t.jobs().await.remove(0);
+    let queued = run.unwrap();
+    let key = run_key(&job.id);
+    let inbox = builder_inbox(&queued.host).unwrap();
+    let delivery = b.builder_deliveries(&inbox).await.unwrap().remove(0);
+    assert_eq!(delivery.job.id, job.id);
+    let seq = delivery.seq;
+    let mut running = queued.clone();
+    running.status = BuildStatus::Running;
+    let base = b.build_revision(&key).await.unwrap();
+    let claim = store::claim_running(b, &running, base, seq).await.unwrap();
+
+    // Crash before the second gate check. Interrupt the retirement after
+    // the dispatch CAS, then restore the head before builder replay.
+    let stop = b.pause_write_fixture(&key, 0);
+    let moved = t.forge(MERGE, &t.r.m1);
+    tokio::select! {
+        _ = stop.wait() => {}
+        () = t.look(&moved) => panic!("missed the retirement stop"),
+    }
+    t.look(&restored).await;
+    let fence = b.build_revision(&key).await.unwrap();
+    assert_ne!(fence, claim);
+    assert!(store::rollback_claim(b, &queued, claim, seq).await.is_err());
+    store::rollback_claim(b, &queued, fence, seq).await.unwrap();
+    let history = b.build_history(&key).await.unwrap();
+    let latest = history.last().unwrap();
+    let row: serde_json::Value = serde_json::from_slice(&latest.value).unwrap();
+    assert_eq!(row["stop_delivery"], seq);
+    assert_eq!(row["rolled_back_claim"], fence);
+    assert!(matches!(
+        store::queue_origin(latest.revision, &history),
+        Some(store::QueueOrigin::Dispatch)
+    ));
+
+    let now = hgl_ai_proto::parse_stamp(&delivery.dispatched_at).unwrap() + TimeDelta::seconds(960);
+    let snapshot = fleet_health::read(b, now).await.unwrap();
+    let findings = fleet_health::evaluate(
+        &Default::default(),
+        Duration::from_secs(3600),
+        &snapshot,
+        now,
+    );
+    assert!(findings.iter().any(|f| matches!(f,
+        fleet_health::Finding::QueuedBuild { build_id, elapsed_secs: 960, .. } if build_id == &job.id
+    )));
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn a_landing_on_a_sleeping_run_takes_ownership_before_waiting() {
     let Some(t) = Rig::start().await else { return };
     let b = &t.r.b;
@@ -1563,11 +1622,12 @@ async fn a_landing_replaces_a_sleeping_queued_ready_at_landing_priority() {
     spare.busy = 0;
     b.builder_put(&spare).await.unwrap();
     let state = t.landing(&t.r.head, &t.r.m1).await;
-    let (_, replacement, _, _) = b
-        .builder_inbox_jobs(&spare.inbox, true)
+    let replacement = b
+        .builder_deliveries(&spare.inbox)
         .await
         .unwrap()
-        .remove(0);
+        .remove(0)
+        .job;
     assert!(matches!(state, VerdictState::Building(msg) if msg.contains(&replacement.id)));
     assert!(!replacement.at_ready);
     assert_ne!(replacement.id, old.id);

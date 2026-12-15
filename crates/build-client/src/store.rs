@@ -303,6 +303,83 @@ pub fn cancelled(reason: &str) -> bool {
     matches!(reason, CANCELLED | SUPERSEDED | CLOSED | LOST)
 }
 
+pub enum QueueOrigin {
+    Dispatch,
+    Requeue(String),
+    /// The oldest retained queue write, with no preceding start in history.
+    LowerBound(String),
+}
+
+impl QueueOrigin {
+    pub fn stamp<'a>(&'a self, dispatched: &'a str) -> &'a str {
+        match self {
+            Self::Dispatch => dispatched,
+            Self::Requeue(at) | Self::LowerBound(at) => at,
+        }
+    }
+}
+
+/// Queue origin at the observed revision. Older builders stamped first intake
+/// late and kept the previous execution start on shutdown. Only a transition
+/// back to queued resets the dispatch clock, never rank updates or handoffs.
+pub fn queue_origin(revision: u64, history: &[hgl_ai_bus::BuildEntry]) -> Option<QueueOrigin> {
+    #[derive(serde::Deserialize)]
+    struct State {
+        status: BuildStatus,
+        reason: Option<String>,
+        rolled_back_claim: Option<u64>,
+        claim_base: Option<u64>,
+    }
+    let mut entries = history
+        .iter()
+        .rev()
+        .skip_while(|e| e.revision > revision)
+        .peekable();
+    if entries.peek()?.revision != revision {
+        return None;
+    }
+    let mut since = None;
+    let mut truncated = history.len() >= hgl_ai_bus::BUILD_HISTORY as usize;
+    let mut retry = false;
+    let mut rollback = None;
+    let mut copies: Option<(u64, &[u8])> = None;
+    for entry in entries {
+        // Releasing retirement fences a delayed stop by copying the run
+        // verbatim. Only follow adjacent copies of the exact rolled-back
+        // claim, never progress, a new claim or an unmarked legacy row.
+        if let Some((base, bytes)) = copies
+            && entry.revision > base
+            && entry.value == bytes
+        {
+            continue;
+        }
+        copies = None;
+        let state: State = serde_json::from_slice(&entry.value).ok()?;
+        if state.status == BuildStatus::Running && rollback.take() == Some(entry.revision) {
+            copies = state.claim_base.map(|base| (base, entry.value.as_slice()));
+            continue;
+        }
+        if state.status != BuildStatus::Queued {
+            truncated = false;
+            retry = true;
+            break;
+        }
+        rollback = state.rolled_back_claim;
+        retry |= state.reason.as_deref() == Some(SHUTDOWN_REQUEUE);
+        since = Some(entry.created);
+    }
+    let since = since?;
+    if !truncated && !retry {
+        return Some(QueueOrigin::Dispatch);
+    }
+    let at = hgl_ai_proto::utc_stamp(chrono::DateTime::from_timestamp(since, 0)?);
+    Some(if truncated {
+        QueueOrigin::LowerBound(at)
+    } else {
+        QueueOrigin::Requeue(at)
+    })
+}
+
 /// The queued run revision written when a builder stops an unfinished job on shutdown.
 pub const SHUTDOWN_REQUEUE: &str = "stopped by the builder's shutdown; the job is queued again";
 pub const CARGO_CACHE_MISS: &str =
@@ -330,6 +407,33 @@ pub async fn run_update_revision(bus: &Bus, s: &Summary, revision: u64) -> Resul
         .await?)
 }
 
+/// Undo a provisional Running CAS before execution. The CAS and rollback
+/// marker use the latest revision, including a retirement fence on replay.
+pub async fn rollback_claim(
+    bus: &Bus,
+    queued: &Summary,
+    claimed: u64,
+    seq: u64,
+) -> Result<(), StoreError> {
+    #[derive(serde::Serialize)]
+    struct Rollback {
+        #[serde(flatten)]
+        live: LiveRun,
+        rolled_back_claim: u64,
+    }
+    let bytes = serde_json::to_vec(&Rollback {
+        live: LiveRun {
+            summary: bounded(queued),
+            stop_delivery: Some(seq),
+        },
+        rolled_back_claim: claimed,
+    })
+    .map_err(|e| StoreError::Other(e.to_string()))?;
+    bus.build_update_revision(&run_key(&queued.id), &bytes, claimed)
+        .await?;
+    Ok(())
+}
+
 // Bind queued progress and running stop support to the exact delivery.
 // A registry entry may already name a different builder.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -355,7 +459,22 @@ pub async fn claim_running(
     revision: u64,
     seq: u64,
 ) -> Result<u64, StoreError> {
-    let bytes = progress_bytes(bounded(s), seq)?;
+    // Only one claim can win against this revision. Fence copies retain
+    // that identity, even if a later start has the same delivery and summary.
+    #[derive(serde::Serialize)]
+    struct Claim {
+        #[serde(flatten)]
+        live: LiveRun,
+        claim_base: u64,
+    }
+    let bytes = serde_json::to_vec(&Claim {
+        live: LiveRun {
+            summary: bounded(s),
+            stop_delivery: Some(seq),
+        },
+        claim_base: revision,
+    })
+    .map_err(|e| StoreError::Other(e.to_string()))?;
     Ok(bus
         .build_update_revision(&run_key(&s.id), &bytes, revision)
         .await?)
