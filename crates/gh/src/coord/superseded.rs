@@ -5,15 +5,22 @@ use std::collections::BTreeMap;
 use hgl_ai_build_client::{request, store, summary};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{BuildJob, BuildStatus, BuilderRecord, Summary, run_key};
-use hgl_ai_proto::{Kind, Seat, TreeRecord, check_head};
+use hgl_ai_proto::{KEY_COORD_TASK_HEADS as KEY, Kind, Seat, TreeRecord, check_head};
 use serde::{Deserialize, Serialize};
 
 use crate::{Result, Settings, forge::Forge, guard::Guard, state, table::PrInfo};
 
-const KEY: &str = "coord.task-heads";
+#[derive(Serialize, Deserialize)]
+struct Observed {
+    #[serde(flatten)]
+    binding: Binding,
+    // Only for expiry of an unclaimed job. A reoffer changes the sequence.
+    #[serde(default)]
+    seq: u64,
+}
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
-struct Observed {
+struct Binding {
     repo: String,
     pr: u64,
     branch: String,
@@ -207,8 +214,29 @@ pub(crate) async fn tasks<F: Forge>(
             .map_err(|_| crate::Error::Invalid("invalid observed task heads".into()))?,
         None => BTreeMap::new(),
     };
-    if complete {
-        observed.retain(|id, _| deliveries.contains_key(id));
+    // A heartbeat gap or an interrupted reoffer can hide every delivery.
+    // Keep the evidence until the run settles or a never-claimed envelope
+    // has left the stream. A committed move already has a queued run.
+    if complete && observed.keys().any(|id| !deliveries.contains_key(id)) {
+        let (_, first, last) = bus.notes_window().await?;
+        let mut settled = Vec::new();
+        for (id, seen) in &mut observed {
+            if deliveries.contains_key(id) {
+                continue;
+            }
+            if seen.seq == 0 {
+                seen.seq = last;
+            }
+            match store::run_get(bus, id).await {
+                Ok(Some(run)) if run.status.is_final() => settled.push(id.clone()),
+                Ok(None) if seen.seq < first => settled.push(id.clone()),
+                Err(e) => tracing::warn!(id, "cannot check missing task run: {e}"),
+                _ => {}
+            }
+        }
+        for id in settled {
+            observed.remove(&id);
+        }
     }
     for (id, mut jobs) in deliveries {
         // A move leaves old envelopes in the scan window. They cannot
@@ -262,7 +290,7 @@ pub(crate) async fn tasks<F: Forge>(
             {
                 continue;
             }
-            let binding = Observed {
+            let binding = Binding {
                 repo: job.repo.clone(),
                 pr: pull.row.number,
                 branch: branch.into(),
@@ -271,10 +299,16 @@ pub(crate) async fn tasks<F: Forge>(
                 issue: job.issue,
             };
             if pull.row.head == job.head {
-                observed.insert(id.clone(), binding);
+                observed.insert(
+                    id.clone(),
+                    Observed {
+                        binding,
+                        seq: delivery.seq,
+                    },
+                );
                 continue;
             }
-            if observed.get(&id) != Some(&binding) {
+            if observed.get(&id).map(|o| &o.binding) != Some(&binding) {
                 continue;
             }
             Guard::new(Some(bus), None)
