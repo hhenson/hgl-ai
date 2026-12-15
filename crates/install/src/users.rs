@@ -1216,11 +1216,13 @@ mod tests {
             // The operator inbox snapshot suppresses owner pages (hgl-ai#2110).
             "$KV.HGL_STATE.coord.operator".into(),
             "$KV.HGL_STATE.coord.task-heads".into(),
+            "$KV.HGL_STATE.coord.gate-speed.>".into(),
             "hgl.events.decision-routing".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),
             "hgl.events.stall".into(),
             "hgl.events.usage".into(),
+            "hgl.gate-speed.page".into(),
             "hgl.notes.build-recovery.*".into(),
             // The sequence responder's claims and recorded blocks (hgl-ai#1466).
             "$KV.HGL_STATE.sequence.>".into(),
@@ -1252,6 +1254,7 @@ mod tests {
                 "$KV.HGL_CAPS.>",
                 "$KV.HGL_CONSOLE.>",
                 "$KV.HGL_LOCKS.sequence-start.*",
+                "$KV.HGL_STATE.console.gate-speed.v2",
                 "$KV.HGL_STATE.decisions.log",
                 "$KV.HGL_STATE.schedule.>",
                 "$KV.HGL_STATE.sequence.>",
