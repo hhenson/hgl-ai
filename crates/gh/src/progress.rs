@@ -40,6 +40,13 @@ pub(crate) struct HeadMoved {
     pub reason: String,
 }
 
+/// A submission revision belongs only to the HGL_STATE stream that issued it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SubmissionId {
+    pub store: i128,
+    pub revision: u64,
+}
+
 /// The exact commit about to be pushed. Its parents are base and Progress.head.
 /// The mirror staging ref can disappear independently of either main.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,10 +57,10 @@ pub(crate) struct Staged {
     /// push. Older dispatches lack this proof and must be reconciled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_push: bool,
-    /// Revision of this attempt's submission record, unique even for a
-    /// retry of the same ask, main and staged SHA.
+    /// Older journals have only a numeric `submission`. Ignore that field
+    /// because a stop for that revision could belong to a previous store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub submission: Option<u64>,
+    pub submission_id: Option<SubmissionId>,
     /// Primary accepted this exact dispatch. The mirror can still be behind.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub primary_confirmed: bool,

@@ -84,7 +84,7 @@ struct GateLandingChecks<'a, F> {
     dispatch: Option<(&'a crate::lock::LandLock, &'a crate::progress::Progress)>,
     review: Option<crate::gate::DispatchReview<'a>>,
     approval: std::sync::OnceLock<Option<crate::gate::policy::SolApproval>>,
-    submission: std::sync::OnceLock<u64>,
+    submission: std::sync::OnceLock<crate::progress::SubmissionId>,
     automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
     checked_ask: Option<(&'a Settings, crate::land::service::CheckedAsk)>,
     /// The review bot's login, for the gate's rule on which threads block.
@@ -189,7 +189,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                         base: self.main.into(),
                         merge: merge.into(),
                         before_push: true,
-                        submission: None,
+                        submission_id: None,
                         primary_confirmed: false,
                         adopted_on: None,
                     },
@@ -223,11 +223,11 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                         .staged
                         .as_mut()
                         .ok_or_else(|| crate::invalid("missing service stage"))?;
-                    let revision = crate::land::service::arm_submission(bus, lock, repo).await?;
+                    let id = crate::land::service::arm_submission(bus, lock, repo).await?;
                     self.submission
-                        .set(revision)
+                        .set(id)
                         .map_err(|_| crate::invalid("duplicate service dispatch"))?;
-                    stage.submission = Some(revision);
+                    stage.submission_id = Some(id);
                     stage.before_push = false;
                     crate::intent::change(bus, lock, repo, pr, &change).await
                 });
@@ -253,11 +253,11 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
     }
 
     async fn push_stopped(&self) -> Result<()> {
-        if let (Some(bus), Some(&revision)) = (self.guard.bus(), self.submission.get()) {
+        if let (Some(bus), Some(&id)) = (self.guard.bus(), self.submission.get()) {
             Box::pin(crate::land::service::stopped_submission(
                 bus,
                 &self.target.repo,
-                revision,
+                id,
             ))
             .await?;
         }

@@ -1177,13 +1177,18 @@ read point and the merge request cannot be excluded; the third read point then b
 everything kept.
 
 The service records the staged SHA and `before_push` under the landing lease.
-Under that fence it writes `pending` to `controller.runbook.lander.submission.<repo>`
-and saves the revision with the staged SHA when it clears `before_push`.
+Under that fence it writes `pending` to
+`controller.runbook.lander.submission.<store>.<repo>`. The store is the
+creation time of the HGL_STATE stream in Unix nanoseconds, read before and
+after the write. A change stops dispatch. Clearing `before_push` saves
+both the store and revision with the staged SHA as `submission_id`.
 Only then does it make the final hold, Notes and lease checks. If a check
 stops dispatch or Git explicitly rejects the exact ref update, the worker
 can replace that revision with `stopped <revision>` even after lease loss.
-The compare-and-set cannot affect a retry of the same ask. Each repository
-uses one slot because a pending dispatch fences fresh submissions.
+The compare-and-set targets the original store's key even if a replacement
+stream reuses the revision. Recovery accepts a stop only in the issuing
+store. Revision-only journals lack that proof. Each repository uses one
+slot per store because a pending dispatch fences fresh submissions.
 
 The original flag or a matching stop record rules out acceptance of that
 attempt. A lost reply, absent status or missing checkpoint leaves the

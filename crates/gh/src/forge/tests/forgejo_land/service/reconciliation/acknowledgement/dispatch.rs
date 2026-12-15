@@ -400,8 +400,7 @@ async fn primary_proof_survives_either_checkpoint_loss_and_a_missing_stage() {
     }
 }
 
-#[tokio::test]
-async fn withdrawn_push_interrupted_before_primary_confirmation_keeps_its_dispatch() {
+async fn interrupted_before_confirmation() -> Rig {
     use crate::land::check::dispatch_fixture::BEFORE_PRIMARY_CONFIRMATION;
     let r = Rig::new().await;
     r.receipt(&r.head).await;
@@ -415,7 +414,32 @@ async fn withdrawn_push_interrupted_before_primary_confirmation_keeps_its_dispat
     let successor = take_over(&r).await;
     drop(pass);
     successor.release().await;
+    r
+}
+
+#[tokio::test]
+async fn withdrawn_push_interrupted_before_primary_confirmation_keeps_its_dispatch() {
+    let r = Box::pin(interrupted_before_confirmation()).await;
     assert_interrupted_push(&r, false).await;
+}
+
+#[tokio::test]
+async fn revision_only_stop_cannot_retire_a_legacy_dispatch() {
+    let r = Box::pin(interrupted_before_confirmation()).await;
+    let mut legacy = json!(intent(&r).await);
+    let staged = legacy["staged"].as_object_mut().unwrap();
+    let revision = staged.remove("submission_id").unwrap()["revision"]
+        .as_u64()
+        .unwrap();
+    staged.insert("submission".into(), json!(revision));
+    r.b.state_put(&crate::progress::key("alpha", 7), &legacy.to_string())
+        .await
+        .unwrap();
+    let key = format!("{}alpha", hgl_ai_proto::LANDER_SUBMISSION_PREFIX);
+    r.b.state_put(&key, &format!("stopped {revision}"))
+        .await
+        .unwrap();
+    assert_interrupted_push(&r, true).await;
 }
 
 #[tokio::test]
@@ -538,7 +562,7 @@ async fn rejected_primary_cannot_release_an_accepted_retry_of_the_same_ask() {
     use crate::land::check::dispatch_fixture::BEFORE_PRIMARY_CONFIRMATION;
     let r = Box::pin(rejected_primary()).await;
     let rejected = intent(&r).await;
-    let revision = rejected.staged.unwrap().submission.unwrap();
+    let first = rejected.staged.unwrap().submission_id.unwrap();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let mut pass = Box::pin(BEFORE_PRIMARY_CONFIRMATION.scope(barrier.clone(), r.at(1)));
     tokio::select! {
@@ -547,15 +571,96 @@ async fn rejected_primary_cannot_release_an_accepted_retry_of_the_same_ask() {
     }
     let retry = intent(&r).await;
     assert_eq!(retry.service_ask, rejected.service_ask);
-    assert_ne!(retry.staged.unwrap().submission.unwrap(), revision);
+    let second = retry.staged.unwrap().submission_id.unwrap();
+    assert_eq!(second.store, first.store);
+    assert_ne!(second.revision, first.revision);
     let successor = take_over(&r).await;
     drop(pass);
     assert!(matches!(
-        crate::land::service::stopped_submission(&r.lander, "alpha", revision).await,
+        crate::land::service::stopped_submission(&r.lander, "alpha", first).await,
         Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
     ));
     successor.release().await;
     Box::pin(assert_interrupted_push(&r, true)).await;
+}
+
+#[tokio::test]
+async fn replacement_state_reusing_a_revision_isolates_a_delayed_stop() {
+    use crate::land::check::dispatch_fixture::BEFORE_PRIMARY_CONFIRMATION;
+    use crate::land::service::{stopped_submission, submission_key};
+
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let hgl_ai_bus::Credential::Nkey { seed, .. } = &r.admin else {
+        unreachable!()
+    };
+    let client = async_nats::ConnectOptions::with_nkey(seed.clone())
+        .connect(r.b.url())
+        .await
+        .unwrap();
+    let js = async_nats::jetstream::new(client);
+    let mut initial = Vec::new();
+    for key in r.b.state_keys("").await.unwrap() {
+        initial.push((
+            key.clone(),
+            r.b.state_get(&key).await.unwrap().unwrap().value,
+        ));
+    }
+    // Replay the same initial state twice. The ask and staged SHA survive
+    // independently of the bucket, whose revision counter starts over.
+    let replace = || async {
+        js.delete_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
+        r.b.provision().await.unwrap();
+        for (key, value) in &initial {
+            r.b.state_put(key, value).await.unwrap();
+        }
+    };
+    replace().await;
+    let lock = r.fx.repos.forge.join("refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    r.round().await;
+    std::fs::remove_file(lock).unwrap();
+    let old = intent(&r).await;
+    let rejected = old.staged.unwrap();
+    let first = rejected.submission_id.unwrap();
+    let slot = submission_key("alpha", first.store);
+    let pause = r.lander.pause_write_fixture(&slot, 0);
+    let mut delayed = Box::pin(stopped_submission(&r.lander, "alpha", first));
+    tokio::select! {
+        _ = &mut delayed => panic!("missed delayed stop"),
+        _ = pause.wait() => {}
+    }
+    replace().await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(BEFORE_PRIMARY_CONFIRMATION.scope(barrier.clone(), r.at(1)));
+    tokio::select! {
+        _ = &mut pass => panic!("missed the accepted retry"),
+        _ = barrier.wait() => {}
+    }
+    let current = intent(&r).await;
+    let accepted = current.staged.unwrap();
+    assert_eq!(current.service_ask, old.service_ask);
+    assert_eq!(accepted.merge, rejected.merge);
+    let second = accepted.submission_id.unwrap();
+    assert_eq!(second.revision, first.revision);
+    assert_ne!(second.store, first.store);
+    let successor = take_over(&r).await;
+    drop(pass);
+    let (_, result) = tokio::join!(pause.wait(), delayed);
+    successor.release().await;
+    let pending =
+        r.b.state_get(&submission_key("alpha", second.store))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(pending.revision, second.revision);
+    assert_eq!(pending.value, "pending");
+    Box::pin(assert_interrupted_push(&r, true)).await;
+    assert!(matches!(
+        result,
+        Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+    ));
 }
 
 #[tokio::test]
@@ -634,9 +739,12 @@ async fn a_competing_advance_rules_out_the_original_conditional_push() {
     let stage = intent(&r).await.staged.unwrap();
     assert!(!stage.before_push && !stage.pushed());
     // Losing the rejection record still permits proof from a competing tip.
-    r.b.state_del(&format!("{}alpha", hgl_ai_proto::LANDER_SUBMISSION_PREFIX))
-        .await
-        .unwrap();
+    r.b.state_del(&crate::land::service::submission_key(
+        "alpha",
+        stage.submission_id.unwrap().store,
+    ))
+    .await
+    .unwrap();
     assert_eq!(repos.main(), main);
     assert_ne!(stage.merge, main);
     r.withdraw().await;

@@ -2,6 +2,7 @@
 //! checkpoint supplies landing options, a base, or evidence for the gate.
 use super::*;
 use crate::exec::GhCli;
+use crate::progress::SubmissionId;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use hgl_ai_bus::upgrade;
@@ -12,36 +13,45 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod record;
 
-// One slot per repository. Only a lease holder may arm a new submission.
-// The outgoing worker can report a definite stop even after displacement,
-// but its CAS cannot overwrite the next attempt or edit the landing journal.
-fn submission_key(repo: &str) -> String {
-    format!("{}{repo}", hgl_ai_proto::LANDER_SUBMISSION_PREFIX)
+// One slot per repository in each store. Put the identity in the subject
+// itself so replacement between the last read and the CAS cannot redirect
+// a displaced worker's stop to a new attempt at the same revision.
+pub(crate) fn submission_key(repo: &str, store: i128) -> String {
+    format!("{}{store}.{repo}", hgl_ai_proto::LANDER_SUBMISSION_PREFIX)
 }
 
-pub(crate) async fn arm_submission(bus: &Bus, lock: &LandLock, repo: &str) -> Result<u64> {
-    lock.write_under_fence_seq(bus, &submission_key(repo), "pending")
-        .await
+pub(crate) async fn arm_submission(bus: &Bus, lock: &LandLock, repo: &str) -> Result<SubmissionId> {
+    let store = bus.state_identity().await?;
+    let revision = lock
+        .write_under_fence_seq(bus, &submission_key(repo, store), "pending")
+        .await?;
+    if bus.state_identity().await? != store {
+        return Err(Error::LeaseLost(
+            "state store replaced during landing dispatch".into(),
+        ));
+    }
+    Ok(SubmissionId { store, revision })
 }
 
-pub(crate) async fn stopped_submission(bus: &Bus, repo: &str, revision: u64) -> Result<()> {
+pub(crate) async fn stopped_submission(bus: &Bus, repo: &str, id: SubmissionId) -> Result<()> {
     bus.state_update(
-        &submission_key(repo),
-        &format!("stopped {revision}"),
-        revision,
+        &submission_key(repo, id.store),
+        &format!("stopped {}", id.revision),
+        id.revision,
     )
     .await?;
     Ok(())
 }
 
 async fn stopped(bus: &Bus, repo: &str, stage: &progress::Staged) -> Result<bool> {
-    if let Some(revision) = stage.submission
+    if let Some(id) = stage.submission_id
         && !stage.pushed()
-    {
-        return Ok(bus
-            .state_get(&submission_key(repo))
+        && bus
+            .state_get(&submission_key(repo, id.store))
             .await?
-            .is_some_and(|e| e.value == format!("stopped {revision}")));
+            .is_some_and(|e| e.value == format!("stopped {}", id.revision))
+    {
+        return Ok(bus.state_identity().await? == id.store);
     }
     Ok(false)
 }
@@ -964,7 +974,7 @@ impl forge::LandingJournal for Journal<'_> {
                 base: base.into(),
                 merge: merge.into(),
                 before_push: false,
-                submission: None,
+                submission_id: None,
                 primary_confirmed: true,
                 adopted_on: Some(main),
             };
