@@ -27,7 +27,8 @@ impl CheckedAsk {
         self.head == head.as_bytes() && self.main == main.as_bytes()
     }
 
-    pub(crate) async fn confirm(
+    /// Return the Notes position covered by this replay for the final dispatch check.
+    pub(super) async fn confirm(
         self,
         s: &Settings,
         bus: &Bus,
@@ -35,11 +36,10 @@ impl CheckedAsk {
         pr: u64,
         head: &str,
         main: &str,
-    ) -> Result<()> {
+    ) -> Result<(String, u64)> {
         let stream = self.stream.to_string();
-        let view = queue::History::from_ask(stream.clone(), self.seq)
-            .refresh(bus, s)
-            .await?;
+        let mut history = queue::History::from_ask(stream.clone(), self.seq);
+        let view = history.refresh(bus, s).await?;
         if self.head != head.as_bytes()
             || self.main != main.as_bytes()
             || !view.caught_up
@@ -51,7 +51,7 @@ impl CheckedAsk {
         {
             return Err(Error::LandingStopped("Land ask changed".into()));
         }
-        Ok(())
+        Ok(history.position())
     }
 }
 

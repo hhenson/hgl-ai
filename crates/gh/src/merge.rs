@@ -176,17 +176,8 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                 .bus()
                 .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
             let checked = Guarded::new(self.forge, self.guard);
-            crate::land::check::before_dispatch(&checked, s, bus, self.target).await?;
-            // A withdrawal can arrive while Forgejo or the hub answers.
-            ask.confirm(
-                s,
-                bus,
-                &self.target.repo,
-                self.target.number,
-                &self.target.head,
-                self.main,
-            )
-            .await?;
+            crate::land::check::before_dispatch(&checked, s, bus, self.target, ask, self.main)
+                .await?;
             self.guard.check("dispatching the checked Land ask").await?;
         }
         Ok(())

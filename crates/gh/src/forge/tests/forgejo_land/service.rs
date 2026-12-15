@@ -156,6 +156,14 @@ impl Rig {
         self.b.send(&n).await.unwrap();
     }
 
+    async fn hold_dispatch_for(&self, seat: &Seat) {
+        let holds = json!({"holds":[{"id":1,"seats":[seat],"reason":"pause","by":"owner","at":"20261215T000000Z"}]});
+        self.b
+            .state_put(hgl_ai_proto::dispatch_hold::KEY, &holds.to_string())
+            .await
+            .unwrap();
+    }
+
     async fn heartbeat(&self) -> Value {
         serde_json::from_str(
             &self
@@ -550,6 +558,54 @@ async fn withdrawal_stops_dispatch(at_final_read: bool) {
 }
 
 #[tokio::test]
+async fn controller_dispatch_hold_during_final_ask_replay_stops_the_push() {
+    use crate::land::queue::BEFORE_ASK_READ;
+    use tokio::sync::oneshot;
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let (arrived, staged) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    r.fx.fake.on(Method::Get, "", 2, Hook::Hold(arrived, wait));
+    let mut first = Box::pin(r.round());
+    tokio::select! {
+        _ = &mut first => panic!("service did not stage"),
+        result = staged => result.unwrap(),
+    }
+    // Only arm the replay hook after the earlier gate checks have run.
+    let (arrived, replay) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    let hook: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
+        arrived.send(()).unwrap();
+        wait.await.unwrap();
+    });
+    let mut first = Box::pin(BEFORE_ASK_READ.scope(std::cell::Cell::new(Some(hook)), first));
+    resume.send(()).unwrap();
+    tokio::select! {
+        _ = &mut first => panic!("no final ask replay"),
+        result = replay => result.unwrap(),
+    }
+    r.hold_dispatch_for(&r.s.controller).await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    release.send(()).unwrap();
+    first.await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert!(
+        r.records().await[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("dispatch hold #1")
+    );
+    assert!(r.notices().await.is_empty());
+
+    // An unrelated seat's hold leaves the same ask eligible.
+    r.hold_dispatch_for(&Seat::new("w1").unwrap()).await;
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
 async fn lander_receives_ask_receipt_verdict_and_main_wakeups() {
     use futures::StreamExt;
     let r = Rig::with_accounts(true).await;
@@ -691,10 +747,7 @@ async fn a_controller_hold_freeze_or_moved_base_during_staging_stops_the_push() 
         } else if stop == "freeze" {
             r.fx.fake.set(|repo| repo.set_labels(7, &["freeze"]));
         } else {
-            let holds = json!({"holds":[{"id":1,"seats":[r.s.controller],"reason":"pause","by":"owner","at":"20261215T000000Z"}]});
-            r.b.state_put(hgl_ai_proto::dispatch_hold::KEY, &holds.to_string())
-                .await
-                .unwrap();
+            r.hold_dispatch_for(&r.s.controller).await;
         }
         resume.send(()).unwrap();
         first.await;

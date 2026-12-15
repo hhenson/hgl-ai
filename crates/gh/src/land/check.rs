@@ -2182,12 +2182,25 @@ pub(crate) async fn before_dispatch<F: Forge>(
     s: &Settings,
     bus: &Bus,
     target: &crate::forge::LandingTarget,
+    ask: super::service::CheckedAsk,
+    main: &str,
 ) -> Result<()> {
     let repo = &target.repo;
     let rules = s.gate_rules(repo);
     let pull = Ok(forge.land_pull(repo, target.number).await?);
     let question = read_question(forge, s, bus, repo, &rules, &pull).await;
+    // A withdrawal can arrive during the Forge reads, and a controller
+    // hold can arrive during Notes replay. Read its host scope and holds last.
+    let confirmed = ask
+        .confirm(s, bus, repo, target.number, &target.head, main)
+        .await?;
     let hosts = bus.hosts().await?;
+    // A withdrawal may have arrived while host discovery scanned several buckets.
+    if bus.notes_tail().await? != confirmed {
+        return Err(Error::LandingStopped(
+            "Notes changed during host discovery".into(),
+        ));
+    }
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     for line in [
         pull_status(&pull, Some(&target.head)),
@@ -2208,8 +2221,8 @@ async fn shared_facts(
     hosts: &[HostRecord],
     asks: Vec<LandAsk>,
 ) -> Result<Shared> {
-    let holds = bus.state_get(dispatch_hold::KEY).await?.map(|e| e.value);
     let mode = bus.state_get("mode").await?.map(|e| e.value);
+    let holds = bus.state_get(dispatch_hold::KEY).await?.map(|e| e.value);
     Ok(Shared {
         owner: s.owner.clone(),
         controller: s.controller.clone(),

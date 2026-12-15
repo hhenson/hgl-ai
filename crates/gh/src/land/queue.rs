@@ -268,13 +268,27 @@ pub(crate) struct Refreshed {
     pub caught_up: bool,
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    pub(crate) static BEFORE_ASK_READ: std::cell::Cell<Option<futures::future::BoxFuture<'static, ()>>>;
+}
+
 impl History {
+    pub(super) fn position(self) -> (String, u64) {
+        (self.stream, self.through)
+    }
+
     /// Recheck an already folded trigger without replaying the entire inbox
     /// under the landing lease. Include the original ask in the replay.
     pub(super) fn from_ask(stream: String, seq: u64) -> Self {
         Self {
             stream,
             through: seq.saturating_sub(1),
+            #[cfg(all(test, feature = "integration-tests"))]
+            before_read: BEFORE_ASK_READ
+                .try_with(std::cell::Cell::take)
+                .ok()
+                .flatten(),
             ..Self::default()
         }
     }
