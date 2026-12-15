@@ -66,33 +66,125 @@ impl Count {
         if value.trim_start().starts_with('{') {
             return serde_json::from_str(value).map_err(|_| invalid("invalid Sol review counter"));
         }
-        let mut count = Self::default();
-        for line in value.lines().filter(|l| !l.trim().is_empty()) {
-            if let Some(rest) = line.strip_prefix("last wide review: main@")
-                && line.ends_with("since: none")
-            {
-                let short = rest.split_whitespace().next().unwrap_or_default();
-                let row = rows
-                    .iter()
-                    .find(|(l, _)| l.merge.starts_with(short))
-                    .ok_or_else(|| invalid("last wide review missing from landed.log"))?;
-                count.through = Some(row.clone());
-                continue;
-            }
-            let fields: Vec<_> = line.split_whitespace().collect();
-            let [_, pull, _, "->", "main", short, model, ..] = fields.as_slice() else {
-                return Err(invalid("unrecognized interim review count"));
-            };
-            let row = rows
+        let mut baseline = None;
+        let mut pending = BTreeSet::new();
+        let mut through = None;
+        if let Some((prefix, list)) = value.split_once("Sol-only landings since:") {
+            // The controller used both main@<merge> and a cumulative <start>..<merge>.
+            let end = prefix
+                .split_once("main@")
+                .or_else(|| prefix.rsplit_once(".."))
+                .map(|(_, end)| {
+                    end.trim()
+                        .split(|c: char| !c.is_ascii_hexdigit())
+                        .next()
+                        .unwrap()
+                })
+                .filter(|end| end.len() >= 8)
+                .ok_or_else(|| invalid("invalid wide review baseline"))?;
+            let mut matches = rows
                 .iter()
-                .find(|(l, _)| format!("{repo}#{}", l.pr) == *pull && l.merge.starts_with(short))
-                .ok_or_else(|| invalid("interim landing missing from landed.log"))?;
-            count.through = Some(row.clone());
-            if *model == "(Sol" && !count.pending.contains(&row.0) {
-                count.pending.push(row.0.clone());
+                .enumerate()
+                .filter(|(_, (l, _))| l.merge.starts_with(end));
+            let (index, _) = matches
+                .next()
+                .filter(|_| matches.next().is_none())
+                .ok_or_else(|| {
+                    invalid("wide review baseline missing or ambiguous in landed.log")
+                })?;
+            baseline = Some(index);
+            through = baseline;
+            let list = list.split('.').next().unwrap().trim();
+            if list != "none" {
+                for entry in list.split(" and ").flat_map(|part| part.split(',')) {
+                    let entry = entry.trim();
+                    let number = entry
+                        .strip_prefix('#')
+                        .or_else(|| entry.strip_prefix("PR "))
+                        .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+                        .ok_or_else(|| invalid("invalid interim Sol landing"))?;
+                    pending.insert(number);
+                }
+            }
+        } else {
+            for line in value.lines().filter(|l| !l.trim().is_empty()) {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                let (pull, short, model) = match fields.as_slice() {
+                    [_, pull, _, "->", "main", short, model, ..]
+                    | [_, pull, "->", "main", short, model, ..] => (pull, short, model),
+                    _ => return Err(invalid("unrecognized interim review count")),
+                };
+                let index = rows
+                    .iter()
+                    .position(|(l, _)| {
+                        format!("{repo}#{}", l.pr) == *pull && l.merge.starts_with(short)
+                    })
+                    .ok_or_else(|| invalid("interim landing missing from landed.log"))?;
+                through = through.max(Some(index));
+                if *model == "(Sol" {
+                    pending.insert(rows[index].0.pr);
+                }
             }
         }
-        Ok(count)
+        Self::in_order(rows, pending, baseline, through)
+    }
+
+    // Landing order is independent of PR number and of the order in the interim note.
+    fn in_order(
+        rows: &[(Landing, DateTime<Utc>)],
+        mut remaining: BTreeSet<u64>,
+        baseline: Option<usize>,
+        mut through: Option<usize>,
+    ) -> Result<Self> {
+        let mut pending = Vec::new();
+        for (i, (landing, _)) in rows.iter().enumerate().skip(baseline.map_or(0, |i| i + 1)) {
+            if remaining.remove(&landing.pr) {
+                pending.push(landing.clone());
+                through = through.max(Some(i));
+            }
+        }
+        if !remaining.is_empty() {
+            return Err(invalid(
+                "interim landing missing after baseline in landed.log",
+            ));
+        }
+        Ok(Self {
+            through: through.map(|i| rows[i].clone()),
+            pending,
+            sending: None,
+        })
+    }
+
+    // This format records PR heads. Require the forge to bind each one to the
+    // corresponding landed merge before advancing any part of the counter.
+    async fn from_heads(
+        forge: &impl Forge,
+        value: &str,
+        repo: &str,
+        rows: &[(Landing, DateTime<Utc>)],
+    ) -> Result<Self> {
+        let mut pending = BTreeSet::new();
+        for line in value.lines().filter(|l| !l.trim().is_empty()) {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let [number, head, "landed", _] = fields.as_slice() else {
+                return Err(invalid("invalid interim landing row"));
+            };
+            let number = number
+                .parse()
+                .map_err(|_| invalid("invalid interim PR number"))?;
+            let pr = forge.fetch_pr(repo, number).await?;
+            if pr.number != number
+                || !pr.merged
+                || pr.head != *head
+                || !rows
+                    .iter()
+                    .any(|(l, _)| l.pr == number && Some(&l.merge) == pr.merge_commit.as_ref())
+            {
+                return Err(invalid("interim head disagrees with landed merge"));
+            }
+            pending.insert(number);
+        }
+        Self::in_order(rows, pending, None, None)
     }
 
     fn unseen<'a>(
@@ -274,7 +366,7 @@ fn request(s: &Settings, repo: &str, group: &[Landing], to: Seat) -> Note {
     note.repo = Some(repo.into());
     // Keep the repository for checkout but use a separate task namespace
     // from forge PRs. A late Landed must never retire the audit.
-    note.issue = (1 << 52) | last.pr;
+    note.issue = hgl_ai_proto::WIDE_REVIEW_BIT | last.pr;
     note.head = Some(last.merge.clone());
     note
 }
@@ -334,7 +426,11 @@ pub(crate) async fn round<F: Forge>(
             continue;
         }
         let result: Result<()> = async {
-            let mut count = Count::load(&value, repo, &rows)?;
+            let mut count = if value.split_whitespace().nth(2) == Some("landed") {
+                Count::from_heads(&forge_for(repo)?, &value, repo, &rows).await?
+            } else {
+                Count::load(&value, repo, &rows)?
+            };
             let unseen = count.unseen(&rows)?;
             if !unseen.is_empty() {
                 collect(bus, &forge_for(repo)?, repo, &mut count, unseen).await?;
@@ -373,6 +469,50 @@ pub(crate) async fn round<F: Forge>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interim_baselines_and_pr_heads_follow_landing_order() {
+        use crate::testutil::forgejo::Fixture;
+        let fx = Fixture::new(&["alpha"]);
+        let base = "a".repeat(40);
+        let first = "b".repeat(40);
+        let second = "c".repeat(40);
+        let log = format!(
+            "20261214T120000Z alpha #1 {base}\n20261214T120100Z alpha #31 {first}\n20261214T120200Z alpha #30 {second}\n"
+        );
+        let rows = log_rows(&log, "alpha");
+        let expected = [rows[1].0.clone(), rows[2].0.clone()];
+        for value in [
+            "last wide review: main@aaaaaaaa (#1), sent r6; Sol-only landings since: #30, #31",
+            "Last cumulative review sent for 12345678..aaaaaaaa (PRs 1). Sol-only landings since: PR 31 receipt 8 and PR 30 receipt 9. PR 32 requires Astra.",
+            "1 alpha#30 -> main cccccccc (Sol r22 clean receipt 9)\n2 alpha#31 bbbbbbbb -> main bbbbbbbb (Sol r23 only)",
+        ] {
+            let c = Count::load(value, "alpha", &rows).unwrap();
+            assert_eq!(c.pending, expected);
+            assert!(c.unseen(&rows).unwrap().is_empty());
+        }
+        let h31 = "d".repeat(40);
+        let h30 = "e".repeat(40);
+        fx.api.set(|r| {
+            r.pull(31, &h31).merged = Some(first);
+            r.pull(30, &h30).merged = Some(second);
+        });
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+            let value = format!("30 {h30} landed 2026-12-14\n31 {h31} landed 2026-12-14");
+            let c = Count::from_heads(&forge, &value, "alpha", &rows)
+                .await
+                .unwrap();
+            assert_eq!(c.pending, expected);
+            assert!(c.unseen(&rows).unwrap().is_empty());
+            assert!(
+                Count::from_heads(&forge, &value.replace(&h31, &h30), "alpha", &rows)
+                    .await
+                    .is_err()
+            );
+        })
+        .await;
+    }
 
     #[test]
     fn interim_counts_resolve_only_the_recorded_landings() {

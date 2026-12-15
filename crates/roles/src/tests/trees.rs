@@ -517,6 +517,39 @@ async fn assign_then_sendback_resumes_then_landed_cleans_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_wide_review_retires_only_its_audit_tree() {
+    let h = harness();
+    let head = h
+        .git
+        .run(&h.seed, ["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_owned();
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let (tx, j) = h.start(&["r1"]);
+    let mut request = note(Kind::Review, "r1", 5, "[coord] Review demo#5");
+    request.sender = seat("coord");
+    request.head = Some(head);
+    let seq = h.bus.push("r1", request.clone());
+    assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+    let audit = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+    request.issue = audit;
+    request.body = "[coord] Wide Astra review of five Sol-only landings in demo".into();
+    let seq = h.bus.push("r1", request);
+    assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+    assert_eq!(h.calls("claude").len(), 2);
+    assert!(!h.work().join(format!("r1/demo-{audit}-review")).exists());
+    assert!(
+        !h.bus
+            .trees()
+            .contains_key(&format!("build-1.r1.demo-{audit}-review"))
+    );
+    assert!(h.work().join("r1/demo-5-review").exists());
+    assert!(h.bus.trees().contains_key("build-1.r1.demo-5-review"));
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn review_runs_in_a_detached_merge_and_landed_removes_it() {
     let h = harness();
     h.git

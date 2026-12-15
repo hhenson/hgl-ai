@@ -603,9 +603,7 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             }
         }
         Role::Reviewer
-            if notes.iter().any(|(_, _, n)| {
-                n.kind == Kind::Review && n.body.starts_with("[coord] Wide Astra review ")
-            }) =>
+            if notes.iter().any(|(_, _, n)| n.is_wide_review()) =>
         {
             s.push_str(
                 "This is a post-landing audit. Review the five listed changes together and \
@@ -1491,12 +1489,13 @@ note = "console phases"
     fn wide_review_reports_to_the_controller_without_a_receipt() {
         let s = seat("r1");
         let t = task(true);
-        let n = Note::new(
+        let mut n = Note::new(
             seat("coord"),
             s.clone(),
             Kind::Review,
             "[coord] Wide Astra review of five Sol-only landings in demo",
         );
+        n.issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
         let mut c = ctx(Some(&t), &s);
         c.role = Role::Reviewer;
         let p = build(&c, &[(1, 1, &n)]);

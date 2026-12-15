@@ -472,6 +472,42 @@ impl<B: BusApi> Bridge<B> {
             Outcome::Clean => {
                 seat.exhausted_told.store(false, Ordering::Relaxed);
                 let mut ds = ds;
+                // A cumulative review has no PR whose Landed could retire its
+                // checkout. Retire only its own generation after a clean turn.
+                if end.is_none()
+                    && let Target::Tree { task, review: true } = &r.target
+                    && let Some(d) = ds
+                        .iter()
+                        .filter(|d| {
+                            let n = d.note();
+                            n.is_wide_review()
+                                && n.sender.as_str() == self.cfg.github.coord_seat
+                                && n.task().as_ref() == Some(task)
+                        })
+                        .max_by_key(|d| d.seq())
+                    && let Some(head) = d.note().head.as_deref()
+                    && let Some(dir) = self.roles.task_dir(seat.name(), task, true)
+                    && let Some(file) = self.roles.read_removal(&dir)
+                    && file.head.as_deref() == Some(head)
+                    && file.effective_seq().is_some_and(|seq| seq <= d.seq())
+                {
+                    match self
+                        .roles
+                        .remove(self, seat.name().clone(), task.clone(), true)
+                        .await
+                    {
+                        Ok(Some(rm)) => {
+                            let _reg = self.registry_lock(&rm.key).await;
+                            if let Err(e) = self.bus.tree_del(&rm.key).await {
+                                tracing::warn!(key = %rm.key, "deregistering cumulative review: {e}");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            lock(&seat.cleanup).owe_scoped(task, true, d.seq(), &e, Some(head))
+                        }
+                    }
+                }
                 if end.is_none()
                     && let Target::Tree {
                         task,

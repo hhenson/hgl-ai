@@ -113,7 +113,16 @@ pub fn handle_key(h: &str) -> String {
         .to_lowercase()
 }
 
+/// Cumulative review worktrees have no forge PR to end their lifetime.
+pub const WIDE_REVIEW_BIT: u64 = 1 << 52;
+
 impl Note {
+    pub fn is_wide_review(&self) -> bool {
+        self.kind == Kind::Review
+            && self.issue & WIDE_REVIEW_BIT != 0
+            && self.body.starts_with("[coord] Wide Astra review ")
+    }
+
     pub fn new(sender: Seat, recipient: Seat, kind: Kind, body: impl Into<String>) -> Self {
         let mut body = body.into();
         if !body.ends_with('\n') {
