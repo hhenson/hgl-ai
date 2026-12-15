@@ -1047,16 +1047,33 @@ impl<G: Gh> GithubForge<'_, G> {
         &self,
         repo: &str,
         number: u64,
-        since: &str,
+        since: DateTime<Utc>,
         page: std::num::NonZeroU32,
-    ) -> Result<super::IssueCommentPage> {
+        after_id: u64,
+    ) -> Result<super::IssueCommentBatch> {
+        use super::{CommentPosition, CommentProgress};
+
+        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let path = format!(
             "repos/{}/issues/{number}/comments?per_page={}&since={since}&page={page}",
             self.full(repo),
             super::COMMENT_SCAN_PAGE_SIZE,
         );
         let body = self.read_bounded(&path, 4 << 20).await?;
-        super::issue_comment_page(&body, false)
+        super::issue_comment_batch(&body, |ids| {
+            if ids.first().is_some_and(|id| *id <= after_id)
+                || !ids.windows(2).all(|ids| ids[0] < ids[1])
+                || ids.len() > super::COMMENT_SCAN_PAGE_SIZE
+            {
+                CommentProgress::Incomplete
+            } else if ids.len() < super::COMMENT_SCAN_PAGE_SIZE {
+                CommentProgress::End
+            } else if let (Some(page), Some(&after_id)) = (page.checked_add(1), ids.last()) {
+                CommentProgress::More(CommentPosition::Offset { page, after_id })
+            } else {
+                CommentProgress::Incomplete
+            }
+        })
     }
 
     async fn get(&self, relative: &str) -> Result<Value> {

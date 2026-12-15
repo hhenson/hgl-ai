@@ -1,6 +1,6 @@
 //! The controller's hourly gate-speed report, run by the coordinator.
 
-use std::{num::NonZeroU32, time::Duration};
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hgl_ai_bus::{Bus, TickSubscriber};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::build_speed::{self, Windows};
 use crate::exec::{GhCli, GhLaunch};
 use crate::forge::write::CommentOutcome;
-use crate::forge::{self, Comment, ForgeWrite, IssueCommentPage};
+use crate::forge::{self, Comment, CommentPosition, CommentProgress, ForgeWrite};
 use crate::guard::Guard;
 use crate::lock::LandLock;
 use crate::tier::LANDING_REPO as REPO;
@@ -24,6 +24,7 @@ const PAGE_KEY: &str = "coord.gate-speed.lift";
 const CURSOR_KEY: &str = "coord.gate-speed.through";
 const REPORT_PREFIX: &str = "coord.gate-speed.report.";
 const HOUR: u64 = 3600;
+const MAX_RESEND_READS: usize = 8;
 
 pub(super) async fn serve(bus: &Bus, settings: &Settings) -> Result<()> {
     let mut ticks =
@@ -77,7 +78,7 @@ async fn drive(
     // Neither a forge hold nor a lost POST blocks evaluation or the page.
     let evaluated = evaluate(bus, settings, end, now, lock).await;
     let page = publish_page(bus, settings, lock).await;
-    let reports = post_reports(bus, settings, lock).await;
+    let reports = post_reports(bus, settings, lock, now).await;
     evaluated.and(page).and(reports)
 }
 
@@ -176,7 +177,8 @@ struct ReportPost {
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 struct CommentScan {
     since: DateTime<Utc>,
-    page: NonZeroU32,
+    #[serde(default)]
+    position: Option<CommentPosition>,
     #[serde(default)]
     tail_reads: u8,
 }
@@ -187,32 +189,32 @@ impl CommentScan {
             .ok_or_else(|| invalid("invalid gate-speed report dispatch time"))?;
         Ok(Self {
             since,
-            page: NonZeroU32::MIN,
+            position: None,
             tail_reads: 0,
         })
     }
 
-    fn after_page(mut self, page: &IssueCommentPage) -> Result<Self> {
-        if page.has_more {
-            self.page = self
-                .page
-                .checked_add(1)
-                .ok_or_else(|| invalid("gate-speed comment page number overflow"))?;
-            self.tail_reads = 0;
-        } else if page.comments.is_empty() && self.page.get() > 1 {
-            // Deletions or an exactly full last page can leave this page empty.
-            self.page = NonZeroU32::new(self.page.get() - 1).expect("page above one");
+    fn restart(self) -> Self {
+        Self {
+            position: None,
+            tail_reads: 0,
+            ..self
+        }
+    }
+
+    fn after_read(mut self, progress: &CommentProgress) -> Self {
+        if let CommentProgress::More(position) = progress {
+            self.position = Some(*position);
             self.tail_reads = 0;
         } else {
-            // Follow the tail for late commits, and occasionally revisit earlier pages
-            // in case a deletion or edit shifted comments behind the page cursor.
+            // Stay on the actual tail, including an empty page after a full page.
+            // Revisit earlier pages periodically in case edits changed the offsets.
             self.tail_reads = self.tail_reads.saturating_add(1);
             if self.tail_reads >= 24 {
-                self.page = NonZeroU32::MIN;
-                self.tail_reads = 0;
+                return self.restart();
             }
         }
-        Ok(self)
+        self
     }
 }
 
@@ -267,7 +269,12 @@ async fn save_post(
     Ok(bus.state_replace(key, &value, revision).await?)
 }
 
-async fn post_reports(bus: &Bus, settings: &Settings, lock: &LandLock) -> Result<()> {
+async fn post_reports(
+    bus: &Bus,
+    settings: &Settings,
+    lock: &LandLock,
+    now: DateTime<Utc>,
+) -> Result<()> {
     let Some(cursor) = bus.state_get(CURSOR_KEY).await? else {
         return Ok(());
     };
@@ -297,10 +304,13 @@ async fn post_reports(bus: &Bus, settings: &Settings, lock: &LandLock) -> Result
         let mut post: ReportPost = serde_json::from_str(&entry.value)
             .map_err(|_| invalid("invalid gate-speed report intent"))?;
         let action = if post.needs_reconciliation() {
-            match reconcile_page(&forge, bus, lock, &key, &entry, &mut post).await {
-                Ok(ScanResult::Recorded) => PostAction::Recorded,
-                Ok(ScanResult::Unresolved { more, .. }) => {
-                    more_to_scan |= more;
+            match reconcile_batch(&forge, bus, lock, &key, &entry, &mut post, now).await {
+                Ok(CommentCheck::Recorded) => PostAction::Recorded,
+                Ok(CommentCheck::Unresolved(progress)) => {
+                    more_to_scan |= matches!(progress, CommentProgress::More(_));
+                    if matches!(progress, CommentProgress::Incomplete) {
+                        tracing::warn!(key, "gate-speed comment read did not establish coverage");
+                    }
                     PostAction::Reconcile
                 }
                 Err(e) => {
@@ -352,47 +362,57 @@ async fn post_reports(bus: &Bus, settings: &Settings, lock: &LandLock) -> Result
         bus.state_del(&key).await?;
     }
     if more_to_scan {
-        Err(invalid("gate speed has more comment pages to reconcile"))
+        Err(invalid("gate speed has more comment batches to reconcile"))
     } else {
         Ok(())
     }
 }
 
-enum ScanResult {
+enum CommentCheck {
     Recorded,
-    Unresolved { more: bool, revision: u64 },
+    Unresolved(CommentProgress),
 }
 
-async fn reconcile_page<G: crate::exec::Gh>(
+async fn check_comments<G: crate::exec::Gh>(
+    forge: &forge::Adapter<'_, G>,
+    guard: &Guard<'_>,
+    post: &ReportPost,
+    scan: CommentScan,
+    now: DateTime<Utc>,
+) -> Result<CommentCheck> {
+    guard.check("reconciling a gate-speed report").await?;
+    let batch = forge
+        .issue_comment_batch(REPO, ISSUE, scan.since, now, scan.position)
+        .await?;
+    let writer = post
+        .writer
+        .as_deref()
+        .ok_or_else(|| invalid("gate-speed attempt has no writer"))?;
+    if post.action(&batch.comments, writer) == PostAction::Recorded {
+        Ok(CommentCheck::Recorded)
+    } else {
+        Ok(CommentCheck::Unresolved(batch.progress))
+    }
+}
+
+async fn reconcile_batch<G: crate::exec::Gh>(
     forge: &forge::Adapter<'_, G>,
     bus: &Bus,
     lock: &LandLock,
     key: &str,
     entry: &hgl_ai_bus::StateEntry,
     post: &mut ReportPost,
-) -> Result<ScanResult> {
+    now: DateTime<Utc>,
+) -> Result<CommentCheck> {
     let scan = post
         .scan
         .map_or_else(|| CommentScan::begin(entry.created), Ok)?;
-    Guard::new(Some(bus), Some(lock))
-        .check("reconciling a gate-speed report")
-        .await?;
-    let page = forge
-        .issue_comment_page_since(REPO, ISSUE, scan.since, scan.page)
-        .await?;
-    let writer = post
-        .writer
-        .as_deref()
-        .ok_or_else(|| invalid("gate-speed attempt has no writer"))?;
-    if post.action(&page.comments, writer) == PostAction::Recorded {
-        return Ok(ScanResult::Recorded);
+    let check = check_comments(forge, &Guard::new(Some(bus), Some(lock)), post, scan, now).await?;
+    if let CommentCheck::Unresolved(progress) = &check {
+        post.scan = Some(scan.after_read(progress));
+        save_post(bus, lock, key, entry.revision, post).await?;
     }
-    post.scan = Some(scan.after_page(&page)?);
-    let revision = save_post(bus, lock, key, entry.revision, post).await?;
-    Ok(ScanResult::Unresolved {
-        more: page.has_more,
-        revision,
-    })
+    Ok(check)
 }
 
 /// Retry an indeterminate dispatch after the operator has independently established
@@ -401,46 +421,67 @@ pub async fn retry_confirmed_unsent(bus: &Bus, settings: &Settings, end: &str) -
     let end = hgl_ai_proto::parse_stamp(end)
         .filter(|at| at.timestamp().rem_euclid(HOUR as i64) == 0)
         .ok_or_else(|| invalid("gate-speed retry needs a UTC hour end (YYYYMMDDTHH0000Z)"))?;
+    let gh = GhCli::for_repo(settings, REPO, GhLaunch::Unattended)?;
+    let forge = forge::for_repo(&gh, settings, REPO)?;
+    retry_report(bus, &forge, &settings.host, end, Utc::now()).await
+}
+
+async fn retry_report<G: crate::exec::Gh>(
+    bus: &Bus,
+    forge: &forge::Adapter<'_, G>,
+    host: &str,
+    end: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<()> {
     let key = format!("{REPORT_PREFIX}{}", utc_stamp(end));
-    let lock =
-        LandLock::acquire_named(bus, "lock.gate-speed", &settings.host, Duration::ZERO).await?;
-    let result = async {
-        let mut entry = bus
-            .state_get(&key)
-            .await?
-            .ok_or_else(|| invalid("no outstanding gate-speed report for that hour"))?;
-        let mut post: ReportPost = serde_json::from_str(&entry.value)
-            .map_err(|_| invalid("invalid gate-speed report intent"))?;
-        if !post.needs_reconciliation() {
-            return Err(invalid(
-                "the outstanding gate-speed report is already retryable",
-            ));
-        }
-        let gh = GhCli::for_repo(settings, REPO, GhLaunch::Unattended)?;
-        let forge = forge::for_repo(&gh, settings, REPO)?;
-        loop {
-            match reconcile_page(&forge, bus, &lock, &key, &entry, &mut post).await? {
-                ScanResult::Recorded => {
-                    lock.confirm("retiring the recorded gate-speed report")
-                        .await?;
-                    bus.state_del(&key).await?;
-                    return Ok(());
-                }
-                ScanResult::Unresolved {
-                    more: true,
-                    revision,
-                } => entry.revision = revision,
-                ScanResult::Unresolved {
-                    more: false,
-                    revision,
-                } => {
-                    post.prepared = true;
-                    post.scan = None;
-                    save_post(bus, &lock, &key, revision, &post).await?;
-                    return Ok(());
-                }
+    let entry = bus
+        .state_get(&key)
+        .await?
+        .ok_or_else(|| invalid("no outstanding gate-speed report for that hour"))?;
+    let mut post: ReportPost = serde_json::from_str(&entry.value)
+        .map_err(|_| invalid("invalid gate-speed report intent"))?;
+    if !post.needs_reconciliation() {
+        return Err(invalid(
+            "the outstanding gate-speed report is already retryable",
+        ));
+    }
+    // Recheck from the original attempt even if the background scan is near its tail.
+    // Keep the lease available to ticks during these reads.
+    let mut scan = post.scan.map_or_else(
+        || CommentScan::begin(entry.created),
+        |scan| Ok(scan.restart()),
+    )?;
+    let guard = Guard::new(Some(bus), None);
+    let mut outcome = None;
+    for _ in 0..MAX_RESEND_READS {
+        match check_comments(forge, &guard, &post, scan, now).await? {
+            CommentCheck::Recorded => outcome = Some(true),
+            CommentCheck::Unresolved(CommentProgress::End) => outcome = Some(false),
+            CommentCheck::Unresolved(CommentProgress::More(position)) => {
+                scan.position = Some(position);
+                continue;
             }
+            CommentCheck::Unresolved(CommentProgress::Incomplete) => break,
         }
+        break;
+    }
+    let recorded = outcome
+        .ok_or_else(|| invalid("gate-speed comment check incomplete; report is still pending"))?;
+    let lock = LandLock::acquire_named(bus, "lock.gate-speed", host, Duration::ZERO).await?;
+    let result = async {
+        if bus.state_get(&key).await?.map(|current| current.revision) != Some(entry.revision) {
+            return Err(invalid("gate-speed report changed during verification"));
+        }
+        if recorded {
+            lock.confirm("retiring the recorded gate-speed report")
+                .await?;
+            bus.state_del(&key).await?;
+        } else {
+            post.prepared = true;
+            post.scan = None;
+            save_post(bus, &lock, &key, entry.revision, &post).await?;
+        }
+        Ok(())
     }
     .await;
     lock.release().await;
@@ -598,13 +639,42 @@ mod tests {
     }
 
     #[cfg(feature = "integration-tests")]
-    #[tokio::test]
-    async fn gate_speed_resumes_a_comment_scan_and_accepts_a_marker_before_the_tail() {
-        use std::sync::Arc;
+    fn test_report() -> (DateTime<Utc>, String, ReportPost) {
+        let end = parse_stamp("20261215T080000Z").unwrap();
+        let stamp = utc_stamp(end);
+        let pending = ReportPost {
+            body: format!("<!-- gate-speed {stamp} -->\nReport"),
+            writer: Some("maker".into()),
+            prepared: false,
+            scan: Some(CommentScan::begin(end.timestamp()).unwrap()),
+        };
+        (end, format!("{REPORT_PREFIX}{stamp}"), pending)
+    }
 
+    #[cfg(feature = "integration-tests")]
+    fn test_comment(id: u64, at: DateTime<Utc>, body: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "body": body, "user": { "login": "Maker[bot]" }, "updated_at": at
+        })
+    }
+
+    #[cfg(feature = "integration-tests")]
+    fn window_path(full: &str, from: DateTime<Utc>) -> String {
+        let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        format!(
+            "repos/{full}/issues/{ISSUE}/comments?since={}&before={}",
+            stamp(from),
+            stamp(from + TimeDelta::days(1)),
+        )
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn forgejo_comment_windows_resume_and_settle_a_marker_before_the_tail() {
         use crate::exec::fake::FakeGh;
         use crate::forge::forgejo::ForgejoForge;
         use crate::forge::http::scripted::Scripted;
+        use std::sync::Arc;
 
         let Some(hub) = crate::live_tests::hub() else {
             return;
@@ -613,45 +683,35 @@ mod tests {
         let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
             .await
             .unwrap();
-        let marker = "<!-- gate-speed 20261215T080000Z -->";
-        let key = format!("{REPORT_PREFIX}20261215T080000Z");
-        let pending = ReportPost {
-            body: format!("{marker}\nReport"),
-            writer: Some("maker".into()),
-            prepared: false,
-            scan: None,
-        };
-        save_post(&bus, &lock, &key, 0, &pending).await.unwrap();
+        let (end, key, mut post) = test_report();
+        save_post(&bus, &lock, &key, 0, &post).await.unwrap();
         let entry = bus.state_get(&key).await.unwrap().unwrap();
-        let since = CommentScan::begin(entry.created)
-            .unwrap()
-            .since
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let api = crate::testutil::FORGEJO_API;
+        let from = post.scan.unwrap().since;
+        let next = from + TimeDelta::days(1) - TimeDelta::seconds(1);
+        let now = end + TimeDelta::days(3);
         let d = tempfile::tempdir().unwrap();
         let mut settings = crate::testutil::settings();
         crate::testutil::on_forgejo(&mut settings, REPO, d.path());
         let full = settings.full(REPO);
-        let path = |page| {
-            format!("repos/{full}/issues/{ISSUE}/comments?limit=20&since={since}&page={page}")
-        };
-        let marker_body =
-            serde_json::json!([{ "body": marker, "user": { "login": "Maker[bot]" } }]).to_string();
+        let first = window_path(&full, from);
+        let second = window_path(&full, next);
+        let third = window_path(&full, next + TimeDelta::days(1) - TimeDelta::seconds(1));
+        let comments = serde_json::Value::Array(
+            (1..=30)
+                .map(|id| test_comment(id, end, "unrelated"))
+                .collect(),
+        )
+        .to_string();
+        let marker =
+            serde_json::json!([test_comment(31, next + TimeDelta::minutes(1), &post.body)]);
         let script = Arc::new(
-            Scripted::new(api)
-                .page(
-                    &path(1),
-                    r#"[{"body":"unrelated","user":{"login":"another"}}]"#,
-                    250_000,
-                    Some(&format!("{api}/{}", path(2))),
-                )
-                .page(
-                    &path(2),
-                    &marker_body,
-                    250_000,
-                    Some(&format!("{api}/{}", path(3))),
-                )
-                .status(&path(3), 500),
+            Scripted::new(crate::testutil::FORGEJO_API)
+                // The deployed endpoint returns all 30 rows with no continuation link.
+                .page(&first, &comments, 30, None)
+                // A replay of the first response cannot prove coverage of this window.
+                .page(&second, &comments, 30, None)
+                .page(&second, &marker.to_string(), 1, None)
+                .status(&third, 500),
         );
         let forge: forge::Adapter<'_, FakeGh> = forge::Adapter::Forgejo(
             ForgejoForge::with_transport(
@@ -661,23 +721,160 @@ mod tests {
             )
             .unwrap(),
         );
-        let mut post = pending;
         assert!(matches!(
-            reconcile_page(&forge, &bus, &lock, &key, &entry, &mut post)
-                .await
-                .unwrap(),
-            ScanResult::Unresolved { more: true, .. }
+            reconcile_batch(&forge, &bus, &lock, &key, &entry, &mut post, now).await.unwrap(),
+            CommentCheck::Unresolved(CommentProgress::More(CommentPosition::Since(at))) if at == next
         ));
         let saved = bus.state_get(&key).await.unwrap().unwrap();
         let mut recovered: ReportPost = serde_json::from_str(&saved.value).unwrap();
-        assert_eq!(recovered.scan.unwrap().page.get(), 2);
+        assert_eq!(
+            recovered.scan.unwrap().position,
+            Some(CommentPosition::Since(next))
+        );
         assert!(matches!(
-            reconcile_page(&forge, &bus, &lock, &key, &saved, &mut recovered)
+            reconcile_batch(&forge, &bus, &lock, &key, &saved, &mut recovered, now)
                 .await
                 .unwrap(),
-            ScanResult::Recorded
+            CommentCheck::Unresolved(CommentProgress::Incomplete)
         ));
-        assert_eq!(script.calls(), [path(1), path(2)]);
+        let saved = bus.state_get(&key).await.unwrap().unwrap();
+        assert!(matches!(
+            reconcile_batch(&forge, &bus, &lock, &key, &saved, &mut recovered, now)
+                .await
+                .unwrap(),
+            CommentCheck::Recorded
+        ));
+        assert_eq!(script.calls(), [first, second.clone(), second]);
+        lock.release().await;
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn offset_comment_scan_revisits_a_marker_shifted_by_deletion() {
+        use crate::exec::fake::FakeGh;
+        use crate::forge::github::GithubForge;
+
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let (end, key, mut post) = test_report();
+        save_post(&bus, &lock, &key, 0, &post).await.unwrap();
+        let comments = serde_json::Value::Array(
+            (1..=20)
+                .map(|id| test_comment(id, end, "unrelated"))
+                .collect(),
+        )
+        .to_string();
+        let moved = serde_json::json!([test_comment(21, end, &post.body)]).to_string();
+        let gh = FakeGh::default()
+            .once("&page=1", &comments)
+            .on("&page=1", &moved)
+            .once("&page=2", &comments) // Offset ignored once.
+            .on("&page=2", "[]");
+        let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+        for read in 0..25 {
+            let entry = bus.state_get(&key).await.unwrap().unwrap();
+            let check = reconcile_batch(&forge, &bus, &lock, &key, &entry, &mut post, end)
+                .await
+                .unwrap();
+            match read {
+                0 => assert!(matches!(
+                    check,
+                    CommentCheck::Unresolved(CommentProgress::More(_))
+                )),
+                1 => assert!(matches!(
+                    check,
+                    CommentCheck::Unresolved(CommentProgress::Incomplete)
+                )),
+                _ => assert!(matches!(
+                    check,
+                    CommentCheck::Unresolved(CommentProgress::End)
+                )),
+            }
+        }
+        assert_eq!(post.scan.unwrap().position, None);
+        let entry = bus.state_get(&key).await.unwrap().unwrap();
+        assert!(matches!(
+            reconcile_batch(&forge, &bus, &lock, &key, &entry, &mut post, end)
+                .await
+                .unwrap(),
+            CommentCheck::Recorded
+        ));
+        // Leave an offset as if the operator ran before the background rewind.
+        post.scan.as_mut().unwrap().position = Some(CommentPosition::Offset {
+            page: std::num::NonZeroU32::new(2).unwrap(),
+            after_id: 20,
+        });
+        save_post(&bus, &lock, &key, entry.revision, &post)
+            .await
+            .unwrap();
+        lock.release().await;
+        retry_report(&bus, &forge, "test", end, end).await.unwrap();
+        assert!(bus.state_get(&key).await.unwrap().is_none());
+        let calls = gh.calls();
+        assert_eq!(calls.len(), 27);
+        assert!(calls[1..25].iter().all(|call| call.contains("&page=2")));
+        assert!(calls[25..].iter().all(|call| call.contains("&page=1")));
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn resend_read_limit_leaves_report_pending_and_the_hourly_lease_available() {
+        use crate::exec::fake::FakeGh;
+        use crate::forge::forgejo::ForgejoForge;
+        use crate::forge::http::scripted::Scripted;
+        use std::sync::Arc;
+
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let (end, key, post) = test_report();
+        let revision = save_post(&bus, &lock, &key, 0, &post).await.unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let mut settings = crate::testutil::settings();
+        crate::testutil::on_forgejo(&mut settings, REPO, d.path());
+        let full = settings.full(REPO);
+        let mut from = post.scan.unwrap().since;
+        let mut script = Scripted::new(crate::testutil::FORGEJO_API);
+        for _ in 0..MAX_RESEND_READS {
+            script = script.page(&window_path(&full, from), "[]", 0, None);
+            from += TimeDelta::days(1) - TimeDelta::seconds(1);
+        }
+        let script = Arc::new(script);
+        let forge: forge::Adapter<'_, FakeGh> = forge::Adapter::Forgejo(
+            ForgejoForge::with_transport(
+                script.clone(),
+                settings.resolved_repo(REPO),
+                settings.role_credential_for(REPO),
+            )
+            .unwrap(),
+        );
+        // The operator's reads can finish while another holder owns the hourly lease.
+        let now = end + TimeDelta::days(10);
+        let error = retry_report(&bus, &forge, "operator", end, now)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("check incomplete"));
+        assert_eq!(script.calls().len(), MAX_RESEND_READS);
+        assert_eq!(
+            bus.state_get(&key).await.unwrap().unwrap().revision,
+            revision
+        );
+        bus.state_put(CURSOR_KEY, &utc_stamp(end)).await.unwrap();
+        let later = end + TimeDelta::hours(1);
+        evaluate(&bus, &settings, later, now, &lock).await.unwrap();
+        assert_eq!(
+            bus.state_get(CURSOR_KEY).await.unwrap().unwrap().value,
+            utc_stamp(later)
+        );
         lock.release().await;
     }
 

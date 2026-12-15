@@ -1859,36 +1859,75 @@ impl<G: Gh> Adapter<'_, G> {
             .ok_or_else(|| crate::invalid("forge did not identify the comment writer"))
     }
 
-    /// One bounded page in the outstanding write's reconciliation range. The caller
-    /// can settle a match before requesting a later page or checkpoint its position.
-    pub async fn issue_comment_page_since(
+    /// One bounded read in the outstanding write's reconciliation range.
+    pub async fn issue_comment_batch(
         &self,
         repo: &str,
         number: u64,
-        since: chrono::DateTime<chrono::Utc>,
-        page: std::num::NonZeroU32,
-    ) -> Result<IssueCommentPage> {
-        let since = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        since: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
+        position: Option<CommentPosition>,
+    ) -> Result<IssueCommentBatch> {
         match self {
-            Self::Github(f) => f.comment_page_since(repo, number, &since, page).await,
-            Self::Forgejo(f) => f.comment_page_since(repo, number, &since, page).await,
+            Self::Github(f) => {
+                let (page, after_id) = match position {
+                    Some(CommentPosition::Offset { page, after_id }) => (page, after_id),
+                    _ => (std::num::NonZeroU32::MIN, 0),
+                };
+                f.comment_page_since(repo, number, since, page, after_id)
+                    .await
+            }
+            Self::Forgejo(f) => {
+                let from = match position {
+                    Some(CommentPosition::Since(from)) => from.max(since),
+                    _ => since,
+                };
+                f.comment_window(repo, number, from, observed_at).await
+            }
         }
     }
 }
 
 const COMMENT_SCAN_PAGE_SIZE: usize = 20;
 
-pub struct IssueCommentPage {
-    pub comments: Vec<Comment>,
-    pub has_more: bool,
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
+pub enum CommentPosition {
+    Since(DateTime<Utc>),
+    Offset {
+        page: std::num::NonZeroU32,
+        after_id: u64,
+    },
 }
 
-fn issue_comment_page(body: &str, next_link: bool) -> Result<IssueCommentPage> {
-    let rows: Option<Vec<serde_json::Value>> =
+pub enum CommentProgress {
+    More(CommentPosition),
+    End,
+    Incomplete,
+}
+
+pub struct IssueCommentBatch {
+    pub comments: Vec<Comment>,
+    pub progress: CommentProgress,
+}
+
+fn issue_comment_batch(
+    body: &str,
+    progress: impl FnOnce(&[u64]) -> CommentProgress,
+) -> Result<IssueCommentBatch> {
+    let rows: Vec<serde_json::Value> =
         serde_json::from_str(body).map_err(|_| crate::invalid("invalid issue comment page"))?;
-    let rows = rows.unwrap_or_default();
-    Ok(IssueCommentPage {
-        has_more: !rows.is_empty() && (next_link || rows.len() >= COMMENT_SCAN_PAGE_SIZE),
+    let ids: Option<Vec<_>> = rows
+        .iter()
+        .map(|row| {
+            row["body"].as_str()?;
+            row["user"]["login"]
+                .as_str()
+                .filter(|login| !login.is_empty())?;
+            row["id"].as_u64().filter(|id| *id != 0)
+        })
+        .collect();
+    Ok(IssueCommentBatch {
+        progress: ids.as_deref().map_or(CommentProgress::Incomplete, progress),
         comments: rows.iter().map(Comment::from_rest).collect(),
     })
 }
