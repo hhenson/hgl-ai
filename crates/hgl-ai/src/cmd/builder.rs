@@ -445,14 +445,15 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
                     None => "legacy",
                 };
                 let pid = std::process::id();
-                let mode = local.step_mode();
                 let path = cfg.data_dir()?.join(format!("builder-steps-{slot}"));
-                if let Err(e) = hgl_ai_cap::procs::Process::open(pid)
-                    .and_then(|p| p.start_token())
-                    .and_then(|token| std::fs::write(path, format!("{pid} {token} {mode}\n")))
-                {
-                    tracing::warn!("cannot report serving step mode: {e}");
-                }
+                local.report_step_mode(move |mode| {
+                    if let Err(e) = hgl_ai_cap::procs::Process::open(pid)
+                        .and_then(|p| p.start_token())
+                        .and_then(|token| std::fs::write(&path, format!("{pid} {token} {mode}\n")))
+                    {
+                        tracing::warn!("cannot report serving step mode: {e}");
+                    }
+                });
             }
             // A remote's master takes a direct LAN path when one proves the remote's
             // identity, else Tailscale (hgl-ai#1159, docs/lan-paths.md).

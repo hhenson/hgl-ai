@@ -178,6 +178,8 @@ impl<'a> Schedule<'a> {
             st.jobs = Some(permit.jobs);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
             spec.mem_bytes = permit.session_limit(spec.mem_bytes);
+            // Preparation can predate a lane's switch to serial steps.
+            spec.track_profile = permit.track_profile;
             spec.slice = Some(permit.registration());
         }
         slot.summary = Some(st.clone());
@@ -198,7 +200,7 @@ impl<'a> Schedule<'a> {
         running: usize,
         width: usize,
     ) -> Result<Dispatch, Idle> {
-        if self.unreachable || running == width {
+        if self.unreachable || running >= width {
             return Err(if running == 0 { Idle::Done } else { Idle::Wait });
         }
         let active = self.slots.iter().filter(|s| {
@@ -263,12 +265,13 @@ impl<'a> Schedule<'a> {
             if !self.prepare(i, ctx, external, child) {
                 return Err(Idle::Retry);
             }
-            let Some((_, client)) = admission else {
+            let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
             self.slots[i].waiting.get_or_insert_with(Instant::now);
-            match client.admit_ready(i, &ctx.recipe.repo, step, starting, &ready) {
+            match client.admit_ready(i, &ctx.recipe.repo, step, starting, &ready, width) {
                 Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
+                Ok(None) if policy.width() != width => return Err(Idle::Retry),
                 Ok(None) => blocked = true,
                 Err(HostError::Unreachable(reason)) => {
                     self.summary.reason = Some(reason);
@@ -421,6 +424,7 @@ pub(super) fn run(
         let shared = ctx.opts.admission.as_ref().is_some_and(|a| a.host.shared());
         let mut running = 0;
         loop {
+            let width = admission.map_or(width, |(policy, _)| policy.width());
             let (work, event) = match rx.try_recv() {
                 Ok(event) => (None, event),
                 Err(_) => match state.choose(ctx, external, child, admission, running, width) {
