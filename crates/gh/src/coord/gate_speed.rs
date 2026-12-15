@@ -479,7 +479,13 @@ async fn retry_report<G: crate::exec::Gh>(
     for _ in 0..MAX_RESEND_READS {
         match check_comments(forge, &guard, &post, scan, now).await? {
             CommentCheck::Recorded => outcome = Some(true),
-            CommentCheck::Unresolved(CommentProgress::End) => outcome = Some(false),
+            CommentCheck::Unresolved(CommentProgress::End) => {
+                // A deletion between offset reads can shift an unseen marker onto a
+                // page we have already read. A marker found on any page still settles.
+                if !matches!(scan.position, Some(CommentPosition::Offset { .. })) {
+                    outcome = Some(false);
+                }
+            }
             CommentCheck::Unresolved(CommentProgress::More(position)) => {
                 scan.position = Some(position);
                 continue;
@@ -918,6 +924,55 @@ mod tests {
         assert_eq!(calls.len(), 27);
         assert!(calls[1..25].iter().all(|call| call.contains("&page=2")));
         assert!(calls[25..].iter().all(|call| call.contains("&page=1")));
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn deletion_between_offset_reads_keeps_the_resend_pending() {
+        use crate::exec::fake::FakeGh;
+        use crate::forge::github::GithubForge;
+
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let (end, key, post) = test_report();
+        let revision = save_post(&bus, &lock, &key, 0, &post).await.unwrap();
+        lock.release().await;
+
+        let first: Vec<_> = (1..=20)
+            .map(|id| test_comment(id, end, "unrelated"))
+            .collect();
+        // Deleting ID 1 between requests moves the existing marker onto page one.
+        let mut shifted = first[1..].to_vec();
+        shifted.push(test_comment(21, end, &post.body));
+        let gh = FakeGh::default()
+            .once("&page=1", &serde_json::to_string(&first).unwrap())
+            .on("&page=1", &serde_json::to_string(&shifted).unwrap())
+            .on("&page=2", "[]");
+        let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+
+        let error = retry_report(&bus, &forge, "operator", end, end)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("check incomplete"));
+        let saved = bus.state_get(&key).await.unwrap().unwrap();
+        assert_eq!(saved.revision, revision);
+        let pending: ReportPost = serde_json::from_str(&saved.value).unwrap();
+        assert_eq!(pending.action(&[], "maker"), PostAction::Reconcile);
+
+        retry_report(&bus, &forge, "operator", end, end)
+            .await
+            .unwrap();
+        assert!(bus.state_get(&key).await.unwrap().is_none());
+        let calls = gh.calls();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].contains("&page=1"));
+        assert!(calls[1].contains("&page=2"));
+        assert!(calls[2].contains("&page=1"));
     }
 
     #[cfg(feature = "integration-tests")]
