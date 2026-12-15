@@ -613,6 +613,57 @@ async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_recovers_completion_without_the_first_hosts_journal() {
+    let h = harness();
+    let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+    let mut review = note(
+        Kind::Review,
+        "r1",
+        issue,
+        "[coord] Wide Astra review of five Sol-only landings in demo",
+    );
+    review.sender = seat("coord");
+    review.head = Some(head.trim().to_owned());
+    let key = format!("build-1.r1.demo-{issue}-review");
+    h.bus.ended_down(false, true);
+    let (tx, j) = h.start(&["r1"]);
+    let seq = h.bus.push("r1", review);
+    h.bus.wait_until(|| h.bus.ended_put_attempts() > 0).await;
+    stop(tx, j).await;
+    assert_eq!(h.bus.ended("r1", "demo", issue), None);
+    assert_eq!(h.bus.last_ack_attempt(seq), None);
+    assert_eq!(h.bus.trees()[&key].assign_done_seq, Some(seq));
+    assert!(h.root.join("data/bridge/cleanup/r1.json").exists());
+
+    // The same service redelivers to the seat on a new host. Only the
+    // first host has the worktree and can retire its registration.
+    let other = h.other_host("build-2");
+    h.bus.ended_down(false, false);
+    let (tx, j) = h.start_with(&other, &["r1"]);
+    h.bus
+        .wait_until(|| h.bus.events(seq).contains(&Ev::Ack))
+        .await;
+    stop(tx, j).await;
+    assert_eq!(h.bus.ended("r1", "demo", issue), Some(seq));
+    assert_eq!(h.calls("claude").len(), 1);
+    assert!(!h.root.join("build-2/data/bridge/cleanup/r1.json").exists());
+    assert!(
+        !h.root
+            .join(format!("build-2/work/r1/demo-{issue}-review"))
+            .exists()
+    );
+    assert!(h.bus.trees().contains_key(&key));
+
+    let (tx, j) = h.start(&["r1"]);
+    h.bus.wait_until(|| !h.bus.trees().contains_key(&key)).await;
+    stop(tx, j).await;
+    assert!(!h.work().join(format!("r1/demo-{issue}-review")).exists());
+    assert_eq!(h.calls("claude").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn audit_deregistration_requires_an_exact_readable_hub_generation() {
     use hgl_ai_bridge::bus::CheckoutBus;
     use hgl_ai_bus::{Bus, power::DisplacedTree};

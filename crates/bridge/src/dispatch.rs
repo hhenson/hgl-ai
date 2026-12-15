@@ -295,16 +295,31 @@ impl<B: BusApi> Bridge<B> {
                     return;
                 }
             }
-            if d.note().is_wide_review()
-                && d.note().sender.as_str() == self.cfg.github.coord_seat
-                && (known_end == Some(seq) || lock(&seat.cleanup).audit(&task, seq).is_some())
-            {
-                if self.complete_audit(seat, &task, &d).await {
-                    self.ack_direct(seat, st, &d).await;
-                } else {
-                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+            if d.note().is_wide_review() && d.note().sender.as_str() == self.cfg.github.coord_seat {
+                let mut done =
+                    known_end == Some(seq) || lock(&seat.cleanup).audit(&task, seq).is_some();
+                if !done {
+                    // A predecessor may have finished the review while
+                    // HGL_ENDED was unavailable. Its journal is host-local.
+                    let Ok(trees) = self.bus.trees().await else {
+                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                        return;
+                    };
+                    done = trees.iter().any(|r| {
+                        r.review
+                            && r.seat == *seat.name()
+                            && r.task == task
+                            && r.assign_done_seq == Some(seq)
+                    });
                 }
-                return;
+                if done {
+                    if self.complete_audit(seat, &task, &d).await {
+                        self.ack_direct(seat, st, &d).await;
+                    } else {
+                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                    }
+                    return;
+                }
             }
         }
         if d.note().kind.ends_task() {
@@ -1074,10 +1089,27 @@ impl<B: BusApi> Bridge<B> {
             tracing::warn!(task = %tree.task, "invalid audit cleanup identity");
             return false;
         }
-        // Either write fences redelivery after a restart. Try both even on
-        // failure. Until both confirm, keep the tree and the Review delivery.
-        let journal = lock(&seat.cleanup).begin_audit(tree, seq);
+        // Publish completion before the host-local journal. If HGL_ENDED
+        // is down, leave the same sequence on the original registration for
+        // a successor on another host. Never recreate or replace a tree.
         let completed = self.bus.ended_put(seat.name(), &tree.task, seq).await;
+        let key = hgl_ai_proto::tree_key(&self.cfg.host, seat.name(), &tree.task, true);
+        if completed.is_err() {
+            let _reg = self.registry_lock(&key).await;
+            let mark: hgl_ai_bus::Result<()> = async {
+                if let Some(record) = self.bus.tree_record(&key).await?
+                    && hgl_ai_bus::power::DisplacedTree::from(&record) == *tree
+                {
+                    self.bus.repair_tree_assignment(&record, seq).await?;
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = mark {
+                tracing::warn!(%key, seq, %error, "cannot share audit completion");
+            }
+        }
+        let journal = lock(&seat.cleanup).begin_audit(tree, seq);
         if journal.is_err() || completed.is_err() {
             tracing::warn!(task = %tree.task, seq, ?journal, ?completed, "audit completion pending");
             return false;
@@ -1086,7 +1118,6 @@ impl<B: BusApi> Bridge<B> {
             self.roles
                 .salvage_generation(self, seat.name(), tree)
                 .await?;
-            let key = hgl_ai_proto::tree_key(&self.cfg.host, seat.name(), &tree.task, true);
             let _reg = self.registry_lock(&key).await;
             self.bus.deregister_generation(&key, tree).await
         }
