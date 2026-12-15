@@ -290,6 +290,8 @@ async fn report_checks_tree_after_taking_registry_file_lock() {
         closed: Arc::new(|_: &str, _: u64, _: bool| None),
         pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: h.title.clone(),
+        pulls: Arc::new(hgl_ai_tree::stale::Unknown),
+        ready: Arc::new(hgl_ai_tree::stale::Unknown),
     };
     let bridge = Arc::new(Bridge::new(
         h.cfg.clone(),

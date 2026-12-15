@@ -75,6 +75,13 @@ pub struct Records {
     dir: PathBuf,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) enum ProfileCheck {
+    Covered,
+    MissingDetails,
+    Unreadable(io::ErrorKind),
+}
+
 /// A record of this process's: removed with [`Held::remove`], else left for a successor
 /// when dropped.
 pub struct Held {
@@ -193,17 +200,18 @@ impl Records {
     /// Called under the pool gate *after* accounting for all live
     /// ledgers. A profile without its full charge fences admission until
     /// takeover has proved it empty, even if takeover already holds its lock.
-    /// Return false while its live owner has a torn usage file. The
-    /// decimal charge still counts and the owner can repair on heartbeat.
+    /// A torn usage file or unreadable charged record pauses admission
+    /// until a subsequent check succeeds. Still check for uncovered profiles.
     #[cfg(target_os = "macos")]
     pub(crate) fn check_profiles(
         &self,
         charges: &std::collections::BTreeMap<String, u64>,
         missing_details: &std::collections::BTreeSet<u32>,
-    ) -> io::Result<bool> {
-        let mut covered = true;
+        unmapped_full_hold: bool,
+    ) -> io::Result<ProfileCheck> {
+        let mut check = ProfileCheck::Covered;
         let entries = match std::fs::read_dir(&self.dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(check),
             other => other?,
         };
         for entry in entries {
@@ -213,6 +221,19 @@ impl Records {
             }
             let record = match read(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                // A torn usage file can hide the nonce while its live
+                // decimal hold still excludes every grant. Retry the read
+                // under that hold, but keep checking readable records.
+                Err(e)
+                    if unmapped_full_hold
+                        || path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|nonce| charges.contains_key(nonce)) =>
+                {
+                    check = ProfileCheck::Unreadable(e.kind());
+                    continue;
+                }
                 other => other?,
             };
             if let Container::Profile { cap_bytes, .. } = record.container
@@ -220,7 +241,9 @@ impl Records {
                     || charges.get(&record.nonce) != Some(&cap_bytes))
             {
                 if missing_details.contains(&record.owner) {
-                    covered = false;
+                    if matches!(check, ProfileCheck::Covered) {
+                        check = ProfileCheck::MissingDetails;
+                    }
                     continue;
                 }
                 return Err(io::Error::other(format!(
@@ -228,7 +251,7 @@ impl Records {
                 )));
             }
         }
-        Ok(covered)
+        Ok(check)
     }
 
     /// How many records live processes hold now (this one's included).
@@ -259,22 +282,28 @@ fn read(path: &Path) -> io::Result<Record> {
     std::fs::File::open(path)?
         .take(RECORD_BYTES)
         .read_to_end(&mut bytes)?;
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// Remove a record, its lock last: a reader never takes a lock whose record is going.
-fn remove(dir: &Path, nonce: &str, lock: FileLock) -> io::Result<()> {
+fn remove(dir: &Path, nonce: &str, _lock: &FileLock) -> io::Result<()> {
     match std::fs::remove_file(file(dir, nonce, "json")) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    std::fs::remove_file(file(dir, nonce, "lock"))?;
-    drop(lock);
-    Ok(())
+    match std::fs::remove_file(file(dir, nonce, "lock")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 impl Held {
+    /// Keep the lock across retries, including when JSON unlink fails.
+    pub(crate) fn try_remove(&self) -> io::Result<()> {
+        remove(&self.dir, &self.record.nonce, &self.lock)
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn profile_tree(&self) -> io::Result<hgl_ai_cap::procs::macos::StepTree> {
         profile_tree(&self.dir, &self.record.nonce)
@@ -295,7 +324,7 @@ impl Held {
 
     /// The command has ended and its container is empty.
     pub fn remove(self) -> io::Result<()> {
-        remove(&self.dir, &self.record.nonce, self.lock)
+        self.try_remove()
     }
 }
 
@@ -307,7 +336,7 @@ impl Dead {
 
     /// Its command has ended and its container is empty, or its roots are replaced.
     pub fn remove(self) -> io::Result<()> {
-        remove(&self.dir, &self.nonce, self.lock)
+        remove(&self.dir, &self.nonce, &self.lock)
     }
 }
 

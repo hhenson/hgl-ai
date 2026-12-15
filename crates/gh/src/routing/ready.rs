@@ -11,10 +11,7 @@ pub(crate) async fn next(
     after: &mut Option<u64>,
     retry: bool,
 ) -> Result<()> {
-    let mut seats = vec![s.controller.clone()];
-    if s.controller != s.coord_seat {
-        seats.push(s.coord_seat.clone());
-    }
+    let seats = s.review_inboxes();
     let after = match after {
         Some(seq) => seq,
         None => after.insert(bus.notes_tail().await?.1),

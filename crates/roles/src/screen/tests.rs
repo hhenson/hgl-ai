@@ -165,6 +165,8 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
         closed: Arc::new(hgl_ai_tree::stale::Unknown),
         pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: Arc::new(|_: &str, _: u64| panic!("the screen has no issue-title lookup")),
+        pulls: Arc::new(hgl_ai_tree::stale::Unknown),
+        ready: Arc::new(hgl_ai_tree::stale::Unknown),
     };
     let mut opts = Options::from_config(&cfg);
     opts.scripted_cli_root = Some(work);

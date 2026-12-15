@@ -48,6 +48,7 @@ use tokio::time::Instant;
 pub use bus::{BusApi, DeliveryApi, InboxApi, LeaseApi};
 pub use disk::{DiskProbe, Statvfs};
 pub use hgl_ai_cap::Method as CapMethod;
+pub use seat_lease::take_seat_lease;
 use seats::usage;
 pub use seats::{adapter, proc};
 
@@ -183,7 +184,7 @@ impl Options {
             heartbeat_every: Duration::from_secs(30),
             report_every: Duration::from_secs(86400),
             disk_alert_every: cfg.disk_alert_every(),
-            usage_every: Duration::from_secs(15 * 60),
+            usage_every: Duration::from_secs(hgl_ai_proto::usage::COLLECTION_INTERVAL_SECS),
             usage_min_every: Duration::from_secs(60),
             usage_sources: usage::configured_sources(cfg),
             seat_retry: Duration::from_secs(30),

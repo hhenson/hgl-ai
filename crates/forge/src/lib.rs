@@ -231,6 +231,12 @@ pub struct Settings {
     pub idle_intake_minutes: std::num::NonZeroU32,
     pub intake_seats: BTreeMap<String, std::collections::BTreeSet<Seat>>,
     pub implementor_pool: hgl_ai_config::ImplementorPool,
+    /// Weekly all-models usage limit per profile (`[profile.<name>] rotation_limit`,
+    /// hgl-ai#2188): implementor seats on that profile leave rotation at or over it.
+    pub rotation_limits: BTreeMap<String, u8>,
+    /// Primary profile configured for each local seat, used when a live seat record
+    /// omits its profile.
+    pub seat_profiles: BTreeMap<Seat, String>,
     pub models: BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels>,
     pub pins: Vec<Pin>,
     pub pin_title: String,
@@ -304,10 +310,11 @@ fn repo_credentials(
 
 impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
-        Self::load(cfg, Some(Seat::new(&cfg.github.coord_seat)?))
+        Self::load(cfg, Some(cfg.github.routing_coordinator()?))
     }
 
-    /// Task checkout and standing-comment reads are independent of review routing.
+    /// Task checkout and standing-comment reads do not route notes. Keep their
+    /// forge configuration usable independently of the typed Ready destination.
     pub fn for_task_reads(cfg: &Config) -> Result<Settings> {
         Self::load(cfg, None)
     }
@@ -356,24 +363,7 @@ impl Settings {
             .map(|s| s.binding.runtime.to_string())
             .unwrap_or_else(|| "claude".to_string());
         let controller = cfg.controller()?;
-        let review_pools = if let Some(coord) = &coordinator {
-            if g.repos.iter().any(|repo| g.routes_notes(repo))
-                && (coord.is_reserved() || *coord == controller)
-            {
-                return Err(invalid(
-                    "github.coord_seat must be a separate seat for review routing",
-                ));
-            }
-            for (repo, pool) in &g.review_pools {
-                if pool
-                    .all_seats()
-                    .any(|seat| seat.is_reserved() || *seat == controller || seat == coord)
-                {
-                    return Err(invalid(format!(
-                        "github.review_pools.{repo}: give reviewer seats"
-                    )));
-                }
-            }
+        let review_pools = if coordinator.is_some() {
             g.review_pools.clone()
         } else {
             BTreeMap::new()
@@ -459,6 +449,24 @@ impl Settings {
             idle_intake_minutes: cfg.fleet.idle_intake_minutes,
             intake_seats: cfg.fleet.intake_seats.clone(),
             implementor_pool: g.implementor_pool.clone(),
+            rotation_limits: cfg
+                .profile
+                .iter()
+                .filter_map(|(name, profile)| {
+                    profile.rotation_limit.map(|limit| (name.clone(), limit))
+                })
+                .collect(),
+            seat_profiles: cfg
+                .seats
+                .iter()
+                .filter(|seat| seat.role == hgl_ai_proto::Role::Implementor)
+                .filter_map(|seat| {
+                    seat.binding
+                        .profile
+                        .as_ref()
+                        .map(|profile| (seat.name.clone(), profile.clone()))
+                })
+                .collect(),
             models: cfg.models.clone(),
             pins: g.pins.clone(),
             pin_title: g.pin_title.clone(),
@@ -474,6 +482,25 @@ impl Settings {
             data_dir: cfg.data_dir()?,
             api_retry: Duration::from_secs(2),
         })
+    }
+
+    /// Manual deployments may have no separate coordinator inbox.
+    pub fn review_coordinator(&self) -> Option<&Seat> {
+        (self.coord_seat != self.controller && !self.coord_seat.is_reserved())
+            .then_some(&self.coord_seat)
+    }
+
+    pub fn is_review_inbox(&self, recipient: &Seat) -> bool {
+        recipient == &self.controller || Some(recipient) == self.review_coordinator()
+    }
+
+    /// Review history spans both destinations across changes in routing and sender pools.
+    pub fn review_inboxes(&self) -> Vec<Seat> {
+        let mut seats = vec![self.controller.clone()];
+        if let Some(coord) = self.review_coordinator() {
+            seats.push(coord.clone());
+        }
+        seats
     }
 
     pub fn work_labels(&self, repo: &str) -> &WorkLabels {

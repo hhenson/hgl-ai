@@ -76,15 +76,7 @@ impl<G: Gh> Service<'_, G> {
         source: Option<&DropSource>,
     ) -> Result<Option<Receipt>> {
         let draft = batch.draft()?;
-        let seats = [
-            self.settings.controller.clone(),
-            self.settings.coord_seat.clone(),
-        ];
-        let seats = if seats[0] == seats[1] || seats[1].is_reserved() {
-            &seats[..1]
-        } else {
-            &seats[..]
-        };
+        let seats = self.settings.review_inboxes();
         let hosts = self.bus.hosts().await?;
         if source.is_some_and(|s| !batch.members.iter().all(|m| s.members.contains(m))) {
             return Ok(None);
@@ -95,7 +87,7 @@ impl<G: Gh> Service<'_, G> {
             });
         let mut found = None;
         loop {
-            let (notes, last) = self.bus.read_page(seats, from, 1000).await?;
+            let (notes, last) = self.bus.read_page(&seats, from, 1000).await?;
             for note in notes {
                 if source.is_some_and(|c| c.receipt_seq != note.seq) {
                     return Ok(found);

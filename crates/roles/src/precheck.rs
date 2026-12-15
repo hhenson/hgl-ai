@@ -43,6 +43,8 @@ pub async fn serve(
         Deps {
             closed: Arc::new(Unknown),
             title: Arc::new(|_: &str, _: u64| Err("precheck does not read GitHub".into())),
+            pulls: Arc::new(hgl_ai_tree::stale::Unknown),
+            ready: Arc::new(hgl_ai_tree::stale::Unknown),
             pr: Arc::new(Unknown),
         },
     );

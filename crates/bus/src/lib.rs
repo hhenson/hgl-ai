@@ -82,7 +82,7 @@ pub use tick::{
     BusTickSource, ScriptedClock, TickClock, TickDelivery, TickMessage, TickMode, TickSource,
     TickSubscriber, UtcClock,
 };
-pub use usage::UsagePut;
+pub use usage::{UsageProfile, UsagePut};
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
 use async_nats::jetstream::{self, AckKind, context::Publish, kv, stream};
