@@ -884,8 +884,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   requests up to 100 comments per page. It uses overlapping offset pages and
   checks that each page contains the previous page's last comment. A scan
   that follows a next link also needs a valid previous link on its final
-  page before it can rearm a resend. A marker found on any page still settles
-  the report.
+  page before it can rearm a resend. Any last link on that page must point
+  to the page itself. A marker found on any page still settles the report.
   Windows outside carry-in archive retention, trimmed carry-ins, legacy samples,
   and unreadable or missing inputs produce partial coverage in the table and
   JSON. An orphan with a retained delivery can still publish its result. An

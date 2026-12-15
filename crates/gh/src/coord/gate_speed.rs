@@ -1102,7 +1102,9 @@ mod tests {
             .once("per_page=99", &tail)
             .on(
                 "per_page=99",
-                &format!("HTTP/2 200\nLink: <{url}?per_page=99&page=1>; rel=\"prev\"\n\n{tail}"),
+                &format!(
+                    "HTTP/2 200\nLink: <{url}?per_page=99&page=1>; rel=\"prev\", <{url}?per_page=99&page=2>; rel=\"last\"\n\n{tail}"
+                ),
             )
             .on("user", r#"{"login":"maker"}"#)
             .on("POST", "{}");
@@ -1154,7 +1156,7 @@ mod tests {
 
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
-    async fn a_later_page_without_pagination_metadata_keeps_the_report_pending() {
+    async fn incomplete_github_pagination_keeps_the_report_pending() {
         use crate::exec::fake::FakeGh;
         use crate::forge::github::GithubForge;
 
@@ -1184,6 +1186,12 @@ mod tests {
                 &format!("HTTP/2 200\nLink: <{url}?per_page=100&page=2>; rel=\"next\"\n\n{first}"),
             )
             .once("per_page=99", &format!("HTTP/2 200\n\n{second}"))
+            .once(
+                "per_page=99",
+                &format!(
+                    "HTTP/2 200\nLink: <{url}?per_page=99&page=1>; rel=\"prev\", <{url}?per_page=99&page=3>; rel=\"last\"\n\n{second}"
+                ),
+            )
             .on(
                 "per_page=99",
                 &format!("HTTP/2 200\nLink: <{url}?per_page=99&page=3>; rel=\"next\"\n\n{second}"),
@@ -1194,15 +1202,17 @@ mod tests {
             );
         let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
 
-        let error = retry_report(&bus, &forge, "operator", end, end)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("check incomplete"));
-        let saved = bus.state_get(&key).await.unwrap().unwrap();
-        assert_eq!(saved.revision, revision);
-        let pending: ReportPost = serde_json::from_str(&saved.value).unwrap();
-        assert_eq!(pending.action(&[], "maker"), PostAction::Reconcile);
-        assert_eq!(gh.calls().len(), 2);
+        for calls in [2, 4] {
+            let error = retry_report(&bus, &forge, "operator", end, end)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("check incomplete"));
+            let saved = bus.state_get(&key).await.unwrap().unwrap();
+            assert_eq!(saved.revision, revision);
+            let pending: ReportPost = serde_json::from_str(&saved.value).unwrap();
+            assert_eq!(pending.action(&[], "maker"), PostAction::Reconcile);
+            assert_eq!(gh.calls().len(), calls);
+        }
 
         retry_report(&bus, &forge, "operator", end, end)
             .await
@@ -1215,8 +1225,8 @@ mod tests {
         );
         assert!(gh.sent_bodies("POST").is_empty());
         let calls = gh.calls();
-        assert_eq!(calls.len(), 5);
-        assert!(calls[4].contains("per_page=98") && calls[4].contains("&page=3"));
+        assert_eq!(calls.len(), 7);
+        assert!(calls[6].contains("per_page=98") && calls[6].contains("&page=3"));
     }
 
     #[cfg(feature = "integration-tests")]

@@ -4,13 +4,14 @@
 //! GitHub web/API URL construction live here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
 use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 
-use super::http::{Flow, Links, Pages, Paging, Reply, continuation_in_scope};
+use super::http::{self, Flow, Links, Pages, Paging, Reply, continuation_in_scope};
 use crate::exec::{self, Gh, LandingWrite, MergeRequest};
 use crate::guard::Guard;
 use crate::{Error, Result, invalid, redacted_gh_error};
@@ -1039,6 +1040,45 @@ impl<'a, G> GithubForge<'a, G> {
     }
 }
 
+fn comment_page_has_next(reply: &Reply, api_base: &str, page: NonZeroU32) -> Option<bool> {
+    let page = page.get();
+    if reply.header_values("link").next().is_none() {
+        return (page == 1).then_some(false);
+    }
+    let linked_page = |relation| -> Result<Option<u32>> {
+        let Some(target) = http::pagination_link_checked(reply, api_base, relation)? else {
+            return Ok(None);
+        };
+        let url = reqwest::Url::parse(&target)
+            .map_err(|_| invalid("invalid GitHub comment pagination URL"))?;
+        let mut values = url
+            .query_pairs()
+            .filter_map(|(key, value)| (key == "page").then_some(value));
+        let number = values
+            .next()
+            .map_or(Ok(NonZeroU32::MIN), |value| value.parse())
+            .map_err(|_| invalid("invalid GitHub comment pagination page"))?;
+        if values.next().is_some() {
+            return Err(invalid("ambiguous GitHub comment pagination page"));
+        }
+        Ok(Some(number.get()))
+    };
+    let first = linked_page("first").ok()?;
+    let previous = linked_page("prev").ok()?;
+    let next = linked_page("next").ok()?;
+    let last = linked_page("last").ok()?;
+    if first.is_some_and(|first| first != 1) || previous.is_some_and(|prev| prev != page - 1) {
+        return None;
+    }
+    if let Some(next) = next {
+        return (Some(next) == page.checked_add(1) && last.is_none_or(|last| last >= next))
+            .then_some(true);
+    }
+    // A terminal page in a paginated response has a previous page. If a last
+    // link is present, it must agree that we have reached it.
+    (page > 1 && previous.is_some() && last.is_none_or(|last| last == page)).then_some(false)
+}
+
 impl<G: Gh> GithubForge<'_, G> {
     pub(super) async fn comment_user(&self) -> Result<Value> {
         self.get("user").await
@@ -1049,11 +1089,11 @@ impl<G: Gh> GithubForge<'_, G> {
         repo: &str,
         number: u64,
         since: DateTime<Utc>,
-        page: std::num::NonZeroU32,
+        page: NonZeroU32,
         after_id: u64,
         read: super::CommentRead,
     ) -> Result<super::IssueCommentBatch> {
-        use super::{CommentPosition, CommentProgress, CommentRead, http};
+        use super::{CommentPosition, CommentProgress, CommentRead};
 
         let verify = matches!(read, CommentRead::VerifyResend);
         let limit = if verify {
@@ -1088,23 +1128,7 @@ impl<G: Gh> GithubForge<'_, G> {
                 .and_then(|line| line.split_whitespace().nth(1));
             let reply = Reply::from_included(&raw);
             let has_next = if status == Some("200") {
-                match http::next_link_checked(&reply, self.api_base()) {
-                    Ok(Some(_)) => Some(true),
-                    // Once pagination starts, the last page needs a validated previous link.
-                    Ok(None) if page.get() == 1 && reply.header_values("link").next().is_none() => {
-                        Some(false)
-                    }
-                    Ok(None)
-                        if page.get() > 1
-                            && matches!(
-                                http::pagination_link_checked(&reply, self.api_base(), "prev"),
-                                Ok(Some(_))
-                            ) =>
-                    {
-                        Some(false)
-                    }
-                    _ => None,
-                }
+                comment_page_has_next(&reply, self.api_base(), page)
             } else {
                 None
             };
