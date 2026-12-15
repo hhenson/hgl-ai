@@ -8,6 +8,20 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
 
 #[test]
+fn hub_deploy_checks_a_private_copy_and_restores_the_whole_set() {
+    let root = tempfile::tempdir().unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packaging/hub-deploy/rehearse.sh");
+    let status = Command::new("podman")
+        .current_dir(root.path())
+        .args(["unshare", "sh"])
+        .arg(script)
+        .status()
+        .expect("Linux deploy rehearsal needs rootless Podman");
+    assert!(status.success(), "hub deploy rehearsal failed: {status}");
+}
+
+#[test]
 fn worker_cannot_read_privileged_credentials() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();

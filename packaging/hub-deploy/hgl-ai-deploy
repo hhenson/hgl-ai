@@ -1,0 +1,140 @@
+#!/usr/bin/env -S -i /bin/sh
+[ "$#" = 1 ] || exit 2
+case $1 in check|install|rollback|status) ;; *) exit 2 ;; esac
+. /usr/local/libexec/hgl-ai-deploy-common.sh
+
+# Pin each directory entry without dereferencing it. Only open the private
+# link after checking its type and UID. The deploy user can change the source
+# inode during copy, but has no handle to the independently checked bytes.
+snapshot() {
+    private_dir "$stage"
+    /usr/bin/mkdir "$next/new"
+    for dest in $files; do
+        name=${dest##*/}
+        /usr/bin/ln -PT -- "$stage/$name" "$next/source"
+        [ ! -L "$next/source" ] && [ -f "$next/source" ] &&
+            [ "$(/usr/bin/stat -c %u "$next/source")" = "$deploy_uid" ] ||
+            die "wrong owner or type for $name"
+        /usr/bin/install -m 0755 "$next/source" "$next/new/$name"
+        /usr/bin/rm "$next/source"
+    done
+    manifest "$next/new" > "$next/new/digests"
+}
+
+# Compare a multiset of failed check names per account, including duplicates.
+# Never relay service-controlled detail, fixes or stderr to the deploy account.
+diagnose() {
+    id=$(version "$entry" "$1")
+    config=${entry#*:}
+    as_service "$entry" "$1" config check "$config" >/dev/null || die "$2 config check failed"
+    rc=0
+    /usr/bin/rm -f "$state/report"
+    as_service "$entry" "$1" --config "$config" doctor --json > "$state/report" || rc=$?
+    /usr/bin/jq -sce --argjson rc "$rc" '
+        select(length == 1) | .[0] |
+        select(type == "array" and length > 0 and all(.[];
+          (.name | type == "string" and length > 0 and length <= 256) and
+          (.level == "ok" or .level == "warn" or .level == "fail"))) |
+        map(select(.level == "fail").name) | sort |
+        select(if length > 0 then $rc == 1 else $rc == 0 end)
+    ' "$state/report" > "$state/$2" || die "$2 invalid doctor result"
+    printf '%s %s %s fail ' "${entry%%:*}" "$2" "$id"
+    /usr/bin/cat "$state/$2"
+}
+
+check() {
+    [ ! -e "$live/pending" ] || die 'incomplete, rollback required'
+    match_set '' "$active"
+    /usr/bin/rm -rf "$next"
+    /usr/bin/mkdir "$next"
+    snapshot
+    /usr/bin/rm -f "$base/hgl-ai"
+    /usr/bin/ln "$next/new/hgl-ai" "$base/hgl-ai"
+    trap '/usr/bin/rm -f "$base/hgl-ai" "$state/report" "$state/version"' EXIT
+    candidate=
+    refused=0
+    for entry in $services; do
+        diagnose "$binary" installed
+        [ "$id" = "$installed" ] || die 'installed stamp changed'
+        diagnose "$base/hgl-ai" candidate
+        candidate=${candidate:-$id}
+        [ "$candidate" = "$id" ] || die 'inconsistent candidate stamp'
+        /usr/bin/jq -en --slurpfile before "$state/installed" --slurpfile after "$state/candidate" '
+            def counts: group_by(.) | map({key: .[0], value: length}) | from_entries;
+            ($before[0] | counts) as $old |
+            all(($after[0] | counts | to_entries[]); .value <= ($old[.key] // 0))
+        ' >/dev/null || refused=1
+    done
+    [ "$refused" = 0 ] || die 'new doctor failure'
+    printf '%s\n' "$candidate" > "$next/commit"
+    printf 'checked %s over %s\n' "$candidate" "$installed"
+    /usr/bin/ln -s "${next##*/}" "$state/checked"
+}
+
+replace() {
+    for dest in $files; do
+        tmp=$(/usr/bin/mktemp "$dest.XXXXXXXX")
+        /usr/bin/install -m 0755 "$1/${dest##*/}" "$tmp"
+        /usr/bin/mv -fT "$tmp" "$dest"
+    done
+    match_set '' "$1"
+}
+
+# The live pointer commits the journal and both complete sets together
+# before any destination changes. Until completion only rollback can repair it.
+deploy() {
+    [ "$(/usr/bin/readlink "$state/checked")" = "${next##*/}" ] || die 'check required'
+    /usr/bin/rm "$state/checked"
+    [ ! -e "$live/pending" ] || die 'incomplete, rollback required'
+    match_set '' "$active"
+    match_set "$next/new" "$next/new"
+    /usr/bin/cp -a "$active" "$next/old"
+    match_set "$next/old" "$active"
+    candidate=$(/usr/bin/cat "$next/commit")
+    /usr/bin/cp "$live/journal" "$next/journal"
+    printf 'install %s over %s\n' "$candidate" "$installed" >> "$next/journal"
+    : > "$next/pending"
+    /usr/bin/ln -sfn "${next##*/}" "$state/switch"
+    /usr/bin/mv -Tf "$state/switch" "$state/live"
+    replace "$next/new"
+    /usr/bin/rm "$next/pending"
+}
+
+rollback() {
+    [ "$action" = install ] || die 'no install to roll back'
+    match_set "$live/old" "$live/old"
+    : > "$live/pending"
+    replace "$live/old"
+    /usr/bin/cp "$live/journal" "$live/restored"
+    printf 'rollback %s over %s\n' "$previous" "$installed" >> "$live/restored"
+    /usr/bin/rm "$live/pending"
+    /usr/bin/mv -Tf "$live/restored" "$live/journal"
+}
+
+lock_state
+case $1 in check|rollback) /usr/bin/rm -f "$state/checked" ;; esac
+read_profile
+identities
+current
+case $live in
+    "$state/a") next=$state/b ;;
+    "$state/b") next=$state/a ;;
+    *) die 'invalid slot' ;;
+esac
+case $1 in
+    check) check; exit ;;
+    status)
+        if [ -e "$live/pending" ]; then
+            /usr/bin/tail -n 5 "$live/journal"
+            die 'incomplete, rollback required'
+        fi
+        match_set '' "$active"
+        printf 'installed %s\nprevious %s\n' "$installed" "$previous"
+        /usr/bin/tail -n 5 "$live/journal"
+        exit ;;
+    install) deploy ;;
+    rollback) rollback ;;
+esac
+/usr/bin/tail -n 1 "$state/live/journal"
+as_service "$server" "$binary" --config "${server#*:}" server user apply --dry-run >/dev/null ||
+    die 'files changed, installed server grant dry run failed'

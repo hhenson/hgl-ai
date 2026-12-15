@@ -1,0 +1,138 @@
+#!/bin/sh
+# Called by credential-isolation-integration in an empty, mapped working
+# directory. Only the test copies have a relative root and an interruption.
+set -eu
+src=$(dirname "$0")
+[ "$(id -u)" = 0 ] && [ "$(stat -c %u .)" = 0 ]
+[ ! -e ./etc ] && [ ! -e ./usr ] || exit 2
+chmod 0711 .
+mkdir -p etc/hgl-ai usr/local/bin usr/local/libexec var/lib/hgl-ai-deploy/private stage
+chmod 0711 usr usr/local usr/local/bin var var/lib var/lib/hgl-ai-deploy
+chmod 0700 stage var/lib/hgl-ai-deploy/private
+trap 'chown -R 0 stage' EXIT
+sed 's|^root=/$|root=.|' "$src/common.sh" > ./common.sh
+sed 's|^\. /usr/local/libexec/hgl-ai-deploy-common.sh$|. ./common.sh|' "$src/hgl-ai-deploy" > ./deploy
+sed '/^        \/usr\/bin\/mv -fT "\$tmp"/a\
+        exit 42
+' ./deploy > ./interrupt
+chmod 0755 ./deploy ./interrupt
+sed -n '/^bootstrap() {/,/^}/p; /^sudoers() {/,/^}/p; /^service_unit() {/,/^}/p' "$src/install.sh" > ./setup
+. ./common.sh
+. ./setup
+
+refuse() {
+    if "$@" > out 2>&1; then echo "unexpected success: $*" >&2; exit 1; else result=$?; fi
+    cat out
+}
+
+# Before configuration exists, only usage errors are possible for bad verbs.
+refuse ./deploy status extra
+[ "$result" = 2 ]
+refuse ./deploy --rollback
+[ "$result" = 2 ]
+
+cat > "$profile" <<EOF
+deploy_user $(id -nu 1)
+operator $(id -nu 4)
+home /private-home
+stage /stage
+server $(id -nu 2) /server
+service $(id -nu 3) /client
+file /usr/local/bin/hgl-ai
+file /usr/local/libexec/hgl-approve-and-merge
+EOF
+read_profile
+identities
+sudoers > policy
+service_unit > unit
+grep -F "User=$deploy_user" unit
+[ "$(grep -c "^$deploy_user ALL=" policy)" = 4 ]
+chown 1 stage
+other=./usr/local/libexec/hgl-approve-and-merge
+cat > "$binary" <<'EOF'
+#!/bin/sh
+set -eu
+[ -z "${POISON-}" ]
+case $(id -u) in 2) config=/server ;; 3) config=/client ;; *) exit 5 ;; esac
+case "$*" in
+    --version) echo 'hgl-ai 1 (aaaaaaaaaaaa)' ;;
+    "config check $config") exit 0 ;;
+    "--config $config doctor --json")
+        echo '[{"level":"fail","name":"existing","detail":"private"}]'
+        exit 1 ;;
+    '--config /server server user apply --dry-run') [ "$0" = ./usr/local/bin/hgl-ai ] ;;
+    *) exit 9 ;;
+esac
+EOF
+echo original > "$other"
+chmod 0755 "$binary" "$other"
+sha256sum "$binary" "$other" > original
+(lock_state; bootstrap)
+export POISON=1
+./deploy status | grep '^installed aaaaaaaaaaaa$'
+refuse ./deploy rollback
+sed s/aaaaaaaaaaaa/bbbbbbbbbbbb/ "$binary" > good
+echo updated > stage/hgl-approve-and-merge
+chown 1 stage/hgl-approve-and-merge
+cp good stage/hgl-ai
+refuse ./deploy check
+grep 'wrong owner or type' out
+rm stage/hgl-ai
+ln -s ../good stage/hgl-ai
+chown -h 1 stage/hgl-ai
+refuse ./deploy check
+grep 'wrong owner or type' out
+rm stage/hgl-ai
+
+stage_good() {
+    cp good stage/hgl-ai
+    chown 1 stage/hgl-ai
+}
+stage_good
+unshare --setuid 1 sh -ec 'test -w stage/hgl-ai && test ! -w usr/local/bin/hgl-ai && test ! -r var/lib/hgl-ai-deploy/private'
+./deploy check
+sed s/existing/different/ good > stage/hgl-ai
+refuse ./deploy check
+grep 'installed .*existing' out
+grep 'candidate .*different' out
+grep 'new doctor failure' out
+! grep private out
+refuse ./deploy install
+sed 's/exit 0/exit 5/' good > stage/hgl-ai
+refuse ./deploy check
+grep 'config check failed' out
+sed 's/"fail"/"invalid"/' good > stage/hgl-ai
+refuse ./deploy check
+grep 'invalid doctor' out
+
+stage_good
+./deploy check
+echo damaged >> "$state/checked/new/hgl-ai"
+refuse ./deploy install
+grep 'digest mismatch' out
+sha256sum -c original
+./deploy check
+echo unchecked > stage/hgl-ai
+./deploy install
+cmp good "$binary"
+grep '^updated$' "$other"
+./deploy status > out
+grep '^installed bbbbbbbbbbbb$' out
+grep '^previous aaaaaaaaaaaa$' out
+refuse ./deploy install
+./deploy rollback
+sha256sum -c original
+refuse ./deploy rollback
+
+stage_good
+./deploy check
+refuse ./interrupt install
+[ "$result" = 42 ]
+cmp good "$binary"
+grep '^original$' "$other"
+refuse ./deploy status
+grep 'incomplete' out
+refuse ./deploy check
+./deploy rollback
+sha256sum -c original
+./deploy status | grep '^rollback aaaaaaaaaaaa over bbbbbbbbbbbb$'
