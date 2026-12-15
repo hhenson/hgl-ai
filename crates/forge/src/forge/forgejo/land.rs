@@ -97,7 +97,9 @@ fn acknowledged(pr: &PullRequest, merge: &str) -> bool {
 
 /// The answer for [`Finished::HeadMoved`]: what landed and what is left, never "again".
 fn head_moved(target: &LandingTarget, merge: &str, live: &PullRequest) -> Result<Finished> {
-    if live.base != "main" || (live.merged && !acknowledged(live, merge)) {
+    // Both mains already hold the original merge. An unmerged replacement
+    // may target another branch, but a reported merge must be ours on main.
+    if live.merged && (live.base != "main" || !acknowledged(live, merge)) {
         return Err(invalid("unconfirmed head change at acknowledgement"));
     }
     let left = if live.merged {

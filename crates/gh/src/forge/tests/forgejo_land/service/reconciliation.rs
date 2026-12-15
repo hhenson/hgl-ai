@@ -246,10 +246,8 @@ async fn closed_replacement_releases_a_waiting_peer_after_both_pushes() {
 }
 
 async fn recover_closed_replacement(mirrored: bool) {
-    let (mut r, main) = Box::pin(stopped_after_primary()).await;
+    let (r, main) = Box::pin(stopped_after_primary()).await;
     let repos = &r.fx.repos;
-    let original = r.head.clone();
-    let owner = intent(&r).await.service_ask.unwrap();
     if mirrored {
         git(
             &repos.mirror,
@@ -258,6 +256,85 @@ async fn recover_closed_replacement(mirrored: bool) {
     }
     let replacement = repos.push_to_pull(7);
     r.fx.fake.set(|repo| repo.issue(7).closed = true);
+    assert_replacement_releases_peer(r, main, replacement, true).await;
+}
+
+fn retarget(r: &Rig) {
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().base_ref = Some("release".into());
+}
+
+#[tokio::test]
+async fn retargeted_replacement_after_dispatch_does_not_block_the_checkpoint() {
+    use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(BEFORE_HOLDS.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed dispatch"),
+        _ = barrier.wait() => {}
+    }
+    let replacement = r.fx.repos.push_to_pull(7);
+    retarget(&r);
+    tokio::join!(barrier.wait(), pass);
+    let main = r.fx.repos.main();
+    assert_eq!(r.fx.repos.mirror_main(), main);
+    assert_eq!(r.fx.repos.parents(&r.fx.repos.forge, &main)[1], r.head);
+    assert_eq!(r.records().await[0]["state"], "head_moved");
+    assert_replacement_releases_peer(r, main, replacement, false).await;
+}
+
+#[tokio::test]
+async fn retargeted_replacement_releases_a_waiting_peer_after_lost_checkpoints() {
+    let (r, _, main, replacement) = Box::pin(changed_open_pull_without_checkpoints()).await;
+    retarget(&r);
+    assert_replacement_releases_peer(r, main, replacement, false).await;
+}
+
+#[tokio::test]
+async fn retargeted_replacement_cannot_authorize_repair_or_override_a_conflicting_ack() {
+    let (r, main) = Box::pin(stopped_after_primary()).await;
+    let repos = &r.fx.repos;
+    let replacement = repos.push_to_pull(7);
+    retarget(&r);
+    r.withdraw().await;
+    r.round().await;
+    assert_eq!(repos.mirror_main(), repos.base);
+    assert_eq!(repos.staged(7).as_ref(), Some(&main));
+    assert!(intent(&r).await.head_moved.is_none());
+    assert_eq!(r.records().await[0]["state"], "partial");
+
+    git(
+        &repos.mirror,
+        &["update-ref", "refs/heads/main", &main, &repos.base],
+    );
+    r.fx.fake.set(|repo| {
+        let pull = repo.pulls.get_mut(&7).unwrap();
+        pull.base_ref = None;
+        pull.merged = Some(replacement);
+    });
+    r.round().await;
+    assert_eq!(repos.staged(7).as_ref(), Some(&main));
+    assert!(intent(&r).await.head_moved.is_none());
+    assert_eq!(r.records().await[0]["state"], "partial");
+    assert!(
+        !r.notices()
+            .await
+            .iter()
+            .any(|n| n.contains("before acknowledgement"))
+    );
+}
+
+async fn assert_replacement_releases_peer(
+    mut r: Rig,
+    main: String,
+    replacement: String,
+    closed: bool,
+) {
+    let repos = &r.fx.repos;
+    let original = r.head.clone();
+    let owner = intent(&r).await.service_ask.unwrap();
     r.withdraw().await;
 
     // A separate, fully reviewed ask is already queued when we restart.
@@ -283,7 +360,11 @@ async fn recover_closed_replacement(mirrored: bool) {
     assert_landed_once(&r.fx, 8, &main);
     assert_eq!(repos.landings(), 2);
     assert_eq!(repos.head(7), replacement);
-    assert!(r.fx.fake.set(|repo| repo.issue(7).closed));
+    assert_eq!(r.fx.fake.set(|repo| repo.issue(7).closed), closed);
+    assert_eq!(
+        r.fx.fake.state().pulls[&7].base_ref.as_deref(),
+        (!closed).then_some("release")
+    );
     assert_eq!(r.fx.fake.merged(7), None);
     assert!(
         !r.fx
@@ -298,7 +379,12 @@ async fn recover_closed_replacement(mirrored: bool) {
         .filter(|n| n.contains("before acknowledgement"))
         .collect();
     assert_eq!(changes.len(), 1, "{notices:?}");
-    assert!(changes[0].contains("closed unmerged"), "{notices:?}");
+    let state = if closed {
+        "closed unmerged"
+    } else {
+        "left open"
+    };
+    assert!(changes[0].contains(state), "{notices:?}");
     for sha in [&main, &original, &replacement] {
         assert!(changes[0].contains(crate::short(sha)));
     }
