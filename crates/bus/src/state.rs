@@ -204,6 +204,8 @@ impl Bus {
         check_state_key(key)?;
         check_value_size(key, value.len())?;
         let store = self.store(&self.state, KV_STATE).await?;
+        #[cfg(feature = "integration-tests")]
+        self.before_write(key).await;
         let conflict = |e: kv::UpdateError| match e.kind() {
             kv::UpdateErrorKind::WrongLastRevision => BusError::Conflict {
                 key: key.to_string(),

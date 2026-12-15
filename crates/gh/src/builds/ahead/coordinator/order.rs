@@ -164,6 +164,7 @@ impl Replacement<'_> {
         };
         for name in &self.names {
             let want = Want {
+                forge: None,
                 repo: self.repo,
                 pr: c.pr,
                 name,
