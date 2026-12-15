@@ -369,7 +369,7 @@ cargo test --locked -p hgl-ai-bridge --features integration-tests,test-util --li
 cargo test --locked -p hgl-ai-console --features integration-tests --test tls &&
 cargo test --locked -p hgl-ai-build --features integration-tests --lib -- \
   driver::admission::tests::stalled_usage_ledger_does_not_block_supervising_a_running_step \
-  orphan::tests::a_concurrent_run_update_wins \
+  orphan::tests::a_concurrent_run_update_wins orphan::tests::tree_cleanup_ \
   exec::ssh::tests::a_direct_connection exec::ssh::tests::a_stalled_artifact \
   exec::local::tests::a_cleanup_prunes exec::local::tests::confined_steps_drop &&
 cargo test --locked -p hgl-ai-build --features integration-tests --test remove &&
@@ -555,7 +555,7 @@ name = "fetch-integration"
 # `cargo build -p hgl-ai --locked && HGL_AI_TEST_HGL_AI_BIN=<target>/debug/hgl-ai cargo test
 # -p hgl-ai-build --locked --features integration-tests --lib exec::toolchain::live::mac --
 # --include-ignored`.
-run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source:: exec::local::tests::podman"
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source:: exec::local::tests::podman exec::local::ccache::tests::"
 platforms = ["linux", "macos"]
 paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"
@@ -914,7 +914,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "gh-routing-integration"
-run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::routing_tiers coord::idle::tests::alerts_"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::routing_tiers coord::idle::tests::integration::"
 platforms = ["linux", "macos"]
 paths = ["crates/forge/**", "crates/release/**", "crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/test-hub/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 parallel_safe = true
