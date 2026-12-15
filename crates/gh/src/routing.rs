@@ -23,7 +23,7 @@ pub mod worker;
 use crate::bot::{self, Comment, NoteState};
 use crate::exec::Gh;
 use crate::forge::{self, CommentOutcome, Forge, ForgeWrite};
-use crate::gate::policy::{self, Model};
+use crate::gate::policy::{self, Model, stop_round};
 use crate::lock::LandLock;
 use crate::state::{forwarded_from, review_sequence};
 use crate::table::PrInfo;
@@ -197,6 +197,13 @@ struct PullHistory {
     sent_back: bool,
 }
 
+enum FinalStage {
+    MissingSol,
+    Needed(BTreeSet<Seat>),
+    Pending,
+    Complete,
+}
+
 impl PullHistory {
     /// A request is answered only by its reviewer's receipt at its head sent after it:
     /// a renewed request at a head the seat reviewed before is still out.
@@ -206,17 +213,19 @@ impl PullHistory {
             .is_some_and(|(receipt, _)| *receipt > request)
     }
 
-    async fn final_covered(
+    async fn final_stage(
         &self,
         forge: &impl Forge,
         repo: &str,
         head: &str,
         hosts: &[HostRecord],
-    ) -> Result<bool> {
+        authors: &BTreeSet<String>,
+    ) -> Result<FinalStage> {
         // A full pair or pending final needs no historical ancestry reads.
         let mut landed = BTreeSet::new();
-        if self.covered_with(head, hosts, &landed) {
-            return Ok(true);
+        let stage = self.stage_with(head, hosts, authors, &landed);
+        if matches!(stage, FinalStage::Complete | FinalStage::Pending) {
+            return Ok(stage);
         }
         let bases: BTreeSet<_> = self
             .stages
@@ -225,7 +234,7 @@ impl PullHistory {
             .filter_map(|(seq, _)| self.delta_bases.get(seq))
             .collect();
         if bases.is_empty() {
-            return Ok(false);
+            return Ok(stage);
         }
         let main = forge.main_head(repo).await?;
         let mut failure = None;
@@ -239,13 +248,20 @@ impl PullHistory {
                 Err(e) => failure = Some(e),
             }
         }
-        if self.covered_with(head, hosts, &landed) {
-            return Ok(true);
+        let stage = self.stage_with(head, hosts, authors, &landed);
+        if matches!(stage, FinalStage::Complete | FinalStage::Pending) {
+            return Ok(stage);
         }
-        failure.map_or(Ok(false), Err)
+        failure.map_or(Ok(stage), Err)
     }
 
-    fn covered_with(&self, head: &str, hosts: &[HostRecord], landed: &BTreeSet<&str>) -> bool {
+    fn stage_with(
+        &self,
+        head: &str,
+        hosts: &[HostRecord],
+        authors: &BTreeSet<String>,
+        landed: &BTreeSet<&str>,
+    ) -> FinalStage {
         let mut rounds = policy::Reviews::new(policy::Rule::Final);
         for (index, (&seq, (model, seat, verdict))) in self.stages.iter().enumerate() {
             rounds.record(
@@ -253,19 +269,38 @@ impl PullHistory {
                 seq,
                 index,
                 *verdict,
-                self.delta_bases
-                    .get(&seq)
-                    .is_none_or(|b| landed.contains(b.as_str())),
+                !authors.contains(seat.as_str())
+                    && self
+                        .delta_bases
+                        .get(&seq)
+                        .is_none_or(|b| landed.contains(b.as_str())),
                 (Some(*model), seat.as_str()),
             );
         }
-        rounds.at(head).verdict() == Some(Verdict::Clean)
-            || self.reviews.iter().any(|(review @ (sha, seat), &request)| {
-                sha == head
-                    && !self.answered(review, request)
-                    && Model::Astra.serves(hosts, seat)
-                    && rounds.follows_sol(head, request, seat.as_str())
-            })
+        let review = rounds.at(head);
+        if !review.has_sol() {
+            return FinalStage::MissingSol;
+        }
+        if review.verdict() == Some(Verdict::Clean) {
+            return FinalStage::Complete;
+        }
+        if self.reviews.iter().any(|(review @ (sha, seat), &request)| {
+            sha == head
+                && !authors.contains(seat.as_str())
+                && !self.answered(review, request)
+                && Model::Astra.serves(hosts, seat)
+                && rounds.follows_sol(head, request, seat.as_str())
+        }) {
+            return FinalStage::Pending;
+        }
+        FinalStage::Needed(
+            hosts
+                .iter()
+                .flat_map(|host| &host.seats)
+                .filter(|r| rounds.follows_sol(head, u64::MAX, r.seat.as_str()))
+                .map(|r| r.seat.clone())
+                .collect(),
+        )
     }
 
     fn handoff(&self, pr: u64, head: &str, reason: ReadyReason) -> ReadyHandoff {
@@ -847,13 +882,25 @@ impl Facts<'_> {
         }
         let pr = pull.number();
         let mut authors = pull.authors(&self.trees);
+        let mut author_seats: BTreeSet<_> = self
+            .trees
+            .iter()
+            .filter(|tree| pull.matches_tree(tree))
+            .map(|tree| tree.seat.to_string())
+            .collect();
         let mut tasks = BTreeSet::from([pull.issue]);
         if let Some(bus) = self.bus
             && policy::gpt(&authors)
         {
             let bound =
-                crate::authors::authors_or_branch_tasks(bus, &key.repo, pr, &pull.pr.branch)
-                    .await?;
+                match crate::authors::authors_or_branch_tasks(bus, &key.repo, pr, &pull.pr.branch)
+                    .await
+                {
+                    Ok(bound) => bound,
+                    Err(e) if stop_round(&e) => return Err(e),
+                    Err(_) => return Ok(self.forward()),
+                };
+            author_seats.extend(bound.seats);
             authors = bound.families;
             tasks = bound.tasks;
         }
@@ -866,7 +913,8 @@ impl Facts<'_> {
         let past = self.history.pulls.get(&key).unwrap_or(&empty);
 
         let pick_for_tier = async |requirement: Option<class::Requirement>,
-                                   stage: Option<Model>|
+                                   stage: Option<Model>,
+                                   final_seats: Option<BTreeSet<Seat>>|
                -> Result<Action> {
             let seats = if pool.has_tiers() {
                 match crate::tier::for_routing(gh, self.settings, pull.pr, pull.issue).await {
@@ -879,6 +927,7 @@ impl Facts<'_> {
                     Err(Error::RateLimited(_)) => {
                         return Err(Error::RateLimited("reading the review pool tier".into()));
                     }
+                    Err(e) if stop_round(&e) => return Err(e),
                     _ => return Ok(self.forward()),
                 }
             } else {
@@ -889,7 +938,13 @@ impl Facts<'_> {
             };
             let seats: Vec<_> = seats
                 .iter()
-                .filter(|seat| model.serves(&self.hosts, seat))
+                .filter(|seat| {
+                    !author_seats.contains(seat.as_str())
+                        && final_seats
+                            .as_ref()
+                            .is_none_or(|allowed| allowed.contains(*seat))
+                        && model.serves(&self.hosts, seat)
+                })
                 .cloned()
                 .collect();
             // Same-family eligibility is confined to the requested stage. The
@@ -1032,7 +1087,7 @@ impl Facts<'_> {
                 }) {
                     return Ok(Action::AlreadyRouted);
                 }
-                let action = pick_for_tier(requirement, gpt.then_some(Model::Sol)).await?;
+                let action = pick_for_tier(requirement, gpt.then_some(Model::Sol), None).await?;
                 attach_blocking_threads(action, blocking_threads)
             }
             Kind::Receipt => {
@@ -1068,20 +1123,18 @@ impl Facts<'_> {
                         {
                             return Ok(self.forward());
                         }
-                        if model == Model::Astra {
-                            return Ok(Action::Candidate { pr });
-                        }
                         let forge = forge::for_repo(gh, self.settings, &key.repo)?;
-                        if policy::simple(&forge, self.settings, &key.repo, pr, &tasks, None, head)
-                            .await?
+                        let stage = match Box::pin(past.final_stage(
+                            &forge,
+                            &key.repo,
+                            head,
+                            &self.hosts,
+                            &author_seats,
+                        ))
+                        .await
                         {
-                            return Ok(Action::Candidate { pr });
-                        }
-                        match Box::pin(past.final_covered(&forge, &key.repo, head, &self.hosts))
-                            .await
-                        {
-                            Ok(true) => return Ok(Action::AlreadyRouted),
-                            Ok(false) => {}
+                            Ok(FinalStage::MissingSol) => return Ok(self.forward()),
+                            Ok(stage) => stage,
                             Err(e) if stop_round(&e) => return Err(e),
                             Err(_) => {
                                 tracing::warn!(
@@ -1092,23 +1145,50 @@ impl Facts<'_> {
                                 );
                                 return Ok(Action::RetryDelta);
                             }
+                        };
+                        if model == Model::Astra {
+                            return Ok(if matches!(stage, FinalStage::Complete) {
+                                Action::Candidate { pr }
+                            } else {
+                                self.forward()
+                            });
                         }
+                        match policy::simple(
+                            &forge,
+                            self.settings,
+                            &key.repo,
+                            pr,
+                            &tasks,
+                            None,
+                            head,
+                        )
+                        .await
+                        {
+                            Ok(true) => return Ok(Action::Candidate { pr }),
+                            Ok(false) => {}
+                            Err(e) if stop_round(&e) => return Err(e),
+                            Err(_) => return Ok(self.forward()),
+                        }
+                        let FinalStage::Needed(allowed) = stage else {
+                            return Ok(Action::AlreadyRouted);
+                        };
                         let requirement = if self.capabilities.is_empty() {
                             None
                         } else {
-                            forge
-                                .tier_issue(&forge::IssueRef::new(
-                                    self.settings.full(&key.repo),
-                                    pull.issue,
-                                ))
-                                .await?
-                                .filter(|issue| !issue.is_pull_request)
-                                .and_then(|issue| class::Requirement::parse(&issue.labels))
+                            let task =
+                                forge::IssueRef::new(self.settings.full(&key.repo), pull.issue);
+                            match forge.tier_issue(&task).await {
+                                Ok(Some(issue)) if policy::bound_task(&task, &issue) => {
+                                    class::Requirement::parse(&issue.labels)
+                                }
+                                Err(e) if stop_round(&e) => return Err(e),
+                                _ => return Ok(self.forward()),
+                            }
                         };
                         if Self::escalation(pull, past).is_some() {
                             return Ok(self.forward());
                         }
-                        match pick_for_tier(requirement, Some(Model::Astra)).await? {
+                        match pick_for_tier(requirement, Some(Model::Astra), Some(allowed)).await? {
                             review @ Action::Review { .. } => review,
                             _ => self.forward(),
                         }
@@ -1989,13 +2069,6 @@ async fn record_controller_readys(bus: &Bus, settings: &Settings, through: u64) 
         }
     }
     Ok(())
-}
-
-fn stop_round(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::RateLimited(_) | Error::Held { .. } | Error::LeaseLost(_) | Error::Auth(_)
-    )
 }
 
 /// Coordinator forwards retain the author's identity. Their message ID marks
@@ -5198,6 +5271,112 @@ mod tests {
             );
             source.kind = Kind::Receipt;
             assert_eq!(screen_review(&bus, &source, &action).await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_final_needs_a_landed_sol_round_and_a_distinct_seat() {
+        use crate::forge::http::{Method, Reply};
+        use crate::testutil::forgejo::Hook;
+        let head = "b".repeat(40);
+        let off_main = "a".repeat(40);
+        let fx = Fixture::new(&["alpha"]);
+        fx.api.set(|r| {
+            r.main = "c".repeat(40);
+            r.pull(7, &head);
+            r.change_file(7, "code", "", &"added\n".repeat(41));
+            r.commit(&off_main, &r.main.clone());
+            r.issue(980);
+        });
+        let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &head, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        f.trees[0].families = vec![Family::Gpt];
+        for seat in &mut f.hosts[0].seats {
+            seat.family = Family::Gpt;
+            seat.model = "gpt-6.3-astra".into();
+        }
+        let mut sol = ready(7, &head);
+        sol.kind = Kind::Receipt;
+        sol.sender = Seat::new("r1").unwrap();
+        sol.recipient = f.settings.coord_seat.clone();
+        sol.receipt_identity = Some((Role::Reviewer, "gpt".into(), "gpt-6.2-sol".into()));
+        sol.body = serde_json::json!({
+            "repo":"alpha","pr":7,"head":head,"main":"c".repeat(40),"family":"gpt",
+            "model":"gpt-6.2-sol","verdict":"clean","reviewer":"r1",
+            "evidence":"ok","limitations":"none"
+        })
+        .to_string();
+        let key = sol.task().unwrap();
+        let past = f.history.pulls.entry(key.clone()).or_default();
+        past.reviews.insert((head.clone(), sol.sender.clone()), 1);
+        past.receipts
+            .insert((head.clone(), sol.sender.clone()), (2, Verdict::Clean));
+        past.stages
+            .insert(2, (Model::Sol, sol.sender.clone(), Verdict::Clean));
+        past.delta_bases.insert(2, off_main);
+        assert!(matches!(
+            fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
+            Action::Forward { .. }
+        ));
+        let past = f.history.pulls.get_mut(&key).unwrap();
+        past.delta_bases.clear();
+        past.stages
+            .insert(3, (Model::Sol, Seat::new("r3").unwrap(), Verdict::Findings));
+        assert!(matches!(
+            fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
+            Action::Forward { .. }
+        ));
+        f.history.pulls.get_mut(&key).unwrap().stages.remove(&3);
+        let action = fx.run(f.plan(&fx.gh, &sol)).await.unwrap();
+        assert!(
+            matches!(&action, Action::Review {to,..} if to.as_str()=="r2"),
+            "{action:?}"
+        );
+        let other = f.hosts[0].seats.pop().unwrap();
+        assert!(matches!(
+            fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
+            Action::Forward { .. }
+        ));
+        f.hosts[0].seats.push(other);
+        f.capabilities.push(Capability {
+            v: hgl_ai_proto::CAP_VERSION,
+            seat: sol.sender.clone(),
+            role: Role::Reviewer,
+            complexity: None,
+            risk: None,
+            family: None,
+        });
+        // With both seats available, a local main or capability read failure
+        // hands this PR to the controller, leaving the next input routable.
+        for (path, offset) in [("branches/main", 1), ("issues/980", 2)] {
+            let reads = fx
+                .api
+                .calls()
+                .iter()
+                .filter(|c| c.path.ends_with(path))
+                .count();
+            fx.api.on(
+                Method::Get,
+                path,
+                reads + offset,
+                Hook::Fail(Reply::new(200, "{}")),
+            );
+            assert!(
+                matches!(
+                    fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
+                    Action::Forward { .. }
+                ),
+                "{path}"
+            );
+            assert!(matches!(
+                fx.run(f.plan(&fx.gh, &sol)).await.unwrap(),
+                Action::Review { .. }
+            ));
         }
     }
 
