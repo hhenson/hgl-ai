@@ -224,10 +224,14 @@ fn transient(e: &Error) -> bool {
 /// when checking another PR's retirement. Keep the claim for `resume` while
 /// the cursor and the sweep continue.
 fn retry_claim(e: &Error) -> bool {
-    match e {
-        Error::Response { msg, .. } => matches!(crate::exec::http_status(msg), Some(500..=599)),
-        _ => transient(e),
-    }
+    let status_line = match e {
+        Error::Response { msg, .. } => msg.as_str(),
+        // exec::failure can append the response body to the command's
+        // diagnostic. Only the diagnostic supplies the HTTP status.
+        Error::Command { msg, .. } => msg.split_once(" / ").map_or(msg.as_str(), |(line, _)| line),
+        _ => return transient(e),
+    };
+    matches!(crate::exec::http_status(status_line), Some(500..=599))
 }
 
 /// Serve it beside the coordinator's rounds, until the process ends. `sender` is the seat
@@ -917,10 +921,22 @@ mod tests {
         };
         assert!(retry_claim(&response("HTTP 502")));
         assert!(retry_claim(&response("HTTP 503")));
-        assert!(retry_claim(&Error::RateLimited("pull request".into())));
+        assert!(retry_claim(&Error::RateLimited("HTTP 429".into())));
         assert!(!retry_claim(&response("HTTP 404 not found")));
         assert!(!retry_claim(&response("HTTP 422")));
         assert!(!retry_claim(&response("invalid pull request")));
+        let command = |msg: &str| Error::Command {
+            args: "api pulls/7".into(),
+            msg: msg.into(),
+        };
+        assert!(retry_claim(&command("gh: Bad Gateway (HTTP 502)")));
+        assert!(retry_claim(&command(
+            "gh: Bad Gateway (HTTP 502) / upstream error"
+        )));
+        assert!(!retry_claim(&command("gh: Not Found (HTTP 404)")));
+        assert!(!retry_claim(&command(
+            "gh: Not Found (HTTP 404) / upstream (HTTP 502)"
+        )));
     }
 
     #[test]
