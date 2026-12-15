@@ -99,9 +99,7 @@ fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
         .build()
         .unwrap();
     let locks = rt.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
-            .await
-            .unwrap();
+        let bus = hub.bus().await;
         bus.provision_with(hgl_ai_bus::ProvisionOptions {
             locks_max_age: Duration::from_secs(12),
         })
@@ -194,7 +192,12 @@ fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
     });
     let hosts = status(&cfg);
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].bridge.as_ref().unwrap().pid, new_pid);
+    let bridge = hosts[0].bridge.as_ref().unwrap();
+    assert_eq!(bridge.pid, new_pid);
+    assert_eq!(
+        bridge.running_commit.as_deref(),
+        option_env!("HGL_AI_BUILD_COMMIT")
+    );
     assert_eq!(hosts[0].seats.len(), 2);
     stop_bridge(new, &logs);
     assert_eq!(call_count(&a), 1, "{}", logs());

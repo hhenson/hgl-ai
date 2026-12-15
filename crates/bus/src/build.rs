@@ -370,6 +370,37 @@ impl Bus {
         Ok(distinct_run_keys(keys))
     }
 
+    /// Watch the current record and subsequent heartbeats of a non-sleeping test
+    /// builder. The live CLI fixtures use one account for the KV push consumer.
+    #[cfg(feature = "integration-tests")]
+    pub async fn wait_builder(
+        &self,
+        label: &str,
+        matches: impl Fn(&BuilderRecord) -> bool,
+    ) -> Result<()> {
+        let key = builder_key(label);
+        check_kv_key(&key)?;
+        let store = self.store(&self.hosts, KV_HOSTS).await?;
+        let mut updates = store
+            .watch_with_history(&key)
+            .await
+            .map_err(|e| nats("watching builder", e))?;
+        while let Some(update) = updates
+            .try_next()
+            .await
+            .map_err(|e| nats("reading builder", e))?
+        {
+            if update.operation == kv::Operation::Put {
+                let record: BuilderRecord = serde_json::from_slice(&update.value)
+                    .map_err(|_| BusError::Undecodable { key: key.clone() })?;
+                if record.label == label && matches(&record) {
+                    return Ok(());
+                }
+            }
+        }
+        Err(nats("watching builder", "watch ended"))
+    }
+
     /// Write `HGL_HOSTS/builder.<label>`; it expires like a host record.
     pub async fn builder_put(&self, rec: &BuilderRecord) -> Result<()> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
@@ -427,7 +458,7 @@ impl Bus {
             .builder_inbox_jobs(inbox, false)
             .await?
             .into_iter()
-            .map(|(_, job, stamp)| (job, stamp))
+            .map(|(_, job, stamp, _)| (job, stamp))
             .collect())
     }
 
@@ -438,7 +469,7 @@ impl Bus {
         const FETCH_CONCURRENCY: usize = 16;
         let mut pending = BTreeMap::new();
         for b in builders {
-            for (seq, job, stamp) in self.builder_inbox_jobs(&b.inbox, true).await? {
+            for (seq, job, stamp, _) in self.builder_inbox_jobs(&b.inbox, true).await? {
                 if self.build_revision(&run_key(&job.id)).await? == 0
                     && self
                         .build_movement(&job.id)
@@ -490,15 +521,18 @@ impl Bus {
             .builder_inbox_jobs(inbox, true)
             .await?
             .into_iter()
-            .filter_map(|(_, job, _)| job.worktree.then_some(job.id))
+            .filter_map(|(_, job, _, _)| job.worktree.then_some(job.id))
             .collect())
     }
 
-    async fn builder_inbox_jobs(
+    /// Read build deliveries with sequence, submission time and verified sender. Including
+    /// delivered jobs starts at the acknowledgement floor, so check the run
+    /// and delivery owner before acting on a job.
+    pub async fn builder_inbox_jobs(
         &self,
         inbox: &Seat,
         include_delivered: bool,
-    ) -> Result<Vec<(u64, BuildJob, String)>> {
+    ) -> Result<Vec<(u64, BuildJob, String, Seat)>> {
         let (stream, info) = self.inbox_consumer(inbox).await?;
         let mut seq = match info {
             Some(i) if include_delivered && i.num_ack_pending > 0 => {
@@ -542,7 +576,7 @@ impl Bus {
                 && let Ok(job) = serde_json::from_str::<BuildJob>(&note.body)
                 && job.check(&note).is_ok()
             {
-                jobs.push((msg.sequence, job, note.created_at));
+                jobs.push((msg.sequence, job, note.created_at, note.sender));
             }
         }
         Ok(jobs)
@@ -1292,10 +1326,9 @@ mod tests {
     use crate::StreamNote;
     use hgl_ai_proto::Kind;
     use hgl_ai_proto::build::{
-        BUILD_COMPLETION_VERSION, BUILD_RECOVERY_VERSION, BUILD_VERSION, BuildJob, BuildStatus,
-        CompletionProvenance, Platform, Tests, builder_inbox,
+        BUILD_COMPLETION_VERSION, BUILD_RECOVERY_VERSION, BuildJob, BuildStatus,
+        CompletionProvenance, builder_inbox,
     };
-    use std::collections::BTreeMap;
 
     #[test]
     fn updated_run_seen_across_batches_is_sampled_once() {
@@ -1308,71 +1341,11 @@ mod tests {
     }
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
-        BuildJob {
-            worktree_trigger: None,
-            at_ready: false,
-            v: BUILD_VERSION,
-            id: id.into(),
-            repo: "hgl-ai".into(),
-            head: "a".repeat(40),
-            base: Some("main".into()),
-            train_base: Vec::new(),
-            issue: 1383,
-            steps: None,
-            recipe_rev: Some(1),
-            keep_going: false,
-            cold: false,
-            worktree: false,
-            source: None,
-            verdict: None,
-            full: false,
-            reply_to: reply_seat(id).unwrap(),
-            notify: notify.map(|s| Seat::new(s).unwrap()),
-            requester: "w18".into(),
-        }
+        crate::build_fixture::job(id, "hgl-ai", "w18", notify)
     }
 
     fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
-        Summary {
-            reused: None,
-            builder_job: true,
-            slot: None,
-            worktree: job.worktree,
-            reoffered_from: None,
-            queued_ms: None,
-            queue_position: None,
-            source_head: None,
-            checkout_sha: None,
-            tree: None,
-            v: BUILD_VERSION,
-            id: job.id.clone(),
-            repo: job.repo.clone(),
-            head: Some(job.head.clone()),
-            base: job.base.clone(),
-            base_sha: None,
-            dirty: false,
-            host: host.into(),
-            platform: Platform::Linux,
-            executor: "local".into(),
-            proxy: None,
-            requester: Some(job.requester.clone()),
-            issue: None,
-            status,
-            reason: None,
-            not_run_cause: None,
-            recipe_rev: job.recipe_rev,
-            started_at: "20261207T120000Z".into(),
-            ended_at: Some("20261207T120100Z".into()),
-            wall_ms: 500,
-            log_dir: "logs".into(),
-            steps: vec![],
-            total_steps: None,
-            errors: vec![],
-            errors_total: 0,
-            tests: Tests::default(),
-            warnings_total: 0,
-            warnings: BTreeMap::new(),
-        }
+        crate::build_fixture::summary(job, host, status, 500)
     }
 
     #[test]

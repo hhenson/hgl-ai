@@ -1829,7 +1829,48 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             .as_deref()
             .unwrap_or("default")
     };
+    // Reuse the workspace step's Git comparison for both fixture filters.
+    let workspace = step_of(&recipe, "test");
+    for name in ["git-fixtures-integration", "process-fixtures-integration"] {
+        let fixture = step_of(&recipe, name);
+        assert_eq!(fixture.paths, workspace.paths, "{name}");
+        assert_eq!(
+            fixture.env.get("HGL_AI_TEST_SELECT").map(String::as_str),
+            Some("changed-paths")
+        );
+    }
     for platform in [Platform::Linux, Platform::Macos] {
+        // Every build_cli case can observe the enclosing checkout via CARGO_TARGET_TMPDIR.
+        for (name, targets) in [
+            ("build_cli", "--test build_cli"),
+            (
+                "hgl-ai-cli-integration",
+                "--test bridge_cli --test build_cli --test bus_cli",
+            ),
+        ] {
+            let run = step_of(&recipe, name).run_for(platform).unwrap();
+            assert_eq!(
+                run.split_once("cargo test ").unwrap().1.trim(),
+                format!("-p hgl-ai --locked --features integration-tests {targets}"),
+                "keep {name} unfiltered on {platform:?}"
+            );
+        }
+        let live = step_of(&recipe, "gh-live-integration");
+        let gate = step_of(&recipe, "gh-gate-integration");
+        assert_eq!(live.paths, gate.paths);
+        for filter in gate
+            .run_for(platform)
+            .unwrap()
+            .split_whitespace()
+            .filter(|f| f.starts_with("live_tests::"))
+        {
+            assert!(
+                live.run_for(platform)
+                    .unwrap()
+                    .contains(&format!("--skip {filter} ")),
+                "repeated live case {filter}"
+            );
+        }
         assert_ne!(group("test-schedule"), group("test"));
         assert_eq!(group("test-schedule"), group("git-fixtures-integration"));
         assert_eq!(group("release-profile-override-integration"), "checks");

@@ -687,9 +687,11 @@ impl Lane {
         }
         BuilderRecord {
             running_version: env!("CARGO_PKG_VERSION").into(),
+            running_commit: hgl_ai_bus::upgrade::BUILD_COMMIT.map(String::from),
             started_at: hgl_ai_bus::upgrade::started_at().into(),
             pid: Some(std::process::id()),
             projected_bases: true,
+            measurement_jobs: true,
             recipe_schema: Some(crate::preflight::RECIPE_SCHEMA),
             power: Default::default(),
             label: self.label.clone(),

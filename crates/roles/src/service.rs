@@ -29,6 +29,8 @@ pub struct Deps {
 }
 
 pub struct Service {
+    #[cfg(test)]
+    pub(crate) launcher: Option<crate::tests::Launcher>,
     pub(crate) trees: Arc<Trees>,
     pub(crate) deps: Deps,
     pub(crate) disk_alert: DiskWatcher,
@@ -50,6 +52,8 @@ impl Service {
         land_check: Option<Arc<dyn crate::LandCheck>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(test)]
+            launcher: None,
             trees: Arc::new(trees),
             deps,
             review_importer,
@@ -184,6 +188,8 @@ impl<B: BusApi> RoleService<B> for Service {
     fn turn<'a>(&'a self, host: &'a Bridge<B>, job: Job) -> BoxFuture<'a, TurnOut> {
         async move {
             turn::Execution {
+                #[cfg(test)]
+                launcher: self.launcher.as_ref(),
                 host,
                 cfg: host.config(),
                 opts: host.options(),

@@ -189,6 +189,9 @@ pub struct BridgeInstance {
     /// Running process, absent on older heartbeats.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub running_version: String,
+    /// Full commit of a stamped build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_commit: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub started_at: String,
     pub id: String,

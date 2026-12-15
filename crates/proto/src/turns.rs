@@ -372,8 +372,18 @@ impl TurnAction {
 }
 
 /// A full commit id, as a note and an action carry it.
-pub fn is_head(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+pub const fn is_head(s: &str) -> bool {
+    if s.len() != 40 {
+        return false;
+    }
+    let mut bytes = s.as_bytes();
+    while let [digit, rest @ ..] = bytes {
+        if !digit.is_ascii_hexdigit() {
+            return false;
+        }
+        bytes = rest;
+    }
+    true
 }
 
 fn stamp_or(at: &mut String, now: &str) {
@@ -1238,65 +1248,8 @@ mod tests {
         r.thinking = Some(TurnThinking {
             kind: "summary".into(),
             runtime: Runtime::Claude,
-            text: "|`inspect`|`/srv/table directory/private filename`|\n\
-                   |`cat`|`/srv/table/private/file`|\n\
-                   |`inspect`|/srv/table-private/file|\n\
-                   |`inspect`|--dir=/srv/table-keyed/file|\n\
-                   |`inspect`|/srv/table directory/plain filename|\n\
-                   --dir=\"/srv/table-private/a|b\"\n\
-                   `--dir=\"/srv/table-private/c|d\"`\n\
-                   |`inspect`|--verbose /srv/table-input/private --out=/srv/table-output/private|\n\
-                   |`inspect`|--in=/srv/table-input/private --dry-run --out=/srv/table-output/private|\n\
-                   |`inspect`|--dir=/srv/table directory/keyed filename|\n\
-                   |`inspect`|--in=/srv/private\\ client/report --dry-run --out=/srv/out\\ directory|\n\
-                   |`inspect`|--dir=/srv/quarterly - private report.pdf|\n\
-                   |`inspect`|/srv/Reports -2026/private draft.pdf|\n\
-                   |`inspect`|--dir=/srv/Reports -2026/private draft.pdf|\n\
-                   |`inspect`|curl --output=/srv/result -4 /srv/input|\n\
-                   |args|--dir=/srv/Reports -2026.pdf|ok|\n\
-                   /usr/bin/sort --reverse --unique /srv/input | wc -l\n\
-                   /usr/bin/sort --reverse --unique /srv/compact/input|wc -l\n\
-                   /srv/table directory/first|second|third\n\
-                   /srv/Team Files/private.pdf|tool --dry-run|ok\n\
-                   report|/srv/Team Files/private.pdf|ok\n\
-                   /srv/Team Meeting Notes/private.pdf|ready|ok\n\
-                   /usr/bin/grep TODO /srv/input|wc\n\
-                   /usr/bin/cat /srv/input|wc -l\n\
-                   /srv/root|--dir=/srv/Team Files/private.pdf|ok\n\
-                   /usr/bin/grep TODO input|wc -l\n\
-                   key|--dir=/srv/Team Files|ok\n\
-                   /usr/bin/grep TODO draft.txt|wc -l\n\
-                   > > dir | file\n\
-                   > > ---|---\n\
-                   > > /srv/Team Files/private.pdf | ok\n\
-                   >\t> dir | file\n\
-                   >\t> ---|---\n\
-                   >\t> /srv/Team Files/private.pdf | ok\n\
-                   > dir | file\n\
-                   > ---|---\n\
-                   > report|--dir=/srv/Team Files/private.pdf\n\
-                   > /srv/Team Files/private.pdf | ok\n\
-                   |`inspect`|`tool --in=/srv/private\\ client/report --dry-run --out=/srv/out\\ directory`|\n\
-                   |`inspect`|tool --in=/srv/input -- /srv/-draft|\n\
-                   |`inspect`|/srv/table-private/name\\|suffix file|\n\
-                   date | path | status\n\
-                   --- | --- | ---\n\
-                   /srv/table directory/first|second|third\n\
-                   name | dir\n\
-                   --- | ---\n\
-                   report | --dir=/srv/Team Files/private.pdf\n\
-                   single | dir\n\
-                   --- | ---\n\
-                   --dir=/srv/Team Files/single.pdf\n\
-                   | rows | --dir=/srv/Team Files/next.pdf |\n\
-                   ## Commands\n\
-                   /usr/bin/sort --reverse /srv/input|wc -l\n\
-                   tab | dir\n\
-                   --- | ---\n\
-                   ##\tCommands\n\
-                   /usr/bin/sort --stable /srv/tab/input|wc -l\n\
-                   ##\u{a0}draft | /srv/Team Files/private.pdf\n\
-                   --- | ---"
+            text: include_str!("../tests/fixtures/table_cells.txt")
+                .trim_end()
                 .into(),
             truncated: false,
         });

@@ -143,6 +143,7 @@ impl<B: BusApi> Bridge<B> {
             host: self.cfg.host.clone(),
             bridge: Some(BridgeInstance {
                 running_version: env!("CARGO_PKG_VERSION").into(),
+                running_commit: hgl_ai_bus::upgrade::BUILD_COMMIT.map(String::from),
                 started_at: hgl_ai_bus::upgrade::started_at().into(),
                 id: self.instance.clone(),
                 pid: std::process::id(),

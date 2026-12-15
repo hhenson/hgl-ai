@@ -35,12 +35,14 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                                 | "idle-intake-ack.>"
                                 | hgl_ai_proto::capacity::KEY
                                 | hgl_ai_proto::KEY_COORD_OPERATOR
+                                | hgl_ai_proto::KEY_COORD_TASK_HEADS
                         ) =>
                     {
                         let store = js.get_key_value(bucket).await.expect(&what);
                         for key in [sample(keys, "seed"), "seed.a".into()] {
                             let expected = if key == hgl_ai_proto::capacity::KEY
                                 || key == hgl_ai_proto::KEY_COORD_OPERATOR
+                                || key == hgl_ai_proto::KEY_COORD_TASK_HEADS
                             {
                                 expected_caps
                             } else {
@@ -379,7 +381,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                 assert!(stored(&admin, &subject).await, "{what}");
             }
         }
-        // The coordinator writes the exact caps and operator keys, shared by subsequent
+        // The coordinator writes the exact coordinator keys, shared by subsequent
         // readers.
         if role == Role::Coord {
             expected_caps = "ok";
@@ -436,6 +438,11 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         hgl_ai_proto::KV_STATE,
         hgl_ai_proto::KEY_COORD_OPERATOR
     );
+    let heads_subject = format!(
+        "$KV.{}.{}",
+        hgl_ai_proto::KV_STATE,
+        hgl_ai_proto::KEY_COORD_TASK_HEADS
+    );
     // Probe every event kind, including kinds with no write row.
     let patterns: Vec<String> = access_table()
         .iter()
@@ -456,6 +463,9 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         let operator_before = last_stored_sequence(&admin, &operator_subject)
             .await
             .expect("seeded operator snapshot");
+        let heads_before = last_stored_sequence(&admin, &heads_subject)
+            .await
+            .expect("seeded task heads");
         let decisions_before = admin
             .get_key_value(hgl_ai_proto::KV_STATE)
             .await
@@ -512,8 +522,8 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             .iter()
             .map(|p| sample(p, &token))
             .filter(|s| {
-                // The caps and operator rows narrow even a bucket-wide state write grant.
-                if s == &caps_subject || s == &operator_subject {
+                // These rows narrow even a bucket-wide state write grant.
+                if s == &caps_subject || s == &operator_subject || s == &heads_subject {
                     role != Role::Coord
                 } else {
                     !mine.iter().any(|m| matches(m, s))
@@ -773,6 +783,9 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             } else if s == &operator_subject {
                 let after = last_stored_sequence(&admin, s).await;
                 assert_eq!(after, Some(operator_before), "{who} ({role}) wrote {s}");
+            } else if s == &heads_subject {
+                let after = last_stored_sequence(&admin, s).await;
+                assert_eq!(after, Some(heads_before), "{who} ({role}) wrote {s}");
             } else if s == &usage_dispatch_subject {
                 let after = last_stored_sequence(&admin, s).await;
                 assert_eq!(after, usage_dispatch_before, "{who} ({role}) wrote {s}");
