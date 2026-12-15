@@ -345,6 +345,7 @@ mod build_protected {
 
     fn sample_job(id: &str, repo: &str, notify: &str) -> BuildJob {
         BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             v: BUILD_VERSION,

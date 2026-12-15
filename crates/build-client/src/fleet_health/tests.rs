@@ -35,6 +35,7 @@ fn bridge(host: &str, id: &str, at: DateTime<Utc>, seats: &[&str]) -> HostRecord
         host: host.into(),
         bridge: Some(BridgeInstance {
             running_version: String::new(),
+            running_commit: None,
             started_at: String::new(),
             id: id.into(),
             pid: 42,

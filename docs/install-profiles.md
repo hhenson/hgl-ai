@@ -13,6 +13,13 @@ command:
 cargo install --locked --git https://github.com/hhenson/hgl-ai hgl-ai
 ```
 
+## Identifying a build
+
+Set `HGL_AI_BUILD_COMMIT` to the source commit’s 40 hex digits when building.
+`hgl-ai --version` appends the first 12 in parentheses. The bridge, builder
+and host agent report all 40 as `running_commit` beside `running_version`.
+Without the variable, the version line stays unchanged and the field is absent.
+
 ## Service identities
 
 Copy [the install profile](../crates/config/examples/install.toml) to

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use crate::forge::intake::Inventory;
-use crate::routing::{class::Requirement, worker};
+use crate::routing::{class::Requirement, rotation, worker};
 use crate::{Result, Settings, invalid};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::WorkLabel;
@@ -14,21 +14,24 @@ pub(super) struct Fleet {
     pub trees: Vec<TreeRecord>,
     pub caps: Vec<Capability>,
     pub holds: Holds,
+    pub rotation: BTreeMap<Seat, String>,
 }
 
 impl Fleet {
-    pub async fn read(bus: &Bus) -> Result<Self> {
+    pub async fn read(bus: &Bus, s: &Settings, now: chrono::DateTime<chrono::Utc>) -> Result<Self> {
         let (hosts, trees, caps, holds) = tokio::try_join!(
             bus.hosts(),
             bus.trees_strict(),
             bus.caps_list(),
             bus.state_get(hgl_ai_proto::dispatch_hold::KEY)
         )?;
+        let rotation = rotation::blocked_hosts_for(bus, s, &hosts, now).await;
         Ok(Self {
             hosts,
             trees,
             caps: caps.into_iter().map(|e| e.cell).collect(),
             holds: Holds::parse(holds.as_ref().map(|e| e.value.as_str())).map_err(invalid)?,
+            rotation,
         })
     }
 
@@ -58,6 +61,8 @@ impl Fleet {
                     Some("bridge reports a dispatch hold".into())
                 } else if !pool.seats.contains(&r.seat) || pool.max_active == 0 {
                     Some("outside the enabled implementor pool".into())
+                } else if let Some(why) = self.rotation.get(&r.seat) {
+                    Some(why.clone())
                 } else if s
                     .intake_seats
                     .get(repo)

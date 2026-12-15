@@ -134,10 +134,7 @@ async fn review_notes(
     merged_at: DateTime<Utc>,
 ) -> Result<(usize, Vec<(u64, ReviewReceipt)>)> {
     let hosts = bus.hosts().await?;
-    let mut seats = vec![s.controller.clone()];
-    if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
-        seats.push(s.coord_seat.clone());
-    }
+    let seats = s.review_inboxes();
     let mut turns = HashSet::new();
     let mut receipts = Vec::new();
     let mut seen = HashSet::new();

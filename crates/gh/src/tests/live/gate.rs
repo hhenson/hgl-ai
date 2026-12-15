@@ -291,6 +291,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
     let moved = hgl_ai_build::request::BuildMove {
         through: u64::MAX - 1,
         job: BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -404,9 +405,11 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     let platform = hgl_ai_proto::build::Platform::current().unwrap();
     let parked = hgl_ai_proto::build::BuilderRecord {
         running_version: String::new(),
+        running_commit: None,
         started_at: String::new(),
         pid: None,
         projected_bases: true,
+        measurement_jobs: true,
         recipe_schema: None,
         power: Default::default(),
         label: "parked".into(),
@@ -509,6 +512,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     // A drain retains even a stopped and requeued build. An unreachable active
     // builder still triggers the existing recovery path.
     let job = BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
@@ -743,6 +747,7 @@ async fn a_sent_job_without_a_run_record_fills_a_builders_slot() {
         let job = BuildJob {
             at_ready: false,
             train_base: Vec::new(),
+            measurement: false,
             worktree_trigger: None,
             v: hgl_ai_proto::build::BUILD_VERSION,
             id: id.clone(),
@@ -1359,6 +1364,7 @@ async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair()
         ("20261127-150000-fedcba", Some(r.name.to_owned())),
     ] {
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -1414,6 +1420,7 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
     let b = super::train::parked_builder(&r).await;
     let id = "20261127-150000-c01d00";
     let job = BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
@@ -1465,6 +1472,7 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
 fn queued_gate_job(r: &GateRig) -> BuildJob {
     use hgl_ai_proto::build::{BUILD_VERSION, reply_seat};
     BuildJob {
+        measurement: false,
         v: BUILD_VERSION,
         id: "20261201-120000-aaaaaa".into(),
         repo: "demo".into(),
@@ -2045,7 +2053,13 @@ async fn queued_health_retry_sees_a_rollback_after_reading_running() {
         let retry = reader.pause_write_fixture(&target, 1);
         first.wait().await;
         retry.wait().await;
-        store::rollback_claim(&r.b, &q.run, claimed).await.unwrap();
+        store::rollback_claim(&r.b, &q.run, claimed, q.seq)
+            .await
+            .unwrap();
+        let restored = r.b.build_get(&key).await.unwrap().unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&restored.value).unwrap();
+        assert_eq!(row["stop_delivery"], q.seq);
+        assert_eq!(row["rolled_back_claim"], claimed);
         retry.wait().await;
     });
     let snapshot = snapshot.unwrap();
@@ -2126,7 +2140,9 @@ async fn queued_health_keeps_an_incident_if_a_claim_rolls_back_during_another_co
         let second = reader.pause_write_fixture(&format!("before-read:{key}"), 1);
         first.wait().await;
         second.wait().await;
-        store::rollback_claim(&r.b, &a.run, claimed).await.unwrap();
+        store::rollback_claim(&r.b, &a.run, claimed, a.seq)
+            .await
+            .unwrap();
         second.wait().await;
     });
     result.unwrap();
@@ -2399,6 +2415,7 @@ async fn unrecorded_iteration(
         base: None,
         verdict: None,
         worktree: false,
+        measurement: false,
         worktree_trigger: None,
         source: None,
         train_base: vec![],

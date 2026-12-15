@@ -96,6 +96,12 @@ async fn only_account_layout_serves_orders_and_unsafe_layouts_report_why() {
                 .unwrap();
             let report: serde_json::Value = serde_json::from_slice(&value).unwrap();
             assert_eq!(report["blocked"], error.to_string());
+            assert_eq!(
+                report
+                    .get("running_commit")
+                    .and_then(serde_json::Value::as_str),
+                option_env!("HGL_AI_BUILD_COMMIT")
+            );
             let feed = feed(&hub, "alpha").await.unwrap();
             assert_eq!(feed.cached_info().num_pending, 1);
             assert!(sys.runs().is_empty());

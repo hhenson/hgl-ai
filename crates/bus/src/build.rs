@@ -59,6 +59,7 @@ pub struct BuildEntry {
 /// A replacement preserves the dispatch stamp but has its own JetStream publication time.
 pub struct BuildDelivery {
     pub seq: u64,
+    pub sender: Seat,
     pub job: BuildJob,
     pub dispatched_at: String,
     pub published_at: i64,
@@ -561,6 +562,9 @@ impl Bus {
             .collect())
     }
 
+    /// Read build deliveries with sequence, submission time and verified sender. Including
+    /// delivered jobs starts at the acknowledgement floor, so check the run
+    /// and delivery owner before acting on a job.
     async fn builder_inbox_jobs(
         &self,
         inbox: &Seat,
@@ -611,6 +615,7 @@ impl Bus {
             {
                 jobs.push(BuildDelivery {
                     seq: msg.sequence,
+                    sender: note.sender,
                     job,
                     dispatched_at: note.created_at,
                     published_at: msg.time.unix_timestamp(),
@@ -1385,6 +1390,7 @@ mod tests {
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
         BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             v: BUILD_VERSION,

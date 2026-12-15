@@ -299,6 +299,453 @@ async fn ready_queues_the_gate_builds_once_and_a_newer_ready_stops_them() {
     t.r.stop().await;
 }
 
+async fn task_job(t: &Rig, measurement: bool) -> BuildJob {
+    use hgl_ai_proto::build::{BUILD_VERSION, new_build_id, reply_seat};
+    let seat = Seat::new("w1").unwrap();
+    let id = new_build_id();
+    BuildJob {
+        v: if measurement {
+            hgl_ai_proto::build::MEASUREMENT_BUILD_VERSION
+        } else {
+            BUILD_VERSION
+        },
+        reply_to: reply_seat(&id).unwrap(),
+        id,
+        repo: "demo".into(),
+        issue: 980,
+        head: t.r.head.clone(),
+        base: None,
+        steps: None,
+        recipe_rev: Some(t.r.rev().await),
+        requester: seat.to_string(),
+        notify: Some(seat.clone()),
+        measurement,
+        worktree_trigger: None,
+        at_ready: false,
+        train_base: Vec::new(),
+        keep_going: false,
+        cold: false,
+        worktree: false,
+        source: None,
+        verdict: None,
+        full: false,
+    }
+}
+
+fn task_forge(head: &str) -> Fixture {
+    let fx = Fixture::new(&["demo"]);
+    fx.api.set(|r| {
+        r.pull(7, head).branch = Some("codex/980-format-patterns".into());
+    });
+    fx
+}
+
+async fn task_round(fx: &Fixture, b: &Bus) {
+    let (infos, _, _) = fx.run(crate::coord::round(&fx.gh, &fx.s)).await.unwrap();
+    fx.run(crate::coord::superseded::tasks(
+        crate::forge::by_repo(&fx.gh, &fx.s, b),
+        &fx.s,
+        b,
+        &infos,
+    ))
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn only_the_winning_delivery_on_an_observed_pr_head_authorizes_a_stop() {
+    use hgl_ai_build::{request, store};
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let builder = parked_builder(&t.r).await;
+    let author = Seat::new("w1").unwrap();
+    let mut unrelated = task_job(&t, false).await;
+    unrelated.head.clone_from(&t.r.m1);
+    request::send_recorded(b, author.clone(), &builder, &unrelated)
+        .await
+        .unwrap();
+    let foreign = task_job(&t, false).await;
+    request::send_recorded(b, Seat::new("w2").unwrap(), &builder, &foreign)
+        .await
+        .unwrap();
+    let measured = task_job(&t, true).await;
+    let seq = b
+        .send(&request::note(author.clone(), &builder, &measured).unwrap())
+        .await
+        .unwrap()
+        .seq;
+    let mut run = request::queued(&measured, &builder);
+    run.status = BuildStatus::Running;
+    assert!(
+        store::run_put_claimed(b, &run, &measured, seq)
+            .await
+            .unwrap()
+    );
+    let mut duplicate = measured.clone();
+    duplicate.measurement = false;
+    duplicate.v = hgl_ai_proto::build::BUILD_VERSION;
+    request::send(b, author.clone(), &builder, &duplicate)
+        .await
+        .unwrap();
+
+    // The first invalid row must not prevent retirement of a later job.
+    let mut bad = task_job(&t, false).await;
+    bad.id = "20000101-000000-000001".into();
+    bad.reply_to = hgl_ai_proto::build::reply_seat(&bad.id).unwrap();
+    request::send(b, author.clone(), &builder, &bad)
+        .await
+        .unwrap();
+    b.build_put(&hgl_ai_proto::build::run_key(&bad.id), b"{")
+        .await
+        .unwrap();
+    let good = task_job(&t, false).await;
+    request::send_recorded(b, author, &builder, &good)
+        .await
+        .unwrap();
+    task_round(&task_forge(&t.r.head), b).await;
+    task_round(&task_forge(MERGE), b).await;
+    for job in [&foreign, &unrelated] {
+        assert!(queued(&store::run_get(b, &job.id).await.unwrap()));
+    }
+    assert_eq!(store::run_get(b, &run.id).await.unwrap(), Some(run));
+    assert_eq!(
+        store::run_get(b, &good.id).await.unwrap().unwrap().status,
+        BuildStatus::NotRun
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_lane_keeps_observed_heads_until_the_runs_settle() {
+    use hgl_ai_build::{request, store};
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let builder = parked_builder(&t.r).await;
+    let seat = Seat::new("w1").unwrap();
+    let queued = task_job(&t, false).await;
+    let pending = task_job(&t, false).await;
+    request::send_recorded(b, seat.clone(), &builder, &queued)
+        .await
+        .unwrap();
+    request::send(b, seat, &builder, &pending).await.unwrap();
+    task_round(&task_forge(&t.r.head), b).await;
+    b.builder_del(&builder.label).await.unwrap();
+    let moved = task_forge(MERGE);
+    task_round(&moved, b).await;
+    b.builder_put(&builder).await.unwrap();
+    task_round(&moved, b).await;
+    for job in [&queued, &pending] {
+        assert_eq!(
+            store::run_get(b, &job.id).await.unwrap().unwrap().status,
+            BuildStatus::NotRun
+        );
+    }
+    b.builder_del(&builder.label).await.unwrap();
+    task_round(&moved, b).await;
+    assert_eq!(
+        b.state_get(hgl_ai_proto::KEY_COORD_TASK_HEADS)
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "{}"
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_reoffer_preserves_the_original_submitter_and_measurement() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let source = parked_builder(&t.r).await;
+    let mut peer = source.clone();
+    peer.label = "spare".into();
+    peer.inbox = builder_inbox(&peer.label).unwrap();
+    peer.busy = 0;
+    peer.slots = 3;
+    b.builder_put(&peer).await.unwrap();
+    let fx = task_forge(&t.r.head);
+    let mut jobs = Vec::new();
+    for (sender, measurement) in [("w1", false), ("w2", false), ("w1", true)] {
+        let job = task_job(&t, measurement).await;
+        let note = request::note(Seat::new(sender).unwrap(), &source, &job).unwrap();
+        b.send_with_id(&note, &format!("auto-build-{}", job.id))
+            .await
+            .unwrap();
+        jobs.push(job);
+    }
+    let load = request::load(b, source).await.unwrap();
+    assert_eq!(load.queued.len(), 3);
+    for q in &load.queued {
+        assert!(reoffer::commit(b, &load, q, &peer, 0).await.unwrap());
+        reoffer::recover(b, &fx.s.coord_seat).await.unwrap();
+    }
+    let moved = b.builder_deliveries(&peer.inbox).await.unwrap();
+    assert_eq!(moved.len(), 3);
+    for hgl_ai_bus::BuildDelivery {
+        seq, job, sender, ..
+    } in moved
+    {
+        assert_eq!(sender, fx.s.coord_seat);
+        assert!(jobs.contains(&job));
+        assert!(
+            store::run_put_queued(b, &request::queued(&job, &peer), &job, seq)
+                .await
+                .unwrap()
+        );
+    }
+    task_round(&fx, b).await;
+    task_round(&task_forge(MERGE), b).await;
+    assert_eq!(
+        store::run_get(b, &jobs[0].id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::NotRun
+    );
+    for protected in &jobs[1..] {
+        assert!(queued(&store::run_get(b, &protected.id).await.unwrap()));
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_pinned_task_can_be_stopped_after_sleep_handoff() {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_bus::power::ActiveBuild;
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let source = parked_builder(&t.r).await;
+    let mut spare = source.clone();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox(&spare.label).unwrap();
+    spare.busy = 0;
+    b.builder_put(&spare).await.unwrap();
+    let job = task_job(&t, false).await;
+    let note = request::note(Seat::new("w1").unwrap(), &source, &job).unwrap();
+    let seq = b.send(&note).await.unwrap().seq;
+    task_round(&task_forge(&job.head), b).await;
+    let active = ActiveBuild {
+        seq,
+        job: job.clone(),
+    };
+    crate::power::recover_build(b, &t.s, &source, &active)
+        .await
+        .unwrap();
+    let moved = b.builder_deliveries(&spare.inbox).await.unwrap().remove(0);
+    let seq = moved.seq;
+    assert_eq!(moved.job, job);
+    let mut run = request::queued(&job, &spare);
+    run.status = BuildStatus::Running;
+    assert!(store::run_put_claimed(b, &run, &job, seq).await.unwrap());
+    task_round(&task_forge(MERGE), b).await;
+    assert!(store::cancelling(
+        &store::run_get(b, &job.id).await.unwrap().unwrap()
+    ));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_run_conflict_requires_fresh_confirmation_even_on_first_claim() {
+    use hgl_ai_build::{request, store};
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let builder = parked_builder(&t.r).await;
+    for claimed in [false, true] {
+        let job = task_job(&t, false).await;
+        let note = request::note(Seat::new("w1").unwrap(), &builder, &job).unwrap();
+        let seq = b.send(&note).await.unwrap().seq;
+        let mut run = request::queued(&job, &builder);
+        run.status = BuildStatus::Running;
+        if claimed {
+            assert!(store::run_put_claimed(b, &run, &job, seq).await.unwrap());
+        }
+        task_round(&task_forge(&job.head), b).await;
+        let fx = task_forge(MERGE);
+        let pause = b.pause_write_fixture(&hgl_ai_proto::build::run_key(&job.id), 0);
+        let restore = async {
+            pause.wait().await;
+            fx.api
+                .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&job.head));
+            assert!(store::run_put_claimed(b, &run, &job, seq).await.unwrap());
+            pause.wait().await;
+        };
+        tokio::join!(task_round(&fx, b), restore);
+        assert_eq!(store::run_get(b, &job.id).await.unwrap(), Some(run));
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn rate_limit_during_a_stop_keeps_the_new_heads_seen_in_that_round() {
+    use hgl_ai_build::{request, store};
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let builder = parked_builder(&t.r).await;
+    let send = |job: &BuildJob| request::note(Seat::new("w1").unwrap(), &builder, job).unwrap();
+    let old = task_job(&t, false).await;
+    b.send(&send(&old)).await.unwrap();
+    task_round(&task_forge(&old.head), b).await;
+    let mut new = task_job(&t, false).await;
+    new.head = MERGE.into();
+    b.send(&send(&new)).await.unwrap();
+    let fx = task_forge(&new.head);
+    let (infos, _, _) = fx.run(crate::coord::round(&fx.gh, &fx.s)).await.unwrap();
+    let forge = crate::forge::by_repo(&fx.gh, &fx.s, b);
+    let result = crate::coord::superseded::tasks(
+        move |repo| {
+            if repo == "demo" {
+                Err(crate::Error::RateLimited("confirming head".into()))
+            } else {
+                forge(repo)
+            }
+        },
+        &fx.s,
+        b,
+        &infos,
+    )
+    .await;
+    assert!(matches!(result, Err(crate::Error::RateLimited(_))));
+    task_round(&task_forge(&old.head), b).await;
+    assert_eq!(
+        store::run_get(b, &new.id).await.unwrap().unwrap().status,
+        BuildStatus::NotRun
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_cancel_conflict_rechecks_the_owner_branch_and_delivery_generation() {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildMove, move_key, run_key};
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let builder = parked_builder(&t.r).await;
+    let job = task_job(&t, false).await;
+    let note = request::note(Seat::new("w1").unwrap(), &builder, &job).unwrap();
+    let seq = b.send(&note).await.unwrap().seq;
+    let mut run = request::queued(&job, &builder);
+    run.status = BuildStatus::Running;
+    assert!(store::run_put_claimed(b, &run, &job, seq).await.unwrap());
+    task_round(&task_forge(&t.r.head), b).await;
+    let mut original = b.trees().await.unwrap().remove(0);
+    for change in ["branch", "owner", "delivery"] {
+        let fx = task_forge(MERGE);
+        let pause = b.pause_write_fixture(&run_key(&job.id), 0);
+        let change_owner = async {
+            pause.wait().await;
+            // A progress revision beats the stop, forcing it to retry.
+            assert!(store::run_put_claimed(b, &run, &job, seq).await.unwrap());
+            if change == "delivery" {
+                let handoff = BuildMove {
+                    through: seq,
+                    job: job.clone(),
+                    from: Some("other".into()),
+                    to: Some(builder.label.clone()),
+                };
+                b.state_put(
+                    &move_key(&job.id),
+                    &serde_json::to_string(&handoff).unwrap(),
+                )
+                .await
+                .unwrap();
+            } else {
+                let mut changed = original.clone();
+                if change == "owner" {
+                    changed.seat = Seat::new("w2").unwrap();
+                    changed.handoff_seq = Some(1);
+                } else {
+                    changed.branch = Some("another-branch".into());
+                }
+                b.tree_put(&changed).await.unwrap();
+            }
+            pause.wait().await;
+        };
+        tokio::join!(task_round(&fx, b), change_owner);
+        assert_eq!(
+            store::run_get(b, &job.id).await.unwrap().as_ref(),
+            Some(&run)
+        );
+        if change == "owner" {
+            original.handoff_seq = Some(2);
+        }
+        b.tree_put(&original).await.unwrap();
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn replaced_task_head_stops_only_the_authors_unmarked_jobs_on_its_branch() {
+    use hgl_ai_build::{request, store};
+
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    register_pr_author(b, "demo").await;
+    let builder = parked_builder(&t.r).await;
+    let seat = Seat::new("w1").unwrap();
+    let mut jobs = Vec::new();
+    for measurement in [false, false, true, false] {
+        let job = task_job(&t, measurement).await;
+        if jobs.len() == 3 {
+            request::send(b, seat.clone(), &builder, &job)
+                .await
+                .unwrap();
+        } else {
+            request::send_recorded(b, seat.clone(), &builder, &job)
+                .await
+                .unwrap();
+        }
+        jobs.push(job);
+    }
+    let mut run = request::queued(&jobs[0], &builder);
+    run.status = BuildStatus::Running;
+    let seq = b.builder_deliveries(&builder.inbox).await.unwrap()[0].seq;
+    assert!(
+        store::run_put_claimed(b, &run, &jobs[0], seq)
+            .await
+            .unwrap()
+    );
+
+    let fx = task_forge(&t.r.head);
+    task_round(&fx, b).await;
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+    let (infos, _, _) = fx.run(crate::coord::round(&fx.gh, &fx.s)).await.unwrap();
+    assert_eq!(infos.len(), 1);
+    let sweep = || {
+        fx.run(crate::coord::superseded::tasks(
+            crate::forge::by_repo(&fx.gh, &fx.s, b),
+            &fx.s,
+            b,
+            &infos,
+        ))
+    };
+    // A head restored after the round invalidates the cancellation.
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head));
+    sweep().await.unwrap();
+    assert_eq!(store::run_get(b, &run.id).await.unwrap(), Some(run));
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+    sweep().await.unwrap();
+    let jobs = t.jobs().await;
+    assert!(store::cancelling(jobs[0].1.as_ref().unwrap()));
+    assert_eq!(jobs[1].1.as_ref().unwrap().status, BuildStatus::NotRun);
+    assert!(queued(&jobs[2].1));
+    assert_eq!(jobs[3].1.as_ref().unwrap().status, BuildStatus::NotRun);
+    t.r.stop().await;
+}
+
 #[tokio::test]
 async fn two_coordinators_and_a_restart_ask_once() {
     let Some(t) = Rig::start().await else { return };
@@ -1048,6 +1495,400 @@ async fn queued_unsent(t: &Rig) -> (String, Fixture) {
     assert!(t.jobs().await.is_empty());
     let key = t.r.b.state_keys("gate.build.").await.unwrap().remove(0);
     (key, t.forge(&"2".repeat(40), &m1))
+}
+
+async fn running_ready(t: &Rig) -> hgl_ai_proto::build::Summary {
+    t.ready(&t.r.head, "[codex] Ready").await;
+    t.look(&t.forge(&t.r.head, &t.r.m1)).await;
+    let (job, run) = t.jobs().await.remove(0);
+    let mut run = run.unwrap();
+    run.status = BuildStatus::Running;
+    assert!(
+        hgl_ai_build::store::run_put_claimed(&t.r.b, &run, &job, 1)
+            .await
+            .unwrap()
+    );
+    run
+}
+
+#[tokio::test]
+async fn a_landing_on_a_sleeping_run_takes_ownership_before_waiting() {
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let run = running_ready(&t).await;
+    let mut lane = parked_builder(&t.r).await;
+    lane.power = hgl_ai_proto::Power::Sleeping {
+        since: 1,
+        grace_until: 3,
+    };
+    b.builder_put(&lane).await.unwrap();
+    let landing = crate::builds::verdict_state(
+        Some(b),
+        Some(&controller_builds()),
+        "demo",
+        8,
+        t.r.name,
+        &t.r.head,
+        &t.r.m1,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(landing, VerdictState::Building(msg) if msg.starts_with("paused ") && msg.contains(&run.id))
+    );
+    t.look(&t.forge(MERGE, &t.r.m1)).await;
+    assert_eq!(
+        hgl_ai_build::store::run_get(b, &run.id).await.unwrap(),
+        Some(run)
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_landing_replaces_a_sleeping_queued_ready_at_landing_priority() {
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    t.ready(&t.r.head, "[codex] Ready").await;
+    t.look(&t.forge(&t.r.head, &t.r.m1)).await;
+    let (old, _) = t.jobs().await.remove(0);
+    let mut spare = parked_builder(&t.r).await;
+    let mut sleeping = spare.clone();
+    sleeping.power = hgl_ai_proto::Power::Sleeping {
+        since: 1,
+        grace_until: 3,
+    };
+    b.builder_put(&sleeping).await.unwrap();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox(&spare.label).unwrap();
+    spare.busy = 0;
+    b.builder_put(&spare).await.unwrap();
+    let state = t.landing(&t.r.head, &t.r.m1).await;
+    let replacement = b
+        .builder_deliveries(&spare.inbox)
+        .await
+        .unwrap()
+        .remove(0)
+        .job;
+    assert!(matches!(state, VerdictState::Building(msg) if msg.contains(&replacement.id)));
+    assert!(!replacement.at_ready);
+    assert_ne!(replacement.id, old.id);
+    assert_eq!(
+        t.jobs().await[0].1.as_ref().unwrap().status,
+        BuildStatus::NotRun
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn ready_publication_of_an_unsent_ahead_intent_is_still_coordinator_owned() {
+    use hgl_ai_build::{request, store};
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let (key, moved) = queued_unsent(&t).await;
+    let mut d: serde_json::Value =
+        serde_json::from_str(&b.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    d["asked_ahead"] = true.into();
+    d["ahead_priority"] = true.into();
+    d["at_ready"] = false.into();
+    b.state_put(&key, &d.to_string()).await.unwrap();
+    let ready = GateBuilds::at_ready(
+        t.s.coord_seat.clone(),
+        format!("{}, at Ready", t.s.coord_seat),
+    );
+    crate::builds::verdict_state(
+        Some(b),
+        Some(&ready),
+        "demo",
+        7,
+        t.r.name,
+        &t.r.head,
+        &t.r.m1,
+    )
+    .await
+    .unwrap();
+    let (job, _) = t.jobs().await.remove(0);
+    assert_eq!(job.id, d["asked"]["id"]);
+    assert!(job.requester.ends_with(", at Ready"));
+    let mut run = request::queued(&job, &parked_builder(&t.r).await);
+    run.status = BuildStatus::Running;
+    assert!(store::run_put_claimed(b, &run, &job, 1).await.unwrap());
+    t.look(&moved).await;
+    assert!(store::cancelling(
+        &store::run_get(b, &job.id).await.unwrap().unwrap()
+    ));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn restored_head_releases_retirement_and_fences_a_delayed_stop() {
+    restore_during_stop(First::Sweep).await;
+}
+
+#[tokio::test]
+async fn fresh_ready_at_a_restored_head_reuses_the_running_build() {
+    restore_during_stop(First::Ready).await;
+}
+
+#[tokio::test]
+async fn landing_at_a_restored_head_reuses_the_running_build_before_the_sweep() {
+    restore_during_stop(First::Landing).await;
+}
+
+#[tokio::test]
+async fn train_at_a_restored_head_reuses_the_running_build_before_the_sweep() {
+    restore_during_stop(First::Train).await;
+}
+
+enum First {
+    Sweep,
+    Ready,
+    Landing,
+    Train,
+}
+
+async fn checked_landing(t: &Rig, fx: &Fixture, train: bool) -> VerdictState {
+    use crate::builds::Requests;
+    let b = &t.r.b;
+    let builds = controller_builds();
+    let lock = if train {
+        Some(
+            crate::lock::LandLock::acquire(b, "demo", "restore", Duration::ZERO)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let requests = match &lock {
+        Some(lock) => Requests::Train(Some((&builds, lock))),
+        None => Requests::Landing(Some(&builds)),
+    };
+    let state = fx
+        .run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+            crate::builds::verdict_state_checked(
+                Some(b),
+                requests,
+                None,
+                Some(&forge),
+                "demo",
+                7,
+                t.r.name,
+                &t.r.head,
+                &t.r.m1,
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+    if let Some(lock) = lock {
+        lock.release().await;
+    }
+    state
+}
+
+#[tokio::test]
+async fn direct_takeover_conflict_rechecks_the_open_head() {
+    takeover_conflict(false, false).await;
+    takeover_conflict(false, true).await;
+}
+
+#[tokio::test]
+async fn train_takeover_conflict_rechecks_the_open_head() {
+    takeover_conflict(true, false).await;
+    takeover_conflict(true, true).await;
+}
+
+async fn takeover_conflict(train: bool, restored: bool) {
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let run = running_ready(&t).await;
+    let key = b.state_keys("gate.build.").await.unwrap().remove(0);
+    let takeover = b.pause_write_fixture(&key, 0);
+    let fx = t.forge(&t.r.head, &t.r.m1);
+    let mut landing = Box::pin(checked_landing(&t, &fx, train));
+    tokio::select! {
+        _ = takeover.wait() => {}
+        state = &mut landing => panic!("missed takeover CAS: {state:?}"),
+    }
+    // H2 wins retirement while the landing still holds H1. Retry the
+    // landing before the coordinator can write its stop to the run.
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+    let moved = t.forge(MERGE, &t.r.m1);
+    let stop = b.pause_write_fixture(&hgl_ai_proto::build::run_key(&run.id), 0);
+    let retry = async {
+        stop.wait().await;
+        let fenced = b.state_get(&key).await.unwrap().unwrap();
+        if restored {
+            fx.api
+                .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head));
+        }
+        let (_, state) = tokio::join!(takeover.wait(), landing);
+        assert_eq!(pulls_read(&fx), 1);
+        if restored {
+            assert!(matches!(state, VerdictState::Building(msg) if msg.contains(&run.id)));
+        } else {
+            assert!(matches!(state, VerdictState::Missing(_)), "{state:?}");
+            assert_eq!(
+                b.state_get(&key).await.unwrap().unwrap().revision,
+                fenced.revision
+            );
+        }
+        stop.wait().await;
+    };
+    tokio::join!(t.look(&moved), retry);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0.id, run.id);
+    if restored {
+        assert_eq!(jobs[0].1.as_ref(), Some(&run));
+    } else {
+        assert!(hgl_ai_build::store::cancelling(jobs[0].1.as_ref().unwrap()));
+    }
+    t.r.stop().await;
+}
+
+async fn restore_during_stop(first: First) {
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let run = running_ready(&t).await;
+    let key = b.state_keys("gate.build.").await.unwrap().remove(0);
+    let h2 = commit_on(&t.r.seed, "feature", &t.r.m1, "g.txt", "two\n");
+    t.ready(&h2, "[codex] Ready two").await;
+    let moved = t.forge(&h2, &t.r.m1);
+    let pause = b.pause_write_fixture(&hgl_ai_proto::build::run_key(&run.id), 0);
+    let restore = async {
+        pause.wait().await;
+        assert!(t.ledger().await.contains(&h2));
+        let raw = b.state_get(&key).await.unwrap().unwrap().value;
+        // The old gate writer requires this field and must fail closed.
+        #[derive(serde::Deserialize)]
+        struct Legacy {
+            #[serde(rename = "sent")]
+            _sent: bool,
+        }
+        assert!(serde_json::from_str::<Legacy>(&raw).is_err());
+        // H1 is back, but the sweep has not seen the restoration yet.
+        match first {
+            First::Sweep => {}
+            First::Ready => t.ready(&t.r.head, "[codex] Ready restored head").await,
+            First::Landing | First::Train => {
+                let fx = t.forge(&t.r.head, &t.r.m1);
+                let state = checked_landing(&t, &fx, matches!(first, First::Train)).await;
+                assert!(
+                    matches!(&state, VerdictState::Building(msg) if msg.contains(&run.id)),
+                    "{state:?}"
+                );
+                assert_eq!(t.jobs().await.len(), 2);
+                let raw = b.state_get(&key).await.unwrap().unwrap().value;
+                let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(dispatch["asked"]["id"], run.id);
+                assert!(dispatch.get("retiring").is_none());
+                assert!(dispatch.get("at_ready").is_none());
+            }
+        }
+        t.look(&t.forge(&t.r.head, &t.r.m1)).await;
+        if matches!(first, First::Ready) {
+            assert!(t.ledger().await.contains(&t.r.head));
+        }
+        let jobs = t.jobs().await;
+        let ids: Vec<_> = jobs
+            .iter()
+            .filter(|(j, _)| j.head == t.r.head)
+            .map(|(j, _)| &j.id)
+            .collect();
+        assert_eq!(ids, [&run.id]);
+        let landing = t.landing(&t.r.head, &t.r.m1).await;
+        assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&run.id)));
+        pause.wait().await;
+    };
+    tokio::join!(t.look(&moved), restore);
+    assert_eq!(t.jobs().await.len(), 2);
+    assert_eq!(
+        hgl_ai_build::store::run_get(b, &run.id).await.unwrap(),
+        Some(run)
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_recovered_ready_claim_and_landing_win_over_an_in_flight_queue_stop() {
+    use hgl_ai_build::store;
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let (key, moved) = queued_unsent(&t).await;
+    let intent: serde_json::Value =
+        serde_json::from_str(&b.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    let id = intent["asked"]["id"].as_str().unwrap();
+    let pause = b.pause_write_fixture(&hgl_ai_proto::build::run_key(id), 0);
+    let recover = async {
+        pause.wait().await;
+        let ready = GateBuilds::at_ready(t.s.coord_seat.clone(), "ready");
+        crate::builds::verdict_state(
+            Some(b),
+            Some(&ready),
+            "demo",
+            8,
+            t.r.name,
+            &t.r.head,
+            &t.r.m1,
+        )
+        .await
+        .unwrap();
+        let (job, run) = t.jobs().await.remove(0);
+        assert_eq!(job.id, id);
+        let mut run = run.unwrap();
+        run.status = BuildStatus::Running;
+        assert!(store::run_put_claimed(b, &run, &job, 1).await.unwrap());
+        let landing = crate::builds::verdict_state(
+            Some(b),
+            Some(&controller_builds()),
+            "demo",
+            8,
+            t.r.name,
+            &t.r.head,
+            &t.r.m1,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(id)));
+        pause.wait().await;
+        run
+    };
+    let ((), running) = tokio::join!(t.look(&moved), recover);
+    t.look(&moved).await;
+    assert_eq!(store::run_get(b, id).await.unwrap(), Some(running));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_builder_claim_during_closure_keeps_the_run_available_on_reopen() {
+    let Some(t) = Rig::start().await else { return };
+    let (head, main) = (&t.r.head, &t.r.m1);
+    t.ready(head, "[codex] Ready").await;
+    t.look(&t.forge(head, main)).await;
+    let (job, run) = t.jobs().await.remove(0);
+    let mut running = run.unwrap();
+    running.status = BuildStatus::Running;
+    let b = &t.r.b;
+    let closed = t.closed_forge(head);
+    let pause = b.pause_write_fixture(&hgl_ai_proto::build::run_key(&job.id), 0);
+    let claim = async {
+        pause.wait().await;
+        assert!(
+            hgl_ai_build::store::run_put_claimed(b, &running, &job, 1)
+                .await
+                .unwrap()
+        );
+        pause.wait().await;
+    };
+    tokio::join!(t.look(&closed), claim);
+    t.look(&t.forge(head, main)).await;
+    let state = t.landing(head, main).await;
+    assert!(matches!(state, VerdictState::Building(msg) if msg.contains(&job.id)));
+    assert_eq!(t.jobs().await, vec![(job, Some(running))]);
+    t.r.stop().await;
 }
 
 #[tokio::test]

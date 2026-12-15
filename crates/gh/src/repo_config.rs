@@ -3,12 +3,14 @@
 use hgl_ai_build_client::preflight::{self, BuilderMissingTools, OldReader};
 use hgl_ai_build_client::recipe::Recipe;
 use hgl_ai_bus::{Bus, MAX_VALUE_BYTES};
+use hgl_ai_proto::build::BuilderRecord;
 
 use crate::forge::Forge;
 use crate::gate::LandedMerge;
 use crate::lock::LandLock;
+use crate::progress::Progress;
 use crate::release::ReleaseLock;
-use crate::{Result, Settings, invalid, release};
+use crate::{Result, Settings, intent, invalid, release};
 
 #[derive(Clone, Copy)]
 enum ConfigFile {
@@ -117,9 +119,12 @@ async fn target_repos(settings: &Settings, bus: &Bus, repo: &str) -> Result<Vec<
     Ok(target_repos)
 }
 
+#[derive(Default)]
 struct ActivationOutcome {
     main: Option<String>,
-    imports: Vec<(String, String, u64)>,
+    imports: Vec<ActivatedRecipe>,
+    release: Option<(String, u64)>,
+    deferred: Vec<String>,
     missing_tools: Vec<BuilderMissingTools>,
     old_readers: Vec<OldReader>,
 }
@@ -130,33 +135,141 @@ pub struct RecipeOverrides {
     pub allow_old_readers: bool,
 }
 
-#[derive(Clone, Copy)]
-struct ActivationOptions {
-    include_release: bool,
-    overrides: RecipeOverrides,
+pub(crate) struct Landing<'a> {
+    pub lock: &'a LandLock,
+    pub number: u64,
+    pub progress: &'a mut Progress,
+}
+
+enum ActivationMode<'a> {
+    Landing(Landing<'a>),
+    Standalone(RecipeOverrides),
 }
 
 struct PendingConfig {
+    kind: ConfigFile,
     target_repo: String,
     key: String,
     bytes: Vec<u8>,
     active_revision: u64,
     unchanged_revision: Option<u64>,
-    missing: Vec<BuilderMissingTools>,
+    refusal: Option<String>,
+}
+
+impl PendingConfig {
+    fn needs_recipe_write(&self) -> bool {
+        matches!(self.kind, ConfigFile::Recipe) && self.unchanged_revision.is_none()
+    }
+}
+
+// Leave room for the rest of the comment. Even with JSON escaping, both the
+// CONFIG checkpoint and the frozen notification fit well below the KV limit.
+const DEFERRAL_BYTES: usize = 48 * 1024;
+
+fn deferred_lines(recipes: &[&PendingConfig]) -> Vec<String> {
+    // Reserve the keys first, sharing the remaining space between the reasons.
+    // Leave room for an explicit count if even the keys cannot all fit.
+    let mut remaining = DEFERRAL_BYTES - 64;
+    let overhead = recipes
+        .iter()
+        .map(|c| c.key.len() + "Recipe  not activated: .\n".len())
+        .sum();
+    let allowance = remaining.saturating_sub(overhead) / recipes.len();
+    let mut lines = Vec::new();
+    for config in recipes {
+        let reason = config
+            .refusal
+            .as_deref()
+            .unwrap_or("another recipe in this landing failed preflight");
+        let line = if reason.len() <= allowance {
+            format!("Recipe {} not activated: {reason}.", config.key)
+        } else {
+            let mut end = allowance.saturating_sub('…'.len_utf8());
+            while !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("Recipe {} not activated: {}…", config.key, &reason[..end])
+        };
+        if line.len() + 1 > remaining {
+            lines.push(format!(
+                "{} more recipes not activated.",
+                recipes.len() - lines.len()
+            ));
+            break;
+        }
+        remaining -= line.len() + 1;
+        lines.push(line);
+    }
+    lines
+}
+
+fn deferral_reason(readers: &[OldReader], missing: &[BuilderMissingTools]) -> Option<String> {
+    let readers = readers.iter().map(|gap| {
+        format!(
+            "builder {} (version {}) cannot read fields {}",
+            gap.builder,
+            gap.version,
+            gap.fields.join(", ")
+        )
+    });
+    let tools = missing.iter().map(|gap| {
+        let tools = gap
+            .missing
+            .iter()
+            .map(|tool| format!("tool:{}", tool.name))
+            .collect::<Vec<_>>();
+        format!("builder {} lacks {}", gap.builder, tools.join(", "))
+    });
+    let reason = readers.chain(tools).collect::<Vec<_>>().join(". ");
+    (!reason.is_empty()).then(|| hgl_ai_proto::redact::single_line(&reason, 2048))
+}
+
+impl ActivationOutcome {
+    /// Only standalone activation can override a refusal and report it as a warning.
+    fn preflight(
+        &mut self,
+        mode: &ActivationMode<'_>,
+        recipe: &Recipe,
+        text: &str,
+        builders: &[BuilderRecord],
+        now: i64,
+    ) -> Result<Option<String>> {
+        let repo = &recipe.repo;
+        let missing = preflight::missing_tools(recipe, builders, now);
+        let ActivationMode::Standalone(overrides) = mode else {
+            let readers = preflight::reader_gaps(repo, text, builders, now).map_err(invalid)?;
+            return Ok(deferral_reason(&readers, &missing));
+        };
+        self.old_readers.extend(
+            preflight::check_readers(repo, text, builders, now, overrides.allow_old_readers)
+                .map_err(invalid)?,
+        );
+        if !missing.is_empty() && !overrides.allow_missing {
+            return Err(invalid(format!(
+                "recipe {repo} was not activated; missing builder tools:\n{}\ninstall the missing tools or activate explicitly with --allow-missing",
+                preflight::diagnostics(&missing)
+            )));
+        }
+        self.missing_tools.extend(missing);
+        Ok(None)
+    }
 }
 
 async fn activate_configs<F: Forge>(
     forge: &F,
     settings: &Settings,
     bus: &Bus,
-    lock: Option<&LandLock>,
     repo: &str,
     merge_sha: &str,
-    options: ActivationOptions,
+    mode: ActivationMode<'_>,
 ) -> Result<ActivationOutcome> {
+    let lock = match &mode {
+        ActivationMode::Landing(landing) => Some(landing.lock),
+        ActivationMode::Standalone(_) => None,
+    };
     // The standalone hook supplies a bare SHA. Verify it before a contents 404 can
     // be interpreted as a missing recipe. The locked path has a confirmed LandedMerge.
-    let mut parent = if options.include_release {
+    let mut parent = if lock.is_some() {
         None
     } else {
         Some(first_parent(forge, repo, merge_sha).await.map_err(|e| {
@@ -169,20 +282,15 @@ async fn activate_configs<F: Forge>(
             ))
         })?)
     };
-    let mut last_main = None;
+    let mut outcome = ActivationOutcome::default();
     let mut pending = Vec::new();
-    let mut old_readers = Vec::new();
     let mut builders = None;
     let now = chrono::Utc::now().timestamp();
     let target_repos = target_repos(settings, bus, repo).await?;
     let configs = target_repos
         .into_iter()
         .map(|repo| (repo, ConfigFile::Recipe))
-        .chain(
-            options
-                .include_release
-                .then(|| (repo.to_string(), ConfigFile::Release)),
-        );
+        .chain(lock.map(|_| (repo.to_string(), ConfigFile::Release)));
     for (target_repo, config) in configs {
         let (path, key) = config.location(&target_repo);
         let Some(file) = forge.file_at(repo, &path, merge_sha).await? else {
@@ -203,7 +311,7 @@ async fn activate_configs<F: Forge>(
         // check the forge cannot then be overwritten from this snapshot.
         let active = bus.build_get(&key).await?;
         let main = forge.config_main_head(repo).await?;
-        last_main = Some(main.clone());
+        outcome.main = Some(main.clone());
         if main != merge_sha
             && !forge
                 .file_at(repo, &path, &main)
@@ -226,50 +334,55 @@ async fn activate_configs<F: Forge>(
             .filter(|entry| entry.value == bytes)
             .map(|entry| entry.revision);
         let validated = config.validate(&target_repo, text)?;
-        let missing = match (unchanged_revision, validated) {
+        let refusal = match (unchanged_revision, validated) {
             // An already-active identical write is confirmation, including the landing
             // retry after an operator's explicit override.
-            (Some(_), _) => Vec::new(),
+            (Some(_), _) | (None, None) => None,
             (None, Some(recipe)) => {
                 if builders.is_none() {
                     builders = Some(bus.builders().await?);
                 }
-                let builders = builders.as_ref().unwrap();
-                old_readers.extend(
-                    preflight::check_readers(
-                        &target_repo,
-                        text,
-                        builders,
-                        now,
-                        options.overrides.allow_old_readers,
-                    )
-                    .map_err(invalid)?,
-                );
-                preflight::missing_tools(&recipe, builders, now)
+                outcome.preflight(&mode, &recipe, text, builders.as_ref().unwrap(), now)?
             }
-            (None, None) => Vec::new(),
         };
-        if !missing.is_empty() && !options.overrides.allow_missing {
-            return Err(invalid(format!(
-                "recipe {target_repo} was not activated; missing builder tools:\n{}\ninstall the missing tools or activate explicitly with --allow-missing",
-                preflight::diagnostics(&missing)
-            )));
-        }
         pending.push(PendingConfig {
+            kind: config,
             target_repo,
             key,
             bytes,
             active_revision: active.map_or(0, |entry| entry.revision),
             unchanged_revision,
-            missing,
+            refusal,
         });
     }
 
-    // Every changed recipe has passed preflight before the first KV write. Each write
-    // still uses the revision observed above, so a concurrent activation fails its CAS.
-    let mut imports = Vec::new();
-    let mut missing_tools = Vec::new();
+    // Finish every read and validation before deciding for the whole recipe set.
+    // The release configuration remains independent of builder compatibility.
+    if let ActivationMode::Landing(landing) = mode {
+        let p = landing.progress;
+        let recipes: Vec<_> = pending.iter().filter(|c| c.needs_recipe_write()).collect();
+        if let Some((key, reason)) = recipes
+            .iter()
+            .find_map(|c| c.refusal.as_ref().map(|reason| (&c.key, reason)))
+        {
+            if p.recipe_writes_started != Some(false) {
+                return Err(invalid(format!(
+                    "recipe activation may have started; cannot defer {key}: {reason}"
+                )));
+            }
+            outcome.deferred = deferred_lines(&recipes);
+        } else if p.recipe_writes_started != Some(true) && !recipes.is_empty() {
+            // Checkpoint even a single write. A retry can discover more targets
+            // through newly active recipe keys.
+            p.recipe_writes_started = Some(true);
+            intent::step(bus, landing.lock, repo, landing.number, p).await?;
+        }
+    }
     for config in pending {
+        let is_release = matches!(config.kind, ConfigFile::Release);
+        if !outcome.deferred.is_empty() && config.needs_recipe_write() {
+            continue;
+        }
         if let Some(lock) = lock {
             lock.confirm("activating the landed repository configuration")
                 .await?;
@@ -288,7 +401,7 @@ async fn activate_configs<F: Forge>(
             }
             revision
         } else if let Some(lock) = lock
-            && config.key == release::config_key(repo)
+            && is_release
         {
             lock.build_fence()?
                 .update(bus, &config.key, &config.bytes, config.active_revision)
@@ -297,15 +410,23 @@ async fn activate_configs<F: Forge>(
             bus.build_update(&config.key, &config.bytes, config.active_revision)
                 .await?
         };
-        imports.push((config.target_repo, config.key, revision));
-        missing_tools.extend(config.missing);
+        if is_release {
+            outcome.release = Some((config.key, revision));
+        } else {
+            outcome.imports.push(ActivatedRecipe {
+                repo: config.target_repo,
+                key: config.key,
+                revision,
+            });
+        }
     }
-    Ok(ActivationOutcome {
-        main: last_main,
-        imports,
-        missing_tools,
-        old_readers,
-    })
+    Ok(outcome)
+}
+
+pub(crate) enum LandingRecipes {
+    Activated(Vec<(String, u64)>),
+    Unchanged,
+    Deferred(Vec<String>),
 }
 
 /// Compare the merge against its first parent, then import only content still on main.
@@ -316,28 +437,33 @@ pub(crate) async fn activate<F: Forge>(
     forge: &F,
     settings: &Settings,
     bus: &Bus,
-    lock: &LandLock,
+    landing: Landing<'_>,
     repo: &str,
     merge: &LandedMerge,
-) -> Result<Vec<(String, u64)>> {
+) -> Result<(LandingRecipes, Option<(String, u64)>)> {
     let outcome = activate_configs(
         forge,
         settings,
         bus,
-        Some(lock),
         repo,
         merge.merge(),
-        ActivationOptions {
-            include_release: true,
-            overrides: RecipeOverrides::default(),
-        },
+        ActivationMode::Landing(landing),
     )
     .await?;
-    Ok(outcome
-        .imports
-        .into_iter()
-        .map(|(_, key, revision)| (key, revision))
-        .collect())
+    let recipes = if !outcome.deferred.is_empty() {
+        LandingRecipes::Deferred(outcome.deferred)
+    } else if outcome.imports.is_empty() {
+        LandingRecipes::Unchanged
+    } else {
+        LandingRecipes::Activated(
+            outcome
+                .imports
+                .into_iter()
+                .map(|r| (r.key, r.revision))
+                .collect(),
+        )
+    };
+    Ok((recipes, outcome.release))
 }
 
 /// Commit-scoped recipe activation for a landed `merge_sha` on `source_repo` (no `Release`
@@ -362,30 +488,17 @@ pub async fn activate_recipes<F: Forge>(
         forge,
         settings,
         bus,
-        None,
         source_repo,
         merge_sha,
-        ActivationOptions {
-            include_release: false,
-            overrides,
-        },
+        ActivationMode::Standalone(overrides),
     )
     .await?;
-    let imported: Vec<ActivatedRecipe> = outcome
-        .imports
-        .into_iter()
-        .map(|(repo, key, revision)| ActivatedRecipe {
-            repo,
-            key,
-            revision,
-        })
-        .collect();
     Ok(RecipeActivation {
         source_repo: source_repo.to_string(),
         merge: merge_sha.to_string(),
         main: outcome.main,
-        unchanged: imported.is_empty(),
-        imported,
+        unchanged: outcome.imports.is_empty(),
+        imported: outcome.imports,
         missing_tools: outcome.missing_tools,
         old_readers: outcome.old_readers,
     })

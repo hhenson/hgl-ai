@@ -313,6 +313,380 @@ fn stop_stale_requires_local_proof_and_can_be_retried() {
     assert!(gone.status.success(), "{}", text(&gone));
 }
 
+#[cfg(feature = "integration-tests")]
+#[test]
+fn seat_local_orphans_with_missing_logs_need_a_matching_start_stamp() {
+    use hgl_ai_build::{orphan::ForegroundRun, store};
+    use hgl_ai_config::Config;
+    use hgl_ai_proto::build::{BuildStatus, Summary};
+
+    let Some(hub) = Hub::start("missing-run-evidence") else {
+        return;
+    };
+    let mut cfg = Config::load(&hub.config).unwrap();
+    cfg.seats.push(
+        toml::from_str("name = 'w1'\nrole = 'implementor'\nruntime = 'codex'\nmodel = 'test'")
+            .unwrap(),
+    );
+    cfg.save(&hub.config).unwrap();
+    let init = hub.run(&["init"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let id = "20991207-180003-cccccc";
+    let run: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": id, "repo": "demo", "host": cfg.host, "platform": platform(),
+        "executor": "local", "requester": "w1", "status": "running",
+        "started_at": "20991207T180003Z", "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    let stop = || hub.run(&["build", "stop", "--stale", id]);
+    let put = |s: &Summary| runtime.block_on(store::run_put(&bus, s)).unwrap();
+    let mut foreign = run.clone();
+    foreign.host = "other".into();
+    let mut builder = run.clone();
+    builder.builder_job = true;
+    let tree = cfg.work_root().unwrap().join("w1/demo-42");
+    std::fs::create_dir_all(&tree).unwrap();
+    put(&run);
+    let has_tree = stop();
+    assert!(!has_tree.status.success(), "{}", text(&has_tree));
+    std::fs::remove_dir(&tree).unwrap();
+
+    for ineligible in [&foreign, &builder] {
+        put(ineligible);
+        let refused = stop();
+        assert!(!refused.status.success(), "{}", text(&refused));
+    }
+    let mut legacy_builder = run.clone();
+    legacy_builder.id = "20991207-180004-dddddd".into();
+    legacy_builder.status = BuildStatus::Queued;
+    put(&legacy_builder);
+    legacy_builder.status = BuildStatus::Running;
+    put(&legacy_builder);
+    let refused = hub.run(&["build", "stop", "--stale", &legacy_builder.id]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+
+    put(&run);
+
+    // A legacy invocation can still be running with logs outside the known roots.
+    let log = hub.dir.0.join("custom-logs").join(id);
+    std::fs::create_dir_all(&log).unwrap();
+    store::write_status(&log, &run).unwrap();
+    std::fs::write(log.join("pid"), std::process::id().to_string()).unwrap();
+    let unproven = stop();
+    assert!(!unproven.status.success(), "{}", text(&unproven));
+    std::fs::remove_file(log.join("pid")).unwrap();
+    std::fs::remove_file(log.join("status.json")).unwrap();
+    std::fs::remove_dir(&log).unwrap();
+
+    let supervisor = ForegroundRun::register(&cfg, id).unwrap();
+    supervisor.record_start(&run).unwrap();
+    let locked = stop();
+    assert!(!locked.status.success(), "{}", text(&locked));
+    assert_eq!(
+        runtime.block_on(store::run_get(&bus, id)).unwrap(),
+        Some(run)
+    );
+    drop(supervisor);
+    let stopped = stop();
+    assert!(stopped.status.success(), "{}", text(&stopped));
+    assert_eq!(
+        runtime
+            .block_on(store::run_get(&bus, id))
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Stopped
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn tree_remove_reconciles_only_its_seats_local_records_before_removing_logs() {
+    use hgl_ai_build::store;
+    use hgl_ai_proto::build::{BuildStatus, Summary};
+
+    let Some(hub) = Hub::start("tree-run-cleanup") else {
+        return;
+    };
+    let init = hub.run(&["init"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let tree = cfg.work_root().unwrap().join("w1/demo-42");
+    let mut run: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": "20991207-180003-cccccc", "repo": "demo", "host": cfg.host,
+        "platform": platform(), "executor": "local", "requester": "w1", "status": "running",
+        "started_at": "20991207T180003Z", "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    let log = tree.join("build-logs").join(&run.id);
+    std::fs::create_dir_all(&log).unwrap();
+    store::write_status(&log, &run).unwrap();
+    std::fs::write(log.join("pid"), i32::MAX.to_string()).unwrap();
+    runtime.block_on(store::run_put(&bus, &run)).unwrap();
+    let id = run.id.clone();
+
+    run.id = "20991207-180004-dddddd".into();
+    run.requester = Some("w2".into());
+    let other_log = cfg
+        .work_root()
+        .unwrap()
+        .join("w2/demo-42/build-logs")
+        .join(&run.id);
+    std::fs::create_dir_all(&other_log).unwrap();
+    store::write_status(&other_log, &run).unwrap();
+    std::fs::write(other_log.join("pid"), i32::MAX.to_string()).unwrap();
+    runtime.block_on(store::run_put(&bus, &run)).unwrap();
+
+    let removed = hub.run(&["tree", "remove", "w1", "demo", "42"]);
+    assert!(removed.status.success(), "{}", text(&removed));
+    assert!(!tree.exists());
+    assert_eq!(
+        runtime
+            .block_on(store::run_get(&bus, &id))
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Stopped
+    );
+    assert_eq!(
+        runtime.block_on(store::run_get(&bus, &run.id)).unwrap(),
+        Some(run.clone())
+    );
+
+    // The connection succeeds, but this hub has no build or tree buckets.
+    let unavailable = Hub::start("unprovisioned-hub").unwrap();
+    let mut offline = cfg.clone();
+    offline.hub = hgl_ai_config::Config::load(&unavailable.config)
+        .unwrap()
+        .hub;
+    let blocked = hub.dir.0.join("blocked-data");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    offline.paths.data_dir = blocked.display().to_string();
+    offline.save(&unavailable.config).unwrap();
+    let refused = unavailable.run(&["tree", "remove", "w2", "demo", "42"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("retaining local build evidence before removal"));
+    assert!(other_log.join("pid").is_file());
+    assert!(other_log.join("status.json").is_file());
+    offline.paths.data_dir.clone_from(&cfg.paths.data_dir);
+    offline.save(&unavailable.config).unwrap();
+    let pid = other_log.join("pid");
+    std::fs::remove_file(&pid).unwrap();
+    std::os::unix::fs::symlink("pid", &pid).unwrap();
+    let refused = unavailable.run(&["tree", "remove", "w2", "demo", "42"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("retaining local build evidence before removal"));
+    assert!(pid.is_symlink());
+    assert!(other_log.join("status.json").is_file());
+    std::fs::remove_file(&pid).unwrap();
+    std::fs::write(&pid, i32::MAX.to_string()).unwrap();
+
+    // A stale stop can hold this empty marker while trying to publish its update.
+    let busy = hgl_ai_build::orphan::ForegroundRun::register(&cfg, &run.id).unwrap();
+    let refused = unavailable.run(&["tree", "remove", "w2", "demo", "42"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("marker is held"),
+        "{}",
+        text(&refused)
+    );
+    assert!(other_log.join("pid").is_file());
+    assert!(other_log.join("status.json").is_file());
+    drop(busy);
+    let removed = unavailable.run(&["tree", "remove", "w2", "demo", "42"]);
+    assert!(removed.status.success(), "{}", text(&removed));
+    assert!(text(&removed).contains("local build reconciliation deferred"));
+    assert!(!other_log.exists());
+    let stopped = hub.run(&["build", "stop", "--stale", &run.id]);
+    assert!(stopped.status.success(), "{}", text(&stopped));
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn a_sandboxed_foreground_build_with_custom_logs_is_reconciled_from_its_tree() {
+    use hgl_ai_proto::Seat;
+    use hgl_ai_proto::build::BuildStatus;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let hub = Hub::start("sandboxed-foreground").unwrap();
+    let init = hub.run(&["init"]);
+    assert!(init.status.success(), "{}", text(&init));
+    let cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    let tree = cfg.work_root().unwrap().join("w1/demo-42");
+    let src = tree.join("src");
+    let home = tree.join("seat-home");
+    let custom_logs = tree.join("custom-logs");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let _turn = hgl_ai_bridge::lock::FileLock::turn(&tree.join("turn.lock"))
+        .unwrap()
+        .unwrap();
+    let blocked = hub.dir.0.join("blocked-data");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    let mut seat_cfg = cfg.clone();
+    seat_cfg.paths.data_dir = blocked.display().to_string();
+    seat_cfg.save(&hub.config).unwrap();
+
+    let fifo = tree.join("release");
+    let fifo_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the test owns this scratch path and passes a NUL-terminated name.
+    assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) }, 0);
+    let recipe = tree.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        format!(
+            r#"repo = "demo"
+[[step]]
+name = "held"
+run = 'read -r signal < "$HGL_TEST_RELEASE"'
+env = {{ HGL_TEST_RELEASE = {} }}
+"#,
+            toml::Value::String(fifo.display().to_string())
+        ),
+    )
+    .unwrap();
+
+    let args = [
+        "build",
+        "run",
+        "demo",
+        "--id",
+        "20991207-180003-cccccc",
+        "--recipe",
+        recipe.to_str().unwrap(),
+        "--dir",
+        src.to_str().unwrap(),
+        "--log-dir",
+        custom_logs.to_str().unwrap(),
+    ];
+    let mut cmd = hub.cmd(&args);
+    #[cfg(target_os = "macos")]
+    if !hgl_ai_seatbelt::probe::is_confined().unwrap() {
+        cmd = in_scratch(Command::new(hgl_ai_seatbelt::EXEC));
+        cmd.arg("-D")
+            .arg(format!("HOST_DATA={}", cfg.data_dir().unwrap().display()))
+            .args([
+                "-p",
+                r#"(version 1)(allow default)(deny file-write* (subpath (param "HOST_DATA")))"#,
+            ])
+            .arg(env!("CARGO_BIN_EXE_hgl-ai"))
+            .arg("--config")
+            .arg(&hub.config)
+            .args(args)
+            .env_remove("HGL_AI_HUB_CREDENTIAL")
+            .env(hgl_ai_config::install::TEST_BUNDLED_PROFILE, "1");
+    }
+    cmd.current_dir(&src)
+        .env("HOME", &home)
+        .env("HGL_AI_TASK_DIR", &tree)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "fixture")
+        .stdin(Stdio::null());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    let id = "20991207-180003-cccccc";
+    let mut child = {
+        let _runtime = runtime.enter();
+        tokio::process::Command::from(cmd)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    runtime.block_on(async {
+        tokio::select! {
+            run = bus.wait_run(id, |run| run.status == BuildStatus::Running) => { run.unwrap(); }
+            res = child.wait() => panic!("foreground build exited before publishing progress: {res:?}"),
+        }
+    });
+    assert!(tree.join("build-logs/.live").join(id).is_file());
+    cfg.save(&hub.config).unwrap();
+    let refused = hub.run(&["build", "stop", "--stale", id]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+
+    // Opening the writer synchronizes with the step. Closing it releases the
+    // step after the foreground supervisor has been killed and reaped.
+    let release = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    runtime.block_on(child.kill()).unwrap();
+    drop(release);
+    runtime
+        .block_on(hgl_ai_build::orphan::stop_tree_runs(
+            &bus,
+            &cfg,
+            &Seat::new("w1").unwrap(),
+            &tree,
+        ))
+        .unwrap();
+    let stopped = runtime
+        .block_on(hgl_ai_build::store::run_get(&bus, id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.status, BuildStatus::Stopped);
+    assert!(tree.exists());
+
+    // If even the recovery registry is unavailable, the final summary and
+    // explicit notification still reach the hub.
+    std::fs::write(src.join("README.md"), "fixture\n").unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "fixture"]);
+    seat_cfg.save(&hub.config).unwrap();
+    std::fs::write(
+        &recipe,
+        "repo = 'demo'\n[[step]]\nname = 'finish'\nrun = 'true'\n",
+    )
+    .unwrap();
+    let registry = tree.join("build-logs/.live");
+    std::fs::remove_dir(&registry).unwrap();
+    std::fs::write(&registry, "not a directory").unwrap();
+    for (final_id, in_tree) in [
+        ("20991207-180004-dddddd", false),
+        ("20991207-180005-eeeeee", true),
+    ] {
+        let mut cmd = hub.cmd(&[
+            "build",
+            "run",
+            "demo",
+            "--id",
+            final_id,
+            "--recipe",
+            recipe.to_str().unwrap(),
+            "--dir",
+            src.to_str().unwrap(),
+            "--log-dir",
+            custom_logs.to_str().unwrap(),
+            "--build-dir",
+            tree.join("fallback-build").to_str().unwrap(),
+            "--notify",
+            "w2",
+            "--issue",
+            "42",
+        ]);
+        if in_tree {
+            cmd.env("HGL_AI_TASK_DIR", &tree).env("HGL_AI_SEAT", "w1");
+        }
+        let completed = cmd.output().unwrap();
+        assert!(completed.status.success(), "{}", text(&completed));
+        assert!(text(&completed).contains("cannot publish live progress"));
+        let summary = runtime
+            .block_on(hgl_ai_build::store::run_get(&bus, final_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.status, BuildStatus::Pass);
+        let history = runtime
+            .block_on(bus.build_history(&hgl_ai_proto::build::run_key(final_id)))
+            .unwrap();
+        assert_eq!(history.len(), 1);
+    }
+    let receipts = runtime
+        .block_on(bus.read_notes(&[Seat::new("w2").unwrap()], 1, 10, Duration::ZERO))
+        .unwrap();
+    assert_eq!(receipts.len(), 2);
+}
+
 /// hgl-ai#1066: the nightly comparison reads the separate cold and warm verdicts of the
 /// exact head, main and recipe, reports a difference, and agrees when their words agree.
 #[cfg(feature = "integration-tests")]

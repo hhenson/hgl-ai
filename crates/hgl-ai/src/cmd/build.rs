@@ -182,6 +182,9 @@ struct RunArgs {
     /// Run every step, not stopping at the first failure.
     #[arg(long)]
     keep_going: bool,
+    /// Keep this task build running if a newer commit replaces its PR head.
+    #[arg(long)]
+    measurement: bool,
     /// Print the build id and return; `build status|wait ID` follow it.
     #[arg(long)]
     detach: bool,
@@ -343,13 +346,7 @@ enum RecipeCmd {
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Cmd::Run(mut a) => {
-            if a.platform.is_none()
-                && in_turn()
-                && let Some(head) = pushed_task_head(&a)
-            {
-                a.platform = Some(Target::Auto);
-                a.head = Some(head);
-            }
+            route_pushed_build(&mut a, in_turn())?;
             if a.platform.is_some() {
                 run_remote(ctx, *a).await
             } else if worktree_enabled(ctx)? {
@@ -1103,11 +1100,18 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     std::fs::create_dir_all(&run_dir)?;
     let foreground = if let Some(config) = cfg.as_ref().filter(|_| bus.is_some()) {
-        match hgl_ai_build::orphan::ForegroundRun::register(config, &id) {
+        use hgl_ai_build::orphan::{ForegroundRegistrationError, ForegroundRun};
+        let task =
+            task_dir().filter(|_| std::env::var_os("HGL_AI_SEAT").is_some_and(|s| !s.is_empty()));
+        let registered = match task {
+            Some(tree) => ForegroundRun::register_in_tree(&tree, &id),
+            None => ForegroundRun::register(config, &id),
+        };
+        match registered {
             Ok(run) => Some(Arc::new(run)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            Err(e @ ForegroundRegistrationError::Busy) => return Err(e.into()),
             Err(e) => {
-                tracing::warn!("registering build {id} for recovery: {e}");
+                eprintln!("hgl-ai: build {id} cannot publish live progress: {e}");
                 None
             }
         }
@@ -1221,7 +1225,11 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let bus = bus.map(Arc::new);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
     let fwd = {
-        let (bus, dir, foreground) = (bus.clone(), run_dir.clone(), foreground.clone());
+        let (bus, dir, foreground) = (
+            bus.clone().filter(|_| foreground.is_some()),
+            run_dir.clone(),
+            foreground.clone(),
+        );
         tokio::spawn(async move {
             let mut warned = false;
             let mut recorded = false;
@@ -1230,11 +1238,14 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
                 if !recorded && let Some(run) = &foreground {
                     match run.record_start(&s) {
                         Ok(()) => recorded = true,
-                        Err(e) => tracing::warn!("recording the start of build {}: {e}", s.id),
+                        Err(e) => {
+                            tracing::warn!("recording the start of build {}: {e}", s.id);
+                            continue;
+                        }
                     }
                 }
                 if let Some(b) = &bus
-                    && let Err(e) = store::run_put(b, &s).await
+                    && let Err(e) = store::run_put_foreground_progress(b, &s).await
                     && !warned
                 {
                     eprintln!("hgl-ai: keeping the run on the hub: {e}");
@@ -1379,6 +1390,7 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         } else {
             WORKTREE_BUILD_VERSION
         },
+        measurement: false,
         worktree_trigger,
         at_ready: false,
         train_base: Vec::new(),
@@ -1466,6 +1478,20 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
+fn route_pushed_build(a: &mut RunArgs, turn: bool) -> anyhow::Result<()> {
+    if a.platform.is_none()
+        && turn
+        && let Some(head) = pushed_task_head(a)
+    {
+        a.platform = Some(Target::Auto);
+        a.head = Some(head);
+    }
+    if a.measurement && a.platform.is_none() {
+        anyhow::bail!("--measurement requires a pushed build (use --platform auto)");
+    }
+    Ok(())
+}
+
 /// Only clean, published task commits travel. Leave local options, unknown
 /// origins and work in progress on the existing foreground/snapshot paths.
 fn pushed_task_head(a: &RunArgs) -> Option<String> {
@@ -1517,6 +1543,21 @@ fn pushed_task_head(a: &RunArgs) -> Option<String> {
     (!refs.is_empty()).then_some(head)
 }
 
+// Apply before explicit selection and the SDK fallback too. Older builders
+// terminate an unknown envelope without recording a run or sending a receipt.
+fn require_measurement_support(
+    builders: &mut Vec<hgl_ai_proto::build::BuilderRecord>,
+) -> anyhow::Result<()> {
+    builders.retain(|b| b.measurement_jobs);
+    if builders.is_empty() {
+        return Err(NotReady(
+            "no matching builder advertises support for --measurement (job version 6)".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let platform = match a.platform.expect("checked") {
         Target::Platform(p) => Some(p),
@@ -1561,6 +1602,9 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     builders.retain(|b| {
         platform.is_none_or(|p| p == b.platform) && a.builder.as_ref().is_none_or(|l| l == &b.label)
     });
+    if a.measurement {
+        require_measurement_support(&mut builders)?;
+    }
     if a.builder.is_none() {
         builders = request::committed(&bus, builders).await?;
     }
@@ -1568,10 +1612,13 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let mut job = BuildJob {
+        measurement: a.measurement,
         worktree_trigger: a.steps.is_some().then_some(Trigger::Manual),
         at_ready: false,
         train_base: Vec::new(),
-        v: if a.steps.is_some() {
+        v: if a.measurement {
+            hgl_ai_proto::build::MEASUREMENT_BUILD_VERSION
+        } else if a.steps.is_some() {
             hgl_ai_proto::build::EXPLICIT_BUILD_VERSION
         } else if a.cold {
             COLD_BUILD_VERSION
@@ -1682,8 +1729,10 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         let next = if retried || a.builder.is_some() {
             None
         } else {
+            let mut candidates = bus.builders().await?;
+            candidates.retain(|b| !job.measurement || b.measurement_jobs);
             hgl_ai_build::request::reroute(
-                &bus.builders().await?,
+                &candidates,
                 &stored.recipe,
                 &s,
                 platform,
@@ -1984,6 +2033,7 @@ async fn compare(ctx: &Ctx, a: CompareArgs) -> anyhow::Result<i32> {
             None => {
                 let id = new_build_id();
                 let job = BuildJob {
+                    measurement: false,
                     worktree_trigger: None,
                     at_ready: false,
                     train_base: Vec::new(),
@@ -3177,6 +3227,15 @@ mod tests {
         assert!(allowed(Some("seat"), "w1"));
         assert!(allowed(Some("controller"), "chief"));
         assert!(allowed(Some("console"), "ops"));
+        let ahead = |role| {
+            may_cancel(
+                Some(role),
+                &Seat::new("controller").unwrap(),
+                Some("hub, ahead"),
+            )
+        };
+        assert!(ahead("controller") && ahead("console"));
+        assert!(!ahead("seat") && !ahead("controller-bridge"));
         for seat in ["w10", "controller", "operator", "console"] {
             assert!(!allowed(Some("seat"), seat));
             assert!(!allowed(None, seat));
@@ -3518,6 +3577,14 @@ mod tests {
             .a
     }
 
+    #[test]
+    fn detached_measurement_never_falls_back_to_a_snapshot() {
+        let mut local = run_args(&["--measurement", "--detach"]);
+        assert!(route_pushed_build(&mut local, true).is_err());
+        let mut remote = run_args(&["--measurement", "--detach", "--platform", "auto"]);
+        route_pushed_build(&mut remote, true).unwrap();
+    }
+
     /// hgl-ai#1797: only an implementor's whole-recipe foreground build in a turn.
     #[test]
     fn holds_turn_applies_to_an_implementors_whole_build_in_a_turn() {
@@ -3561,9 +3628,11 @@ mod tests {
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
             running_version: String::new(),
+            running_commit: None,
             started_at: String::new(),
             pid: None,
             projected_bases: true,
+            measurement_jobs: true,
             recipe_schema: None,
             power: Default::default(),
             label: label.into(),
@@ -3594,6 +3663,19 @@ mod tests {
             remote_boot: None,
             restart_window: None,
         }
+    }
+
+    #[test]
+    fn explicit_measurement_rejects_a_legacy_builder_before_publish() {
+        let mut old = rec("old", Platform::Macos, true, 0);
+        old.measurement_jobs = false;
+        let mut pinned = vec![old.clone()];
+        let error = require_measurement_support(&mut pinned).unwrap_err();
+        assert!(error.to_string().contains("--measurement"));
+        let mut mixed = vec![old, rec("new", Platform::Macos, true, 1)];
+        require_measurement_support(&mut mixed).unwrap();
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].label, "new");
     }
 
     #[test]

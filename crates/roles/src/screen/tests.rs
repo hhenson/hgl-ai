@@ -165,6 +165,8 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
         closed: Arc::new(hgl_ai_tree::stale::Unknown),
         pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: Arc::new(|_: &str, _: u64| panic!("the screen has no issue-title lookup")),
+        pulls: Arc::new(hgl_ai_tree::stale::Unknown),
+        ready: Arc::new(hgl_ai_tree::stale::Unknown),
     };
     let mut opts = Options::from_config(&cfg);
     opts.scripted_cli_root = Some(work);
@@ -1022,6 +1024,7 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
     );
     other.bridge = Some(hgl_ai_proto::BridgeInstance {
         running_version: String::new(),
+        running_commit: None,
         started_at: String::new(),
         id: "abcd1234.replacement".into(),
         pid: 42,
