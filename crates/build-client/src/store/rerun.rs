@@ -228,7 +228,9 @@ async fn fence_pending(bus: &Bus, failure: &Failure, id: &str) -> Result<bool, S
 /// Refresh the index revision even for a replay. A publisher that observed
 /// the run after an eviction fence must invalidate the evictor's index CAS.
 async fn append(bus: &Bus, key: &str, id: &str, failure: &Failure) -> Result<(), StoreError> {
-    for _ in 0..16 {
+    let mut attempts_left = 16;
+    loop {
+        attempts_left -= 1;
         let entry = bus.verdict_get(key).await?;
         let (value, rev) = entry.map(|e| (e.value, e.revision)).unwrap_or_default();
         let mut ids: Vec<_> = candidates(&value).collect();
@@ -246,6 +248,15 @@ async fn append(bus: &Bus, key: &str, id: &str, failure: &Failure) -> Result<(),
                 if (winner.is_none() || oldest_won)
                     && !Box::pin(fence_pending(bus, failure, ids[evict])).await?
                 {
+                    // A stale selection also needs the publisher's retry
+                    // path if contention outlasts this local retry budget.
+                    if attempts_left == 0 {
+                        return Err(BusError::Conflict {
+                            key: key.to_owned(),
+                            expected: rev,
+                        }
+                        .into());
+                    }
                     continue;
                 }
                 ids.remove(evict);
@@ -254,11 +265,10 @@ async fn append(bus: &Bus, key: &str, id: &str, failure: &Failure) -> Result<(),
         }
         match bus.verdict_update(key, &ids.join(" "), rev).await {
             Ok(_) => return Ok(()),
-            Err(BusError::Conflict { .. }) => continue,
+            Err(BusError::Conflict { .. }) if attempts_left > 0 => continue,
             Err(e) => return Err(e.into()),
         }
     }
-    Err(StoreError::Other("rerun index changed repeatedly".into()))
 }
 
 pub(super) async fn eligible(

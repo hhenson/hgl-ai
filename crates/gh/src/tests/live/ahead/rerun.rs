@@ -455,6 +455,81 @@ async fn rerun_reoffered_after_the_failure_counts_by_delivery() {
 }
 
 #[tokio::test]
+async fn rerun_allows_a_supplemental_cold_comparison_but_requires_the_warm_replacement() {
+    use hgl_ai_proto::build::{COLD_BUILD_VERSION, StepStatus, StepSummary, reply_seat};
+    let t = Rig::manual(false).await;
+    let bus = &t.r.b;
+    let report = t.ask("7").await;
+    let gate = t.jobs().await.remove(0);
+    let mut run = t.run(&gate).await;
+    run.tree = Some(report.positions[0].tree.clone());
+    run.base_sha.clone_from(&gate.base);
+    run.total_steps = Some(1);
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    run.status = BuildStatus::Fail;
+    assert!(
+        runs::verdict_put_claimed(bus, &gate, &run, None, 41)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, &run, &gate, 41).await.unwrap());
+
+    let mut retry = gate.clone();
+    retry.verdict = None;
+    retry.at_ready = false;
+    retry.id = "20261215-123400-00002a".into();
+    retry.reply_to = reply_seat(&retry.id).unwrap();
+    run.id.clone_from(&retry.id);
+    run.status = BuildStatus::Pass;
+    run.steps[0].status = StepStatus::Pass;
+    assert!(runs::run_put_claimed(bus, &run, &retry, 42).await.unwrap());
+
+    let mut cold = gate.clone();
+    cold.v = COLD_BUILD_VERSION;
+    cold.cold = true;
+    cold.at_ready = false;
+    cold.id = "20261215-123401-00002b".into();
+    cold.reply_to = reply_seat(&cold.id).unwrap();
+    run.id.clone_from(&cold.id);
+    assert!(
+        runs::verdict_put_claimed(bus, &cold, &run, None, 43)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, &run, &cold, 43).await.unwrap());
+
+    let fx = t.queue_forge(false);
+    let ask = |required: &str, extra: &str| {
+        format!(
+            "Land: demo#7 head {}\nBuilds: {} {required}\n{extra}",
+            t.r.head, t.r.name
+        )
+    };
+    for body in [
+        ask(&retry.id, &format!("Cold comparison {}", cold.id)),
+        ask(&format!("{} {}", retry.id, cold.id), ""),
+    ] {
+        let verified = verify_ask(&fx, bus, 7, &t.r.head, body)
+            .await
+            .unwrap()
+            .unwrap();
+        for id in [&gate.id, &retry.id, &cold.id] {
+            assert!(verified.text().contains(id));
+        }
+    }
+    for extra in ["", &format!("Rerun {}", retry.id)] {
+        let err = verify_ask(&fx, bus, 7, &t.r.head, ask(&cold.id, extra))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("missing gate verdict citations"),
+            "{err}"
+        );
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn rerun_at_or_below_the_failure_delivery_cannot_clear_it() {
     use hgl_ai_proto::build::{StepStatus, StepSummary, move_key, reply_seat, run_key};
     let t = Rig::manual(false).await;
