@@ -53,6 +53,12 @@ pub struct Builder {
     /// Maximum retained Cargo intermediates on this builder, in GiB. Zero disables it.
     #[serde(default = "cache_gib", skip_serializing_if = "is_default_cache_gib")]
     pub cargo_cache_gib: u32,
+    /// Lane-wide budget for C++ candidates and seeds. Zero disables both.
+    #[serde(
+        default = "cxx_cache_gib",
+        skip_serializing_if = "is_default_cxx_cache_gib"
+    )]
+    pub cxx_cache_gib: u32,
     /// SDK name to its prefix on this host: `needs = ["sdk:hgraph"]` is met when it is
     /// set, and steps see it as `HGL_SDK_HGRAPH`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -111,6 +117,7 @@ impl Default for Builder {
             worktree: false,
             snapshot_dir: None,
             cargo_cache_gib: cache_gib(),
+            cxx_cache_gib: cxx_cache_gib(),
             sdk: BTreeMap::new(),
             toolchains: default_toolchains(),
             remote: Vec::new(),
@@ -242,6 +249,12 @@ fn one() -> u32 {
 }
 fn is_one(n: &u32) -> bool {
     *n == 1
+}
+fn cxx_cache_gib() -> u32 {
+    96
+}
+fn is_default_cxx_cache_gib(n: &u32) -> bool {
+    *n == cxx_cache_gib()
 }
 fn cache_gib() -> u32 {
     32
@@ -783,6 +796,9 @@ cargo_cache_gib = 7
         );
         assert!(!Builder::default().worktree);
         assert_eq!(b.cargo_cache_gib, 32);
+        assert_eq!(b.cxx_cache_gib, 96);
+        let disabled: Builder = toml::from_str("cxx_cache_gib = 0").unwrap();
+        assert_eq!(disabled.cxx_cache_gib, 0);
         assert_eq!(b.remote[0].cargo_cache_gib, 7);
         let mut bad = b.clone();
         bad.remote[0].shell = "cmd".into();

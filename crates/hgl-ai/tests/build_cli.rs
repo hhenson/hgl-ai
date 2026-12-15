@@ -2323,19 +2323,19 @@ fn detach_inside_a_turn_is_refused() {
 #[cfg(feature = "integration-tests")]
 #[test]
 fn turn_term_stops_a_local_build_without_a_failure_verdict() {
-    turn_term_build(false, false, None);
+    turn_term_build(false, false);
 }
 
 #[cfg(feature = "integration-tests")]
 #[test]
 fn turn_term_preserves_an_earlier_failure() {
-    turn_term_build(true, false, None);
+    turn_term_build(true, false);
 }
 
 #[cfg(feature = "integration-tests")]
 #[test]
 fn turn_sigint_then_term_stops_a_local_build() {
-    turn_term_build(false, true, None);
+    turn_term_build(false, true);
 }
 
 #[cfg(all(feature = "integration-tests", target_os = "linux"))]
@@ -2345,9 +2345,13 @@ fn turn_term_preserves_an_earlier_failure_under_contention() {
     // SAFETY: the zeroed mask is valid and the syscall writes up to its size.
     let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::sched_getaffinity(0, size, &mut allowed) }, 0);
-    let cpu = (0..libc::CPU_SETSIZE as usize)
-        .find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &allowed) })
-        .expect("at least one CPU is allowed");
+    let cpus: Vec<_> = (0..libc::CPU_SETSIZE as usize)
+        .filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &allowed) })
+        .collect();
+    assert!(!cpus.is_empty(), "at least one CPU is allowed");
+    // Keep all workers on one CPU, but spread independent suite processes across
+    // the allowed CPUs so concurrent builder jobs do not all select the first one.
+    let cpu = cpus[std::process::id() as usize % cpus.len()];
     // SAFETY: the selected CPU is within the mask and zeroed is an empty mask.
     let mut one_cpu: libc::cpu_set_t = unsafe { std::mem::zeroed() };
     unsafe { libc::CPU_SET(cpu, &mut one_cpu) };
@@ -2360,32 +2364,124 @@ fn turn_term_preserves_an_earlier_failure_under_contention() {
             scope.spawn(move || {
                 // SAFETY: pid 0 sets only this thread's mask to one allowed CPU.
                 assert_eq!(unsafe { libc::sched_setaffinity(0, size, &one_cpu) }, 0);
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
                 for _ in 0..10 {
                     assert!(Instant::now() < deadline, "contention test timed out");
-                    turn_term_build(true, false, Some(deadline));
+                    runtime.block_on(contended_turn_term_build(deadline));
                 }
             });
         }
     });
 }
 
-#[cfg(feature = "integration-tests")]
-fn turn_term_build(
-    earlier_failure: bool,
-    interrupt_first: bool,
-    contention_deadline: Option<Instant>,
-) {
-    use std::os::unix::process::CommandExt;
+#[cfg(all(feature = "integration-tests", target_os = "linux"))]
+async fn contended_turn_term_build(deadline: Instant) {
+    use hgl_ai_test_hub::signal::{Gate, Signal};
 
     let dir = Scratch::new("turn-term");
     let src = dir.0.join("src");
     std::fs::create_dir_all(&src).unwrap();
-    let recipe = dir.0.join("recipe.toml");
+    let ready = Signal::new(&src.join("ready.fifo"));
+    let hold = Gate::new(&src.join("hold.fifo"));
+    let command = turn_term_command(
+        &dir.0,
+        true,
+        "echo started > ready.fifo && read -r token < hold.fifo",
+    );
+    let mut child = tokio::process::Command::from(command)
+        // This non-Git fixture uses shell builtins. Keep Git probes and systemd
+        // out of every invocation so the contention is between Rlimit builds.
+        .env("PATH", &dir.0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap() as i32;
+
+    // Both phases share the original watchdog for all workers and iterations.
+    let mut phase = "fixture readiness";
+    let result = tokio::time::timeout_at(deadline.into(), async {
+        tokio::select! {
+            biased;
+            status = child.wait() => return Err(status.unwrap()),
+            marker = ready.next() => assert_eq!(marker, "started"),
+        }
+        phase = "child exit after SIGTERM";
+        // SAFETY: the child leads the process group created for this build.
+        assert_eq!(unsafe { libc::kill(-pid, libc::SIGTERM) }, 0);
+        child.wait().await.unwrap();
+        Ok(())
+    })
+    .await;
+
+    let failure = match result {
+        Ok(Ok(())) => None,
+        Ok(Err(status)) => Some(format!("build exited before {phase} with {status}")),
+        Err(_) => Some(format!("deadline waiting for {phase}")),
+    };
+    if let Some(failure) = failure {
+        let state = match child.try_wait().unwrap() {
+            Some(status) => status.to_string(),
+            None => {
+                // SAFETY: the unreaped child still owns its process group.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+                "still running".to_owned()
+            }
+        };
+        // Release any step still waiting on the FIFO during cleanup.
+        drop(hold);
+        let output = child.wait_with_output().await.unwrap();
+        panic!(
+            "{failure}; child {pid} was {state} before cleanup: {}",
+            text(&output)
+        );
+    }
+    assert_turn_term_result(child.wait_with_output().await.unwrap(), true);
+}
+
+#[cfg(feature = "integration-tests")]
+fn turn_term_command(dir: &Path, earlier_failure: bool, step: &str) -> Command {
+    use std::os::unix::process::CommandExt;
+
+    let src = dir.join("src");
+    let recipe = dir.join("recipe.toml");
     let first = if earlier_failure {
         "[[step]]\nname = \"fail\"\nrun = \"exit 1\"\n"
     } else {
         ""
     };
+    std::fs::write(
+        &recipe,
+        format!("repo = \"demo\"\n{first}[[step]]\nname = \"test\"\nrun = \"{step}\"\n"),
+    )
+    .unwrap();
+    let mut command = hgl_ai();
+    command
+        .args(["--json", "build", "run", "demo", "--keep-going", "--recipe"])
+        .arg(&recipe)
+        .arg("--dir")
+        .arg(&src)
+        .arg("--log-dir")
+        .arg(dir.join("logs"))
+        .arg("--build-dir")
+        .arg(dir.join("build"))
+        .env("HGL_AI_CONFIG", dir.join("none.toml"))
+        .env("HGL_AI_TURN", "test-turn")
+        .env_remove("HGL_AI_TASK_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    command
+}
+
+#[cfg(feature = "integration-tests")]
+fn turn_term_build(earlier_failure: bool, interrupt_first: bool) {
+    let dir = Scratch::new("turn-term");
+    let src = dir.0.join("src");
+    std::fs::create_dir_all(&src).unwrap();
     let _hold_fifo = if interrupt_first {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
@@ -2420,37 +2516,14 @@ fn turn_term_build(
     } else {
         "echo started; sleep 60"
     };
-    std::fs::write(
-        &recipe,
-        format!("repo = \"demo\"\n{first}[[step]]\nname = \"test\"\nrun = \"{step}\"\n"),
-    )
-    .unwrap();
     let logs = dir.0.join("logs");
-    let mut command = hgl_ai();
-    command
-        .args(["--json", "build", "run", "demo", "--keep-going", "--recipe"])
-        .arg(&recipe)
-        .arg("--dir")
-        .arg(&src)
-        .arg("--log-dir")
-        .arg(&logs)
-        .arg("--build-dir")
-        .arg(dir.0.join("build"))
-        .env("HGL_AI_CONFIG", dir.0.join("none.toml"))
-        .env("HGL_AI_TURN", "test-turn")
-        .env_remove("HGL_AI_TASK_DIR")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    if contention_deadline.is_some() {
-        // An empty runtime directory forces the Rlimit path even with systemd installed.
-        command.env("XDG_RUNTIME_DIR", &dir.0);
-    }
-    let mut child = command.spawn().unwrap();
+    let mut child = turn_term_command(&dir.0, earlier_failure, step)
+        .spawn()
+        .unwrap();
     let pid = child.id() as i32;
-    let deadline = contention_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(15));
-    let poll = Duration::from_millis(if contention_deadline.is_some() { 2 } else { 20 });
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let expired = || Instant::now() >= deadline;
+    let poll = Duration::from_millis(20);
     let step_logged = |marker: &str| {
         std::fs::read_dir(&logs)
             .ok()
@@ -2470,7 +2543,7 @@ fn turn_term_build(
         if step_logged("started") {
             break;
         }
-        if Instant::now() >= deadline {
+        if expired() {
             // SAFETY: signal only the process group created for this build.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
             let output = child.wait_with_output().unwrap();
@@ -2492,7 +2565,7 @@ fn turn_term_build(
                 let output = child.wait_with_output().unwrap();
                 panic!("build exited before SIGINT cancellation: {}", text(&output));
             }
-            if Instant::now() >= deadline {
+            if expired() {
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
                 let output = child.wait_with_output().unwrap();
                 panic!("build did not cancel after SIGINT: {}", text(&output));
@@ -2502,7 +2575,7 @@ fn turn_term_build(
     }
     assert_eq!(unsafe { libc::kill(-pid, libc::SIGTERM) }, 0);
     while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
+        if expired() {
             // SAFETY: signal only the process group created for this build.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
             let output = child.wait_with_output().unwrap();
@@ -2510,7 +2583,11 @@ fn turn_term_build(
         }
         std::thread::sleep(poll);
     }
-    let output = child.wait_with_output().unwrap();
+    assert_turn_term_result(child.wait_with_output().unwrap(), earlier_failure);
+}
+
+#[cfg(feature = "integration-tests")]
+fn assert_turn_term_result(output: Output, earlier_failure: bool) {
     let summary: serde_json::Value =
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{}", text(&output)));
     if earlier_failure {

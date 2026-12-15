@@ -26,7 +26,9 @@ pub struct Local {
     platform: Platform,
     /// `<work_root>/builder`: clones and job directories.
     root: PathBuf,
+    cxx_cache_bytes: u64,
     sdk: BTreeMap<String, String>,
+    sdk_adoption: hgraph_sdk::Adoption,
     git: Git,
     require_seatbelt: bool,
     proxy_port: u16,
@@ -66,7 +68,9 @@ impl Local {
         Local {
             platform: Platform::current().unwrap_or(Platform::Linux),
             root,
+            cxx_cache_bytes: 0,
             sdk,
+            sdk_adoption: Default::default(),
             git,
             require_seatbelt: false,
             proxy_port: hgl_ai_config::network::DEFAULTS.egress.proxy_port.get(),
@@ -79,6 +83,11 @@ impl Local {
             toolchain_host: None,
             probe_observer: None,
         }
+    }
+
+    pub(crate) fn cxx_cache_gib(mut self, gib: u32) -> Self {
+        self.cxx_cache_bytes = u64::from(gib) << 30;
+        self
     }
 
     pub fn proxy_port(mut self, port: std::num::NonZeroU16) -> Self {
@@ -599,6 +608,13 @@ impl Local {
         self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
+        // Only this job's pinned payload is visible. A lost grant must
+        // leave ccache free to miss and invoke the compiler normally.
+        if let Some(seed) = &step.cxx_seed
+            && let Err(error) = run.grant(seed, false)
+        {
+            tracing::warn!(%error, "C++ seed unavailable to profiled step");
+        }
         if let Some(tmp) = &step.scratch {
             if ws.job.is_none() {
                 run.grant_prepared_scratch(Path::new(tmp))?;
@@ -672,7 +688,7 @@ impl Local {
         if let Some(cache) = hgraph_sdk::Cache::configured(self)
             && let Some(inventory) = cache.inventory()
         {
-            if cache.deps_ready() {
+            if !inventory.is_empty() || cache.deps_ready() {
                 grant(&cache.deps, false)?;
             }
             for tag in inventory.keys() {
@@ -1382,8 +1398,8 @@ impl Executor for Local {
         self.sdk.keys().cloned().collect()
     }
 
-    fn hgraph_inventory(&self) -> Option<BTreeMap<String, String>> {
-        hgraph_sdk::Cache::configured(self)?.inventory()
+    fn hgraph_sdks(&self) -> Option<super::HgraphInventory> {
+        hgraph_sdk::Cache::configured(self)?.inspect()
     }
 
     fn provision_hgraph_sdk(
@@ -1496,6 +1512,7 @@ impl Executor for Local {
         let script = r#"host=$(rustc -vV | sed -n 's/^host: //p')
 cargo fetch --offline --locked --target "$host""#;
         let step = StepSpec {
+            cxx_seed: None,
             limit_slice: false,
             track_profile: false,
             slice: Default::default(),
@@ -1539,6 +1556,16 @@ cargo fetch --offline --locked --target "$host""#;
             }
         }
         self.plain_sources(ws, sources, log_dir, cancel)
+    }
+
+    fn cxx_store(
+        &self,
+        ws: &Workspace,
+        repo: &str,
+        url: &str,
+        cancel: &Cancel,
+    ) -> Option<super::CxxStore> {
+        self.open_store(ws, repo, url, cancel)
     }
 
     fn stage_ccache(
@@ -1957,7 +1984,7 @@ cargo fetch --offline --locked --target "$host""#;
 
     fn probe(&self, tools: &[String]) -> Result<Probe, HostError> {
         let mut p = Probe {
-            hgraph_sdk_tags: self.hgraph_inventory().map(|m| m.into_keys().collect()),
+            hgraph_sdks: self.hgraph_sdks(),
             free_gb: free_gb(&self.root),
             ..Probe::default()
         };
@@ -2706,6 +2733,7 @@ mod tests {
         let tmp = cwd.join("tmp");
         std::fs::create_dir(&tmp).unwrap();
         let step = StepSpec {
+            cxx_seed: None,
             limit_slice: false,
             track_profile: false,
             slice: Default::default(),
@@ -2778,6 +2806,7 @@ touch "$TMPDIR/proof""#
             slot: false,
         };
         let mut step = StepSpec {
+            cxx_seed: None,
             name: "sdk".into(),
             cwd: ".".into(),
             script: "true".into(),
@@ -2837,6 +2866,7 @@ touch "$TMPDIR/proof""#
             slot: false,
         };
         let step = StepSpec {
+            cxx_seed: None,
             limit_slice: false,
             track_profile: false,
             slice: Default::default(),
