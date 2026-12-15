@@ -120,13 +120,13 @@ async fn check(
         return Ok(());
     }
     let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
-    snapshot.observe(
-        now,
-        interval.saturating_mul(2),
-        &hosts,
-        &trees,
-        &settings.implementor_pool.exclude,
+    let mut excluded = settings.implementor_pool.exclude.clone();
+    excluded.extend(
+        crate::routing::rotation::blocked_hosts_for(bus, settings, &hosts, now)
+            .await
+            .into_keys(),
     );
+    snapshot.observe(now, interval.saturating_mul(2), &hosts, &trees, &excluded);
     // Persist the start time before sending. Retries and concurrent rounds use the
     // same message ID for each recipient throughout a continuous idle period.
     let mut revision = snapshot.save(bus, revision).await?;

@@ -2707,6 +2707,7 @@ Max locked memory         8388608              8388608              bytes
                 env_file: Some(d.path().join("missing.env").display().to_string()),
                 config_dir: None,
                 oauth_token_file: None,
+                rotation_limit: None,
             },
         );
         let binding = hgl_ai_config::Binding {
@@ -2756,6 +2757,7 @@ Max locked memory         8388608              8388608              bytes
                 env_file: None,
                 config_dir: None,
                 oauth_token_file: Some(token.display().to_string()),
+                rotation_limit: None,
             },
         );
         cfg.seats[0].binding = hgl_ai_config::Binding {
@@ -2802,6 +2804,7 @@ Max locked memory         8388608              8388608              bytes
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
                 oauth_token_file: None,
+                rotation_limit: None,
             },
         );
         cfg.seats[0].binding = hgl_ai_config::Binding {
@@ -2841,6 +2844,7 @@ Max locked memory         8388608              8388608              bytes
                 env_file: Some(file.display().to_string()),
                 config_dir: None,
                 oauth_token_file: None,
+                rotation_limit: None,
             },
         );
         cfg.profile.insert(
@@ -2851,6 +2855,7 @@ Max locked memory         8388608              8388608              bytes
                 env_file: None,
                 config_dir: Some(dir.display().to_string()),
                 oauth_token_file: None,
+                rotation_limit: None,
             },
         );
         let endpoint = hgl_ai_config::Binding {
@@ -2885,6 +2890,7 @@ Max locked memory         8388608              8388608              bytes
                 env_file: None,
                 config_dir: Some("relative".into()),
                 oauth_token_file: None,
+                rotation_limit: None,
             },
         );
         cfg.seats[0].binding = cfg.seats[0].fallback.remove(0);
@@ -5876,6 +5882,7 @@ mod provider_probe_tests {
                 env_file: Some(file.display().to_string()),
                 config_dir: None,
                 oauth_token_file: None,
+                rotation_limit: None,
             },
         );
         cfg.seats[0].binding = hgl_ai_config::Binding {

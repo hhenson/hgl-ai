@@ -7,9 +7,4 @@ process	crates/build/src/exec/local.rs	1	reads arguments and environment without
 clock	crates/cap/src/lib.rs	1	a signal test measures elapsed wall time
 clock	crates/console/src/auth.rs	1	an enrolment test stamps a wall-clock start
 clock	crates/forge/src/forge/github/backlog.rs	1	an inline cadence test anchors synthetic timestamps at Instant::now (pre-existing, uncovered by hgl-ai#1929)
-# Cargo requires integration-tests for build_cli. The source scan still tracks
-# its counts because it sees only cfg attributes.
-sleep	crates/hgl-ai/tests/build_cli.rs	2	build CLI tests poll output with real sleeps
-clock	crates/hgl-ai/tests/build_cli.rs	5	build CLI tests measure elapsed time and poll deadlines
-process	crates/hgl-ai/tests/build_cli.rs	4	build CLI tests run the built binary and child CLIs
 clock	crates/seatbelt/src/probe.rs	1	an inline probe test measures elapsed wall time
