@@ -59,10 +59,10 @@ impl<'a> Order<'a> {
 
     /// Take the first eligible PR in the approved order, then unlisted
     /// survivors in their recorded order. Break new ties by PR number.
-    pub fn arrange(&self, targets: &mut Vec<Target>, list: &[Candidate], preferred: &[u64]) {
+    pub fn arrange(&self, targets: &mut Vec<Target>, list: &[Candidate], preferred: &Preference) {
         targets.sort_by_key(|t| {
             (
-                crate::gate::order::priority(preferred, t.pr),
+                preferred.priority(t.pr, t.expected.as_deref().expect("pinned target")),
                 self.places.get(&t.pr).map_or(usize::MAX, |p| p.0),
                 t.pr,
             )
@@ -81,7 +81,7 @@ impl<'a> Order<'a> {
                 .expect("target from list");
             // An explicit reorder can move an ancestor behind its child.
             // Resolve it in this pass instead of ejecting the child forever.
-            if !preferred.contains(&t.pr)
+            if preferred.priority(t.pr, &c.head) == (usize::MAX, usize::MAX)
                 && self.places.get(&t.pr).is_some_and(|(_, pin)| *pin == t)
                 && !c.predecessors.is_subset(&prefix)
             {

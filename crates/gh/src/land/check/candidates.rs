@@ -73,6 +73,7 @@ impl Candidates {
         let rules = s.gate_rules(repo);
         let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
         let gather = Gather {
+            preference: &Preference::default(),
             forge,
             s,
             bus,
@@ -153,7 +154,7 @@ impl Candidates {
         bus: &Bus,
         repo: &str,
         main: &str,
-        order: &[u64],
+        order: &Preference,
     ) -> Result<Vec<Candidate>> {
         self.refresh(bus, s).await?;
         let hosts = bus.hosts().await?;
@@ -203,6 +204,7 @@ impl Candidates {
         let rules = s.gate_rules(repo);
         let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
         let gather = Gather {
+            preference: order,
             forge,
             s,
             bus,
@@ -226,7 +228,9 @@ impl Candidates {
             let facts =
                 Box::pin(gather.facts(pr, Some(p.head.clone()), Ok(pull), FactsScope::Ahead))
                     .await?;
-            if let Some(seq) = ahead_sequence(&facts, &shared) {
+            if !order.dropped(pr, &p.head)
+                && let Some(seq) = ahead_sequence(&facts, &shared)
+            {
                 let author = self
                     .notes
                     .iter()
@@ -272,10 +276,8 @@ impl Checkout {
         &mut self,
         list: &mut [Candidate],
         open: &[crate::forge::OpenPrHead],
-        order: &[u64],
+        order: &Preference,
     ) -> Result<()> {
-        let tips: BTreeSet<_> = open.iter().map(|p| p.head.clone()).collect();
-        let mut ranks = BTreeMap::new();
         for c in open {
             if let std::collections::btree_map::Entry::Vacant(entry) =
                 self.histories.entry(c.head.clone())
@@ -293,19 +295,17 @@ impl Checkout {
                     .map_err(|_| Error::Invalid("invalid queue ancestry".into()))?;
                 entry.insert(text.lines().map(str::to_owned).collect());
             }
-            ranks.insert(
-                c.number,
-                stack::rank(&self.histories[&c.head], &tips, c.number, order),
-            );
         }
+        let ranks = stack::ranks(open, &self.histories, order)?;
         for c in list {
             // At the same commit the preferred PR (then lower number) wins.
             // A descendant needs only one copy of that commit in its prefix.
             c.predecessors = open
                 .iter()
                 .filter(|p| {
-                    ranks[&p.number] < ranks[&c.pr]
-                        && !self.histories[&c.head].is_disjoint(&self.histories[&p.head])
+                    let rank = &ranks[&p.number];
+                    rank.position < ranks[&c.pr].position
+                        && stack::blocks(p, &c.head, &self.histories, rank)
                 })
                 .map(|p| p.head.clone())
                 .collect();

@@ -2177,9 +2177,21 @@ async fn fill<F: Forge>(
             f.behind = Some(forge.commits_behind(repo, &head, main).await?);
         }
         Need::Predecessor => {
+            let preference = match bus {
+                Some(bus) => order::Preference::for_gate(bus, repo, s.train_allowed(repo)).await?,
+                None => order::Preference::default(),
+            };
             f.predecessor = Some(
-                stack::predecessor(forge, repo, n, &head, main, f.verdict_base.as_deref(), bus)
-                    .await?,
+                stack::predecessor(
+                    forge,
+                    repo,
+                    n,
+                    &head,
+                    main,
+                    f.verdict_base.as_deref(),
+                    &preference,
+                )
+                .await?,
             );
         }
         Need::Parents => {

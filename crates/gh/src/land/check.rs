@@ -19,6 +19,7 @@ use serde::Serialize;
 use super::queue::{self, LandAsk};
 use crate::builds::{LandingTrees, Requests, VerdictState};
 use crate::forge::{ChangedPath, CheckRun, Forge, LandPull};
+use crate::gate::order::Preference;
 use crate::gate::signoff::{self, SignoffNeed};
 use crate::gate::{RECEIPT_CARRY_REPO, carry, generated, owner_questions, policy, stack};
 use crate::land::history::{self, Prediction};
@@ -1661,6 +1662,7 @@ impl FactsScope {
 
 /// Everything about one pull request but the shared reads.
 struct Gather<'a, F> {
+    preference: &'a Preference,
     forge: &'a F,
     s: &'a Settings,
     bus: &'a Bus,
@@ -2054,7 +2056,7 @@ impl<F: Forge> Gather<'_, F> {
                 main,
                 stack::PredecessorContext {
                     position: None,
-                    bus: Some(self.bus),
+                    order: self.preference,
                 },
                 Some(&self.stack_ranges),
             )
@@ -2195,6 +2197,7 @@ pub(crate) async fn current_facts(
     let rules = s.gate_rules(repo);
     let shared = capacity_rules(s, repo, &rules);
     let gather = Gather {
+        preference: &Preference::for_gate(bus, repo, s.train_allowed(repo)).await?,
         forge,
         s,
         bus,
@@ -2256,6 +2259,7 @@ pub(crate) async fn round_facts(
     commits.dedup();
     let git = cache.prepare(forge, s, repo, commits.clone()).await;
     let gather = Gather {
+        preference: &Preference::for_gate(bus, repo, s.train_allowed(repo)).await?,
         forge,
         s,
         bus,
@@ -2436,6 +2440,44 @@ async fn check_with_asks(
     asked: Option<&str>,
     asks: Vec<LandAsk>,
 ) -> Result<Report> {
+    // A target and its peers must never be judged under different orders.
+    // Retry a concurrent edit once, then fail closed under continued churn.
+    let train = s.train_allowed(repo);
+    let mut preference = Preference::for_gate(bus, repo, train).await?;
+    for _ in 0..2 {
+        let report = Box::pin(scan(
+            forge,
+            s,
+            bus,
+            repo,
+            pr,
+            asked,
+            asks.clone(),
+            &preference,
+        ))
+        .await?;
+        let current = Preference::for_gate(bus, repo, train).await?;
+        if current == preference {
+            return Ok(report);
+        }
+        preference = current;
+    }
+    Err(Error::Locked(format!(
+        "{repo}: landing order changed during land check"
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    asked: Option<&str>,
+    asks: Vec<LandAsk>,
+    preference: &Preference,
+) -> Result<Report> {
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
     let hosts = bus.hosts().await?;
@@ -2480,6 +2522,7 @@ async fn check_with_asks(
         }
     };
     let gather = Gather {
+        preference,
         forge,
         s,
         bus,

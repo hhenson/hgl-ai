@@ -1,25 +1,71 @@
 //! Commit identity, independent of branch names, PR descriptions and Ready order.
 use std::collections::{BTreeMap, BTreeSet};
+
+use super::{Result, order::Preference, resp};
+use crate::forge::{Forge, OpenPrHead};
 use std::sync::{Arc, Mutex};
 
-use super::{Result, resp};
-use crate::forge::Forge;
+pub(crate) struct Rank {
+    pub position: usize,
+    waits_for_drop: bool,
+}
 
-/// A strict descendant includes every open tip its parent contains, plus
-/// its own. Diverged branches sharing an older tip used to block each other.
-/// Break those cycles by the same total order at projection and landing.
-/// An order edit can choose between siblings but never invert ancestry.
-pub(crate) fn rank(
-    commits: &BTreeSet<String>,
-    open: &BTreeSet<String>,
-    number: u64,
-    order: &[u64],
-) -> (usize, usize, u64) {
-    (
-        commits.intersection(open).count(),
-        super::order::priority(order, number),
-        number,
-    )
+/// Only reachability forces a tip ahead of another. Among the currently
+/// eligible tips prefer the approved order, regardless of ancestry depth.
+/// Include every open tip so held ancestors still block their descendants.
+pub(crate) fn ranks(
+    open: &[OpenPrHead],
+    histories: &BTreeMap<String, impl std::borrow::Borrow<BTreeSet<String>>>,
+    order: &Preference,
+) -> Result<BTreeMap<u64, Rank>> {
+    // Use only exact, still-open withdrawals. A cached history may also
+    // contain a dropped head that has since moved or closed.
+    let dropped: Vec<_> = open
+        .iter()
+        .filter(|p| order.dropped(p.number, &p.head))
+        .collect();
+    let mut remaining: Vec<_> = open.iter().collect();
+    remaining.sort_by_key(|p| (order.priority(p.number, &p.head), p.number));
+    let mut ranks = BTreeMap::new();
+    while !remaining.is_empty() {
+        let i = remaining
+            .iter()
+            .position(|p| {
+                let history = histories[&p.head].borrow();
+                !remaining
+                    .iter()
+                    .any(|other| other.head != p.head && history.contains(&other.head))
+            })
+            .ok_or_else(|| resp("open PRs", "cyclic tip ancestry"))?;
+        let p = remaining.remove(i);
+        let history = histories[&p.head].borrow();
+        let waits_for_drop = dropped
+            .iter()
+            .any(|d| d.number == p.number || (d.head != p.head && history.contains(&d.head)));
+        ranks.insert(
+            p.number,
+            Rank {
+                position: ranks.len(),
+                waits_for_drop,
+            },
+        );
+    }
+    Ok(ranks)
+}
+
+/// A withdrawal and its descendants lose shared-history ties. Their
+/// strict descendants must still wait for the commits they contain.
+pub(crate) fn blocks(
+    earlier: &OpenPrHead,
+    head: &str,
+    histories: &BTreeMap<String, impl std::borrow::Borrow<BTreeSet<String>>>,
+    rank: &Rank,
+) -> bool {
+    let mine = histories[head].borrow();
+    if earlier.head != head && mine.contains(&earlier.head) {
+        return true;
+    }
+    !rank.waits_for_drop && !mine.is_disjoint(histories[&earlier.head].borrow())
 }
 
 type CommitRange = Arc<BTreeSet<String>>;
@@ -80,7 +126,7 @@ pub(crate) async fn predecessor(
     head: &str,
     main: &str,
     position: Option<&str>,
-    bus: Option<&hgl_ai_bus::Bus>,
+    order: &Preference,
 ) -> Result<Option<u64>> {
     predecessor_with_ranges(
         forge,
@@ -88,16 +134,15 @@ pub(crate) async fn predecessor(
         number,
         head,
         main,
-        PredecessorContext { position, bus },
+        PredecessorContext { position, order },
         None,
     )
     .await
 }
 
-#[derive(Default)]
 pub(crate) struct PredecessorContext<'a> {
     pub position: Option<&'a str>,
-    pub bus: Option<&'a hgl_ai_bus::Bus>,
+    pub order: &'a Preference,
 }
 
 pub(crate) async fn predecessor_with_ranges(
@@ -109,6 +154,7 @@ pub(crate) async fn predecessor_with_ranges(
     context: PredecessorContext<'_>,
     ranges: Option<&CommitRanges>,
 ) -> Result<Option<u64>> {
+    let PredecessorContext { position, order } = context;
     let mut others = Vec::new();
     for pr in forge.open_pr_heads(repo).await? {
         if pr.number == 0 {
@@ -116,7 +162,9 @@ pub(crate) async fn predecessor_with_ranges(
         }
         if pr.number != number {
             hgl_ai_proto::check_head(&pr.head).map_err(|_| resp("open PRs", "invalid head"))?;
-            others.push(pr);
+            if pr.head != main {
+                others.push(pr);
+            }
         }
     }
     if others.is_empty() {
@@ -126,45 +174,32 @@ pub(crate) async fn predecessor_with_ranges(
     if mine.is_empty() {
         return Ok(None);
     }
-    let mut open: BTreeSet<_> = others.iter().map(|p| p.head.clone()).collect();
-    open.insert(head.to_string());
-    let order = match context.bus {
-        Some(bus) => super::order::Preference::read(bus, repo).await?.prs,
-        None => Vec::new(),
-    };
-    let mine_rank = rank(&mine, &open, number, &order);
+    let mut histories = BTreeMap::new();
+    for pr in &others {
+        if pr.head != head {
+            histories.insert(
+                pr.head.clone(),
+                read_range(forge, repo, main, &pr.head, ranges).await?,
+            );
+        }
+    }
+    histories.insert(head.to_owned(), mine);
+    others.push(OpenPrHead {
+        number,
+        head: head.to_owned(),
+    });
+    let ranks = ranks(&others, &histories, order)?;
+    others.sort_by_key(|p| ranks[&p.number].position);
     let mut ahead = None;
     for pr in others {
+        if pr.number == number {
+            break;
+        }
         let other = pr.head.as_str();
-        if other == main {
+        if !blocks(&pr, head, &histories, &ranks[&pr.number]) {
             continue;
         }
-        if other == head || !mine.contains(other) {
-            let theirs = if other == head {
-                &mine
-            } else {
-                &read_range(forge, repo, main, other, ranges).await?
-            };
-            if theirs.contains(head) && other != head || mine.is_disjoint(theirs) {
-                continue;
-            }
-            let other_rank = rank(theirs, &open, pr.number, &order);
-            let (first, second) = if mine_rank < other_rank {
-                (number, pr.number)
-            } else {
-                (pr.number, number)
-            };
-            tracing::warn!(
-                repo,
-                first,
-                second,
-                "shared unlanded history: breaking stack cycle"
-            );
-            if mine_rank < other_rank {
-                continue;
-            }
-        }
-        if let Some(base) = context.position.filter(|base| *base != main) {
+        if let Some(base) = position.filter(|base| *base != main) {
             if ahead.is_none() {
                 ahead = Some(read_range(forge, repo, main, base, ranges).await?);
             }
@@ -245,13 +280,13 @@ mod tests {
         fx.run(async {
             let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
             assert_eq!(
-                predecessor(&forge, "r", 9, &head, &main, None, None)
+                predecessor(&forge, "r", 9, &head, &main, None, &Preference::default())
                     .await
                     .unwrap(),
                 Some(4)
             );
             assert_eq!(
-                predecessor(&forge, "r", 4, &peer, &main, None, None)
+                predecessor(&forge, "r", 4, &peer, &main, None, &Preference::default())
                     .await
                     .unwrap(),
                 None
@@ -292,7 +327,7 @@ mod tests {
         fx.run(async {
             let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
             assert!(
-                predecessor(&forge, "r", 9, &head, &main, None, None)
+                predecessor(&forge, "r", 9, &head, &main, None, &Preference::default())
                     .await
                     .is_err()
             );

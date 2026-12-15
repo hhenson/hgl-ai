@@ -26,6 +26,7 @@ struct Snapshot {
     main: String,
     /// Manual gates must not borrow a projection from before an order edit.
     order_revision: u64,
+    train_revision: u64,
     recipe: u64,
     targets: Vec<Target>,
     /// The buildable prefix, excluding path skips. A landing can change
@@ -147,6 +148,43 @@ pub(in crate::builds) async fn managed(bus: &Bus, repo: &str, pr: u64, head: &st
         || saved.failed.get(&pr).is_some_and(|f| f.head == head))
 }
 
+impl Snapshot {
+    fn matches_order(&self, order: &Preference) -> bool {
+        self.order_revision == order.revision && self.train_revision == order.train_revision
+    }
+}
+
+/// Called under the queue lease. H1 can precede the coordinator checkpoint.
+/// Ejected heads outside both projections still need standalone proof.
+pub(in crate::builds) async fn defer_ready(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    train: bool,
+) -> Result<bool> {
+    if train
+        && Preference::for_gate(bus, repo, true)
+            .await?
+            .dropped(pr, head)
+    {
+        return Ok(true);
+    }
+    let (saved, _) = load(bus, repo).await?;
+    let matches = |t: &Target| t.pr == pr && t.expected.as_deref() == Some(head);
+    let (entry, revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
+    if revision != saved.queue_revision
+        && let Some(entry) = entry
+    {
+        let record: Record =
+            serde_json::from_str(&entry.value).map_err(|_| invalid("unreadable build queue"))?;
+        if record.coordinator {
+            return Ok(record.targets.iter().any(matches));
+        }
+    }
+    Ok(saved.targets.iter().any(matches))
+}
+
 impl Coordinator {
     pub async fn look(
         &mut self,
@@ -169,8 +207,8 @@ impl Coordinator {
         let result = async {
             let (mut old, revision) = load(bus, repo).await?;
             let main = forge.main_head(repo).await?;
-            let preference = Preference::read(bus, repo).await?;
-            if old.order_revision != preference.revision
+            let preference = Preference::for_gate(bus, repo, s.train_allowed(repo)).await?;
+            if !old.matches_order(&preference)
                 && !old.positions.is_empty()
                 && let Some(message) = divergence(&preference.prs, &old.positions)
             {
@@ -182,7 +220,7 @@ impl Coordinator {
             }
             let list = self
                 .candidates
-                .read(forge, s, bus, repo, &main, &preference.prs)
+                .read(forge, s, bus, repo, &main, &preference)
                 .await?;
             let (entry, queue_revision) = bus.state_last(&format!("gate.ahead.{repo}")).await?;
             let record = entry
@@ -198,7 +236,7 @@ impl Coordinator {
             let recorded =
                 record.coordinator && (!record.targets.is_empty() || !record.running.is_empty());
             if !drift
-                && old.order_revision == preference.revision
+                && old.matches_order(&preference)
                 && list.is_empty()
                 && old.targets.is_empty()
                 && old.failed.is_empty()
@@ -271,7 +309,7 @@ struct Round<'a, F> {
 
 impl<F: Forge> Round<'_, F> {
     async fn confirm_order(&self, bus: &Bus, repo: &str) -> Result<()> {
-        if Preference::read(bus, repo).await?.revision != self.preference.revision {
+        if Preference::for_gate(bus, repo, self.s.train_allowed(repo)).await? != self.preference {
             return Err(Error::Locked(format!(
                 "{repo}: landing order changed during projection"
             )));
@@ -283,7 +321,7 @@ impl<F: Forge> Round<'_, F> {
     async fn confirm(&mut self, bus: &Bus, repo: &str, main: &str) -> Result<()> {
         let fresh = self
             .candidates
-            .read(self.forge, self.s, bus, repo, main, &self.preference.prs)
+            .read(self.forge, self.s, bus, repo, main, &self.preference)
             .await?;
         if fresh != self.list
             || self.candidates.stream() != self.stream
@@ -322,6 +360,7 @@ impl Replacement<'_> {
         let mut next = Snapshot {
             main,
             order_revision: round.preference.revision,
+            train_revision: round.preference.train_revision,
             recipe: self.recipe,
             names: self.names.clone(),
             skip_paths: round
@@ -364,7 +403,7 @@ impl Replacement<'_> {
         // Reproject the suffix after each eviction. A pending notice can
         // temporarily reinsert a failed member solely to recheck its tree.
         loop {
-            order.arrange(&mut next.targets, round.list, &round.preference.prs);
+            order.arrange(&mut next.targets, round.list, &round.preference);
             // Inspect even a cached rejection in prefix order. Any earlier
             // failure invalidates this tree and all other rejected followers.
             let cached = if !drift && old.main == next.main {
@@ -576,13 +615,14 @@ impl Replacement<'_> {
                 || ((round.recorded || next.active) && changed && !landing)
             {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
-                revalidate(forge, repo, &next.main, &mut report).await?;
+                revalidate(forge, repo, &next.main, &mut report, true).await?;
                 if report.pin_changed {
                     return Err(Error::Locked(report.stopped.unwrap_or_default()));
                 }
                 round.confirm_order(self.bus, repo).await?;
                 let mut queue = Queue::default();
-                Box::pin(queue.replace(self, &next.targets, &mut report, Some(&refill))).await?;
+                Box::pin(queue.replace(forge, self, &next.targets, &mut report, Some(&refill)))
+                    .await?;
                 next.queue_revision = queue.revision.expect("replaced queue");
                 // A free slot can still lose the lease or lack the SDK.
                 // The queue record precedes dispatch, so even after a crash

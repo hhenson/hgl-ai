@@ -130,8 +130,11 @@ async fn answer(
     {
         let mut reads = record.lock().unwrap();
         reads.headers.push(auth.clone());
-        // One discovery per fetch, independent of upload-pack negotiation rounds.
-        if method == "GET" && target.ends_with("/info/refs?service=git-upload-pack") {
+        // Count requests for objects, excluding ls-remote and ref discovery.
+        if method == "POST"
+            && target.ends_with("/git-upload-pack")
+            && body.windows(5).any(|w| w == b"want ")
+        {
             reads.fetches += 1;
         }
     }

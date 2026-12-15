@@ -1042,7 +1042,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list
     asks for nothing. Each PR outside the queue gets a reason and an independent
-    check on current `main`. A single open draft also checks on `main`.
+    check on current `main`, except for a head explicitly dropped from the train.
+    A single open draft also checks on `main`.
     Pin a PR as `PR@HEAD` with `--ahead`. `--wait` includes queue refreshes and
     time waiting for an eligible builder slot. It checks every 30 s up
     to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
@@ -1050,20 +1051,31 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     With `[github.gate.<repo>] ahead = false`, a single request asks on `main`
     and `--ahead` projects the supplied order up to the first conflict or invalid PR,
     cancelling obsolete queued jobs and listing superseded running ones.
+    An explicit check of a held PR still honors its supplied head pin.
   - **Clean queue** (hgl-ai#2057, #2072, #2274). With `ahead` enabled, only the coordinator
     projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. The coordinator
     takes eligible PRs in `train.order.<repo>` order, skipping unavailable PRs.
     Unlisted PRs keep their recorded places. A changed head keeps an unlisted
     place only for the same projected tree. New and returning unlisted PRs join
     at the back, breaking simultaneous ties by PR number.
-    A PR waits for its open predecessors. For shared unlanded history, projection
-    and landing break cycles by fewest open tips contained, then train order,
-    then lowest PR number. An edit cannot put a child before its ancestor.
-    Edits share the gate queue lease. Manual gates wait for the coordinator to
+    A PR waits for its open ancestors. For shared unlanded history, projection
+    and landing choose among tips whose ancestors have been placed, using
+    train order then lowest PR number. Land retries once if the order changes
+    during the target and peer scan. With both modes enabled, admitted train
+    heads keep the order established by the train, including its fixed front.
+    An explicit drop excludes that head until readmission or a head change.
+    Its strict descendants still wait for it. Neither the withdrawn tip nor
+    those descendants can block a divergent peer on shared history alone.
+    A legacy drop without a recorded head cannot exclude a specific revision.
+    Train writers hold the gate queue lease from protected prefix selection
+    through commit. A successor settles an interrupted edit before admission.
+    Manual gates wait for the coordinator to
     refresh a projection made before an edit. On each Ready watcher pass the coordinator fills
     free builder slots in that order, even for one clean PR or an unchanged
     queue (hgl-ai#2111). Queued deliveries count against capacity before the
     next heartbeat. Trains and clean queues share a lease per platform.
+    A Ready deferred to a projected head remains pending. When the queue
+    releases the head, Ready can ask for a standalone build on current main.
     Ready and manual requests share the queue lease. Each closes prior
     JetStream publish positions before scanning jobs and reserves a position
     before its final lease check. A delayed send cannot cross the next scan.
