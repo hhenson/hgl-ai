@@ -236,7 +236,14 @@ fn reclaim_with(
                 continue;
             }
             Err(e) => {
-                report.lines.push(skip(dir, &format!("turn lock: {e}")));
+                // Lock diagnostics can start with the offending directory's full path.
+                let detail = e.to_string();
+                let reason = detail
+                    .strip_prefix(root.join("").to_string_lossy().as_ref())
+                    .unwrap_or(&detail);
+                report
+                    .lines
+                    .push(skip(dir, &format!("turn lock: {reason}")));
                 continue;
             }
         };
@@ -665,7 +672,7 @@ mod tests {
                         r.lines,
                         [Line::Skip {
                             path: "w1/demo-1".into(),
-                            reason: format!("turn lock: {} {why}", dir.display()),
+                            reason: format!("turn lock: w1/demo-1 {why}"),
                         }],
                         "swap {i} {mode:?}"
                     );

@@ -962,7 +962,9 @@ fn signal_group(t: &TreeId, sig: libc::c_int) {
 /// `/proc` offers. Built everywhere (and tested on Linux); used where there is no `/proc`.
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) mod ps {
+    use super::{Listing, TreeId};
     use hgl_ai_cap::procs;
+    use std::collections::BTreeSet;
     use std::io::Read as _;
     use std::path::Path;
     use std::process::{Command, Stdio};
@@ -1018,61 +1020,128 @@ pub(crate) mod ps {
             .is_none_or(|p| p.zombie)
     }
 
-    fn lsof_listing(macos: bool, mut run: impl FnMut(&str) -> std::io::Result<String>) -> String {
-        if macos {
+    fn lsof_listing(
+        macos: bool,
+        mut run: impl FnMut(&str) -> std::io::Result<String>,
+    ) -> std::io::Result<Vec<i32>> {
+        let output = if macos {
             run("/usr/sbin/lsof").or_else(|_| run("lsof"))
         } else {
             run("lsof")
-        }
-        .unwrap_or_default()
+        }?;
+        output
+            .lines()
+            .map(|line| {
+                line.trim()
+                    .parse()
+                    .map_err(|_| std::io::Error::other("invalid lsof pid"))
+            })
+            .collect()
     }
 
     /// A path-based listing is evidence only while it names the held descriptor.
-    pub fn verified_holders(
-        path: &Path,
-        id: (u64, u64),
-        list: impl FnOnce(&Path) -> Vec<i32>,
-    ) -> Vec<i32> {
+    fn verified_holders(
+        t: &TreeId,
+        list: impl FnOnce(&Path) -> std::io::Result<Vec<i32>>,
+    ) -> Option<Vec<i32>> {
         use std::os::unix::fs::MetadataExt as _;
+        let path = t.lock_path.as_deref()?;
+        let id = t.lock_id()?;
         let matches = || {
             path.symlink_metadata()
                 .is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == id)
         };
         if !matches() {
-            return Vec::new();
+            return None;
         }
-        let pids = list(path);
-        if matches() { pids } else { Vec::new() }
+        let pids = list(path).ok()?;
+        matches().then_some(pids)
+    }
+
+    pub(super) fn turn_listing(
+        t: &TreeId,
+        table: &[(i32, i32, bool)],
+        list: impl FnOnce(&Path) -> std::io::Result<Vec<i32>>,
+    ) -> Listing {
+        let me = std::process::id() as i32;
+        let mut out = BTreeSet::new();
+        // A failed holder check cannot authorize a signal or prove the
+        // turn has ended. Independently verified group members still count.
+        let holders = if t.lock_path.is_some() || t.lock.is_some() {
+            verified_holders(t, list)
+        } else {
+            Some(Vec::new())
+        };
+        let failed = holders.is_none();
+        let mut pending: BTreeSet<_> = holders
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| *p != me && *p > 1)
+            .collect();
+        for &(pid, pgid, zombie) in table {
+            let holder = pending.remove(&pid);
+            if !zombie && pid != me && pid > 1 && (holder || t.pgid == Some(pgid)) {
+                out.insert(pid);
+            }
+        }
+        Listing {
+            pids: out.into_iter().collect(),
+            // A holder absent from the process snapshot may have just started.
+            inconclusive: failed || !pending.is_empty(),
+        }
     }
 
     #[test]
-    fn a_changed_lock_invalidates_the_listing() {
-        use std::os::unix::fs::MetadataExt as _;
+    fn only_verified_absence_allows_turn_completion() {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("lock");
         let file = std::fs::File::create(&path).unwrap();
-        let meta = file.metadata().unwrap();
-        let id = (meta.dev(), meta.ino());
-        assert_eq!(verified_holders(&path, id, |_| vec![42]), [42]);
-        assert!(
-            verified_holders(&path, id, |p| {
-                std::fs::remove_file(p).unwrap();
-                std::fs::File::create(p).unwrap();
-                vec![42]
-            })
-            .is_empty()
-        );
-        assert!(verified_holders(&path, id, |_| panic!("wrong file")).is_empty());
+        let tree = TreeId {
+            lock: Some(std::sync::Arc::new(file)),
+            lock_path: Some(path),
+            ..TreeId::default()
+        };
+        let me = std::process::id() as i32;
+        let pid = me + 1;
+        let table = [(pid, pid, false)];
+        let unverified = |listing: Listing| {
+            assert!(listing.pids.is_empty(), "no unverified signal targets");
+            assert!(!listing.gone(), "no commit or push without proof of exit");
+        };
+        assert!(turn_listing(&tree, &table, |_| Ok(vec![])).gone());
+        assert!(turn_listing(&tree, &table, |_| Ok(vec![me])).gone());
+        let missing = TreeId {
+            lock: None,
+            ..tree.clone()
+        };
+        unverified(turn_listing(&missing, &table, |_| panic!("no descriptor")));
+        let held = turn_listing(&tree, &table, |_| Ok(vec![pid]));
+        assert_eq!(held.pids, [pid]);
+        assert!(!held.gone());
+        unverified(turn_listing(&tree, &[], |_| Ok(vec![pid])));
+        unverified(turn_listing(&tree, &table, |_| {
+            lsof_listing(true, |_| Err(std::io::Error::other("incomplete listing")))
+        }));
+        let group = TreeId {
+            pgid: Some(pid),
+            ..tree.clone()
+        };
+        let partial = turn_listing(&group, &table, |_| Err(std::io::ErrorKind::NotFound.into()));
+        assert_eq!(partial.pids, [pid]);
+        assert!(partial.inconclusive);
+        unverified(turn_listing(&tree, &table, |p| {
+            std::fs::remove_file(p).unwrap();
+            std::fs::File::create(p).unwrap();
+            Ok(vec![pid])
+        }));
+        unverified(turn_listing(&tree, &table, |_| panic!("wrong file")));
     }
 
     /// The processes that have `path` open.
-    pub fn holders(path: &Path) -> Vec<i32> {
+    pub fn holders(path: &Path) -> std::io::Result<Vec<i32>> {
         lsof_listing(cfg!(target_os = "macos"), |program| {
             listing(Command::new(program).arg("-t").arg("--").arg(path))
         })
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect()
     }
 
     #[cfg(test)]
@@ -1087,23 +1156,28 @@ pub(crate) mod ps {
                 Ok("42\n".into())
             }
         });
-        assert_eq!(out, "42\n");
+        assert_eq!(out.unwrap(), [42]);
         assert_eq!(calls, ["/usr/sbin/lsof", "lsof"]);
         calls.clear();
         assert_eq!(
             lsof_listing(true, |p| {
                 calls.push(p.to_owned());
                 Ok(String::new())
-            }),
-            ""
+            })
+            .unwrap(),
+            Vec::<i32>::new()
         );
         assert_eq!(calls, ["/usr/sbin/lsof"]);
         calls.clear();
-        lsof_listing(false, |p| {
-            calls.push(p.to_owned());
-            Err(std::io::ErrorKind::NotFound.into())
-        });
+        assert!(
+            lsof_listing(false, |p| {
+                calls.push(p.to_owned());
+                Err(std::io::ErrorKind::NotFound.into())
+            })
+            .is_err()
+        );
         assert_eq!(calls, ["lsof"]);
+        assert!(lsof_listing(true, |_| Ok("42\ninvalid\n".into())).is_err());
     }
 }
 
@@ -1459,40 +1533,14 @@ mod imp {
 mod imp {
     //! Without `/proc`: the turn's process group (libproc) and the turn lock's holders (`lsof`).
     use super::{Listing, TreeId, ps, signal_group};
-    use std::collections::BTreeSet;
 
     pub(super) fn listing(t: &TreeId) -> Listing {
-        let me = std::process::id() as i32;
-        let mut out = BTreeSet::new();
         let table = if t.pgid.is_some() || t.lock_path.is_some() {
             ps::table()
         } else {
             Vec::new()
         };
-        if let Some(g) = t.pgid {
-            out.extend(
-                table
-                    .iter()
-                    .filter(|(_, pg, z)| *pg == g && !z)
-                    .map(|(p, _, _)| *p),
-            );
-        }
-        if let (Some(p), Some(id)) = (&t.lock_path, t.lock_id()) {
-            let live: BTreeSet<i32> = table
-                .iter()
-                .filter(|(_, _, z)| !z)
-                .map(|(p, _, _)| *p)
-                .collect();
-            out.extend(
-                ps::verified_holders(p, id, ps::holders)
-                    .into_iter()
-                    .filter(|p| live.contains(p)),
-            );
-        }
-        Listing {
-            pids: out.into_iter().filter(|p| *p != me && *p > 1).collect(),
-            inconclusive: false,
-        }
+        ps::turn_listing(t, &table, ps::holders)
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
@@ -1871,7 +1919,7 @@ mod tests {
         assert!(alive(pid) && !ps::zombie(pid));
         {
             let end = std::time::Instant::now() + Duration::from_secs(5);
-            while !ps::holders(&lp).contains(&pid) {
+            while !ps::holders(&lp).is_ok_and(|pids| pids.contains(&pid)) {
                 assert!(std::time::Instant::now() < end, "lsof does not name {pid}");
                 std::thread::sleep(Duration::from_millis(50));
             }
