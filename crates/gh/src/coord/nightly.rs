@@ -160,6 +160,7 @@ impl Batch {
                 requester: s.coord_seat.to_string(),
                 head: head.clone(),
                 recipe_rev,
+                measurement: false,
                 worktree_trigger: Some(Trigger::Nightly),
                 keep_going: true,
                 cold: true,

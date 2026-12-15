@@ -291,6 +291,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
     let moved = hgl_ai_build::request::BuildMove {
         through: u64::MAX - 1,
         job: BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -404,9 +405,11 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     let platform = hgl_ai_proto::build::Platform::current().unwrap();
     let parked = hgl_ai_proto::build::BuilderRecord {
         running_version: String::new(),
+        running_commit: None,
         started_at: String::new(),
         pid: None,
         projected_bases: true,
+        measurement_jobs: true,
         recipe_schema: None,
         power: Default::default(),
         label: "parked".into(),
@@ -509,6 +512,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     // A drain retains even a stopped and requeued build. An unreachable active
     // builder still triggers the existing recovery path.
     let job = BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
@@ -743,6 +747,7 @@ async fn a_sent_job_without_a_run_record_fills_a_builders_slot() {
         let job = BuildJob {
             at_ready: false,
             train_base: Vec::new(),
+            measurement: false,
             worktree_trigger: None,
             v: hgl_ai_proto::build::BUILD_VERSION,
             id: id.clone(),
@@ -1359,6 +1364,7 @@ async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair()
         ("20261127-150000-fedcba", Some(r.name.to_owned())),
     ] {
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -1414,6 +1420,7 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
     let b = super::train::parked_builder(&r).await;
     let id = "20261127-150000-c01d00";
     let job = BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
@@ -1662,6 +1669,7 @@ async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain(
         base: None,
         verdict: None,
         worktree: false,
+        measurement: false,
         worktree_trigger: None,
         source: None,
         train_base: vec![],

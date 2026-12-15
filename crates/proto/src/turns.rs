@@ -372,8 +372,18 @@ impl TurnAction {
 }
 
 /// A full commit id, as a note and an action carry it.
-pub fn is_head(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+pub const fn is_head(s: &str) -> bool {
+    if s.len() != 40 {
+        return false;
+    }
+    let mut bytes = s.as_bytes();
+    while let [digit, rest @ ..] = bytes {
+        if !digit.is_ascii_hexdigit() {
+            return false;
+        }
+        bytes = rest;
+    }
+    true
 }
 
 fn stamp_or(at: &mut String, now: &str) {

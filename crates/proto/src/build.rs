@@ -30,6 +30,8 @@ pub const TRIGGER_BUILD_VERSION: u32 = 4;
 pub const EXPLICIT_BUILD_VERSION: u32 = 5;
 /// Full release build of a pushed commit, with a protected reply.
 pub const RELEASE_BUILD_VERSION: u32 = EXPLICIT_BUILD_VERSION;
+/// Older movers and builders must reject jobs whose protection they would lose.
+pub const MEASUREMENT_BUILD_VERSION: u32 = 6;
 /// Longest host-local worktree source path a job may carry.
 pub const MAX_WORKTREE_SOURCE: usize = 1024;
 /// Prefix distinguishing builder records from bridge and legacy host records in `HGL_HOSTS`.
@@ -683,6 +685,9 @@ pub enum Trigger {
 /// The body of a `build` note to `builder-<label>` (BUILD-6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildJob {
+    /// Keep this task build when its pull request moves to another head.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measurement: bool,
     /// Fetchable commits used to reconstruct a projected train base, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub train_base: Vec<String>,
@@ -756,6 +761,9 @@ pub struct BuilderRecord {
     /// Running process, absent on older heartbeats.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub running_version: String,
+    /// Full commit of a stamped build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_commit: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -763,6 +771,9 @@ pub struct BuilderRecord {
     /// The builder can reconstruct and verify the ordered train_base of a job.
     #[serde(default)]
     pub projected_bases: bool,
+    /// Accepts version 6 measurement envelopes and isolates their execution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measurement_jobs: bool,
     /// Recipe reader revision, independent of the package version on development builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe_schema: Option<u32>,
@@ -1582,6 +1593,14 @@ impl BuildJob {
         } else {
             BUILD_VERSION
         };
+        let version = if self.measurement {
+            if self.worktree || self.verdict.is_some() || self.is_full_suite() {
+                return Err("a measurement needs an ordinary pushed build".into());
+            }
+            MEASUREMENT_BUILD_VERSION
+        } else {
+            version
+        };
         if self.v != version {
             return Err(format!("job version {}", self.v));
         }
@@ -2120,6 +2139,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -2151,6 +2171,14 @@ mod tests {
         n.head = Some(head.into());
         n.base = Some("main".into());
         job.check(&n).unwrap();
+        let mut measured = job.clone();
+        measured.measurement = true;
+        assert!(measured.check(&n).is_err());
+        measured.v = MEASUREMENT_BUILD_VERSION;
+        measured.check(&n).unwrap();
+        // Stripping an unknown field in transit cannot produce an ordinary job.
+        measured.measurement = false;
+        assert!(measured.check(&n).is_err());
         let bad = |f: &dyn Fn(&mut BuildJob)| {
             let mut j = job.clone();
             f(&mut j);
@@ -2288,6 +2316,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),

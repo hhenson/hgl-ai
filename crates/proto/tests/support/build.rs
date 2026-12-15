@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 pub fn job(id: &str, repo: &str, requester: &str, notify: Option<&str>) -> BuildJob {
     BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         v: BUILD_VERSION,
