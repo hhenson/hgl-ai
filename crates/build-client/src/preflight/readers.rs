@@ -111,6 +111,23 @@ pub fn check_readers(
     now: i64,
     allow_old_readers: bool,
 ) -> Result<Vec<OldReader>, String> {
+    let gaps = reader_gaps(repo, text, builders, now)?;
+    if !allow_old_readers && !gaps.is_empty() {
+        return Err(format!(
+            "recipe {repo} was not activated\n{}\nupgrade the builders or explicitly override with --allow-old-readers",
+            reader_diagnostics(&gaps)
+        ));
+    }
+    Ok(gaps)
+}
+
+/// Keep incompatibilities separate from failures to inspect the document.
+pub fn reader_gaps(
+    repo: &str,
+    text: &str,
+    builders: &[BuilderRecord],
+    now: i64,
+) -> Result<Vec<OldReader>, String> {
     let document = toml::from_str::<toml::Table>(text)
         .map_err(|_| format!("cannot check recipe {repo} reader compatibility"))?;
     let mut required = BTreeSet::new();
@@ -132,12 +149,6 @@ pub fn check_readers(
                 fields,
             });
         }
-    }
-    if !allow_old_readers && !gaps.is_empty() {
-        return Err(format!(
-            "recipe {repo} was not activated\n{}\nupgrade the builders or explicitly override with --allow-old-readers",
-            reader_diagnostics(&gaps)
-        ));
     }
     Ok(gaps)
 }
