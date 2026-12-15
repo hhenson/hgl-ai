@@ -201,6 +201,7 @@ struct Inner {
     tree_scans: AtomicU64,
     tree_read_down: AtomicBool,
     tree_put_down: AtomicBool,
+    tree_del_down: AtomicBool,
     state_down: AtomicBool,
     /// Remaining `state_get` failures by key.
     state_get_failures: Mutex<HashMap<String, u64>>,
@@ -227,6 +228,7 @@ struct Inner {
     ended_put_attempts: AtomicU64,
     ended_read_delay: Mutex<Duration>,
     ended_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    ended_read_held: tokio::sync::Notify,
     /// The next inbox fetch panics.
     inbox_broken: AtomicBool,
     /// Lease refreshes and takes fail as if the hub did not answer.
@@ -924,6 +926,11 @@ impl FakeBus {
         self.0.tree_put_down.store(down, Ordering::SeqCst);
     }
     #[cfg(feature = "integration-tests")]
+    pub fn set_tree_del_down(&self, down: bool) {
+        self.0.tree_del_down.store(down, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "integration-tests")]
     pub fn tree_scans(&self) -> u64 {
         self.0.tree_scans.load(Ordering::SeqCst)
     }
@@ -1017,6 +1024,11 @@ impl FakeBus {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         *g(&self.0.ended_gate) = Some(gate.clone());
         gate
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub async fn ended_read_held(&self) {
+        self.0.ended_read_held.notified().await;
     }
 
     #[cfg(feature = "integration-tests")]
@@ -1554,6 +1566,26 @@ impl LeaseBus for FakeBus {
 }
 
 impl CheckoutBus for FakeBus {
+    async fn deregister_generation(
+        &self,
+        key: &str,
+        tree: &hgl_ai_bus::power::DisplacedTree,
+    ) -> Result<()> {
+        if self.0.tree_del_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        let mut trees = g(&self.0.trees);
+        if trees
+            .get(key)
+            .is_some_and(|record| hgl_ai_bus::power::DisplacedTree::from(record) == *tree)
+        {
+            trees.remove(key);
+        }
+        drop(trees);
+        self.0.watch.bump();
+        Ok(())
+    }
+
     async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
         if self.0.tree_read_down.load(Ordering::SeqCst) {
             return Err(no_responders());
@@ -1715,6 +1747,7 @@ impl TaskBus for FakeBus {
     async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
         let gate = g(&self.0.ended_gate).clone();
         if let Some(gate) = gate {
+            self.0.ended_read_held.notify_one();
             gate.acquire().await.unwrap().forget();
         }
         let delay = *g(&self.0.ended_read_delay);
@@ -1726,6 +1759,7 @@ impl TaskBus for FakeBus {
     }
     async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
         self.0.ended_put_attempts.fetch_add(1, Ordering::SeqCst);
+        self.0.watch.bump();
         self.ended_up(&self.0.ended_writes_down)?;
         let mut e = g(&self.0.ended);
         let v = e.entry(ended_key(seat, task)).or_insert(seq);
@@ -1998,6 +2032,7 @@ impl DeliveryApi for FakeDelivery {
     }
     async fn ack(&self) -> Result<()> {
         g(&self.bus.0.last_ack_attempt).insert(self.seq, self.delivered);
+        self.bus.0.watch.bump();
         if let Some(n) = g(&self.bus.0.ack_failures)
             .get_mut(&self.seq)
             .filter(|n| **n > 0)

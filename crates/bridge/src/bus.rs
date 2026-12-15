@@ -7,7 +7,7 @@ use std::time::Duration;
 use hgl_ai_bus::Registry;
 use hgl_ai_bus::{
     Result,
-    power::{Claim, PowerEvent, Presence},
+    power::{Claim, DisplacedTree, PowerEvent, Presence},
 };
 use hgl_ai_proto::build::{ReceiptCheck, ResolvedReceipt};
 use hgl_ai_proto::{
@@ -159,6 +159,13 @@ pub trait LeaseBus: Send + Sync {
 pub trait CheckoutBus: Registry {
     /// Before republishing a local tree, skip malformed data but propagate read failures.
     fn tree_record(&self, key: &str) -> impl Future<Output = Result<Option<TreeRecord>>> + Send;
+    /// Confirm absence or replacement, or remove the observed generation.
+    /// An unreadable record or a concurrent change leaves cleanup pending.
+    fn deregister_generation(
+        &self,
+        key: &str,
+        tree: &DisplacedTree,
+    ) -> impl Future<Output = Result<()>> + Send;
 }
 
 pub trait StateRead: Send + Sync {
@@ -538,6 +545,15 @@ impl LeaseBus for hgl_ai_bus::Bus {
 impl CheckoutBus for hgl_ai_bus::Bus {
     async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
         self.tree_for_republish(key).await
+    }
+
+    async fn deregister_generation(&self, key: &str, tree: &DisplacedTree) -> Result<()> {
+        if let Some(entry) = self.tree_entry(key).await?
+            && DisplacedTree::from(&entry.record) == *tree
+        {
+            self.tree_del_at(key, entry.revision).await?;
+        }
+        Ok(())
     }
 }
 

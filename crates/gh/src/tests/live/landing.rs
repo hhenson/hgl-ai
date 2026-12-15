@@ -1053,10 +1053,10 @@ pub(super) async fn clean_gate_receipt(
     main: &str,
 ) {
     register_pr_author(bus, repo).await;
-    crate::authors::record(bus, repo, 980, [980], [hgl_ai_proto::Family::Gpt])
+    crate::authors::record(bus, repo, 980, [980], [hgl_ai_proto::Family::Kimi])
         .await
         .unwrap();
-    crate::authors::record(bus, repo, 7, [980], [hgl_ai_proto::Family::Gpt])
+    crate::authors::record(bus, repo, 7, [980], [hgl_ai_proto::Family::Kimi])
         .await
         .unwrap();
     let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
@@ -1825,10 +1825,10 @@ async fn split_pr_gate_and_landing_use_the_registered_task() {
             author.handoff_seq = Some(100);
             b.tree_put(&author).await.unwrap();
         }
-        crate::authors::record(&b, "alpha", task, [task], [Family::Gpt])
+        crate::authors::record(&b, "alpha", task, [task], [Family::Kimi])
             .await
             .unwrap();
-        crate::authors::record(&b, "alpha", pr, [task], [Family::Gpt])
+        crate::authors::record(&b, "alpha", pr, [task], [Family::Kimi])
             .await
             .unwrap();
 
@@ -2335,10 +2335,10 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     let b = bus(&h).await;
     let repo = "hgl-ai";
     register_pr_author(&b, repo).await;
-    crate::authors::record(&b, repo, 980, [980], [Family::Gpt])
+    crate::authors::record(&b, repo, 980, [980], [Family::Kimi])
         .await
         .unwrap();
-    crate::authors::record(&b, repo, 7, [980], [Family::Gpt])
+    crate::authors::record(&b, repo, 7, [980], [Family::Kimi])
         .await
         .unwrap();
 
@@ -2459,10 +2459,10 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         let hub = hub().unwrap();
         let bus = bus(&hub).await;
         register_pr_author(&bus, repo).await;
-        crate::authors::record(&bus, repo, 980, [980], [Family::Gpt])
+        crate::authors::record(&bus, repo, 980, [980], [Family::Kimi])
             .await
             .unwrap();
-        crate::authors::record(&bus, repo, 7, [980], [Family::Gpt])
+        crate::authors::record(&bus, repo, 7, [980], [Family::Kimi])
             .await
             .unwrap();
         let mut carried = receipt.clone();
@@ -2635,7 +2635,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     }
 
     send(&middle, Family::Claude, Verdict::Findings).await;
-    send(&middle, Family::Gpt, Verdict::Clean).await;
+    send(&middle, Family::Kimi, Verdict::Clean).await;
     let checked = report(&[]).await;
     assert_eq!(
         checked.lines[1].status,
@@ -2659,7 +2659,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     send(&middle, Family::Claude, Verdict::Findings).await;
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
-    send(&middle, Family::Gpt, Verdict::Clean).await;
+    send(&middle, Family::Kimi, Verdict::Clean).await;
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
     send(&middle, Family::Gemini, Verdict::Clean).await;
@@ -2676,7 +2676,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
 
     send(&head, Family::Claude, Verdict::Findings).await;
-    send(&head, Family::Gpt, Verdict::Clean).await;
+    send(&head, Family::Kimi, Verdict::Clean).await;
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
     assert!(
@@ -2699,7 +2699,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         "{}",
         o.line
     );
-    send(&head, Family::Gpt, Verdict::Clean).await;
+    send(&head, Family::Kimi, Verdict::Clean).await;
     assert_eq!(run(&gh).await.kind(), GateKind::Blocked);
     send(&head, Family::Gemini, Verdict::Clean).await;
     let o = run(&gh).await;
@@ -2830,10 +2830,10 @@ async fn generated_carry_follows_receipt_chronology() {
     .await
     .unwrap();
     register_pr_author(&b, "alpha").await;
-    crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+    crate::authors::record(&b, "alpha", 980, [980], [Family::Kimi])
         .await
         .unwrap();
-    crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+    crate::authors::record(&b, "alpha", 7, [980], [Family::Kimi])
         .await
         .unwrap();
     let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
@@ -2884,7 +2884,7 @@ async fn generated_carry_follows_receipt_chronology() {
     assert_eq!(eval().await.kind(), GateKind::WouldMerge);
     send(Family::Claude, Verdict::Findings).await;
     assert_eq!(eval().await.kind(), GateKind::Blocked);
-    send(Family::Gpt, Verdict::Clean).await;
+    send(Family::Kimi, Verdict::Clean).await;
     assert_eq!(eval().await.kind(), GateKind::Blocked);
     send(Family::Gemini, Verdict::Clean).await;
     assert_eq!(eval().await.kind(), GateKind::WouldMerge);
@@ -5630,10 +5630,10 @@ async fn forgejo_landing_rechecks_ordinary_and_generated_carry_ancestors_before_
         });
 
         register_pr_author(&b, "hgl-ai").await;
-        crate::authors::record(&b, "hgl-ai", 980, [980], [Family::Gpt])
+        crate::authors::record(&b, "hgl-ai", 980, [980], [Family::Kimi])
             .await
             .unwrap();
-        crate::authors::record(&b, "hgl-ai", 7, [980], [Family::Gpt])
+        crate::authors::record(&b, "hgl-ai", 7, [980], [Family::Kimi])
             .await
             .unwrap();
         let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
@@ -5769,10 +5769,10 @@ async fn forgejo_landing_rechecks_ordinary_and_generated_carry_ancestors_before_
         .unwrap();
 
         register_pr_author(&b, "alpha").await;
-        crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+        crate::authors::record(&b, "alpha", 980, [980], [Family::Kimi])
             .await
             .unwrap();
-        crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+        crate::authors::record(&b, "alpha", 7, [980], [Family::Kimi])
             .await
             .unwrap();
         let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();

@@ -484,9 +484,17 @@ off_host_dir = "{}"
     }
 
     async fn receipt(&self) {
+        self.review("gpt", "gpt-6.2-sol").await;
+    }
+
+    async fn review(&self, family: &str, model: &str) {
+        self.bus.host_put(&serde_json::from_value(json!({
+            "host":"review","updated_at":hgl_ai_proto::utc_now_stamp(),"memcap_gb":64,"work_root_free_gb":100,
+            "seats":[{"seat":"r1","role":"reviewer","family":family,"runtime":"codex","model":model}]
+        })).unwrap()).await.unwrap();
         let body = json!({
             "repo":REPO, "pr":self.pr, "head":self.head, "main":self.base,
-            "reviewer":"r1", "family":"claude", "model":"claude-opus-5-5",
+            "reviewer":"r1", "family":family, "model":model,
             "verdict":"clean", "evidence":"Reviewed the change", "limitations":"scratch"
         })
         .to_string();
@@ -499,6 +507,7 @@ off_host_dir = "{}"
         note.repo = Some(REPO.into());
         note.issue = self.pr;
         note.head = Some(self.head.clone());
+        note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, family.into(), model.into()));
         self.bus.send(&note).await.unwrap();
     }
 
@@ -532,14 +541,15 @@ fn refused(o: Output, why: &str) {
 }
 
 #[tokio::test]
-async fn protected_landing_needs_independent_review_even_with_passing_builds() {
+async fn protected_small_gpt_landing_needs_sol_even_with_passing_builds() {
     let Some(fleet) = Fleet::start().await else {
         return;
     };
     let d = Drill::start(fleet).await;
     d.passing_builds().await;
-    refused(d.land(), "no clean review receipt");
-    refused(d.helper(), "no clean review receipt");
+    refused(d.land(), "need a clean Sol review at this head");
+    d.review("claude", "claude-opus-5-5").await;
+    refused(d.helper(), "need a clean Sol review at this head");
     assert_eq!(d.main().await, d.base);
     assert!(d.bus.state_get("landed.log").await.unwrap().is_none());
     d.receipt().await;

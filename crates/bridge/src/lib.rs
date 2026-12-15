@@ -379,9 +379,15 @@ impl SeatRt {
         let file = format!("{}.json", self.name());
         *lock(&self.ended) = EndedTasks::load(bridge.join("ended").join(&file));
         *lock(&self.assign_drops) = AssignDrops::load(bridge.join("assign-drops").join(&file));
-        *lock(&self.cleanup) = Cleanup::load(bridge.join("cleanup").join(&file));
+        self.load_cleanup(data);
         *lock(&self.activity) =
             activity::Activity::load(bridge.join("activity").join(&file), chrono::Utc::now());
+    }
+    fn load_cleanup(&self, data: &std::path::Path) {
+        let path = data
+            .join("bridge/cleanup")
+            .join(format!("{}.json", self.name()));
+        *lock(&self.cleanup) = Cleanup::load(path);
     }
     pub fn name(&self) -> &Seat {
         &self.cfg.name
@@ -836,7 +842,7 @@ impl<B: BusApi> Bridge<B> {
             Err(e) => return tracing::error!(seat = %seat.name(), "seat lock path: {e}"),
         };
         loop {
-            let Some(held) = self.take_seat(&seat, &path, &mut control).await else {
+            let Some(held) = self.take_seat(&seat, &path, &data, &mut control).await else {
                 return;
             };
             // Advertise the seat before taking notes, so `note wait` refuses it (PROTO-6).
@@ -953,6 +959,7 @@ impl<B: BusApi> Bridge<B> {
         // handed over its notes (hgl-ai#872): a reassignment still in the stream proves
         // the tree is the task's again, and it must not be removed first.
         let mut cleanup_at = Instant::now();
+        let mut retry_audit_scan = !self.recover_audits(seat).await;
         let every = self.opts.in_progress_every;
         let mut tick = tokio::time::interval_at(Instant::now() + every, every);
         loop {
@@ -1048,7 +1055,7 @@ impl<B: BusApi> Bridge<B> {
             } else {
                 None
             };
-            let owed = !lock(&seat.cleanup).is_empty();
+            let owed = retry_audit_scan || !lock(&seat.cleanup).is_empty();
             tokio::select! {
                 _ = control.changed(), if control_open => {}
                 _ = down(&mut lost), if !forced => {}
@@ -1116,6 +1123,9 @@ impl<B: BusApi> Bridge<B> {
                         let _ = sync_tx.send(());
                         cleanup_at = Instant::now() + self.opts.fetch_wait;
                         continue;
+                    }
+                    if retry_audit_scan {
+                        retry_audit_scan = !self.recover_audits(seat).await;
                     }
                     self.retry_cleanup(seat, &mut st).await;
                     cleanup_at = Instant::now() + self.opts.cleanup_retry;

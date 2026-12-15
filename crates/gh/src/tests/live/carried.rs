@@ -194,7 +194,7 @@ async fn scenarios() {
         assign_done_seq: None,
         sequence_start: None,
     };
-    b.tree_put(&tree(vec![Family::Gpt])).await.unwrap();
+    b.tree_put(&tree(vec![Family::Kimi])).await.unwrap();
 
     let batch_with = |head: &str, draft: bool| {
         let pulls = serde_json::json!({"pullRequests": {"nodes": [
@@ -731,7 +731,7 @@ async fn scenarios() {
         // The reviewer's family worked on the task: not a candidate. The ledger only grows,
         // so this goes last.
         refresh_host().await;
-        b.tree_put(&tree(vec![Family::Gpt, Family::Claude]))
+        b.tree_put(&tree(vec![Family::Kimi, Family::Claude]))
             .await
             .unwrap();
         let (_, notes) = route("authored", Verdict::Clean).await;
