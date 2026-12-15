@@ -44,6 +44,17 @@ name = "doctest"
 url = "https://codeload.github.com/doctest/doctest/tar.gz/refs/tags/v2.5.3"
 sha256 = "174ebc4e769928959614789c5b4e9c3d0a0f81a62bb608756b127bfebfb21331"
 
+# Optional compiler launchers. The builder stages only its platform's archive.
+[[source]]
+name = "ccache-linux"
+url = "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-linux-x86_64-musl-static.tar.gz"
+sha256 = "0bc8e7d2f7f23a9c31d824955d51e6b61eb4ffbe32ae2615696769d87c3a07a2"
+
+[[source]]
+name = "ccache-macos"
+url = "https://github.com/ccache/ccache/releases/download/v4.14.4/ccache-4.14.4-darwin.tar.gz"
+sha256 = "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72"
+
 # --- lint (ci.yml `lint`) ---
 
 [[step]]
@@ -120,6 +131,7 @@ parser = "cargo"
 
 [[step]]
 name = "runtime-plain"
+cxx_cache = { source = "ccache-linux", mode = "plain" }
 run = '''
 set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
@@ -157,6 +169,7 @@ needs = ["step:runtime-plain", "sdk:hgraph-deps"]
 
 [[step]]
 name = "runtime-sanitize"
+cxx_cache = { source = "ccache-linux", mode = "sanitize" }
 on = ["pull-request", "nightly", "release"]
 paths = [
     "runtime/**", "native/**", "HGRAPH_TAG", "scripts/**", "Cargo.*", ".cargo/**",
@@ -215,6 +228,7 @@ needs = ["step:runtime-sanitize", "sdk:hgraph-deps"]
 # the quotient as CMAKE_BUILD_PARALLEL_LEVEL (hgl-ai#2035).
 [[step]]
 name = "sdk-plain"
+cxx_cache = { source = "ccache-linux", mode = "plain", direct = true }
 on = ["main", "pull-request", "workflow-dispatch"]
 run = '''
 set -e
@@ -269,6 +283,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 # Libtest succeeds on unmatched names. Check the actual passing names
 # in both samples and require at least one pass even without a list.
 [[step]]
+cxx_cache = { source = "ccache-linux", mode = "sanitize", direct = true }
 name = "sdk-sanitize"
 on = ["pull-request"]
 paths = [
@@ -372,6 +387,7 @@ parser = "cargo"
 
 [[step]]
 name = "core-cases"
+cxx_cache = { source = "ccache-linux", mode = "plain", direct = true }
 run = 'export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }; export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && cargo build --locked --bin hgl && cargo run --locked --quiet -p hgl_build_tool -- check-core "${CARGO_TARGET_DIR:-target}/debug/hgl" spec/hgl_core'
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
@@ -388,6 +404,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 # admission with the first Linux steps, even while Core is busy (#2191).
 [[step]]
 name = "core-doc-examples"
+cxx_cache = { source = "ccache-linux", mode = "plain", direct = true }
 run = '''
 set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
@@ -434,6 +451,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps", "tool:g++-15"]
 
 [[step]]
 name = "macos-runtime-plain"
+cxx_cache = { source = "ccache-macos", mode = "plain" }
 run = '''
 set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
@@ -469,6 +487,7 @@ needs = ["step:macos-runtime-plain"]
 
 [[step]]
 name = "macos-runtime-sanitize"
+cxx_cache = { source = "ccache-macos", mode = "sanitize" }
 on = ["pull-request", "nightly", "release"]
 paths = [
     "runtime/**", "native/**", "HGRAPH_TAG", "scripts/**", "Cargo.*", ".cargo/**",
@@ -524,6 +543,7 @@ needs = ["step:macos-runtime-sanitize"]
 # nested native build cannot use the whole budget.
 [[step]]
 name = "macos-sdk-plain"
+cxx_cache = { source = "ccache-macos", mode = "plain", direct = true }
 on = ["main", "pull-request", "workflow-dispatch"]
 run = '''
 set -e
@@ -574,6 +594,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 
 [[step]]
 name = "macos-core-cases"
+cxx_cache = { source = "ccache-macos", mode = "plain", direct = true }
 run = '''
 set -e
 export HGL_HGRAPH_SDK="$HGL_SDK_HGRAPH_SDKS/hgraph-sdk-${HGL_AI_HGRAPH_TAG:-$(cat HGRAPH_TAG)}"; [ -f "$HGL_HGRAPH_SDK/hgl-sdk.txt" ] || { echo "missing SDK manifest $HGL_HGRAPH_SDK/hgl-sdk.txt" >&2; exit 1; }
@@ -593,6 +614,7 @@ parser = "lines"
 needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 
 [[step]]
+cxx_cache = { source = "ccache-macos", mode = "sanitize", direct = true }
 name = "macos-sdk-sanitize"
 on = ["pull-request"]
 paths = [
@@ -682,6 +704,7 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
 # Use the same hgl profile in a separate target so both Core modes
 # and the sanitized SDK can run together on a pooled Mac (#2191).
 [[step]]
+cxx_cache = { source = "ccache-macos", mode = "sanitize", direct = true }
 name = "macos-core-cases-sanitize"
 # Native emission, its inputs and the pinned Core suites. SDK test edits
 # alone exercise the SDK sanitizer without rebuilding all of Core.

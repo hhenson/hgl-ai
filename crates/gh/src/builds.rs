@@ -60,12 +60,24 @@ struct Asked {
     /// is made once (hgl-ai#1690).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sdk_retried: bool,
+    /// The tag learned at checkout, retained across dispatch recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sdk_tag: Option<String>,
     /// Why `builder` was chosen (hgl-ai#1928).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     why: String,
 }
 
 impl Asked {
+    fn message_id(&self) -> String {
+        // Queue re-offers know the recipe keys but not the checkout's tag.
+        if self.sdk_tag.is_some() {
+            format!("sdk-retry-{}", self.id)
+        } else {
+            format!("train-build-{}", self.id)
+        }
+    }
+
     /// The request as a gate reports it.
     fn report(&self) -> String {
         format!("asked {} of {}{}", self.id, self.builder, self.because())
@@ -377,13 +389,14 @@ impl GateBuilds {
         w: &Want<'_>,
         requests: Requests<'_>,
         builder: &BuilderRecord,
-        id: &str,
+        asked: &Asked,
         recovering: bool,
         at_ready: bool,
     ) -> Result<bool> {
         let (_, lock) = requests.publisher();
+        let id = asked.id.as_str();
         hgl_ai_proto::build::check_build_id(id)?;
-        let msg_id = format!("train-build-{id}");
+        let msg_id = asked.message_id();
         if recovering
             && bus
                 .retained_note(Some(&builder.inbox), 1, &msg_id)
@@ -1208,6 +1221,7 @@ async fn pending_legacy(
                         builder: builder.label.clone(),
                         asks: 1,
                         sdk_retried: false,
+                        sdk_tag: None,
                         why: String::new(),
                     },
                     sent: true,
@@ -1490,6 +1504,7 @@ async fn resolve(
     let mut lost = None;
     let mut attempts = a.map_or(0, |a| a.asks);
     let mut sdk_retried = a.is_some_and(|a| a.sdk_retried);
+    let mut sdk_tag = a.and_then(|a| a.sdk_tag.clone());
     // The keys of the steps a build that lacked an SDK selected, for its one retry.
     let mut lacked = std::collections::BTreeSet::new();
     let mut lacked_run = None;
@@ -1554,6 +1569,7 @@ async fn resolve(
                 _ if !sdk_retried && !sdk_missing.is_empty() => {
                     avoid = Some(label);
                     sdk_retried = true;
+                    sdk_tag = request::missing_hgraph_tag(&reason).map(str::to_owned);
                     lacked = sdk_missing;
                     lacked_run = done.cloned();
                 }
@@ -1679,7 +1695,7 @@ async fn resolve(
                     revision = save_dispatch(bus, pair, &d, revision, lock).await?;
                 }
                 if !builds
-                    .dispatch(bus, &origin, requests, builder, id, true, at_ready)
+                    .dispatch(bus, &origin, requests, builder, &d.asked, true, at_ready)
                     .await?
                 {
                     return Ok(VerdictState::Missing(Some(format!(
@@ -1692,7 +1708,7 @@ async fn resolve(
                 if d.ahead_priority
                     && !at_ready
                     && let Some(delivery) = bus
-                        .retained_note(Some(&builder.inbox), 1, &format!("train-build-{id}"))
+                        .retained_note(Some(&builder.inbox), 1, &d.asked.message_id())
                         .await?
                 {
                     let job: BuildJob = serde_json::from_str(&delivery.note.body)
@@ -1809,6 +1825,10 @@ async fn resolve(
         Some(stored) => request::sdk_needs(&stored.recipe, platform, &builds.job(w, &id)?),
         None => Default::default(),
     };
+    if let Some(tag) = &sdk_tag {
+        lacked.insert("hgraph-sdks".into());
+        live.retain(|b| request::serves_hgraph_tag(b, tag));
+    }
     let lacked_any = !lacked.is_empty();
     let live = if lacked.is_empty() {
         live
@@ -1817,7 +1837,7 @@ async fn resolve(
         // build selected (r22): its builder compared the paths. Without its final
         // summary, every key the job may need: a builder that serves any selection.
         match (&recipe, &lacked_run) {
-            (Some(stored), Some(done)) => {
+            (Some(stored), Some(done)) if !done.steps.is_empty() => {
                 lacked.extend(request::summary_sdk_needs(&stored.recipe, done));
             }
             _ => lacked.extend(needs.all()),
@@ -1837,7 +1857,9 @@ async fn resolve(
         }
     };
     let Some(builder) = chosen else {
-        let why = if lacked_any {
+        let why = if let Some(tag) = &sdk_tag {
+            format!("no other live {platform} builder can serve sdk:hgraph-sdks tag {tag}")
+        } else if lacked_any {
             format!(
                 "no other live {platform} builder advertises sdk:{}",
                 needs
@@ -1870,6 +1892,7 @@ async fn resolve(
         builder: builder.label.clone(),
         asks: if count_attempts { attempts + 1 } else { 1 },
         sdk_retried,
+        sdk_tag,
         why,
     };
     let mut d = Dispatch {
@@ -1895,7 +1918,7 @@ async fn resolve(
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;
     builds
-        .dispatch(bus, w, requests, &builder, &a.id, false, builds.at_ready)
+        .dispatch(bus, w, requests, &builder, &a, false, builds.at_ready)
         .await?;
     d.sent = true;
     save_dispatch(bus, pair, &d, revision, lock).await?;

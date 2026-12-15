@@ -114,7 +114,7 @@ sleep	crates/hgl-ai/tests/bridge_cli/sequence.rs	1	present when the ratchet star
 sleep	crates/hgl-ai/tests/bridge_cli/work.rs	2	present when the ratchet started (hgl-ai#1941)
 sleep	crates/hgl-ai/tests/build_cli.rs	8	present when the ratchet started (hgl-ai#1941)
 poll	crates/hgl-ai/tests/build_cli.rs	7	present when the ratchet started (hgl-ai#1941)
-timeout	crates/hgl-ai/tests/build_cli.rs	10	present when the ratchet started (hgl-ai#1941)
+timeout	crates/hgl-ai/tests/build_cli.rs	9	present when the ratchet started (hgl-ai#1941)
 timeout	crates/hgl-ai/tests/build_cli/handoff.rs	2	present when the ratchet started (hgl-ai#1941)
 sleep	crates/hgl-ai/tests/bus_cli.rs	7	present when the ratchet started (hgl-ai#1941)
 poll	crates/hgl-ai/tests/bus_cli.rs	5	present when the ratchet started (hgl-ai#1941)

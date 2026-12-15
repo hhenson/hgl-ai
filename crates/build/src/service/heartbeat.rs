@@ -207,13 +207,13 @@ pub(super) async fn run(
                 }
             } else if lane.exec.sdk("hgraph-sdks").is_some() {
                 // A successful install can precede the end of its build
-                // by hours. Refresh just the markers on each heartbeat.
+                // by hours. Refresh both tags and write access on each heartbeat.
                 let ex = lane.exec.clone();
-                let inventory = blocking(move || ex.hgraph_inventory()).await;
+                let inventory = blocking(move || ex.hgraph_sdks()).await;
                 lane.probe
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .hgraph_sdk_tags = inventory.map(|m| m.into_keys().collect());
+                    .hgraph_sdks = inventory;
             }
         }
         was_ready = ready;

@@ -1,8 +1,11 @@
-//! One writable C++ cache per build. Only the pinned tool crosses builds.
+//! One writable C++ cache per build, optionally reading a lane seed.
+mod store;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+pub use store::CxxStore;
+pub(crate) use store::Seed;
 
 use hgl_ai_proto::build::{CxxStats, Platform};
 use sha2::{Digest as _, Sha256};
@@ -107,6 +110,7 @@ fi
 pub(crate) fn configure(
     config: &CxxCache,
     tools: Option<&CxxTools>,
+    seed: Option<&Seed>,
     ws: &Workspace,
     repo: &str,
     scratch: &str,
@@ -152,6 +156,19 @@ pub(crate) fn configure(
         ("CCACHE_STATSLOG", format!("{scratch}/{LOG}")),
     ] {
         set(env, key, value);
+    }
+    if let Some(seed) = seed {
+        // Path bytes must not introduce URL delimiters or backend options.
+        let mut url = String::from("file:");
+        for &byte in seed.path.as_os_str().as_encoded_bytes() {
+            if byte.is_ascii_alphanumeric() || b"/-._".contains(&byte) {
+                url.push(char::from(byte));
+            } else {
+                url.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        url.push_str(" @layout=local read-only=true");
+        set(env, "CCACHE_REMOTE_STORAGE", url);
     }
 }
 

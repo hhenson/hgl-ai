@@ -12,6 +12,7 @@ use crate::selection::{CHANGED_ALL_ENV, CHANGED_ENV, Offer};
 use hgl_ai_proto::build::{FailedAttempt, StepStatus, StepSummary};
 
 pub(super) struct StepContext<'a> {
+    pub seed: Option<&'a ccache::Seed>,
     pub cxx_tools: BTreeMap<String, crate::exec::CxxTools>,
     pub started: std::time::Instant,
     pub selected_sdk: Option<(String, String)>,
@@ -182,9 +183,11 @@ impl StepContext<'_> {
             .run_for(exec.platform())
             .expect("planned steps run here")
             .to_owned();
+        let mut cxx_seed = None;
         if let Some(config) = &step.cxx_cache {
             let tools = self.cxx_tools.get(&config.source);
             if tools.is_some() {
+                cxx_seed = self.seed.map(|seed| seed.path.clone());
                 if exec.platform() == hgl_ai_proto::build::Platform::Macos {
                     script.insert_str(0, ccache::APPLE_COMPILER);
                 }
@@ -193,6 +196,7 @@ impl StepContext<'_> {
             ccache::configure(
                 config,
                 tools,
+                self.seed,
                 self.ws,
                 &self.recipe.repo,
                 &scratch,
@@ -200,6 +204,7 @@ impl StepContext<'_> {
             );
         }
         Ok(StepSpec {
+            cxx_seed,
             slice: Default::default(),
             limit_slice: self
                 .opts
@@ -237,6 +242,7 @@ impl StepContext<'_> {
             };
         };
         let mut check = spec.clone();
+        check.cxx_seed = None;
         check.name.push_str("@verify");
         check.cwd = ".".into();
         check.script = self.exec.step_dialect().verify_tree(tree);
@@ -455,6 +461,9 @@ impl StepContext<'_> {
             && let Some(scratch) = &spec.scratch
         {
             st.cxx_cache = ccache::stats(ws, scratch);
+            if let Some(counts) = &mut st.cxx_cache {
+                counts.seed = self.seed.map(|seed| seed.commit.clone());
+            }
         }
         Completion {
             summary: st,
