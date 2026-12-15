@@ -2041,7 +2041,11 @@ fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
             "",
         );
         note.receipt_identity = Some((Role::Reviewer, "gpt".into(), model.into()));
-        assert!(!seats.accepts_review(&StreamNote::new(1, note.clone()), &r));
+        let ordinary = StreamNote::new(3, note.clone());
+        assert!(seats.accepts_review(&ordinary, &r));
+        let mut legacy = note.clone();
+        legacy.receipt_identity = None;
+        assert!(seats.review_identity(&legacy, &r, false));
         assert!(seats.review_identity(&note, &r, true));
         rounds.record(
             OTHER,
@@ -2053,6 +2057,10 @@ fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
         );
         assert_eq!(rounds.at(OTHER).verdict(), Some(Verdict::Findings));
         assert_eq!(rounds.follows_sol(OTHER, 4, "r3"), sender == "r2");
+        r.verdict = Verdict::Clean;
+        assert!(!seats.accepts_review(&ordinary, &r));
+        assert!(!seats.review_identity(&legacy, &r, false));
+        r.verdict = Verdict::Findings;
         r.model = "wrong".into();
         assert!(!seats.review_identity(&note, &r, true));
     }

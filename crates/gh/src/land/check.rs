@@ -222,8 +222,8 @@ impl Seats {
         Some(records.iter().all(|r| *r == (role, family)))
     }
 
-    /// A stamp can supersede the live advertisement only when intake
-    /// authenticated the sender. Ordinary envelopes are claims, like the body.
+    /// Only an authenticated stamp can establish a clean review independently
+    /// of the live advertisement. A finding can only block a landing.
     pub(crate) fn accepts_review(
         &self,
         item: &StreamNote,
@@ -251,10 +251,13 @@ impl Seats {
                 return true;
             }
         }
-        if r.verdict == Verdict::Findings
-            || (note.receipt_identity.is_none()
-                && policy::Model::parse(r.family, &r.model).is_none())
-        {
+        // Ordinary intake and legacy receipts cannot establish the historic
+        // role after reassignment. Keep the bound objection until a later
+        // eligible review answers it, without granting approval authority.
+        if r.verdict == Verdict::Findings {
+            return true;
+        }
+        if note.receipt_identity.is_none() && policy::Model::parse(r.family, &r.model).is_none() {
             return live != Some(false);
         }
         live == Some(true)

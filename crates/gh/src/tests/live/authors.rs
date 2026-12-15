@@ -611,6 +611,112 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
 }
 
 #[tokio::test]
+async fn both_gates_keep_later_findings_after_the_reviewers_role_or_family_changes() {
+    use crate::land::check;
+    use crate::testutil::forgejo::{Fixture, git::Repos};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let git = Repos::new();
+    let head = git.head(7);
+    let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
+    let fx = Fixture::with_clone_url("alpha", &remote.url);
+    fx.api.set(|r| {
+        r.main = git.base.clone();
+        r.pull(7, &head);
+        r.change_file(7, "src/lib.rs", "", &"added\n".repeat(41));
+        r.issue(980);
+    });
+    crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    let sol = ("r1", "reviewer", "gpt", "gpt-6.2-sol");
+    let astra = ("r2", "reviewer", "gpt", "gpt-6.3-astra");
+    let third = ("r3", "reviewer", "gpt", astra.3);
+    review_host(&b, &[sol, astra, third]).await;
+    let receipt = |sender: &str, model: &str, verdict: &str| {
+        let mut body = crate::testutil::json("receipt.json");
+        body["head"] = head.clone().into();
+        body["main"] = git.base.clone().into();
+        body["family"] = "gpt".into();
+        body["model"] = model.into();
+        body["reviewer"] = sender.into();
+        body["verdict"] = verdict.into();
+        let mut note = Note::new(
+            Seat::new(sender).unwrap(),
+            fx.s.controller.clone(),
+            Kind::Receipt,
+            body.to_string(),
+        );
+        note.repo = Some("alpha".into());
+        note.issue = 7;
+        note.head = Some(head.clone());
+        note.receipt_identity = Some((hgl_ai_proto::Role::Reviewer, "gpt".into(), model.into()));
+        note
+    };
+    b.send(&receipt(sol.0, sol.3, "clean")).await.unwrap();
+    let final_review = receipt(astra.0, astra.3, "clean");
+    b.send(&final_review).await.unwrap();
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+        let facts = crate::gate::Facts {
+            pr: crate::gate::fetch_pr(&fx.gh, &fx.s, "alpha", 7)
+                .await
+                .unwrap(),
+            authors: Some(Ok(vec![Family::Gpt])),
+            ..Default::default()
+        };
+        let dispatch = crate::gate::DispatchReview {
+            settings: &fx.s,
+            facts: &facts,
+            closes: None,
+        };
+        dispatch
+            .confirm(&forge, &b, "alpha", &git.base)
+            .await
+            .unwrap();
+        b.send(&receipt(third.0, third.3, "findings"))
+            .await
+            .unwrap();
+        for changed in [
+            ("r3", "implementor", "gpt", astra.3),
+            ("r3", "reviewer", "claude", "claude-opus-5-5"),
+        ] {
+            review_host(&b, &[sol, astra, changed]).await;
+            let report = Box::pin(check::check(&forge, &fx.s, &b, "alpha", 7, Some(&head)))
+                .await
+                .unwrap();
+            assert_eq!(
+                report.lines[3].status,
+                check::Status::Fails,
+                "{}",
+                report.text()
+            );
+            assert!(
+                dispatch
+                    .confirm(&forge, &b, "alpha", &git.base)
+                    .await
+                    .is_err()
+            );
+        }
+        b.send_with_id(&final_review, "fresh-final").await.unwrap();
+        dispatch
+            .confirm(&forge, &b, "alpha", &git.base)
+            .await
+            .unwrap();
+        let report = Box::pin(check::check(&forge, &fx.s, &b, "alpha", 7, Some(&head)))
+            .await
+            .unwrap();
+        assert_eq!(
+            report.lines[3].status,
+            check::Status::Holds,
+            "{}",
+            report.text()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_superseded_dispatch_cannot_overwrite_the_landing_review() {
     use crate::{gate::policy::SolApproval, lock::LandLock};
     use std::time::Duration;
