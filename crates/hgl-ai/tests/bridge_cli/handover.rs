@@ -194,7 +194,12 @@ fn handover_moves_idle_seats_while_a_turn_finishes_and_takes_notes_once() {
     });
     let hosts = status(&cfg);
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].bridge.as_ref().unwrap().pid, new_pid);
+    let bridge = hosts[0].bridge.as_ref().unwrap();
+    assert_eq!(bridge.pid, new_pid);
+    assert_eq!(
+        bridge.running_commit.as_deref(),
+        option_env!("HGL_AI_BUILD_COMMIT")
+    );
     assert_eq!(hosts[0].seats.len(), 2);
     stop_bridge(new, &logs);
     assert_eq!(call_count(&a), 1, "{}", logs());
@@ -374,6 +379,7 @@ fn seat_reload_observes_a_saved_login_when_a_native_fallback_is_added() {
             env_file: None,
             config_dir: None,
             oauth_token_file: Some(token.display().to_string()),
+            rotation_limit: None,
         },
     );
     let native = Binding {

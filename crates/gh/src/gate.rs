@@ -2077,10 +2077,7 @@ async fn read_receipts_for_owner(
 ) -> Result<Vec<SeenReceipt>> {
     let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
     let mut from = 1;
-    let mut seats = vec![s.controller.clone()];
-    if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
-        seats.push(s.coord_seat.clone());
-    }
+    let seats = s.review_inboxes();
     loop {
         let (got, last) = bus.read_page(&seats, from, RECEIPT_WINDOW).await?;
         // Page by delivery sequence, but judge reviews by source sequence.
@@ -2188,10 +2185,11 @@ async fn fill<F: Forge>(
             );
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
-                let st = Box::pin(crate::builds::verdict_state_with(
+                let st = Box::pin(crate::builds::verdict_state_checked(
                     bus,
                     requests,
                     Some(&trees),
+                    Some(forge),
                     repo,
                     n,
                     name,

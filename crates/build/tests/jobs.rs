@@ -517,6 +517,7 @@ impl Rig {
 
     fn job(&self, id: &str, head: &str) -> BuildJob {
         BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -816,6 +817,10 @@ needs = ['tool:dirname', 'tool:hgl-missing-fixture']
     let mut presence = rig.watch(hgl_ai_proto::KV_STATE, "power.*").await;
     let initial = advertised(&rig, &mut presence, "sh").await;
     assert_eq!(initial.running_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        initial.running_commit.as_deref(),
+        option_env!("HGL_AI_BUILD_COMMIT")
+    );
     assert_eq!(
         initial.recipe_schema,
         Some(hgl_ai_build::preflight::RECIPE_SCHEMA)

@@ -88,7 +88,7 @@ impl<'a> Waiting<'a> {
         let row = &self.pr.row;
         let item = &note.note;
         match item.kind {
-            Kind::Ready if item.recipient == s.controller || item.recipient == s.coord_seat => {
+            Kind::Ready if s.is_review_inbox(&item.recipient) => {
                 // Typed notes explain a delay, but only the standing comment starts the clock.
                 if forwarded_from(id).is_some() {
                     if let Some(route) = ReadyHandoff::from_header(item, row.number) {

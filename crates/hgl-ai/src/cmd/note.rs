@@ -389,6 +389,7 @@ fn receipt_review_task(sender: &Seat, task_dir: &Path) -> anyhow::Result<Vec<Tas
 struct TurnSend {
     endpoint: String,
     token: String,
+    routes_ready: bool,
     seat: Seat,
     task_dir: PathBuf,
     task: Option<hgl_ai_tree::TaskFile>,
@@ -437,6 +438,7 @@ impl TurnSend {
         Ok(Some(TurnSend {
             endpoint,
             token,
+            routes_ready: var(hgl_ai_bridge::note_send::ROUTES_READY_ENV).as_deref() == Some("1"),
             seat,
             task_dir,
             task,
@@ -485,6 +487,10 @@ impl TurnSend {
 
     fn in_task_turn(&self) -> bool {
         self.task.is_some()
+    }
+
+    fn bridge_routes(&self, kind: Kind) -> bool {
+        kind == Kind::Ready && self.in_task_turn() && self.routes_ready
     }
 }
 
@@ -664,7 +670,7 @@ async fn send(ctx: &Ctx, mut a: SendArgs) -> anyhow::Result<i32> {
 }
 
 /// Inside a bridge turn the bridge stamps the sender, the task and the head and publishes;
-/// the tool keeps the routing and target checks and submits the draft (hgl-ai#475).
+/// the tool checks the target and submits the draft (hgl-ai#475).
 async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let (repo, mut issue) = turn.task_headers(&a);
@@ -705,7 +711,11 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
     } else {
         Vec::new()
     };
-    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
+    // A task Ready uses the bridge's checked destination for the whole turn.
+    // Inbox sends and turns launched by older bridges still route here.
+    if !turn.bridge_routes(note.kind) {
+        hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
+    }
     if note.priority == NotePriority::High || note.kind == Kind::Review {
         let bus = Bus::connect(&cfg).await?;
         check_target(&cfg, &bus, &note).await?;
@@ -1022,16 +1032,12 @@ impl SeatLease {
                  by a bridge or interactively, never both (--force to override)"
             )
         };
-        let lease = match bus.lock_acquire(&key, me).await {
-            Ok(l) => l,
-            Err(BusError::Held { holder: h, .. }) if holder::dead_own(&h, host, id) => {
-                eprintln!("taking over the seat lease {key} from {h}, which is gone");
-                match bus.lock_take_over(&key, me, &h).await {
-                    Ok(l) => l,
-                    Err(BusError::Held { holder, since, .. }) => return Err(held(holder, since)),
-                    Err(e) => return Err(e.into()),
-                }
-            }
+        let lease = match hgl_ai_bridge::take_seat_lease(bus, &key, me, host, id, |stale| {
+            eprintln!("taking over the seat lease {key} from {stale}, which is gone");
+        })
+        .await
+        {
+            Ok(lease) => lease,
             Err(BusError::Held { holder, since, .. }) => return Err(held(holder, since)),
             Err(e) => return Err(e.into()),
         };
@@ -1541,12 +1547,14 @@ mod tests {
         let turn = TurnSend {
             endpoint: "127.0.0.1:1".into(),
             token: "token".into(),
+            routes_ready: true,
             seat: seat("w1"),
             task_dir: dir.path().to_path_buf(),
             task: None,
         };
         assert_eq!(turn.task_headers(&a), (Some("claimed".into()), 9));
         assert!(!turn.in_task_turn());
+        assert!(!turn.bridge_routes(Kind::Ready));
         let assigned = "c".repeat(40);
         let task: hgl_ai_tree::TaskFile = serde_json::from_value(serde_json::json!({
             "seat": "r1", "repo": "demo", "issue": 4, "review": true,
@@ -1561,8 +1569,15 @@ mod tests {
         };
         assert_eq!(turn.task_headers(&a), (Some("demo".into()), 4));
         assert!(turn.in_task_turn());
+        assert!(turn.bridge_routes(Kind::Ready));
+        assert!(!turn.bridge_routes(Kind::Receipt));
         // The reviewer's head is the assigned one, never the merge tree's.
         assert_eq!(turn.head(Kind::Receipt, None).unwrap(), Some(assigned));
+        let legacy = TurnSend {
+            routes_ready: false,
+            ..turn
+        };
+        assert!(!legacy.bridge_routes(Kind::Ready));
     }
 
     #[test]

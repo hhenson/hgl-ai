@@ -95,14 +95,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   rather than new `StepSelection` variants so older summary readers ignore it safely.
   Because `Step` uses `#[serde(deny_unknown_fields)]`, an older `hgl-ai` cannot parse a
   recipe with `on`: deploy the updated binary to all builders, controller, lander, and
-  reader hosts before activating an `on` recipe on the hub. If an older lander or
-  commit-scoped hook merges a PR introducing `on` before upgrade, `repo_config::activate`
-  (`gh land`) or `hgl-ai build recipe activate` rejects `unknown field 'on'` after the
-  merge, leaving the prior hub recipe active (`gh land` returns `PARTIAL`; `build recipe
-  check` reports drift). Do not retry the partial landing or re-run `activate` until the
-  new binary is deployed everywhere; once upgraded, retry `hgl-ai gh land` or run
-  `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>` and confirm with
-  `hgl-ai build recipe check`.
+  reader hosts before activating an `on` recipe on the hub. If the lander itself
+  cannot parse the file, `gh land` returns `PARTIAL`. Upgrade the lander and retry
+  the landing. If only the builders lack support, the landing defers activation
+  as described below.
 - A recipe may declare generated files and the step that checks them, next to the
   steps: `[[generated]]` with `step = "conformance-map"` and
   `paths = ["tests/conformance/rule-map.json"]` (exact repository-relative files, no
@@ -151,7 +147,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
   defaults to `HGL_AI_CHANGED_PATHS` there).
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
-- To audit both tiers on one platform, run
+- `test-schedule` lists the default and `integration-tests` workspace cases on
+  nightly and release builds or on request with
+  `hgl-ai build run --steps test-schedule`. It also lists each
+  recipe command separately because a package build can resolve different
+  dependency features. Test steps must run on all triggers and cover their
+  packages or the focused paths recorded in the audit. The release override
+  test must appear in its release build. Empty filters and unscheduled cases
+  fail discovery. Ignored default tests need an explicit `--ignored` selection
+  or a manual exclusion. Run `cargo run --locked -p hgl-ai-ci -- test-schedule`
+  for discovery alone.
+- To audit execution in both tiers on one platform, run
   `cargo run --locked -p hgl-ai-ci -- test-inventory inventory.json` at the
   checkout root with the full recipe toolset. The command discovers and runs
   each Cargo and Vitest selection, including the checkout-local Cargo layout
@@ -359,7 +365,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   allow activation.
   Retired, stale awake and power-expired records do not block; sleeping lanes within grace
   still count.
-  Every changed pending recipe is checked before the first write. The `--allow-missing`
+  Every changed pending recipe is checked before the first write. If a live builder
+  cannot read a field or reports a required tool missing, `gh land` leaves all
+  recipes at their previous revisions. The landing finishes and its `landed` notes
+  and comment name each deferred recipe and the reason. Upgrade the builders or
+  install the tools, run `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>`
+  and confirm with `hgl-ai build recipe check`. No landing retry is needed.
+  Forge read, parse and compare-and-set failures still leave the landing `PARTIAL`.
+  A refusal on retry also keeps the landing `PARTIAL` if recipe writes have
+  started or an older landing record cannot rule them out. Fix the builder
+  and retry the landing to finish the set.
+  Standalone activation and import still refuse incompatible recipes. The `--allow-missing`
   override accepts missing tools with a warning. Confirming identical active
   bytes does not re-gate a landing retry after either override. Review imports do not activate and
   need no override. `builder list` and `doctor`
@@ -693,7 +709,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     until its subtree is empty. A pooled macOS daemon with `--require-seatbelt`
     first checks that two live profiles expose distinct process trees and
     readable RSS. Without this capability the lane stays serial. `doctor`
-    reads the running daemon's startup decision by PID and start token.
+    reads the running daemon's current mode by PID and start token.
     With an older daemon it still verifies Seatbelt and reports that
     the serving mode is unavailable.
     Serial sessions retain a fixed CPU share. If an estimated step's limit
@@ -708,13 +724,27 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     The ledger holds the full step cap until the leader exits and a complete
     sweep finds no live worker, including after cancellation or a limit.
     Before opening the launch gate the daemon records the nonce, leader
-    identity and cap. Admission checks every such record against live
+    identity and cap. It reserves the entire pool against other builder
+    processes before launch, so even a serial successor waits if a later
+    cleanup update fails. Local steps still share the pool by cap.
+    Admission checks every such record against live
     reservations under the pool gate. If a live peer's usage file is torn,
-    a missing profile mapping pauses admission until repair. Persistent
-    census or RSS failure stops the step, fences the lane and requeues
-    affected jobs with the reason. Restart for BUILD-19 takeover,
-    which signals the recorded gate and workers and requires a complete
-    empty sweep before it removes the record.
+    a missing profile mapping pauses admission until repair. The sweep
+    covers the builder UID, so a fork or exit in another build can
+    invalidate it. Eight consecutive incomplete process or RSS samples
+    stop the step and switch the lane to serial dispatch until restart.
+    The affected build retries in a fresh checkout. Other builds finish
+    their admitted steps under the original watchdogs. Until cleanup
+    finishes, the lane reserves the rest of the pool against new grants,
+    including from its successor. The step worker keeps signalling and
+    checking the profile through handover. After a complete empty sweep
+    it reaps the leader and retries record removal before releasing the
+    reservation. The worker retries failed ledger updates through handover.
+    The serving lane reports a published cleanup hold or an unreadable
+    charged record as unreachable. If
+    that persists, restore access to the original launch records so
+    the worker can retry. An uncovered record, a known survivor past
+    the KILL grace or a hard wait failure requires BUILD-19 takeover.
     Cargo, CMake and test jobs share idle cores from Darwin host CPU tick
     deltas across ready groups that fit in memory, bounded by the job
     estimate and step budget.
@@ -774,6 +804,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
     says what is left. The requester can run `hgl-ai build cancel ID` on its
     own builder jobs. A controller or console hub credential can cancel any job.
+    Select it for the command with `HGL_AI_HUB_CREDENTIAL`. A controller
+    seat running with the ordinary seat credential can cancel only its own.
     A queued job becomes `not-run` atomically. If the builder claimed it first,
     the command records the request and caller on `run.<id>`. A builder advertises
     running stops on each claim and progress write with `stop_delivery`. During
@@ -945,19 +977,27 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `at_ready`. `HGL_STATE/coord.atready` claims the head by compare-and-set before the
     ask, so a redelivered Ready, two coordinators or a restart start one build (PC-10,
     PC-11). A Ready older than 6 h is left to the controller. Each look checks
-    the forge for each PR with a queued or running Ready dispatch. A new PR
-    head cancels the coordinator's Ready jobs for the old head. A running one
+    the forge for each PR with a queued or running Ready or coordinator
+    ahead dispatch. A new PR head cancels both kinds of job for the old
+    head without waiting for a new Ready. A running one
     ends `stopped` with reason `superseded by a Ready at <12-digit head>`.
     A stopped gate writes `not-run` with its reason. A gate that still needs
     the verdict asks again. A change to main alone leaves the job in place.
-    A closure still cancels only queued Ready jobs. A landing marks its dispatch
-    `at_ready` false before sending. The coordinator checks the dispatch revision
-    with a compare-and-set before cancellation, so a takeover wins or the landing
-    asks for its own job. After that fence the coordinator rechecks the PR
-    head and open state before each stop. If either changes, an unsent job
-    remains recoverable under its original ID. If the coordinator exits between
-    blocking adoption and stopping the run, `recover_send` tells the next Ready
-    attempt to check for the note and send it if missing.
+    A closure still cancels only queued Ready jobs here. A queued Ready stop
+    applies only to the observed run revision. A builder claim wins against
+    that stop and the next look checks the running job afresh. For a running
+    Ready or an ahead job, the coordinator confirms the PR head and open state
+    and marks the attempt `retiring` by compare-and-set. A landing either takes
+    ownership first, including while paused for sleep, or asks for its own job.
+    A retry carries earlier unsettled coordinator attempts and their PRs in the
+    same dispatch write. The next look can finish their stops after a crash.
+    If the original head returns before the stop commits, the coordinator
+    advances the run revision to invalidate delayed stops before it releases
+    retirement. Upgrade gate writers before the coordinator. A dispatch with
+    a retirement or earlier attempts uses `fenced_sent` in place of `sent`
+    so older writers reject it and cannot adopt the job or discard history.
+    For an interrupted, unsent Ready at a restored head,
+    `recover_send` tells the next Ready to send the original note if missing.
     A builder starts the jobs it holds that are not `at_ready`
     first, so a landing's build is never behind one asked at Ready; a landing that finds
     the pair's build queued as `at_ready` cancels it and asks as its own, and waits for
@@ -965,6 +1005,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     with the summary, at once. What a landing requires does not change: the verdict is keyed by
     head, `main` and recipe revision, and a pass counts only by that key or by the same
     tree (hgl-ai#600).
+  - Each coordinator round also checks full task builds sent to a builder
+    by the current implementor. `HGL_STATE/coord.task-heads` records a job
+    only when its head matches the unique open PR on its registered branch.
+    A later round confirms the replacement head with the forge and rechecks
+    the submitter, branch and delivery before stopping that job. Reoffers and
+    sleep handoffs trace back to the original delivery. A concurrent run
+    write defers the stop until the next round confirms the head. Heads never
+    observed on the PR, worktree snapshots and named-step runs are left alone.
+    The receipt keeps the task number. `build run --measurement` on a pushed
+    build requests a separate execution that survives pushes. These jobs
+    use version 6. For detached measurements specify `--platform auto` or
+    a platform explicitly. Placement, retries, reoffers and sleep handoffs
+    require a builder heartbeat advertising `measurement_jobs`. Without one
+    the client refuses the request before publishing and sleep expiry reports
+    `not-run`.
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` and
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list

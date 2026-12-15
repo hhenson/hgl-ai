@@ -381,9 +381,11 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
 pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
     let builder = BuilderRecord {
         running_version: String::new(),
+        running_commit: None,
         started_at: String::new(),
         pid: None,
         projected_bases: true,
+        measurement_jobs: true,
         recipe_schema: None,
         power: Default::default(),
         label: "parked".into(),
@@ -1004,6 +1006,7 @@ async fn train_build_request_recovers_each_interrupted_dispatch() {
         });
         b.state_put(&slot, &intent.to_string()).await.unwrap();
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),

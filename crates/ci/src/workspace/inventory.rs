@@ -1,5 +1,8 @@
 //! Audit each recipe invocation separately. Cargo identifies harnesses and their
 //! resolved features. Libtest identifies cases, including doctests and ignores.
+mod commands;
+pub(crate) mod schedule;
+
 use super::Artifact;
 use crate::select::child;
 use anyhow::{Context, Result, bail, ensure};
@@ -42,6 +45,8 @@ struct Step {
     name: String,
     run: String,
     platforms: Vec<String>,
+    on: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
     #[serde(default)]
     needs: Vec<String>,
     #[serde(default)]
@@ -71,11 +76,12 @@ struct Row {
 }
 
 type Cases = BTreeMap<Case, String>;
+type Identity<'a> = (&'a str, &'a str, &'a str, &'a str);
 
 impl Case {
     // The workspace feature build is a census, not a second destination
     // for every unit test compiled into an integration harness.
-    fn identity(&self) -> (&str, &str, &str, &str) {
+    fn identity(&self) -> Identity<'_> {
         (&self.platform, &self.package, &self.target, &self.name)
     }
 
@@ -376,6 +382,15 @@ fn exclusion(c: &Case) -> Option<&'static str> {
         ("hgl-ai-build", _) if c.platform == "macos" && c.target == "test:takeover" => {
             Some("native builder account outside Seatbelt, automated on Linux")
         }
+        (
+            "hgl-ai-build",
+            "limit_kills_only_the_over_budget_tree"
+            | "sibling_failure_stops_and_drains_the_other_tree"
+            | "cleanup_observes_stop_deadline_and_worker_rss"
+            | "takeover_recovers_the_profile_after_its_leader_exited",
+        ) if c.platform == "macos" && c.name.starts_with("exec::launch::profiles::tests::") => {
+            Some("native unconfined macOS builder account")
+        }
         ("hgl-ai", _)
             if c.platform == "macos"
                 && matches!(
@@ -402,7 +417,7 @@ fn exclusion(c: &Case) -> Option<&'static str> {
         }
         ("hgl-ai-seats", "codex_profile_live") => Some("manual Codex login and Git"),
         ("hgl-ai-seats", "the_portable_listing_finds_a_group_and_a_lock_holder")
-            if !c.step.starts_with("bridge-integration-") =>
+            if c.step != "unscheduled" && !c.step.starts_with("bridge-integration-") =>
         {
             Some("explicit --ignored in bridge-integration")
         }
@@ -488,8 +503,17 @@ fn reconcile(expected: Cases, mut actual: Option<Cases>) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
-    let (prefix, args) = line.split_once("cargo test ").context("cargo test")?;
+fn cargo_test(line: &str) -> Option<(&str, &str)> {
+    let command = re!(r"\bcargo[ \t]+test\b").find(line)?;
+    Some((&line[..command.start()], &line[command.end()..]))
+}
+
+fn rust_args(line: &str) -> Result<(&str, String)> {
+    let (prefix, args) = cargo_test(line).context("cargo test")?;
+    ensure!(
+        args.starts_with([' ', '\t']),
+        "ambiguous cargo test invocation"
+    );
     // Match roles-fixtures-integration's shell expansion and four-thread cap.
     let threads = env::var("RUST_TEST_THREADS")
         .ok()
@@ -499,6 +523,18 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
     let args = args
         .replace("$selection_env", "--test selection_env")
         .replace(r#""$threads""#, &threads.to_string());
+    Ok((prefix, args))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Execute,
+    Inventory,
+    Schedule,
+}
+
+fn rust(step: &Step, line: &str, mode: Mode) -> Result<Vec<Row>> {
+    let (prefix, args) = rust_args(line)?;
     let args: Vec<_> = args
         .split_whitespace()
         .filter(|s| !s.starts_with("--message-format="))
@@ -531,7 +567,7 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
         fs::write(file.path(), "[safe]\n\tdirectory = *\n")?;
         config = Some(file);
     }
-    let execute = |list| -> Result<Cases> {
+    let execute = |list, ignored| -> Result<Cases> {
         let mut cmd = child("cargo");
         cmd.envs(&step.env).env("CARGO_TERM_COLOR", "never");
         if layout == "checkout" {
@@ -550,13 +586,44 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
         }
         if list {
             cmd.arg("--list");
+            if ignored {
+                cmd.arg("--ignored");
+            }
         } else if !args.contains(&"--show-output") {
             cmd.arg("--show-output");
         }
         let log = capture(&mut cmd)?;
-        parse(&log, &template, list)
+        if ignored {
+            let mut ignored = template.clone();
+            ignored.step = "ignored".into();
+            parse(&log, &ignored, list)
+        } else {
+            parse(&log, &template, list)
+        }
     };
-    let expected = execute(true)?;
+    let mut expected = execute(true, false)?;
+    if mode == Mode::Schedule && !args.contains(&"--ignored") {
+        let ignored = execute(true, true)?;
+        let names: BTreeSet<_> = ignored.keys().map(Case::identity).collect();
+        expected.retain(|c, _| !names.contains(&c.identity()));
+        ensure!(!expected.is_empty(), "empty runnable test selection");
+    }
+    check_filters(&step.name, env::consts::OS, &args, &expected)?;
+    let mut rows = reconcile(
+        expected,
+        (mode == Mode::Execute)
+            .then(|| execute(false, false))
+            .transpose()?,
+    )?;
+    if mode != Mode::Execute && args.contains(&"--ignored") {
+        for r in &mut rows {
+            r.outcome = "explicit".into();
+        }
+    }
+    Ok(rows)
+}
+
+fn check_filters(step: &str, platform: &str, args: &[&str], expected: &Cases) -> Result<()> {
     for pair in args.windows(2) {
         if matches!(pair[0], "--test" | "--bin") {
             let target = format!("{}:{}", &pair[0][2..], pair[1]);
@@ -567,7 +634,7 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
         }
     }
     let mut value = false;
-    for &arg in &args {
+    for &arg in args {
         if value {
             value = false;
             continue;
@@ -580,7 +647,12 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
             continue;
         }
         // The contention case is Linux-only in the shared build-signal invocation.
-        if cfg!(target_os = "macos")
+        if platform == "macos"
+            && step == "build-signal-integration"
+            && args.windows(2).any(|p| p == ["-p", "hgl-ai"])
+            && args.windows(2).any(|p| p == ["--test", "build_cli"])
+            && args.contains(&"--exact")
+            && args.contains(&"turn_term_preserves_an_earlier_failure")
             && arg == "turn_term_preserves_an_earlier_failure_under_contention"
         {
             continue;
@@ -594,13 +666,7 @@ fn rust(step: &Step, line: &str, list_only: bool) -> Result<Vec<Row>> {
             "empty filter {arg}"
         );
     }
-    let mut rows = reconcile(expected, (!list_only).then(|| execute(false)).transpose()?)?;
-    if list_only && args.contains(&"--ignored") {
-        for r in &mut rows {
-            r.outcome = "explicit".into();
-        }
-    }
-    Ok(rows)
+    Ok(())
 }
 
 fn web(list_only: bool) -> Result<Vec<Row>> {
@@ -690,10 +756,7 @@ fn web(list_only: bool) -> Result<Vec<Row>> {
 }
 
 fn workspace(step: &Step, list_only: bool) -> Result<Vec<Row>> {
-    ensure!(
-        step.run.contains("test-workspace"),
-        "missing test-workspace invocation"
-    );
+    step.invocations()?;
     let root = env::current_dir()?;
     let mut build = vec![];
     let discovery = super::discover(&root, true, &mut build)?.context("workspace build failed")?;
@@ -797,21 +860,26 @@ fn mark_ignored(rows: &mut [Row], ignored: &Cases, integration: bool) -> Result<
     Ok(())
 }
 
-pub(crate) fn run(options: Options) -> Result<u8> {
+fn steps() -> Result<Vec<Step>> {
     let recipe: Recipe = toml::from_str(&fs::read_to_string("recipes/hgl-ai.toml")?)?;
-    let mut rows = vec![];
-    let mut steps = recipe
+    let steps = recipe
         .step
         .into_iter()
         .filter(|s| {
             s.platforms.iter().any(|p| p == env::consts::OS)
-                && (s.run.contains("cargo test ") || matches!(s.name.as_str(), "web" | "test"))
+                && (cargo_test(&s.run).is_some() || matches!(s.name.as_str(), "web" | "test"))
         })
         .collect::<Vec<_>>();
     ensure!(
         steps.iter().any(|s| s.name == "test") && steps.iter().any(|s| s.name == "web"),
         "missing workspace or web step"
     );
+    Ok(steps)
+}
+
+pub(crate) fn run(options: Options) -> Result<u8> {
+    let mut rows = vec![];
+    let mut steps = steps()?;
     for step in &steps {
         for need in &step.needs {
             check_tool(
@@ -835,14 +903,13 @@ pub(crate) fn run(options: Options) -> Result<u8> {
             }
             rows.extend(web(options.list_only)?);
         } else {
-            for line in step
-                .run
-                .split(&['\n', '&'][..])
-                .filter(|l| l.contains("cargo test "))
-            {
-                rows.extend(
-                    rust(&step, line, options.list_only).with_context(|| step.name.clone())?,
-                );
+            let mode = if options.list_only {
+                Mode::Inventory
+            } else {
+                Mode::Execute
+            };
+            for line in step.invocations()? {
+                rows.extend(rust(&step, line, mode).with_context(|| step.name.clone())?);
             }
         }
     }

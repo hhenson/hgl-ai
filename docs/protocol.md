@@ -423,7 +423,10 @@ with an automatic `[github.review_pools.<repo>]` on the coordinator. When a send
 lacks the local pool, its Ready reaches the controller directly. The coordinator
 reports that delivery once, naming the sender's host when known, and routes the Ready.
 Senders with the pool redirect Readys and structured review receipts to the
-coordinator. The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
+coordinator. For a task turn the bridge checks the Ready destination once and
+uses it for both sending and verifying the handoff. Invalid automatic routing
+refuses a typed Ready. A forge `Ready:` text note still goes to the controller.
+The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
 A Ready can return to the prior reviewer after a clean receipt and a matching
 Ready comment from a configured note author when its first-parent chain reaches
@@ -985,6 +988,7 @@ standing Ready while it is retained.
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
+| `coord.task-heads` | coordinator service | Only the coordinator writes this JSON map from build ID to `repo, pr, branch, head, sender, issue, seq`. Observations survive a missing builder heartbeat or a reoffer gap. The sequence bounds retention of never-claimed deliveries. Apply the hub permissions before enabling task stops. |
 | `coord.operator` | coordinator service | JSON `{stream, checked_at, ack_floor, last_ack_at, open}`. UTC timestamps. The broker may omit the last ack time. Each open ask has `seq, repo, pr, head, asked_at, acknowledged, alerted`. `resolved` lists asks an exact PR read found closed or moved. Only the coordinator writes it. An invalid value is replaced. Recheck the live inbox and PR before acting on this snapshot. |
 | `coord.fleet-health` | coordinator service | JSON `{"next": N, "active": {incident key: {note_id, since, notified}}, "nightly_through": T}`. Each fault has one controller note. T is the last retired nightly slot in Unix seconds. A fault absent from a tick is removed, so its return is a new fault (hgl-ai#1423). |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and forge read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
@@ -1374,7 +1378,7 @@ selected runtime of the host's agent user without a model turn:
 
 | Runtime | Limits | Account id |
 | --- | --- | --- |
-| `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
+| `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used [· day <n> of <m>] · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `sessions/**/rollout-*.jsonl` under the Codex home whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` in the same home’s `auth.json` |
 | `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the last `applyAuthResult: email=<address>` line of its newest logs holding a whole address; a line cut short by an interleaved one names no account |
 | `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
@@ -1389,7 +1393,7 @@ selected runtime of the host's agent user without a model turn:
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
-  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
+  `HGL_USAGE/profile.<host>.<profile>` holds the runtime, account and observation time the host's profile most recently reported, independently of which observation wins the account key; a native login or another profile sharing an account never hides it, a login change replaces the previous account, and a reading older than that identity report does not count. `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
   `replaced_by` is the account fingerprint the record's host reported later as its
   current login of the runtime (a record with a `profile` is one of several the host holds
   and replaces nothing); `usage collect` and the bridge mark the host's other records

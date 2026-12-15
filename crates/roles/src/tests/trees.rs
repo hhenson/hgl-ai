@@ -1,5 +1,137 @@
 use super::*;
 
+#[tokio::test]
+async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
+    use hgl_ai_build::store;
+    use hgl_ai_bus::{Bus, power::DisplacedTree};
+    use hgl_ai_proto::build::{BuildStatus, Platform, Summary};
+
+    let h = harness();
+    let hub = hgl_ai_test_hub::TestHub::start();
+    let bus = Bus::connect_url(hub.url(), None).await.unwrap();
+    bus.provision().await.unwrap();
+    let trees = trees_of(&h.cfg, h.git.clone());
+    let seat = seat("w1");
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 42,
+    };
+    trees
+        .create(
+            &seat,
+            &task,
+            &hgl_ai_tree::Create::Implement {
+                title: "Task 42".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    let dir = trees.existing(&seat, &task, false).unwrap();
+    let file = hgl_ai_tree::read_task(&dir).unwrap();
+    let generation = DisplacedTree {
+        seat: seat.clone(),
+        task,
+        review: false,
+        created_at: file.created_at,
+        seq: file.seq,
+        handoff_seq: file.handoff_seq,
+    };
+    std::fs::rename(
+        dir.join(hgl_ai_tree::TASK_FILE),
+        dir.join(hgl_ai_tree::REMOVING_FILE),
+    )
+    .unwrap();
+    let unproved: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": "20261207-180001-aaaaaa", "repo": "demo", "host": h.cfg.host,
+        "platform": Platform::current().unwrap(), "executor": "local", "requester": seat,
+        "status": "running", "started_at": "20261207T180001Z", "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    let mut proved = unproved.clone();
+    proved.id = "20261207-180002-bbbbbb".into();
+    proved.started_at = "20261207T180002Z".into();
+    let log = |run: &Summary| dir.join("build-logs").join(&run.id);
+    for run in [&unproved, &proved] {
+        store::write_status(&log(run), run).unwrap();
+        store::run_put(&bus, run).await.unwrap();
+    }
+    std::fs::write(log(&proved).join("pid"), i32::MAX.to_string()).unwrap();
+    let bridge = h.bridge(&h.cfg, bus);
+    let bus = bridge.bus();
+    let roles = Service::new(
+        trees,
+        Deps {
+            closed: Arc::new(|_: &str, _: u64, _: bool| None),
+            pr: h.prs.clone(),
+            title: h.title.clone(),
+            pulls: h.pulls.clone(),
+            ready: h.ready.clone(),
+        },
+    );
+    let path = dir.join(hgl_ai_bridge::lock::TURN_LOCK);
+    let unrelated = h.root.join("unrelated");
+    std::fs::write(&unrelated, "keep this file").unwrap();
+    std::os::unix::fs::symlink(&unrelated, &path).unwrap();
+    let mut newer = generation.clone();
+    newer.seq = Some(generation.seq.unwrap_or(0) + 1);
+    roles.salvage(&bridge, &seat, &newer).await.unwrap();
+    let refused = roles
+        .salvage(&bridge, &seat, &generation)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("checking displaced turn"),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(unrelated).unwrap(),
+        "keep this file"
+    );
+    assert!(log(&proved).join("pid").is_file());
+    assert_eq!(
+        store::run_get(bus, &proved.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Running
+    );
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, "previous turn input").unwrap();
+    let error = roles
+        .salvage(&bridge, &seat, &generation)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains(&unproved.id), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "previous turn input"
+    );
+    assert!(log(&proved).join("pid").is_file());
+    assert_eq!(
+        store::run_get(bus, &proved.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Stopped
+    );
+
+    std::fs::write(log(&unproved).join("pid"), i32::MAX.to_string()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    roles.salvage(&bridge, &seat, &generation).await.unwrap();
+    assert!(!dir.exists());
+    assert_eq!(
+        store::run_get(bus, &unproved.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        BuildStatus::Stopped
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn split_sendbacks_bind_each_tree_to_its_pr_and_preserve_local_work() {
     let h = harness();
@@ -542,10 +674,7 @@ async fn turn_does_not_adopt_other_task_or_unrelated_pushed_branches() {
         old: String,
         head: String,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -568,7 +697,7 @@ async fn turn_does_not_adopt_other_task_or_unrelated_pushed_branches() {
             .unwrap()
             .trim()
             .to_string();
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             old: file.branch.clone().unwrap(),
             head,
         });
@@ -607,10 +736,7 @@ async fn adopts_open_task_pr_even_when_old_branch_is_not_merged() {
         merged: bool,
         head: Option<String>,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(self.merged)
         }
@@ -640,7 +766,7 @@ async fn adopts_open_task_pr_even_when_old_branch_is_not_merged() {
     h.git.run(&src, ["checkout", "-b", branch]).unwrap();
     let head = commit(&h.git, &src, "work", "work", "work");
     h.git.run(&src, ["push", "origin", branch]).unwrap();
-    h.title = Arc::new(Proof {
+    h.pulls = Arc::new(Proof {
         merged: false,
         head: Some(head),
     });
@@ -666,10 +792,7 @@ async fn follows_the_checkout_to_its_task_branch_once_the_registered_branch_merg
         old: String,
         merged: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, branch: &str) -> Result<bool, String> {
             Ok(self.merged && branch == self.old)
         }
@@ -697,7 +820,7 @@ async fn follows_the_checkout_to_its_task_branch_once_the_registered_branch_merg
         if pushed {
             h.git.run(&src, ["push", "origin", branch]).unwrap();
         }
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             old: before.branch.clone().unwrap(),
             merged,
         });
@@ -736,10 +859,7 @@ async fn refuses_adoption_without_task_pr_proof() {
         merged: bool,
         open: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(self.merged)
         }
@@ -759,7 +879,7 @@ async fn refuses_adoption_without_task_pr_proof() {
         h.git
             .run(&dir.join("src"), ["checkout", "-b", "codex/q231-new"])
             .unwrap();
-        h.title = Arc::new(Proof { merged, open });
+        h.pulls = Arc::new(Proof { merged, open });
         let (tx, j) = h.start(&["w1"]);
         let n = h.bus.push("w1", note(Kind::Note, "w1", 231, "Continue"));
         eventually("mismatch blocked", || {
@@ -780,10 +900,7 @@ async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
     struct Proof {
         fail_merged: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             if self.fail_merged {
                 Err("unavailable".into())
@@ -809,7 +926,7 @@ async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
             .run(&src, ["checkout", "-b", "codex/q231-new"])
             .unwrap();
         std::fs::write(src.join("untracked"), "keep").unwrap();
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             fail_merged: case == 0,
         });
         if case == 2 {
@@ -841,10 +958,7 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
         head: String,
         old_open: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -871,7 +985,7 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
             .unwrap()
             .trim()
             .to_string();
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             old: before.branch.clone().unwrap(),
             head,
             old_open: true,
@@ -922,10 +1036,7 @@ async fn turn_end_adoption_publishes_measured_size() {
     struct Proof {
         head: String,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -954,7 +1065,7 @@ async fn turn_end_adoption_publishes_measured_size() {
         .unwrap()
         .trim()
         .to_string();
-    h.title = Arc::new(Proof { head });
+    h.pulls = Arc::new(Proof { head });
     h.script(
         "codex",
         &format!(
@@ -976,10 +1087,7 @@ async fn stale_open_pr_head_is_refused_before_and_after_turn() {
     struct Proof {
         observed: String,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -1018,7 +1126,7 @@ async fn stale_open_pr_head_is_refused_before_and_after_turn() {
         h.git
             .run(&h.seed, ["push", "origin", "codex/q231-new"])
             .unwrap();
-        h.title = Arc::new(Proof { observed });
+        h.pulls = Arc::new(Proof { observed });
         if at_end {
             h.script(
                 "codex",
@@ -1070,10 +1178,7 @@ async fn assignment_keyed_to_pr_uses_its_head_branch() {
     struct Pr {
         head: String,
     }
-    impl crate::IssueTitle for Pr {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Ok("fallback".into())
-        }
+    impl crate::TaskPulls for Pr {
         fn task_pr(&self, _: &str, issue: u64) -> Result<Option<(String, String)>, String> {
             Ok((issue == 50).then(|| ("claude/spec-place-assignment".into(), self.head.clone())))
         }
@@ -1086,7 +1191,7 @@ async fn assignment_keyed_to_pr_uses_its_head_branch() {
     h.git
         .run(&h.seed, ["push", "origin", "claude/spec-place-assignment"])
         .unwrap();
-    h.title = Arc::new(Pr { head: head.clone() });
+    h.pulls = Arc::new(Pr { head: head.clone() });
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let (tx, j) = h.start(&["w1"]);
     let n = h.bus.push(

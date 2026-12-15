@@ -208,6 +208,7 @@ pub(crate) async fn failures(
     };
     for name in names {
         let w = Want {
+            forge: None,
             repo,
             pr,
             head,
@@ -229,7 +230,12 @@ pub(crate) async fn failures(
             if reuse(&candidates, tree).is_some() {
                 continue;
             }
-            (dispatch, _) = dispatch_for(bus, &source, &source.pair(platform)).await?;
+            let (entry, _) = dispatch_for(bus, &source, &source.pair(platform)).await?;
+            let cutoff =
+                chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+            dispatch = entry
+                .filter(|(d, e)| source.matches(&d.asked) && (d.exhausted || e.created > cutoff))
+                .map(|(d, _)| d);
             let origin = dispatch_origin(&source, dispatch.as_ref())?;
             if origin.pr != pr || origin.name != name {
                 value = store::recorded_verdict(bus, &origin.key(), head, main)
