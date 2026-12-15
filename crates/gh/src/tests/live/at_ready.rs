@@ -168,6 +168,10 @@ impl Rig {
 
     /// A `ready` note from `w1` to the controller, as the clock stands.
     async fn ready(&self, head: &str, body: &str) {
+        self.ready_for(7, head, body).await;
+    }
+
+    async fn ready_for(&self, pr: u64, head: &str, body: &str) -> u64 {
         let mut n = Note::new(
             Seat::new("w1").unwrap(),
             Seat::new("controller").unwrap(),
@@ -175,10 +179,10 @@ impl Rig {
             body,
         );
         n.repo = Some("demo".into());
-        n.issue = 7;
+        n.issue = pr;
         n.head = Some(head.into());
         n.created_at = hgl_ai_proto::utc_stamp(self.clock.now());
-        self.r.b.send(&n).await.unwrap();
+        self.r.b.send(&n).await.unwrap().seq
     }
 
     async fn look(&self, fx: &Fixture) {
@@ -1619,6 +1623,179 @@ async fn ready_publication_of_an_unsent_ahead_intent_is_still_coordinator_owned(
 }
 
 #[tokio::test]
+async fn a_delayed_retirement_spares_the_restored_running_build() {
+    delayed_retirement(false).await;
+}
+
+#[tokio::test]
+async fn another_pr_joins_the_restored_run_before_retirement_confirmation() {
+    delayed_retirement(true).await;
+}
+
+async fn delayed_retirement(other_landing: bool) {
+    use crate::forge::http::Method;
+    use crate::testutil::forgejo::Hook;
+    use tokio::sync::oneshot;
+
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let run = running_ready(&t).await;
+    let key = b.state_keys("gate.build.").await.unwrap().remove(0);
+    let fx = t.forge(MERGE, &t.r.m1);
+    let pause = b.pause_write_fixture(&key, 0);
+    let mut stop = Box::pin(t.look(&fx));
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = &mut stop => panic!("missed the retirement write"),
+    }
+    // Both reads saw the replacement. The restored look finishes
+    // before the old coordinator can mark the dispatch retiring.
+    assert_eq!(pulls_read(&fx), 2);
+    fx.api.set(|r| {
+        r.pull(7, &t.r.head);
+        r.pull(8, &t.r.head);
+    });
+    t.look(&fx).await;
+    if other_landing {
+        // PR 8 wants the same pair after the marker becomes visible,
+        // while the coordinator is still confirming PR 7.
+        let (arrived, held) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        fx.api.on(
+            Method::Get,
+            "pulls/7",
+            pulls_read(&fx) + 1,
+            Hook::Hold(arrived, wait),
+        );
+        tokio::select! {
+            () = async { pause.wait().await; held.await.unwrap(); } => {}
+            () = &mut stop => panic!("missed the confirmation read"),
+        }
+        let landing = checked_landing(&t.r, &fx, 8, &t.r.m1, false).await;
+        assert_eq!(t.jobs().await.len(), 1, "{landing:?}");
+        assert!(
+            matches!(&landing, VerdictState::Building(msg) if msg.contains(&run.id)),
+            "{landing:?}"
+        );
+        let raw = b.state_get(&key).await.unwrap().unwrap().value;
+        let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(dispatch["asked"]["id"], run.id);
+        assert!(dispatch.get("retiring").is_none());
+        assert!(dispatch.get("at_ready").is_none());
+        resume.send(()).unwrap();
+        stop.await;
+        t.look(&fx).await;
+    } else {
+        tokio::join!(stop, pause.wait());
+    }
+    assert_eq!(t.jobs().await[0].1.as_ref(), Some(&run));
+    let raw = b.state_get(&key).await.unwrap().unwrap().value;
+    let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(dispatch.get("retiring").is_none(), "{raw}");
+    let landing = t.landing(&t.r.head, &t.r.m1).await;
+    assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&run.id)));
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn ready_retries_a_failed_origin_read_and_replaces_a_superseded_run() {
+    retry_shared_ready(false).await;
+}
+
+#[tokio::test]
+async fn ready_retries_a_failed_origin_read_and_joins_the_restored_run() {
+    retry_shared_ready(true).await;
+}
+
+async fn retry_shared_ready(restored: bool) {
+    use crate::forge::http::{Method, Reply};
+    use crate::testutil::forgejo::Hook;
+    use hgl_ai_build::store;
+
+    let Some(t) = Rig::start().await else { return };
+    let run = running_ready(&t).await;
+    let moved = t.forge(MERGE, &t.r.m1);
+    // Interrupt PR 7's retirement after the dispatch write.
+    let pause =
+        t.r.b
+            .pause_write_fixture(&hgl_ai_proto::build::run_key(&run.id), 0);
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = t.look(&moved) => panic!("missed the run write"),
+    }
+
+    let fx = t.forge(MERGE, &t.r.m1);
+    fx.api.set(|r| {
+        r.pull(8, &t.r.head);
+    });
+    let seq = t.ready_for(8, &t.r.head, "[codex] Ready").await;
+    // Only the originating PR lookup in PR 8's ask fails. The sweep
+    // then sees either the restored head or the confirmed replacement.
+    fx.api.on(
+        Method::Get,
+        "pulls/7",
+        1,
+        Hook::Fail(Reply::new(502, "Bad Gateway")),
+    );
+    if restored {
+        let head = t.r.head.clone();
+        fx.api.change_on_read("pulls/7", 2, move |r| {
+            r.pull(7, &head);
+        });
+    }
+    t.look(&fx).await;
+    let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    assert!(ledger["cursor"].as_u64().unwrap() > seq);
+    assert_eq!(ledger["prs"]["demo#8"]["asked"], false, "{ledger}");
+    assert_eq!(t.jobs().await.len(), 1);
+
+    // No new Ready. Resume the durable claim, then check idempotence.
+    t.clock.advance(TimeDelta::seconds(61));
+    t.look(&fx).await;
+    t.look(&fx).await;
+    let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    assert_eq!(ledger["prs"]["demo#8"]["asked"], true, "{ledger}");
+    let jobs = t.jobs().await;
+    if restored {
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].1.as_ref(), Some(&run));
+    } else {
+        assert_eq!(jobs.len(), 2);
+        assert!(store::cancelling(jobs[0].1.as_ref().unwrap()));
+        assert_eq!(jobs[1].0.issue, 8);
+        assert!(jobs[1].0.at_ready && queued(&jobs[1].1));
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_confirmation_after_retirement_defers_the_stop_to_the_next_look() {
+    use crate::forge::http::{Method, Reply};
+    use crate::testutil::forgejo::Hook;
+    use hgl_ai_build::store;
+
+    let Some(t) = Rig::start().await else { return };
+    let run = running_ready(&t).await;
+    let fx = t.forge(MERGE, &t.r.m1);
+    fx.api.on(
+        Method::Get,
+        "pulls/7",
+        3,
+        Hook::Fail(Reply::new(502, "Server Error")),
+    );
+    t.look(&fx).await;
+    assert_eq!(t.jobs().await[0].1.as_ref(), Some(&run));
+    t.look(&fx).await;
+    let stopped = store::run_get(&t.r.b, &run.id).await.unwrap().unwrap();
+    assert_eq!(
+        store::stop_reason(&stopped),
+        Some(format!("superseded by a Ready at {}", &MERGE[..12]).as_str())
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn restored_head_releases_retirement_and_fences_a_delayed_stop() {
     restore_during_stop(First::Sweep).await;
 }
@@ -1645,9 +1822,15 @@ enum First {
     Train,
 }
 
-async fn checked_landing(t: &Rig, fx: &Fixture, train: bool) -> VerdictState {
+pub(super) async fn checked_landing(
+    r: &GateRig,
+    fx: &Fixture,
+    pr: u64,
+    main: &str,
+    train: bool,
+) -> VerdictState {
     use crate::builds::Requests;
-    let b = &t.r.b;
+    let b = &r.b;
     let builds = controller_builds();
     let lock = if train {
         Some(
@@ -1671,10 +1854,10 @@ async fn checked_landing(t: &Rig, fx: &Fixture, train: bool) -> VerdictState {
                 None,
                 Some(&forge),
                 "demo",
-                7,
-                t.r.name,
-                &t.r.head,
-                &t.r.m1,
+                pr,
+                r.name,
+                &r.head,
+                main,
             )
             .await
             .unwrap()
@@ -1705,7 +1888,7 @@ async fn takeover_conflict(train: bool, restored: bool) {
     let key = b.state_keys("gate.build.").await.unwrap().remove(0);
     let takeover = b.pause_write_fixture(&key, 0);
     let fx = t.forge(&t.r.head, &t.r.m1);
-    let mut landing = Box::pin(checked_landing(&t, &fx, train));
+    let mut landing = Box::pin(checked_landing(&t.r, &fx, 7, &t.r.m1, train));
     tokio::select! {
         _ = takeover.wait() => {}
         state = &mut landing => panic!("missed takeover CAS: {state:?}"),
@@ -1774,7 +1957,8 @@ async fn restore_during_stop(first: First) {
             First::Ready => t.ready(&t.r.head, "[codex] Ready restored head").await,
             First::Landing | First::Train => {
                 let fx = t.forge(&t.r.head, &t.r.m1);
-                let state = checked_landing(&t, &fx, matches!(first, First::Train)).await;
+                let state =
+                    checked_landing(&t.r, &fx, 7, &t.r.m1, matches!(first, First::Train)).await;
                 assert!(
                     matches!(&state, VerdictState::Building(msg) if msg.contains(&run.id)),
                     "{state:?}"

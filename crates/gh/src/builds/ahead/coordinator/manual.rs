@@ -262,7 +262,10 @@ impl Replacement<'_> {
                 pos.base == main && (!saved.active || outside.iter().any(|(pr, _)| *pr == pos.pr));
             let trees = pos.trees();
             for name in &self.names {
-                let want = pos.want(repo, name, self.recipe);
+                let want = Want {
+                    forge: Some(forge),
+                    ..pos.want(repo, name, self.recipe)
+                };
                 let state = if let Some((_, id)) = verdict_platform(name)
                     .and_then(|platform| active.matching(&want, platform, &pos.tree))
                 {
