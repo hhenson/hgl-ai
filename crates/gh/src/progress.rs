@@ -40,6 +40,14 @@ pub(crate) struct HeadMoved {
     pub reason: String,
 }
 
+/// Both mains contain this merge but the PR closed unmerged. This is
+/// evidence for closing one ask, never a claim that the PR was merged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClosedStage {
+    pub ask: String,
+    pub merge: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Progress {
     /// The head the merge is (or was) for.
@@ -74,6 +82,8 @@ pub struct Progress {
     pub last_failure: Option<RequestFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) head_moved: Option<HeadMoved>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) closed_stage: Option<ClosedStage>,
     /// The recorded request failed and read-back confirmed refusal (intent row 6).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retired: bool,
@@ -132,6 +142,7 @@ impl Progress {
             uuid: None,
             last_failure: None,
             head_moved: None,
+            closed_stage: None,
             retired: false,
             branch: None,
             pins: false,

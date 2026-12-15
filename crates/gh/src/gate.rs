@@ -3476,7 +3476,12 @@ async fn merge_step<F: Forge>(
     // anything else (the poll included), so no later refusal deletes it. Not held: it
     // records what the forge answered. A failure to write it after the forge reported the merge is
     // PARTIAL (rule 0a): the merge is evidenced.
-    if let Some(p) = rec.as_mut() {
+    // A checked Land ask on Forgejo already journaled the exact merge under
+    // this lease before deleting its stage. Do not overwrite it with the
+    // pre-dispatch snapshot, which knows only the head.
+    if let Some(p) = rec.as_mut()
+        && !(opts.checked_ask.is_some() && matches!(first, Merge::Merged { .. }))
+    {
         let c = intent::sent(p, &first, first_request, failure.as_mut());
         if c != Change::Keep {
             // A synchronous success is already evidence. Its fenced sent write

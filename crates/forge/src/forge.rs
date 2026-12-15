@@ -559,15 +559,26 @@ pub struct PullReview {
     pub body: String,
 }
 
-/// Record an exceptional post-push result before the provider drops the staged ref.
-pub trait HeadMoveJournal: Sync {
+/// The PR read after both hosts confirmed the staged merge.
+pub enum LandingCheckpoint {
+    /// The forge acknowledged the exact merge at the original head.
+    Marked(Box<PullRequest>),
+    /// The original PR closed without acknowledging the merge.
+    Closed,
+    /// The PR acquired a new head that needs its own review.
+    HeadMoved(String),
+}
+
+/// Record a post-push result before the provider drops the staged ref.
+pub trait LandingJournal: Sync {
     /// Original base, only for recovery of the ask that dispatched this push.
     fn recovery_base(&self) -> Option<&str>;
 
     fn record<'a>(
         &'a self,
         target: &'a LandingTarget,
-        reason: &'a str,
+        merge: &'a str,
+        outcome: &'a LandingCheckpoint,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 }
 
@@ -1827,9 +1838,9 @@ pub fn for_repo<'a, G: Gh>(
 
 impl<'a, G> Adapter<'a, G> {
     /// Cover both the initial push and completion of an earlier staged landing.
-    pub fn with_head_move_journal(mut self, journal: &'a dyn HeadMoveJournal) -> Self {
+    pub fn with_landing_journal(mut self, journal: &'a dyn LandingJournal) -> Self {
         if let Self::Forgejo(f) = &mut self {
-            f.head_move_journal = Some(journal);
+            f.landing_journal = Some(journal);
         }
         self
     }

@@ -425,11 +425,11 @@ async fn land_locked<G: Gh>(
             bus,
             lock,
             ask,
-            recovery_base: None,
+            recovery: None,
         });
     let forge = match landing_forge(gh, s, repo, Some(bus)) {
         Ok(f) => match &journal {
-            Some(journal) => f.with_head_move_journal(journal),
+            Some(journal) => f.with_landing_journal(journal),
             None => f,
         },
         Err(Error::Unsupported(op)) => {

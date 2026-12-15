@@ -380,6 +380,7 @@ impl Attempt<'_> {
         let lock = lease.as_ref().expect("acquired");
         let key = r.key();
         let mut recovery_base = None;
+        let mut ask = ask;
         let resume = if r.active
             && let Some(p) = progress::read(bus, &r.repo, r.pr).await?
             && p.head == r.head
@@ -393,7 +394,16 @@ impl Attempt<'_> {
             {
                 return Err(Error::LandingHeadMoved(moved.reason.clone()));
             }
-            if p.merge().is_none() && !p.pre_dispatch && p.service_ask.is_some() {
+            if p.merge().is_some() {
+                // A stale open PR read must not start a fresh gate on a
+                // recorded merge. Only the after-steps can still be owed.
+                ask = None;
+            } else if !p.pre_dispatch && p.service_ask.is_some() {
+                if let Some(closed) = p.closed_stage
+                    && closed.ask == key
+                {
+                    return self.finish_closed(r, lock, &closed.merge).await;
+                }
                 recovery_base = r.main.clone();
             }
             true
@@ -414,21 +424,26 @@ impl Attempt<'_> {
             bus,
             lock,
             ask: &key,
-            recovery_base: recovery_base.as_deref(),
+            recovery: recovery_base.as_deref().map(|base| Recovery {
+                base,
+                closed: std::sync::OnceLock::new(),
+            }),
         };
-        let adapter =
-            landing_forge(self.gh, s, &r.repo, Some(bus))?.with_head_move_journal(&journal);
+        let adapter = landing_forge(self.gh, s, &r.repo, Some(bus))?.with_landing_journal(&journal);
         let guard = Guard::new(Some(bus), Some(lock));
         let forge = forge::Guarded::new(&adapter, guard);
         // Finish a prior push before any fresh report. Withdrawal or a
         // changed PR removes the trigger but the original ask still owns
         // any result left on the second host.
-        let mut ask = ask;
         if resume && (ask.is_some() || recovery_base.is_some()) {
             let target = forge::LandingTarget::new(s, &r.repo, r.pr, &r.head)?;
             match adapter.resume_landing(&target, guard).await {
                 Ok(true) => ask = None,
-                Ok(false) => {}
+                Ok(false) => {
+                    if let Some(merge) = journal.recovery.as_ref().and_then(|a| a.closed.get()) {
+                        return self.finish_closed(r, lock, merge).await;
+                    }
+                }
                 Err(Error::LandingIncomplete(_)) => {
                     return r
                         .finish(
@@ -559,6 +574,19 @@ impl Attempt<'_> {
         .await;
         let (state, reason) = match result {
             Ok(l) if l.outcome.is_landed() => (State::Landed, "landed"),
+            Ok(l)
+                if l.outcome.kind() == Kind::Blocked
+                    && progress::read(bus, &r.repo, r.pr).await?.is_some_and(|p| {
+                        p.head == r.head
+                            && p.service_ask.as_deref() == Some(&key)
+                            && p.merge().is_some()
+                    }) =>
+            {
+                (
+                    State::Partial,
+                    "verified merge awaiting consistent forge read",
+                )
+            }
             Ok(l) if l.outcome.kind() == Kind::Partial => {
                 (State::Partial, "after-steps incomplete")
             }
@@ -582,6 +610,16 @@ impl Attempt<'_> {
             }
         };
         r.finish(s, bus, now(), state, reason).await
+    }
+
+    async fn finish_closed(&self, r: &mut Record, lock: &LandLock, merge: &str) -> Result<()> {
+        hgl_ai_proto::check_head(merge)?;
+        lock.confirm("checkpointing the closed Land ask").await?;
+        let reason = format!("closed unmerged after both mains reached {merge}");
+        r.finish(self.s, self.bus, (self.now)(), State::Closed, &reason)
+            .await?;
+        // A lost ask CAS must leave the exact result for the next owner.
+        intent::change(self.bus, lock, &r.repo, r.pr, &intent::Change::Delete).await
     }
 }
 
@@ -632,41 +670,92 @@ fn deferral(report: &check::Report) -> Option<(State, String)> {
     Some((State::Waiting, waiting))
 }
 
+/// Return a committed closure directly to the running pass. A restart
+/// reads the same result from Progress instead.
+pub(super) struct Recovery<'a> {
+    base: &'a str,
+    closed: std::sync::OnceLock<String>,
+}
+
 /// Bound to the exact service ask under the same lease as the provider write.
 pub(super) struct Journal<'a> {
     pub(super) bus: &'a Bus,
     pub(super) lock: &'a LandLock,
     pub(super) ask: &'a str,
-    pub(super) recovery_base: Option<&'a str>,
+    pub(super) recovery: Option<Recovery<'a>>,
 }
 
-impl forge::HeadMoveJournal for Journal<'_> {
+impl forge::LandingJournal for Journal<'_> {
     fn recovery_base(&self) -> Option<&str> {
-        self.recovery_base
+        self.recovery.as_ref().map(|r| r.base)
     }
 
     fn record<'a>(
         &'a self,
         target: &'a forge::LandingTarget,
-        reason: &'a str,
+        merge: &'a str,
+        outcome: &'a forge::LandingCheckpoint,
     ) -> futures::future::BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let mut p = progress::read(self.bus, &target.repo, target.number)
-                .await?
+            let record = match outcome {
+                forge::LandingCheckpoint::Marked(pr) => {
+                    // Use the shared verdict on the provider's exact read-back.
+                    // A later read must agree with this SHA to run the after-steps.
+                    let (verdict, _) = landing::assess_read(
+                        Some(self.bus),
+                        &target.repo,
+                        target.number,
+                        &target.head,
+                        Ok((**pr).clone()),
+                        landing::Put::ReportedMerged,
+                    )
+                    .await;
+                    let Verdict::Confirmed(m, Found::Recorded(mut p)) = verdict else {
+                        return Err(crate::invalid("unconfirmed service landing"));
+                    };
+                    if !m.merge().eq_ignore_ascii_case(merge) || p.merge().is_some() {
+                        return Err(crate::invalid("conflicting service landing"));
+                    }
+                    p.sent = true;
+                    p.set_merged(&m);
+                    Some(*p)
+                }
+                _ => progress::read(self.bus, &target.repo, target.number)
+                    .await?
+                    .filter(|p| p.merge().is_none()),
+            };
+            let mut p = record
                 .filter(|p| {
                     p.head == target.head
                         && p.by == Lander::Controller
-                        && p.merge().is_none()
                         && p.service_ask
                             .as_deref()
                             .is_none_or(|owner| owner == self.ask)
                 })
                 .ok_or_else(|| crate::invalid("missing matching landing intent"))?;
+            let closure = match outcome {
+                forge::LandingCheckpoint::Marked(_) => None,
+                forge::LandingCheckpoint::HeadMoved(reason) => {
+                    p.head_moved = Some(progress::HeadMoved {
+                        ask: self.ask.into(),
+                        reason: reason.clone(),
+                    });
+                    None
+                }
+                forge::LandingCheckpoint::Closed => {
+                    let recovery = self
+                        .recovery
+                        .as_ref()
+                        .filter(|_| !p.pre_dispatch && p.service_ask.as_deref() == Some(self.ask))
+                        .ok_or_else(|| crate::invalid("missing dispatched ask for closure"))?;
+                    p.closed_stage = Some(progress::ClosedStage {
+                        ask: self.ask.into(),
+                        merge: merge.into(),
+                    });
+                    Some((&recovery.closed, merge))
+                }
+            };
             p.pre_dispatch = false;
-            p.head_moved = Some(progress::HeadMoved {
-                ask: self.ask.into(),
-                reason: reason.into(),
-            });
             p.updated_at = hgl_ai_proto::utc_now_stamp();
             intent::change(
                 self.bus,
@@ -675,7 +764,13 @@ impl forge::HeadMoveJournal for Journal<'_> {
                 target.number,
                 &intent::Change::Write(Box::new(p)),
             )
-            .await
+            .await?;
+            if let Some((closed, merge)) = closure {
+                closed
+                    .set(merge.into())
+                    .map_err(|_| crate::invalid("duplicate landing closure"))?;
+            }
+            Ok(())
         })
     }
 }

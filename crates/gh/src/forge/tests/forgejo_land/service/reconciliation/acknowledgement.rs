@@ -62,6 +62,175 @@ async fn a_missing_main_is_not_proof_of_staging_alone() {
 }
 
 #[tokio::test]
+async fn missing_mirror_main_after_primary_is_created_only_for_a_verified_repair() {
+    let (r, main) = Box::pin(stopped_after_primary()).await;
+    let repos = &r.fx.repos;
+    r.withdraw().await;
+    git(
+        &repos.mirror,
+        &["update-ref", "-d", "refs/heads/main", &repos.base],
+    );
+    // Neither an alleged acknowledgement nor a different base authorizes creation.
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().merged = Some(main.clone());
+    r.round().await;
+    assert_eq!(repos.at(&repos.mirror, "refs/heads/main"), None);
+    pending(&r, &main).await;
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().merged = None;
+    retarget(&r);
+    r.round().await;
+    assert_eq!(repos.at(&repos.mirror, "refs/heads/main"), None);
+    assert_eq!(posts(&r), 0);
+    pending(&r, &main).await;
+
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().base_ref = None;
+    r.round().await;
+    r.round().await;
+    assert_eq!(
+        repos.at(&repos.mirror, "refs/heads/main").as_ref(),
+        Some(&main)
+    );
+    r.assert_once().await;
+    assert_eq!(posts(&r), 1);
+}
+
+async fn assert_closed_stage(r: &Rig, main: &str) {
+    assert_eq!(r.fx.repos.main(), main);
+    assert_eq!(r.fx.repos.mirror_main(), main);
+    assert_eq!(r.fx.repos.staged(7), None);
+    assert_eq!(r.fx.repos.landings(), 1);
+    assert_eq!(posts(r), 0);
+    assert!(logged(&r.b, 7).await.is_empty());
+    let record = &r.records().await[0];
+    assert_eq!(record["state"], "closed");
+    assert_eq!(record["active"], false);
+    assert!(record["reason"].as_str().unwrap().contains(main));
+}
+
+fn conflict_after_read(r: &Rig, offset: usize) {
+    let fake = Arc::downgrade(&r.fx.fake);
+    let other = r.fx.repos.head(8);
+    let reads =
+        r.fx.fake
+            .calls()
+            .iter()
+            .filter(|c| c.method == Method::Get && c.path.ends_with("/pulls/7"))
+            .count();
+    r.fx.fake.on(
+        Method::Get,
+        "pulls/7",
+        reads + offset,
+        Hook::After(Box::new(move |reply| {
+            fake.upgrade()
+                .unwrap()
+                .state()
+                .pulls
+                .get_mut(&7)
+                .unwrap()
+                .merged = Some(other);
+            Ok(reply)
+        })),
+    );
+}
+
+#[tokio::test]
+async fn recovered_closure_cannot_adopt_a_conflicting_next_read() {
+    let (r, main) = Box::pin(stopped_after_primary()).await;
+    r.withdraw().await;
+    r.fx.fake.set(|repo| repo.issue(7).closed = true);
+    // Recovery read, pre-repair read, then the closed read after both pushes.
+    conflict_after_read(&r, 3);
+    r.round().await;
+    assert_eq!(r.fx.fake.merged(7), Some(r.fx.repos.head(8)));
+    assert_closed_stage(&r, &main).await;
+}
+
+#[tokio::test]
+async fn verified_mark_cannot_be_replaced_after_recovery() {
+    let r = failed_ack().await;
+    r.withdraw().await;
+    // Recovery read, pre-mark read, then the verified read-back.
+    conflict_after_read(&r, 3);
+    r.round().await;
+    assert_verified_mark(&r).await;
+}
+
+#[tokio::test]
+async fn verified_mark_cannot_be_replaced_after_a_fresh_push() {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let (arrived, held) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    r.fx.fake
+        .on(Method::Post, "pulls/7/merge", 1, Hook::Hold(arrived, wait));
+    let mut pass = Box::pin(r.round());
+    tokio::select! {
+        _ = &mut pass => panic!("missed first mark"),
+        result = held => result.unwrap(),
+    }
+    conflict_after_read(&r, 1);
+    resume.send(()).unwrap();
+    pass.await;
+    assert_verified_mark(&r).await;
+}
+
+async fn assert_verified_mark(r: &Rig) {
+    let main = r.fx.repos.main();
+    assert_eq!(r.fx.fake.merged(7), Some(r.fx.repos.head(8)));
+    assert!(logged(&r.b, 7).await.is_empty());
+    r.round().await;
+    assert!(logged(&r.b, 7).await.is_empty());
+    assert_eq!(r.records().await[0]["state"], "partial");
+    let count = posts(r);
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().merged = Some(main);
+    r.round().await;
+    r.assert_once().await;
+    assert_eq!(posts(r), count);
+}
+
+#[tokio::test]
+async fn failed_closure_journal_keeps_the_stage_for_the_next_owner() {
+    let (r, main) = Box::pin(stopped_after_primary()).await;
+    r.fx.fake.set(|repo| repo.issue(7).closed = true);
+    r.b.state_put("test.fault.intent", "1").await.unwrap();
+    r.round().await;
+    pending(&r, &main).await;
+    assert_eq!(r.fx.repos.mirror_main(), main);
+    assert!(intent(&r).await.closed_stage.is_none());
+    r.b.state_del("test.fault.intent").await.unwrap();
+    r.round().await;
+    assert_closed_stage(&r, &main).await;
+}
+
+#[tokio::test]
+async fn recovered_closure_survives_a_lost_ask_checkpoint_and_conflicting_restart() {
+    let (r, main) = Box::pin(stopped_after_primary()).await;
+    let key = intent(&r).await.service_ask.unwrap();
+    let saved = r.b.state_get(&key).await.unwrap().unwrap();
+    r.withdraw().await;
+    r.fx.fake.set(|repo| repo.issue(7).closed = true);
+    let pause = r.lander.pause_write_fixture(&key, 0);
+    let mut pass = Box::pin(r.round());
+    tokio::select! {
+        _ = &mut pass => panic!("missed closure checkpoint"),
+        _ = pause.wait() => {}
+    }
+    assert_eq!(r.fx.repos.mirror_main(), main);
+    assert_eq!(r.fx.repos.staged(7), None);
+    let closed = intent(&r).await.closed_stage.unwrap();
+    assert_eq!(closed.ask, key);
+    assert_eq!(closed.merge, main);
+    r.b.state_put(&key, &saved.value).await.unwrap();
+    pause.wait().await;
+    pass.await;
+    assert_eq!(r.records().await[0]["active"], true);
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().merged = Some(r.fx.repos.head(8));
+    r.round().await;
+    r.round().await;
+    assert_closed_stage(&r, &main).await;
+}
+
+#[tokio::test]
 async fn unchanged_closed_pull_finishes_replication_without_marking_or_blocking_a_peer() {
     let (mut r, main) = Box::pin(stopped_after_primary()).await;
     r.fx.fake.set(|repo| repo.issue(7).closed = true);

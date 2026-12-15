@@ -750,7 +750,7 @@ pub struct ForgejoForge<'a> {
     landing_mirror: Option<String>,
     /// Where the controller is told the second host failed a landing (FORGE-15).
     landing_alert: Option<crate::forge::AlertRoute>,
-    pub(super) head_move_journal: Option<&'a dyn super::HeadMoveJournal>,
+    pub(super) landing_journal: Option<&'a dyn super::LandingJournal>,
     /// Configured task branch prefix for closing-keyword checks and PR write warnings.
     branch_prefix: Option<String>,
 }
@@ -797,7 +797,7 @@ impl<'a> ForgejoForge<'a> {
             landing_token_file: credential.landing_token_file.clone(),
             landing_mirror: None,
             landing_alert: None,
-            head_move_journal: None,
+            landing_journal: None,
             branch_prefix: None,
         })
     }
