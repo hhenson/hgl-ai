@@ -2340,7 +2340,8 @@ pub(crate) async fn before_dispatch<F: Forge>(
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::BEFORE_HOLDS).await;
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
-    if bus.notes_tail().await? != confirmed {
+    let (stream, first, last) = bus.notes_window().await?;
+    if (stream, last) != confirmed || !(first..=last).contains(&ask.seq) {
         return Err(Error::LandingStopped(
             "Notes changed before dispatch".into(),
         ));
@@ -2628,6 +2629,7 @@ async fn check_with_asks(
                 || f.comparison.is_err()
                 || f.rest.predecessor.is_err()
                 || f.rest.checks.is_err()
+                || matches!(f.rest.tier, Some(Err(_)))
             {
                 Some("forge")
             } else if f.verdicts.is_err() || f.owner_question.is_err() {

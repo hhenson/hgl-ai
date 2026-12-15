@@ -3,11 +3,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub(super) enum State {
     Waiting,
     Refused,
     Partial,
+    HeadMoved,
     Landed,
     Closed,
 }
@@ -28,13 +29,17 @@ pub(super) struct Record {
     // A crash can leave the ask out of the fold (landed notes already sent)
     // while the landing journal still owes a comment or pins.
     pub active: bool,
-    // Save the obligation in the same CAS as the refusal. A withdrawal
+    // Save the obligation in the same CAS as the outcome. A withdrawal
     // or changed result must not replace it before the send is confirmed.
     #[serde(default)]
     pub owed: bool,
     notified: BTreeSet<String>,
     #[serde(skip)]
     revision: u64,
+}
+
+pub(super) fn key(stream: &str, seq: u64) -> String {
+    format!("{}{stream}.{seq}", hgl_ai_proto::LANDER_ASK_PREFIX)
 }
 
 impl Record {
@@ -59,12 +64,7 @@ impl Record {
     }
 
     pub fn key(&self) -> String {
-        format!(
-            "{}{}.{}",
-            hgl_ai_proto::LANDER_ASK_PREFIX,
-            self.stream,
-            self.seq
-        )
+        key(&self.stream, self.seq)
     }
 
     pub fn matches(&self, ask: &LandAsk) -> bool {
@@ -72,7 +72,7 @@ impl Record {
     }
 
     pub fn done(&self) -> bool {
-        matches!(self.state, State::Closed | State::Landed)
+        matches!(self.state, State::Closed | State::Landed | State::HeadMoved)
     }
 
     pub async fn reload(&mut self, bus: &Bus) -> Result<()> {
@@ -124,7 +124,8 @@ impl Record {
         } else {
             self.partial_since = None;
         }
-        self.owed = state == State::Refused && !self.notified.contains(&self.notice_digest());
+        self.owed = matches!(state, State::Refused | State::HeadMoved)
+            && !self.notified.contains(&self.notice_digest());
         self.save(bus).await?;
         self.notify(s, bus, now).await
     }
@@ -134,10 +135,10 @@ impl Record {
     }
 
     fn message(&self) -> String {
-        if self.state == State::Refused {
-            format!("refused ({})", self.reason)
-        } else {
-            "still partial after ten minutes".to_string()
+        match self.state {
+            State::HeadMoved => self.reason.clone(),
+            State::Refused => format!("refused ({})", self.reason),
+            _ => "still partial after ten minutes".to_string(),
         }
     }
 

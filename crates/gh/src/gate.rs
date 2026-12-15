@@ -3447,6 +3447,24 @@ async fn merge_step<F: Forge>(
     .await
     {
         Ok(a) => a,
+        Err(Error::LandingHeadMoved(reason)) => {
+            // The service saves its notice after land_acquired releases this
+            // lease. Give a restart the provider result in the fenced journal.
+            if let (Some(ask), Some(mut p)) = (opts.checked_ask, rec) {
+                p.pre_dispatch = false;
+                p.head_moved = Some(progress::HeadMoved {
+                    ask: ask.key(),
+                    reason: reason.clone(),
+                });
+                p.updated_at = hgl_ai_proto::utc_now_stamp();
+                // Still return the result for the ask's own durable notice
+                // if the journal write fails after the irreversible push.
+                if change(&Change::Write(Box::new(p))).await.is_err() {
+                    tracing::warn!(repo, number, "could not journal the post-push head change");
+                }
+            }
+            return Err(Error::LandingHeadMoved(reason));
+        }
         Err(e @ Error::LandingStopped(_)) if opts.checked_ask.is_some() => {
             if begun.fresh {
                 change(&Change::Delete).await?;

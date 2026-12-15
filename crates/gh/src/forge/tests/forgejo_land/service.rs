@@ -23,6 +23,7 @@ struct Rig {
     b: Bus,
     seat: Bus,
     lander: Bus,
+    admin: hgl_ai_bus::Credential,
     _hub: Hub,
     _http: GitHttp,
     head: String,
@@ -102,6 +103,7 @@ impl Rig {
             b,
             seat,
             lander,
+            admin: hgl_ai_bus::parse_credential(&admin).unwrap().unwrap(),
             _hub: hub,
             _http: http,
             head,
@@ -112,9 +114,13 @@ impl Rig {
     }
 
     async fn verdict(&self, main: &str, result: &str) {
-        let key = verdict_key("alpha", 7, "linux", &self.head, main, self.rev);
+        self.verdict_for(7, &self.head, main, result).await;
+    }
+
+    async fn verdict_for(&self, pr: u64, head: &str, main: &str, result: &str) {
+        let key = verdict_key("alpha", pr, "linux", head, main, self.rev);
         self.b
-            .verdict_put(&key, &format!("{} {main} {result}", self.head))
+            .verdict_put(&key, &format!("{head} {main} {result}"))
             .await
             .unwrap();
     }
@@ -124,8 +130,13 @@ impl Rig {
         self.review(head, ASTRA).await;
     }
 
-    async fn review(&self, head: &str, (seat, model): (&str, &str)) {
+    async fn review(&self, head: &str, reviewer: (&str, &str)) {
+        self.review_for(7, head, reviewer).await;
+    }
+
+    async fn review_for(&self, pr: u64, head: &str, (seat, model): (&str, &str)) {
         let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
+        receipt.pr = pr;
         receipt.reviewer = Seat::new(seat).unwrap();
         receipt.family = hgl_ai_proto::Family::Gpt;
         receipt.model = model.into();
@@ -138,23 +149,27 @@ impl Rig {
             serde_json::to_string(&receipt).unwrap(),
         );
         note.repo = Some("alpha".into());
-        note.issue = 7;
+        note.issue = pr;
         note.head = Some(head.into());
         self.b.send(&note).await.unwrap();
     }
 
     async fn ask(&self) {
+        self.ask_for(7).await;
+    }
+
+    async fn ask_for(&self, pr: u64) {
         let mut note = Note::new(
             self.s.controller.clone(),
             Seat::new("operator").unwrap(),
             NoteKind::Note,
             format!(
-                "Land: alpha#7 head {}, --closes 999 --hygiene-read --dry-run",
+                "Land: alpha#{pr} head {}, --closes 999 --hygiene-read --dry-run",
                 self.head
             ),
         );
         note.repo = Some("alpha".into());
-        note.issue = 7;
+        note.issue = pr;
         note.head = Some(self.head.clone());
         self.seat.send(&note).await.unwrap();
     }
@@ -223,7 +238,11 @@ impl Rig {
     }
 
     async fn at(&self, seconds: i64) {
-        let now = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(seconds);
+        self.with_clock(|| DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(seconds))
+            .await;
+    }
+
+    async fn with_clock(&self, now: impl Fn() -> DateTime<Utc> + Sync) {
         let mut service = Service::new(
             &self.s,
             &self.lander,
@@ -469,6 +488,59 @@ async fn service_resumes_after_main_moves_and_alerts_once_after_ten_minutes() {
 }
 
 #[tokio::test]
+async fn slow_first_ask_does_not_age_a_later_partial() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    // An older ask at the wrong head spends 610 seconds in confirmation.
+    r.ask_for(8).await;
+    r.ask().await;
+    let seconds = Arc::new(AtomicI64::new(0));
+    let elapsed = seconds.clone();
+    r.fx.fake.on(
+        Method::Get,
+        "pulls/8",
+        1,
+        Hook::Before(Box::new(move || {
+            elapsed.store(610, Ordering::SeqCst);
+        })),
+    );
+    for i in 1..=3 {
+        r.fx.fake.on(
+            Method::Post,
+            "pulls/7/merge",
+            i,
+            Hook::Fail(Reply::new(500, "{}")),
+        );
+    }
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(crate::land::check::dispatch_fixture::BEFORE_HOLDS.scope(
+        barrier.clone(),
+        r.with_clock(|| {
+            DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(seconds.load(Ordering::SeqCst))
+        }),
+    ));
+    tokio::select! {
+        _ = &mut pass => panic!("did not reach the later ask"),
+        _ = barrier.wait() => {}
+    }
+    assert_eq!(seconds.fetch_add(20, Ordering::SeqCst), 610);
+    tokio::join!(barrier.wait(), pass);
+    let records = r.records().await;
+    let later = records.iter().find(|r| r["pr"] == 7).unwrap();
+    assert_eq!(later["state"], "partial");
+    assert_eq!(later["partial_since"], "1970-01-01T00:10:30Z");
+    assert_eq!(later["partial_since"], later["last_check"]);
+    r.at(630).await;
+    r.at(1229).await;
+    assert!(r.notices().await.is_empty());
+    r.at(1230).await;
+    r.at(1231).await;
+    assert_eq!(r.notices().await.len(), 1);
+    assert_eq!(r.fx.repos.landings(), 1);
+}
+
+#[tokio::test]
 async fn service_waits_for_the_new_tree_after_main_advances() {
     let r = Rig::new().await;
     r.ask().await;
@@ -586,6 +658,40 @@ async fn withdrawal_stops_dispatch(at_final_read: bool) {
     assert_eq!(r.fx.repos.main(), r.fx.repos.base);
     assert_eq!(r.fx.fake.merged(7), None);
     assert!(r.notices().await.is_empty());
+}
+
+#[tokio::test]
+async fn dispatch_boundary_expiry_without_a_publish_stops_the_push() {
+    use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let (stream, seq) = r.b.notes_tail().await.unwrap();
+    let hgl_ai_bus::Credential::Nkey { seed, .. } = &r.admin else {
+        unreachable!()
+    };
+    let client = async_nats::ConnectOptions::with_nkey(seed.clone())
+        .connect(r.b.url())
+        .await
+        .unwrap();
+    let notes = async_nats::jetstream::new(client)
+        .get_stream(hgl_ai_proto::STREAM_NOTES)
+        .await
+        .unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(BEFORE_HOLDS.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("no final hold read"),
+        _ = barrier.wait() => {}
+    }
+    notes.purge().await.unwrap();
+    assert_eq!(r.b.notes_window().await.unwrap(), (stream, seq + 1, seq));
+    tokio::join!(barrier.wait(), pass);
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert_eq!(r.records().await[0]["state"], "waiting");
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
 }
 
 #[tokio::test]
@@ -729,6 +835,53 @@ async fn lander_receives_ask_receipt_verdict_and_main_wakeups() {
         .await
         .unwrap();
     changes.next().await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn unreadable_tier_on_target_or_peer_defers_a_ready_ask() {
+    for pr in [8, 7] {
+        let mut r = Rig::new().await;
+        r.s.gates.get_mut("alpha").unwrap().batch_landing = true;
+        let peer = r.fx.repos.head(8);
+        crate::authors::record(&r.b, "alpha", 8, [8], [hgl_ai_proto::Family::Gpt])
+            .await
+            .unwrap();
+        r.verdict_for(8, &peer, &r.fx.repos.base, "pass").await;
+        for reviewer in [SOL, ASTRA] {
+            r.review_for(8, &peer, reviewer).await;
+        }
+        r.receipt(&r.head).await;
+        r.ask().await;
+        r.fx.fake.set(|repo| {
+            repo.pulls.get_mut(&pr).unwrap().branch = Some(format!("release-bump/{pr}"));
+            repo.set_labels(pr, &["tier-3"]);
+        });
+        let path = format!("pulls/{pr}/files");
+        r.fx.fake
+            .on(Method::Get, &path, 1, Hook::Fail(Reply::new(502, "{}")));
+        r.round().await;
+        assert!(r.fx.fake.calls().iter().any(|c| c.path.ends_with(&path)));
+        assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+        assert_eq!(r.heartbeat().await["errors"], json!(["forge"]));
+        assert_eq!(r.records().await[0]["state"], "waiting");
+        assert!(r.notices().await.is_empty());
+        r.fx.fake
+            .set(|repo| repo.pulls.get_mut(&pr).unwrap().branch = None);
+        r.round().await;
+        assert_eq!(r.heartbeat().await["errors"], json!([]));
+        let record = &r.records().await[0];
+        assert!(
+            record["reason"]
+                .as_str()
+                .unwrap()
+                .contains("also ready: #8"),
+            "{record}"
+        );
+        assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+        r.s.gates.get_mut("alpha").unwrap().batch_landing = false;
+        r.round().await;
+        r.assert_once().await;
+    }
 }
 
 #[tokio::test]
@@ -958,6 +1111,81 @@ async fn delayed_acknowledgement_after_queue_confirmation_finishes_once() {
 }
 
 #[tokio::test]
+async fn post_push_head_move_survives_restart_and_reports_reopening_once() {
+    use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
+    for (shown, before_save) in [(false, false), (true, false), (true, true)] {
+        let r = Rig::new().await;
+        r.receipt(&r.head).await;
+        r.ask().await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut pass = Box::pin(BEFORE_HOLDS.scope(barrier.clone(), r.round()));
+        tokio::select! {
+            _ = &mut pass => panic!("no final hold read"),
+            _ = barrier.wait() => {}
+        }
+        if shown {
+            let repos = r.fx.repos.clone();
+            r.fx.fake.on(
+                Method::Post,
+                "pulls/7/merge",
+                1,
+                Hook::Before(Box::new(move || {
+                    repos.push_to_pull(7);
+                })),
+            );
+        } else {
+            r.fx.repos.push_to_pull(7);
+            // The notice is still owed if the journal's diagnostic write fails.
+            r.b.state_put("test.fault.intent", "1").await.unwrap();
+        }
+        let checkpoint = if before_save {
+            let (stream, seq) = r.b.notes_tail().await.unwrap();
+            format!("{}{stream}.{seq}", hgl_ai_proto::LANDER_ASK_PREFIX)
+        } else {
+            r.s.controller.subject()
+        };
+        let notice = r.lander.pause_write_fixture(&checkpoint, 0);
+        tokio::select! {
+            _ = &mut pass => panic!("no durable head move notice: {:?}", r.records().await),
+            _ = async { barrier.wait().await; notice.wait().await; } => {}
+        }
+        drop(pass);
+        let main = r.fx.repos.main();
+        let new = r.fx.repos.head(7);
+        assert_eq!(
+            r.fx.repos.parents(&r.fx.repos.forge, &main),
+            [r.fx.repos.base.clone(), r.head.clone()]
+        );
+        assert_eq!(r.fx.repos.mirror_main(), main);
+        assert_eq!(r.fx.fake.merged(7).is_some(), shown);
+        assert_eq!(r.records().await[0]["owed"], !before_save);
+        if shown {
+            r.withdraw().await;
+        }
+        r.round().await;
+        r.round().await;
+        let notices = r.notices().await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        let text = &notices[0];
+        for part in [
+            crate::short(&main),
+            crate::short(&new),
+            "both hosts",
+            "needs its own review",
+            if shown { "reopen" } else { "left open" },
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+        let record = &r.records().await[0];
+        assert_eq!(record["state"], "head_moved");
+        assert_eq!(record["owed"], false);
+        assert_eq!(record["active"], false);
+        assert_eq!(r.fx.repos.landings(), 1);
+        assert_eq!(r.fx.repos.main(), main);
+    }
+}
+
+#[tokio::test]
 async fn a_saved_refusal_is_delivered_even_after_withdrawal() {
     let r = Rig::new().await;
     r.ask().await;
@@ -1140,16 +1368,7 @@ async fn error_record_cas_conflict_does_not_skip_a_younger_ask() {
     let pause = r.lander.pause_write_fixture(&key, 0);
     r.fx.fake
         .on(Method::Get, "pulls/7", 1, Hook::Fail(Reply::new(500, "{}")));
-    let mut younger = Note::new(
-        r.s.controller.clone(),
-        Seat::new("operator").unwrap(),
-        NoteKind::Note,
-        format!("Land: alpha#8 head {}", r.head),
-    );
-    younger.repo = Some("alpha".into());
-    younger.issue = 8;
-    younger.head = Some(r.head.clone());
-    r.b.send(&younger).await.unwrap();
+    r.ask_for(8).await;
     let mut pass = Box::pin(r.round());
     tokio::select! {
         _ = &mut pass => panic!("no error record CAS"),

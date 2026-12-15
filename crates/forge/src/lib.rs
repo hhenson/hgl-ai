@@ -65,6 +65,9 @@ pub enum Error {
     /// The forge moved main, but still owes the mirror or acknowledgement.
     #[error("{0}")]
     LandingIncomplete(String),
+    /// Both mains advanced, but the pull request acquired a new, unreviewed head.
+    #[error("{0}")]
+    LandingHeadMoved(String),
     /// The landing lock expired or was taken while held; the landing stopped.
     #[error("{0}")]
     LeaseLost(String),

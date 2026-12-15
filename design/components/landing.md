@@ -20,8 +20,9 @@ defaults off and excludes `train` and `coordinator_lands`.
 The service checks open asks oldest first. Under the landing lease it requires
 `land check` items 1–7 and 9, then runs the delegated gate at the same head
 and main. On Forgejo the Git result for that pair settles mergeability. The
-service rechecks the ask before dispatch and resumes the landing journal
-even after the landed notes close the ask.
+service defers if it cannot read a required tier for the target or a peer.
+It confirms the ask is still retained across the scoped hold read before
+dispatch and resumes the journal even after landed notes close the ask.
 
 Only Forgejo supports the conditional push required here. Specification
 repositories require `owner_bar`. The lander writes `heartbeat` and
@@ -32,7 +33,10 @@ recovery and notice delivery finish. It then purges that revision with a
 one-second marker TTL. Hub provisioning enables explicit TTLs on
 `HGL_STATE` while leaving the bucket and other keys without an expiry.
 Waiting is silent. The controller hears each refusal reason once per ask
-and gets one alert if a partial landing lasts ten minutes.
+and gets one alert ten minutes after the first partial result if it persists.
+If both mains advance and the PR head changes before acknowledgement,
+the service records `head_moved` and tells the controller once whether to
+reopen the PR for review of the new head.
 
 ## The train
 

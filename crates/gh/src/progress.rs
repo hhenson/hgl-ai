@@ -32,6 +32,14 @@ pub struct RequestFailure {
     pub why: String,
 }
 
+/// Both mains advanced with the reviewed head but the PR head changed.
+/// Keep the outcome across lease release until the ask can save its notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HeadMoved {
+    pub ask: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Progress {
     /// The head the merge is (or was) for.
@@ -60,6 +68,8 @@ pub struct Progress {
     pub uuid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<RequestFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) head_moved: Option<HeadMoved>,
     /// The recorded request failed and read-back confirmed refusal (intent row 6).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retired: bool,
@@ -116,6 +126,7 @@ impl Progress {
             pre_dispatch: true,
             uuid: None,
             last_failure: None,
+            head_moved: None,
             retired: false,
             branch: None,
             pins: false,

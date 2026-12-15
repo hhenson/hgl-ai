@@ -19,10 +19,14 @@ pub struct CheckedAsk {
     head: [u8; 40],
     main: [u8; 40],
     stream: i128,
-    seq: u64,
+    pub(super) seq: u64,
 }
 
 impl CheckedAsk {
+    pub(crate) fn key(self) -> String {
+        record::key(&self.stream.to_string(), self.seq)
+    }
+
     pub(crate) fn git_clean(self, head: &str, main: &str) -> bool {
         self.head == head.as_bytes() && self.main == main.as_bytes()
     }
@@ -138,7 +142,7 @@ impl<'a> Service<'a> {
                     failures.insert(repo.clone(), outcome);
                     if let Some(batch) = pending.remove(&repo) {
                         running.insert(repo.clone());
-                        jobs.push(Box::pin(self.process(repo, batch, Utc::now())));
+                        jobs.push(Box::pin(self.process(repo, batch, &Utc::now)));
                     }
                     let all = errors.iter().chain(failures.values().flatten()).copied().collect();
                     self.heartbeat(Utc::now(), all).await?;
@@ -151,7 +155,7 @@ impl<'a> Service<'a> {
             pending.clear();
             for (repo, batch) in snapshot {
                 if running.insert(repo.clone()) {
-                    jobs.push(Box::pin(self.process(repo, batch, Utc::now())));
+                    jobs.push(Box::pin(self.process(repo, batch, &Utc::now)));
                 } else {
                     pending.insert(repo, batch);
                 }
@@ -166,13 +170,13 @@ impl<'a> Service<'a> {
     }
 
     #[cfg(all(test, feature = "integration-tests"))]
-    pub(crate) async fn round(&mut self, now: DateTime<Utc>) -> Result<()> {
+    pub(crate) async fn round(&mut self, now: impl Fn() -> DateTime<Utc> + Sync) -> Result<()> {
         let mut errors = Errors::new();
         let mut history = queue::History::default();
-        for (repo, batch) in self.snapshot(&mut history, now, &mut errors).await {
-            errors.extend(self.process(repo, batch, now).await.1);
+        for (repo, batch) in self.snapshot(&mut history, now(), &mut errors).await {
+            errors.extend(self.process(repo, batch, &now).await.1);
         }
-        self.heartbeat(now, errors).await
+        self.heartbeat(now(), errors).await
     }
 
     async fn heartbeat(&self, now: DateTime<Utc>, errors: BTreeSet<&'static str>) -> Result<()> {
@@ -240,7 +244,7 @@ impl<'a> Service<'a> {
             let r = Record::new(&view.stream, &ask, now);
             if saved
                 .remove(&r.key())
-                .is_some_and(|old| old.matches(&ask) && old.done())
+                .is_some_and(|old| old.matches(&ask) && old.done() && !old.owed)
             {
                 continue;
             }
@@ -256,7 +260,7 @@ impl<'a> Service<'a> {
         batches
     }
 
-    async fn process(&self, repo: String, batch: Work, now: DateTime<Utc>) -> (String, Errors) {
+    async fn process(&self, repo: String, batch: Work, now: Clock<'_>) -> (String, Errors) {
         let mut errors = Errors::new();
         let Some(gh) = self.clients.get(&repo) else {
             return (repo, Errors::from(["configuration"]));
@@ -281,7 +285,7 @@ impl<'a> Service<'a> {
                 if source == "forge" && !r.done() && r.state != State::Partial {
                     r.state = State::Waiting;
                     r.reason = "forge unavailable".into();
-                    r.last_check = now;
+                    r.last_check = now();
                     if r.save(self.bus).await.is_err() {
                         errors.insert("hub");
                     }
@@ -300,28 +304,32 @@ fn check_watch(event: Option<Vec<hgl_ai_bus::Result<()>>>) -> Result<()> {
     Ok(())
 }
 
+// A repository pass and even a single landing can outlast the partial alert interval.
+type Clock<'a> = &'a (dyn Fn() -> DateTime<Utc> + Sync);
+
 struct Attempt<'a> {
     errors: &'a mut BTreeSet<&'static str>,
     gh: &'a GhCli,
     s: &'a Settings,
     bus: &'a Bus,
-    now: DateTime<Utc>,
+    now: Clock<'a>,
 }
 
 impl Attempt<'_> {
     async fn run(&mut self, r: &mut Record, ask: Option<&LandAsk>) -> Result<()> {
         let (s, bus, now) = (self.s, self.bus, self.now);
         r.reload(bus).await?;
+        r.notify(s, bus, now()).await?;
         if r.done() {
             return Ok(());
         }
-        r.notify(s, bus, now).await?;
         if ask.is_none() && !r.active {
             return Ok(());
         }
         if crate::guard::hold_now(bus).await?.is_some() {
             if !r.active {
-                r.finish(s, bus, now, State::Waiting, "forge hold").await?;
+                r.finish(s, bus, now(), State::Waiting, "forge hold")
+                    .await?;
             }
             return Ok(());
         }
@@ -335,7 +343,7 @@ impl Attempt<'_> {
         };
         if !open && !r.active {
             return r
-                .finish(s, bus, now, State::Closed, "closed or moved")
+                .finish(s, bus, now(), State::Closed, "closed or moved")
                 .await;
         }
         let who = holder(s, &format!("land serve {}#{}", r.repo, r.pr));
@@ -343,13 +351,18 @@ impl Attempt<'_> {
             Ok(lock) => lock,
             Err(Error::Locked(_)) if !r.active => {
                 return r
-                    .finish(s, bus, now, State::Waiting, "landing lock held")
+                    .finish(s, bus, now(), State::Waiting, "landing lock held")
                     .await;
             }
             Err(e) => return Err(e),
         };
         let mut lease = Some(lock);
-        let result = self.locked(r, ask.filter(|_| open), &mut lease).await;
+        let result = match self.locked(r, ask.filter(|_| open), &mut lease).await {
+            Err(Error::LandingHeadMoved(reason)) => {
+                r.finish(s, bus, now(), State::HeadMoved, &reason).await
+            }
+            result => result,
+        };
         if let Some(lock) = lease {
             lock.release().await;
         }
@@ -367,19 +380,33 @@ impl Attempt<'_> {
         if r.done() {
             return Ok(());
         }
-        r.notify(s, bus, now).await?;
+        r.notify(s, bus, now()).await?;
         let lock = lease.as_ref().expect("acquired");
-        let resume = r.active
-            && progress::read(bus, &r.repo, r.pr)
-                .await?
-                .is_some_and(|p| p.head == r.head && p.by == Lander::Controller);
+        let resume = if r.active
+            && let Some(p) = progress::read(bus, &r.repo, r.pr).await?
+            && p.head == r.head
+            && p.by == Lander::Controller
+        {
+            // The provider finished both pushes. A restart between lease
+            // release and the ask checkpoint must not close this silently.
+            if let Some(moved) = p.head_moved
+                && moved.ask == r.key()
+            {
+                return Err(Error::LandingHeadMoved(moved.reason));
+            }
+            true
+        } else {
+            false
+        };
         if ask.is_none() && !resume {
             let state = if progress::landed(bus, &r.repo, r.pr, None).await? {
                 State::Landed
             } else {
                 State::Closed
             };
-            return r.finish(s, bus, now, state, "no outstanding landing").await;
+            return r
+                .finish(s, bus, now(), state, "no outstanding landing")
+                .await;
         }
         let adapter = landing_forge(self.gh, s, &r.repo, Some(bus))?;
         let guard = Guard::new(Some(bus), Some(lock));
@@ -397,7 +424,7 @@ impl Attempt<'_> {
                         .finish(
                             s,
                             bus,
-                            now,
+                            now(),
                             State::Partial,
                             "forge acknowledgement incomplete",
                         )
@@ -435,18 +462,18 @@ impl Attempt<'_> {
             if let Some(source) = unread {
                 self.errors.insert(source);
                 if !r.active {
-                    r.finish(s, bus, now, State::Waiting, source).await?;
+                    r.finish(s, bus, now(), State::Waiting, source).await?;
                 }
                 return Ok(());
             }
             if let Some((state, why)) = deferral(&report) {
-                return r.finish(s, bus, now, state, &why).await;
+                return r.finish(s, bus, now(), state, &why).await;
             }
         }
         let main = forge.landing_main_head(&r.repo).await?;
         hgl_ai_proto::check_head(&main)?;
         if ask.is_some() && r.main.as_deref() != Some(&main) {
-            return r.finish(s, bus, now, State::Waiting, "main moved").await;
+            return r.finish(s, bus, now(), State::Waiting, "main moved").await;
         }
         // Save before entry. Recovery may finish a prior merge, but an open
         // branch still has to pass the same report and the fresh ask check.
@@ -455,7 +482,7 @@ impl Attempt<'_> {
             r.reason = "landing in progress".into();
         }
         r.active = true;
-        r.last_check = now;
+        r.last_check = now();
         r.save(bus).await?;
         let checked_ask = if ask.is_some() {
             Some(CheckedAsk {
@@ -511,16 +538,22 @@ impl Attempt<'_> {
                 (State::Partial, "forge acknowledgement incomplete")
             }
             Err(Error::LandingStopped(reason)) => {
-                return r.finish(s, bus, now, State::Waiting, &reason).await;
+                return r.finish(s, bus, now(), State::Waiting, &reason).await;
             }
             Err(e) => return Err(e),
             Ok(l) if matches!(l.outcome.kind(), Kind::Wait | Kind::Hold | Kind::Behind) => {
-                return r.finish(s, bus, now, State::Waiting, &l.outcome.line).await;
+                return r
+                    .finish(s, bus, now(), State::Waiting, &l.outcome.line)
+                    .await;
             }
             Ok(_) if ask.is_none() => (State::Closed, "no longer open"),
-            Ok(l) => return r.finish(s, bus, now, State::Refused, &l.outcome.line).await,
+            Ok(l) => {
+                return r
+                    .finish(s, bus, now(), State::Refused, &l.outcome.line)
+                    .await;
+            }
         };
-        r.finish(s, bus, now, state, reason).await
+        r.finish(s, bus, now(), state, reason).await
     }
 }
 

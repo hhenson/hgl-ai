@@ -91,12 +91,12 @@ enum Finished {
 /// The answer for [`Finished::HeadMoved`]: what landed and what is left, never "again".
 fn head_moved(target: &LandingTarget, merge: &str, now: &str, shown: bool) -> Error {
     let left = if shown {
-        "the forge shows it merged anyway, by a commit that lacks the new head; reopen it"
+        "The forge marked the PR merged without the new head. Please reopen it."
     } else {
-        "it is left open"
+        "The PR is left open."
     };
-    invalid(format!(
-        "main moved to {} with the reviewed head {}, but the pull request was pushed to {} before it was marked merged: {left}. The reviewed head is landed on both hosts; the new head needs its own review and landing",
+    Error::LandingHeadMoved(format!(
+        "main moved to {} on both hosts with the reviewed head {}. The PR was pushed to {} before acknowledgement. {left} The new head needs its own review and landing.",
         crate::short(merge),
         crate::short(&target.head),
         crate::short(now),
