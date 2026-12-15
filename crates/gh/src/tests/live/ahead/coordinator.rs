@@ -509,7 +509,7 @@ async fn retiring_third_attempt(case: Retirement) {
         runs::run_put(bus, &run).await.unwrap();
     }
     let car = test_car(if shared { 6 } else { 7 }, &t.r.head);
-    let mut gate = GateAdapter {
+    let gate = GateAdapter {
         gh: &fx.gh,
         settings: &fx.s,
         bus,
@@ -555,8 +555,14 @@ async fn retiring_third_attempt(case: Retirement) {
         .await
         .unwrap();
     let builds = controller_builds();
-    gate.builds = Some((&builds, &lock));
-    let result = fx.run(Box::pin(gate.inspect(&car, &t.main))).await.unwrap();
+    let acting = GateAdapter {
+        builds: Some((&builds, &lock)),
+        ..gate
+    };
+    let result = fx
+        .run(Box::pin(acting.inspect(&car, &t.main)))
+        .await
+        .unwrap();
     lock.release().await;
     assert_eq!(result, writer);
     let dispatch: Value =
@@ -570,6 +576,23 @@ async fn retiring_third_attempt(case: Retirement) {
     } else {
         assert_eq!(dispatch["retiring"], true);
         assert_eq!(dispatch["asked_ahead"], true);
+    }
+    if case == Superseded {
+        // PR 6 was refused, but PR 7 returns before the stop commits.
+        fx.api
+            .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head));
+        let origin = test_car(7, &t.r.head);
+        let inspect_origin = || fx.run(Box::pin(gate.inspect(&origin, &t.main)));
+        assert_eq!(inspect_origin().await.unwrap(), CarGate::BuildWait);
+        assert_eq!(dispatch["exhausted"], false);
+        Box::pin(super::super::at_ready::look_at_ready(&fx, bus, None)).await;
+        assert_eq!(inspect_origin().await.unwrap(), CarGate::BuildWait);
+        let restored: Value =
+            serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+        assert!(restored.get("retiring").is_none());
+        assert_eq!(restored["asked"]["id"], job.id);
+        assert_eq!(restored["asked"]["asks"], 3);
+        assert_eq!(t.run(job).await, run);
     }
     assert_eq!(t.jobs().await.len(), 3);
     t.r.stop().await;

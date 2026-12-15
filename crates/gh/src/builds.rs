@@ -1403,6 +1403,11 @@ async fn resolve(
         None => None,
     };
     let retiring = dispatch.as_ref().is_some_and(|d| d.retiring);
+    let recoverable_retirement = retiring
+        && dispatch.as_ref().zip(run.as_ref()).is_some_and(|(d, run)| {
+            d.owned()
+                .is_some_and(|a| at_ready::coordinator_run(d, &a, run))
+        });
     let builds = builds.filter(|_| {
         !matches!(requests, Requests::Manual(..))
             || retiring
@@ -1452,13 +1457,7 @@ async fn resolve(
             || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
         // Any PR sharing this pair can wait for the train writer to check
         // the originating PR's head. Only that writer can adopt the run.
-        let pending_recovery = retiring
-            && matches!(requests, Requests::Train(None))
-            && dispatch.as_ref().zip(run.as_ref()).is_some_and(|(d, run)| {
-                d.owned()
-                    .is_some_and(|a| at_ready::coordinator_run(d, &a, run))
-            });
-        if retiring && !pending_recovery {
+        if retiring && !(recoverable_retirement && matches!(requests, Requests::Train(None))) {
             lost = Some(format!("{id} on {label} is retiring"));
         } else if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
@@ -1692,7 +1691,10 @@ async fn resolve(
     // alternating cache misses must not start a new budget on every look.
     let count_attempts = train || refill || memory.is_some();
     if attempts >= MAX_ASKS && count_attempts {
+        // Refuse a peer while the origin is away. Its head can still
+        // return before the stop commits, so keep the shared attempt live.
         if lock.is_some()
+            && !recoverable_retirement
             && let Some(d) = &mut dispatch
         {
             d.exhausted = true;
