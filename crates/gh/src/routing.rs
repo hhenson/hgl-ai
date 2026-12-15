@@ -205,7 +205,29 @@ impl PullHistory {
             .is_some_and(|(receipt, _)| *receipt > request)
     }
 
-    fn final_covered(&self, head: &str, hosts: &[HostRecord]) -> bool {
+    async fn final_covered(
+        &self,
+        forge: &impl Forge,
+        repo: &str,
+        head: &str,
+        hosts: &[HostRecord],
+    ) -> Result<bool> {
+        // Like the gate, only count clean deltas whose omitted base has landed.
+        let bases: BTreeSet<_> = self
+            .stages
+            .iter()
+            .filter(|(_, (_, _, verdict))| *verdict == Verdict::Clean)
+            .filter_map(|(seq, _)| self.delta_bases.get(seq))
+            .collect();
+        let mut pending = BTreeSet::new();
+        if !bases.is_empty() {
+            let main = forge.main_head(repo).await?;
+            for base in bases {
+                if !crate::gate::stack::on_main(forge, repo, &main, base).await? {
+                    pending.insert(base);
+                }
+            }
+        }
         let mut rounds = policy::Reviews::new(policy::Rule::Final);
         for (index, (&seq, (model, seat, verdict))) in self.stages.iter().enumerate() {
             rounds.record(
@@ -213,17 +235,19 @@ impl PullHistory {
                 seq,
                 index,
                 *verdict,
-                true,
+                self.delta_bases
+                    .get(&seq)
+                    .is_none_or(|b| !pending.contains(b)),
                 (Some(*model), seat.as_str()),
             );
         }
-        rounds.at(head).verdict() == Some(Verdict::Clean)
+        Ok(rounds.at(head).verdict() == Some(Verdict::Clean)
             || self.reviews.iter().any(|(review @ (sha, seat), &request)| {
                 sha == head
                     && !self.answered(review, request)
                     && Model::Astra.serves(hosts, seat)
                     && rounds.follows_sol(head, request, seat.as_str())
-            })
+            }))
     }
 
     fn handoff(&self, pr: u64, head: &str, reason: ReadyReason) -> ReadyHandoff {
@@ -353,14 +377,18 @@ impl History {
                 // only what the original answered, so it keeps the original's sequence,
                 // whether or not the original is still retained.
                 let seq = review_sequence(item.seq, id);
-                let seq = *past.originals.entry(original(n)).or_insert(seq);
                 if pull.pr.row.head == head
+                    && settings.is_review_inbox(&n.recipient)
                     && let Some(model) = Model::parse(receipt.family, &receipt.model)
                     && crate::gate::land_check::Seats::from_hosts(hosts).accepts_review(n, &receipt)
                 {
                     past.stages
                         .insert(seq, (model, n.sender.clone(), receipt.verdict));
+                    if let Some(base) = &receipt.review_base {
+                        past.delta_bases.insert(seq, base.clone());
+                    }
                 }
+                let seq = *past.originals.entry(original(n)).or_insert(seq);
                 if state::reviewer_family_matches(hosts, &receipt) != Some(true) {
                     return;
                 }
@@ -1029,7 +1057,10 @@ impl Facts<'_> {
                         {
                             return Ok(Action::Candidate { pr });
                         }
-                        if past.final_covered(head, &self.hosts) {
+                        if past
+                            .final_covered(&forge, &key.repo, head, &self.hosts)
+                            .await?
+                        {
                             return Ok(Action::AlreadyRouted);
                         }
                         let requirement = if self.capabilities.is_empty() {
@@ -5118,6 +5149,26 @@ mod tests {
                         &f.hosts,
                     );
                 }
+                // Neither an unlanded delta nor a receipt outside both gate
+                // inboxes completes this new round, even before we route Sol.
+                let mut delta = final_clean.clone();
+                let mut payload: serde_json::Value = serde_json::from_str(&delta.body).unwrap();
+                let predecessor = "a".repeat(40);
+                fx.api.set(|r| r.commit(&predecessor, &r.main.clone()));
+                payload["review_base"] = predecessor.into();
+                delta.body = payload.to_string();
+                let mut elsewhere = final_clean.clone();
+                elsewhere.body = elsewhere.body.replace("ok", "outside");
+                elsewhere.recipient = Seat::new("w3").unwrap();
+                for (seq, note) in [(9, delta), (10, elsewhere)] {
+                    f.history.record(
+                        StreamNote::new(seq, note),
+                        None,
+                        &f.pulls,
+                        f.settings,
+                        &f.hosts,
+                    );
+                }
                 let action = fx.run(f.plan(&fx.gh, &fresh)).await.unwrap();
                 assert!(
                     matches!(&action, Action::Review { to, .. } if to.as_str() == "r1"),
@@ -5125,7 +5176,20 @@ mod tests {
                 );
                 let ask = review_note(&f.settings.coord_seat, &action, &fresh, "");
                 f.history.record(
-                    StreamNote::new(9, ask),
+                    StreamNote::new(11, ask),
+                    None,
+                    &f.pulls,
+                    f.settings,
+                    &f.hosts,
+                );
+                assert!(matches!(
+                    fx.run(f.plan(&fx.gh, &fresh)).await.unwrap(),
+                    Action::AlreadyRouted
+                ));
+                payload["review_base"] = "c".repeat(40).into();
+                final_clean.body = payload.to_string();
+                f.history.record(
+                    StreamNote::new(12, final_clean),
                     None,
                     &f.pulls,
                     f.settings,
