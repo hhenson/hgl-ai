@@ -493,6 +493,7 @@ async fn move_running_attempt(
     let mut run = t.run(&next.job).await;
     assert_eq!(run.host, dest);
     run.status = BuildStatus::Running;
+    run.recipe_rev = Some(t.r.rev().await);
     assert!(
         runs::run_put_claimed(bus, &run, &next.job, next.seq)
             .await
@@ -608,6 +609,7 @@ async fn retiring_third_attempt(case: Retirement) {
         } else {
             active.clone()
         };
+        let first_seq = delivery.seq;
         let pause = std::sync::Arc::new(crate::builds::ReadPause::default());
         let first = if case == AfterVerdict {
             &AFTER_VERDICT
@@ -632,6 +634,21 @@ async fn retiring_third_attempt(case: Retirement) {
             pause.resume.notify_one();
         }
         run = t.run(job).await;
+        if case == Return {
+            // The first delivery on spare cannot set the returning claim's deadline.
+            assert_eq!(run.host, "spare");
+            assert!(
+                !runs::verdict_put_claimed(
+                    bus,
+                    job,
+                    &run,
+                    Some("20000101T000000Z".into()),
+                    first_seq
+                )
+                .await
+                .unwrap()
+            );
+        }
         before = runs::run_revision(bus, &job.id).await.unwrap();
         read.await
     } else {
@@ -765,17 +782,36 @@ async fn writer_handoff(destination: Destination) {
     }
     let delivery = move_running_attempt(&t, &active, "spare", 1).await;
     let run = t.run(job).await;
+    let until = "29990101T000000Z";
     assert!(
-        runs::verdict_put_claimed(
-            bus,
-            job,
-            &run,
-            Some("29990101T000000Z".into()),
-            delivery.seq
-        )
+        runs::verdict_put_claimed(bus, job, &run, Some(until.into()), delivery.seq)
+            .await
+            .unwrap()
+    );
+    // A successful put can skip publication if the builder never read its recipe.
+    let verdict_key = t.r.key(&t.r.head, &t.main).await;
+    let current = bus
+        .verdict_get(&verdict_key)
         .await
         .unwrap()
-    );
+        .expect("running verdict");
+    let mirror = bus
+        .state_get(&verdict_key)
+        .await
+        .unwrap()
+        .expect("legacy verdict");
+    assert_eq!(current.value, mirror.value);
+    let verdict = runs::effective_verdict(bus, &current.value)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(verdict.is_for(&t.r.head, &t.main));
+    assert_eq!(verdict.word, hgl_ai_proto::build::VerdictWord::Running);
+    assert_eq!(verdict.id.as_ref(), Some(&job.id));
+    assert_eq!(verdict.builder.as_deref(), Some("spare"));
+    assert_eq!(verdict.recipe, Some(t.r.rev().await));
+    assert_eq!(verdict.delivery, Some(delivery.seq));
+    assert_eq!(verdict.until.as_deref(), Some(until));
     let gone = destination == Destination::Gone;
     let expected = if gone {
         bus.builder_del("spare").await.unwrap();
