@@ -686,10 +686,12 @@ mod tests {
         assert!(missing(&Error::Command {
             args: "api repos/operator/alpha/pulls/13".into(),
             msg: "gh: Not Found (HTTP 404)".into(),
+            http_status: Some(404),
         }));
         assert!(!missing(&Error::Command {
             args: "api repos/operator/alpha/pulls/13".into(),
             msg: "gh: Server Error (HTTP 502)".into(),
+            http_status: Some(502),
         }));
         let ask = fold(vec![ask_note(1, A)], &controller(), &operator()).remove(0);
         let error = read_error(

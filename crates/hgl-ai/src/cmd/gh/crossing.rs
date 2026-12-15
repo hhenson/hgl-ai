@@ -1250,6 +1250,7 @@ other = "/nonexistent/other.token"
             Error::Command {
                 args: "private-marker".into(),
                 msg: "private-marker".into(),
+                http_status: None,
             },
             Error::Response {
                 what: "private-marker".into(),

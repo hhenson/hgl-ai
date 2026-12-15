@@ -1320,29 +1320,30 @@ async fn resolve(
             .map_err(|_| Error::Invalid("unreadable gate build request".into()))?;
         let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
         if w.matches(&d.asked) && (d.exhausted || e.created > cutoff) {
-            // Ready or a landing can reach the restored head before the sweep.
-            // Only a publisher for the original PR can release its retirement.
+            // The pair is shared. Before any publisher can archive a retiring
+            // attempt, recheck its originating PR at this dispatch revision.
             if d.retiring
-                && d.pr == Some(w.pr)
+                && builds.is_some()
                 && d.repo.as_deref() == Some(w.repo)
-                && matches!(
-                    requests,
-                    Requests::Ready(..) | Requests::Landing(Some(_)) | Requests::Train(Some(_))
-                )
+                && let Some(origin_pr) = d.pr
             {
-                // Recheck after reading this dispatch revision on every attempt.
-                // A stale lookup must neither adopt nor replace the retiring ID.
-                let current = match w.forge {
-                    Some(forge) => forge.open_head(w.repo, w.pr).await?,
-                    None => None,
+                let Some(forge) = w.forge else {
+                    return Ok(VerdictState::Missing(Some(format!(
+                        "waiting for PR #{origin_pr} before restoring {}",
+                        d.asked.id
+                    ))));
                 };
-                if current.as_deref() != Some(w.head) {
+                if forge.open_head(w.repo, origin_pr).await?.as_deref() == Some(w.head) {
+                    revision =
+                        at_ready::release_retirement(bus, pair, &mut d, revision, lock).await?;
+                } else if origin_pr == w.pr {
+                    // A stale request for the origin must defer. A different
+                    // PR can still replace a genuinely superseded attempt.
                     return Ok(VerdictState::Missing(Some(format!(
                         "waiting for a current PR head before restoring {}",
                         d.asked.id
                     ))));
                 }
-                revision = at_ready::release_retirement(bus, pair, &mut d, revision, lock).await?;
             }
             dispatch = Some(d);
         }

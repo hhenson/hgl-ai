@@ -370,6 +370,25 @@ async fn replaced_heads_stop_coordinator_ahead_jobs_without_another_ready() {
 }
 
 #[tokio::test]
+async fn running_ahead_restoration_rechecks_a_marker_written_during_discovery() {
+    let t = Rig::start(false).await;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let job = t.jobs().await.remove(0);
+    assert!(job.requester.ends_with(", ahead"));
+    let mut run = t.run(&job).await;
+    run.status = BuildStatus::Running;
+    assert!(runs::run_put_claimed(&t.r.b, &run, &job, 1).await.unwrap());
+    let mut fx = t.queue_forge(false);
+    fx.s.gates.get_mut("demo").unwrap().at_ready = false;
+    super::super::at_ready::restore_across_marker(&fx, &t.r, &run).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn a_landing_after_retirement_gets_its_own_run_and_restart_stops_the_old_attempt() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;
@@ -391,9 +410,9 @@ async fn a_landing_after_retirement_gets_its_own_run_and_restart_stops_the_old_a
         _ = pause.wait() => {}
         () = super::super::at_ready::look_at_ready(&fx, bus, None) => panic!("missed run CAS"),
     }
-    // The first coordinator died after its dispatch CAS. Another PR now
-    // wants the very same pair and must not wait on the retiring attempt.
-    let landing = crate::builds::verdict_state(
+    // The first coordinator died after its dispatch CAS. Without a forge
+    // lookup PR 8 cannot tell whether PR 7 has restored the pair.
+    let unchecked = crate::builds::verdict_state(
         Some(bus),
         Some(&controller_builds()),
         "demo",
@@ -404,6 +423,10 @@ async fn a_landing_after_retirement_gets_its_own_run_and_restart_stops_the_old_a
     )
     .await
     .unwrap();
+    assert!(matches!(unchecked, VerdictState::Missing(_)));
+    assert_eq!(t.jobs().await.len(), 1);
+    // Once PR 7's move is confirmed, PR 8 can ask for its own run.
+    let landing = super::super::at_ready::checked_landing(&t.r, &fx, 8, &t.main, false).await;
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 2, "{landing:?}");
     assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&jobs[1].id)));
