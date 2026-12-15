@@ -124,6 +124,93 @@ Its `github tier labels` check probes the configured credential's access on
 If tier processing fails, the controller receives a note and `coord.tiers` records
 the Ready head, timestamp and failure reason. The coordinator retries on later rounds.
 
+### Hub deploy (Linux, systemd)
+
+One-time operator bootstrap from a reviewed, protected checkout. Stop hand
+deploys first. Save the old helper and its sudoers fragment privately for
+bootstrap recovery. Check for other grants to either account. Require GNU
+coreutils, util-linux with PID and mount namespaces, jq, sudo and systemd.
+The installed D1 binary and
+every listed helper must already be regular root-owned executables (0755).
+
+Prepare an absolute root-owned profile under a root-only writer path. Use
+one directive per line, no quoting or spaces in paths. Substitute the host's
+identities and paths. Include the server once and a service row for every
+other account/config pair, including all seat and builder accounts.
+
+```text
+deploy_user DEPLOY_LOGIN
+operator OPERATOR_LOGIN
+home ABSOLUTE_PRIVATE_HOME
+stage ABSOLUTE_PRIVATE_STAGE
+server SERVER_LOGIN ABSOLUTE_CONFIG
+service SEAT_LOGIN ABSOLUTE_CONFIG
+service BUILDER_LOGIN ABSOLUTE_CONFIG
+file /usr/local/bin/hgl-ai
+file /usr/local/libexec/hgl-approve-and-merge
+```
+
+For each `landing train REPO` doctor check, add
+`train SERVICE_LOGIN LANDER_LOGIN REPO`. Use the listed service account
+and the install profile's lander. Omit these rows where trains are off.
+Candidate probes cannot gain privileges. Verify, check and post-install
+verification separately run the installed read-only `--check-train` crossing
+as that caller. A train failure without a configured probe blocks deployment.
+
+Choose a fresh dedicated login and two separate directories with existing,
+root-controlled parents. Keep the stage and the helper's state directory
+under `/var/lib` on the same executable filesystem for hard links.
+Other permitted files are `/usr/local/bin/hgl-buildwatch` and
+`/usr/local/bin/hgl-builder-step` where installed. Never list the root
+helper itself. The separate profile keeps older `install.toml` readers working.
+
+```sh
+sudo packaging/hub-deploy/install.sh install "$PROFILE"
+sudo packaging/hub-deploy/install.sh configure
+sudo packaging/hub-deploy/install.sh verify
+```
+
+1. Install creates the account, private directories, helper and
+   `/etc/hgl-ai/deploy.conf`. Configure snapshots the installed set, replaces
+   `/etc/sudoers.d/hgl-ai-deploy` and installs the disabled D3 unit. Only
+   the operator gets scheduler start, stop and restart. Retire the old stage.
+2. Verify checks the protected paths, negative write tests, unit, policy
+   and deploy login's noninteractive status. Inspect the printed sudo list
+   for exactly the four helper verbs. Compare the installed stamp with the
+   known live commit. On failure keep deployment off, correct the bootstrap
+   or restore the saved files as root and recheck with `visudo -c`.
+3. Before enabling the unit, deploy D3, provision its private Rust toolchain,
+   read-only Forge access and host-role configuration in the new home, and
+   complete the authorized grants reload after L1 and D3. Verify a private
+   fetch of main. No credential is copied from an operator, seat or builder.
+
+D3 alone selects Forge main. Run `sudo -n /usr/local/sbin/hgl-ai-deploy VERB`.
+`status` reports `installed SHORT`, `previous SHORT` (initially `none`),
+one `artifact BASENAME` per selected file and the journal tail. Stage each
+basename under `HGL_AI_DEPLOY_STAGE` from that build (binary, up to 512 MiB)
+or its `packaging/` tree (scripts, up to 1 MiB each). Private recorders check
+train, review, merge and stale-release arguments, watcher startup with and
+without a watermark and builder UID, environment and recipe arguments.
+Resolve D1's 12 hex digits uniquely in the clone. Compare
+`check`'s final `checked SHORT over SHORT` with the target and baseline before
+`install`. A new check invalidates the old one. Each account's doctor failure
+names and counts must introduce no regression. Stage edits after check have
+no effect. The helper syncs both sets and the journal before publishing
+the transaction, then syncs each file and its directory across the rename.
+For `incomplete install` or `incomplete rollback`, run `rollback` to finish
+restoring the saved set.
+
+After install or rollback the installed binary runs `server user apply
+--dry-run` as the server account. Failure here comes **after** the file
+change. A nonzero status reporting `grants-owed`, `grants-failed`,
+`landing-owed` or `landing-failed` calls for `check` to retry verification
+without a file swap. Success prints `verified installed` and gives no
+install approval. Read status again. Alert on failure or roll back a
+failed install. Grant changes still require
+an authorized `server user apply` and verification as that account.
+D3 verifies daemon commits and handles failed health checks. No routine
+deploy edits units or sudoers or restarts the hub.
+
 ### Auto-land: owner setup
 
 1. Create the dedicated service account named by `lander_user` in the install
