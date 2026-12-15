@@ -52,10 +52,21 @@ fn closed_writer_probe() -> i32 {
     }
 }
 
+fn version(commit: Option<&str>) -> String {
+    let package = env!("CARGO_PKG_VERSION");
+    match commit {
+        Some(sha) => format!("{package} ({})", &sha[..12]),
+        None => package.into(),
+    }
+}
+
+static VERSION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| version(hgl_ai_bus::upgrade::BUILD_COMMIT));
+
 #[derive(Parser)]
 #[command(
     name = "hgl-ai",
-    version,
+    version = VERSION.as_str(),
     about = "Coordination tooling for a mixed fleet of coding agents"
 )]
 struct Cli {
@@ -517,6 +528,20 @@ mod tests {
     use super::Cli;
     use clap::{CommandFactory, Parser, error::ErrorKind};
     use hgl_ai_proto::Role;
+
+    #[test]
+    fn version_only_abbreviates_a_stamped_build() {
+        let package = env!("CARGO_PKG_VERSION");
+        assert_eq!(super::version(None), package);
+        assert_eq!(
+            super::version(Some("0123456789abcdef0123456789abcdef01234567")),
+            format!("{package} (0123456789ab)")
+        );
+        assert_eq!(
+            Cli::command().render_version(),
+            format!("hgl-ai {}\n", *super::VERSION)
+        );
+    }
 
     fn help(group: &str, command: &str) -> String {
         let mut cli = Cli::command();
