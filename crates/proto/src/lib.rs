@@ -104,6 +104,12 @@ impl NotePriority {
 /// Build recipes, jobs, summaries and builder records (docs/build.md).
 pub mod build;
 
+#[cfg(test)]
+extern crate self as hgl_ai_proto;
+#[cfg(test)]
+#[path = "../tests/support/build.rs"]
+mod build_fixture;
+
 /// Capability rows on the hub (hgl-ai#1069).
 pub mod capacity;
 pub mod caps;

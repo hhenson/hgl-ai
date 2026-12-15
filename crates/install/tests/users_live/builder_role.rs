@@ -623,73 +623,19 @@ async fn interrupted_receipts(
     replays
 }
 
+#[path = "../../../proto/tests/support/build.rs"]
+mod build_fixture;
+
 fn b2c2_job(id: &str, repo: &str, notify: Option<&str>) -> BuildJob {
-    BuildJob {
-        measurement: false,
-        worktree_trigger: None,
-        at_ready: false,
-        train_base: Vec::new(),
-        v: BUILD_VERSION,
-        id: id.into(),
-        repo: repo.into(),
-        head: "a".repeat(40),
-        base: Some("main".into()),
-        issue: 1383,
-        steps: None,
-        recipe_rev: Some(1),
-        keep_going: false,
-        cold: false,
-        worktree: false,
-        source: None,
-        verdict: None,
-        full: false,
-        reply_to: reply_seat(id).unwrap(),
-        notify: notify.map(seat),
-        requester: "build-1".into(),
-    }
+    build_fixture::job(id, repo, "build-1", notify)
 }
 
 fn b2c2_summary(job: &BuildJob, host: &str, status: BuildStatus) -> hgl_ai_proto::build::Summary {
-    hgl_ai_proto::build::Summary {
-        reused: None,
-        builder_job: true,
-        slot: None,
-        worktree: job.worktree,
-        reoffered_from: None,
-        queued_ms: None,
-        queue_position: None,
-        source_head: None,
-        checkout_sha: None,
-        tree: None,
-        v: BUILD_VERSION,
-        id: job.id.clone(),
-        repo: job.repo.clone(),
-        head: Some(job.head.clone()),
-        base: job.base.clone(),
-        base_sha: None,
-        dirty: false,
-        host: host.into(),
-        platform: hgl_ai_proto::build::Platform::Linux,
-        executor: "local".into(),
-        proxy: None,
-        requester: Some(job.requester.clone()),
-        issue: None,
-        status,
-        reason: (status == BuildStatus::NotRun).then(|| "builder slept past grace".into()),
-        not_run_cause: None,
-        recipe_rev: job.recipe_rev,
-        started_at: "20261207T120000Z".into(),
-        ended_at: Some("20261207T120100Z".into()),
-        wall_ms: 420,
-        log_dir: "logs".into(),
-        steps: vec![],
-        total_steps: None,
-        errors: vec![],
-        errors_total: 0,
-        tests: Default::default(),
-        warnings_total: 0,
-        warnings: Default::default(),
+    let mut summary = build_fixture::summary(job, host, status, 420);
+    if status == BuildStatus::NotRun {
+        summary.reason = Some("builder slept past grace".into());
     }
+    summary
 }
 
 async fn publish_js_note(

@@ -39,7 +39,14 @@ fn seat(s: &str) -> Seat {
     Seat::new(s).unwrap()
 }
 
+/// Replace only agent execution. The real turn still resolves the binding, builds
+/// argv and commits the task file, bus record and delivery outcome.
+pub(crate) type Launcher = Arc<
+    dyn Fn(&hgl_ai_seats::proc::CmdSpec, Runtime, bool) -> hgl_ai_seats::TurnOutput + Send + Sync,
+>;
+
 struct H {
+    launcher: Option<Launcher>,
     _dir: tempfile::TempDir,
     root: PathBuf,
     git: Git,
@@ -292,6 +299,7 @@ fn harness() -> H {
             .unwrap_or_else(|| Err("gh: Could not resolve to an issue".into()))
     });
     let h = H {
+        launcher: None,
         _dir: dir,
         root,
         git,
@@ -475,10 +483,12 @@ esac"#,
             pulls: self.pulls.clone(),
             ready: self.ready.clone(),
         };
+        let mut service = Service::new(trees, deps);
+        Arc::get_mut(&mut service).unwrap().launcher = self.launcher.clone();
         Bridge::new(
             cfg.clone(),
             bus,
-            Service::new(trees, deps),
+            service,
             self.disk.clone(),
             self.opts.clone(),
         )
