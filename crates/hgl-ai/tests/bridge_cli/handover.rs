@@ -374,6 +374,7 @@ fn seat_reload_observes_a_saved_login_when_a_native_fallback_is_added() {
             env_file: None,
             config_dir: None,
             oauth_token_file: Some(token.display().to_string()),
+            rotation_limit: None,
         },
     );
     let native = Binding {

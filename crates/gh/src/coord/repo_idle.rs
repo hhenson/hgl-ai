@@ -253,7 +253,7 @@ pub(super) async fn round<I: Inventory>(
             let open = row.count;
             let fleet = match &fleet {
                 Some(f) => f,
-                None => fleet.insert(Fleet::read(bus).await?),
+                None => fleet.insert(Fleet::read(bus, s, check.observed).await?),
             };
             let seats = fleet.seats(s, repo, snapshot, work);
             (!seats.free.is_empty()).then_some(Capacity {

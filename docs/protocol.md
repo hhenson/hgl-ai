@@ -1366,7 +1366,7 @@ selected runtime of the host's agent user without a model turn:
 
 | Runtime | Limits | Account id |
 | --- | --- | --- |
-| `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
+| `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used [· day <n> of <m>] · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `sessions/**/rollout-*.jsonl` under the Codex home whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` in the same home’s `auth.json` |
 | `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the last `applyAuthResult: email=<address>` line of its newest logs holding a whole address; a line cut short by an interleaved one names no account |
 | `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
@@ -1381,7 +1381,7 @@ selected runtime of the host's agent user without a model turn:
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
-  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
+  `HGL_USAGE/profile.<host>.<profile>` holds the runtime, account and observation time the host's profile most recently reported, independently of which observation wins the account key; a native login or another profile sharing an account never hides it, a login change replaces the previous account, and a reading older than that identity report does not count. `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
   `replaced_by` is the account fingerprint the record's host reported later as its
   current login of the runtime (a record with a `profile` is one of several the host holds
   and replaces nothing); `usage collect` and the bridge mark the host's other records
