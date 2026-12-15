@@ -14,7 +14,7 @@
 //! | 0a | a read failed, and a merge is evidenced (reported merged, or read merged as intended) | | | PARTIAL |
 //! | 0b | a read failed, otherwise | | | the error |
 //! | 1 | any | record unreadable, or `C` has two commits | | BLOCKED |
-//! | 1a | no exact acknowledgement of the staged merge into main | pending closure | | BLOCKED |
+//! | 1a | no exact acknowledgement of the staged merge into main | recorded closure | | BLOCKED |
 //! | 2 | merged at another head or base | | | BLOCKED (OBSOLETE with `C` empty) |
 //! | 3 | merged as intended, no merge commit shown | | any, refused too | WAIT |
 //! | 4 | merged as intended at `m` | `C` empty or `{m}` | | CONFIRMED |
@@ -336,19 +336,14 @@ pub fn verdict(
         ));
     }
     let intended = intended_of(&record);
-    // A service ask can lose its final checkpoint after both mains advanced
-    // and the stage was deleted. Only the service can retire that closure.
-    // Direct Land may finish the recorded push if the forge confirms it.
+    // The same proof applies before and after the service closes the ask.
+    // Direct Land may finish the recorded push only if the forge confirms it.
     let merge = if let Some(p) = &record
-        && let Some(closed) = &p.closed_stage
+        && p.closed_stage.is_some()
     {
-        if p.pre_dispatch
-            || p.by != crate::intent::Lander::Controller
-            || p.service_ask.as_ref() != Some(&closed.ask)
-            || hgl_ai_proto::check_head(&closed.merge).is_err()
-        {
+        let Some(closed) = p.verified_closure() else {
             return Verdict::Blocked("invalid closed landing checkpoint".into());
-        }
+        };
         if !merged_as_intended(&pr, &intended)
             || !pr
                 .merge_commit
@@ -356,7 +351,7 @@ pub fn verdict(
                 .is_some_and(|m| m.eq_ignore_ascii_case(&closed.merge))
         {
             return Verdict::Blocked(format!(
-                "pending closure after both mains reached {} lacks a matching forge acknowledgement",
+                "recorded push to both mains at {} lacks a matching forge acknowledgement",
                 short(&closed.merge)
             ));
         }
@@ -533,6 +528,7 @@ mod tests {
         p.closed_stage = Some(progress::ClosedStage {
             ask,
             merge: M.into(),
+            retargeted: false,
         });
         let check = |p: &Progress, pr, log| {
             verdict(Ok(pr), Ok(Some(p.clone())), Ok(log), HEAD, Put::NotSent)

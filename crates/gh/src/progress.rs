@@ -40,12 +40,15 @@ pub(crate) struct HeadMoved {
     pub reason: String,
 }
 
-/// Both mains contain this merge but the PR closed unmerged. This is
-/// evidence for closing one ask, never a claim that the PR was merged.
+/// Both mains contain this merge but the PR closed or changed base without
+/// acknowledging it. The push identity outlives the ask, even after its
+/// history expires. It does not claim that the forge marked the PR merged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ClosedStage {
     pub ask: String,
     pub merge: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retargeted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -190,6 +193,17 @@ impl Progress {
         self.merge.as_deref()
     }
 
+    pub(crate) fn verified_closure(&self) -> Option<&ClosedStage> {
+        self.closed_stage.as_ref().filter(|closed| {
+            !self.pre_dispatch
+                && self.by == Lander::Controller
+                && closed.ask.starts_with(hgl_ai_proto::LANDER_ASK_PREFIX)
+                && self.service_ask.as_ref() == Some(&closed.ask)
+                && hgl_ai_proto::check_head(&self.head).is_ok()
+                && hgl_ai_proto::check_head(&closed.merge).is_ok()
+        })
+    }
+
     /// Record `m` as this landing's merge: its head and merge commit.
     pub fn set_merged(&mut self, m: &LandedMerge) {
         self.head = m.head().to_string();
@@ -276,9 +290,12 @@ pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
     }
 }
 
-/// Retired failure diagnostics are the only stored records that do not count as active.
+/// A verified closure guards later adoption but has no merge or steps in flight.
 pub async fn record_exists(bus: &Bus, repo: &str, pr: u64) -> Result<bool> {
-    Ok(read(bus, repo, pr).await?.is_some())
+    Ok(!matches!(
+        super::state_of(read(bus, repo, pr).await?.as_ref()),
+        super::State::None | super::State::Closed
+    ))
 }
 
 /// Write the record, fenced by the landing lock ([`LandLock::record_write`]): refused once

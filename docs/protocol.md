@@ -1175,7 +1175,13 @@ held lock, or a pin merge recorded since the first scan, is `WAIT`, the source `
 read point and the merge request cannot be excluded; the third read point then blocks with
 everything kept.
 
-The record's states (crates/gh/src/intent.rs, the table on hgl-ai#123): none; an
+If both hosts hold the staged merge and the original head closes or changes
+base without acknowledgement, the service keeps `closed_stage` in the PR's
+landing record. This closed state preserves the ask and merge SHA after the
+ask expires. Only an acknowledgement of that SHA at that head into `main`
+allows the landing steps to run. A retarget never authorizes mirror repair.
+
+The other record states (crates/gh/src/intent.rs, the table on hgl-ai#123): none; an
 intent, new (written by this attempt, no request of it may be in); an intent, sent (a
 request got no answer or was accepted; never cleared), with `uuid` only when its first
 request was accepted, recorded before it is polled; merged. `by` is its owner,

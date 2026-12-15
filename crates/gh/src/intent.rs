@@ -6,7 +6,8 @@
 //!
 //! States: none; **Intent, new** (written this attempt, no request of it left without a
 //! refusal); **Intent, sent** (a request got no answer or was accepted, `uuid` once GitHub
-//! gives one; never cleared); **Merged** (`merge` set from a [`LandedMerge`], then the steps
+//! gives one; never cleared); **Closed** (both mains advanced without a forge acknowledgement);
+//! **Merged** (`merge` set from a [`LandedMerge`], then the steps
 //! after it). The owner is `by`: only it sends the request, writes Merged and runs the
 //! steps. An obsolete intent may be deleted by any lander, since nothing can merge from it.
 //! Every change is made on the revision the attempt last read or wrote ([`apply`]), the
@@ -21,6 +22,8 @@
 //! | 4 | Intent | PUT accepted | Intent, sent + uuid | write before the poll; the first uuid stays |
 //! | 5 | Intent | verdict CONFIRMED | Merged | write `merge` (owner); another lander: BLOCKED |
 //! | 5a | Intent | verdict WAIT, rule 3 | same | keep, whatever the PUT said |
+//! | PC-10 | Intent | both mains confirmed, original head closed or retargeted unmerged | Closed | retain the staged SHA across ask retirement |
+//! | PC-10 | Closed | forge confirms that SHA at the original head into main | Merged | keep the closure otherwise |
 //! | 6 | Intent + uuid | the poll of that uuid failed, verdict REFUSED | none active | retain the failed intent for diagnosis |
 //! | 7 | Intent | poll pending at the deadline | Intent | keep; WAIT |
 //! | 8 | Intent | verdict OBSOLETE (rule 2, 7, `C` empty), or open at another head, on entry or at the read back | none | delete (any lander) |
@@ -76,6 +79,8 @@ pub enum State {
     New,
     /// Intent, sent: a request of it may be in.
     Sent,
+    /// Both mains advanced but the forge never acknowledged the push.
+    Closed,
     Merged,
     /// No head: unreadable (row 17).
     Unreadable,
@@ -86,6 +91,8 @@ pub fn state_of(r: Option<&Progress>) -> State {
         None => State::None,
         Some(p) if hgl_ai_proto::check_head(&p.head).is_err() => State::Unreadable,
         Some(p) if p.merge().is_some() => State::Merged,
+        Some(p) if p.verified_closure().is_some() => State::Closed,
+        Some(p) if p.closed_stage.is_some() => State::Unreadable,
         Some(p) if p.sent => State::Sent,
         Some(_) => State::New,
     }
@@ -110,7 +117,7 @@ pub enum Change {
 /// and the read after it.
 pub use crate::guard::hold_now;
 
-/// Whether any landing record exists for `repo` #`number`: an intent, a merged record or
+/// Whether an active landing record exists for `repo` #`number`: an intent, a merged record or
 /// one that cannot be read. Reads that key only and changes nothing; a train refuses to
 /// remove a car while a landing of it may be in flight.
 pub async fn record_exists(bus: &Bus, repo: &str, number: u64) -> Result<bool> {

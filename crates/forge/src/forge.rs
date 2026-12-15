@@ -563,8 +563,9 @@ pub struct PullReview {
 pub enum LandingCheckpoint {
     /// The forge acknowledged the exact merge at the original head.
     Marked(Box<PullRequest>),
-    /// The original PR closed without acknowledging the merge.
-    Closed,
+    /// The original ask ended without acknowledgement. A base change
+    /// closes the ask while leaving the retargeted PR untouched.
+    Closed { retargeted: bool },
     /// The PR acquired a new head that needs its own review.
     HeadMoved(String),
 }

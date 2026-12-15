@@ -399,10 +399,11 @@ impl Attempt<'_> {
                 // recorded merge. Only the after-steps can still be owed.
                 ask = None;
             } else if !p.pre_dispatch && p.service_ask.is_some() {
-                if let Some(closed) = p.closed_stage
-                    && closed.ask == key
-                {
-                    return self.finish_closed(r, lock, &closed.merge).await;
+                if p.closed_stage.is_some() {
+                    let closed = p
+                        .verified_closure()
+                        .ok_or_else(|| crate::invalid("invalid closed landing checkpoint"))?;
+                    return self.finish_closed(r, lock, closed).await;
                 }
                 recovery_base = r.main.clone();
             }
@@ -440,8 +441,8 @@ impl Attempt<'_> {
             match adapter.resume_landing(&target, guard).await {
                 Ok(true) => ask = None,
                 Ok(false) => {
-                    if let Some(merge) = journal.recovery.as_ref().and_then(|a| a.closed.get()) {
-                        return self.finish_closed(r, lock, merge).await;
+                    if let Some(closed) = journal.recovery.as_ref().and_then(|a| a.closed.get()) {
+                        return self.finish_closed(r, lock, closed).await;
                     }
                 }
                 Err(Error::LandingIncomplete(_)) => {
@@ -612,14 +613,25 @@ impl Attempt<'_> {
         r.finish(s, bus, now(), state, reason).await
     }
 
-    async fn finish_closed(&self, r: &mut Record, lock: &LandLock, merge: &str) -> Result<()> {
-        hgl_ai_proto::check_head(merge)?;
+    async fn finish_closed(
+        &self,
+        r: &mut Record,
+        lock: &LandLock,
+        closed: &progress::ClosedStage,
+    ) -> Result<()> {
+        hgl_ai_proto::check_head(&closed.merge)?;
         lock.confirm("checkpointing the closed Land ask").await?;
-        let reason = format!("closed unmerged after both mains reached {merge}");
+        let cause = if closed.retargeted {
+            "retargeted unmerged"
+        } else {
+            "closed unmerged"
+        };
+        let reason = format!("{cause} after both mains reached {}", closed.merge);
+        // Keep the per-PR push identity across the ask CAS and eventual
+        // ask expiry. A matching acknowledgement replaces it with the merge
+        // record, then landed.log protects the SHA after that record retires.
         r.finish(self.s, self.bus, (self.now)(), State::Closed, &reason)
-            .await?;
-        // A lost ask CAS must leave the exact result for the next owner.
-        intent::change(self.bus, lock, &r.repo, r.pr, &intent::Change::Delete).await
+            .await
     }
 }
 
@@ -674,7 +686,7 @@ fn deferral(report: &check::Report) -> Option<(State, String)> {
 /// reads the same result from Progress instead.
 pub(super) struct Recovery<'a> {
     base: &'a str,
-    closed: std::sync::OnceLock<String>,
+    closed: std::sync::OnceLock<progress::ClosedStage>,
 }
 
 /// Bound to the exact service ask under the same lease as the provider write.
@@ -742,17 +754,19 @@ impl forge::LandingJournal for Journal<'_> {
                     });
                     None
                 }
-                forge::LandingCheckpoint::Closed => {
+                forge::LandingCheckpoint::Closed { retargeted } => {
                     let recovery = self
                         .recovery
                         .as_ref()
                         .filter(|_| !p.pre_dispatch && p.service_ask.as_deref() == Some(self.ask))
                         .ok_or_else(|| crate::invalid("missing dispatched ask for closure"))?;
-                    p.closed_stage = Some(progress::ClosedStage {
+                    let closed = progress::ClosedStage {
                         ask: self.ask.into(),
                         merge: merge.into(),
-                    });
-                    Some((&recovery.closed, merge))
+                        retargeted: *retargeted,
+                    };
+                    p.closed_stage = Some(closed.clone());
+                    Some((&recovery.closed, closed))
                 }
             };
             p.pre_dispatch = false;
@@ -765,9 +779,8 @@ impl forge::LandingJournal for Journal<'_> {
                 &intent::Change::Write(Box::new(p)),
             )
             .await?;
-            if let Some((closed, merge)) = closure {
-                closed
-                    .set(merge.into())
+            if let Some((slot, closed)) = closure {
+                slot.set(closed)
                     .map_err(|_| crate::invalid("duplicate landing closure"))?;
             }
             Ok(())

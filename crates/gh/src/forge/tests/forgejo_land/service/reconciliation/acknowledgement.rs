@@ -313,6 +313,53 @@ async fn direct_land_cannot_adopt_a_conflict_before_the_closure_checkpoint() {
 }
 
 #[tokio::test]
+async fn direct_land_still_requires_the_recorded_merge_after_terminal_closure() {
+    let (r, main) = Box::pin(lost_closure_checkpoint()).await;
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().merged = Some(r.fx.repos.head(8));
+    assert_eq!(
+        direct_land(&r).await.outcome.kind(),
+        crate::gate::Kind::Blocked
+    );
+    r.round().await;
+    assert_closed_stage(&r, &main).await;
+    r.round().await;
+    let result = direct_land(&r).await;
+    assert_publication(&r, &main, false).await;
+    assert_eq!(result.outcome.kind(), crate::gate::Kind::Blocked);
+    assert!(
+        !crate::intent::record_exists(&r.b, "alpha", 7)
+            .await
+            .unwrap()
+    );
+
+    // The ask may age out. Only a matching acknowledgement can publish.
+    let ask = intent(&r).await.service_ask.unwrap();
+    r.b.state_del(&ask).await.unwrap();
+    assert_eq!(
+        direct_land(&r).await.outcome.kind(),
+        crate::gate::Kind::Blocked
+    );
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().merged = Some(main.clone());
+    assert!(direct_land(&r).await.outcome.is_landed());
+    assert_eq!(
+        direct_land(&r).await.outcome.kind(),
+        crate::gate::Kind::AlreadyMerged
+    );
+    assert!(
+        crate::progress::read(&r.b, "alpha", 7)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().merged = Some(r.fx.repos.head(8));
+    assert_eq!(
+        direct_land(&r).await.outcome.kind(),
+        crate::gate::Kind::Blocked
+    );
+    assert_publication(&r, &main, true).await;
+}
+
+#[tokio::test]
 async fn direct_land_preserves_pending_closure_until_the_exact_merge_is_acknowledged() {
     let (r, main) = Box::pin(lost_closure_checkpoint()).await;
     let original = intent(&r).await;
@@ -383,6 +430,48 @@ async fn unchanged_head_retargeted_after_primary_cannot_repair_the_mirror() {
     r.fx.fake.state().pulls.get_mut(&7).unwrap().base_ref = None;
     r.round().await;
     r.assert_once().await;
+}
+
+#[tokio::test]
+async fn base_only_retarget_after_both_pushes_releases_the_peer_on_restart() {
+    let mut r = failed_ack().await;
+    let repos = r.fx.repos.clone();
+    let main = repos.main();
+    let original = r.head.clone();
+    retarget(&r);
+    r.withdraw().await;
+    queue_peer(&mut r, &main).await;
+    for host in [&repos.mirror, &repos.forge] {
+        git(host, &["update-ref", "refs/heads/main", &repos.base, &main]);
+        r.round().await;
+        assert_eq!(repos.staged(7).as_ref(), Some(&main));
+        assert_eq!(
+            repos.at(host, "refs/heads/main").as_ref(),
+            Some(&repos.base)
+        );
+        assert!(logged(&r.b, 8).await.is_empty());
+        git(host, &["update-ref", "refs/heads/main", &main, &repos.base]);
+    }
+    r.round().await;
+    r.round().await;
+    let records = r.records().await;
+    let old = records.iter().find(|v| v["pr"] == 7).unwrap();
+    assert_eq!(old["state"], "closed");
+    assert_eq!(old["active"], false);
+    assert!(old["reason"].as_str().unwrap().contains("retarget"));
+    assert!(old["reason"].as_str().unwrap().contains(&main));
+    assert_eq!(repos.staged(7), None);
+    assert_eq!(repos.head(7), original);
+    assert_eq!(
+        r.fx.fake.state().pulls[&7].base_ref.as_deref(),
+        Some("release")
+    );
+    assert!(!r.fx.fake.set(|repo| repo.issue(7).closed));
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert_eq!(posts(&r), 1);
+    assert!(logged(&r.b, 7).await.is_empty());
+    assert_landed_once(&r.fx, 8, &main);
+    assert_eq!(repos.landings(), 2);
 }
 
 #[tokio::test]

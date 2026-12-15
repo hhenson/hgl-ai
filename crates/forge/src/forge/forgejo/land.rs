@@ -103,7 +103,7 @@ fn observed(target: &LandingTarget, merge: &str, live: PullRequest) -> Result<Op
         return Ok(if live.merged {
             Some(Finished::Marked(Box::new(live)))
         } else if live.state == "closed" {
-            Some(Finished::Closed)
+            Some(Finished::Closed { retargeted: false })
         } else {
             None
         });
@@ -525,7 +525,7 @@ impl ForgejoForge<'_> {
             .map_err(unfinished)?
         {
             Finished::Marked(_) => Ok(Merge::Merged { uuid: None }),
-            Finished::Closed => Err(Error::LandingIncomplete(
+            Finished::Closed { .. } => Err(Error::LandingIncomplete(
                 "main moved but the pull request closed unmerged".into(),
             )),
             Finished::HeadMoved(reason) => Err(Error::LandingHeadMoved(reason)),
@@ -628,13 +628,34 @@ impl ForgejoForge<'_> {
         {
             return Err(invalid("pull request changed during recovery"));
         }
-        let finished = match observed(target, merge, live)? {
-            Some(finished) => finished,
-            None => self.mark_merged(target, merge, &r.lander, guard).await?,
+        // Only a dispatched service ask can checkpoint a base-only change.
+        // Both hosts already hold the merge: a retarget cannot authorize
+        // mirror repair above, a mark below or a wrong-base acknowledgement.
+        let finished = if let Some(pr) = recovery
+            && pr.head.eq_ignore_ascii_case(&target.head)
+            && pr.base != "main"
+        {
+            if pr.merged
+                || live.merged
+                || live.base != pr.base
+                || pr.base.is_empty()
+                || self
+                    .landing_journal
+                    .and_then(|j| j.recovery_base())
+                    .is_none()
+            {
+                return Err(invalid("landing target or acknowledgement changed"));
+            }
+            Finished::Closed { retargeted: true }
+        } else {
+            match observed(target, merge, live)? {
+                Some(finished) => finished,
+                None => self.mark_merged(target, merge, &r.lander, guard).await?,
+            }
         };
         // On a fresh push leave an unexpected closure staged for reconciliation.
         // Never report it as a successful forge acknowledgement.
-        if recovery.is_none() && matches!(finished, Finished::Closed) {
+        if recovery.is_none() && matches!(finished, Finished::Closed { .. }) {
             return Ok(finished);
         }
         self.checkpoint_finished(target, merge, r, guard, &finished)
@@ -780,7 +801,7 @@ impl ForgejoForge<'_> {
         }
         self.admitted(&target.repo, guard, "finishing an earlier landing")
             .await?;
-        if (pr.merged && !acknowledged(&pr, &staged)) || (!changed && pr.base != "main") {
+        if pr.merged && !acknowledged(&pr, &staged) {
             return Err(unfinished(invalid(
                 "landing target or acknowledgement changed",
             )));
@@ -792,7 +813,7 @@ impl ForgejoForge<'_> {
         match finished {
             Finished::Marked(_) => Ok(true),
             // The service journal owns the closed result, not a later PR read.
-            Finished::Closed => Ok(false),
+            Finished::Closed { .. } => Ok(false),
             Finished::HeadMoved(reason) => Err(Error::LandingHeadMoved(reason)),
         }
     }
