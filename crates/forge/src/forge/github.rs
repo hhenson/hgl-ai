@@ -1050,28 +1050,72 @@ impl<G: Gh> GithubForge<'_, G> {
         since: DateTime<Utc>,
         page: std::num::NonZeroU32,
         after_id: u64,
+        read: super::CommentRead,
     ) -> Result<super::IssueCommentBatch> {
-        use super::{CommentPosition, CommentProgress};
+        use super::{CommentPosition, CommentProgress, CommentRead, http};
 
+        let verify = matches!(read, CommentRead::VerifyResend);
+        let limit = if verify {
+            100
+        } else {
+            super::COMMENT_SCAN_PAGE_SIZE
+        };
         let since = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let path = format!(
-            "repos/{}/issues/{number}/comments?per_page={}&since={since}&page={page}",
+            "repos/{}/issues/{number}/comments?per_page={limit}&since={since}&page={page}",
             self.full(repo),
-            super::COMMENT_SCAN_PAGE_SIZE,
         );
-        let body = self.read_bounded(&path, 4 << 20).await?;
+        let (body, has_next) = if verify {
+            // Obtain pagination metadata in the same bounded read as the comments.
+            let raw = self
+                .gh
+                .read_bounded_page_with_token(
+                    &self.endpoint(&path),
+                    true,
+                    4 << 20,
+                    self.read_token.as_deref(),
+                )
+                .await?;
+            let status = http::split_included(&raw)
+                .0
+                .and_then(|head| head.lines().next())
+                .and_then(|line| line.split_whitespace().nth(1));
+            let reply = Reply::from_included(&raw);
+            let has_next = if status == Some("200") {
+                match http::next_link_checked(&reply, self.api_base()) {
+                    Ok(Some(_)) => Some(true),
+                    // GitHub omits Link when the first page contains the complete range.
+                    Ok(None) if page.get() > 1 || reply.header_values("link").next().is_none() => {
+                        Some(false)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (reply.body, has_next)
+        } else {
+            (self.read_bounded(&path, 4 << 20).await?, None)
+        };
         super::issue_comment_batch(&body, |ids| {
+            let has_next = if verify {
+                has_next
+            } else {
+                Some(ids.len() == limit)
+            };
             if ids.first().is_some_and(|id| *id <= after_id)
                 || !ids.windows(2).all(|ids| ids[0] < ids[1])
-                || ids.len() > super::COMMENT_SCAN_PAGE_SIZE
+                || ids.len() > limit
             {
                 CommentProgress::Incomplete
-            } else if ids.len() < super::COMMENT_SCAN_PAGE_SIZE {
-                CommentProgress::End
-            } else if let (Some(page), Some(&after_id)) = (page.checked_add(1), ids.last()) {
-                CommentProgress::More(CommentPosition::Offset { page, after_id })
             } else {
-                CommentProgress::Incomplete
+                match (has_next, page.checked_add(1), ids.last()) {
+                    (Some(false), _, _) => CommentProgress::End,
+                    (Some(true), Some(page), Some(&after_id)) => {
+                        CommentProgress::More(CommentPosition::Offset { page, after_id })
+                    }
+                    _ => CommentProgress::Incomplete,
+                }
             }
         })
     }

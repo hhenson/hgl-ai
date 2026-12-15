@@ -1867,6 +1867,7 @@ impl<G: Gh> Adapter<'_, G> {
         since: DateTime<Utc>,
         observed_at: DateTime<Utc>,
         position: Option<CommentPosition>,
+        read: CommentRead,
     ) -> Result<IssueCommentBatch> {
         match self {
             Self::Github(f) => {
@@ -1874,7 +1875,7 @@ impl<G: Gh> Adapter<'_, G> {
                     Some(CommentPosition::Offset { page, after_id }) => (page, after_id),
                     _ => (std::num::NonZeroU32::MIN, 0),
                 };
-                f.comment_page_since(repo, number, since, page, after_id)
+                f.comment_page_since(repo, number, since, page, after_id, read)
                     .await
             }
             Self::Forgejo(f) => {
@@ -1889,6 +1890,12 @@ impl<G: Gh> Adapter<'_, G> {
 }
 
 const COMMENT_SCAN_PAGE_SIZE: usize = 20;
+
+#[derive(Clone, Copy)]
+pub enum CommentRead {
+    Reconcile,
+    VerifyResend,
+}
 
 #[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
 pub enum CommentPosition {

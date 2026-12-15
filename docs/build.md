@@ -880,9 +880,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   definitively refused the write, requeue it with `hgl-ai build speed
   --retry-report YYYYMMDDTHH0000Z --confirmed-unsent` using the coordinator credential.
   The command checks from the original attempt and leaves the report pending if
-  it cannot verify the full range within eight reads. Only a single complete
-  GitHub page can establish absence because deletions can shift comments
-  behind an offset cursor.
+  it cannot verify the full range within eight reads. For GitHub, the command
+  requests up to 100 comments per page and requires the response metadata to
+  confirm one page covers the full range before rearming a resend. A marker
+  found on any page still settles the report.
   Windows outside carry-in archive retention, trimmed carry-ins, legacy samples,
   and unreadable or missing inputs produce partial coverage in the table and
   JSON. An orphan with a retained delivery can still publish its result. An
