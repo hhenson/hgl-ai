@@ -550,6 +550,69 @@ async fn completed_wide_review_retires_only_its_audit_tree() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
+    for journal_blocked in [true, false] {
+        let h = harness();
+        let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
+        h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+        let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+        let mut request = note(
+            Kind::Review,
+            "r1",
+            issue,
+            "[coord] Wide Astra review of five Sol-only landings in demo",
+        );
+        request.sender = seat("coord");
+        request.head = Some(head.trim().to_owned());
+        let journal = h.root.join("data/bridge/cleanup/r1.json");
+        let obstruction = journal.with_extension("json.tmp");
+        if journal_blocked {
+            std::fs::create_dir_all(&obstruction).unwrap();
+        } else {
+            h.bus.ended_down(false, true);
+        }
+        let (tx, j) = h.start(&["r1"]);
+        let seq = h.bus.push("r1", request.clone());
+        h.bus.wait_until(|| h.bus.ended_put_attempts() > 0).await;
+        stop(tx, j).await;
+        assert_eq!(h.calls("claude").len(), 1);
+        assert_eq!(
+            h.bus.ended("r1", "demo", issue),
+            journal_blocked.then_some(seq)
+        );
+        assert_eq!(journal.exists(), !journal_blocked);
+        assert_eq!(h.bus.last_ack_attempt(seq), None);
+        let dir = h.work().join(format!("r1/demo-{issue}-review"));
+        assert!(dir.join("task.json").is_file());
+
+        // The held delivery returns to the inbox on shutdown. Exercise both
+        // restart paths, then lose the ACK after the cleanup journal clears.
+        if journal_blocked {
+            std::fs::remove_dir(&obstruction).unwrap();
+        }
+        h.bus.ended_down(false, false);
+        h.bus.fail_ack(seq, 1);
+        let (tx, j) = h.start(&["r1"]);
+        h.bus
+            .wait_until(|| h.bus.last_ack_attempt(seq).is_some())
+            .await;
+        stop(tx, j).await;
+        assert_eq!(h.bus.ended("r1", "demo", issue), Some(seq));
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), "[]");
+        assert!(!dir.exists());
+        assert!(h.bus.trees().is_empty());
+
+        h.bus.redeliver("r1", seq, request);
+        let (tx, j) = h.start(&["r1"]);
+        h.bus
+            .wait_until(|| h.bus.events(seq).contains(&Ev::Ack))
+            .await;
+        stop(tx, j).await;
+        assert_eq!(h.calls("claude").len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn audit_deregistration_requires_an_exact_readable_hub_generation() {
     use hgl_ai_bridge::bus::CheckoutBus;
     use hgl_ai_bus::{Bus, power::DisplacedTree};

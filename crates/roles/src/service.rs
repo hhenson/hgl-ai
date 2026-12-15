@@ -73,16 +73,17 @@ impl<B: BusApi> RoleService<B> for Service {
         self.trees.existing(seat, task, review)
     }
 
-    fn assignment_file(
+    fn task_file(
         &self,
         seat: &Seat,
         task: &TaskKey,
+        review: bool,
     ) -> hgl_ai_bridge::Result<Option<TaskFile>> {
         let tree_error = |e| hgl_ai_bridge::BridgeError::Tree(Box::new(e));
         let dir = self
             .trees
             .layout()
-            .task_dir(seat, task, false)
+            .task_dir(seat, task, review)
             .map_err(tree_error)?;
         match hgl_ai_tree::read_task(&dir) {
             Ok(file) => Ok(Some(file)),

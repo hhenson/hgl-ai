@@ -1752,6 +1752,7 @@ impl TaskBus for FakeBus {
     }
     async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
         self.0.ended_put_attempts.fetch_add(1, Ordering::SeqCst);
+        self.0.watch.bump();
         self.ended_up(&self.0.ended_writes_down)?;
         let mut e = g(&self.0.ended);
         let v = e.entry(ended_key(seat, task)).or_insert(seq);
@@ -2024,6 +2025,7 @@ impl DeliveryApi for FakeDelivery {
     }
     async fn ack(&self) -> Result<()> {
         g(&self.bus.0.last_ack_attempt).insert(self.seq, self.delivered);
+        self.bus.0.watch.bump();
         if let Some(n) = g(&self.bus.0.ack_failures)
             .get_mut(&self.seq)
             .filter(|n| **n > 0)

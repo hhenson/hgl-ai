@@ -76,10 +76,23 @@ impl Cleanup {
         self.owed.is_empty()
     }
 
-    /// Journal before removing the only local copy of the generation.
+    pub fn audit(&self, task: &TaskKey, seq: u64) -> Option<DisplacedTree> {
+        self.owed
+            .iter()
+            .find(|o| o.end == seq && o.task() == *task && o.audit.is_some())
+            .and_then(|o| o.audit.clone())
+    }
+
+    /// Retain failed writes in memory too. Redelivery must retry the write
+    /// before removing the only local copy of the generation.
     pub fn begin_audit(&mut self, tree: &DisplacedTree, end: u64) -> std::io::Result<()> {
-        if self.owed.iter().any(|o| o.audit.as_ref() == Some(tree)) {
-            return Ok(());
+        if let Some(o) = self
+            .owed
+            .iter_mut()
+            .find(|o| o.audit.as_ref() == Some(tree))
+        {
+            o.end = o.end.max(end);
+            return self.save();
         }
         self.owed.push(Owed {
             repo: tree.task.repo.clone(),
@@ -91,11 +104,7 @@ impl Cleanup {
             error: String::new(),
             tries: 0,
         });
-        if let Err(e) = self.save() {
-            self.owed.pop();
-            return Err(e);
-        }
-        Ok(())
+        self.save()
     }
 
     pub fn settle_audit(&mut self, tree: &DisplacedTree) {

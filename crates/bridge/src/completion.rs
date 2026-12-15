@@ -485,30 +485,12 @@ impl<B: BusApi> Bridge<B> {
                                 && n.task().as_ref() == Some(task)
                         })
                         .max_by_key(|d| d.seq())
-                    && let Some(head) = d.note().head.as_deref()
-                    && let Some(dir) = self.roles.task_dir(seat.name(), task, true)
-                    && let Some(file) = self.roles.read_removal(&dir)
-                    && file.head.as_deref() == Some(head)
-                    && file.effective_seq().is_some_and(|seq| seq <= d.seq())
+                    && !self.complete_audit(seat, task, d).await
                 {
-                    let tree = hgl_ai_bus::power::DisplacedTree {
-                        seat: seat.name().clone(),
-                        task: task.clone(),
-                        review: true,
-                        created_at: file.created_at,
-                        seq: file.seq,
-                        handoff_seq: file.handoff_seq,
-                    };
                     let seq = d.seq();
-                    let saved = lock(&seat.cleanup).begin_audit(&tree, seq);
-                    if let Err(error) = saved {
-                        tracing::warn!(%task, %error, "cannot persist audit cleanup; retaining request");
-                        st.deferred
-                            .push((d.clone(), Instant::now() + self.opts.hub_retry));
-                        ds.retain(|item| item.seq() != seq);
-                    } else {
-                        self.finish_audit_cleanup(seat, &tree).await;
-                    }
+                    st.deferred
+                        .push((d.clone(), Instant::now() + self.opts.hub_retry));
+                    ds.retain(|item| item.seq() != seq);
                 }
                 if end.is_none()
                     && let Target::Tree {
