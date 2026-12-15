@@ -231,6 +231,12 @@ pub struct Settings {
     pub idle_intake_minutes: std::num::NonZeroU32,
     pub intake_seats: BTreeMap<String, std::collections::BTreeSet<Seat>>,
     pub implementor_pool: hgl_ai_config::ImplementorPool,
+    /// Weekly all-models usage limit per profile (`[profile.<name>] rotation_limit`,
+    /// hgl-ai#2188): implementor seats on that profile leave rotation at or over it.
+    pub rotation_limits: BTreeMap<String, u8>,
+    /// Primary profile configured for each local seat, used when a live seat record
+    /// omits its profile.
+    pub seat_profiles: BTreeMap<Seat, String>,
     pub models: BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels>,
     pub pins: Vec<Pin>,
     pub pin_title: String,
@@ -443,6 +449,24 @@ impl Settings {
             idle_intake_minutes: cfg.fleet.idle_intake_minutes,
             intake_seats: cfg.fleet.intake_seats.clone(),
             implementor_pool: g.implementor_pool.clone(),
+            rotation_limits: cfg
+                .profile
+                .iter()
+                .filter_map(|(name, profile)| {
+                    profile.rotation_limit.map(|limit| (name.clone(), limit))
+                })
+                .collect(),
+            seat_profiles: cfg
+                .seats
+                .iter()
+                .filter(|seat| seat.role == hgl_ai_proto::Role::Implementor)
+                .filter_map(|seat| {
+                    seat.binding
+                        .profile
+                        .as_ref()
+                        .map(|profile| (seat.name.clone(), profile.clone()))
+                })
+                .collect(),
             models: cfg.models.clone(),
             pins: g.pins.clone(),
             pin_title: g.pin_title.clone(),
