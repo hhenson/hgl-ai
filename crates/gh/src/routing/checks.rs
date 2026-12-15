@@ -768,7 +768,7 @@ impl<G: Gh> Job<'_, G> {
             return Ok(false);
         }
         let facts = Facts::load(bus, s, infos).await?;
-        let action = facts.plan(gh, &item.note).await?;
+        let action = facts.plan_item(gh, item).await?;
         if let Action::Forward {
             ready: Some(route), ..
         } = &action

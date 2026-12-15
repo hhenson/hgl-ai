@@ -37,8 +37,22 @@ impl Service {
             .confine_existing(&dir)
             .map_err(|e| BusError::Nats(e.to_string()))?;
         let matches_generation = || -> hgl_ai_bus::Result<bool> {
-            let file = hgl_ai_tree::read_task_or_removing(&dir)
-                .map_err(|e| BusError::Nats(e.to_string()))?;
+            let file = match hgl_ai_tree::read_task_or_removing(&dir) {
+                Ok(file) => file,
+                // A partial removal may leave the directory without either
+                // marker. Only finish deregistration if the checkout is gone.
+                // Otherwise keep the journal until we can verify its generation.
+                Err(hgl_ai_tree::TreeError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound
+                        && tree.review
+                        && tree.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0
+                        && std::fs::symlink_metadata(dir.join("src"))
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    return Ok(false);
+                }
+                Err(e) => return Err(BusError::Nats(e.to_string())),
+            };
             Ok((file.seq, &file.created_at, file.handoff_seq)
                 == (tree.seq, &tree.created_at, tree.handoff_seq))
         };

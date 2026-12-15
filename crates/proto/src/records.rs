@@ -351,6 +351,7 @@ pub struct TreeRecord {
     pub assign_seq: Option<u64>,
     /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
     /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
+    /// On a cumulative review tree, the completed Review sequence awaiting HGL_ENDED.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assign_done_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

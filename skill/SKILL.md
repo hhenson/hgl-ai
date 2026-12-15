@@ -222,8 +222,9 @@ turn's transcript. On a `tick` when the runbook's status cadence says a
 report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Judge each receipt at its exact head on the
-current `main`. A merge needs a clean receipt from a family other than the
-author's; with no other family available nothing lands. The forge's `main` is
+current `main`. Follow ROLE-11. GPT-only work needs clean Sol at this head,
+then clean Astra unless the task is simple or the diff small. Other work
+needs an independent family. The forge's `main` is
 protected and only the operator, as the lander, merges. Ask for one landing at a time
 only after every Land prerequisite in `skill/controller-runbook.md` tick step 9 holds at
 the exact head on current forge `main`:
@@ -233,7 +234,7 @@ the exact head on current forge `main`:
    `verdicts_skip_paths`).
 2. Run `hgl-ai land check REPO PR HEAD`, which verifies all nine prerequisites:
    (1) open non-draft PR targeting `main` at the exact head,
-   (2) clean independent review receipt (or valid ROLE-11 carry),
+   (2) required ROLE-11 review receipts (or eligible carry),
    (3) architect sign-off (at the exact head, or a typed architect receipt carried across
    an eligible merge of `main` with identical file changes and objects, and no later or
    new-head objection; `docs/protocol.md` §4, `applicable_signers`) where
@@ -332,7 +333,11 @@ prompt, use these items:
 - **PC-4 Secrets:** check that untrusted titles, branches, bodies and logs are bounded, escaped and redacted before output, including errors.
 - **PC-22 Proof:** name a test that fails without the fix; report validation scope (unit tests or live NATS JetStream).
 
-**Reviewer.** Fresh context per review; the bridge has merged `head` onto
+**Reviewer.** For a post-landing wide Astra review, inspect the five listed
+changes together. Report to the controller by `note` and file follow-up issues,
+P1 immediately at top priority. No PR receipt is due for this audit.
+
+Fresh context per review; the bridge has merged `head` onto
 `main` in `$HGL_AI_TASK_DIR/src`. Write adversarial programs, accepting and
 rejecting, with native runtime checks; check the status label of every rule
 the change relies on. Copy the PROTO-19 JSON object below into `receipt.json`

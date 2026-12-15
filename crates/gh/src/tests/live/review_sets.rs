@@ -1,7 +1,7 @@
 //! hgl-ai#1769: round 1 Readys of a repository wait in a review set for a window, then go
 //! to one reviewer, one `review` note each. Live NATS JetStream, scripted round times.
 //!
-//! alpha's pool has r1 and r2, a 10 minute window and sets of at most 3. w1 (gpt) owns
+//! alpha's pool has r1 and r2, a 10 minute window and sets of at most 3. w1 (kimi) owns
 //! alpha#980, #981 and #982, open as PRs 7, 8 and 9; w2 (claude) owns #983 as PR 10.
 
 use chrono::{DateTime, Utc};
@@ -103,7 +103,7 @@ impl Sets {
                 created_at: utc_now_stamp(),
                 size_bytes: 0,
                 families: vec![if author == "w1" {
-                    Family::Gpt
+                    Family::Kimi
                 } else {
                     Family::Claude
                 }],
@@ -221,7 +221,7 @@ fn assert_once_each(f: &Sets, reviews: &[Note], families: &[(&str, Family)]) {
         let author = if n.issue == 10 {
             Family::Claude
         } else {
-            Family::Gpt
+            Family::Kimi
         };
         let reviewer = families
             .iter()
@@ -365,8 +365,8 @@ async fn a_set_that_fills_goes_at_once_to_one_reviewer_one_note_and_one_receipt_
 
 #[tokio::test]
 async fn mixed_author_families_split_by_family_and_no_member_reaches_its_authors_family() {
-    // r1 is claude and r2 gpt: PR 7 (gpt) may go only to r1, PR 10 (claude) only to r2.
-    let Some(f) = Sets::new(Family::Claude, Family::Gpt).await else {
+    // r1 is claude and r2 kimi: PR 7 (kimi) may go only to r1, PR 10 (claude) only to r2.
+    let Some(f) = Sets::new(Family::Claude, Family::Kimi).await else {
         return;
     };
     let gh = FakeGh::default();
@@ -376,14 +376,18 @@ async fn mixed_author_families_split_by_family_and_no_member_reaches_its_authors
     f.round(&gh, 0).await;
     let reviews = f.reviews().await;
     assert_eq!(reviews.len(), 3, "full");
-    assert_once_each(&f, &reviews, &[("r1", Family::Claude), ("r2", Family::Gpt)]);
+    assert_once_each(
+        &f,
+        &reviews,
+        &[("r1", Family::Claude), ("r2", Family::Kimi)],
+    );
     let by_pr = |pr| reviews.iter().find(|n| n.issue == pr).unwrap();
     assert_eq!(by_pr(7).recipient.as_str(), "r1");
     assert_eq!(by_pr(8).recipient.as_str(), "r1");
     assert_eq!(by_pr(10).recipient.as_str(), "r2");
-    let gpt_part = by_pr(7).review.as_ref().unwrap().set.clone().unwrap();
+    let kimi_part = by_pr(7).review.as_ref().unwrap().set.clone().unwrap();
     assert_eq!(
-        gpt_part.members.iter().map(|m| m.pr).collect::<Vec<_>>(),
+        kimi_part.members.iter().map(|m| m.pr).collect::<Vec<_>>(),
         [7, 8]
     );
     assert!(by_pr(10).review.as_ref().unwrap().set.is_none());

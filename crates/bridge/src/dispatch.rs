@@ -1,4 +1,5 @@
 use super::*;
+use hgl_ai_bus::power::DisplacedTree;
 
 impl<B: BusApi> Bridge<B> {
     /// Open the inbox, then serve it until stopped between pulls.
@@ -295,6 +296,32 @@ impl<B: BusApi> Bridge<B> {
                     return;
                 }
             }
+            if d.note().is_wide_review() && d.note().sender.as_str() == self.cfg.github.coord_seat {
+                let mut done =
+                    known_end == Some(seq) || lock(&seat.cleanup).audit(&task, seq).is_some();
+                if !done {
+                    // A predecessor may have finished the review while
+                    // HGL_ENDED was unavailable. Its journal is host-local.
+                    let Ok(trees) = self.bus.trees().await else {
+                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                        return;
+                    };
+                    done = trees.iter().any(|r| {
+                        r.review
+                            && r.seat == *seat.name()
+                            && r.task == task
+                            && r.assign_done_seq == Some(seq)
+                    });
+                }
+                if done {
+                    if self.replay_audit(seat, &task, seq).await {
+                        self.ack_direct(seat, st, &d).await;
+                    } else {
+                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                    }
+                    return;
+                }
+            }
         }
         if d.note().kind.ends_task() {
             // An end note that was waiting for the hub must not interrupt a
@@ -516,7 +543,7 @@ impl<B: BusApi> Bridge<B> {
         let shared = self.bus.assign_done_get(seat.name(), task).await?;
         // A task file that exists but cannot be read may need its own
         // marker repaired. Don't turn a failed read into a foreign replay.
-        let file = self.roles.assignment_file(seat.name(), task)?;
+        let file = self.roles.task_file(seat.name(), task, false)?;
         if shared == Some(seq) {
             // The former host completed the turn but may have handed the
             // seat over before registering it. Repair only a matching tree.
@@ -1006,6 +1033,150 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
+    /// On redelivery only the journal or shared completion proof applies. A
+    /// task file read now could fail or identify a replacement at the same head.
+    async fn replay_audit(&self, seat: &SeatRt, task: &TaskKey, seq: u64) -> bool {
+        let saved = lock(&seat.cleanup).audit(task, seq);
+        if let Some(tree) = saved {
+            return self.finish_audit_cleanup(seat, &tree, seq).await;
+        }
+        self.bus.ended_put(seat.name(), task, seq).await.is_ok()
+    }
+
+    /// A successor may have acknowledged the Review before this host could
+    /// journal it. No local removal can have started in that window, so look
+    /// up only this seat's local audit keys. The registration, never the
+    /// directory name, supplies the generation to retire.
+    pub(super) async fn recover_audits(&self, seat: &SeatRt) -> bool {
+        let tasks = match self.roles.audit_tasks(seat.name()) {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                tracing::warn!(seat = %seat.name(), %error, "cannot list local audits");
+                return false;
+            }
+        };
+        let mut complete = true;
+        for task in tasks {
+            let key = hgl_ai_proto::tree_key(&self.cfg.host, seat.name(), &task, true);
+            let record = match self.bus.tree_record(&key).await {
+                Ok(Some(record)) => record,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(%key, %error, "cannot recover completed audit");
+                    complete = false;
+                    continue;
+                }
+            };
+            let tree = DisplacedTree::from(&record);
+            if record.key() == key
+                && let Some(seq) = record.assign_done_seq
+                && Self::audit_matches(seat, &tree, seq)
+                && let Err(error) = lock(&seat.cleanup).begin_audit(&tree, seq)
+            {
+                // begin_audit keeps the generation in memory for retry.
+                tracing::warn!(%key, %error, "cannot journal recovered audit");
+            }
+        }
+        complete
+    }
+
+    /// With only the local seat lock, never publish completion or consume
+    /// the shared registration until the lease holder has recorded the end.
+    pub(super) async fn retire_ended_audits(&self, seat: &SeatRt) {
+        self.recover_audits(seat).await;
+        let owed = lock(&seat.cleanup).list();
+        for item in owed {
+            let Some(tree) = item.audit else { continue };
+            if Self::audit_matches(seat, &tree, item.end)
+                && let Ok(Some(end)) = self.bus.ended_get(seat.name(), &tree.task).await
+                && end >= item.end
+                && lock(&seat.cleanup).begin_audit(&tree, item.end).is_ok()
+            {
+                self.retire_audit(seat, &tree).await;
+            }
+        }
+    }
+
+    fn audit_matches(seat: &SeatRt, tree: &DisplacedTree, seq: u64) -> bool {
+        &tree.seat == seat.name()
+            && tree.review
+            && tree.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0
+            && tree
+                .seq
+                .max(tree.handoff_seq)
+                .is_some_and(|start| start <= seq)
+    }
+
+    /// The same operation runs at completion and after a restart. Generation
+    /// checks on both stores protect a replacement even at the same head.
+    pub(super) async fn finish_audit_cleanup(
+        &self,
+        seat: &SeatRt,
+        tree: &DisplacedTree,
+        seq: u64,
+    ) -> bool {
+        if !Self::audit_matches(seat, tree, seq) {
+            tracing::warn!(task = %tree.task, "invalid audit cleanup identity");
+            return false;
+        }
+        // The first shared completion signal must also identify what this
+        // host owes, even if another host immediately ACKs the Review.
+        let key = hgl_ai_proto::tree_key(&self.cfg.host, seat.name(), &tree.task, true);
+        let marked: hgl_ai_bus::Result<()> = async {
+            let _reg = self.registry_lock(&key).await;
+            if let Some(record) = self.bus.tree_record(&key).await?
+                && record.key() == key
+                && DisplacedTree::from(&record) == *tree
+                && record.assign_done_seq < Some(seq)
+            {
+                self.bus.repair_tree_assignment(&record, seq).await?;
+            }
+            Ok(())
+        }
+        .await;
+        // With no matching registration, persist locally before publishing.
+        // A registration alone permits the end write, never local removal.
+        let journal = lock(&seat.cleanup).begin_audit(tree, seq);
+        if journal.is_err() {
+            // Repair is a no-op if the registration has been replaced.
+            // Verify the surviving proof before relying on it alone.
+            let shared = self.bus.tree_record(&key).await;
+            if !matches!(&shared, Ok(Some(r)) if r.key() == key
+                && DisplacedTree::from(r) == *tree && r.assign_done_seq == Some(seq))
+            {
+                tracing::warn!(%key, seq, ?journal, ?marked, "cannot persist audit completion");
+                return false;
+            }
+        }
+        let completed = self.bus.ended_put(seat.name(), &tree.task, seq).await;
+        if journal.is_err() || completed.is_err() {
+            tracing::warn!(task = %tree.task, seq, ?marked, ?journal, ?completed, "audit completion pending");
+            return false;
+        }
+        self.retire_audit(seat, tree).await;
+        // The journal owns any remaining cleanup. HGL_ENDED outlives the
+        // journal and covers a lost acknowledgement after cleanup succeeded.
+        true
+    }
+
+    async fn retire_audit(&self, seat: &SeatRt, tree: &DisplacedTree) {
+        let key = hgl_ai_proto::tree_key(&self.cfg.host, seat.name(), &tree.task, true);
+        let result: hgl_ai_bus::Result<()> = async {
+            self.roles
+                .salvage_generation(self, seat.name(), tree)
+                .await?;
+            let _reg = self.registry_lock(&key).await;
+            self.bus.deregister_generation(&key, tree).await
+        }
+        .await;
+        match result {
+            Ok(()) => lock(&seat.cleanup).settle_audit(tree),
+            Err(error) => {
+                tracing::warn!(task = %tree.task, %error, "audit cleanup remains pending")
+            }
+        }
+    }
+
     /// Try again the removals the seat owes (a failed removal on `landed` or `closed`): each
     /// whose tree no turn uses now. Reported when it works.
     pub(super) async fn retry_cleanup(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
@@ -1017,6 +1188,10 @@ impl<B: BusApi> Bridge<B> {
                 review: o.review,
             };
             if st.running.as_ref().is_some_and(|r| r.target == target) {
+                continue;
+            }
+            if let Some(audit) = &o.audit {
+                self.finish_audit_cleanup(seat, audit, o.end).await;
                 continue;
             }
             // A newer note of the task, delivered but not run yet (held for the hub, a
