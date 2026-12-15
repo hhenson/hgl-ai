@@ -33,6 +33,7 @@ struct Pending {
 impl Pending {
     fn want(&self, recipe: u64) -> Want<'_> {
         Want {
+            forge: None,
             repo: &self.run.repo,
             pr: self.run.issue.expect("validated gate job"),
             name: &self.name,

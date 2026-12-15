@@ -238,7 +238,7 @@ async fn publish_once(bus: &Bus, note: &Note, id: &str) -> Result<u64> {
     Ok(bus.send_with_id(note, id).await?.seq)
 }
 
-async fn recover_build(
+pub(crate) async fn recover_build(
     bus: &Bus,
     s: &Settings,
     old: &BuilderRecord,
@@ -392,7 +392,10 @@ pub(crate) async fn prepare_handoff(
     }
     let mut builders = bus.builders().await?;
     builders.retain(|b| {
-        b.label != old.label && b.reachable && (job.train_base.is_empty() || b.projected_bases)
+        b.label != old.label
+            && b.reachable
+            && (!job.measurement || b.measurement_jobs)
+            && (job.train_base.is_empty() || b.projected_bases)
     });
     let selected = match &replay {
         Some(m) => m.to.as_ref().map(|dest| {
