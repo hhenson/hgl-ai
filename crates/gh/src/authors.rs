@@ -188,6 +188,7 @@ pub(crate) async fn authors(
 }
 
 pub(crate) struct Authorship {
+    pub seats: BTreeSet<String>,
     pub families: Vec<Family>,
     pub tasks: BTreeSet<u64>,
 }
@@ -223,7 +224,7 @@ async fn from_ledger(
     ledger: Ledger,
     trees: &[TreeRecord],
 ) -> Result<Authorship> {
-    let mut tasks = ledger.tasks;
+    let mut tasks = ledger.tasks.clone();
     tasks.extend(closes);
     tasks.extend(
         trees
@@ -233,19 +234,25 @@ async fn from_ledger(
             })
             .map(|tree| tree.task.issue),
     );
-    let mut families = ledger.families;
+    let mut seats = BTreeSet::new();
+    let mut families = BTreeSet::new();
+    let mut include = |ledger: Ledger| {
+        families.extend(ledger.families);
+        seats.extend(ledger.family_details.into_values().map(|(seat, _)| seat));
+    };
+    include(ledger);
     for task in &tasks {
-        families.extend(read(bus, repo, *task).await?.families);
+        include(read(bus, repo, *task).await?);
     }
-    families.extend(
-        trees
-            .iter()
-            .filter(|tree| {
-                !tree.review && tree.task.repo == repo && tasks.contains(&tree.task.issue)
-            })
-            .flat_map(|tree| tree.families.iter().copied()),
-    );
+    for tree in trees
+        .iter()
+        .filter(|tree| !tree.review && tree.task.repo == repo && tasks.contains(&tree.task.issue))
+    {
+        families.extend(tree.families.iter().copied());
+        seats.insert(tree.seat.to_string());
+    }
     Ok(Authorship {
+        seats,
         families: families.into_iter().collect(),
         tasks,
     })
@@ -277,21 +284,7 @@ pub(crate) async fn authors_or_branch_tasks(
     if tasks.is_empty() {
         return Err(invalid(TASK_UNKNOWN));
     }
-    let mut families = BTreeSet::new();
-    for task in &tasks {
-        families.extend(read(bus, repo, *task).await?.families);
-    }
-    families.extend(
-        trees
-            .iter()
-            .filter(mine)
-            .filter(|tree| tasks.contains(&tree.task.issue))
-            .flat_map(|tree| tree.families.iter().copied()),
-    );
-    Ok(Authorship {
-        families: families.into_iter().collect(),
-        tasks,
-    })
+    from_ledger(bus, repo, branch, None, Ledger { tasks, ..ledger }, &trees).await
 }
 
 #[cfg(test)]

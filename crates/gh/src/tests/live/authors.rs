@@ -556,8 +556,40 @@ async fn dispatch_rechecks_the_simple_label_and_fresh_receipts() {
             closes: None,
         };
         dispatch.confirm(&forge, &b, "alpha", &main).await.unwrap();
+        register_author(&b, "alpha", Family::Gpt).await;
+        let mut tree = b.trees().await.unwrap().pop().unwrap();
+        tree.seat = n.sender.clone();
+        b.tree_put(&tree).await.unwrap();
+        assert!(dispatch.confirm(&forge, &b, "alpha", &main).await.is_err());
+        b.tree_del(&tree.key()).await.unwrap();
         fx.api.set(|r| r.issue(980).labels.clear());
         assert!(dispatch.confirm(&forge, &b, "alpha", &main).await.is_err());
+        let mut astra = n.clone();
+        astra.sender = Seat::new("r2").unwrap();
+        astra.body = n
+            .body
+            .replace("r1", "r2")
+            .replace("gpt-6.2-sol", "gpt-6.3-astra");
+        astra.receipt_identity.as_mut().unwrap().2 = "gpt-6.3-astra".into();
+        b.send(&astra).await.unwrap();
+        let seq = b.send_with_id(&n, "sol-reissue").await.unwrap().seq;
+        let mut copy = n.clone();
+        copy.recipient = fx.s.coord_seat.clone();
+        b.send_with_id(&copy, &format!("coord-routing-{seq}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::gate::receipts(&b, &fx.s, "alpha", 7)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        dispatch.confirm(&forge, &b, "alpha", &main).await.unwrap();
+        tree.seat = astra.sender;
+        b.tree_put(&tree).await.unwrap();
+        assert!(dispatch.confirm(&forge, &b, "alpha", &main).await.is_err());
+        b.tree_del(&tree.key()).await.unwrap();
         fx.api.set(|r| r.issue(980).labels.push(1));
         body["verdict"] = "findings".into();
         n.body = body.to_string();

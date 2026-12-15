@@ -638,12 +638,55 @@ async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
     ask.body = format!("Land: alpha#7 head {head} onto main {}", git.base);
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+        let key = SolApproval::key("alpha", 7);
+        let before = b.state_get(&key).await.unwrap().unwrap();
+        fx.api
+            .on(Method::Get, "pulls", 1, Hook::Fail(Reply::new(502, "{}")));
+        let inconclusive = Box::pin(land::check::record_ask_review(
+            &forge,
+            &fx.s,
+            &b,
+            &ask,
+            Some(&git.base),
+        ))
+        .await;
+        assert!(
+            inconclusive
+                .unwrap_err()
+                .to_string()
+                .contains("Land verification changed")
+        );
+        assert_eq!(
+            before.revision,
+            b.state_get(&key).await.unwrap().unwrap().revision
+        );
+        register_author(&b, "alpha", hgl_ai_proto::Family::Gpt).await;
+        let mut tree = b.trees().await.unwrap().pop().unwrap();
+        tree.seat = receipt.sender.clone();
+        b.tree_put(&tree).await.unwrap();
+        let self_review = Box::pin(land::check::check(
+            &forge,
+            &fx.s,
+            &b,
+            "alpha",
+            7,
+            Some(&head),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            self_review.lines[1].status,
+            land::check::Status::Missing,
+            "{}",
+            self_review.text()
+        );
+        b.tree_del(&tree.key()).await.unwrap();
         // Pause the first replacement after it read main over Git. Let the
         // next base win and publish its ask before the first one resumes.
         let (arrived, held) = oneshot::channel();
         let (resume, wait) = oneshot::channel();
         fx.api
-            .on(Method::Get, "issues/980", 1, Hook::Hold(arrived, wait));
+            .on(Method::Get, "issues/980", 3, Hook::Hold(arrived, wait));
         let replace = async |ask: &land::queue::LandAsk, base: &str| {
             Box::pin(land::check::record_ask_review(
                 &forge,

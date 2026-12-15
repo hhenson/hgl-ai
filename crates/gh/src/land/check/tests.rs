@@ -2003,3 +2003,54 @@ fn an_absent_reviewer_needs_a_matching_send_time_identity() {
     r.model = "gpt-6.2-sol".into();
     assert!(!seats.accepts_review(&note, &r));
 }
+
+#[test]
+fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
+    let mut seats = Seats::default();
+    seats.insert("r1", Role::Implementor, Family::Claude);
+    seats.insert("r2", Role::Reviewer, Family::Kimi);
+    for (sender, model) in [("r2", "gpt-6.3-astra"), ("r1", "gpt-6.2-sol")] {
+        let mut rounds = policy::Reviews::new(policy::Rule::Final);
+        rounds.record(
+            OTHER,
+            1,
+            0,
+            Verdict::Clean,
+            true,
+            (Some(policy::Model::Sol), "r1"),
+        );
+        rounds.record(
+            OTHER,
+            2,
+            1,
+            Verdict::Clean,
+            true,
+            (Some(policy::Model::Astra), "r2"),
+        );
+        let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        r.verdict = Verdict::Findings;
+        r.family = Family::Gpt;
+        r.model = model.into();
+        r.reviewer = Seat::new(sender).unwrap();
+        let mut note = Note::new(
+            r.reviewer.clone(),
+            Seat::new("controller").unwrap(),
+            hgl_ai_proto::Kind::Receipt,
+            "",
+        );
+        note.receipt_identity = Some((Role::Reviewer, "gpt".into(), model.into()));
+        assert!(seats.accepts_review(&note, &r));
+        rounds.record(
+            OTHER,
+            3,
+            2,
+            r.verdict,
+            true,
+            (policy::Model::parse(r.family, &r.model), sender),
+        );
+        assert_eq!(rounds.at(OTHER).verdict(), Some(Verdict::Findings));
+        assert_eq!(rounds.follows_sol(OTHER, 4, "r3"), sender == "r2");
+        r.model = "wrong".into();
+        assert!(!seats.accepts_review(&note, &r));
+    }
+}

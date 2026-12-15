@@ -38,7 +38,7 @@ pub(crate) mod signoff;
 pub(crate) mod stack;
 pub(crate) mod waiver;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::redact::single_line;
@@ -237,6 +237,7 @@ pub struct Facts {
     /// `signoff_paths` ([`signoff::needed`]); `Err`: why they were not read.
     pub signoff_files: Option<std::result::Result<Vec<forge::ChangedPath>, String>>,
     pub(crate) owner_question: Option<Option<owner_questions::OwnerQuestion>>,
+    pub author_seats: BTreeSet<String>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
     pub simple: bool,
@@ -1403,11 +1404,18 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
         .as_ref()
         .and_then(|r| r.as_deref().ok())
         .unwrap_or_default();
-    judge_reviews(authors, f.simple, f.signoff.as_ref(), receipts)
+    judge_reviews(
+        authors,
+        &f.author_seats,
+        f.simple,
+        f.signoff.as_ref(),
+        receipts,
+    )
 }
 
 fn judge_reviews<'a>(
     authors: &[Family],
+    author_seats: &BTreeSet<String>,
     simple: bool,
     signoff: Option<&signoff::Signoff>,
     receipts: &'a [SeenReceipt],
@@ -1425,7 +1433,9 @@ fn judge_reviews<'a>(
                 index as u64,
                 index,
                 r.receipt.verdict,
-                !authors.is_empty() && policy::independent(r.receipt.family, &excluded),
+                !authors.is_empty()
+                    && !author_seats.contains(&r.sender)
+                    && policy::independent(r.receipt.family, &excluded),
                 (
                     policy::Model::parse(r.receipt.family, &r.receipt.model),
                     &r.sender,
@@ -2095,6 +2105,7 @@ async fn read_receipts_for_owner(
     eligible: impl Fn(&hgl_ai_proto::Note, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
     let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
+    let mut sources = BTreeSet::new();
     let mut from = 1;
     let seats = s.review_inboxes();
     loop {
@@ -2119,7 +2130,11 @@ async fn read_receipts_for_owner(
                 };
                 // A genuine reissue can supersede a finding. A delayed copy
                 // must neither supersede it nor roll back a newer reissue.
-                if let Some((latest, _)) = out.iter_mut().find(|(_, prior)| *prior == seen) {
+                if seen.receipt.kind == ReceiptKind::Review {
+                    if sources.insert(seq) {
+                        out.push((seq, seen));
+                    }
+                } else if let Some((latest, _)) = out.iter_mut().find(|(_, prior)| *prior == seen) {
                     *latest = (*latest).max(seq);
                 } else {
                     out.push((seq, seen));
@@ -2298,6 +2313,7 @@ async fn fill<F: Forge>(
                 Some(b) => {
                     match crate::authors::bound(b, repo, f.pr.number, &f.pr.branch, closes).await {
                         Ok(bound) => {
+                            f.author_seats = bound.seats;
                             f.simple = policy::gpt(&bound.families)
                                 && Box::pin(policy::simple(
                                     forge,
@@ -3226,7 +3242,9 @@ impl DispatchReview<'_> {
             .await?;
             let seen = receipts(bus, self.settings, repo, pr).await?;
             let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
-            let review = judge_reviews(authors, simple, f.signoff.as_ref(), &eligible).at(head);
+            let review =
+                judge_reviews(authors, &bound.seats, simple, f.signoff.as_ref(), &eligible)
+                    .at(head);
             if review.verdict() != Some(Verdict::Clean) {
                 return Err(crate::invalid(
                     "ROLE-11 review requirement or receipts changed before dispatch",
@@ -3733,6 +3751,7 @@ mod tests {
             signoff: None,
             signoff_files: None,
             owner_question: None,
+            author_seats: Default::default(),
             authors: Some(Ok(vec![Family::Kimi])),
             simple: false,
             receipt_carry: None,
@@ -4183,6 +4202,23 @@ mod tests {
         assert!(
             matches!(decide(&at, "hgl_spec", HEAD, &rules, &Opts::default()), Step::Merge(l) if l.contains("reviewed head"))
         );
+    }
+
+    #[test]
+    fn simple_exception_requires_the_same_repository_and_task_number() {
+        let issue = forge::IssueRef::new("owner/demo", 7);
+        let mut task = forge::TierIssue {
+            full_repo: "Owner/Demo".into(),
+            number: 7,
+            is_pull_request: false,
+            labels: vec!["complexity:simple".into()],
+        };
+        assert!(policy::bound_task(&issue, &task));
+        task.number = 8;
+        assert!(!policy::bound_task(&issue, &task));
+        task.number = 7;
+        task.full_repo = "other/demo".into();
+        assert!(!policy::bound_task(&issue, &task));
     }
 
     #[test]

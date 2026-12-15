@@ -205,6 +205,23 @@ fn simple_label(labels: &[String]) -> bool {
     classes.peek().is_some() && classes.all(|value| value.eq_ignore_ascii_case("simple"))
 }
 
+/// These failures apply beyond one pull request. Never treat one as missing evidence.
+pub(crate) fn stop_round(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::RateLimited(_)
+            | crate::Error::Held { .. }
+            | crate::Error::LeaseLost(_)
+            | crate::Error::Auth(_)
+    )
+}
+
+pub(crate) fn bound_task(issue: &crate::forge::IssueRef, task: &crate::forge::TierIssue) -> bool {
+    !task.is_pull_request
+        && issue.number == task.number
+        && task.full_repo.eq_ignore_ascii_case(&issue.full_repo)
+}
+
 /// Use the bound task, never a class asserted in Ready prose. Only a complete
 /// comparison of this head can establish the size exception.
 pub(crate) async fn simple(
@@ -219,10 +236,10 @@ pub(crate) async fn simple(
     if tasks.len() == 1 {
         let issue = crate::forge::IssueRef::new(s.full(repo), *tasks.first().unwrap());
         match forge.tier_issue(&issue).await {
-            Ok(Some(task)) if !task.is_pull_request && simple_label(&task.labels) => {
+            Ok(Some(task)) if bound_task(&issue, &task) && simple_label(&task.labels) => {
                 return Ok(true);
             }
-            Err(e @ crate::Error::RateLimited(_)) => return Err(e),
+            Err(e) if stop_round(&e) => return Err(e),
             _ => {}
         }
     }
@@ -240,7 +257,7 @@ pub(crate) async fn simple(
     };
     let files = match forge.pull_diff_stats(repo, pr, main, head).await {
         Ok(files) if !files.is_empty() => files,
-        Err(e @ crate::Error::RateLimited(_)) => return Err(e),
+        Err(e) if stop_round(&e) => return Err(e),
         _ => return Ok(false),
     };
     let (added, deleted) = files.iter().fold((0u64, 0u64), |(a, d), f| {
@@ -331,6 +348,10 @@ pub(crate) struct Review {
 }
 
 impl Review {
+    pub fn has_sol(self) -> bool {
+        self.sol
+    }
+
     pub fn missing(self) -> Option<&'static str> {
         match self.rule {
             Rule::Independent => None,

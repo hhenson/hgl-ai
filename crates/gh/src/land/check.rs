@@ -234,12 +234,14 @@ impl Seats {
         }
         let seat = r.reviewer.as_str();
         let live = self.matches(seat, Role::Reviewer, r.family);
-        if r.verdict == Verdict::Findings || policy::Model::parse(r.family, &r.model).is_none() {
-            return live != Some(false);
-        }
         match &note.receipt_identity {
             Some((role, family, model)) => {
                 *role == Role::Reviewer && family == r.family.as_str() && model == &r.model
+            }
+            None if r.verdict == Verdict::Findings
+                || policy::Model::parse(r.family, &r.model).is_none() =>
+            {
+                live != Some(false)
             }
             None => {
                 live == Some(true)
@@ -1670,7 +1672,7 @@ impl<F: Forge> Gather<'_, F> {
         let head = asked
             .clone()
             .or_else(|| pull.as_ref().ok().map(|p| p.head.clone()));
-        let evidence = self
+        let mut evidence = self
             .evidence
             .get(&(repo_key(repo), pr))
             .cloned()
@@ -1712,6 +1714,9 @@ impl<F: Forge> Gather<'_, F> {
             Ok(p) => {
                 match crate::authors::authors_or_branch_tasks(self.bus, repo, pr, &p.branch).await {
                     Ok(bound) => {
+                        evidence
+                            .reviews
+                            .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
                         if policy::gpt(&bound.families)
                             && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
                         {
@@ -2298,6 +2303,11 @@ pub(crate) async fn record_ask_review_at(
 ) -> Result<()> {
     let LandAsk { repo, pr, head, .. } = ask;
     let revision = record.as_ref().map_or(0, |r| r.revision);
+    let saved = match &record {
+        Some(entry) => serde_json::from_str::<Option<policy::SolApproval>>(&entry.value)
+            .map_err(|_| crate::invalid("invalid Sol approval"))?,
+        None => None,
+    };
     let mut asks = queue::history(bus, s).await?;
     // The queue coalesces by head. The review decision also depends on
     // the base verified by the build citations (or live main without builds).
@@ -2307,9 +2317,7 @@ pub(crate) async fn record_ask_review_at(
         if base.is_none() {
             base = Some(forge.main_head(repo).await?);
         }
-        if let Some(record) = record
-            && let Some(saved) = serde_json::from_str::<Option<policy::SolApproval>>(&record.value)
-                .map_err(|_| crate::invalid("invalid Sol approval"))?
+        if let Some(saved) = &saved
             && saved.head == *head
             && Some(&saved.main) == base.as_ref()
         {
@@ -2328,16 +2336,17 @@ pub(crate) async fn record_ask_review_at(
         asks.retain(|a| !same_head(a));
     }
     let mut approval = None;
-    if s.gate_rules(repo).receipt
-        && crate::gate::receipts(bus, s, repo, *pr)
-            .await?
-            .iter()
-            .any(|r| {
-                r.receipt.head == *head
-                    && r.receipt.verdict == Verdict::Clean
-                    && policy::Model::parse(r.receipt.family, &r.receipt.model)
-                        == Some(policy::Model::Sol)
-            })
+    if saved.is_some()
+        || s.gate_rules(repo).receipt
+            && crate::gate::receipts(bus, s, repo, *pr)
+                .await?
+                .iter()
+                .any(|r| {
+                    r.receipt.head == *head
+                        && r.receipt.verdict == Verdict::Clean
+                        && policy::Model::parse(r.receipt.family, &r.receipt.model)
+                            == Some(policy::Model::Sol)
+                })
     {
         let report = Box::pin(check_with_asks(forge, s, bus, repo, *pr, Some(head), asks)).await?;
         if let Some(base) = base
@@ -2346,6 +2355,12 @@ pub(crate) async fn record_ask_review_at(
             return Err(crate::invalid(
                 "main changed or unread after Land verification",
             ));
+        }
+        if report.outcome != Outcome::Ready {
+            return Err(crate::invalid(format!(
+                "Land verification changed: {}",
+                report.summary
+            )));
         }
         approval = report.sol;
     } else if revision != 0
