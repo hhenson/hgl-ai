@@ -42,6 +42,30 @@ fn served_requires_membership_and_one_runner() {
 }
 
 #[test]
+fn preflight_records_the_baseline_but_runtime_needs_a_fresh_hub_write() {
+    let now = DateTime::from_timestamp(500, 0).unwrap();
+    let mut entry = StateEntry {
+        value: String::new(),
+        revision: 9,
+        created: 379,
+        created_nanos: 379_000_000_000,
+    };
+    let check = |e: Option<&StateEntry>, pre| publication(12, e, now, pre);
+    assert!(check(None, true).detail.contains("absent"));
+    assert!(any_fail(&[check(None, false)]));
+    assert!(
+        check(Some(&entry), true)
+            .detail
+            .contains("store 12 revision 9")
+    );
+    assert!(any_fail(&[check(Some(&entry), false)]));
+    entry.created_nanos = 500_000_000_001;
+    assert!(any_fail(&[check(Some(&entry), false)]));
+    entry.created_nanos = 380_000_000_000;
+    assert!(!any_fail(&[check(Some(&entry), false)]));
+}
+
+#[test]
 fn heartbeat_binds_running_binary_process_time_and_full_gate_map() {
     let mut cfg = config();
     let commit = "a".repeat(40);

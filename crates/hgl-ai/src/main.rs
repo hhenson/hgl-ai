@@ -95,9 +95,9 @@ enum Command {
     /// Check configuration, hub, agent CLIs, skills, services and disk.
     Doctor {
         /// Read-only landing service checks, isolated from the general probes and fixes.
-        #[arg(long, value_parser = ["preflight", "lander", "coord", "protection"], conflicts_with_all = ["local", "builder_runtime", "fix", "landing_released"])]
+        #[arg(long, value_parser = hgl_ai_install::doctor::lander::modes(), conflicts_with_all = ["local", "builder_runtime", "fix", "landing_released"])]
         landing: Option<String>,
-        /// Verify a switched-off repository has no landing lease, without taking it.
+        /// Check for a landing lease or recovery work before switching runners.
         #[arg(long, value_name = "REPO", value_parser = cmd::repo_arg, conflicts_with_all = ["local", "builder_runtime", "fix"])]
         landing_released: Option<String>,
         /// Check readiness here, omitting remote builders and release preflight.

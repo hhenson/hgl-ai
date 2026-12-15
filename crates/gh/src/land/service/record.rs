@@ -55,6 +55,16 @@ pub(super) fn key(stream: &str, seq: u64) -> String {
 }
 
 impl Record {
+    pub(super) fn decode(key: &str, value: &[u8]) -> Result<Self> {
+        let record: Self =
+            serde_json::from_slice(value).map_err(|_| crate::invalid("invalid lander record"))?;
+        if key != record.key() || record.pr == 0 || hgl_ai_proto::check_head(&record.head).is_err()
+        {
+            return Err(crate::invalid("invalid lander record identity"));
+        }
+        Ok(record)
+    }
+
     /// The provider verified that neither main contains the staged merge.
     /// Waiting for another verdict no longer owns the repository.
     pub fn staging_only(&mut self) {

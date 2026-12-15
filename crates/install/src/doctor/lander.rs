@@ -6,9 +6,10 @@ use crate::forge::{
     probe,
 };
 use crate::system::{LANDER_CONFIG, LANDER_UNIT};
+use crate::users::Role;
 use crate::{Cmd, System};
 use chrono::{DateTime, Utc};
-use hgl_ai_bus::{Bus, upgrade::BUILD_COMMIT};
+use hgl_ai_bus::{Bus, StateEntry, upgrade::BUILD_COMMIT};
 use hgl_ai_config::{Config, ForgeInstall, ForgeRole};
 use hgl_ai_forge::{Settings, forge};
 use hgl_ai_proto::{LANDER_HEARTBEAT, land_lock_key};
@@ -23,7 +24,7 @@ fn fail(name: impl Into<String>, reason: &str) -> Check {
     Check::fail(name, reason, GUIDE)
 }
 
-pub async fn released(cfg: &Config, repo: &str) -> Check {
+pub async fn released(cfg: &Config, repo: &str, bus: &Bus) -> Check {
     let name = "lander lease";
     if !cfg.github.repos.iter().any(|r| r == repo)
         || cfg
@@ -37,9 +38,6 @@ pub async fn released(cfg: &Config, repo: &str) -> Check {
             "list the repository and switch off every runner first",
         );
     }
-    let Ok(bus) = Bus::connect(cfg).await else {
-        return fail(name, "cannot reach the hub");
-    };
     let key = land_lock_key(repo);
     lease_check(
         &key,
@@ -82,6 +80,15 @@ fn served(cfg: &Config) -> Result<Vec<&str>, Check> {
     Ok(repos)
 }
 
+pub fn modes() -> [&'static str; 4] {
+    [
+        "preflight",
+        Role::Lander.as_str(),
+        Role::Coord.as_str(),
+        "protection",
+    ]
+}
+
 pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
     let repos = match served(cfg) {
         Ok(repos) => repos,
@@ -119,8 +126,8 @@ pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
         out.extend(protections(sys, cfg, &s, &repos).await);
         return out;
     }
-    let coord = mode == "coord";
-    let role = if coord { "coord" } else { "lander" };
+    let coord = mode == Role::Coord.as_str();
+    let role = if coord { Role::Coord } else { Role::Lander }.as_str();
     if !coord {
         let env = sys.env();
         if env.config_path != Path::new(LANDER_CONFIG)
@@ -137,7 +144,7 @@ pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
         }
         out.extend(forge_checks(sys, cfg, &s, &repos).await);
     }
-    let pid = if mode == "lander" {
+    let pid = if mode == Role::Lander.as_str() {
         let Some(pid) = active_pid(sys) else {
             out.push(fail(
                 "lander unit",
@@ -165,19 +172,66 @@ pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
         out.push(fail("lander hub", "wrong hub credential role"));
         return out;
     }
+    let Ok(store) = bus.state_identity().await else {
+        out.push(fail("lander hub", "cannot identify heartbeat store"));
+        return out;
+    };
     let Ok(entry) = bus.state_get(LANDER_HEARTBEAT).await else {
         out.push(fail("lander hub", "cannot read heartbeat key"));
         return out;
     };
+    if !matches!(bus.state_identity().await, Ok(current) if current == store) {
+        out.push(fail(
+            "lander hub",
+            "cannot confirm the same heartbeat store",
+        ));
+        return out;
+    }
     out.push(Check::ok(
         "lander hub",
         format!("{role} can read heartbeat key"),
     ));
-    if mode != "preflight" {
+    let now = Utc::now();
+    let preflight = mode == "preflight";
+    out.push(publication(store, entry.as_ref(), now, preflight));
+    if !preflight {
         let beat = entry.and_then(|e| serde_json::from_str(&e.value).ok());
-        out.extend(heartbeat(beat, Utc::now(), commit, pid, cfg));
+        out.extend(heartbeat(beat, now, commit, pid, cfg));
     }
     out
+}
+
+fn fresh(now: DateTime<Utc>, at: DateTime<Utc>) -> bool {
+    (chrono::Duration::zero()..=chrono::Duration::minutes(2)).contains(&(now - at))
+}
+
+// The hub's write time and revision identify the observation. A process
+// timestamp alone cannot prove that two roles checked the same publication.
+fn publication(
+    store: i128,
+    entry: Option<&StateEntry>,
+    now: DateTime<Utc>,
+    preflight: bool,
+) -> Check {
+    let name = "lander heartbeat publication";
+    let Some(entry) = entry else {
+        return if preflight {
+            Check::ok(name, format!("store {store} absent heartbeat"))
+        } else {
+            fail(name, "no publication")
+        };
+    };
+    let Ok(nanos) = i64::try_from(entry.created_nanos) else {
+        return fail(name, "invalid publication time");
+    };
+    let written = DateTime::from_timestamp_nanos(nanos);
+    if !preflight && !fresh(now, written) {
+        return fail(name, "stale or future publication");
+    }
+    Check::ok(
+        name,
+        format!("store {store} revision {} at {written}", entry.revision),
+    )
 }
 
 fn active_pid(sys: &dyn System) -> Option<u32> {
@@ -218,8 +272,7 @@ fn heartbeat(
     let Some(b) = beat else {
         return vec![fail(name, "absent or invalid heartbeat")];
     };
-    let age = now - b.last_round;
-    let health = if !(chrono::Duration::zero()..=chrono::Duration::minutes(2)).contains(&age) {
+    let health = if !fresh(now, b.last_round) {
         fail(name, "stale or future last_round")
     } else if !b.errors.is_empty() {
         fail(name, "service reported errors")

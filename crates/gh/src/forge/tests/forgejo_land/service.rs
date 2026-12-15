@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     Settings,
-    land::service::Service,
+    land::service::{Service, recovery_pending},
     live_tests::{Hub, forge_gate::GitHttp, hub_with_auth, review_host},
 };
 use chrono::{DateTime, Utc};
@@ -26,6 +26,7 @@ struct Rig {
     seat: Bus,
     lander: Bus,
     admin: hgl_ai_bus::Credential,
+    coord: String,
     _hub: Hub,
     _http: GitHttp,
     head: String,
@@ -46,6 +47,7 @@ impl Rig {
         let admin = users.issue("admin", Role::Admin, false).unwrap();
         let worker = users.issue("worker", Role::Seat, false).unwrap();
         let landing = users.issue("lander", Role::Lander, false).unwrap();
+        let coord = users.issue("coord", Role::Coord, false).unwrap();
         let auth = if accounts {
             Auth::Accounts(&users)
         } else {
@@ -110,6 +112,7 @@ impl Rig {
             seat,
             lander,
             admin: hgl_ai_bus::parse_credential(&admin).unwrap().unwrap(),
+            coord,
             _hub: hub,
             _http: http,
             head,
@@ -338,6 +341,36 @@ async fn complex_gpt_ask_requires_an_astra_final_after_sol_on_this_head() {
 }
 
 #[tokio::test]
+async fn empty_round_publishes_one_heartbeat_readable_by_both_doctor_roles() {
+    use hgl_ai_proto::LANDER_HEARTBEAT;
+    use sha2::{Digest, Sha256};
+
+    let r = Rig::with_accounts(true).await;
+    let coord = Bus::connect_with(r.b.url(), hgl_ai_bus::parse_credential(&r.coord).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(coord.credential_role(), Some("coord"));
+    assert_eq!(r.lander.credential_role(), Some("lander"));
+    let store = r.lander.state_identity().await.unwrap();
+    let read = async |bus: &Bus| bus.state_get(LANDER_HEARTBEAT).await.unwrap();
+    assert_eq!(read(&r.lander).await, None);
+    r.round().await;
+    let first = read(&r.lander).await.unwrap();
+    assert_eq!(coord.state_identity().await.unwrap(), store);
+    assert_eq!(read(&coord).await.unwrap(), first);
+    let beat: Value = serde_json::from_str(&first.value).unwrap();
+    assert_eq!(beat["errors"], json!([]));
+    assert_eq!(beat["process"], std::process::id());
+    assert_eq!(
+        beat["gate_digest"],
+        hex::encode(Sha256::digest(serde_json::to_vec(&r.s.gates).unwrap()))
+    );
+    r.round().await;
+    assert!(read(&coord).await.unwrap().revision > first.revision);
+    assert!(!recovery_pending(&r.lander, r.fx.repo).await.unwrap());
+}
+
+#[tokio::test]
 async fn service_lands_with_existing_verdicts_and_starts_no_build() {
     let r = Rig::new().await;
     r.fx.fake
@@ -376,17 +409,42 @@ async fn seat_claiming_controller_can_trigger_only_an_independently_landable_hea
             .await
             .is_err()
     );
-    r.ask().await;
-    r.round().await;
-    r.round().await;
-    assert!(
-        r.records().await[0]["reason"]
-            .as_str()
+    let before = r.fx.repos.mirror_main();
+    let main =
+        r.b.state_get(crate::state::KEY_MAIN)
+            .await
             .unwrap()
-            .contains("receipt")
-    );
+            .map(|e| e.revision);
+    r.ask().await;
+    let (stream, seq) = r.b.notes_tail().await.unwrap();
+    r.round().await;
+    r.round().await;
+    let key = format!("{}{stream}.{seq}", hgl_ai_proto::LANDER_ASK_PREFIX);
+    let entry = r.lander.state_get(&key).await.unwrap().unwrap();
+    let record: Value = serde_json::from_str(&entry.value).unwrap();
+    assert_eq!(record["stream"], stream);
+    assert_eq!(record["seq"], seq);
+    assert_eq!(record["repo"], r.fx.repo);
+    assert_eq!(record["pr"], 7);
+    assert_eq!(record["head"], r.head);
+    assert_eq!(record["state"], "refused");
+    assert!(record["reason"].as_str().unwrap().contains("receipt"));
+    assert_eq!(record["refused_since"], record["first_check"]);
     assert_eq!(r.notices().await.len(), 1);
     assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert_eq!(r.fx.repos.mirror_main(), before);
+    assert_eq!(r.fx.repos.staged(7), None);
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert_eq!(r.fx.repos.landings(), 0);
+    assert_eq!(
+        r.b.state_get(crate::state::KEY_MAIN)
+            .await
+            .unwrap()
+            .map(|e| e.revision),
+        main
+    );
+    assert!(logged_for(&r.b, r.fx.repo, 7).await.is_empty());
+    assert!(!recovery_pending(&r.lander, r.fx.repo).await.unwrap());
     r.receipt(&r.head).await;
     r.round().await;
     r.assert_once().await;
@@ -606,6 +664,11 @@ async fn service_and_gh_land_contend_for_the_same_lease_on_one_tip() {
         _ = &mut first => panic!("service did not reach the merge acknowledgement"),
         result = held => result.unwrap(),
     }
+    let mut off = hgl_ai_config::Config::new("fixture");
+    off.github.repos = vec![r.fx.repo.into()];
+    off.github.gate.clear();
+    let released = || hgl_ai_install::doctor::lander::released(&off, r.fx.repo, &r.lander);
+    assert_eq!(released().await.level, hgl_ai_install::doctor::Level::Fail);
     r.round().await;
     let attempt = Box::pin(crate::land::land(
         &crate::exec::GhCli::no_github(),
@@ -625,6 +688,8 @@ async fn service_and_gh_land_contend_for_the_same_lease_on_one_tip() {
     first.await;
     r.round().await;
     r.assert_once().await;
+    assert_eq!(released().await.level, hgl_ai_install::doctor::Level::Ok);
+    assert!(!recovery_pending(&r.lander, r.fx.repo).await.unwrap());
 }
 
 #[tokio::test]
@@ -937,6 +1002,14 @@ async fn service_finishes_the_journal_after_landed_notes_close_the_ask() {
     r.round().await;
     assert_eq!(r.records().await[0]["state"], "partial");
     assert!(
+        r.lander
+            .lock_get(&hgl_ai_proto::land_lock_key(r.fx.repo))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(recovery_pending(&r.lander, r.fx.repo).await.unwrap());
+    assert!(
         crate::land::queue::history(&r.b, &r.s)
             .await
             .unwrap()
@@ -945,6 +1018,7 @@ async fn service_finishes_the_journal_after_landed_notes_close_the_ask() {
     r.b.state_del("test.fault.notes-done").await.unwrap();
     r.round().await;
     r.assert_once().await;
+    assert!(!recovery_pending(&r.lander, r.fx.repo).await.unwrap());
 }
 
 #[tokio::test]
@@ -1452,10 +1526,12 @@ async fn a_saved_refusal_is_delivered_even_after_withdrawal() {
     assert_eq!(r.records().await[0]["owed"], true);
     assert!(r.notices().await.is_empty());
     r.withdraw().await;
+    assert!(recovery_pending(&r.lander, r.fx.repo).await.unwrap());
     r.round().await;
     r.round().await;
     assert_eq!(r.records().await[0]["owed"], false);
     assert_eq!(r.notices().await.len(), 1);
+    assert!(!recovery_pending(&r.lander, r.fx.repo).await.unwrap());
 }
 
 #[tokio::test]
@@ -1612,6 +1688,7 @@ async fn bad_and_pre_reload_records_cannot_suppress_a_live_ask() {
         .await
         .unwrap();
     r.b.state_put(&format!("{prefix}1.1"), "{").await.unwrap();
+    assert!(recovery_pending(&r.lander, r.fx.repo).await.is_err());
     r.round().await;
     assert_eq!(r.heartbeat().await["errors"], json!(["lander records"]));
     assert_eq!(r.fx.repos.landings(), 1);

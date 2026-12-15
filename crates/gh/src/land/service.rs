@@ -158,6 +158,22 @@ pub fn serves(s: &Settings, repo: &str) -> bool {
     s.repos.iter().any(|r| r == repo) && s.gates.get(repo).is_some_and(|g| g.lander_serves)
 }
 
+/// Read-only handoff to a runner that cannot resume this journal. The
+/// caller has stopped all runners. A lease can be free between retries,
+/// even after the ask has been withdrawn or a landed note has closed it.
+pub async fn recovery_pending(bus: &Bus, repo: &str) -> Result<bool> {
+    if !bus.landing_prs(repo).await?.is_empty() {
+        return Ok(true);
+    }
+    for (key, _, value) in bus.landing_records().await? {
+        let record = Record::decode(&key, &value)?;
+        if record.repo == repo && record.outstanding() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 type Errors = BTreeSet<&'static str>;
 type Work = Vec<(Record, Option<LandAsk>)>;
 type Batches = BTreeMap<String, Work>;
@@ -300,14 +316,10 @@ impl<'a> Service<'a> {
         }
         let mut saved = BTreeMap::new();
         for (key, rev, value) in records {
-            let Ok(r) = serde_json::from_slice::<Record>(&value) else {
+            let Ok(r) = Record::decode(&key, &value) else {
                 errors.insert("lander records");
                 continue;
             };
-            if key != r.key() || r.pr == 0 || hgl_ai_proto::check_head(&r.head).is_err() {
-                errors.insert("lander records");
-                continue;
-            }
             if (r.stream != view.stream || r.seq < view.first) && !r.outstanding() {
                 // Delete only the inactive revision in this snapshot.
                 if self.bus.retire_landing_record(&key, rev).await.is_err() {
