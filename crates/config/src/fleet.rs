@@ -455,7 +455,8 @@ pub fn render_head(cfg: &crate::Config) -> String {
     }
     head.pop();
     head.push_str(
-        ".\n- Family rules: a merge needs a clean receipt from a family other than the author's (ROLE-11)",
+        ".\n- ROLE-11 requires clean Sol at the current head for GPT-only work, then clean Astra \
+         unless simple or small. Other work needs an independent family",
     );
     let names = |pick: &dyn Fn(&crate::RepoGate) -> bool| {
         capped(

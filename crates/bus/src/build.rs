@@ -614,13 +614,14 @@ impl Bus {
             }
             if let Some(m) = earliest {
                 let subject = m.subject.to_string();
-                match self.intake.parse(
+                match self.intake.parse_with_provenance(
+                    false,
                     &subject,
                     &m.payload,
                     Some(&m.headers),
                     m.time.unix_timestamp(),
                 ) {
-                    Ok(note) => {
+                    Ok((note, signed_sender)) => {
                         let id = m
                             .headers
                             .get(async_nats::header::NATS_MESSAGE_ID)
@@ -631,6 +632,7 @@ impl Bus {
                                 subject,
                                 msg_id: id.clone(),
                                 note,
+                                signed_sender,
                             },
                             id,
                         )));
@@ -679,9 +681,10 @@ impl Bus {
             match stream.get_last_raw_message_by_subject(&subject).await {
                 Ok(m) if m.sequence > after => {
                     let stored_subject = m.subject.to_string();
-                    let note = self
+                    let (note, signed_sender) = self
                         .intake
-                        .parse(
+                        .parse_with_provenance(
+                            false,
                             &stored_subject,
                             &m.payload,
                             Some(&m.headers),
@@ -698,6 +701,7 @@ impl Bus {
                             subject: stored_subject,
                             msg_id: id.clone(),
                             note,
+                            signed_sender,
                         },
                         id,
                     )));

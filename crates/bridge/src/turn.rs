@@ -180,4 +180,6 @@ pub enum Outcome {
 pub struct TurnOut {
     pub outcome: Outcome,
     pub binding_idx: usize,
+    /// Exact cumulative review registration captured before the agent ran.
+    pub audit_tree: Option<hgl_ai_bus::power::DisplacedTree>,
 }

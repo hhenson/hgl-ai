@@ -1,5 +1,5 @@
 //! Evidence shared by the incremental gate and the read-only Land report.
-//! Keep fetching, rendering and actions in the callers.
+//! The three review callers share the same task and diff classification.
 use std::collections::BTreeMap;
 
 use hgl_ai_proto::{Family, Verdict};
@@ -120,15 +120,252 @@ impl<'a> CheckRules<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Model {
+    Sol,
+    Astra,
+}
+
+impl Model {
+    pub fn serves(self, hosts: &[hgl_ai_proto::HostRecord], seat: &hgl_ai_proto::Seat) -> bool {
+        let mut records = hosts
+            .iter()
+            .flat_map(|h| &h.seats)
+            .filter(|r| &r.seat == seat)
+            .peekable();
+        records.peek().is_some()
+            && records.all(|r| {
+                r.role == hgl_ai_proto::Role::Reviewer
+                    && Self::parse(r.family, &r.model) == Some(self)
+            })
+    }
+
+    pub fn parse(family: Family, model: &str) -> Option<Self> {
+        if family != Family::Gpt {
+            return None;
+        }
+        let (version, name) = model.strip_prefix("gpt-")?.split_once('-')?;
+        let (major, minor) = version.split_once('.')?;
+        if [major, minor]
+            .iter()
+            .any(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        match name {
+            "sol" => Some(Self::Sol),
+            "astra" => Some(Self::Astra),
+            _ => None,
+        }
+    }
+}
+
+/// Choose a re-review path for moved train cars, including older cars
+/// without a bound ledger. The landing decision still requires the ledger.
+pub(crate) async fn review_authors(
+    bus: &hgl_ai_bus::Bus,
+    repo: &str,
+    pr: u64,
+    branch: &str,
+) -> crate::Result<Vec<Family>> {
+    Ok(
+        match crate::authors::authors_or_branch_tasks(bus, repo, pr, branch).await {
+            Ok(bound) => bound.families,
+            Err(crate::Error::Invalid(e)) if e == crate::authors::TASK_UNKNOWN => {
+                let trees = bus.trees_strict().await?;
+                let issue = crate::state::pr_task(&trees, repo, branch, pr);
+                crate::state::author_families(&trees, repo, issue)
+            }
+            Err(e) => return Err(e),
+        },
+    )
+}
+
+pub(crate) fn gpt(authors: &[Family]) -> bool {
+    !authors.is_empty() && authors.iter().all(|f| *f == Family::Gpt)
+}
+
+pub(crate) fn exclusions(authors: &[Family]) -> std::collections::BTreeSet<Family> {
+    if gpt(authors) {
+        Default::default()
+    } else {
+        authors.iter().copied().collect()
+    }
+}
+
+/// A missing or ambiguous task class cannot establish the exception.
+fn simple_label(labels: &[String]) -> bool {
+    let mut classes = labels
+        .iter()
+        .filter_map(|label| {
+            let (key, value) = label.split_once(':')?;
+            key.eq_ignore_ascii_case("complexity").then_some(value)
+        })
+        .peekable();
+    classes.peek().is_some() && classes.all(|value| value.eq_ignore_ascii_case("simple"))
+}
+
+/// These failures apply beyond one pull request. Never treat one as missing evidence.
+pub(crate) fn stop_round(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::RateLimited(_)
+            | crate::Error::Held { .. }
+            | crate::Error::LeaseLost(_)
+            | crate::Error::Auth(_)
+    )
+}
+
+pub(crate) fn bound_task(issue: &crate::forge::IssueRef, task: &crate::forge::TierIssue) -> bool {
+    !task.is_pull_request
+        && issue.number == task.number
+        && task.full_repo.eq_ignore_ascii_case(&issue.full_repo)
+}
+
+/// Use the bound task, never a class asserted in Ready prose. Only a complete
+/// comparison of this head can establish the size exception.
+pub(crate) async fn simple(
+    forge: &impl crate::forge::Forge,
+    s: &crate::Settings,
+    repo: &str,
+    pr: u64,
+    tasks: &std::collections::BTreeSet<u64>,
+    main: Option<&str>,
+    head: &str,
+) -> crate::Result<bool> {
+    if tasks.len() == 1 {
+        let issue = crate::forge::IssueRef::new(s.full(repo), *tasks.first().unwrap());
+        match forge.tier_issue(&issue).await {
+            Ok(Some(task)) if bound_task(&issue, &task) && simple_label(&task.labels) => {
+                return Ok(true);
+            }
+            Err(e) if stop_round(&e) => return Err(e),
+            _ => {}
+        }
+    }
+    let limit = s.small_lines(repo);
+    if limit == 0 {
+        return Ok(false);
+    }
+    let base;
+    let main = match main {
+        Some(m) => m,
+        None => {
+            base = forge.main_head(repo).await?;
+            &base
+        }
+    };
+    let files = match forge.pull_diff_stats(repo, pr, main, head).await {
+        Ok(files) if !files.is_empty() => files,
+        Err(e) if stop_round(&e) => return Err(e),
+        _ => return Ok(false),
+    };
+    let (added, deleted) = files.iter().fold((0u64, 0u64), |(a, d), f| {
+        (a.saturating_add(f.additions), d.saturating_add(f.deletions))
+    });
+    Ok(hgl_ai_config::is_small(added, deleted, limit))
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Rule {
+    #[default]
+    Independent,
+    Sol,
+    Final,
+}
+
+impl Rule {
+    pub fn for_authors(authors: &[Family], simple: bool) -> Self {
+        if !gpt(authors) {
+            Self::Independent
+        } else if simple {
+            Self::Sol
+        } else {
+            Self::Final
+        }
+    }
+}
+
+/// The selected ROLE-11 evidence, pinned to both inputs to the merge.
+/// A later dispatch replaces the earlier decision, even if Sol no longer suffices.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SolApproval {
+    pub main: String,
+    pub head: String,
+    pub reviewer: String,
+    pub model: String,
+}
+
+impl SolApproval {
+    pub fn key(repo: &str, pr: u64) -> String {
+        format!("review.approved.{repo}.{pr}")
+    }
+
+    /// Publish the decision only at dispatch, under the same fence as the intent.
+    pub async fn dispatch(
+        bus: &hgl_ai_bus::Bus,
+        lock: &crate::lock::LandLock,
+        repo: &str,
+        pr: u64,
+        approval: &Option<Self>,
+    ) -> crate::Result<()> {
+        let key = Self::key(repo, pr);
+        if approval.is_some() || bus.state_get(&key).await?.is_some() {
+            let value = serde_json::to_string(approval).expect("approval encodes");
+            lock.write_under_fence(bus, &key, &value).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn record(
+        bus: &hgl_ai_bus::Bus,
+        repo: &str,
+        pr: u64,
+        revision: u64,
+        approval: Option<Self>,
+    ) -> crate::Result<()> {
+        if approval.is_some() || revision != 0 {
+            bus.state_update(
+                &Self::key(repo, pr),
+                &serde_json::to_string(&approval).expect("approval encodes"),
+                revision,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
 /// Keep the receipt for item 2 even when item 4 blocks it. The index
 /// identifies the original record, independent of delivery order.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct Review {
+    rule: Rule,
+    sol: bool,
+    astra: bool,
     clean: Option<(u64, usize)>,
     finding: Option<u64>,
 }
 
 impl Review {
+    pub fn has_sol(self) -> bool {
+        self.sol
+    }
+
+    pub fn missing(self) -> Option<&'static str> {
+        match self.rule {
+            Rule::Independent => None,
+            Rule::Final if self.sol => Some("need a clean Astra final after Sol at this head"),
+            Rule::Sol | Rule::Final => Some("need a clean Sol review at this head"),
+        }
+    }
+
+    pub fn sol_only(self) -> Option<usize> {
+        self.clean().filter(|_| {
+            self.rule == Rule::Sol && !self.astra && self.verdict() == Some(Verdict::Clean)
+        })
+    }
+
     pub fn clean(self) -> Option<usize> {
         self.clean.map(|(_, index)| index)
     }
@@ -146,44 +383,110 @@ impl Review {
     }
 }
 
+// A seat can change models. Keep candidates until the finding cutoff
+// and the other stage's reviewer are both known, independent of read order.
 #[derive(Default)]
-pub(crate) struct Reviews<'a>(BTreeMap<&'a str, Review>);
+struct Rounds<'a> {
+    review: Review,
+    sol_finding: Option<u64>,
+    sol: Vec<(u64, usize, &'a str)>,
+    astra: Vec<(u64, usize, &'a str)>,
+}
+
+#[derive(Default)]
+pub(crate) struct Reviews<'a> {
+    rule: Rule,
+    by_head: BTreeMap<&'a str, Rounds<'a>>,
+}
 
 impl<'a> Reviews<'a> {
+    pub fn new(rule: Rule) -> Self {
+        Self {
+            rule,
+            ..Self::default()
+        }
+    }
+
     pub fn record(
         &mut self,
         head: &'a str,
         seq: u64,
         index: usize,
         verdict: Verdict,
-        independent: bool,
+        eligible: bool,
+        (model, reviewer): (Option<Model>, &'a str),
     ) {
-        match verdict {
-            Verdict::Findings => {
-                let r = self.0.entry(head).or_default();
-                r.finding = Some(seq.max(r.finding.unwrap_or_default()));
+        let r = self.by_head.entry(head).or_default();
+        let at = Some((seq, index));
+        if verdict == Verdict::Findings {
+            r.review.finding = r.review.finding.max(Some(seq));
+            if model == Some(Model::Sol) {
+                r.sol_finding = r.sol_finding.max(Some(seq));
             }
-            Verdict::Clean if independent => {
-                let r = self.0.entry(head).or_default();
-                r.clean = Some((seq, index).max(r.clean.unwrap_or_default()));
+        } else if eligible {
+            match (self.rule, model) {
+                (Rule::Independent, _) => r.review.clean = r.review.clean.max(at),
+                (_, Some(Model::Sol)) => r.sol.push((seq, index, reviewer)),
+                (_, Some(Model::Astra)) => r.astra.push((seq, index, reviewer)),
+                (_, None) => {}
             }
-            Verdict::Clean => {}
         }
     }
 
+    /// A pending request and a completed final cover the same Sol round.
+    pub fn follows_sol(&self, head: &str, seq: u64, reviewer: &str) -> bool {
+        self.by_head.get(head).is_some_and(|rounds| {
+            rounds.sol.iter().any(|&(prior, _, seat)| {
+                prior < seq && seat != reviewer && rounds.sol_finding.is_none_or(|f| f < prior)
+            })
+        })
+    }
+
     pub fn at(&self, head: &str) -> Review {
-        self.0.get(head).copied().unwrap_or_default()
+        let Some(rounds) = self.by_head.get(head) else {
+            return Review {
+                rule: self.rule,
+                ..Default::default()
+            };
+        };
+        let sol = rounds
+            .sol
+            .iter()
+            .filter(|(seq, ..)| rounds.sol_finding.is_none_or(|f| f < *seq));
+        let mut r = rounds.review;
+        r.rule = self.rule;
+        r.sol = sol.clone().next().is_some();
+        r.astra = !rounds.astra.is_empty();
+        r.clean = match self.rule {
+            Rule::Independent => r.clean,
+            Rule::Sol => sol.map(|&(seq, i, _)| (seq, i)).max(),
+            Rule::Final => rounds
+                .astra
+                .iter()
+                .filter(|(seq, _, seat)| self.follows_sol(head, *seq, seat))
+                .map(|&(seq, i, _)| (seq, i))
+                .max(),
+        };
+        r
     }
 
     pub fn can_carry(&self, head: &str) -> bool {
-        self.at(head).verdict().is_none()
-            && self.0.values().any(|r| r.verdict() == Some(Verdict::Clean))
+        self.rule == Rule::Independent
+            && self.at(head).verdict().is_none()
+            && self
+                .by_head
+                .values()
+                .any(|r| r.review.verdict() == Some(Verdict::Clean))
     }
 
     pub fn verdicts(&self) -> BTreeMap<&'a str, Verdict> {
-        self.0
-            .iter()
-            .filter_map(|(&head, r)| Some((head, r.verdict()?)))
+        self.by_head
+            .keys()
+            .filter_map(|&head| {
+                let verdict = self.at(head).verdict()?;
+                (self.rule == Rule::Independent || verdict == Verdict::Findings)
+                    .then_some((head, verdict))
+            })
             .collect()
     }
 }
