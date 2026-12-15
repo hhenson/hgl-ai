@@ -30,6 +30,7 @@ use crate::{Error, Result, Settings, intake, state, store};
 mod alerts;
 mod conflicts;
 pub(crate) mod fleet_health;
+mod gate_speed;
 mod harvest;
 mod idle;
 pub(crate) mod nightly;

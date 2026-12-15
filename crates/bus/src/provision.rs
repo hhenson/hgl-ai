@@ -95,6 +95,7 @@ impl Bus {
                 hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK
                     | hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH
                     | hgl_ai_proto::timer::SCHEDULE_NIGHTLY
+                    | hgl_ai_proto::timer::SCHEDULE_GATE_SPEED
             );
             let forge_doctor = responder == hgl_ai_proto::timer::SCHEDULE_FORGE_DOCTOR;
             let filter =
@@ -110,7 +111,9 @@ impl Bus {
                     description: Some(format!("events for the {responder} responder")),
                     deliver_policy: DeliverPolicy::All,
                     ack_policy: AckPolicy::Explicit,
-                    ack_wait: if serial_ticks {
+                    ack_wait: if responder == hgl_ai_proto::timer::SCHEDULE_GATE_SPEED {
+                        Duration::from_secs(300)
+                    } else if serial_ticks {
                         Duration::from_secs(30)
                     } else {
                         INBOX_ACK_WAIT

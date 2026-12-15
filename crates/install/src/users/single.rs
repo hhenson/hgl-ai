@@ -402,6 +402,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             "watcher",
             hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
             hgl_ai_proto::timer::SCHEDULE_NIGHTLY,
+            hgl_ai_proto::timer::SCHEDULE_GATE_SPEED,
         ])),
         Role::Lander => allow.extend(events_feeds(&[
             "pin-updater",

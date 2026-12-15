@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use hgl_ai_build_client::fleet_health::{self, Finding};
 use hgl_ai_bus::{Bus, TickClock, TickMessage, TickSource, TickSubscriber, UtcClock};
 use hgl_ai_config::Fleet;
-use hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH;
+use hgl_ai_proto::timer::{SCHEDULE_FLEET_HEALTH, SCHEDULE_GATE_SPEED, SCHEDULE_NIGHTLY};
 use hgl_ai_proto::{Kind, Note, utc_stamp};
 use serde::{Deserialize, Serialize};
 
@@ -255,22 +255,25 @@ pub async fn watch(b: &Bus, s: &Settings, fleet: &Fleet, turn_timeout: Duration)
         fleet,
         turn_timeout,
     };
-    // Independent durables and reconnects: the health check must keep
-    // working when nightly dispatch cannot start.
-    let serve_ticks = async |nightly: bool| {
+    // Independent durables and reconnects keep one unavailable responder from blocking another.
+    let serve_ticks = async |schedule| {
         loop {
-            let result = if nightly {
-                super::nightly::watch_ticks(b, s).await
-            } else {
-                watch_ticks(b, &hub).await
+            let result = match schedule {
+                SCHEDULE_NIGHTLY => super::nightly::watch_ticks(b, s).await,
+                SCHEDULE_GATE_SPEED => super::gate_speed::serve(b, s).await,
+                _ => watch_ticks(b, &hub).await,
             };
             if let Err(e) = result {
-                tracing::warn!("reading coordinator ticks (nightly={nightly}): {e}");
+                tracing::warn!(schedule, "reading coordinator ticks: {e}");
                 tokio::time::sleep(RETRY).await;
             }
         }
     };
-    tokio::join!(serve_ticks(false), serve_ticks(true));
+    tokio::join!(
+        serve_ticks(SCHEDULE_FLEET_HEALTH),
+        serve_ticks(SCHEDULE_NIGHTLY),
+        serve_ticks(SCHEDULE_GATE_SPEED),
+    );
 }
 
 async fn watch_ticks(b: &Bus, hub: &BusHub<'_>) -> Result<()> {

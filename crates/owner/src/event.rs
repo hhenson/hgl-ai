@@ -87,6 +87,14 @@ pub struct OperatorAlert {
     pub operator_silent: LandAskId,
 }
 
+/// The first hourly report whose compiler medians meet the freeze-lift test.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct GateSpeedAlert {
+    #[serde(flatten)]
+    pub status: Status,
+    pub gate_speed_lift: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LandAskId {
     pub stream: String,

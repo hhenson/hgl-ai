@@ -80,6 +80,11 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Compare gate wall times with the preceding window and the 15-minute target.
+    Speed {
+        #[arg(long, default_value = "1h", value_name = "DUR", value_parser = duration)]
+        since: Duration,
+    },
     /// Run the interim timer's build triage scan once.
     Watch {
         /// On first use, resume after the old timer's last build ID.
@@ -404,6 +409,20 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             hgl_ai_gh::buildwatch::run(&gh, &settings, &bus, after.as_deref())
                 .await
                 .map_err(super::gh::lift)?;
+            Ok(EXIT_OK)
+        }
+        Cmd::Speed { since } => {
+            let windows = hgl_ai_gh::build_speed::Windows::new(chrono::Utc::now(), since)
+                .map_err(super::gh::lift)?;
+            let (_, bus) = connect(ctx).await?;
+            let report = hgl_ai_gh::build_speed::read(&bus, windows)
+                .await
+                .map_err(super::gh::lift)?;
+            if ctx.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print!("{}", report.markdown());
+            }
             Ok(EXIT_OK)
         }
         Cmd::Log {

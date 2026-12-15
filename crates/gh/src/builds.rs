@@ -382,7 +382,7 @@ async fn confirm_dispatch(bus: &Bus, lock: Option<&LandLock>) -> Result<()> {
     lock.confirm("train build request").await
 }
 
-fn store_err(e: hgl_ai_build_client::store::StoreError) -> Error {
+pub(crate) fn store_err(e: hgl_ai_build_client::store::StoreError) -> Error {
     match e {
         hgl_ai_build_client::store::StoreError::Bus(b) => Error::Bus(b),
         other => Error::Invalid(other.to_string()),

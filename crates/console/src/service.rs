@@ -69,7 +69,7 @@ pub fn on_new_question(app: &App, t: &Thread) -> Option<Notification> {
     }
 }
 
-/// Send the coordinator's marked disk and operator alerts to the owner at once.
+/// Send the coordinator's marked status alerts to the owner at once.
 pub fn on_status(app: &App, payload: &[u8]) -> Option<Notification> {
     let s: owner::Status = serde_json::from_slice(payload).ok()?;
     if s.v != owner::EVENT_VERSION || s.sender.as_str() != app.cfg.github.coord_seat {
@@ -80,7 +80,10 @@ pub fn on_status(app: &App, payload: &[u8]) -> Option<Notification> {
         Some(owner::DiskAlert::Low) => NPriority::High,
         Some(owner::DiskAlert::Clear) => return None,
         None => {
-            serde_json::from_slice::<owner::event::OperatorAlert>(payload).ok()?;
+            if serde_json::from_slice::<owner::event::OperatorAlert>(payload).is_err() {
+                let alert = serde_json::from_slice::<owner::event::GateSpeedAlert>(payload).ok()?;
+                hgl_ai_proto::parse_stamp(&alert.gate_speed_lift)?;
+            }
             NPriority::Urgent
         }
     };
@@ -1572,6 +1575,24 @@ pub(crate) mod tests {
         let n = notice(&report).unwrap();
         assert_eq!(n.title, body);
         assert!(matches!(n.priority, NPriority::Urgent));
+        report["sender"] = serde_json::json!(a.controller);
+        assert!(notice(&report).is_none());
+    }
+
+    #[test]
+    fn the_freeze_lift_status_pages_the_owner() {
+        let d = tempfile::tempdir().unwrap();
+        let a = app(d.path());
+        let mut report = serde_json::json!({
+            "v": 1, "sender": a.cfg.github.coord_seat, "at": "20261215T080000Z",
+            "body": "Compiler freeze-lift test passed on Linux and macOS.",
+            "gate_speed_lift": "20261215T080000Z"
+        });
+        let notice = |r: &serde_json::Value| on_status(&a, &serde_json::to_vec(r).unwrap());
+        assert!(matches!(
+            notice(&report).unwrap().priority,
+            NPriority::Urgent
+        ));
         report["sender"] = serde_json::json!(a.controller);
         assert!(notice(&report).is_none());
     }
