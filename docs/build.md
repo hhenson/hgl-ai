@@ -460,6 +460,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   tree-less turn, hands it to the landing helper (`landing_via_sudo`). In a controller
   turn the authenticated bridge supplies the seat, checks the host install profile
   and invokes the helper outside the turn's sandbox. Upgrade the bridge with the CLI.
+  If staging reports an indeterminate outcome, check the review revisions for the
+  importing seat, target repository, source repository, PR and full head before
+  retrying. A lost reply can follow a successful write.
   Activation stays with `build recipe activate` after the merge. The command
   returns a revision in `review-recipe.<repo>`, whose first line records the importing
   seat (`# imported-by: SEAT`). A revision read from a commit records its full head on

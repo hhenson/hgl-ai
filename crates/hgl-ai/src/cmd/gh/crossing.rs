@@ -182,25 +182,34 @@ pub(crate) fn review_recipe_helper(
 /// The controller's bridge runs outside the turn's user namespace. Only the
 /// host's checked profile can select the account for this fixed helper.
 pub(crate) async fn stage_review(seat: Seat, request: PrRecipe) -> Result<u64, String> {
+    use hgl_ai_bridge::note_send::{indeterminate_review, refusal};
+
     check_target(&request.repo, request.pr, &request.head).map_err(|e| e.to_string())?;
     if let Some(source) = &request.source_repo {
         check_repo(source).map_err(|e| e.to_string())?;
     }
     let profile = hgl_ai_config::install::InstallProfile::load().map_err(|e| e.to_string())?;
-    let output = review_recipe_helper(&profile.lander_user, &request, &seat)
+    let helper = review_recipe_helper(&profile.lander_user, &request, &seat)
         .env_clear()
-        .output()
-        .await
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("running the review recipe helper: {e}"))?;
+    // Once started, the helper can lose the hub acknowledgement or exit
+    // after publishing but before writing a complete receipt.
+    let output = helper
+        .wait_with_output()
+        .await
+        .map_err(indeterminate_review)?;
     if !output.status.success() {
-        return Err(format!(
+        return Err(indeterminate_review(format!(
             "review recipe helper {}: {}",
             output.status,
-            hgl_ai_bridge::note_send::refusal(String::from_utf8_lossy(&output.stderr))
-        ));
+            refusal(String::from_utf8_lossy(&output.stderr))
+        )));
     }
     review_revision(&request, &output.stdout)
-        .ok_or_else(|| "unexpected review recipe helper response".into())
+        .ok_or_else(|| indeterminate_review("unexpected review recipe helper response"))
 }
 
 // The installed helper prints the same receipt as a direct PR import.

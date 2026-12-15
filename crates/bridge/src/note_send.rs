@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio::time::{Instant, timeout_at};
 
 /// The address of the turn's send endpoint (`<loopback IPv4>:<port>`).
 pub const ENDPOINT_ENV: &str = "HGL_AI_NOTE_ENDPOINT";
@@ -40,6 +41,10 @@ const MAX_REQUEST: usize = MAX_NOTE_BYTES * 7 + 64 * 1024;
 const MAX_REPLY: usize = MAX_NOTE_BYTES * 7 + 128 * 1024;
 /// One local exchange, including the bridge's Ready checks.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Two PR checks and a file read. An earlier commit adds two ancestry
+/// checks and a main lookup per PR check. Allow nine 30s Forge reads plus
+/// helper startup, hub connection, publication and acknowledgement.
+const PR_REVIEW_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// Connection handlers kept in flight at once; a turn needs one, two at most.
 const MAX_IN_FLIGHT: usize = 8;
 
@@ -241,19 +246,17 @@ impl Endpoint {
     ) {
         // Keep the exchange deadline and the turn's drain grace for all
         // cancellable work, including a peer that never completes a request.
-        let deadline = async {
-            let _ = tokio::time::timeout(EXCHANGE_TIMEOUT, async {
-                let _ = stop.changed().await;
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            })
-            .await;
+        let mut deadline = Instant::now() + EXCHANGE_TIMEOUT;
+        let drain = async {
+            let _ = stop.changed().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
         };
-        tokio::pin!(deadline);
+        tokio::pin!(drain);
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read.take(MAX_REQUEST as u64 + 1));
         let mut line = Vec::new();
         let read = tokio::select! {
-            () = &mut deadline => return,
+            _ = timeout_at(deadline, &mut drain) => return,
             result = reader.read_until(b'\n', &mut line) => match result {
                 Ok(n) => n,
                 Err(_) => return,
@@ -270,17 +273,21 @@ impl Endpoint {
                         encode_reply(handler.send(*draft).await)
                     }
                     Command::Note { draft } => tokio::select! {
-                        () = &mut deadline => return,
+                        _ = timeout_at(deadline, &mut drain) => return,
                         result = handler.send(*draft) => encode_reply(result),
                     },
                     Command::Recipe { review_recipe } => tokio::select! {
-                        () = &mut deadline => return,
+                        _ = timeout_at(deadline, &mut drain) => return,
                         result = handler.import_review(review_recipe) => encode_reply(result),
                     },
-                    Command::PrReview { pr_review } => tokio::select! {
-                        () = &mut deadline => return,
-                        result = handler.import_pr_review(pr_review) => encode_reply(result),
-                    },
+                    Command::PrReview { pr_review } => {
+                        // Only a complete authenticated request gets the longer budget.
+                        deadline = Instant::now() + PR_REVIEW_TIMEOUT;
+                        tokio::select! {
+                            _ = timeout_at(deadline, &mut drain) => return,
+                            result = handler.import_pr_review(pr_review) => encode_reply(result),
+                        }
+                    }
                 },
                 Ok(_) => encode_reply::<()>(Err("the send endpoint refused the turn token".into())),
                 Err(e) => encode_reply::<()>(Err(format!("not a turn request: {e}"))),
@@ -289,7 +296,7 @@ impl Endpoint {
         if let Ok(mut encoded) = reply {
             encoded.push(b'\n');
             tokio::select! {
-                () = &mut deadline => {},
+                _ = timeout_at(deadline, &mut drain) => {},
                 _ = write.write_all(&encoded) => {},
             }
         }
@@ -357,7 +364,18 @@ pub async fn submit_pr_review(
     token: &str,
     pr_review: PrRecipe,
 ) -> Result<u64, String> {
-    exchange(endpoint, token, Command::PrReview { pr_review }).await
+    match exchange(endpoint, token, Command::PrReview { pr_review }).await {
+        Ok(0) => Err(indeterminate_review("invalid revision")),
+        result => result,
+    }
+}
+
+/// A lost acknowledgement is not proof the helper failed to publish.
+pub fn indeterminate_review(reason: impl std::fmt::Display) -> String {
+    format!(
+        "Review staging outcome indeterminate. A revision may already exist. \
+         Check the importing seat, target, source PR and full head before retrying. {reason}"
+    )
 }
 
 async fn exchange<T: serde::de::DeserializeOwned>(
@@ -371,6 +389,14 @@ async fn exchange<T: serde::de::DeserializeOwned>(
     if !addr.ip().is_loopback() {
         return Err(format!("note send endpoint {endpoint} is not loopback"));
     }
+    let staging = matches!(command, Command::PrReview { .. });
+    // Allow the bridge its full operation budget in addition to transport.
+    let budget = if staging {
+        EXCHANGE_TIMEOUT + PR_REVIEW_TIMEOUT
+    } else {
+        EXCHANGE_TIMEOUT
+    };
+    let mut unconfirmed_review = false;
     let exchange = async {
         let mut stream = TcpStream::connect(addr).await.map_err(|e| {
             format!("cannot reach the bridge's note send endpoint at {endpoint}: {e}")
@@ -381,6 +407,7 @@ async fn exchange<T: serde::de::DeserializeOwned>(
         };
         let mut encoded = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
         encoded.push(b'\n');
+        unconfirmed_review = staging;
         stream
             .write_all(&encoded)
             .await
@@ -402,13 +429,23 @@ async fn exchange<T: serde::de::DeserializeOwned>(
             serde_json::from_slice(&line).map_err(|e| format!("not a note send answer: {e}"))?;
         match (reply.ok, reply.error) {
             (Some(sent), None) => Ok(sent),
-            (None, Some(message)) => Err(message),
+            (None, Some(message)) => {
+                // A complete refusal (including a helper's own ambiguity
+                // diagnostic) can be relayed verbatim.
+                unconfirmed_review = false;
+                Err(message)
+            }
             _ => Err("malformed note send answer".to_string()),
         }
     };
-    tokio::time::timeout(EXCHANGE_TIMEOUT, exchange)
+    let result = tokio::time::timeout(budget, exchange)
         .await
-        .map_err(|_| "the bridge's note send endpoint did not answer in time".to_string())?
+        .unwrap_or_else(|_| Err("the bridge's note send endpoint did not answer in time".into()));
+    if unconfirmed_review {
+        result.map_err(indeterminate_review)
+    } else {
+        result
+    }
 }
 
 /// Compare the per-turn token without an early exit on a mismatch.
@@ -445,12 +482,100 @@ fn token_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Staging {
+        started: Notify,
+        publish: Notify,
+        committed: Notify,
+        acknowledge: Notify,
+    }
+
+    impl Handler for Staging {
+        fn send(&self, _: Draft) -> futures::future::BoxFuture<'_, Result<Sent, String>> {
+            unreachable!()
+        }
+
+        fn import_pr_review(
+            &self,
+            request: PrRecipe,
+        ) -> futures::future::BoxFuture<'_, Result<u64, String>> {
+            Box::pin(async move {
+                assert_eq!(request, review_request());
+                self.started.notify_one();
+                self.publish.notified().await;
+                self.committed.notify_one();
+                self.acknowledge.notified().await;
+                Ok(42)
+            })
+        }
+    }
+
+    fn review_request() -> PrRecipe {
+        PrRecipe {
+            repo: "target".into(),
+            source_repo: Some("source".into()),
+            pr: 7,
+            head: "a".repeat(40),
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_pr_staging_has_time_for_both_ancestry_checks_and_the_reply() {
+        let endpoint = Endpoint::bind().await.unwrap();
+        let handler = Staging::default();
+        let (stop, rx) = watch::channel(false);
+        let client = async {
+            let address = endpoint.address();
+            let request = submit_pr_review(&address, endpoint.token(), review_request());
+            tokio::pin!(request);
+            tokio::select! {
+                _ = handler.started.notified() => {}
+                result = &mut request => panic!("premature response: {result:?}"),
+            }
+            // Advance only after the loopback connection and authentication.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(9 * 29)).await;
+            handler.publish.notify_one();
+            tokio::select! {
+                _ = handler.committed.notified() => {}
+                result = &mut request => panic!("expired during Forge reads: {result:?}"),
+            }
+            tokio::time::resume();
+            handler.acknowledge.notify_one();
+            assert_eq!(request.await.unwrap(), 42);
+            stop.send(true).unwrap();
+        };
+        tokio::join!(endpoint.serve(rx, &handler), client);
+    }
+
+    #[tokio::test]
+    async fn losing_the_endpoint_after_a_review_commit_warns_against_retrying() {
+        let endpoint = Endpoint::bind().await.unwrap();
+        let handler = Staging::default();
+        let (_stop, rx) = watch::channel(false);
+        let mut server = Box::pin(endpoint.serve(rx, &handler));
+        let address = endpoint.address();
+        let request = submit_pr_review(&address, endpoint.token(), review_request());
+        tokio::pin!(request);
+        handler.publish.notify_one();
+        tokio::select! {
+            _ = handler.committed.notified() => {}
+            result = &mut request => panic!("premature response: {result:?}"),
+            () = &mut server => panic!("endpoint stopped before the write"),
+        }
+        // Simulate the bridge disappearing between publication and receipt.
+        drop(server);
+        let error = request.await.unwrap_err();
+        assert!(error.contains("indeterminate"), "{error}");
+        assert!(error.contains("before retrying"), "{error}");
+    }
 
     #[cfg(feature = "integration-tests")]
     #[tokio::test]
     async fn assignment_finishes_after_the_client_exchange_expires() {
         use futures::FutureExt;
-        use tokio::sync::Notify;
         struct Publisher {
             started: Notify,
             resume: Notify,
