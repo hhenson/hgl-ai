@@ -597,9 +597,12 @@ async fn retiring_third_attempt(case: Retirement) {
         assert_eq!(dispatch["asked_ahead"], true);
     }
     if case == Superseded {
-        // PR 6 was refused, but PR 7 returns before the stop commits.
-        fx.api
-            .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head));
+        // Close the refused peer so the stack check lets PR 7 reach
+        // its own build gate when it returns before the stop commits.
+        fx.api.set(|r| {
+            r.issue(6).closed = true;
+            r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head);
+        });
         let origin = test_car(7, &t.r.head);
         let inspect_origin = || fx.run(Box::pin(gate.inspect(&origin, &t.main)));
         assert_eq!(inspect_origin().await.unwrap(), CarGate::BuildWait);
