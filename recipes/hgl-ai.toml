@@ -343,6 +343,7 @@ fixture cargo test --locked -p hgl-ai-gh --features integration-tests --lib -- \
   --skip a_thread_its_record_resolved --skip an_owner_thread_without_a_record \
   --skip the_landing_adapter_keeps --skip the_second_host_alert_is_one &&
 fixture cargo test --locked -p hgl-ai-forge --features integration-tests,test-util --lib -- \
+  forge::forgejo::land::tests:: \
   forge::forgejo::numstat::tests::attribute_lines_agree forge::forgejo::numstat::tests::given_counts_equal \
   exec::controller_merge::tests::controller_diagnostics exec::conditional::tests::rounds_over_ \
   exec::conditional::tests::failures_are_classified &&
