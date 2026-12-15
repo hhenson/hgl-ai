@@ -615,6 +615,16 @@ printf '{{"v":%s}}' "$ver"
             .await
             .unwrap();
         assert_eq!(list, again);
+        // Single-resource gate reads request the status line but can still reuse
+        // a validated answer. Even a Link on the 304 must not trigger a page read.
+        std::fs::write(dir.path().join("link.repos_o_r_pulls_1"), "").unwrap();
+        let seen = count(dir.path(), "seen");
+        let pull = exec::get_with_status(&gh, "repos/o/r/pulls/1")
+            .await
+            .unwrap();
+        assert_eq!(pull["v"], 1);
+        assert_eq!(count(dir.path(), "seen"), seen + 1);
+        assert_eq!(count(dir.path(), "costly"), 8);
         let bounded = gh
             .read_bounded("repos/o/r/pulls/1", false, 1 << 10)
             .await

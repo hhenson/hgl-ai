@@ -696,16 +696,17 @@ use crate::meter;
 impl GhCli {
     /// `args` as a conditional read under this runner's credential and origin, if it is one.
     ///
-    /// Only a read of the body alone: a caller that asks for the headers is following pages,
-    /// and a `304` does not say whether the pages it links changed. Nor one without a token
-    /// of its own (see [`conditional::scope_of`]). It is sent to github.com whatever the
-    /// environment says ([`conditional::request_args`]).
+    /// A body-only read or a single resource that needs the status line. Reads
+    /// following pages need fresh headers because a `304` says nothing about
+    /// changes to linked pages. Only a runner with its own credential can
+    /// revalidate (see [`conditional::scope_of`]).
     ///
     /// Every such read is one `gh` run: a `304` is answered from what was held when the
     /// request was made and a refusal is the caller's to handle, so a landing guard's check
     /// before the call (`guard::Checked`) is the check before every run.
     fn conditional_get<'a>(&self, args: &'a [String]) -> Option<conditional::PlainGet<'a>> {
-        let mut get = conditional::plain_get(args).filter(|g| !g.include)?;
+        let mut get = conditional::plain_get(args)
+            .filter(|g| !g.include || args == single_get_args(g.path))?;
         get.scope = conditional::scope_of(self.token.as_deref())?;
         Some(get)
     }
@@ -1318,10 +1319,14 @@ pub fn is_rate_limit_text(t: &str) -> bool {
     t.contains("rate limit") || t.contains("rate_limited") || t.contains("submitted too quickly")
 }
 
-/// Whether a failed run says the object does not exist (HTTP 404), as opposed to a failure
-/// that a retry may cure (HTTP 5xx, a timeout, an unreadable answer).
+/// Only consult diagnostic text when no status is available. A gateway
+/// failure can quote a different response, including "404 Not Found".
 pub fn is_not_found(e: &Error) -> bool {
     match e {
+        Error::Command {
+            http_status: Some(status),
+            ..
+        } => *status == 404,
         Error::Command { msg, .. } => {
             let m = msg.to_ascii_lowercase();
             m.contains("http 404") || m.contains("not found")
@@ -1550,10 +1555,16 @@ pub async fn get<G: Gh>(gh: &G, path: &str) -> Result<Value> {
     })
 }
 
+/// Reserve this argument shape for single-resource reads. Unlike page reads,
+/// these can revalidate with an ETag even though they request headers.
+fn single_get_args(path: &str) -> [&str; 4] {
+    ["api", "--include", "--", path]
+}
+
 /// Read a gate input with its response status. The CLI can print the server's
 /// multiline message verbatim on stderr, including conflicting HTTP codes.
 pub(crate) async fn get_with_status<G: Gh>(gh: &G, path: &str) -> Result<Value> {
-    let out = gh.exec(s(&["api", "--include", "--", path]), None).await?;
+    let out = gh.exec(s(&single_get_args(path)), None).await?;
     let (headers, body) = split_included(&out.stdout);
     if !out.ok {
         return Err(command_failure(
@@ -2417,6 +2428,8 @@ mod tests {
             http_status: http_status(m),
         };
         assert!(is_not_found(&cmd("gh: Not Found (HTTP 404)")));
+        assert!(is_not_found(&cmd("gh: Not Found")));
+        assert!(!is_not_found(&cmd("gh: upstream Not Found (HTTP 502)")));
         assert!(!is_not_found(&cmd("gh: Server Error (HTTP 502)")));
         assert!(!is_not_found(&Error::RateLimited("x".into())));
         assert!(is_read_only(&a("auth status --hostname github.com")));
