@@ -177,6 +177,28 @@ fn conflict(e: &Error) -> bool {
     matches!(e, Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
 }
 
+/// A decision based on a pull read applies only to the observed revision.
+/// Even an identical claim can be a replacement. Reload without replaying it.
+async fn replace_if_current(
+    bus: &Bus,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+    next: Ledger,
+) -> Result<bool> {
+    match save(bus, &next, *revision).await {
+        Ok(r) => {
+            *ledger = next;
+            *revision = r;
+            Ok(true)
+        }
+        Err(e) if conflict(&e) => {
+            (*ledger, *revision) = load(bus).await?;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Apply `change` to the newest record and write it, again on a lost compare-and-set
 /// (another coordinator's write): nothing a look keeps is lost to a writer that came
 /// between its read and its write.
@@ -189,18 +211,8 @@ async fn commit(
     for _ in 0..8 {
         let mut next = ledger.clone();
         change(&mut next);
-        match save(bus, &next, *revision).await {
-            Ok(r) => {
-                *ledger = next;
-                *revision = r;
-                return Ok(());
-            }
-            Err(e) if conflict(&e) => {
-                let (fresh, r) = load(bus).await?;
-                *ledger = fresh;
-                *revision = r;
-            }
-            Err(e) => return Err(e),
+        if replace_if_current(bus, ledger, revision, next).await? {
+            return Ok(());
         }
     }
     Err(Error::Bus(hgl_ai_bus::BusError::Conflict {
@@ -430,20 +442,22 @@ async fn handle<P: Ports>(
     };
     let mut next = ledger.clone();
     next.prs.insert(name.clone(), claim);
-    match save(at.bus, &next, *revision).await {
-        Ok(r) => {
-            *ledger = next;
-            *revision = r;
-        }
-        Err(e) if conflict(&e) => {
-            let (fresh, r) = load(at.bus).await?;
-            *ledger = fresh;
-            *revision = r;
-            return Ok(());
-        }
-        Err(e) => return Err(e),
+    if !replace_if_current(at.bus, ledger, revision, next).await? {
+        return Ok(());
     }
     ask(at, ledger, revision, &name).await
+}
+
+async fn retire_claim(
+    bus: &Bus,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+    name: &str,
+) -> Result<()> {
+    let mut next = ledger.clone();
+    next.prs.remove(name);
+    replace_if_current(bus, ledger, revision, next).await?;
+    Ok(())
 }
 
 /// Ask for the builds of the claim `name` and record that it was asked.
@@ -463,13 +477,7 @@ async fn ask<P: Ports>(
         Err(e) => {
             // A claim that can ask no more is let go, so a later Ready may try again.
             if !retry_claim(&e) {
-                let head = claim.head.clone();
-                commit(at.bus, ledger, revision, |l| {
-                    if l.prs.get(name).is_some_and(|e| e.head == head && !e.asked) {
-                        l.prs.remove(name);
-                    }
-                })
-                .await?;
+                retire_claim(at.bus, ledger, revision, name).await?;
             }
             return Err(e);
         }
@@ -503,7 +511,10 @@ async fn resume<P: Ports>(
     revision: &mut u64,
 ) -> Result<()> {
     let now = at.clock.now();
-    for (name, claim) in ledger.prs.clone() {
+    for name in ledger.prs.keys().cloned().collect::<Vec<_>>() {
+        let Some(claim) = ledger.prs.get(&name) else {
+            continue;
+        };
         let (repo, pr) = split(&name)?;
         let deferred = !claim.asked && !claim.main.is_empty() && claim.names.is_empty();
         let due = parse_stamp(&claim.at)
@@ -523,9 +534,11 @@ async fn resume<P: Ports>(
         // PC-1 again: the pull request may have moved on while the claim waited.
         // A failed recheck belongs to this claim just like a failed ask.
         let result = match at.ports.pull(repo, pr).await {
-            Ok(head) if head.open && head.head == claim.head => {
-                ask(at, ledger, revision, &name).await
+            Ok(head) if !head.open => {
+                retire_claim(at.bus, ledger, revision, &name).await?;
+                continue;
             }
+            Ok(head) if head.head == claim.head => ask(at, ledger, revision, &name).await,
             Ok(_) => continue,
             Err(e) => Err(e),
         };

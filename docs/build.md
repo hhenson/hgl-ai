@@ -1063,7 +1063,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     train order then lowest PR number. Land retries once if the order changes
     during the target and peer scan. With both modes enabled, admitted train
     heads keep the order established by the train, including its fixed front.
-    An explicit drop excludes that head until readmission or a head change.
+    An explicit drop excludes that head from projection, landing and the
+    batch peer list until readmission or a head change.
     Its strict descendants still wait for it. Neither the withdrawn tip nor
     those descendants can block a divergent peer on shared history alone.
     A legacy drop without a recorded head cannot exclude a specific revision.
@@ -1075,7 +1076,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     queue (hgl-ai#2111). Queued deliveries count against capacity before the
     next heartbeat. Trains and clean queues share a lease per platform.
     A Ready deferred to a projected head remains pending. When the queue
-    releases the head, Ready can ask for a standalone build on current main.
+    releases the head, Ready can immediately ask for a standalone build on
+    current main or retire the claim if the PR has closed. An unreadable
+    order defers Ready only in the affected repository.
     Ready and manual requests share the queue lease. Each closes prior
     JetStream publish positions before scanning jobs and reserves a position
     before its final lease check. A delayed send cannot cross the next scan.

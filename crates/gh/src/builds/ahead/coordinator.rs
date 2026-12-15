@@ -154,9 +154,31 @@ impl Snapshot {
     }
 }
 
-/// Called under the queue lease. H1 can precede the coordinator checkpoint.
-/// Ejected heads outside both projections still need standalone proof.
+/// Both the resume hint and the decision under the queue lease must defer
+/// on an unreadable or changing local projection. Bus failures still propagate.
 pub(in crate::builds) async fn defer_ready(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    train: bool,
+) -> Result<bool> {
+    match projected_or_dropped(bus, repo, pr, head, train).await {
+        Err(e @ (Error::Invalid(_) | Error::Locked(_))) => {
+            tracing::warn!(
+                repo,
+                pr,
+                "deferring Ready until the projection is readable: {e}"
+            );
+            Ok(true)
+        }
+        result => result,
+    }
+}
+
+/// H1 can precede the coordinator checkpoint. Ejected heads outside both
+/// projections still need standalone proof.
+async fn projected_or_dropped(
     bus: &Bus,
     repo: &str,
     pr: u64,
