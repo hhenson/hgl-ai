@@ -569,7 +569,24 @@ standing Ready while it is retained.
   asks for the inbox drain first, and retires without touching the tree once a
   delivered note newer than the end targets it, or the tree's record names a
   newer handoff or completed assign (hgl-ai#872): a later note of the task
-  takes the tree over instead. A tree whose removal
+  takes the tree over instead. For a cumulative review the bridge retains the
+  exact generation registered before launch, so it can finish even if the
+  task file becomes unreadable. After a clean turn it first marks that
+  registration with the Review sequence
+  in `assign_done_seq`. It journals that generation and records the sequence
+  in `HGL_ENDED` for the synthetic task before local removal. If the journal
+  write fails, only a verified registration permits the end write. On handover
+  the new host can finish the end write and acknowledge without running the
+  reviewer again. On restart the original host checks its local audit keys
+  for marked registrations and recovers any missing journal entries.
+  While a successor holds the seat lease, the original host can retire
+  journaled audit generations under its local seat lock once it reads the
+  corresponding end in `HGL_ENDED`. Only the lease holder acts on deliveries.
+  If both task markers are missing while the checkout remains, cleanup waits
+  for a verifiable generation. If partial removal already removed the checkout,
+  the journal still identifies the generation to deregister. A retry checks
+  the hub revision and leaves any replacement generation intact.
+  A tree whose removal
   stopped part way (`task.removing.json` left) is no tree: the next create finishes the
   removal first, its local branch included unless a live tree has it now; refused, the
   note is held. Every create makes the tree at the task head fetched from origin in that
@@ -908,7 +925,16 @@ standing Ready while it is retained.
   The merge gate reads receipts from the controller's and coordinator's notes in `HGL_NOTES`
   (14 days): `receipt` notes whose body holds this JSON (alone, or inside text or
   a fenced block) for the pull request, whose `reviewer` is the seat that sent
-  the note. The authors' families are those the bridges record in the task's
+  the note. The bridge stamps the sender's role, family and model in the
+  envelope's `receipt_identity` field. The stamp must match the receipt.
+  Only a signature verified against the configured sender key, directly or
+  through a verified coordinator attestation, lets a clean stamp override the
+  live seat records. Otherwise a stamped clean or legacy Sol or Astra clean
+  needs a live reviewer with the same family and model. A bound finding with
+  a matching stamp or a legacy finding without one remains an objection
+  after reassignment even on ordinary intake.
+  A later eligible clean at the head must answer it.
+  The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
 
   Architect sign-off uses the same JSON with `"kind":"signoff"` and
@@ -960,7 +986,7 @@ standing Ready while it is retained.
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
 | `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). `# taskpr REPO ISSUE PR` associates a task with the same-repository open PR on its implementor tree's current branch. With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
-| `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
+| `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number. Sorted `task ISSUE` and `family FAMILY SEAT MODEL` lines retain every known contributor. Use `-` for an unknown model, `family FAMILY` for a family without a known seat and `seat SEAT` for a contributor without a known family. CAS union only, with no head, narrowing or deletion. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `train.<repo>` | acting train passes | Console mirror (and legacy migration source) of `landing.<repo>.t`, written under the same landing fence so the `viewer` user's `train.*` watch stays current without letting a superseded holder overwrite it. `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
@@ -998,14 +1024,17 @@ standing Ready while it is retained.
 The coordinator records every stamped Ready directly into its addressed number and stamped
 task ledger before routing filters or cursor advancement, without a head or PR lookup. Each
 round fills every live tree's task ledger, binds PRs only from PR-addressed stamps or trees
-on their branches, and adds trusted Ready-comment families without binding tasks. Manual
+on their branches, and adds trusted Ready-comment families without binding tasks.
+Each ledger retains every known seat from stamped senders, implementor trees and
+signed Ready comments, including multiple seats in the same family. Manual
 routing (the coordinator is the controller's seat or a reserved address) records the same
 and routes nothing. From the inbox, an implementor can retry Ready for an open PR
 without a task tree. This uses the existing authorship ledger and Ready comment.
 A comment declares a family only in a whole field: `family gpt`, `GPT
 family`, or a family beside its `<family>-` model; a model alone declares none, and an
-invalid declared value records nothing from the comment. The gate
-requires the PR ledger's own task line, then reads PR and task ledger families plus live
+invalid declared value supplies no family. The trusted signer remains excluded
+from review even when the family is missing or invalid. The gate
+requires the PR ledger's own task line, then reads PR and task ledger families and seats plus live
 implementor trees of those tasks, `closes`, and the current PR branch. A missing task line,
 empty author set or malformed ledger blocks; neither merge nor close deletes ledgers.
 

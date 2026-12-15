@@ -811,7 +811,7 @@ async fn forgejo_generated_carry_and_proof_fetch_with_profile_header() {
     });
 
     // Author family (Gpt) for PR #9 and a clean review receipt (Claude) at `reviewed`.
-    r.b.state_put(&crate::authors::key("demo", 9), "family gpt\ntask 9\n")
+    r.b.state_put(&crate::authors::key("demo", 9), "family kimi\ntask 9\n")
         .await
         .unwrap();
 
@@ -1059,10 +1059,10 @@ async fn trial_e_receipt_carry_repo_reuses_same_tree_verdict_over_authenticated_
     });
 
     register_pr_author(&r.b, "hgl-ai").await;
-    crate::authors::record(&r.b, "hgl-ai", 980, [980], [Family::Gpt])
+    crate::authors::record(&r.b, "hgl-ai", 980, [980], [Family::Kimi])
         .await
         .unwrap();
-    crate::authors::record(&r.b, "hgl-ai", 7, [980], [Family::Gpt])
+    crate::authors::record(&r.b, "hgl-ai", 7, [980], [Family::Kimi])
         .await
         .unwrap();
 

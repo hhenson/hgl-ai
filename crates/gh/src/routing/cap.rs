@@ -440,6 +440,7 @@ impl History {
                 let release = facts.iter().find(|f| !counts && f.pr == p.number).map(|f| {
                     hgl_ai_proto::capacity::Release {
                         authors: f.authors.clone().unwrap_or_default(),
+                        simple: Some(f.simple),
                         skipped_verdicts: matches!(f.verdicts, Ok(check::Verdicts::Skipped)),
                     }
                 });
@@ -775,6 +776,10 @@ async fn refresh_inventory<F: Forge>(
                 Box::pin(check::current_facts(&forge, s, bus, repo, &main, p)).await?;
             if facts.authors.as_ref().ok() != Some(&release.authors) {
                 Some("authors changed or unread")
+            } else if crate::gate::policy::gpt(&release.authors)
+                && release.simple != Some(facts.simple)
+            {
+                Some("review requirement changed")
             } else {
                 let failure = mutable_failure(&facts, &check::judge(&facts, &shared));
                 if failure.is_none()
@@ -1343,6 +1348,66 @@ async fn assignment<F: Forge>(
         },
         releases,
     })))
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+mod live_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn removing_simple_on_a_large_change_withdraws_the_release() {
+        let Some(h) = crate::live_tests::hub() else {
+            return;
+        };
+        let b = crate::live_tests::bus(&h).await;
+        let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+        let head = "a".repeat(40);
+        let main = "c".repeat(40);
+        fx.api.set(|r| {
+            r.main = main.clone();
+            r.pull(7, &head).branch = Some("work".into());
+            r.change_file(7, "code", "", &"added\n".repeat(41));
+            r.issue(980);
+        });
+        crate::authors::record(&b, "alpha", 7, [980], [hgl_ai_proto::Family::Gpt])
+            .await
+            .unwrap();
+        let mut row = Row {
+            main: Some(main),
+            ..Default::default()
+        };
+        row.pulls.push(Pull {
+            number: 7,
+            head,
+            branch: Some("work".into()),
+            draft: false,
+            clean: true,
+            ready: true,
+            exempt: false,
+            reason: String::new(),
+            release: Some(capacity::Release {
+                authors: vec![hgl_ai_proto::Family::Gpt],
+                simple: Some(true),
+                skipped_verdicts: false,
+            }),
+        });
+        fx.run(refresh_inventory(
+            &|r| crate::forge::for_repo(&fx.gh, &fx.s, r),
+            &b,
+            &fx.s,
+            "alpha",
+            &mut row,
+            &BTreeMap::new(),
+        ))
+        .await
+        .unwrap();
+        assert!(!row.pulls[0].clean);
+        assert!(
+            row.pulls[0].reason.contains("review requirement changed"),
+            "{}",
+            row.pulls[0].reason
+        );
+    }
 }
 
 #[cfg(test)]

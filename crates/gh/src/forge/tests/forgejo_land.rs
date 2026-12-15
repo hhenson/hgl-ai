@@ -306,6 +306,37 @@ async fn a_head_pushed_after_staging_refuses_before_main_moves() {
     assert_eq!(fx.fake.merged(7), None);
 }
 
+/// A head change during ROLE-11 must be seen by the last confirmation.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn a_push_during_review_revalidation_stops_before_main_moves() {
+    struct MoveHead(Arc<Repos>);
+    impl LandingChecks for MoveHead {
+        async fn check_review(&self) -> Result<()> {
+            self.0.push_to_pull(7);
+            Ok(())
+        }
+        async fn before_dispatch(&self) -> Result<()> {
+            panic!("a changed head must not reach dispatch")
+        }
+    }
+    let fx = Fx::new();
+    let err = fx
+        .forge()
+        .merge_at_head(
+            &fx.target(7),
+            &fx.repos.base,
+            Guard::new(None, None),
+            &MoveHead(fx.repos.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(land_changed()), "{err}");
+    assert!(fx.repos.staged(7).is_some());
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    assert_eq!(fx.fake.merged(7), None);
+}
+
 /// PC-1 and PC-11 at the move: `main` moved by another lander between the last check and
 /// the push is never overwritten; the lease refuses.
 #[cfg(feature = "integration-tests")]

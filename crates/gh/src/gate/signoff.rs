@@ -40,7 +40,7 @@ pub(super) async fn check<F: Forge>(
     let pr = &f.pr;
     let signoffs = if let Some(bus) = bus {
         let hosts = bus.hosts().await?;
-        read_receipts(bus, s, |r| {
+        read_receipts(bus, s, |_, r| {
             r.kind == ReceiptKind::Signoff
                 && r.repo == repo
                 && r.pr == pr.number

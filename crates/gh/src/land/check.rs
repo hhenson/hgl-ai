@@ -129,6 +129,8 @@ pub struct Report {
     /// Other pull requests of the repository that pass 1 to 7.
     pub ready_too: Vec<u64>,
     pub lines: Vec<Line>,
+    #[serde(skip)]
+    sol: Option<policy::SolApproval>,
 }
 
 impl Report {
@@ -158,6 +160,7 @@ pub struct Review {
     pub family: Family,
     pub head: String,
     pub clean: bool,
+    pub model: String,
     pub waiver_reason: Option<String>,
     pub review_base: Option<String>,
 }
@@ -195,19 +198,27 @@ pub struct Evidence {
 
 /// The seats the live hosts serve: each seat's role and family records.
 #[derive(Debug, Clone, Default)]
-pub struct Seats(BTreeMap<String, Vec<(Role, Family)>>);
+pub struct Seats {
+    records: BTreeMap<String, Vec<(Role, Family)>>,
+    models: BTreeMap<String, Vec<String>>,
+}
 
 impl Seats {
     pub fn from_hosts(hosts: &[HostRecord]) -> Seats {
         let mut seats = Seats::default();
         for record in hosts.iter().flat_map(|h| &h.seats) {
             seats.insert(record.seat.as_str(), record.role, record.family);
+            seats
+                .models
+                .entry(record.seat.to_string())
+                .or_default()
+                .push(record.model.clone());
         }
         seats
     }
 
     pub fn insert(&mut self, seat: &str, role: Role, family: Family) {
-        self.0
+        self.records
             .entry(seat.to_owned())
             .or_default()
             .push((role, family));
@@ -215,13 +226,58 @@ impl Seats {
 
     /// As the gate's seat identity check: `None` when no live host serves the seat.
     fn matches(&self, seat: &str, role: Role, family: Family) -> Option<bool> {
-        let records = self.0.get(seat).filter(|r| !r.is_empty())?;
+        let records = self.records.get(seat).filter(|r| !r.is_empty())?;
         Some(records.iter().all(|r| *r == (role, family)))
+    }
+
+    /// Only an authenticated stamp can establish a clean review independently
+    /// of the live advertisement. A finding can only block a landing.
+    pub(crate) fn accepts_review(
+        &self,
+        item: &StreamNote,
+        r: &hgl_ai_proto::ReviewReceipt,
+    ) -> bool {
+        self.review_identity(&item.note, r, item.signed_sender())
+    }
+
+    fn review_identity(
+        &self,
+        note: &hgl_ai_proto::Note,
+        r: &hgl_ai_proto::ReviewReceipt,
+        signed_sender: bool,
+    ) -> bool {
+        if r.kind != ReceiptKind::Review {
+            return false;
+        }
+        let seat = r.reviewer.as_str();
+        let live = self.matches(seat, Role::Reviewer, r.family);
+        if let Some((role, family, model)) = &note.receipt_identity {
+            if *role != Role::Reviewer || family != r.family.as_str() || model != &r.model {
+                return false;
+            }
+            if signed_sender {
+                return true;
+            }
+        }
+        // Ordinary intake and legacy receipts cannot establish the historic
+        // role after reassignment. Keep the bound objection until a later
+        // eligible review answers it, without granting approval authority.
+        if r.verdict == Verdict::Findings {
+            return true;
+        }
+        if note.receipt_identity.is_none() && policy::Model::parse(r.family, &r.model).is_none() {
+            return live != Some(false);
+        }
+        live == Some(true)
+            && self
+                .models
+                .get(seat)
+                .is_some_and(|ms| ms.iter().all(|m| m == &r.model))
     }
 
     /// The seat's family when every record of it is an architect of one family.
     fn architect(&self, seat: &str) -> Option<Family> {
-        let records = self.0.get(seat)?;
+        let records = self.records.get(seat)?;
         let (_, family) = *records.first()?;
         records
             .iter()
@@ -299,22 +355,19 @@ pub fn evidence(
     seats: &Seats,
 ) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
-    for StreamNote {
-        seq, note, msg_id, ..
-    } in notes
-    {
-        if let Some(r) = crate::gate::bound_receipt(owner, &note, note.recipient == *controller) {
+    for item in notes {
+        let seq = item.seq;
+        let note = &item.note;
+        if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
             match r.kind {
-                ReceiptKind::Review
-                    if seats.matches(r.reviewer.as_str(), Role::Reviewer, r.family)
-                        != Some(false) =>
-                {
+                ReceiptKind::Review if seats.accepts_review(&item, &r) => {
                     entry.reviews.push(Review {
                         waiver_reason: crate::gate::waiver::reason(&r).map(str::to_owned),
-                        seq: crate::state::review_sequence(seq, msg_id.as_deref()),
+                        seq: crate::state::review_sequence(seq, item.msg_id.as_deref()),
                         reviewer: r.reviewer.to_string(),
+                        model: r.model,
                         family: r.family,
                         head,
                         clean: r.verdict == Verdict::Clean,
@@ -357,7 +410,7 @@ pub fn evidence(
         let Some(family) = seats.architect(note.sender.as_str()) else {
             continue;
         };
-        let Some((kind, repo, pr, head)) = plain(&note) else {
+        let Some((kind, repo, pr, head)) = plain(note) else {
             continue;
         };
         let entry = out.entry((repo, pr)).or_default();
@@ -498,6 +551,7 @@ pub struct Facts {
     pub comparison: Read<Vec<ChangedPath>>,
     pub merges: Read<Merge>,
     pub authors: Read<Vec<Family>>,
+    pub simple: bool,
     pub evidence: Evidence,
     /// Git proof for the immediate parent, independent of the notes it may carry.
     pub carry: Read<Option<carry::MainMerge>>,
@@ -648,8 +702,9 @@ fn review_evidence<'a>(
     evidence: &'a Evidence,
     excluded: &BTreeSet<Family>,
     bases: &BTreeSet<String>,
+    rule: policy::Rule,
 ) -> policy::Reviews<'a> {
-    let mut reviews = policy::Reviews::default();
+    let mut reviews = policy::Reviews::new(rule);
     for (index, r) in evidence.reviews.iter().enumerate() {
         let eligible = policy::independent(r.family, excluded)
             && r.review_base
@@ -660,19 +715,27 @@ fn review_evidence<'a>(
         } else {
             Verdict::Findings
         };
-        reviews.record(&r.head, r.seq, index, verdict, eligible);
+        reviews.record(
+            &r.head,
+            r.seq,
+            index,
+            verdict,
+            eligible,
+            (policy::Model::parse(r.family, &r.model), &r.reviewer),
+        );
     }
     reviews
 }
 
-/// The latest independent clean receipt whose delta base has landed.
+/// The required clean receipt whose delta base has landed.
 pub(crate) fn clean_at<'a>(
     evidence: &'a Evidence,
     head: &str,
     excluded: &BTreeSet<Family>,
     bases_on_main: &BTreeSet<String>,
+    rule: policy::Rule,
 ) -> Option<&'a Review> {
-    let reviews = review_evidence(evidence, excluded, bases_on_main);
+    let reviews = review_evidence(evidence, excluded, bases_on_main, rule);
     Some(&evidence.reviews[reviews.at(head).clean()?])
 }
 
@@ -687,7 +750,12 @@ fn snapshot<'a>(
         pr: f.pr,
         head,
         main: f.main.as_deref().ok(),
-        reviews: review_evidence(&f.evidence, excluded, &f.bases_on_main),
+        reviews: review_evidence(
+            &f.evidence,
+            excluded,
+            &f.bases_on_main,
+            policy::Rule::for_authors(f.authors.as_deref().unwrap_or_default(), f.simple),
+        ),
         required: &rules.verdicts,
         states: match &f.verdicts {
             Ok(Verdicts::States(states)) => Some(states),
@@ -787,7 +855,9 @@ fn receipt_line<'a>(
         .iter()
         .filter(|r| r.head == head && r.clean)
         .collect();
-    let record = if at_head.iter().any(|r| excluded.contains(&r.family)) {
+    let record = if let Some(missing) = snapshot.at_head().missing() {
+        missing.to_owned()
+    } else if at_head.iter().any(|r| excluded.contains(&r.family)) {
         format!(
             "the clean receipts at the head are from the excluded families {} only; another family must review",
             names(excluded.iter().copied())
@@ -1289,18 +1359,23 @@ pub fn judge(f: &Facts, shared: &Shared) -> Vec<Line> {
 
 /// Capacity and ahead admission require an eligible review even for exempt landings.
 pub(crate) fn reviewed_decision(f: &Facts, shared: &Shared) -> (Vec<Line>, Option<u64>) {
-    decision(f, shared, true)
+    let (lines, seq, _) = decision(f, shared, true);
+    (lines, seq)
 }
 
 /// The sequence belongs to the receipt item 2 actually selected, including carry.
-fn decision(f: &Facts, shared: &Shared, needs_receipt: bool) -> (Vec<Line>, Option<u64>) {
+fn decision(
+    f: &Facts,
+    shared: &Shared,
+    needs_receipt: bool,
+) -> (Vec<Line>, Option<u64>, Option<usize>) {
     let first = pull_line(f);
     let Some(head) = f.head().map(str::to_owned) else {
         let mut lines = vec![first];
         for item in 2..=8 {
             lines.push(Line::new(item, Status::Missing, "no head to judge"));
         }
-        return (lines, None);
+        return (lines, None, None);
     };
     let need = sign_off_need(f, shared);
     let signers = if need.required() {
@@ -1309,7 +1384,7 @@ fn decision(f: &Facts, shared: &Shared, needs_receipt: bool) -> (Vec<Line>, Opti
         Vec::new()
     };
     let signed = signers.last().copied();
-    let mut excluded: BTreeSet<_> = f.authors.iter().flatten().copied().collect();
+    let mut excluded = policy::exclusions(f.authors.as_deref().unwrap_or_default());
     excluded.extend(signers.iter().map(|s| s.family));
     let snapshot = snapshot(f, &head, &shared.hosted, &excluded);
     let (mut receipt, clean) = if needs_receipt {
@@ -1358,6 +1433,7 @@ fn decision(f: &Facts, shared: &Shared, needs_receipt: bool) -> (Vec<Line>, Opti
             ask_line(f, &head, shared),
         ],
         clean.map(|r| r.seq),
+        snapshot.at_head().sol_only(),
     )
 }
 
@@ -1380,7 +1456,8 @@ pub fn ready(f: &Facts, shared: &Shared) -> bool {
 
 /// The full report: 1 to 8 for `f`, and 9 over the repository's other open pull requests.
 pub fn report(f: &Facts, others: &Read<Vec<Facts>>, shared: &Shared) -> Report {
-    let mut lines = judge(f, shared);
+    let required = f.rest.needs_receipt(shared.receipt);
+    let (mut lines, _, selected) = decision(f, shared, required);
     let mut ready_too = Vec::new();
     lines.push(match others {
         Err(e) => Line::new(
@@ -1463,7 +1540,19 @@ pub fn report(f: &Facts, others: &Read<Vec<Facts>>, shared: &Shared) -> Report {
         ),
         Outcome::NotReady => format!("{at}: missing: {}", missing.join(", ")),
     };
+    let sol = selected
+        .filter(|_| required && outcome == Outcome::Ready)
+        .and_then(|index| {
+            let r = &f.evidence.reviews[index];
+            Some(policy::SolApproval {
+                main: f.main.as_ref().ok()?.clone(),
+                head: r.head.clone(),
+                reviewer: r.reviewer.clone(),
+                model: r.model.clone(),
+            })
+        });
     Report {
+        sol,
         repo: f.repo.clone(),
         pr: f.pr,
         head,
@@ -1616,7 +1705,7 @@ impl<F: Forge> Gather<'_, F> {
         let head = asked
             .clone()
             .or_else(|| pull.as_ref().ok().map(|p| p.head.clone()));
-        let evidence = self
+        let mut evidence = self
             .evidence
             .get(&(repo_key(repo), pr))
             .cloned()
@@ -1651,12 +1740,32 @@ impl<F: Forge> Gather<'_, F> {
             evidence.objections.iter().any(|o| o.head == *head)
                 && evidence.reviews.iter().any(|r| r.head == *head && r.clean)
         });
+        let mut simple = false;
         let authors = match &pull {
             _ if exempt && !needs_cutoff => Ok(Vec::new()),
             Err(e) => Err(e.clone()),
             Ok(p) => {
                 match crate::authors::authors_or_branch_tasks(self.bus, repo, pr, &p.branch).await {
-                    Ok(families) => Ok(families),
+                    Ok(bound) => {
+                        evidence
+                            .reviews
+                            .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
+                        if policy::gpt(&bound.families)
+                            && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
+                        {
+                            simple = Box::pin(policy::simple(
+                                self.forge,
+                                self.s,
+                                repo,
+                                pr,
+                                &bound.tasks,
+                                Some(main),
+                                head,
+                            ))
+                            .await?;
+                        }
+                        Ok(bound.families)
+                    }
                     Err(e) if exempt => Err(reason(&e)),
                     Err(Error::Invalid(e)) => Err(e),
                     Err(e) => return Err(e),
@@ -1689,7 +1798,7 @@ impl<F: Forge> Gather<'_, F> {
             .ok()
             .and_then(|m| m.as_ref())
             .map(|m| m.parent.as_str());
-        let mut excluded: BTreeSet<_> = authors.iter().flatten().copied().collect();
+        let mut excluded = policy::exclusions(authors.as_deref().unwrap_or_default());
         if signoff::needed(
             self.rules.owner_bar,
             &self.rules.signoff_paths,
@@ -1707,7 +1816,12 @@ impl<F: Forge> Gather<'_, F> {
                 .map(|s| s.family),
             );
         }
-        let reviews = review_evidence(&evidence, &excluded, &bases_on_main);
+        let reviews = review_evidence(
+            &evidence,
+            &excluded,
+            &bases_on_main,
+            policy::Rule::for_authors(authors.as_deref().unwrap_or_default(), simple),
+        );
         let candidate = match (&self.git, &self.main, head.as_deref()) {
             (Ok(dir), Ok(main), Some(head))
                 if scope.include_carry()
@@ -1811,6 +1925,7 @@ impl<F: Forge> Gather<'_, F> {
             comparison,
             merges,
             authors,
+            simple,
             evidence,
             carry,
             review_chain,
@@ -2242,6 +2357,112 @@ async fn shared_facts(
 mod candidates;
 pub(crate) use candidates::{Candidate, Candidates};
 
+/// The operator logs the merge without receipts. Save the Land decision
+/// when publishing its ask, never when merely displaying a read-only check.
+pub async fn record_ask_review(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    ask: &LandAsk,
+    verified_main: Option<&str>,
+) -> Result<()> {
+    // A replacement must still own the revision it validated against. On
+    // conflict refuse publication so a retry checks the new target afresh.
+    let record = bus
+        .state_get(&policy::SolApproval::key(&ask.repo, ask.pr))
+        .await?;
+    record_ask_review_at(forge, s, bus, ask, verified_main, record).await
+}
+
+pub(crate) async fn record_ask_review_at(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    ask: &LandAsk,
+    verified_main: Option<&str>,
+    record: Option<hgl_ai_bus::StateEntry>,
+) -> Result<()> {
+    let LandAsk { repo, pr, head, .. } = ask;
+    let revision = record.as_ref().map_or(0, |r| r.revision);
+    let saved = match &record {
+        Some(entry) => serde_json::from_str::<Option<policy::SolApproval>>(&entry.value)
+            .map_err(|_| crate::invalid("invalid Sol approval"))?,
+        None => None,
+    };
+    let mut asks = queue::history(bus, s).await?;
+    // The queue coalesces by head. The review decision also depends on
+    // the base verified by the build citations (or live main without builds).
+    let same_head = |a: &LandAsk| a.repo == *repo && a.pr == *pr && a.head == *head;
+    let mut base = verified_main.map(str::to_owned);
+    if asks.iter().any(same_head) {
+        if base.is_none() {
+            base = Some(forge.main_head(repo).await?);
+        }
+        if let Some(saved) = &saved
+            && saved.head == *head
+            && Some(&saved.main) == base.as_ref()
+        {
+            // This no-op skips the conditional write below. A replacement
+            // during the queue read must still invalidate the duplicate.
+            if bus
+                .state_get(&policy::SolApproval::key(repo, *pr))
+                .await?
+                .is_none_or(|current| current.revision != revision)
+            {
+                return Err(crate::invalid("Land approval changed during duplicate ask"));
+            }
+            return Ok(());
+        }
+        // Only this replacement can ignore its own open ask at item 8.
+        asks.retain(|a| !same_head(a));
+    }
+    let mut approval = None;
+    if saved.is_some()
+        || s.gate_rules(repo).receipt
+            && crate::gate::receipts(bus, s, repo, *pr)
+                .await?
+                .iter()
+                .any(|r| {
+                    r.receipt.head == *head
+                        && r.receipt.verdict == Verdict::Clean
+                        && policy::Model::parse(r.receipt.family, &r.receipt.model)
+                            == Some(policy::Model::Sol)
+                })
+    {
+        let (report, _) = Box::pin(check_with_asks(
+            forge,
+            s,
+            bus,
+            repo,
+            *pr,
+            Some(head),
+            (asks, None),
+        ))
+        .await?;
+        if let Some(base) = base
+            && report.main.as_ref() != Some(&base)
+        {
+            return Err(crate::invalid(
+                "main changed or unread after Land verification",
+            ));
+        }
+        if report.outcome != Outcome::Ready {
+            return Err(crate::invalid(format!(
+                "Land verification changed: {}",
+                report.summary
+            )));
+        }
+        approval = report.sol;
+    } else if revision != 0
+        && let Some(verified) = verified_main
+        && forge.main_head(repo).await? != verified
+    {
+        // A retry without retained Sol evidence must not clear a newer approval either.
+        return Err(crate::invalid("main changed after Land verification"));
+    }
+    policy::SolApproval::record(bus, repo, *pr, revision, approval).await
+}
+
 /// Read every fact of `repo#pr` at `asked` (else its present head) and of the repository's
 /// other open pull requests, and report. Writes nothing. A failed read of the pull request
 /// itself or the hub is an error (the command's exit 10);
@@ -2272,17 +2493,32 @@ pub(super) async fn read_report<F: Forge>(
         check_head(asked)
             .map_err(|_| Error::Invalid("HEAD must be a full 40-hex commit".into()))?;
     }
+    let inputs = match trigger {
+        Some((ask, pull)) => (vec![ask.clone()], Some(pull)),
+        None => (queue::history(bus, s).await?, None),
+    };
+    Box::pin(check_with_asks(forge, s, bus, repo, pr, asked, inputs)).await
+}
+
+async fn check_with_asks(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    asked: Option<&str>,
+    (asks, target): (Vec<LandAsk>, Option<LandPull>),
+) -> Result<(Report, Option<&'static str>)> {
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
     let hosts = bus.hosts().await?;
-    let (asks, target) = match trigger {
-        Some((ask, pull)) => (vec![ask.clone()], pull),
-        None => (
-            queue::history(bus, s).await?,
-            forge.land_pull(repo, pr).await?,
-        ),
-    };
     let shared = shared_facts(bus, s, repo, &rules, &hosts, asks).await?;
+    // Reuse the service's acknowledgement read. A second pull read here
+    // could misclassify a late merge as a refusal and lose recovery.
+    let target = match target {
+        Some(pull) => pull,
+        None => forge.land_pull(repo, pr).await?,
+    };
     let open = forge.open_pr_heads(repo).await.map_err(|e| reason(&e));
     let evidence = read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?;
 
