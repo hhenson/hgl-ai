@@ -4,6 +4,9 @@ use hgl_ai_bus::power::ActiveBuild;
 use hgl_ai_proto::{Family, Verdict};
 use serde_json::{Value, json};
 
+#[path = "order.rs"]
+mod order;
+
 impl Rig {
     fn queue_forge(&self, landed: bool) -> Fixture {
         let fx = self.forge(&self.main);
@@ -1803,19 +1806,185 @@ async fn restart_finishes_an_unsent_follower_with_the_same_online_builder_and_id
 }
 
 #[tokio::test]
+async fn approved_front_survives_a_hold_restart_and_competing_manual_gates() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    // A protected standalone pass already exists for the future front.
+    let front = t.ask("8").await.positions.remove(0);
+    let protected = &t.jobs().await[0];
+    t.finish(protected, &json!(front.tree), BuildStatus::Pass)
+        .await;
+    for (pr, head) in [(7, &t.r.head), (8, &t.b), (9, &t.c)] {
+        t.review(pr, head, Verdict::Clean).await;
+    }
+    let held = t.queue_forge(false);
+    held.api.set(|r| r.set_labels(9, &["hold"]));
+    t.look(&mut Coordinator::default(), &held).await.unwrap();
+    let old = t.snapshot().await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    let mut running = t.run(&jobs[1]).await;
+    running.status = BuildStatus::Running;
+    runs::run_put(bus, &running).await.unwrap();
+
+    crate::train::edit_order(
+        &held.gh,
+        &held.s,
+        bus,
+        "demo",
+        crate::train::OrderEdit::Set(vec![9, 8, 7]),
+    )
+    .await
+    .unwrap();
+    let stale = t.poll(&mut Queue::default(), &held, "7 8").await.unwrap();
+    assert!(
+        stale.awaiting_refill && stale.positions.is_empty(),
+        "{stale:?}"
+    );
+    assert!(stale.messages.iter().any(|m| m.contains("order changed")));
+    t.look(&mut Coordinator::default(), &held).await.unwrap();
+    let next = t.snapshot().await;
+    assert_eq!(
+        next["targets"],
+        json!([
+            {"pr":8,"expected":t.b}, {"pr":7,"expected":t.r.head}
+        ])
+    );
+    assert_eq!(next["positions"][0]["tree"], front.tree);
+    assert_eq!(next["positions"][0]["base"], t.main);
+    assert_ne!(next["positions"][1]["tree"], old["positions"][0]["tree"]);
+    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::Running);
+    assert_eq!(t.run(&jobs[2]).await.status, BuildStatus::NotRun);
+    let updated = t.jobs().await;
+    assert_eq!(updated.len(), 4);
+    assert_eq!(updated[3].issue, 7);
+    assert_eq!(updated[3].train_base, [t.main.clone(), t.b.clone()]);
+
+    // Replacement committed, checkpoint lost. A restart must adopt its IDs.
+    bus.state_put("coord.ahead.demo", &old.to_string())
+        .await
+        .unwrap();
+    t.look(&mut Coordinator::default(), &held).await.unwrap();
+    let (mut first, mut second) = (Queue::default(), Queue::default());
+    let (joined, rejected) = tokio::join!(
+        t.poll(&mut first, &held, "8 7"),
+        t.poll(&mut second, &held, "7 8")
+    );
+    let (joined, rejected) = (joined.unwrap(), rejected.unwrap());
+    assert!(rejected.stopped.unwrap().contains("order differs"));
+    assert!(
+        joined
+            .messages
+            .iter()
+            .any(|m| m.contains("Approved order has #9"))
+    );
+    assert!(
+        matches!(&joined.positions[0].states[0].1, VerdictState::Pass(raw) if raw.contains(&protected.id))
+    );
+    assert!(
+        matches!(&joined.positions[1].states[0].1, VerdictState::Building(id) if id == &updated[3].id)
+    );
+    assert_eq!(t.jobs().await.len(), 4);
+    assert_eq!(t.snapshot().await, next);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn order_edit_cannot_cross_manual_publication_and_matching_tail_keeps_its_job() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let fx = t.queue_forge(false);
+    let edit = || {
+        crate::train::edit_order(
+            &fx.gh,
+            &fx.s,
+            bus,
+            "demo",
+            crate::train::OrderEdit::Set(vec![8]),
+        )
+    };
+    let pause = bus.pause_write_fixture(&builder_inbox("parked").unwrap().subject(), 0);
+    let mut manual = Box::pin(t.ask("7"));
+    tokio::select! {
+        _ = pause.wait() => {}
+        report = &mut manual => panic!("manual gate missed publication barrier: {report:?}"),
+    }
+    assert!(matches!(edit().await, Err(crate::Error::Locked(_))));
+    assert!(
+        crate::train::preferred_order(bus, "demo")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (report, _) = tokio::join!(manual, pause.wait());
+    assert!(report.stopped.is_none());
+    for (pr, head) in [(7, &t.r.head), (8, &t.b), (9, &t.c)] {
+        t.review(pr, head, Verdict::Clean).await;
+    }
+    let mut coordinator = Coordinator::default();
+    t.look(&mut coordinator, &fx).await.unwrap();
+    let before = t.snapshot().await;
+    let tail = &t.jobs().await[2];
+    assert_eq!(tail.issue, 9);
+    // A malformed edit must not fall back to the persisted places.
+    bus.state_put("train.order.demo", "8 8").await.unwrap();
+    assert!(matches!(
+        t.look(&mut coordinator, &fx).await,
+        Err(crate::Error::Invalid(_))
+    ));
+    assert!(matches!(
+        t.poll(&mut Queue::default(), &fx, "8").await,
+        Err(crate::Error::Invalid(_))
+    ));
+    assert_eq!(t.snapshot().await, before);
+    assert_eq!(t.jobs().await.len(), 3);
+    edit().await.unwrap();
+    t.look(&mut coordinator, &fx).await.unwrap();
+    let after = t.snapshot().await;
+    assert_eq!(after["targets"][0]["pr"], 8);
+    assert_eq!(after["targets"][1]["pr"], 7);
+    assert_ne!(
+        after["positions"][2]["base"],
+        before["positions"][2]["base"]
+    );
+    assert_eq!(
+        after["positions"][2]["tree"],
+        before["positions"][2]["tree"]
+    );
+    let joined = t.ask("9").await;
+    assert!(
+        matches!(&joined.positions[0].states[0].1, VerdictState::Building(id) if id == &tail.id)
+    );
+    assert_eq!(t.run(tail).await.status, BuildStatus::Queued);
+    assert_eq!(t.jobs().await.iter().filter(|j| j.issue == 9).count(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn strict_ancestry_overrides_receipt_order_and_divergence_breaks_the_cycle() {
     let mut t = Rig::start(false).await;
     let parent = t.b.clone();
     t.r.head = commit_on(&t.r.seed, "feature", &parent, "child", "child");
+    t.r.b.state_put("train.order.demo", "7 8").await.unwrap();
     t.review(7, &t.r.head, Verdict::Clean).await;
     t.review(8, &t.b, Verdict::Clean).await;
+    let held = t.queue_forge(false);
+    held.api.set(|r| r.set_labels(8, &["hold"]));
+    t.look(&mut Coordinator::default(), &held).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"], json!([]));
+    assert!(t.jobs().await.is_empty());
     t.reconcile(&mut Coordinator::default(), false)
         .await
         .unwrap();
     let jobs = t.jobs().await;
     assert_eq!([jobs[0].issue, jobs[1].issue], [8, 7]);
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    assert_eq!(t.snapshot().await["targets"][1]["pr"], 7);
     // With no strict ancestry left, the earlier PR wins the shared-history
     // tie even though its latest receipt is the later of the two.
+    t.r.b.state_del("train.order.demo").await.unwrap();
     t.b = commit_on(&t.r.seed, "b", &parent, "other", "other");
     t.review(8, &t.b, Verdict::Clean).await;
     t.review(7, &t.r.head, Verdict::Clean).await;
@@ -1825,6 +1994,46 @@ async fn strict_ancestry_overrides_receipt_order_and_divergence_breaks_the_cycle
     let order = t.snapshot().await;
     assert_eq!(order["targets"][0]["pr"], 7);
     assert_eq!(order["targets"][1]["pr"], 8);
+    // The older #8 head is in both branches. Neither current tip contains
+    // the other. The approved order breaks this tie at projection and landing.
+    t.r.b.state_put("train.order.demo", "8 7").await.unwrap();
+    let fx = t.queue_forge(false);
+    fx.api.set(|r| {
+        r.commit(&t.r.head, &parent);
+        r.commit(&t.b, &parent);
+        r.commit(&parent, &t.r.m1);
+        r.commit(&t.c, &t.r.m1);
+        r.commit(&t.main, &t.r.m1);
+    });
+    t.look(&mut Coordinator::default(), &fx).await.unwrap();
+    assert_eq!(
+        t.snapshot().await["targets"],
+        json!([
+            {"pr":8,"expected":t.b}, {"pr":7,"expected":t.r.head}
+        ])
+    );
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+        for (pr, head, expected) in [(8, &t.b, None), (7, &t.r.head, Some(8))] {
+            assert_eq!(
+                crate::gate::stack::predecessor(
+                    &forge,
+                    "demo",
+                    pr,
+                    head,
+                    &t.main,
+                    None,
+                    &crate::gate::order::Preference::read(&t.r.b, "demo")
+                        .await
+                        .unwrap()
+                )
+                .await
+                .unwrap(),
+                expected
+            );
+        }
+    })
+    .await;
     t.r.stop().await;
 }
 
@@ -2146,6 +2355,11 @@ async fn manual_gates_join_the_queue_and_only_ask_on_main_for_outsiders() {
         .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.c));
     let follower = t.poll(&mut Queue::default(), &pushed, "8").await.unwrap();
     assert!(follower.stopped.unwrap().contains("#7: head changed"));
+    let held = t.queue_forge(false);
+    held.api.set(|r| r.set_labels(7, &["hold"]));
+    let follower = t.poll(&mut Queue::default(), &held, "8").await.unwrap();
+    assert!(follower.stopped.unwrap().contains("#7: held"));
+    assert!(follower.positions.is_empty());
     let late = t.queue_forge(false);
     late.api
         .change_on_read("pulls/7", 2, |r| r.pulls.get_mut(&7).unwrap().draft = true);

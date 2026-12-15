@@ -32,6 +32,7 @@ pub(crate) use crate::land::check as land_check;
 pub(crate) mod carry;
 pub(crate) mod clean;
 pub(crate) mod generated;
+pub(crate) mod order;
 pub(crate) mod owner_questions;
 pub(crate) mod policy;
 pub(crate) mod signoff;
@@ -2181,8 +2182,21 @@ async fn fill<F: Forge>(
             f.behind = Some(forge.commits_behind(repo, &head, main).await?);
         }
         Need::Predecessor => {
+            let preference = match bus {
+                Some(bus) => order::Preference::for_gate(bus, repo, s.train_allowed(repo)).await?,
+                None => order::Preference::default(),
+            };
             f.predecessor = Some(
-                stack::predecessor(forge, repo, n, &head, main, f.verdict_base.as_deref()).await?,
+                stack::predecessor(
+                    forge,
+                    repo,
+                    n,
+                    &head,
+                    main,
+                    f.verdict_base.as_deref(),
+                    &preference,
+                )
+                .await?,
             );
         }
         Need::Parents => {

@@ -19,6 +19,7 @@ use serde::Serialize;
 use super::queue::{self, LandAsk};
 use crate::builds::{LandingTrees, Requests, VerdictState};
 use crate::forge::{ChangedPath, CheckRun, Forge, LandPull};
+use crate::gate::order::Preference;
 use crate::gate::signoff::{self, SignoffNeed};
 use crate::gate::{RECEIPT_CARRY_REPO, carry, generated, owner_questions, policy, stack};
 use crate::land::history::{self, Prediction};
@@ -465,6 +466,8 @@ pub struct Threads {
 pub struct Rest {
     /// The tier label check; `None`: the repository and branch are not tiered.
     pub tier: Option<Read<LandingTier>>,
+    /// The train explicitly withdrew this head and has not readmitted it.
+    pub dropped: bool,
     /// An open pull request this one is stacked on and that has not landed.
     pub predecessor: Read<Option<u64>>,
     /// The hosted checks at the head.
@@ -485,6 +488,7 @@ impl Default for Rest {
     fn default() -> Rest {
         Rest {
             tier: None,
+            dropped: false,
             predecessor: Ok(None),
             checks: Ok(Vec::new()),
         }
@@ -1163,6 +1167,10 @@ fn tier_and_stack_found(f: &Facts, out: &mut Found) {
             .missing
             .push("the pull request or main moved while the tier was read".into()),
     }
+    if f.rest.dropped {
+        out.missing
+            .push("dropped from the train at this head".into());
+    }
     match &f.rest.predecessor {
         Err(e) => out.missing.push(format!("stack not read: {e}")),
         Ok(Some(n)) => out.missing.push(format!("stacked on #{n} (not landed)")),
@@ -1701,6 +1709,7 @@ impl FactsScope {
 
 /// Everything about one pull request but the shared reads.
 struct Gather<'a, F> {
+    preference: &'a Preference,
     forge: &'a F,
     s: &'a Settings,
     bus: &'a Bus,
@@ -2063,9 +2072,11 @@ impl<F: Forge> Gather<'_, F> {
         };
         let predecessor = match &at {
             Err(e) => Err(e.clone()),
-            Ok((main, head)) => stack::predecessor(self.forge, self.repo, pr, head, main, None)
-                .await
-                .map_err(|e| reason(&e)),
+            Ok((main, head)) => {
+                stack::predecessor(self.forge, self.repo, pr, head, main, None, self.preference)
+                    .await
+                    .map_err(|e| reason(&e))
+            }
         };
         let tier = match (pull, &at) {
             (Ok(p), _) if !policy::tiered(self.repo, &p.branch) => None,
@@ -2086,6 +2097,7 @@ impl<F: Forge> Gather<'_, F> {
         };
         Rest {
             tier,
+            dropped: head.is_some_and(|h| self.preference.dropped(pr, h)),
             predecessor,
             checks,
         }
@@ -2201,6 +2213,7 @@ pub(crate) async fn current_facts(
     let rules = s.gate_rules(repo);
     let shared = capacity_rules(s, repo, &rules);
     let gather = Gather {
+        preference: &Preference::for_gate(bus, repo, s.train_allowed(repo)).await?,
         forge,
         s,
         bus,
@@ -2261,6 +2274,7 @@ pub(crate) async fn round_facts(
     commits.dedup();
     let git = cache.prepare(forge, s, repo, commits.clone()).await;
     let gather = Gather {
+        preference: &Preference::for_gate(bus, repo, s.train_allowed(repo)).await?,
         forge,
         s,
         bus,
@@ -2569,7 +2583,45 @@ async fn check_with_asks(
     repo: &str,
     pr: u64,
     asked: Option<&str>,
+    inputs: (Vec<LandAsk>, Option<LandPull>),
+) -> Result<(Report, Option<&'static str>)> {
+    // A target and its peers must never be judged under different orders.
+    // Retry a concurrent edit once, then fail closed under continued churn.
+    let train = s.train_allowed(repo);
+    let mut preference = Preference::for_gate(bus, repo, train).await?;
+    for _ in 0..2 {
+        let report = Box::pin(scan(
+            forge,
+            s,
+            bus,
+            repo,
+            pr,
+            asked,
+            inputs.clone(),
+            &preference,
+        ))
+        .await?;
+        let current = Preference::for_gate(bus, repo, train).await?;
+        if current == preference {
+            return Ok(report);
+        }
+        preference = current;
+    }
+    Err(Error::Locked(format!(
+        "{repo}: landing order changed during land check"
+    )))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    asked: Option<&str>,
     (asks, target): (Vec<LandAsk>, Option<LandPull>),
+    preference: &Preference,
 ) -> Result<(Report, Option<&'static str>)> {
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
@@ -2620,6 +2672,7 @@ async fn check_with_asks(
         }
     };
     let gather = Gather {
+        preference,
         forge,
         s,
         bus,
