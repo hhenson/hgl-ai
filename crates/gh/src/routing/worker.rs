@@ -51,6 +51,7 @@ pub enum Exclusion {
     Capability,
     InTurn,
     TaskLimit,
+    RotationLimit,
 }
 
 type Tasks<'a> = BTreeMap<&'a TaskKey, Option<&'a str>>;
@@ -59,6 +60,7 @@ struct Availability<'a> {
     seat: &'a Seat,
     record: std::result::Result<&'a SeatRecord, Exclusion>,
     tasks: Tasks<'a>,
+    rotation_blocked: bool,
 }
 
 fn inspect<'a>(
@@ -79,9 +81,23 @@ fn inspect<'a>(
                 seat,
                 record,
                 tasks,
+                rotation_blocked: false,
             }
         })
         .collect()
+}
+
+fn inspect_blocked<'a>(
+    pool: &'a ImplementorPool,
+    hosts: &'a [HostRecord],
+    trees: &'a [TreeRecord],
+    blocked: &BTreeMap<Seat, String>,
+) -> Vec<Availability<'a>> {
+    let mut availability = inspect(pool, hosts, trees);
+    for candidate in &mut availability {
+        candidate.rotation_blocked = blocked.contains_key(candidate.seat);
+    }
+    availability
 }
 
 pub(crate) fn live_implementor<'a>(
@@ -267,7 +283,9 @@ fn pick(
             let excluded_by = match candidate.record {
                 Err(reason) => Some(reason),
                 Ok(record) => {
-                    if requirement.is_some_and(|requirement| {
+                    if candidate.rotation_blocked {
+                        Some(Exclusion::RotationLimit)
+                    } else if requirement.is_some_and(|requirement| {
                         !requirement.permits(
                             capabilities,
                             candidate.seat,
@@ -591,7 +609,9 @@ pub async fn recommend_with<F: Forge>(
     } else {
         Vec::new()
     };
-    let availability = inspect(pool, &hosts, &trees);
+    let blocked =
+        super::rotation::blocked_hosts_for(bus, settings, &hosts, chrono::Utc::now()).await;
+    let availability = inspect_blocked(pool, &hosts, &trees, &blocked);
     collect_ready(
         forge_for,
         settings,
@@ -658,8 +678,14 @@ pub(crate) async fn merge_worker(
     {
         return Ok(None);
     }
+    let blocked =
+        super::rotation::blocked_hosts_for(bus, settings, &hosts, chrono::Utc::now()).await;
     let mut availability = inspect(pool, &hosts, trees);
-    availability.retain(|candidate| candidate.seat != author && candidate.record.is_ok());
+    availability.retain(|candidate| {
+        candidate.seat != author
+            && candidate.record.is_ok()
+            && !blocked.contains_key(candidate.seat)
+    });
     if availability.is_empty() {
         return Ok(None);
     }

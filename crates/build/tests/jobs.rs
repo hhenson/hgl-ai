@@ -517,6 +517,7 @@ impl Rig {
 
     fn job(&self, id: &str, head: &str) -> BuildJob {
         BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -816,6 +817,10 @@ needs = ['tool:dirname', 'tool:hgl-missing-fixture']
     let mut presence = rig.watch(hgl_ai_proto::KV_STATE, "power.*").await;
     let initial = advertised(&rig, &mut presence, "sh").await;
     assert_eq!(initial.running_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        initial.running_commit.as_deref(),
+        option_env!("HGL_AI_BUILD_COMMIT")
+    );
     assert_eq!(
         initial.recipe_schema,
         Some(hgl_ai_build::preflight::RECIPE_SCHEMA)
@@ -5346,7 +5351,7 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     r.send(&hit).await;
     assert_eq!(r.receipt(&hit.id).await.reused.unwrap().from, first.id);
 
-    // A gate requested at Ready yields its place to later ordinary work.
+    // Later ordinary work and its subscribers stay behind the Ready gate.
     let mut ready = gate_job(&r, "20261211-120006-111111", &r.heads[1], mine());
     ready.at_ready = true;
     let mut ready_run = r.watch_run(&ready.id).await;
@@ -5380,27 +5385,27 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
         let lp = queued(&r, &leader.id).await;
         assert!(
             lp.as_ref()
-                .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID"))),
-            "leader not ranked first: {lp:?}"
+                .is_some_and(|p| p.0 == 2 && (!handover || p.1.contains("outgoing PID"))),
+            "leader not ranked second: {lp:?}"
         );
         let fp = queued(&r, &follower.id).await;
         assert!(
             fp.as_ref().is_some_and(|p| {
-                p.0 == 1 && p.1.contains(&leader.id) && (!handover || p.1.contains("outgoing PID"))
+                p.0 == 2 && p.1.contains(&leader.id) && (!handover || p.1.contains("outgoing PID"))
             }),
-            "follower not attached at rank 1: {fp:?}"
+            "follower not attached at rank 2: {fp:?}"
         );
         let op = queued(&r, &other.id).await;
         assert!(
             op.as_ref()
-                .is_some_and(|p| p.0 == 2 && (!handover || p.1.contains("outgoing PID"))),
-            "other not ranked second: {op:?}"
+                .is_some_and(|p| p.0 == 3 && (!handover || p.1.contains("outgoing PID"))),
+            "other not ranked third: {op:?}"
         );
         let rp = queued(&r, &ready.id).await;
         assert!(
             rp.as_ref()
-                .is_some_and(|p| p.0 == 3 && (!handover || p.1.contains("outgoing PID"))),
-            "ready gate not ranked third: {rp:?}"
+                .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID"))),
+            "ready gate not ranked first: {rp:?}"
         );
         let w = waiting(&r).await;
         assert!(
@@ -5411,19 +5416,16 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     };
     let what = "the repeat took a queue place";
     leader_run
-        .run(what, |s| expect_queued(s, 1, false).then_some(()))
+        .run(what, |s| expect_queued(s, 2, false).then_some(()))
         .await;
     follower_run
         .run(what, |s| {
-            (expect_queued(s, 1, false)
+            (expect_queued(s, 2, false)
                 && s.reason.as_deref().is_some_and(|w| w.contains(&leader.id)))
             .then_some(())
         })
         .await;
     other_run
-        .run(what, |s| expect_queued(s, 2, false).then_some(()))
-        .await;
-    ready_run
         .run(what, |s| expect_queued(s, 3, false).then_some(()))
         .await;
     host.builder(what, |b| {
@@ -5439,20 +5441,20 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     let _ = r.hup.send(true);
     let what = "the incoming builder did not restore the queue";
     leader_run
-        .run(what, |s| expect_queued(s, 1, true).then_some(()))
+        .run(what, |s| expect_queued(s, 2, true).then_some(()))
         .await;
     follower_run
         .run(what, |s| {
-            (expect_queued(s, 1, true)
+            (expect_queued(s, 2, true)
                 && s.reason.as_deref().is_some_and(|w| w.contains(&leader.id)))
             .then_some(())
         })
         .await;
     other_run
-        .run(what, |s| expect_queued(s, 2, true).then_some(()))
+        .run(what, |s| expect_queued(s, 3, true).then_some(()))
         .await;
     ready_run
-        .run(what, |s| expect_queued(s, 3, true).then_some(()))
+        .run(what, |s| expect_queued(s, 1, true).then_some(()))
         .await;
     host.builder(what, |b| {
         b.waiting
@@ -5803,7 +5805,10 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     let pause = r
         .bus
         .pause_write_fixture(&hgl_ai_proto::build::run_key(&j.id), 0);
-    r.send(&j).await;
+    let mut note =
+        hgl_ai_build::request::note(Seat::new("w1").unwrap(), &r.lane.record(), &j).unwrap();
+    note.created_at = "20261212T120002Z".into();
+    r.bus.send(&note).await.unwrap();
     tokio::time::timeout(Duration::from_secs(60), pause.wait())
         .await
         .unwrap();
@@ -5842,6 +5847,23 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     );
     assert!(marks(&r).is_empty());
 
+    let check_wait = async |bus: &Bus| {
+        use hgl_ai_build::fleet_health::{self, Finding};
+        let now = hgl_ai_proto::parse_stamp("20261212T121602Z").unwrap();
+        let snapshot = fleet_health::read(bus, now).await.unwrap();
+        let findings = fleet_health::evaluate(
+            &Default::default(),
+            Duration::from_secs(3600),
+            &snapshot,
+            now,
+        );
+        assert!(findings.iter().any(|finding| matches!(
+            finding,
+            Finding::QueuedBuild { build_id, elapsed_secs: 960, .. } if build_id == &j.id
+        )));
+    };
+    check_wait(&r.bus).await;
+
     // Restart with the hub record captured before rollback and the real
     // on-disk marker. The stopped lane returns the same pending delivery.
     r.halt().await;
@@ -5856,6 +5878,7 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     )
     .await;
     assert!(marks(&r).is_empty());
+    check_wait(&r.bus).await;
     r.bus.state_del(&gate).await.unwrap();
     let result = r.receipt(&j.id).await;
     assert_eq!(result.status, BuildStatus::Pass);
