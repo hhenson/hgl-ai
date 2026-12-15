@@ -234,7 +234,7 @@ impl Snapshot {
                 self.controller_sent();
                 self.save(bus, revision).await
             }
-            // Another note took the position. Keep it for recovery and let owner reports proceed.
+            // Keep the reservation for recovery. Owner delivery checks this revision.
             Err(BusError::Conflict { key, .. }) if key == STREAM_NOTES => Ok(revision),
             Err(error) => Err(error.into()),
         }
@@ -372,6 +372,14 @@ async fn check(
             let body = format!(
                 "Dispatch idle: {seat} has had no task for at least 60 minutes. Open unassigned issues: {listed}."
             );
+            // A newer scan can revoke eligibility while the controller publish is pending.
+            if bus
+                .state_get(DISPATCH_IDLE_STATE_KEY)
+                .await?
+                .is_none_or(|current| current.revision != revision)
+            {
+                return Ok(());
+            }
             hgl_ai_owner::status_post_with_id(bus, &settings.coord_seat, &body, Some(&id))
                 .await
                 .map_err(|e| invalid(format!("posting dispatch idle status: {e}")))?;
@@ -586,6 +594,16 @@ mod tests {
                 }
             }
 
+            async fn defer_controller_until_owner_due(&self) {
+                self.bus.tree_put(&tree("w2", 1)).await.unwrap();
+                self.qualify().await;
+                self.bus.state_put("mode", "drain").await.unwrap();
+                for minute in [30, 35, 40, 45, 50, 55] {
+                    self.scan(minute).await.unwrap();
+                }
+                self.bus.state_put("mode", "normal").await.unwrap();
+            }
+
             async fn notes(&self) -> Vec<String> {
                 self.bus
                     .history(
@@ -742,13 +760,7 @@ mod tests {
             let Some(hub) = hub() else { return };
             let script = Script::new(bus(&hub).await);
             let bus = &script.bus;
-            bus.tree_put(&tree("w2", 1)).await.unwrap();
-            script.qualify().await;
-            bus.state_put("mode", "drain").await.unwrap();
-            for minute in [30, 35, 40, 45, 50, 55] {
-                script.scan(minute).await.unwrap();
-            }
-            bus.state_put("mode", "normal").await.unwrap();
+            script.defer_controller_until_owner_due().await;
 
             let pause = bus.pause_write_fixture(&script.settings.controller.subject(), 0);
             let scan = script.scan(60);
@@ -787,6 +799,38 @@ mod tests {
             assert!(snapshot.seats[&Seat::new("w1").unwrap()].owner_alerted);
             script.scan(65).await.unwrap();
             assert_eq!(script.notes().await.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn superseded_scan_cannot_post_an_owner_report_for_a_held_seat() {
+            let Some(hub) = hub() else { return };
+            let script = Script::new(bus(&hub).await);
+            script.defer_controller_until_owner_due().await;
+
+            let pause = script
+                .bus
+                .pause_write_fixture(&script.settings.controller.subject(), 0);
+            let older = script.scan(60);
+            tokio::pin!(older);
+            tokio::select! {
+                _ = pause.wait() => {}
+                result = &mut older => panic!("publish did not reach the barrier: {result:?}"),
+            }
+            let mut holds = dispatch_hold::Holds::default();
+            holds.add(script.hold(None, &["w1"])).unwrap();
+            script.save_holds(&holds).await;
+            script.scan(61).await.unwrap();
+            pause.wait().await;
+            older.await.unwrap();
+
+            assert!(script.notes().await.is_empty());
+            assert!(
+                hgl_ai_owner::statuses(&script.bus, DateTime::UNIX_EPOCH, 10)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "a superseded scan posted an owner report for the held seat"
+            );
         }
 
         #[tokio::test]
