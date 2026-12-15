@@ -459,6 +459,13 @@ async fn last_build_delivery(bus: &Bus, inbox: Seat, expected: usize) -> ActiveB
     }
 }
 
+async fn register_spare(t: &Rig) {
+    let mut spare = Rig::idle_builder(&t.r).await;
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox(&spare.label).unwrap();
+    t.r.b.builder_put(&spare).await.unwrap();
+}
+
 async fn move_running_attempt(
     t: &Rig,
     active: &ActiveBuild,
@@ -590,10 +597,7 @@ async fn retiring_third_attempt(case: Retirement) {
         use crate::builds::{AFTER_PLACEMENT, AFTER_SUMMARY, AFTER_VERDICT};
         use std::cell::Cell;
 
-        let mut spare = Rig::idle_builder(&t.r).await;
-        spare.label = "spare".into();
-        spare.inbox = builder_inbox(&spare.label).unwrap();
-        bus.builder_put(&spare).await.unwrap();
+        register_spare(&t).await;
         // Start on an already moved delivery so returning to the same
         // builder changes only the generation of the observed placement.
         let mut delivery = if case == Return {
@@ -687,6 +691,107 @@ async fn retiring_third_attempt(case: Retirement) {
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), if case == Return { 4 } else { 3 });
     assert!(jobs[2..].iter().all(|j| j == job));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn train_writer_follows_a_third_attempt_claimed_by_a_new_builder() {
+    writer_handoff(Destination::New).await;
+}
+
+#[tokio::test]
+async fn train_writer_follows_a_third_attempt_claimed_by_a_known_builder() {
+    writer_handoff(Destination::Known).await;
+}
+
+#[tokio::test]
+async fn train_writer_exhausts_a_third_attempt_when_the_destination_is_gone() {
+    writer_handoff(Destination::Gone).await;
+}
+
+#[derive(PartialEq, Eq)]
+enum Destination {
+    New,
+    Known,
+    Gone,
+}
+
+async fn writer_handoff(destination: Destination) {
+    use super::super::train::test_car;
+    use crate::builds::{ReadPause, WRITER_AFTER_VERDICT};
+    use crate::train::{CarGate, GateAdapter, Inspect};
+
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let (fx, active) = retire_third_attempt(&t, false).await;
+    let job = &active.job;
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head));
+    if destination == Destination::Known {
+        register_spare(&t).await;
+    }
+    let car = test_car(7, &t.r.head);
+    let lock = crate::lock::LandLock::acquire(bus, "demo", "train", Duration::ZERO)
+        .await
+        .unwrap();
+    let builds = controller_builds();
+    let gate = GateAdapter {
+        gh: &fx.gh,
+        settings: &fx.s,
+        bus,
+        repo: "demo",
+        url: &t.git.url,
+        builds: Some((&builds, &lock)),
+    };
+    let inspect = || fx.run(Box::pin(gate.inspect(&car, &t.main)));
+    let pause = std::sync::Arc::new(ReadPause::default());
+    let mut writer =
+        Box::pin(WRITER_AFTER_VERDICT.scope(std::cell::Cell::new(Some(pause.clone())), inspect()));
+    // Let the read-only check defer and the writer restore the dispatch
+    // before the first running verdict for this attempt is published.
+    tokio::select! {
+        _ = pause.reached.notified() => {}
+        result = &mut writer => panic!("missed train writer: {result:?}"),
+    }
+    let key = bus.state_keys("gate.build.").await.unwrap().remove(0);
+    let restored: Value =
+        serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert!(restored.get("retiring").is_none());
+    if destination != Destination::Known {
+        register_spare(&t).await;
+    }
+    let delivery = move_running_attempt(&t, &active, "spare", 1).await;
+    let run = t.run(job).await;
+    assert!(
+        runs::verdict_put_claimed(
+            bus,
+            job,
+            &run,
+            Some("29990101T000000Z".into()),
+            delivery.seq
+        )
+        .await
+        .unwrap()
+    );
+    let gone = destination == Destination::Gone;
+    let expected = if gone {
+        bus.builder_del("spare").await.unwrap();
+        CarGate::Failed(crate::gate::GateFailure::BuildNotRun)
+    } else {
+        CarGate::BuildWait
+    };
+    pause.resume.notify_one();
+    let first = writer.await.unwrap();
+    let second = inspect().await.unwrap();
+    lock.release().await;
+    assert_eq!((first, second), (expected.clone(), expected));
+    let dispatch: Value =
+        serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(dispatch["exhausted"], gone);
+    assert_eq!(dispatch["asked"]["id"], job.id);
+    assert_eq!(dispatch["asked"]["asks"], 3);
+    assert_eq!(t.run(job).await, run);
+    assert_eq!(t.jobs().await.len(), 3);
     t.r.stop().await;
 }
 

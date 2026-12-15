@@ -768,6 +768,7 @@ type PauseOnce = std::cell::Cell<Option<Arc<ReadPause>>>;
 #[cfg(all(test, feature = "integration-tests"))]
 tokio::task_local! {
     pub(crate) static AFTER_VERDICT: PauseOnce;
+    pub(crate) static WRITER_AFTER_VERDICT: PauseOnce;
     pub(crate) static AFTER_PLACEMENT: PauseOnce;
     pub(crate) static AFTER_SUMMARY: PauseOnce;
 }
@@ -1383,7 +1384,7 @@ async fn resolve(
             dispatch = Some(d);
         }
     }
-    let builders = live_builders(bus).await?;
+    let mut builders = live_builders(bus).await?;
     if value.is_none() && dispatch.is_none() && entry.is_none() {
         dispatch = pending_legacy(bus, w, &builders).await?;
     }
@@ -1411,6 +1412,10 @@ async fn resolve(
     let value = value.as_ref();
     let a = dispatch.as_ref().map(|d| &d.asked);
     #[cfg(all(test, feature = "integration-tests"))]
+    if matches!(requests, Requests::Train(Some(_))) {
+        pause_read(&WRITER_AFTER_VERDICT).await;
+    }
+    #[cfg(all(test, feature = "integration-tests"))]
     pause_read(&AFTER_VERDICT).await;
     let placement = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
     #[cfg(all(test, feature = "integration-tests"))]
@@ -1431,9 +1436,20 @@ async fn resolve(
     let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
     let expired = ours.is_some_and(|v| v.expired(&utc_now_stamp()));
     if train && let Some(p) = &placement {
-        // A handoff can race either read. Recheck a suspect summary or
-        // deadline even when a new delivery could be on the same host.
-        let recheck = expired || run.as_ref().is_some_and(|s| s.host != p.label);
+        // A destination can register and claim this ID after the writer
+        // sampled builders. Check its heartbeat before exhausting the pair.
+        let missing_destination = builds.is_some()
+            && p.through.is_some()
+            && run
+                .as_ref()
+                .is_some_and(|s| s.host == p.label && s.status == BuildStatus::Running)
+            && !alive(&builders, &p.label);
+        if missing_destination {
+            builders = live_builders(bus).await?;
+        }
+        // A handoff can race any of these reads, even back to the same host.
+        let recheck =
+            missing_destination || expired || run.as_ref().is_some_and(|s| s.host != p.label);
         if p.displaced_verdict
             || recheck
                 && Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?
