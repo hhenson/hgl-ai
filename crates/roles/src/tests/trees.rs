@@ -632,11 +632,17 @@ async fn wide_review_handover_keeps_the_generation_when_task_json_is_unreadable(
     wide_review_handover(AuditFault::TaskFile).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_retries_cleanup_when_the_missing_task_file_returns() {
+    wide_review_handover(AuditFault::MissingTaskFile).await;
+}
+
 enum AuditFault {
     End,
     Journal,
     Both,
     TaskFile,
+    MissingTaskFile,
 }
 
 async fn wide_review_handover(fault: AuditFault) {
@@ -644,11 +650,13 @@ async fn wide_review_handover(fault: AuditFault) {
     let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
     let journal_blocked = matches!(fault, AuditFault::Journal | AuditFault::Both);
     let end_blocked = matches!(fault, AuditFault::End | AuditFault::Both);
-    let unreadable = matches!(fault, AuditFault::TaskFile);
-    let damage = if unreadable {
-        "mv ../task.json ../saved.json && printf broken > ../task.json || exit 1"
-    } else {
-        ""
+    let unreadable = matches!(fault, AuditFault::TaskFile | AuditFault::MissingTaskFile);
+    let damage = match fault {
+        AuditFault::TaskFile => {
+            "mv ../task.json ../saved.json && printf broken > ../task.json || exit 1"
+        }
+        AuditFault::MissingTaskFile => "mv ../task.json ../saved.json || exit 1",
+        _ => "",
     };
     h.script(
         "claude",
@@ -685,13 +693,17 @@ async fn wide_review_handover(fault: AuditFault) {
         (!end_blocked).then_some(seq)
     );
     assert_eq!(journal.exists(), !journal_blocked);
-    assert!(dir.join("task.json").is_file());
-    if unreadable {
-        assert_eq!(
+    match fault {
+        AuditFault::MissingTaskFile => assert!(!dir.join("task.json").exists()),
+        AuditFault::TaskFile => assert_eq!(
             std::fs::read_to_string(dir.join("task.json")).unwrap(),
             "broken"
-        );
+        ),
+        _ => assert!(dir.join("task.json").is_file()),
+    }
+    if unreadable {
         assert!(h.bus.last_ack_attempt(seq).is_some());
+        assert!(!h.bus.events(seq).contains(&Ev::Ack));
         h.bus.redeliver("r1", seq, review);
     } else {
         assert_eq!(h.bus.last_ack_attempt(seq), None);
@@ -737,6 +749,18 @@ async fn wide_review_handover(fault: AuditFault) {
             .exists()
     );
     let (tx, j) = original.unwrap_or_else(|| {
+        if unreadable {
+            let pending: Vec<serde_json::Value> =
+                serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+            assert_eq!(pending.len(), 1, "cleanup still owed after successor ACK");
+            assert_eq!(pending[0]["end"], seq);
+            assert_eq!(
+                pending[0]["audit"],
+                serde_json::to_value(hgl_ai_bus::power::DisplacedTree::from(&h.bus.trees()[&key]))
+                    .unwrap()
+            );
+            assert!(dir.join("src/.git").exists());
+        }
         assert_eq!(
             h.bus.trees()[&key].assign_done_seq,
             Some(seq),

@@ -39,14 +39,15 @@ impl Service {
         let matches_generation = || -> hgl_ai_bus::Result<bool> {
             let file = match hgl_ai_tree::read_task_or_removing(&dir) {
                 Ok(file) => file,
-                // Recursive removal can unlink both markers before its final
-                // rmdir fails. Nothing here identifies the audit any more.
-                // Leave the directory alone and let the bridge check the hub
-                // generation independently against its durable journal.
+                // A partial removal may leave the directory without either
+                // marker. Only finish deregistration if the checkout is gone.
+                // Otherwise keep the journal until we can verify its generation.
                 Err(hgl_ai_tree::TreeError::Io { source, .. })
                     if source.kind() == std::io::ErrorKind::NotFound
                         && tree.review
-                        && tree.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0 =>
+                        && tree.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0
+                        && std::fs::symlink_metadata(dir.join("src"))
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
                 {
                     return Ok(false);
                 }

@@ -582,9 +582,10 @@ standing Ready while it is retained.
   While a successor holds the seat lease, the original host can retire
   journaled audit generations under its local seat lock once it reads the
   corresponding end in `HGL_ENDED`. Only the lease holder acts on deliveries.
-  The journal keeps deregistration pending even if
-  local removal already unlinked the task file. A retry checks the hub revision
-  and leaves any replacement generation intact.
+  If both task markers are missing while the checkout remains, cleanup waits
+  for a verifiable generation. If partial removal already removed the checkout,
+  the journal still identifies the generation to deregister. A retry checks
+  the hub revision and leaves any replacement generation intact.
   A tree whose removal
   stopped part way (`task.removing.json` left) is no tree: the next create finishes the
   removal first, its local branch included unless a live tree has it now; refused, the
