@@ -873,12 +873,16 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   publish their terminal records. After an outage it resumes unevaluated UTC
   hours in order, independently of forge posting. The outbox retries prepared
   reports and explicit refusals, including rate limits. An ambiguous write stays
-  pending while recent comments are checked for its marker and original writer.
+  pending while reconciliation checks bounded pages for its marker and original
+  writer. It saves the next page after each read and settles a match immediately.
   After verifying the original sender stopped before dispatch or the forge
   definitively refused the write, requeue it with `hgl-ai build speed
   --retry-report YYYYMMDDTHH0000Z --confirmed-unsent` using the coordinator credential.
-  Older windows, trimmed carry-ins, legacy samples and unreadable or missing
-  inputs produce partial coverage in the table and JSON.
+  Windows outside carry-in archive retention, trimmed carry-ins, legacy samples,
+  and unreadable or missing inputs produce partial coverage in the table and
+  JSON. An orphan with a retained delivery can still publish its result. An
+  orphan whose delivery is gone makes the affected window partial, and later
+  hours continue.
 
   The first fully covered hour with authenticated builder completions and a release
   repository median strictly under 15 minutes on both platforms pages the owner.

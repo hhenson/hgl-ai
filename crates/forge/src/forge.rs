@@ -1859,20 +1859,38 @@ impl<G: Gh> Adapter<'_, G> {
             .ok_or_else(|| crate::invalid("forge did not identify the comment writer"))
     }
 
-    /// Find comments in the outstanding write's reconciliation range. Both providers
-    /// apply their bounded pagination and a server-side time filter.
-    pub async fn issue_comments_since(
+    /// One bounded page in the outstanding write's reconciliation range. The caller
+    /// can settle a match before requesting a later page or checkpoint its position.
+    pub async fn issue_comment_page_since(
         &self,
         repo: &str,
         number: u64,
         since: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<Comment>> {
+        page: std::num::NonZeroU32,
+    ) -> Result<IssueCommentPage> {
         let since = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         match self {
-            Self::Github(f) => f.comments_since(repo, number, &since).await,
-            Self::Forgejo(f) => f.comments_since(repo, number, &since).await,
+            Self::Github(f) => f.comment_page_since(repo, number, &since, page).await,
+            Self::Forgejo(f) => f.comment_page_since(repo, number, &since, page).await,
         }
     }
+}
+
+const COMMENT_SCAN_PAGE_SIZE: usize = 20;
+
+pub struct IssueCommentPage {
+    pub comments: Vec<Comment>,
+    pub has_more: bool,
+}
+
+fn issue_comment_page(body: &str, next_link: bool) -> Result<IssueCommentPage> {
+    let rows: Option<Vec<serde_json::Value>> =
+        serde_json::from_str(body).map_err(|_| crate::invalid("invalid issue comment page"))?;
+    let rows = rows.unwrap_or_default();
+    Ok(IssueCommentPage {
+        has_more: !rows.is_empty() && (next_link || rows.len() >= COMMENT_SCAN_PAGE_SIZE),
+        comments: rows.iter().map(Comment::from_rest).collect(),
+    })
 }
 
 /// The credential a Git push of `repo`'s branch to `url` is made with: the repository

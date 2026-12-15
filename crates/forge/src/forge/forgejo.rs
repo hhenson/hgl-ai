@@ -919,22 +919,25 @@ impl<'a> ForgejoForge<'a> {
         serde_json::from_str(&reply.body).map_err(|_| resp("comment writer", "invalid JSON"))
     }
 
-    pub(super) async fn comments_since(
+    pub(super) async fn comment_page_since(
         &self,
         repo: &str,
         number: u64,
         since: &str,
-    ) -> Result<Vec<Comment>> {
+        page: std::num::NonZeroU32,
+    ) -> Result<super::IssueCommentPage> {
         let api = self.repo_api(repo)?;
-        Ok(self
-            .list(
-                "recent issue comments",
-                &format!("{api}/issues/{number}/comments?since={since}"),
-            )
+        let url = self.url(&format!(
+            "{api}/issues/{number}/comments?limit={}&since={since}&page={page}",
+            super::COMMENT_SCAN_PAGE_SIZE
+        ));
+        let reply = self
+            .fetch(&url, http::JSON, MAX_JSON, "recent issue comments")
             .await?
-            .iter()
-            .map(Comment::from_rest)
-            .collect())
+            .ok_or_else(|| not_found("recent issue comments"))?;
+        // Reconstruct the next page on this repository rather than following a URL.
+        let has_next = http::next_link(&reply).is_ok_and(|next| next.is_some());
+        super::issue_comment_page(&reply.body, has_next)
     }
 
     pub(super) async fn intake_issues(&self, repo: &str) -> Result<Vec<Value>> {

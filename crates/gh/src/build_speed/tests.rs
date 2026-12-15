@@ -177,14 +177,14 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
         })).unwrap();
         (run, job)
     };
-    let submit = async |job: &BuildJob| {
+    let submit = async |job: &BuildJob, delivery_id: &str| {
         let note = request::note_to(
             Seat::new("controller").unwrap(),
             Seat::new("builder-worker").unwrap(),
             job,
         )
         .unwrap();
-        bus.send(&note).await.unwrap().seq
+        bus.send_with_id(&note, delivery_id).await.unwrap().seq
     };
     let prove = async |run: &Summary, job: &BuildJob, delivery| {
         let completion = BuildCompletion {
@@ -213,8 +213,8 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
     };
     let (linux, linux_job) = fixture("linux", 11, 8);
     let (mac, mac_job) = fixture("macos", 10, 8);
-    let linux_seq = submit(&linux_job).await;
-    let mac_seq = submit(&mac_job).await;
+    let linux_seq = submit(&linux_job, "linux-finish").await;
+    let mac_seq = submit(&mac_job, "mac-finish").await;
     prove(&linux, &linux_job, linux_seq).await;
     store::run_put(&bus, &mac).await.unwrap();
     let report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
@@ -229,10 +229,24 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
     );
 
     let (mut slow, slow_job) = fixture("linux", 150, 40);
-    let slow_seq = submit(&slow_job).await;
+    let old_delivery = submit(&slow_job, "orphaned-delivery").await;
     slow.status = BuildStatus::Stopped;
     slow.reason = Some(store::RESTARTED.into());
     store::run_put(&bus, &slow).await.unwrap();
+    let broker = async_nats::jetstream::new(async_nats::connect(bus.url()).await.unwrap());
+    let notes = broker.get_stream(STREAM_NOTES).await.unwrap();
+    assert!(notes.delete_message(old_delivery).await.unwrap());
+    let unresolved = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+    assert_eq!(unresolved.coverage.missing_requests, 1);
+    assert!(!unresolved.awaiting_completions());
+    assert_eq!(unresolved.freeze_lift, None);
+    let later = Windows::new(end + TimeDelta::hours(3), Duration::from_secs(3600)).unwrap();
+    let later = read(&bus, later, now + TimeDelta::hours(3), RELEASE_REPO)
+        .await
+        .unwrap();
+    assert!(later.coverage.complete);
+    let slow_seq = submit(&slow_job, "recovered-delivery").await;
+    assert!(slow_seq > old_delivery);
     let mut report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
     report.coverage.historical_gap = true;
     assert!(report.awaiting_completions());
@@ -249,4 +263,10 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
     assert_eq!(report.rows[0].current.median_ms, Some(480_000.0));
     assert_eq!(report.coverage.missing_runs, 1);
     assert_eq!(report.freeze_lift, None);
+    let outside_archive = read(&bus, windows, now + TimeDelta::days(10), RELEASE_REPO)
+        .await
+        .unwrap();
+    assert_eq!(outside_archive.coverage.missing_runs, 0);
+    assert!(outside_archive.coverage.historical_gap);
+    assert_eq!(outside_archive.freeze_lift, None);
 }

@@ -65,17 +65,24 @@ impl Sample {
     }
 }
 
+pub struct ArchivedGateRuns {
+    pub ids: Vec<String>,
+    pub covers_window: bool,
+}
+
 /// Detect potential gate executions already archived by the count-based trim. The archive
 /// is absence evidence only: its rows cannot supply durations or authorize a page.
 pub async fn archived_gate_ids(
     bus: &Bus,
     after: DateTime<Utc>,
     through: DateTime<Utc>,
+    observed_at: DateTime<Utc>,
     include: impl Fn(&str, Platform) -> bool,
-) -> Result<Vec<String>, StoreError> {
+) -> Result<ArchivedGateRuns, StoreError> {
     let mut ids = Vec::new();
+    let oldest = observed_at.timestamp().div_euclid(3600) - HOURS + 1;
     let last = through.timestamp().div_euclid(3600);
-    let first = after.timestamp().div_euclid(3600).max(last - HOURS + 1);
+    let first = after.timestamp().div_euclid(3600).max(oldest);
     for hour in first..=last {
         let mut shard = 0;
         while let Some(entry) = bus.state_get(&key(hour, shard)).await? {
@@ -93,7 +100,11 @@ pub async fn archived_gate_ids(
             shard += 1;
         }
     }
-    Ok(ids)
+    Ok(ArchivedGateRuns {
+        ids,
+        // The sample timestamps have whole-second precision and the lower bound is exclusive.
+        covers_window: after.timestamp() >= oldest * 3600 - 1,
+    })
 }
 
 type Samples = BTreeMap<String, Sample>;

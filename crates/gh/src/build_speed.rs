@@ -242,6 +242,17 @@ pub async fn read(
         if row_index(run, &repos).is_none() || !can_end_in(run, windows.end) {
             continue;
         }
+        // A saved result of this execution can predate the confirmed orphan stop.
+        // Later windows cannot contain such a result, even if the stop row survives.
+        if store::is_orphan_stop(run)
+            && run
+                .ended_at
+                .as_deref()
+                .and_then(parse_stamp)
+                .is_some_and(|stop| stop <= windows.previous_start)
+        {
+            continue;
+        }
         let pending = awaiting_terminal(run);
         if !pending && !matches!(run.status, BuildStatus::Pass | BuildStatus::Fail) {
             continue;
@@ -309,6 +320,7 @@ pub async fn read(
         bus,
         windows.previous_start,
         windows.end,
+        observed_at,
         |repo, platform| {
             repos.iter().any(|r| r.eq_ignore_ascii_case(repo)) && PLATFORMS.contains(&platform)
         },
@@ -316,14 +328,21 @@ pub async fn read(
     .await
     .map_err(crate::builds::store_err)?;
     let included: BTreeSet<_> = runs.iter().map(|run| run.id.as_str()).collect();
+    coverage.historical_gap |= !archived.covers_window;
     missing_runs.extend(
         archived
+            .ids
             .into_iter()
             .filter(|id| !included.contains(id.as_str())),
     );
     coverage.missing_runs = missing_runs.len();
     coverage.missing_requests = candidates.len();
-    coverage.pending_runs += candidates.values().filter(|r| awaiting_terminal(r)).count();
+    // An orphan can recover through a matching request, which the note scan joins above.
+    // A stopped row with no delivery is a coverage gap, not outstanding work.
+    coverage.pending_runs += candidates
+        .values()
+        .filter(|r| store::active(r.status))
+        .count();
     coverage.complete &= !coverage.historical_gap
         && !coverage.scan_changed
         && coverage.missing_requests == 0

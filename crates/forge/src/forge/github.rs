@@ -1043,21 +1043,20 @@ impl<G: Gh> GithubForge<'_, G> {
         self.get("user").await
     }
 
-    pub(super) async fn comments_since(
+    pub(super) async fn comment_page_since(
         &self,
         repo: &str,
         number: u64,
         since: &str,
-    ) -> Result<Vec<Comment>> {
+        page: std::num::NonZeroU32,
+    ) -> Result<super::IssueCommentPage> {
         let path = format!(
-            "repos/{}/issues/{number}/comments?per_page=100&since={since}",
-            self.full(repo)
+            "repos/{}/issues/{number}/comments?per_page={}&since={since}&page={page}",
+            self.full(repo),
+            super::COMMENT_SCAN_PAGE_SIZE,
         );
-        let pages = self.get_pages(&path).await?;
-        Ok(exec::flatten(pages)
-            .iter()
-            .map(Comment::from_rest)
-            .collect())
+        let body = self.read_bounded(&path, 4 << 20).await?;
+        super::issue_comment_page(&body, false)
     }
 
     async fn get(&self, relative: &str) -> Result<Value> {
