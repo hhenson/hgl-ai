@@ -299,6 +299,7 @@ fn build_bridge(
             importer,
             Some(hgl_ai_roles::NotePublishers {
                 assign: super::note::bridge_assignment,
+                stage_review: |seat, request| Box::pin(super::gh::stage_review(seat, request)),
                 route_review: |g, note| {
                     hgl_ai_gh::routing::redirect(g, note, &[]).map_err(|e| e.to_string())
                 },

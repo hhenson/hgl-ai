@@ -3,6 +3,7 @@
 
 use hgl_ai_build_client::store::{self, ReviewSource};
 use hgl_ai_bus::Bus;
+pub use hgl_ai_proto::build::PrRecipe;
 use hgl_ai_proto::build::{ImportedRecipe, ReviewRecipe};
 use hgl_ai_proto::task_tree::TaskFile;
 use hgl_ai_proto::{Kind, Note, Seat};
@@ -119,24 +120,6 @@ async fn publish(
         .await
         .map_err(|e| e.to_string())?;
     Ok(ImportedRecipe { repo, revision })
-}
-
-/// A review recipe named by its pull request and a commit on it (hgl-ai#1550): no
-/// checkout is needed, the recipe is read from the forge.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrRecipe {
-    /// Repository whose recipe will be staged.
-    pub repo: String,
-    /// Repository containing the pull request, when different from `repo`.
-    pub source_repo: Option<String>,
-    pub pr: u64,
-    pub head: String,
-}
-
-impl PrRecipe {
-    pub fn source_repo(&self) -> &str {
-        self.source_repo.as_deref().unwrap_or(&self.repo)
-    }
 }
 
 /// The forge reads [`read_pr_recipe`] makes.

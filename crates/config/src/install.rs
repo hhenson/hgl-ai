@@ -199,6 +199,11 @@ pub fn account_home(home: &Path) -> bool {
         && home.to_str().is_some_and(|s| !s.contains(char::is_control))
 }
 
+#[cfg(unix)]
+fn trusted_owner_and_mode(uid: u32, mode: u32) -> bool {
+    uid == 0 && mode & 0o022 == 0
+}
+
 fn trusted_profile_path(path: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
@@ -212,7 +217,7 @@ fn trusted_profile_path(path: &Path) -> std::io::Result<bool> {
             Err(e) => return Err(e),
         };
         #[cfg(unix)]
-        let unsafe_owner_or_mode = meta.uid() != 0 || meta.mode() & 0o022 != 0;
+        let unsafe_owner_or_mode = !trusted_owner_and_mode(meta.uid(), meta.mode());
         #[cfg(not(unix))]
         let unsafe_owner_or_mode = true;
         if unsafe_owner_or_mode || (last && !meta.is_file()) || (!last && !meta.is_dir()) {
@@ -256,10 +261,38 @@ impl CommitIdentity {
     }
 }
 
-#[cfg(all(test, feature = "test-profile"))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn even_the_root_directory_requires_a_protected_root_owner() {
+        use super::trusted_owner_and_mode;
+        assert!(trusted_owner_and_mode(0, 0o40755));
+        assert!(!trusted_owner_and_mode(1000, 0o40755));
+        assert!(!trusted_owner_and_mode(65534, 0o40755));
+        assert!(!trusted_owner_and_mode(0, 0o40775));
+        assert!(!trusted_owner_and_mode(0, 0o40757));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_absent_profile_below_an_untrusted_directory_cannot_select_defaults() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = tempfile::tempdir().unwrap();
+        // Exercise a real non-root owner when possible, unsafe mode when run as root.
+        if base.path().metadata().unwrap().uid() == 0 {
+            std::fs::set_permissions(base.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        }
+        assert!(matches!(
+            super::InstallProfile::load_at(base.path()),
+            Err(super::ConfigError::Read { source, .. })
+                if source.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+    }
+
     /// hgl-ai#1871: `--all-features` selects the feature in a release build too. The
     /// recipe's `release-profile-override-integration` step runs this there.
+    #[cfg(feature = "test-profile")]
     #[test]
     fn test_profile_override_is_compiled_only_into_dev_builds() {
         assert_eq!(cfg!(test_profile_override), cfg!(debug_assertions));

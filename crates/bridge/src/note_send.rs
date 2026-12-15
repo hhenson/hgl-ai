@@ -18,7 +18,7 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
 use hgl_ai_bus::MAX_NOTE_BYTES;
-pub use hgl_ai_proto::build::{ImportedRecipe, ReviewRecipe};
+pub use hgl_ai_proto::build::{ImportedRecipe, PrRecipe, ReviewRecipe};
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Kind, Note, NotePriority, Seat, TaskClass};
 use serde::{Deserialize, Serialize};
@@ -168,6 +168,13 @@ pub trait Handler: Sync {
     ) -> Pin<Box<dyn Future<Output = Result<ImportedRecipe, String>> + Send + '_>> {
         Box::pin(async { Err("review recipe imports are unavailable in this turn".into()) })
     }
+
+    fn import_pr_review(
+        &self,
+        _request: PrRecipe,
+    ) -> futures::future::BoxFuture<'_, Result<u64, String>> {
+        Box::pin(async { Err("PR review imports are unavailable in this turn".into()) })
+    }
 }
 
 /// One turn's private listener.
@@ -270,6 +277,10 @@ impl Endpoint {
                         () = &mut deadline => return,
                         result = handler.import_review(review_recipe) => encode_reply(result),
                     },
+                    Command::PrReview { pr_review } => tokio::select! {
+                        () = &mut deadline => return,
+                        result = handler.import_pr_review(pr_review) => encode_reply(result),
+                    },
                 },
                 Ok(_) => encode_reply::<()>(Err("the send endpoint refused the turn token".into())),
                 Err(e) => encode_reply::<()>(Err(format!("not a turn request: {e}"))),
@@ -297,6 +308,7 @@ struct Request {
 enum Command {
     Note { draft: Box<Draft> },
     Recipe { review_recipe: ReviewRecipe },
+    PrReview { pr_review: PrRecipe },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -338,6 +350,14 @@ pub async fn submit_review(
     review_recipe: ReviewRecipe,
 ) -> Result<ImportedRecipe, String> {
     exchange(endpoint, token, Command::Recipe { review_recipe }).await
+}
+
+pub async fn submit_pr_review(
+    endpoint: &str,
+    token: &str,
+    pr_review: PrRecipe,
+) -> Result<u64, String> {
+    exchange(endpoint, token, Command::PrReview { pr_review }).await
 }
 
 async fn exchange<T: serde::de::DeserializeOwned>(
@@ -541,6 +561,20 @@ mod tests {
         let mut invalid = review;
         invalid["active"] = true.into();
         assert!(serde_json::from_value::<Request>(invalid).is_err());
+
+        let pr = serde_json::json!({
+            "token": "fixture", "pr_review": {"repo": "demo", "head": "b".repeat(40), "pr": 7}
+        });
+        let request: Request = serde_json::from_value(pr.clone()).unwrap();
+        assert!(matches!(request.command, Command::PrReview { .. }));
+        for field in ["active", "seat", "imported_by", "lander_user", "file"] {
+            let mut invalid = pr.clone();
+            invalid["pr_review"][field] = "forged".into();
+            assert!(
+                serde_json::from_value::<Request>(invalid).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]
