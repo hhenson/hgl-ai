@@ -374,10 +374,12 @@ hgl-ai ...` (`server user add`, `doctor`).
 ### Lander service
 
 **First handover only — hgl-ai (#2153).** The operator retains responsibility
-through acceptance. Keep every switch off during preparation. Owner-authored
-merges, tags and publication stay with the owner. The restricted `sudo` helper
-remains an exception path after an exclusive handoff. Never run it alongside
-the service. The controller needs no new credential or grant.
+through acceptance. Keep every switch off during preparation. Before selection
+or enablement, reconcile these checks with landed L1 (#2253) and reviewed
+L2 (#2281). Owner-authored merges, tags and publication stay with the owner.
+The restricted `sudo` helper remains an exception path after an exclusive
+handoff. Never run it alongside the service. The controller needs no new
+credential or grant.
 
 **Reviewed bootstrap.** After L1 and L2 land, the authorized operator records
 the following on #2148. Keep secrets and private paths out of the record.
@@ -405,9 +407,11 @@ the following on #2148. Keep secrets and private paths out of the record.
 **Exclusive switch.** Stop new asks. Reconcile or withdraw open asks and
 finish outstanding landing journals and notifications. Disable the operator's
 `forge-land.sh` path for hgl-ai and verify it has drained **before** switching
-the repository on. The script takes no service lease. Confirm no train,
-coordinator landing, timer or other runner. With the landing configuration
-still off, require `hgl-ai doctor --landing-released hgl-ai` to report no lease.
+the repository on. The script takes no service lease. With **all runners
+stopped** (including the unit, train, timers and coordinator landing) and the
+switch still off, save `hgl-ai doctor --landing-released hgl-ai` on #2148.
+Require `lock.land.hgl-ai` absent in `HGL_LOCKS`. A held or unreadable lease
+blocks the switch.
 
 Set `lander_serves = true` only in `[github.gate.hgl-ai]`, with `train` and
 `coordinator_lands` false. List hgl-ai in `github.repos`. Match the complete
@@ -432,14 +436,33 @@ is a separate cutover prerequisite. An operator SSH result cannot establish
 lander access. Run the lander checks through the authorized host procedure
 with the unit's environment. No general account command grant is assumed.
 
-L1 requires an enabled repository. With no open asks or unfinished work,
-after protection and preflight pass, start the unit without enabling it at
-boot. Its `ExecStartPre` repeats preflight as the actual service user. Require
-that journal evidence and both running checks on a **new** heartbeat at
-`controller.runbook.lander.heartbeat` before allowing fixture traffic.
+**Runtime evidence on #2148.** L1 requires an enabled repository. Keep the
+queue empty and all asks paused through these checks.
 
-**Acceptance record on #2148.** Record UTC times, PR, head, base, tree,
-ask stream/sequence and before/after evidence for each step.
+1. After protection and preflight pass, confirm no unfinished work. Before
+   starting the unit, save the revision from
+   `hgl-ai --json state get controller.runbook.lander.heartbeat` or record
+   confirmed absence. Stop on a read error.
+2. Start the unit without enabling it at boot. Save the `ExecStartPre`
+   journal evidence from the actual service user. Record the UTC process
+   start and active PID from `systemctl show hgl-ai-lander.service`
+   (`ExecMainStartTimestamp` and `MainPID`).
+3. Require both `doctor --landing lander` and `doctor --landing coord` to
+   pass on a fresh heartbeat **published after that start**. Repeat the JSON
+   read immediately before and after the two checks to bind their output to
+   one revision. If it changes, capture a consistent set again. Require a
+   higher revision than the pre-start record when present, `last_round`
+   after start and both reported PIDs equal to the active `MainPID`. Recheck
+   that the process start and PID are unchanged. Save the revision, UTC
+   heartbeat time, PID, agreed full commit and gate digest together. A
+   restart invalidates this evidence. Keep fixture and ordinary traffic
+   paused until the checks pass.
+
+**Per-ask evidence on #2148.** Record the refusal fixture and each eligible
+landing separately. Match `controller.runbook.lander.ask.<stream>.<seq>` and
+its contents to the exact Notes stream, sequence, repository, PR and full
+head. Save UTC times, base, tree, state, reason and before/after evidence
+for each ask. The global heartbeat proves only service health.
 
 1. Use a dedicated open, non-owner hgl-ai fixture with no eligible clean
    receipt or carry. Keep review intake paused for that fixture. Confirm
@@ -475,10 +498,11 @@ ask stream/sequence and before/after evidence for each step.
    Record L3's per-ask observation separately from heartbeat health.
 3. **Rollback drill.** Stop asks, finish partial work, switch hgl-ai off in
    every copy and stop and disable the unit (last served repository). Verify
-   inactive, no remaining work and `doctor --landing-released hgl-ai` reports
-   `lock.land.hgl-ai` absent in `HGL_LOCKS`. A held or unreadable lease blocks
-   handback. Only then resume and verify the operator runner. Repeat the
-   exclusive switch before enabling the accepted unit at boot.
+   inactive and no remaining work. With **all runners stopped**, save a new
+   `hgl-ai doctor --landing-released hgl-ai` result on #2148 before handback.
+   Require `lock.land.hgl-ai` absent in `HGL_LOCKS`. A held or unreadable
+   lease blocks handback. Only then resume and verify the operator runner.
+   Repeat the exclusive switch before enabling the accepted unit at boot.
 4. Exercise 24 hours with owner and operator disconnected. Record a normal
    landing, a refused or failed action and its recovery or alert, controller
    deployment of the landed commit, service health and the reviewed Mac
