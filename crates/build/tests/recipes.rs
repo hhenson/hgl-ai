@@ -2407,6 +2407,8 @@ fn only_the_linux_two_uid_check_needs_podman_for_hub_users() {
         "packaging/hub-deploy/common.sh",
         "packaging/hub-deploy/hgl-ai-deploy",
         "packaging/hgl-approve-and-merge",
+        "packaging/hgl-buildwatch",
+        "packaging/hgl-builder-step",
     ] {
         assert!(
             selected(&r, Platform::Linux, &[changed])

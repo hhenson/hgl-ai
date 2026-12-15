@@ -27,43 +27,91 @@ snapshot() {
     manifest "$next/new" > "$next/new/digests"
 }
 
-dispatch() {
+record_dispatch() {
     kind=$1
-    expected=$2
-    shift 2
-    run_probe wrapper "$server" "$script" "$@" > "$state/dispatch" || die "$kind probe failed ($?)"
-    # All expected words are fixed here. Compare each argument separately.
-    printf '%s\000' $config $expected | /usr/bin/cmp -s - "$state/dispatch" ||
+    want=$2
+    mode=$3
+    shift 3
+    rc=0
+    run_probe "$mode" "$server" "$script" "$@" > "$state/dispatch" || rc=$?
+    [ "$rc" = "$want" ] || die "$kind probe returned $rc, expected $want"
+}
+
+expect_args() {
+    printf '%s\000' "$@" | /usr/bin/cmp -s - "$state/dispatch" ||
         die "wrong $kind dispatch"
+}
+
+landing_dispatch() {
+    expected=$2
+    route=$1
+    shift 2
+    record_dispatch "$route" 0 wrapper "$@"
+    # Expected words are fixed below, with no whitespace within an argument.
+    expect_args --config /etc/hgl-ai/landing.toml $expected
+}
+
+validate_landing() {
+    printf '%s\n' '#!/bin/sh' 'printf "%s\000" "$@"' > "$probe/record-args"
+    /usr/bin/chmod 0755 "$probe/record-args"
+    head=0123456789abcdef0123456789abcdef01234567
+    main=abcdef0123456789abcdef0123456789abcdef01
+    landing_dispatch landing 'gh check-train-local demo' --check-train demo
+    review="build recipe import --review --repo demo --pr 1 --head $head --imported-by probe"
+    landing_dispatch review "$review" --review-recipe demo 1 "$head" probe
+    landing_dispatch source "$review --source-repo upstream" --review-recipe demo 1 "$head" probe upstream
+    landing_dispatch merge "gh approve-and-merge demo 1 $head $main" demo 1 "$head" "$main"
+    landing_dispatch stale '--json gh release-stale-local demo --dry-run' --release-stale demo check json
+    landing_dispatch stale 'gh release-stale-local demo' --release-stale demo release text
+}
+
+validate_watcher() {
+    # The config query returns a private fixture directory. The terminal
+    # command records argv and gives the watermark branch a distinct result.
+    printf '%s\n' '#!/bin/sh' "data=$probe" > "$probe/record-args"
+    /usr/bin/cat >> "$probe/record-args" <<'EOF'
+if [ "$#" = 3 ] && [ "$1" = config ] && [ "$2" = path ] && [ "$3" = data-dir ]; then
+    echo "$data"
+    exit 0
+fi
+printf '%s\000' "$@"
+if [ -s "$data/buildwatch.last" ]; then exit 37; fi
+EOF
+    /usr/bin/chmod 0755 "$probe/record-args"
+    record_dispatch watcher 0 wrapper
+    expect_args build watch
+    printf '%s\n' 'fixture watermark' > "$probe/buildwatch.last"
+    /usr/bin/chmod 0644 "$probe/buildwatch.last"
+    record_dispatch watcher 37 wrapper
+    expect_args build watch --after 'fixture watermark'
+}
+
+validate_builder() {
+    for result in 0 38; do
+        printf '%s\n' '#!/bin/sh' 'printf "%s\000" "$@"' "exit $result" > "$probe/record-args"
+        /usr/bin/chmod 0755 "$probe/record-args"
+        record_dispatch builder "$result" builder FIXTURE=1 /usr/bin/true 'two words'
+        expect_args --reuid=1000 --regid=1000 --clear-groups --no-new-privs \
+            /usr/bin/env -i HOME=/work/home USER=ubuntu LOGNAME=ubuntu \
+            PATH=/usr/local/bin:/usr/bin:/bin RUSTUP_HOME=/opt/rustup GIT_TERMINAL_PROMPT=0 \
+            FIXTURE=1 /usr/bin/true 'two words'
+    done
 }
 
 validate_scripts() {
     for dest in $files; do
         name=${dest##*/}
         [ "$dest" != "$binary" ] || continue
-        script=$base/$name
-        /usr/bin/rm -f "$script"
+        script=$probe/$name
         /usr/bin/ln "$next/new/$name" "$script"
         [ "$(/usr/bin/head -c 10 "$script")" = '#!/bin/sh' ] &&
             as_service "$server" /bin/sh -n "$script" || die "invalid script $name"
         case $name in
-            hgl-approve-and-merge)
-                # A standalone script also works on hosts whose coreutils
-                # executables select their command by argv[0].
-                printf '%s\n' '#!/bin/sh' 'printf "%s\000" "$@"' > "$base/record-args"
-                /usr/bin/chmod 0755 "$base/record-args"
-                sha=0123456789abcdef0123456789abcdef01234567
-                config='--config /etc/hgl-ai/landing.toml'
-                dispatch landing 'gh check-train-local demo' --check-train demo
-                dispatch review "build recipe import --review --repo demo --pr 1 --head $sha --imported-by probe" \
-                    --review-recipe demo 1 "$sha" probe
-                dispatch merge "gh approve-and-merge demo 1 $sha $sha" demo 1 "$sha" "$sha"
-                /usr/bin/rm "$base/record-args"
-                ;;
-            hgl-buildwatch) /usr/bin/grep -Fq 'exec hgl-ai build watch' "$script" || die 'invalid watcher' ;;
-            hgl-builder-step) /usr/bin/grep -Fq 'exec /usr/bin/setpriv' "$script" || die 'invalid step' ;;
+            hgl-approve-and-merge) validate_landing ;;
+            hgl-buildwatch) validate_watcher ;;
+            hgl-builder-step) validate_builder ;;
         esac
-        /usr/bin/rm "$script"
+        /usr/bin/rm "$script" "$probe/record-args"
     done
 }
 
@@ -106,16 +154,17 @@ check() {
     /usr/bin/rm -rf "$next"
     /usr/bin/mkdir "$next"
     snapshot
+    probe=$(/usr/bin/mktemp -d "$base/probe.XXXXXXXX")
+    trap '/usr/bin/rm -rf "$probe"; /usr/bin/rm -f "$state/report" "$state/version" "$state/dispatch" "$state/setpriv"' EXIT
+    /usr/bin/chmod 0711 "$probe"
     validate_scripts
-    /usr/bin/rm -f "$base/hgl-ai"
-    /usr/bin/ln "$next/new/hgl-ai" "$base/hgl-ai"
-    trap '/usr/bin/rm -f "$base/hgl-ai" "$state/report" "$state/version"' EXIT
+    /usr/bin/ln "$next/new/hgl-ai" "$probe/hgl-ai"
     candidate=
     refused=0
     for entry in $services; do
         diagnose "$binary" installed
         [ "$id" = "$installed" ] || die 'installed stamp changed'
-        diagnose "$base/hgl-ai" candidate
+        diagnose "$probe/hgl-ai" candidate
         candidate=${candidate:-$id}
         [ "$candidate" = "$id" ] || die 'inconsistent candidate stamp'
         /usr/bin/jq -en --slurpfile before "$state/installed" --slurpfile after "$state/candidate" '

@@ -35,6 +35,12 @@ refuse() {
     cat out
 }
 
+assert_clean() {
+    [ -z "$(find "$base" -mindepth 1 -maxdepth 1 ! -name private -print)" ] ||
+        { echo 'exposed probe files remain' >&2; exit 1; }
+    [ ! -e "$state/dispatch" ] && [ ! -e "$state/setpriv" ]
+}
+
 # Before configuration exists, only usage errors are possible for bad verbs.
 refuse ./deploy status extra
 [ "$result" = 2 ]
@@ -51,6 +57,8 @@ service $(id -nu 3) /client
 train $(id -nu 3) $(id -nu 5) demo
 file /usr/local/bin/hgl-ai
 file /usr/local/libexec/hgl-approve-and-merge
+file /usr/local/bin/hgl-buildwatch
+file /usr/local/bin/hgl-builder-step
 EOF
 read_profile
 identities
@@ -106,7 +114,12 @@ sed '/^cd \//d; s|    /usr/local/bin/hgl-ai --config|    ./usr/local/bin/hgl-ai 
     "$src/../hgl-approve-and-merge" > "$other"
 echo '# original' >> "$other"
 chmod 0755 "$binary" "$other"
-sha256sum "$binary" "$other" > original
+for name in hgl-buildwatch hgl-builder-step; do
+    install -m 0755 "$src/../$name" "./usr/local/bin/$name"
+    cp "$src/../$name" "stage/$name"
+    chown 1 "stage/$name"
+done
+sha256sum $files > original
 (lock_state; bootstrap)
 export POISON=1
 ./deploy status | grep '^installed aaaaaaaaaaaa$'
@@ -134,6 +147,8 @@ unshare --setuid 1 sh -ec 'test -w stage/hgl-ai && test ! -w usr/local/bin/hgl-a
 ./deploy status > out
 grep '^artifact hgl-ai$' out
 grep '^artifact hgl-approve-and-merge$' out
+grep '^artifact hgl-buildwatch$' out
+grep '^artifact hgl-builder-step$' out
 touch refuse-train
 refuse ./deploy check
 grep 'installed landing check failed' out
@@ -151,8 +166,44 @@ grep 'invalid script' out
 sed 's/import --review/import --broken/' wrapper > stage/hgl-approve-and-merge
 refuse ./deploy check
 grep 'wrong review dispatch' out
+assert_clean
+sed 's/gh approve-and-merge "$@"/gh approve-and-merge "$1" "$2" "$4" "$3"/' wrapper > stage/hgl-approve-and-merge
+refuse ./deploy check
+grep 'wrong merge dispatch' out
+sed 's/ --source-repo "$source_repo"//' wrapper > stage/hgl-approve-and-merge
+refuse ./deploy check
+grep 'wrong source dispatch' out
+sed 's/release-stale-local/broken-stale/' wrapper > stage/hgl-approve-and-merge
+refuse ./deploy check
+grep 'wrong stale dispatch' out
 cp wrapper stage/hgl-approve-and-merge
+printf '%s\n' '#!/bin/sh' '# exec hgl-ai build watch' 'exit 1' > stage/hgl-buildwatch
+refuse ./deploy check
+grep 'watcher probe returned' out
+assert_clean
+sed 's/--after/--broken/' "$src/../hgl-buildwatch" > stage/hgl-buildwatch
+refuse ./deploy check
+grep 'wrong watcher dispatch' out
+sed 's/exec hgl-ai build watch --after "$after"/hgl-ai build watch --after "$after" || exit 0/' \
+    "$src/../hgl-buildwatch" > stage/hgl-buildwatch
+refuse ./deploy check
+grep 'watcher probe returned 0, expected 37' out
+cp "$src/../hgl-buildwatch" stage/hgl-buildwatch
+printf '%s\n' '#!/bin/sh' '# exec /usr/bin/setpriv' 'exit 1' > stage/hgl-builder-step
+refuse ./deploy check
+grep 'builder probe returned' out
+assert_clean
+sed 's/--clear-groups/--keep-groups/' "$src/../hgl-builder-step" > stage/hgl-builder-step
+refuse ./deploy check
+grep 'wrong builder dispatch' out
+assert_clean
+sed 's|^exec /usr/bin/setpriv|/usr/bin/setpriv|; s/"$@"$/"$@" || exit 0/' \
+    "$src/../hgl-builder-step" > stage/hgl-builder-step
+refuse ./deploy check
+grep 'builder probe returned 0, expected 38' out
+cp "$src/../hgl-builder-step" stage/hgl-builder-step
 ./deploy check
+assert_clean
 sed s/existing/different/ good > stage/hgl-ai
 refuse ./deploy check
 grep 'installed .*existing' out

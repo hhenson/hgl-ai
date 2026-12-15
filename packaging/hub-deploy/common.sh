@@ -133,10 +133,12 @@ run_probe() (
         nnp=
         set -- /usr/bin/sudo -n -u "$1" -- "$prefix/usr/local/libexec/hgl-approve-and-merge" --check-train "$2"
     fi
+    drop=/usr/bin/setpriv
+    if [ "$mode" = builder ]; then drop=$state/setpriv; fi
     set -- /usr/bin/prlimit --fsize=8388608:8388608 -- \
-        /usr/bin/setpriv --reuid="$uid" --regid="$(/usr/bin/id -g "$who")" --init-groups $nnp \
+        "$drop" --reuid="$uid" --regid="$(/usr/bin/id -g "$who")" --init-groups $nnp \
         /usr/bin/env -i HOME="$service_home" USER="$who" LOGNAME="$who" \
-        PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$uid" \
+        PATH="$prefix/usr/local/bin:/usr/bin:/bin" XDG_RUNTIME_DIR="/run/user/$uid" \
         "$@"
     if [ "$mode" = wrapper ]; then
         # Exercise the actual script without importing a recipe or landing.
@@ -145,7 +147,17 @@ run_probe() (
             /usr/bin/mount -n --bind "$1" "$2"
             shift 2
             exec "$@"
-        ' sh "$base/record-args" "$binary" "$@"
+        ' sh "$probe/record-args" "$binary" "$@"
+    elif [ "$mode" = builder ]; then
+        # Keep the real UID drop at a root-private path. Only the call
+        # from the unprivileged builder script should reach the recorder.
+        : > "$drop"
+        set -- /usr/bin/unshare --mount --propagation private /bin/sh -ec '
+            /usr/bin/mount -n --bind /usr/bin/setpriv "$1"
+            /usr/bin/mount -n --bind "$2" /usr/bin/setpriv
+            shift 2
+            exec "$@"
+        ' sh "$drop" "$probe/record-args" "$@"
     fi
     exec /usr/bin/unshare --pid --fork --kill-child \
         /usr/bin/timeout --signal=KILL 120 "$@" 9<&- </dev/null 2>/dev/null
