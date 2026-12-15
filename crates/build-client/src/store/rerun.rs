@@ -201,28 +201,57 @@ fn a_nearly_full_legacy_index_bounds_both_reads_and_the_next_write() {
     assert_eq!(ids.join(" ").len(), 183);
 }
 
-/// Append before the run CAS. Under pressure, evict the oldest non-winner.
-/// A stalled publisher must never push the last verified pass out of view.
+/// Fence a pending publication before removing its ID. A competing terminal
+/// CAS either loses this revision or wins and makes us repeat selection.
+/// An absent run needs the same fence, including any prior delete marker.
+async fn fence_pending(bus: &Bus, failure: &Failure, id: &str) -> Result<bool, StoreError> {
+    let key = run_key(id);
+    let revision = bus.build_revision(&key).await?;
+    let result = match bus.build_get(&key).await? {
+        Some(entry) => {
+            if failure.verified_entry(bus, id, &entry).await?.is_some() {
+                return Ok(false);
+            }
+            bus.build_update_revision(&key, &entry.value, entry.revision)
+                .await
+                .map(|_| ())
+        }
+        None => bus.build_del_revision(&key, revision).await,
+    };
+    match result {
+        Ok(()) => Ok(true),
+        Err(BusError::Conflict { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Refresh the index revision even for a replay. A publisher that observed
+/// the run after an eviction fence must invalidate the evictor's index CAS.
 async fn append(bus: &Bus, key: &str, id: &str, failure: &Failure) -> Result<(), StoreError> {
     for _ in 0..16 {
         let entry = bus.verdict_get(key).await?;
         let (value, rev) = entry.map(|e| (e.value, e.revision)).unwrap_or_default();
         let mut ids: Vec<_> = candidates(&value).collect();
-        if ids.contains(&id) {
-            return Ok(());
-        }
-        if ids.len() == MAX_CANDIDATES {
-            let winner = Box::pin(failure.winner(bus, &value))
-                .await?
-                .and_then(|(v, _)| v.id);
-            let evict = ids
-                .iter()
-                .rposition(|&old| Some(old) != winner.as_deref())
-                .unwrap_or(ids.len() - 1);
-            ids.remove(evict);
-        }
         ids.reverse();
-        ids.push(id);
+        if !ids.contains(&id) {
+            if ids.len() == MAX_CANDIDATES {
+                let winner = Box::pin(failure.winner(bus, &value))
+                    .await?
+                    .and_then(|(v, _)| v.id);
+                // A newer verified pass already preserves the gate and
+                // historical citations. Otherwise the victim could become
+                // the winner before the index CAS.
+                let oldest_won = winner.as_deref() == Some(ids[0]);
+                let evict = usize::from(oldest_won);
+                if (winner.is_none() || oldest_won)
+                    && !Box::pin(fence_pending(bus, failure, ids[evict])).await?
+                {
+                    continue;
+                }
+                ids.remove(evict);
+            }
+            ids.push(id);
+        }
         match bus.verdict_update(key, &ids.join(" "), rev).await {
             Ok(_) => return Ok(()),
             Err(BusError::Conflict { .. }) => continue,
@@ -232,30 +261,38 @@ async fn append(bus: &Bus, key: &str, id: &str, failure: &Failure) -> Result<(),
     Err(StoreError::Other("rerun index changed repeatedly".into()))
 }
 
-pub(super) async fn index(
+pub(super) async fn eligible(
     bus: &Bus,
     job: &BuildJob,
     run: &Summary,
     seq: u64,
-) -> Result<Vec<String>, StoreError> {
-    let mut indexed = Vec::new();
+) -> Result<Vec<Failure>, StoreError> {
+    let mut eligible = Vec::new();
     if run.status != BuildStatus::Pass || !candidate(job) || run.narrowed() || run.reused.is_some()
     {
-        return Ok(indexed);
+        return Ok(eligible);
     }
     let Some(recipe) = run.recipe_rev else {
-        return Ok(indexed);
+        return Ok(eligible);
     };
     for fail in failures(bus, job, run.platform, recipe, Some(seq)).await? {
         if let Some(stored) = recipe_get(bus, &job.repo, Some(recipe)).await?
             && covers(&stored.recipe, job, run, &fail)
         {
-            let id = &fail.completion.job.id;
-            append(bus, &key(&job.repo, job.issue, id), &job.id, &fail).await?;
-            indexed.push(id.clone());
+            eligible.push(fail);
         }
     }
-    Ok(indexed)
+    Ok(eligible)
+}
+
+impl Failure {
+    pub(super) fn id(&self) -> &str {
+        &self.completion.job.id
+    }
+
+    pub(super) async fn index(&self, bus: &Bus, job: &BuildJob) -> Result<(), StoreError> {
+        append(bus, &key(&job.repo, job.issue, self.id()), &job.id, self).await
+    }
 }
 
 /// A path or trigger exclusion is legitimate, an unstarted required step is not.

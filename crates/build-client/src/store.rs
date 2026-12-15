@@ -956,11 +956,13 @@ pub async fn run_put_claimed(
 ) -> Result<bool, StoreError> {
     let key = run_key(&s.id);
     let summary = bounded(s);
+    let mut failures = Vec::new();
     let value = if summary.status.is_final() {
         let Some((summary, proof)) = completion_proof(bus, &summary, job, seq).await? else {
             return Ok(false);
         };
-        let retries = Box::pin(rerun::index(bus, job, &summary, seq)).await?;
+        failures = Box::pin(rerun::eligible(bus, job, &summary, seq)).await?;
+        let retries = failures.iter().map(|f| f.id().to_owned()).collect();
         let record = RunRecord {
             summary,
             completion: Some(proof),
@@ -988,6 +990,12 @@ pub async fn run_put_claimed(
         } else {
             return Ok(false);
         };
+        // Read the run revision first, then reserve each index slot on
+        // every attempt. Eviction fences that revision before dropping a
+        // pending ID, so a displaced write must reserve its slots again.
+        for failure in &failures {
+            Box::pin(failure.index(bus, job)).await?;
+        }
         if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
             return Ok(false);
         }

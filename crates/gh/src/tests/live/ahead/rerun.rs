@@ -105,6 +105,144 @@ async fn rerun_skips_only_unrepresentable_mac_aliases() {
     t.r.stop().await;
 }
 
+enum Publication {
+    BeforeFence,
+    AfterFence,
+    AfterEviction,
+}
+
+#[tokio::test]
+async fn rerun_eviction_and_terminal_publication_preserve_the_only_pass() {
+    for order in [
+        Publication::BeforeFence,
+        Publication::AfterFence,
+        Publication::AfterEviction,
+    ] {
+        let t = Rig::manual(false).await;
+        eviction_race(&t, order).await;
+        t.r.stop().await;
+    }
+}
+
+async fn eviction_race(t: &Rig, order: Publication) {
+    use hgl_ai_proto::build::{StepStatus, StepSummary, reply_seat, run_key};
+    let bus = &t.r.b;
+    let report = t.ask("7").await;
+    let mut job = t.jobs().await.remove(0);
+    let mut run = t.run(&job).await;
+    run.tree = Some(report.positions[0].tree.clone());
+    run.base_sha.clone_from(&job.base);
+    run.total_steps = Some(1);
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    run.status = BuildStatus::Fail;
+    assert!(
+        runs::verdict_put_claimed(bus, &job, &run, None, 41)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, &run, &job, 41).await.unwrap());
+    let failed = job.id.clone();
+    let hint = runs::rerun::key("demo", 7, &failed);
+    job.at_ready = false;
+    job.verdict = None;
+    run.status = BuildStatus::Pass;
+    run.steps[0].status = StepStatus::Pass;
+    let candidate = |seq: u64| {
+        let mut job = job.clone();
+        job.id = format!("20261214-123456-{seq:06x}");
+        job.reply_to = reply_seat(&job.id).unwrap();
+        let mut run = run.clone();
+        run.id.clone_from(&job.id);
+        (job, run)
+    };
+    // Hold the oldest publisher at its terminal CAS. Cover both an
+    // absent run and a previously published progress row.
+    let (first, pass) = candidate(42);
+    if matches!(order, Publication::AfterEviction) {
+        let mut progress = pass.clone();
+        progress.status = BuildStatus::Running;
+        runs::run_put(bus, &progress).await.unwrap();
+    }
+    let key = run_key(&first.id);
+    let publish = bus.pause_write_fixture(&key, 0);
+    let oldest = runs::run_put_claimed(bus, &pass, &first, 42);
+    tokio::pin!(oldest);
+    tokio::select! {
+        _ = publish.wait() => {}
+        result = &mut oldest => panic!("missed first terminal CAS: {result:?}"),
+    }
+    for seq in 43..=49 {
+        let (job, run) = candidate(seq);
+        let pause = bus.pause_write_fixture(&run_key(&job.id), 0);
+        tokio::select! {
+            _ = pause.wait() => {}
+            result = runs::run_put_claimed(bus, &run, &job, seq) => panic!("missed pending CAS: {result:?}"),
+        }
+    }
+    let (ninth, pending) = candidate(50);
+    let read = bus.pause_write_fixture(&format!("after-read:{key}"), 0);
+    let compact = runs::run_put_claimed(bus, &pending, &ninth, 50);
+    tokio::pin!(compact);
+    tokio::select! {
+        _ = read.wait() => {}
+        result = &mut compact => panic!("missed compaction read: {result:?}"),
+    }
+    let visible = async || {
+        let ids = bus.verdict_get(&hint).await.unwrap().unwrap().value;
+        assert_eq!(ids.split_whitespace().count(), 8);
+        assert!(
+            matches!(t.gate(&t.main, 7).await, VerdictState::Pass(raw)
+                if raw.contains(&first.id) && raw.contains(&failed)),
+            "{ids}"
+        );
+        let ask = format!(
+            "Land: demo#7 head {}\nBuilds: {} {}\nEarlier failure {failed}",
+            t.r.head, t.r.name, first.id
+        );
+        verify_ask(&t.queue_forge(false), bus, 7, &t.r.head, ask)
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    // Also exercise a publisher retry after the run fence while the
+    // original index still contains its ID. Refreshing that reservation
+    // must invalidate the outstanding eviction.
+    let resume = if matches!(order, Publication::AfterFence) {
+        let (arrived, resume) = bus.pause_delete_reply_fixture(&key);
+        tokio::select! {
+            _ = async { read.wait().await; arrived.await.unwrap(); } => {}
+            result = &mut compact => panic!("missed run fence: {result:?}"),
+        }
+        Some(resume)
+    } else {
+        None
+    };
+    if !matches!(order, Publication::AfterEviction) {
+        let (_, result) = tokio::join!(publish.wait(), &mut oldest);
+        assert!(result.unwrap());
+        visible().await;
+    }
+    // Interrupt the ninth publisher after it has changed the index.
+    let stop = bus.pause_write_fixture(&run_key(&ninth.id), 0);
+    tokio::select! {
+        _ = async {
+            if let Some(resume) = resume {
+                resume.send(()).unwrap();
+            } else {
+                read.wait().await;
+            }
+            stop.wait().await;
+        } => {}
+        result = &mut compact => panic!("missed ninth terminal CAS: {result:?}"),
+    }
+    if matches!(order, Publication::AfterEviction) {
+        let (_, result) = tokio::join!(publish.wait(), &mut oldest);
+        assert!(result.unwrap());
+    }
+    runs::trim(bus, 0).await.unwrap();
+    visible().await;
+}
+
 #[tokio::test]
 async fn rerun_compaction_keeps_citations_and_the_winner_during_interrupted_publication() {
     use hgl_ai_proto::build::{StepStatus, StepSummary, reply_seat, run_key};

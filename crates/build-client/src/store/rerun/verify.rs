@@ -76,16 +76,26 @@ impl Failure {
             let Some(entry) = bus.build_get(&run_key(id)).await? else {
                 continue;
             };
-            let Ok(record) = serde_json::from_slice::<RunRecord>(&entry.value) else {
-                continue;
-            };
-            if record.summary.id == id
-                && let Some(pass) = self.verify(bus, &record, entry.revision).await?
-            {
+            if let Some(pass) = self.verified_entry(bus, id, &entry).await? {
                 return Ok(Some((pass, entry.revision)));
             }
         }
         Ok(None)
+    }
+
+    pub(super) async fn verified_entry(
+        &self,
+        bus: &Bus,
+        id: &str,
+        entry: &hgl_ai_bus::BuildEntry,
+    ) -> Result<Option<VerdictValue>, StoreError> {
+        let Ok(record) = serde_json::from_slice::<RunRecord>(&entry.value) else {
+            return Ok(None);
+        };
+        if record.summary.id != id {
+            return Ok(None);
+        }
+        self.verify(bus, &record, entry.revision).await
     }
 
     /// A run's reverse link is only a hint. Recheck the cited run itself
