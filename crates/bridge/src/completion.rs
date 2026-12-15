@@ -491,21 +491,23 @@ impl<B: BusApi> Bridge<B> {
                     && file.head.as_deref() == Some(head)
                     && file.effective_seq().is_some_and(|seq| seq <= d.seq())
                 {
-                    match self
-                        .roles
-                        .remove(self, seat.name().clone(), task.clone(), true)
-                        .await
-                    {
-                        Ok(Some(rm)) => {
-                            let _reg = self.registry_lock(&rm.key).await;
-                            if let Err(e) = self.bus.tree_del(&rm.key).await {
-                                tracing::warn!(key = %rm.key, "deregistering cumulative review: {e}");
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            lock(&seat.cleanup).owe_scoped(task, true, d.seq(), &e, Some(head))
-                        }
+                    let tree = hgl_ai_bus::power::DisplacedTree {
+                        seat: seat.name().clone(),
+                        task: task.clone(),
+                        review: true,
+                        created_at: file.created_at,
+                        seq: file.seq,
+                        handoff_seq: file.handoff_seq,
+                    };
+                    let seq = d.seq();
+                    let saved = lock(&seat.cleanup).begin_audit(&tree, seq);
+                    if let Err(error) = saved {
+                        tracing::warn!(%task, %error, "cannot persist audit cleanup; retaining request");
+                        st.deferred
+                            .push((d.clone(), Instant::now() + self.opts.hub_retry));
+                        ds.retain(|item| item.seq() != seq);
+                    } else {
+                        self.finish_audit_cleanup(seat, &tree).await;
                     }
                 }
                 if end.is_none()

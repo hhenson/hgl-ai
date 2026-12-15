@@ -569,7 +569,11 @@ standing Ready while it is retained.
   asks for the inbox drain first, and retires without touching the tree once a
   delivered note newer than the end targets it, or the tree's record names a
   newer handoff or completed assign (hgl-ai#872): a later note of the task
-  takes the tree over instead. A tree whose removal
+  takes the tree over instead. For a completed cumulative review, the bridge
+  journals the specific tree generation before local removal and retries
+  deregistration across restarts until the hub confirms deletion, absence or
+  replacement. A retry leaves any replacement generation intact.
+  A tree whose removal
   stopped part way (`task.removing.json` left) is no tree: the next create finishes the
   removal first, its local branch included unless a live tree has it now; refused, the
   note is held. Every create makes the tree at the task head fetched from origin in that

@@ -201,6 +201,7 @@ struct Inner {
     tree_scans: AtomicU64,
     tree_read_down: AtomicBool,
     tree_put_down: AtomicBool,
+    tree_del_down: AtomicBool,
     state_down: AtomicBool,
     /// Remaining `state_get` failures by key.
     state_get_failures: Mutex<HashMap<String, u64>>,
@@ -924,6 +925,11 @@ impl FakeBus {
         self.0.tree_put_down.store(down, Ordering::SeqCst);
     }
     #[cfg(feature = "integration-tests")]
+    pub fn set_tree_del_down(&self, down: bool) {
+        self.0.tree_del_down.store(down, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "integration-tests")]
     pub fn tree_scans(&self) -> u64 {
         self.0.tree_scans.load(Ordering::SeqCst)
     }
@@ -1554,6 +1560,26 @@ impl LeaseBus for FakeBus {
 }
 
 impl CheckoutBus for FakeBus {
+    async fn deregister_generation(
+        &self,
+        key: &str,
+        tree: &hgl_ai_bus::power::DisplacedTree,
+    ) -> Result<()> {
+        if self.0.tree_del_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        let mut trees = g(&self.0.trees);
+        if trees
+            .get(key)
+            .is_some_and(|record| hgl_ai_bus::power::DisplacedTree::from(record) == *tree)
+        {
+            trees.remove(key);
+        }
+        drop(trees);
+        self.0.watch.bump();
+        Ok(())
+    }
+
     async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
         if self.0.tree_read_down.load(Ordering::SeqCst) {
             return Err(no_responders());

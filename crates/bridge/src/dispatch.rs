@@ -1006,6 +1006,37 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
+    /// The same operation runs at completion and after a restart. Generation
+    /// checks on both stores protect a replacement even at the same head.
+    pub(super) async fn finish_audit_cleanup(
+        &self,
+        seat: &SeatRt,
+        tree: &hgl_ai_bus::power::DisplacedTree,
+    ) {
+        if &tree.seat != seat.name()
+            || !tree.review
+            || tree.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT == 0
+        {
+            tracing::warn!(task = %tree.task, "invalid audit cleanup identity");
+            return;
+        }
+        let result: hgl_ai_bus::Result<()> = async {
+            self.roles
+                .salvage_generation(self, seat.name(), tree)
+                .await?;
+            let key = hgl_ai_proto::tree_key(&self.cfg.host, seat.name(), &tree.task, true);
+            let _reg = self.registry_lock(&key).await;
+            self.bus.deregister_generation(&key, tree).await
+        }
+        .await;
+        match result {
+            Ok(()) => lock(&seat.cleanup).settle_audit(tree),
+            Err(error) => {
+                tracing::warn!(task = %tree.task, %error, "audit cleanup remains pending")
+            }
+        }
+    }
+
     /// Try again the removals the seat owes (a failed removal on `landed` or `closed`): each
     /// whose tree no turn uses now. Reported when it works.
     pub(super) async fn retry_cleanup(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
@@ -1017,6 +1048,10 @@ impl<B: BusApi> Bridge<B> {
                 review: o.review,
             };
             if st.running.as_ref().is_some_and(|r| r.target == target) {
+                continue;
+            }
+            if let Some(audit) = &o.audit {
+                self.finish_audit_cleanup(seat, audit).await;
                 continue;
             }
             // A newer note of the task, delivered but not run yet (held for the hub, a

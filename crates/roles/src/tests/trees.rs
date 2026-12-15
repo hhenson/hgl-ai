@@ -550,6 +550,108 @@ async fn completed_wide_review_retires_only_its_audit_tree() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_deregistration_requires_an_exact_readable_hub_generation() {
+    use hgl_ai_bridge::bus::CheckoutBus;
+    use hgl_ai_bus::{Bus, power::DisplacedTree};
+    let hub = hgl_ai_test_hub::TestHub::start();
+    let bus = Bus::connect_url(hub.url(), None).await.unwrap();
+    bus.provision().await.unwrap();
+    let mut record: hgl_ai_proto::TreeRecord = serde_json::from_value(serde_json::json!({
+        "host":"test", "seat":"r1", "task":{"repo":"demo","issue":hgl_ai_proto::WIDE_REVIEW_BIT | 5},
+        "review":true, "path":"tree", "created_at":"20261215T010203Z", "seq":9
+    })).unwrap();
+    let original = DisplacedTree::from(&record);
+    let key = record.key();
+    let js = async_nats::jetstream::new(async_nats::connect(hub.url()).await.unwrap());
+    let kv = js.get_key_value(hgl_ai_proto::KV_TREES).await.unwrap();
+    kv.put(&key, "{".into()).await.unwrap();
+    assert!(bus.deregister_generation(&key, &original).await.is_err());
+    record.seq = Some(10);
+    bus.tree_put(&record).await.unwrap();
+    bus.deregister_generation(&key, &original).await.unwrap();
+    assert_eq!(bus.tree_entry(&key).await.unwrap().unwrap().record, record);
+    bus.deregister_generation(&key, &DisplacedTree::from(&record))
+        .await
+        .unwrap();
+    assert!(bus.tree_entry(&key).await.unwrap().is_none());
+    bus.deregister_generation(&key, &original).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_deregistration_survives_restart_and_preserves_a_replacement() {
+    use hgl_ai_bus::Registry;
+    let h = harness();
+    let head = h
+        .git
+        .run(&h.seed, ["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_owned();
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let name = seat("r1");
+    let trees = trees_of(&h.cfg, h.git.clone());
+    let journal = h.root.join("data/bridge/cleanup/r1.json");
+    let pending = || {
+        serde_json::from_slice::<Vec<serde_json::Value>>(&std::fs::read(&journal).unwrap()).unwrap()
+    };
+    let task = |pr: u64| TaskKey {
+        repo: "demo".into(),
+        issue: hgl_ai_proto::WIDE_REVIEW_BIT | pr,
+    };
+    let key = |pr| hgl_ai_proto::tree_key(&h.cfg.host, &name, &task(pr), true);
+
+    h.bus.set_tree_del_down(true);
+    let (tx, j) = h.start(&["r1"]);
+    for pr in [5, 10] {
+        let mut request = note(
+            Kind::Review,
+            "r1",
+            task(pr).issue,
+            "[coord] Wide Astra review of five Sol-only landings in demo",
+        );
+        request.sender = seat("coord");
+        request.head = Some(head.clone());
+        let seq = h.bus.push("r1", request);
+        assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+        assert!(trees.existing(&name, &task(pr), true).is_none());
+        assert_eq!(h.bus.trees()[&key(pr)].seq, Some(seq));
+    }
+    stop(tx, j).await;
+    assert_eq!(pending().len(), 2);
+
+    // The first key is reused at the same head while the bridge is down.
+    trees
+        .create(
+            &name,
+            &task(5),
+            &hgl_ai_tree::Create::Review {
+                head,
+                base: None,
+                stamp: None,
+            },
+        )
+        .unwrap();
+    let dir = trees.existing(&name, &task(5), true).unwrap();
+    let mut replacement = hgl_ai_tree::read_task(&dir).unwrap();
+    replacement.seq = Some(1000);
+    hgl_ai_tree::write_task(&dir, &replacement).unwrap();
+    h.bus
+        .tree_put(&trees.record(&dir, &replacement, 0))
+        .await
+        .unwrap();
+    h.bus.set_tree_del_down(false);
+    let (tx, j) = h.start(&["r1"]);
+    h.bus
+        .wait_until(|| !h.bus.trees().contains_key(&key(10)))
+        .await;
+    stop(tx, j).await;
+    assert!(pending().is_empty());
+    assert_eq!(h.bus.trees()[&key(5)].seq, replacement.seq);
+    assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, replacement.seq);
+    assert_eq!(h.calls("claude").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn review_runs_in_a_detached_merge_and_landed_removes_it() {
     let h = harness();
     h.git

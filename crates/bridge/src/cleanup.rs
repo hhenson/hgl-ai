@@ -8,6 +8,7 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use hgl_ai_bus::power::DisplacedTree;
 use hgl_ai_proto::TaskKey;
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +26,10 @@ pub struct Owed {
     /// Expected branch or review head for a branch-scoped landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<String>,
+    /// A cumulative review owns cleanup of this exact generation, including
+    /// deregistration after the local task file has gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<DisplacedTree>,
     /// The last error, one line.
     pub error: String,
     /// Tries so far.
@@ -71,6 +76,33 @@ impl Cleanup {
         self.owed.is_empty()
     }
 
+    /// Journal before removing the only local copy of the generation.
+    pub fn begin_audit(&mut self, tree: &DisplacedTree, end: u64) -> std::io::Result<()> {
+        if self.owed.iter().any(|o| o.audit.as_ref() == Some(tree)) {
+            return Ok(());
+        }
+        self.owed.push(Owed {
+            repo: tree.task.repo.clone(),
+            issue: tree.task.issue,
+            review: true,
+            end,
+            expected: None,
+            audit: Some(tree.clone()),
+            error: String::new(),
+            tries: 0,
+        });
+        if let Err(e) = self.save() {
+            self.owed.pop();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn settle_audit(&mut self, tree: &DisplacedTree) {
+        self.owed.retain(|o| o.audit.as_ref() != Some(tree));
+        self.save_logged();
+    }
+
     /// Record (or update) a failed removal of `task`'s tree.
     pub fn owe(&mut self, task: &TaskKey, review: bool, end: u64, error: &str) {
         self.owe_scoped(task, review, end, error, None);
@@ -94,7 +126,7 @@ impl Cleanup {
         match self
             .owed
             .iter_mut()
-            .find(|o| o.task() == *task && o.review == review)
+            .find(|o| o.audit.is_none() && o.task() == *task && o.review == review)
         {
             Some(o) => {
                 if end > o.end || (end == o.end && expected.is_some()) {
@@ -110,6 +142,7 @@ impl Cleanup {
                 review,
                 end,
                 expected: expected.map(str::to_owned),
+                audit: None,
                 error,
                 tries: 1,
             }),
@@ -121,7 +154,7 @@ impl Cleanup {
     pub fn settle(&mut self, task: &TaskKey, review: bool) {
         let before = self.owed.len();
         self.owed
-            .retain(|o| !(o.task() == *task && o.review == review));
+            .retain(|o| o.audit.is_some() || o.task() != *task || o.review != review);
         if self.owed.len() != before {
             self.save_logged();
         }
@@ -145,7 +178,8 @@ impl Cleanup {
             f.write_all(&serde_json::to_vec_pretty(&self.owed)?)?;
             f.sync_all()?;
         }
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        std::fs::File::open(dir)?.sync_all()
     }
 }
 
