@@ -2291,32 +2291,60 @@ async fn read_question<F: Forge>(
     .map_err(|e| reason(&e))
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+pub(crate) mod dispatch_fixture {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    tokio::task_local! {
+        pub(crate) static BEFORE_GUARD: Arc<Barrier>;
+        pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
+    }
+
+    pub(crate) async fn pause(point: &'static tokio::task::LocalKey<Arc<Barrier>>) {
+        if let Ok(barrier) = point.try_with(Arc::clone) {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+    }
+}
+
 /// Repeat items 1 and 7 after staging, using the same label and host scope.
 pub(crate) async fn before_dispatch<F: Forge>(
     forge: &F,
     s: &Settings,
-    bus: &Bus,
+    guard: crate::guard::Guard<'_>,
     target: &crate::forge::LandingTarget,
     ask: super::service::CheckedAsk,
     main: &str,
 ) -> Result<()> {
+    let bus = guard
+        .bus()
+        .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
+    let forge = crate::forge::Guarded::new(forge, guard);
     let repo = &target.repo;
     let rules = s.gate_rules(repo);
     let pull = Ok(forge.land_pull(repo, target.number).await?);
-    let question = read_question(forge, s, bus, repo, &rules, &pull).await;
-    // A withdrawal can arrive during the Forge reads, and a controller
-    // hold can arrive during Notes replay. Read its host scope and holds last.
+    let question = read_question(&forge, s, bus, repo, &rules, &pull).await;
     let confirmed = ask
         .confirm(s, bus, repo, target.number, &target.head, main)
         .await?;
     let hosts = bus.hosts().await?;
-    // A withdrawal may have arrived while host discovery scanned several buckets.
+    #[cfg(all(test, feature = "integration-tests"))]
+    dispatch_fixture::pause(&dispatch_fixture::BEFORE_GUARD).await;
+    guard.check("dispatching the checked Land ask").await?;
+
+    // The scoped hold read is the dispatch decision. Bracket it with the
+    // replay and its unchanged stream and tail so the ask was current at
+    // that same read. Keep all other I/O before this final validation.
+    #[cfg(all(test, feature = "integration-tests"))]
+    dispatch_fixture::pause(&dispatch_fixture::BEFORE_HOLDS).await;
+    let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     if bus.notes_tail().await? != confirmed {
         return Err(Error::LandingStopped(
-            "Notes changed during host discovery".into(),
+            "Notes changed before dispatch".into(),
         ));
     }
-    let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     for line in [
         pull_status(&pull, Some(&target.head)),
         holds_status(&pull, &question, &shared),

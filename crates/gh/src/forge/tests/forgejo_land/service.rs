@@ -589,6 +589,80 @@ async fn withdrawal_stops_dispatch(at_final_read: bool) {
 }
 
 #[tokio::test]
+async fn dispatch_boundary_withdrawal_during_mode_and_scope_reads() {
+    dispatch_boundary_stop(true).await;
+}
+
+#[tokio::test]
+async fn dispatch_boundary_controller_hold_during_lease_and_rate_checks() {
+    dispatch_boundary_stop(false).await;
+}
+
+async fn dispatch_boundary_stop(withdraw: bool) {
+    use crate::land::check::dispatch_fixture::{BEFORE_GUARD, BEFORE_HOLDS};
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let point = if withdraw {
+        &BEFORE_HOLDS
+    } else {
+        &BEFORE_GUARD
+    };
+    let barrier = Arc::new(Barrier::new(2));
+    let mut first = Box::pin(point.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut first => panic!("did not reach final dispatch checks"),
+        _ = barrier.wait() => {}
+    }
+    if withdraw {
+        r.withdraw().await;
+    } else {
+        r.hold_dispatch_for(&r.s.controller).await;
+    }
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    tokio::join!(barrier.wait(), first);
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert!(logged(&r.b, 7).await.is_empty());
+    assert!(r.notices().await.is_empty());
+    let record = &r.records().await[0];
+    assert_eq!(record["state"], "waiting");
+    assert_eq!(record["active"], true);
+    let reason = if withdraw {
+        "Notes changed"
+    } else {
+        "dispatch hold #1"
+    };
+    assert!(
+        record["reason"].as_str().unwrap().contains(reason),
+        "{record}"
+    );
+    assert!(
+        crate::progress::read(&r.b, "alpha", 7)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    if withdraw {
+        r.round().await;
+        assert_eq!(r.records().await[0]["state"], "closed");
+        assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+        r.ask().await;
+    } else {
+        r.hold_dispatch_for(&Seat::new("w1").unwrap()).await;
+    }
+    r.round().await;
+    assert_landed_once(&r.fx, 7, &r.fx.repos.base);
+    assert_eq!(r.fx.repos.landings(), 1);
+    assert_eq!(logged(&r.b, 7).await.len(), 1);
+    assert!(r.b.build_keys("run.").await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn controller_dispatch_hold_during_final_ask_replay_stops_the_push() {
     use crate::land::queue::BEFORE_ASK_READ;
     use tokio::sync::oneshot;
