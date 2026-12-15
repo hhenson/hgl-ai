@@ -230,9 +230,11 @@ fn retry_claim(e: &Error) -> bool {
             Some(status) => matches!(status, 408 | 500..=599),
             None => what == "forge request",
         },
-        // A CLI timeout or EOF has no response status. Don't infer one from
-        // the diagnostic, which may quote an unrelated response.
-        Error::Command { http_status, .. } => matches!(http_status, None | Some(408 | 500..=599)),
+        // The CLI can fail before headers arrive or while reading a 2xx
+        // body. Neither failure gives the gate a complete answer.
+        Error::Command { http_status, .. } => {
+            matches!(http_status, None | Some(200..=299 | 408 | 500..=599))
+        }
         _ => transient(e),
     }
 }
@@ -940,6 +942,7 @@ mod tests {
             msg: "gh: upstream (HTTP 502) / not found (HTTP 404)".into(),
             http_status,
         };
+        assert!(retry_claim(&command(Some(200))));
         assert!(retry_claim(&command(Some(502))));
         assert!(!retry_claim(&command(Some(404))));
         assert!(retry_claim(&command(Some(408))));
