@@ -703,7 +703,7 @@ async fn observed_build<'a>(
     origin: &Want<'_>,
     dispatch: Option<&'a Dispatch>,
     value: Option<&'a VerdictValue>,
-) -> Result<Option<(&'a str, String, bool)>> {
+) -> Result<Option<Placement<'a>>> {
     let Some(id) = dispatch
         .map(|d| d.asked.id.as_str())
         .or_else(|| value?.id.as_deref())
@@ -721,6 +721,11 @@ async fn observed_build<'a>(
         && m.job.issue == origin.pr
         && m.job.recipe_rev.is_none_or(|rev| rev == origin.recipe)
     {
+        // A handoff can displace the saved verdict after effective_verdict
+        // checked it. A demoted verdict already has no builder or deadline.
+        let displaced_verdict = value.is_some_and(|v| {
+            v.id.as_deref() == Some(id) && v.builder.is_some() && !m.owns_verdict(v)
+        });
         let label = match m.to.or(m.from) {
             Some(label) => Some(label),
             None => store::run_get(bus, id)
@@ -729,12 +734,57 @@ async fn observed_build<'a>(
                 .filter(|s| s.status == BuildStatus::NotRun)
                 .map(|s| s.host),
         };
-        return Ok(label.map(|label| (id, label, true)));
+        return Ok(label.map(|label| Placement {
+            id,
+            label,
+            through: Some(m.through),
+            displaced_verdict,
+        }));
     }
     Ok(dispatch
         .map(|d| &d.asked.builder)
         .or_else(|| value?.builder.as_ref())
-        .map(|label| (id, label.clone(), false)))
+        .map(|label| Placement {
+            id,
+            label: label.clone(),
+            through: None,
+            displaced_verdict: false,
+        }))
+}
+
+#[derive(PartialEq, Eq)]
+struct Placement<'a> {
+    id: &'a str,
+    label: String,
+    // A later delivery can return to the same builder.
+    through: Option<u64>,
+    displaced_verdict: bool,
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+#[derive(Default)]
+pub(crate) struct ReadPause {
+    pub reached: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+type PauseOnce = std::cell::Cell<Option<Arc<ReadPause>>>;
+
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    pub(crate) static AFTER_VERDICT: PauseOnce;
+    pub(crate) static WRITER_AFTER_VERDICT: PauseOnce;
+    pub(crate) static AFTER_PLACEMENT: PauseOnce;
+    pub(crate) static AFTER_SUMMARY: PauseOnce;
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+async fn pause_read(point: &'static tokio::task::LocalKey<PauseOnce>) {
+    if let Ok(Some(pause)) = point.try_with(std::cell::Cell::take) {
+        pause.reached.notify_one();
+        pause.resume.notified().await;
+    }
 }
 
 /// A verdict as the console shows it: `pass`, `fail`, `queued`, `building`, `not run` or
@@ -832,7 +882,7 @@ pub(crate) async fn observe(
         ours.as_ref(),
     ))
     .await?
-    .map(|(id, label, _)| (id.to_owned(), label));
+    .map(|p| (p.id.to_owned(), p.label));
     let of = |state: &'static str, asked: Option<(String, String)>| {
         let (job, builder) = asked.unzip();
         Observed {
@@ -1312,29 +1362,30 @@ async fn resolve(
             .map_err(|_| Error::Invalid("unreadable gate build request".into()))?;
         let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
         if w.matches(&d.asked) && (d.exhausted || e.created > cutoff) {
-            // Ready or a landing can reach the restored head before the sweep.
-            // Only a publisher for the original PR can release its retirement.
+            // The pair is shared. Before any publisher can archive a retiring
+            // attempt, recheck its originating PR at this dispatch revision.
             if d.retiring
-                && d.pr == Some(w.pr)
+                && builds.is_some()
                 && d.repo.as_deref() == Some(w.repo)
-                && matches!(
-                    requests,
-                    Requests::Ready(..) | Requests::Landing(Some(_)) | Requests::Train(Some(_))
-                )
+                && let Some(origin_pr) = d.pr
             {
-                // Recheck after reading this dispatch revision on every attempt.
-                // A stale lookup must neither adopt nor replace the retiring ID.
-                let current = match w.forge {
-                    Some(forge) => forge.open_head(w.repo, w.pr).await?,
-                    None => None,
+                let Some(forge) = w.forge else {
+                    return Ok(VerdictState::Missing(Some(format!(
+                        "waiting for PR #{origin_pr} before restoring {}",
+                        d.asked.id
+                    ))));
                 };
-                if current.as_deref() != Some(w.head) {
+                if forge.open_head(w.repo, origin_pr).await?.as_deref() == Some(w.head) {
+                    revision =
+                        at_ready::release_retirement(bus, pair, &mut d, revision, lock).await?;
+                } else if origin_pr == w.pr {
+                    // A stale request for the origin must defer. A different
+                    // PR can still replace a genuinely superseded attempt.
                     return Ok(VerdictState::Missing(Some(format!(
                         "waiting for a current PR head before restoring {}",
                         d.asked.id
                     ))));
                 }
-                revision = at_ready::release_retirement(bus, pair, &mut d, revision, lock).await?;
             }
             dispatch = Some(d);
         }
@@ -1366,24 +1417,66 @@ async fn resolve(
     }
     let value = value.as_ref();
     let a = dispatch.as_ref().map(|d| &d.asked);
-    let observed = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
-    let moved = observed.as_ref().is_some_and(|(_, _, moved)| *moved);
-    let observed = observed
-        .as_ref()
-        .map(|(id, label, _)| (*id, label.as_str()));
-    let run = match observed {
-        Some((id, label)) => store::run_get(bus, id)
+    #[cfg(all(test, feature = "integration-tests"))]
+    if matches!(requests, Requests::Train(Some(_))) {
+        pause_read(&WRITER_AFTER_VERDICT).await;
+    }
+    #[cfg(all(test, feature = "integration-tests"))]
+    pause_read(&AFTER_VERDICT).await;
+    let placement = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
+    #[cfg(all(test, feature = "integration-tests"))]
+    pause_read(&AFTER_PLACEMENT).await;
+    let run = match &placement {
+        Some(p) => store::run_get(bus, p.id)
             .await
             .map_err(store_err)?
             .filter(|s| {
                 s.repo == w.repo
                     && s.head.as_deref() == Some(w.head)
                     && s.base.as_deref() == Some(w.main)
-                    && s.host == label
             }),
         None => None,
     };
+    #[cfg(all(test, feature = "integration-tests"))]
+    pause_read(&AFTER_SUMMARY).await;
+    let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
+    let expired = ours.is_some_and(|v| v.expired(&utc_now_stamp()));
+    // A destination can register and claim this ID after the writer
+    // sampled builders. Check its heartbeat before exhausting the pair.
+    let missing_destination = matches!(requests, Requests::Train(Some(_)))
+        && placement.as_ref().zip(run.as_ref()).is_some_and(|(p, s)| {
+            p.through.is_some()
+                && s.host == p.label
+                && s.status == BuildStatus::Running
+                && !alive(&builders, &p.label)
+        });
+    let builders = if missing_destination {
+        live_builders(bus).await?
+    } else {
+        builders
+    };
+    if train && let Some(p) = &placement {
+        // A handoff can race any of these reads, even back to the same host.
+        let recheck =
+            missing_destination || expired || run.as_ref().is_some_and(|s| s.host != p.label);
+        if p.displaced_verdict
+            || recheck
+                && Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?
+                    != placement
+        {
+            return Err(Error::Bus(BusError::Conflict {
+                key: pair.into(),
+                expected: revision,
+            }));
+        }
+    }
+    let run = run.filter(|s| placement.as_ref().is_some_and(|p| p.label == s.host));
     let retiring = dispatch.as_ref().is_some_and(|d| d.retiring);
+    let recoverable_retirement = retiring
+        && dispatch.as_ref().zip(run.as_ref()).is_some_and(|(d, run)| {
+            d.owned()
+                .is_some_and(|a| at_ready::coordinator_run(d, &a, run))
+        });
     let builds = builds.filter(|_| {
         !matches!(requests, Requests::Manual(..))
             || retiring
@@ -1393,8 +1486,6 @@ async fn resolve(
                 .is_some_and(|d| d.asked_ahead || d.ahead_priority)
     });
     let memory = builds.and_then(|b| b.asked(w));
-    let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
-    let now = utc_now_stamp();
     let mut avoid = None;
     let mut lost = None;
     let mut attempts = a.map_or(0, |a| a.asks);
@@ -1402,7 +1493,9 @@ async fn resolve(
     // The keys of the steps a build that lacked an SDK selected, for its one retry.
     let mut lacked = std::collections::BTreeSet::new();
     let mut lacked_run = None;
-    if let Some((id, label)) = observed {
+    if let Some(p) = &placement {
+        let (id, label) = (p.id, p.label.as_str());
+        let moved = p.through.is_some();
         let queued = run
             .as_ref()
             .is_some_and(|s| s.status == BuildStatus::Queued);
@@ -1431,7 +1524,9 @@ async fn resolve(
             .as_ref()
             .is_some_and(|s| matches!(s.status, BuildStatus::NotRun | BuildStatus::Stopped))
             || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
-        if retiring {
+        // Any PR sharing this pair can wait for the train writer to check
+        // the originating PR's head. Only that writer can adopt the run.
+        if retiring && !(recoverable_retirement && matches!(requests, Requests::Train(None))) {
             lost = Some(format!("{id} on {label} is retiring"));
         } else if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
@@ -1493,7 +1588,7 @@ async fn resolve(
                 return take_over(bus, pair, d.clone(), revision, lock, queued).await;
             }
             return Ok(VerdictState::Building(format!("paused {id} on {label}")));
-        } else if ours.is_some_and(|v| v.expired(&now)) {
+        } else if expired {
             lost = Some(format!("{id} on {label} ran past its bound"));
         } else if run.as_ref().is_some_and(|s| s.status.is_final()) {
             // A final verdict is published before the summary. Re-read across the race.
@@ -1665,7 +1760,10 @@ async fn resolve(
     // alternating cache misses must not start a new budget on every look.
     let count_attempts = train || refill || memory.is_some();
     if attempts >= MAX_ASKS && count_attempts {
+        // Refuse a peer while the origin is away. Its head can still
+        // return before the stop commits, so keep the shared attempt live.
         if lock.is_some()
+            && !recoverable_retirement
             && let Some(d) = &mut dispatch
         {
             d.exhausted = true;

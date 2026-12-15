@@ -621,7 +621,8 @@ impl Replacement<'_> {
                 }
                 round.confirm_order(self.bus, repo).await?;
                 let mut queue = Queue::default();
-                Box::pin(queue.replace(self, &next.targets, &mut report, Some(&refill))).await?;
+                Box::pin(queue.replace(forge, self, &next.targets, &mut report, Some(&refill)))
+                    .await?;
                 next.queue_revision = queue.revision.expect("replaced queue");
                 // A free slot can still lose the lease or lack the SDK.
                 // The queue record precedes dispatch, so even after a crash

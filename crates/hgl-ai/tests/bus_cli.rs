@@ -3736,7 +3736,9 @@ case "$*" in
     'api --hostname github.com user'|'api user') echo '{"login":"operator"}' ;;
     'api --hostname github.com --include repos/operator/alpha/issues/7/comments?per_page=100'|'api --include repos/operator/alpha/issues/7/comments?per_page=100') echo '[]' ;;
     'api --hostname github.com --include repos/operator/alpha/pulls/7/reviews?per_page=100'|'api --include repos/operator/alpha/pulls/7/reviews?per_page=100') echo '[]' ;;
-    'api --hostname github.com repos/operator/alpha/pulls/7'|'api repos/operator/alpha/pulls/7') exec /bin/cat "$GH_CONFIG_DIR/pull.json" ;;
+    'api --hostname github.com --include -- repos/operator/alpha/pulls/7')
+        printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'
+        exec /bin/cat "$GH_CONFIG_DIR/pull.json" ;;
     *) exit 1 ;;
 esac
 "#,

@@ -351,7 +351,8 @@ impl Queue {
             }
             let mut report = project(forge, s, repo, &main, targets).await?;
             revalidate(forge, repo, &main, &mut report, false).await?;
-            self.replace(&request, targets, &mut report, None).await?;
+            self.replace(forge, &request, targets, &mut report, None)
+                .await?;
             Ok(report)
         }
         .await;
@@ -361,6 +362,7 @@ impl Queue {
 
     async fn replace(
         &mut self,
+        forge: &dyn super::OpenHead,
         request: &Replacement<'_>,
         targets: &[Target],
         report: &mut Report,
@@ -486,7 +488,10 @@ impl Queue {
                     bus,
                     Requests::Ahead(&scoped, lock),
                     Some(&trees),
-                    &position.want(repo, name, recipe),
+                    &Want {
+                        forge: Some(forge),
+                        ..position.want(repo, name, recipe)
+                    },
                 ))
                 .await?;
                 #[cfg(all(test, feature = "integration-tests"))]

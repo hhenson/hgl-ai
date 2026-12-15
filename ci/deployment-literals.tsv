@@ -86,7 +86,7 @@ crates/console/web/src/Decisions.tsx	controller	3	protocol	controller is a proto
 crates/console/web/src/Turns.tsx	controller	1	protocol	controller is a protocol role or documentation label in crates/console/web/src/Turns.tsx; only routing identities are deployment settings
 crates/console/web/src/api.ts	controller	1	protocol	controller is a protocol role or documentation label in crates/console/web/src/api.ts; only routing identities are deployment settings
 crates/forge/src/exec.rs	api.github.com	1	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
-crates/forge/src/exec.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
+crates/forge/src/exec.rs	github.com	3	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/forge/src/exec/conditional.rs	github.com	4	deployment	Working/public forge URL, owner, API authority or repository identity comes from the resolved operation profile (#829–#836)
 crates/forge/src/forge/github/backlog.rs	r0	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
 crates/forge/src/forge/github/backlog.rs	r1	1	protocol	r0 and r1 are GraphQL aliases of the GitHub provider's batched read (moved here from the coordinator, backlog, table and train by #830), not seats
