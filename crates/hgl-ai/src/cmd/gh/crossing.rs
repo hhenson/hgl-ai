@@ -504,6 +504,7 @@ fn service_settings(cfg: &hgl_ai_config::Config) -> anyhow::Result<(Settings, Ve
     );
     for repo in &repos {
         authorize_repo(cfg, repo)?;
+        land::service::check_provider(&s, repo).map_err(lift)?;
         bind_targets(cfg, &mut s, repo, true)?;
     }
     Ok((s, repos))
@@ -961,6 +962,19 @@ other = "/nonexistent/other.token"
         cfg.github.merge_token_file = Some("/nonexistent/merge.token".into());
         assert!(check(&cfg).is_err());
         cfg.github.token_file = Some("/nonexistent/github.token".into());
+        check(&cfg).unwrap();
+        cfg.github
+            .gate
+            .entry("alpha".into())
+            .or_default()
+            .lander_serves = true;
+        assert!(
+            service_settings(&cfg)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("GitHub")
+        );
         check(&cfg).unwrap();
         cfg.github.landing_via_sudo = true;
         assert!(check(&cfg).is_err());

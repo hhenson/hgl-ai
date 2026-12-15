@@ -686,14 +686,14 @@ pub fn validate_gates(
         }
     }
     match gates.iter().find(|(repo, gate)| {
-        (gate.coordinator_lands || gate.train)
+        (gate.coordinator_lands || gate.train || gate.lander_serves)
             && !gate.owner_bar
             && spec_repos
                 .iter()
                 .any(|spec| spec.eq_ignore_ascii_case(repo))
     }) {
         Some((repo, _)) => Err(format!(
-            "github.gate.{repo}: coordinator_lands and train require owner_bar = true for specification repositories"
+            "github.gate.{repo}: coordinator_lands, train and lander_serves require owner_bar = true for specification repositories"
         )),
         None => Ok(()),
     }
@@ -1056,12 +1056,18 @@ tier3 = []"#,
     fn spec_repo_landing_options_require_owner_bar() {
         let spec_repos = ["another-spec".into()];
         validate_gates(&gates(), &spec_repos).unwrap();
-        for (coordinator_lands, train) in [(true, false), (false, true), (true, true)] {
+        for (coordinator_lands, train, lander_serves) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
             let mut entries = BTreeMap::from([(
                 "another-spec".into(),
                 RepoGate {
                     coordinator_lands,
                     train,
+                    lander_serves,
                     ..RepoGate::default()
                 },
             )]);

@@ -23,7 +23,10 @@ and main. On Forgejo the Git result for that pair settles mergeability. The
 service rechecks the ask before dispatch and resumes the landing journal
 even after the landed notes close the ask.
 
-Only the lander writes `lander.heartbeat` and `lander.ask.<stream>.<seq>`.
+Only Forgejo supports the conditional push required here. Specification
+repositories require `owner_bar`. The lander writes `heartbeat` and
+`ask.<stream>.<seq>` under `controller.runbook.lander.`, protected by
+the existing lander-only grant even before a reload.
 Waiting is silent. The controller hears each refusal reason once per ask
 and gets one alert if a partial landing lasts ten minutes.
 

@@ -262,6 +262,7 @@ pub(crate) struct History {
 /// One refreshed view of the open asks.
 pub(crate) struct Refreshed {
     pub stream: String,
+    pub first: u64,
     pub asks: Vec<LandAsk>,
     /// False if the broker reported unread notes after the last page.
     pub caught_up: bool,
@@ -308,6 +309,7 @@ impl History {
         }
         Ok(Refreshed {
             stream,
+            first,
             asks: sorted(self.open.clone()),
             caught_up,
         })

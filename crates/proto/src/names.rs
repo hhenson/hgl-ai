@@ -30,8 +30,11 @@ pub const KEY_DECISIONS: &str = "decisions.log";
 /// The coordinator's operator inbox snapshot (hgl-ai#2110). It suppresses
 /// owner pages, so only the coordinator writes it.
 pub const KEY_COORD_OPERATOR: &str = "coord.operator";
-/// Landing service heartbeat and per-ask results.
-pub const LANDER_KEYS: &str = "lander.>";
+/// Under the existing lander-only grant even before a grants reload. Runbook
+/// history is confined to the sibling r<N> keys.
+pub const LANDER_KEYS: &str = "controller.runbook.lander.>";
+pub const LANDER_HEARTBEAT: &str = "controller.runbook.lander.heartbeat";
+pub const LANDER_ASK_PREFIX: &str = "controller.runbook.lander.ask.";
 
 /// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
 /// thread, written by the bridges and the coordinator, read by no caller of the port.

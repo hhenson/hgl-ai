@@ -28,6 +28,10 @@ pub(super) struct Record {
     // A crash can leave the ask out of the fold (landed notes already sent)
     // while the landing journal still owes a comment or pins.
     pub active: bool,
+    // Save the obligation in the same CAS as the refusal. A withdrawal
+    // or changed result must not replace it before the send is confirmed.
+    #[serde(default)]
+    pub owed: bool,
     notified: BTreeSet<String>,
     #[serde(skip)]
     revision: u64,
@@ -48,13 +52,19 @@ impl Record {
             last_check: now,
             partial_since: None,
             active: false,
+            owed: false,
             notified: BTreeSet::new(),
             revision: 0,
         }
     }
 
     pub fn key(&self) -> String {
-        format!("lander.ask.{}.{}", self.stream, self.seq)
+        format!(
+            "{}{}.{}",
+            hgl_ai_proto::LANDER_ASK_PREFIX,
+            self.stream,
+            self.seq
+        )
     }
 
     pub fn matches(&self, ask: &LandAsk) -> bool {
@@ -100,31 +110,47 @@ impl Record {
         reason: &str,
     ) -> Result<()> {
         self.last_check = now;
+        // A hold during acknowledgement doesn't restart the partial alert clock.
+        let state = if self.state == State::Partial && state == State::Waiting {
+            State::Partial
+        } else {
+            state
+        };
         self.state = state;
         self.reason = status_line(reason);
-        self.active = state == State::Partial;
-        if self.active {
+        self.active = state == State::Partial || (self.active && state == State::Waiting);
+        if state == State::Partial {
             self.partial_since.get_or_insert(now);
         } else {
             self.partial_since = None;
         }
+        self.owed = state == State::Refused && !self.notified.contains(&self.notice_digest());
         self.save(bus).await?;
         self.notify(s, bus, now).await
     }
 
+    fn notice_digest(&self) -> String {
+        hex::encode(Sha256::digest(self.message().as_bytes()))
+    }
+
+    fn message(&self) -> String {
+        if self.state == State::Refused {
+            format!("refused ({})", self.reason)
+        } else {
+            "still partial after ten minutes".to_string()
+        }
+    }
+
     pub async fn notify(&mut self, s: &Settings, bus: &Bus, now: DateTime<Utc>) -> Result<()> {
-        let message = match self.state {
-            State::Refused => format!("refused ({})", self.reason),
-            State::Partial
-                if self
-                    .partial_since
-                    .is_some_and(|t| now - t >= chrono::Duration::minutes(10)) =>
-            {
-                "still partial after ten minutes".to_string()
-            }
-            _ => return Ok(()),
-        };
-        let digest = hex::encode(Sha256::digest(message.as_bytes()));
+        let alert = self.state == State::Partial
+            && self
+                .partial_since
+                .is_some_and(|t| now - t >= chrono::Duration::minutes(10));
+        if !(self.owed || alert) {
+            return Ok(());
+        }
+        let message = self.message();
+        let digest = self.notice_digest();
         if self.notified.contains(&digest) {
             return Ok(());
         }
@@ -150,6 +176,7 @@ impl Record {
             bus.send_with_id(&note, &id).await?;
         }
         self.notified.insert(digest);
+        self.owed = false;
         self.save(bus).await
     }
 }

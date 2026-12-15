@@ -608,7 +608,11 @@ fn provenance(source: &str, head: &str) -> String {
 }
 
 fn pull_line(f: &Facts) -> Line {
-    let p = match &f.pull {
+    pull_status(&f.pull, f.asked.as_deref())
+}
+
+fn pull_status(pull: &Read<LandPull>, asked: Option<&str>) -> Line {
+    let p = match pull {
         Ok(p) => p,
         Err(e) => return Line::new(1, Status::Missing, format!("not read: {e}")),
     };
@@ -624,8 +628,8 @@ fn pull_line(f: &Facts) -> Line {
     if p.base != "main" {
         why.push(format!("targets {}", p.base));
     }
-    if let Some(asked) = &f.asked
-        && *asked != p.head
+    if let Some(asked) = asked
+        && asked != p.head
     {
         why.push(format!("head moved: it is {}, not {asked}", p.head));
     }
@@ -1148,10 +1152,18 @@ fn merges_line(f: &Facts) -> Line {
 }
 
 fn holds_line(f: &Facts, shared: &Shared) -> Line {
+    holds_status(&f.pull, &f.owner_question, shared)
+}
+
+fn holds_status(
+    pull: &Read<LandPull>,
+    owner_question: &Read<Option<String>>,
+    shared: &Shared,
+) -> Line {
     let mut fails = Vec::new();
     let mut missing = Vec::new();
     let mut held = Vec::new();
-    match &f.pull {
+    match pull {
         Err(_) => missing.push("labels and author not read".to_string()),
         Ok(p) => {
             for label in &p.labels {
@@ -1175,7 +1187,7 @@ fn holds_line(f: &Facts, shared: &Shared) -> Line {
     }
     // The gate's owner-question scope: the pull request, its closing and registered task
     // issues, and the hub's open owner questions.
-    match &f.owner_question {
+    match owner_question {
         Err(e) => missing.push(format!("owner-question scope not read: {e}")),
         Ok(Some(why)) => fails.push(why.clone()),
         Ok(None) => {}
@@ -1896,22 +1908,7 @@ impl<F: Forge> Gather<'_, F> {
 
     /// With the owner bar, the gate's owner-question check over its whole scope.
     async fn owner_question(&self, pull: &Read<LandPull>) -> Read<Option<String>> {
-        if !self.rules.owner_bar {
-            return Ok(None);
-        }
-        let p = pull.as_ref().map_err(Clone::clone)?;
-        owner_questions::check(
-            self.forge,
-            self.s,
-            Some(self.bus),
-            self.repo,
-            &gate_pr(p),
-            &self.rules.owner_question_labels,
-            None,
-        )
-        .await
-        .map(|q| q.map(|q| q.reason().to_owned()))
-        .map_err(|e| reason(&e))
+        read_question(self.forge, self.s, self.bus, self.repo, &self.rules, pull).await
     }
 
     /// The tier label, the stack and the hosted checks at the head on `main`.
@@ -2151,6 +2148,56 @@ pub(crate) async fn round_facts(
         );
     }
     Ok((shared, facts))
+}
+
+async fn read_question<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    rules: &crate::GateRules,
+    pull: &Read<LandPull>,
+) -> Read<Option<String>> {
+    if !rules.owner_bar {
+        return Ok(None);
+    }
+    let p = pull.as_ref().map_err(Clone::clone)?;
+    owner_questions::check(
+        forge,
+        s,
+        Some(bus),
+        repo,
+        &gate_pr(p),
+        &rules.owner_question_labels,
+        None,
+    )
+    .await
+    .map(|q| q.map(|q| q.reason().to_owned()))
+    .map_err(|e| reason(&e))
+}
+
+/// Repeat items 1 and 7 after staging, using the same label and host scope.
+pub(crate) async fn before_dispatch<F: Forge>(
+    forge: &F,
+    s: &Settings,
+    bus: &Bus,
+    target: &crate::forge::LandingTarget,
+) -> Result<()> {
+    let repo = &target.repo;
+    let rules = s.gate_rules(repo);
+    let pull = Ok(forge.land_pull(repo, target.number).await?);
+    let question = read_question(forge, s, bus, repo, &rules, &pull).await;
+    let hosts = bus.hosts().await?;
+    let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
+    for line in [
+        pull_status(&pull, Some(&target.head)),
+        holds_status(&pull, &question, &shared),
+    ] {
+        if line.status != Status::Holds {
+            return Err(Error::LandingStopped(line.text()));
+        }
+    }
+    Ok(())
 }
 
 async fn shared_facts(

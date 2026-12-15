@@ -18,14 +18,13 @@ mod record;
 pub struct CheckedAsk {
     head: [u8; 40],
     main: [u8; 40],
-    forgejo: bool,
     stream: i128,
     seq: u64,
 }
 
 impl CheckedAsk {
     pub(crate) fn git_clean(self, head: &str, main: &str) -> bool {
-        self.forgejo && self.head == head.as_bytes() && self.main == main.as_bytes()
+        self.head == head.as_bytes() && self.main == main.as_bytes()
     }
 
     pub(crate) async fn confirm(
@@ -58,26 +57,42 @@ impl CheckedAsk {
 
 pub const MAX_HELPER_TIME: Duration = Duration::from_secs(18 * 60);
 
+/// Only the Git writer conditions the main update on the reviewed base.
+/// Reject GitHub before it can create an approval.
+pub fn check_provider(s: &Settings, repo: &str) -> Result<()> {
+    if s.github_serves(repo) {
+        return Err(crate::invalid(
+            "land serve cannot pin the merge base on GitHub",
+        ));
+    }
+    Ok(())
+}
+
 pub fn serves(s: &Settings, repo: &str) -> bool {
     s.repos.iter().any(|r| r == repo) && s.gates.get(repo).is_some_and(|g| g.lander_serves)
 }
+
+type Errors = BTreeSet<&'static str>;
+type Work = Vec<(Record, Option<LandAsk>)>;
+type Batches = BTreeMap<String, Work>;
 
 pub struct Service<'a> {
     s: &'a Settings,
     bus: &'a Bus,
     clients: BTreeMap<String, GhCli>,
-    history: queue::History,
     digest: String,
 }
 
 impl<'a> Service<'a> {
     pub fn new(s: &'a Settings, bus: &'a Bus, clients: BTreeMap<String, GhCli>) -> Result<Self> {
+        for repo in s.repos.iter().filter(|repo| serves(s, repo)) {
+            check_provider(s, repo)?;
+        }
         let tables = serde_json::to_vec(&s.gates).map_err(|_| crate::invalid("gate tables"))?;
         Ok(Self {
             s,
             bus,
             clients,
-            history: queue::History::default(),
             digest: hex::encode(Sha256::digest(tables)),
         })
     }
@@ -99,40 +114,63 @@ impl<'a> Service<'a> {
             .ready_chunks(256);
         let mut beat = tokio::time::interval(Duration::from_secs(60));
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut pending = false;
+        let mut history = queue::History::default();
+        let mut running = BTreeSet::<String>::new();
+        let mut jobs = futures::stream::FuturesUnordered::<
+            futures::future::LocalBoxFuture<'_, (String, Errors)>,
+        >::new();
+        let mut pending = Batches::new();
+        let mut failures = BTreeMap::<String, Errors>::new();
+        let mut errors = Errors::new();
+        // Keep the lease tracker and upgrade guards in this task. Each
+        // repository has one ordered pass and at most one newer snapshot.
         loop {
-            if !pending {
-                tokio::select! {
-                    _ = beat.tick() => {},
-                    event = changes.next() => check_watch(event)?,
-                }
-            }
-            // Keep pulling during slow Git work. Coalesce changes into one
-            // follow-up pass, and never cancel a landing on a watch error.
-            pending = false;
-            let mut round = Box::pin(self.round(Utc::now()));
-            loop {
-                tokio::select! {
-                    result = &mut round => { result?; break; }
-                    event = changes.next() => {
-                        if let Err(e) = check_watch(event) {
-                            round.await?;
-                            return Err(e);
-                        }
-                        pending = true;
+            tokio::select! {
+                _ = beat.tick() => {}
+                event = changes.next() => {
+                    if let Err(e) = check_watch(event) {
+                        while jobs.next().await.is_some() {}
+                        return Err(e);
                     }
                 }
+                Some((repo, outcome)) = jobs.next(), if !jobs.is_empty() => {
+                    running.remove(&repo);
+                    failures.insert(repo.clone(), outcome);
+                    if let Some(batch) = pending.remove(&repo) {
+                        running.insert(repo.clone());
+                        jobs.push(Box::pin(self.process(repo, batch, Utc::now())));
+                    }
+                    let all = errors.iter().chain(failures.values().flatten()).copied().collect();
+                    self.heartbeat(Utc::now(), all).await?;
+                    continue;
+                }
             }
+            errors.clear();
+            let snapshot = self.snapshot(&mut history, Utc::now(), &mut errors).await;
+            failures.retain(|repo, _| running.contains(repo) || snapshot.contains_key(repo));
+            pending.clear();
+            for (repo, batch) in snapshot {
+                if running.insert(repo.clone()) {
+                    jobs.push(Box::pin(self.process(repo, batch, Utc::now())));
+                } else {
+                    pending.insert(repo, batch);
+                }
+            }
+            let all = errors
+                .iter()
+                .chain(failures.values().flatten())
+                .copied()
+                .collect();
+            self.heartbeat(Utc::now(), all).await?;
         }
     }
 
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) async fn round(&mut self, now: DateTime<Utc>) -> Result<()> {
-        let mut errors = BTreeSet::new();
-        if let Err(e) = self.scan(now, &mut errors).await {
-            errors.insert(match e {
-                Error::Bus(_) => "hub",
-                _ => "lander records",
-            });
+        let mut errors = Errors::new();
+        let mut history = queue::History::default();
+        for (repo, batch) in self.snapshot(&mut history, now, &mut errors).await {
+            errors.extend(self.process(repo, batch, now).await.1);
         }
         self.heartbeat(now, errors).await
     }
@@ -140,72 +178,103 @@ impl<'a> Service<'a> {
     async fn heartbeat(&self, now: DateTime<Utc>, errors: BTreeSet<&'static str>) -> Result<()> {
         let heartbeat = serde_json::json!({
             "process": std::process::id(), "version": env!("CARGO_PKG_VERSION"),
+            "running_commit": upgrade::BUILD_COMMIT,
             "last_round": now, "gate_digest": self.digest, "errors": errors,
         });
         self.bus
-            .state_put("lander.heartbeat", &heartbeat.to_string())
+            .state_put(hgl_ai_proto::LANDER_HEARTBEAT, &heartbeat.to_string())
             .await?;
         Ok(())
     }
 
-    async fn scan(
-        &mut self,
+    async fn snapshot(
+        &self,
+        history: &mut queue::History,
         now: DateTime<Utc>,
-        errors: &mut BTreeSet<&'static str>,
-    ) -> Result<()> {
-        let Ok(view) = self.history.refresh(self.bus, self.s).await else {
+        errors: &mut Errors,
+    ) -> Batches {
+        let mut batches = Batches::new();
+        let Ok(view) = history.refresh(self.bus, self.s).await else {
             errors.insert("fold");
-            return Ok(());
+            return batches;
         };
         if !view.caught_up {
             errors.insert("fold changed");
-            return Ok(());
+            return batches;
+        }
+        let Ok(records) = self.bus.landing_records().await else {
+            errors.insert("hub");
+            return batches;
+        };
+        // A stream replacement between the fold and the KV snapshot could
+        // otherwise make the new stream's records look expired.
+        if !matches!(self.bus.notes_tail().await, Ok((stream, _)) if stream == view.stream) {
+            errors.insert("fold");
+            return batches;
         }
         let mut saved = BTreeMap::new();
-        for (key, value) in self.bus.landing_records().await? {
-            let r: Record = serde_json::from_slice(&value)
-                .map_err(|_| crate::invalid("unreadable lander record"))?;
+        for (key, rev, value) in records {
+            let Ok(r) = serde_json::from_slice::<Record>(&value) else {
+                errors.insert("lander records");
+                continue;
+            };
             if key != r.key() || r.pr == 0 || hgl_ai_proto::check_head(&r.head).is_err() {
-                return Err(crate::invalid("invalid lander record"));
+                errors.insert("lander records");
+                continue;
             }
-            if serves(self.s, &r.repo) {
+            if (r.stream != view.stream || r.seq < view.first) && !r.active && !r.owed {
+                // Delete only the inactive revision in this snapshot.
+                if self.bus.state_update(&key, "", rev).await.is_err() {
+                    errors.insert("hub");
+                }
+            } else if serves(self.s, &r.repo) {
                 saved.insert(key, r);
             }
         }
-        // The fold is oldest first. A terminal result for this stream and ask
-        // saves even the confirm read, including after a restart.
-        let mut work = Vec::new();
-        for ask in &view.asks {
+        // Confirm uncached asks oldest first, after any interrupted landings.
+        let mut open = Vec::new();
+        for ask in view.asks {
             if !serves(self.s, &ask.repo) {
                 continue;
             }
-            let r = Record::new(&view.stream, ask, now);
+            let r = Record::new(&view.stream, &ask, now);
             if saved
                 .remove(&r.key())
-                .is_some_and(|old| old.matches(ask) && old.done())
+                .is_some_and(|old| old.matches(&ask) && old.done())
             {
                 continue;
             }
-            work.push((r, Some(ask)));
+            open.push((r, Some(ask)));
         }
-        let recovery = saved.into_values().filter(|r| r.active).map(|r| (r, None));
-        for (mut r, ask) in recovery.chain(work) {
+        let recovery = saved
+            .into_values()
+            .filter(|r| r.active || r.owed)
+            .map(|r| (r, None));
+        for (r, ask) in recovery.chain(open) {
+            batches.entry(r.repo.clone()).or_default().push((r, ask));
+        }
+        batches
+    }
+
+    async fn process(&self, repo: String, batch: Work, now: DateTime<Utc>) -> (String, Errors) {
+        let mut errors = Errors::new();
+        let Some(gh) = self.clients.get(&repo) else {
+            return (repo, Errors::from(["configuration"]));
+        };
+        for (mut r, ask) in batch {
             let _unit = upgrade::work().unit().await;
-            let Some(gh) = self.clients.get(&r.repo) else {
-                errors.insert("configuration");
-                continue;
-            };
             let mut pass = Attempt {
                 gh,
-                errors,
+                errors: &mut errors,
                 s: self.s,
                 bus: self.bus,
                 now,
             };
-            if let Err(e) = Box::pin(pass.run(&mut r, ask)).await {
+            if let Err(e) = Box::pin(pass.run(&mut r, ask.as_ref())).await {
                 let source = match e {
                     Error::Bus(_) => "hub",
                     Error::Held { .. } | Error::LeaseLost(_) | Error::Locked(_) => continue,
+                    _ if r.owed => "lander notice",
                     _ => "forge",
                 };
                 errors.insert(source);
@@ -213,12 +282,14 @@ impl<'a> Service<'a> {
                     r.state = State::Waiting;
                     r.reason = "forge unavailable".into();
                     r.last_check = now;
-                    r.save(self.bus).await?;
+                    if r.save(self.bus).await.is_err() {
+                        errors.insert("hub");
+                    }
                 }
                 tracing::warn!(repo = %r.repo, pr = r.pr, source, "landing deferred");
             }
         }
-        Ok(())
+        (repo, errors)
     }
 }
 
@@ -244,8 +315,9 @@ impl Attempt<'_> {
         if r.done() {
             return Ok(());
         }
-        if r.state == State::Partial {
-            r.notify(s, bus, now).await?;
+        r.notify(s, bus, now).await?;
+        if ask.is_none() && !r.active {
+            return Ok(());
         }
         if crate::guard::hold_now(bus).await?.is_some() {
             if !r.active {
@@ -295,6 +367,7 @@ impl Attempt<'_> {
         if r.done() {
             return Ok(());
         }
+        r.notify(s, bus, now).await?;
         let lock = lease.as_ref().expect("acquired");
         let resume = r.active
             && progress::read(bus, &r.repo, r.pr)
@@ -309,8 +382,30 @@ impl Attempt<'_> {
             return r.finish(s, bus, now, state, "no outstanding landing").await;
         }
         let adapter = landing_forge(self.gh, s, &r.repo, Some(bus))?;
-        let forge = forge::Guarded::new(&adapter, Guard::new(Some(bus), Some(lock)));
-        let mut stop = None;
+        let guard = Guard::new(Some(bus), Some(lock));
+        let forge = forge::Guarded::new(&adapter, guard);
+        // A dispatched Git push may already be in main even though Forgejo
+        // still reports the PR open. Finish that move before any fresh report.
+        let mut ask = ask;
+        if resume && ask.is_some() {
+            let target = forge::LandingTarget::new(s, &r.repo, r.pr, &r.head)?;
+            match adapter.resume_landing(&target, guard).await {
+                Ok(true) => ask = None,
+                Ok(false) => {}
+                Err(Error::LandingIncomplete(_)) => {
+                    return r
+                        .finish(
+                            s,
+                            bus,
+                            now,
+                            State::Partial,
+                            "forge acknowledgement incomplete",
+                        )
+                        .await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
         if let Some(trigger) = ask {
             let (report, unread) = Box::pin(check::read_report(
                 &forge,
@@ -330,20 +425,14 @@ impl Attempt<'_> {
                 }
                 return Ok(());
             }
-            stop = deferral(&report);
-            if let Some((state, why)) = stop
-                && !resume
-            {
-                return r.finish(s, bus, now, state, why).await;
+            if let Some((state, why)) = deferral(&report) {
+                return r.finish(s, bus, now, state, &why).await;
             }
         }
         let main = forge.landing_main_head(&r.repo).await?;
         hgl_ai_proto::check_head(&main)?;
         if ask.is_some() && r.main.as_deref() != Some(&main) {
-            if !resume {
-                return r.finish(s, bus, now, State::Waiting, "main moved").await;
-            }
-            stop = Some((State::Waiting, "main moved"));
+            return r.finish(s, bus, now, State::Waiting, "main moved").await;
         }
         // Save before entry. Recovery may finish a prior merge, but an open
         // branch still has to pass the same report and the fresh ask check.
@@ -354,11 +443,10 @@ impl Attempt<'_> {
         r.active = true;
         r.last_check = now;
         r.save(bus).await?;
-        let checked_ask = if ask.is_some() && stop.is_none() {
+        let checked_ask = if ask.is_some() {
             Some(CheckedAsk {
                 head: r.head.as_bytes().try_into().expect("validated SHA"),
                 main: main.as_bytes().try_into().expect("validated SHA"),
-                forgejo: !s.github_serves(&r.repo),
                 stream: r
                     .stream
                     .parse()
@@ -408,30 +496,31 @@ impl Attempt<'_> {
             Err(Error::LandingIncomplete(_)) => {
                 (State::Partial, "forge acknowledgement incomplete")
             }
-            Err(Error::LandingStopped(_)) => (State::Waiting, "landing stopped before completion"),
-            Err(e) => return Err(e),
-            Ok(_) if ask.is_none() => (State::Closed, "no longer open"),
-            Ok(_) if stop.is_some() => stop.expect("deferred"),
-            Ok(l) if matches!(l.outcome.kind(), Kind::Wait | Kind::Hold | Kind::Behind) => {
-                (State::Waiting, "gate deferred")
+            Err(Error::LandingStopped(reason)) => {
+                return r.finish(s, bus, now, State::Waiting, &reason).await;
             }
-            Ok(l) => (State::Refused, l.outcome.failure.reason()),
+            Err(e) => return Err(e),
+            Ok(l) if matches!(l.outcome.kind(), Kind::Wait | Kind::Hold | Kind::Behind) => {
+                return r.finish(s, bus, now, State::Waiting, &l.outcome.line).await;
+            }
+            Ok(_) if ask.is_none() => (State::Closed, "no longer open"),
+            Ok(l) => return r.finish(s, bus, now, State::Refused, &l.outcome.line).await,
         };
         r.finish(s, bus, now, state, reason).await
     }
 }
 
-fn deferral(report: &check::Report) -> Option<(State, &'static str)> {
+fn deferral(report: &check::Report) -> Option<(State, String)> {
     use check::Status;
     if report.ready_for_ask() {
         return None;
     }
-    let mut waiting = "incomplete report";
+    let mut waiting = "incomplete report".to_owned();
     for line in &report.lines {
         match (line.item, line.status) {
             (8, _) | (_, Status::Holds) => {}
-            (5 | 9, Status::Missing) => waiting = line.name,
-            _ => return Some((State::Refused, line.name)),
+            (5 | 9, Status::Missing) => waiting = line.text(),
+            _ => return Some((State::Refused, line.text())),
         }
     }
     Some((State::Waiting, waiting))

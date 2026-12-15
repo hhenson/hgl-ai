@@ -559,7 +559,7 @@ mod tests {
         for row in access_table() {
             if let Target::Keys { bucket, keys } = &row.target
                 && bucket == "HGL_STATE"
-                && (keys.starts_with("controller.runbook") || keys == hgl_ai_proto::LANDER_KEYS)
+                && keys.starts_with("controller.runbook")
             {
                 for role in ACCOUNT_ROLES.into_iter().filter(|r| *r != Role::Lander) {
                     assert!(!row.of(role).writes(), "{role:?} writes {keys}");
@@ -1028,7 +1028,7 @@ mod tests {
             );
             let writes_runbook = role == Role::Lander;
             assert_eq!(
-                deny.iter().any(|d| d.ends_with("$KV.HGL_STATE.lander.>")),
+                deny.iter().any(|d| d.ends_with(hgl_ai_proto::LANDER_KEYS)),
                 role != Role::Lander,
                 "{account}"
             );
@@ -1146,9 +1146,9 @@ mod tests {
             [
                 "$KV.HGL_STATE.controller.runbook".into(),
                 "$KV.HGL_STATE.controller.runbook.>".into(),
+                "$KV.HGL_STATE.controller.runbook.lander.>".into(),
                 // FORGE-5's finding records (hgl-ai#833).
                 "$KV.HGL_STATE.forge.findings.>".into(),
-                "$KV.HGL_STATE.lander.>".into(),
             ],
         );
         // And its gate answer and interim merged event (design/components/landing.md §4).

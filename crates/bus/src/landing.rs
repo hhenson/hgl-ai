@@ -59,13 +59,13 @@ impl Bus {
 
     /// Read the last service record for each ask in one bounded pass. The writer
     /// re-reads its individual key and uses CAS before acting.
-    pub async fn landing_records(&self) -> Result<Vec<(String, Vec<u8>)>> {
+    pub async fn landing_records(&self) -> Result<Vec<(String, u64, Vec<u8>)>> {
         let store = self.store(&self.state, KV_STATE).await?;
         let mut records = Vec::new();
         kv_read::read(
             self,
             store,
-            "lander.ask.>",
+            &format!("{}>", hgl_ai_proto::LANDER_ASK_PREFIX),
             DeliverPolicy::LastPerSubject,
             false,
             |msg| {
@@ -74,7 +74,11 @@ impl Bus {
                         .subject
                         .strip_prefix(&store.prefix)
                         .ok_or_else(|| nats("reading lander records", "unexpected subject"))?;
-                    records.push((key.to_owned(), msg.payload.to_vec()));
+                    let revision = msg
+                        .info()
+                        .map_err(|e| nats("reading lander revision", e))?
+                        .stream_sequence;
+                    records.push((key.to_owned(), revision, msg.payload.to_vec()));
                 }
                 Ok(())
             },

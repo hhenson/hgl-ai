@@ -185,6 +185,15 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
             )
             .await?;
         }
+        if let Some((s, _)) = self.checked_ask {
+            let bus = self
+                .guard
+                .bus()
+                .ok_or_else(|| crate::invalid("missing Land ask hub"))?;
+            let checked = Guarded::new(self.forge, self.guard);
+            crate::land::check::before_dispatch(&checked, s, bus, self.target).await?;
+            self.guard.check("dispatching the checked Land ask").await?;
+        }
         Ok(())
     }
 
