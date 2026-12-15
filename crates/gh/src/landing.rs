@@ -14,6 +14,7 @@
 //! | 0a | a read failed, and a merge is evidenced (reported merged, or read merged as intended) | | | PARTIAL |
 //! | 0b | a read failed, otherwise | | | the error |
 //! | 1 | any | record unreadable, or `C` has two commits | | BLOCKED |
+//! | 1a | no exact acknowledgement of the staged merge into main | pending closure | | BLOCKED |
 //! | 2 | merged at another head or base | | | BLOCKED (OBSOLETE with `C` empty) |
 //! | 3 | merged as intended, no merge commit shown | | any, refused too | WAIT |
 //! | 4 | merged as intended at `m` | `C` empty or `{m}` | | CONFIRMED |
@@ -335,7 +336,34 @@ pub fn verdict(
         ));
     }
     let intended = intended_of(&record);
-    let merge = pr.merge_commit.clone().filter(|m| !m.is_empty());
+    // A service ask can lose its final checkpoint after both mains advanced
+    // and the stage was deleted. Only the service can retire that closure.
+    // Direct Land may finish the recorded push if the forge confirms it.
+    let merge = if let Some(p) = &record
+        && let Some(closed) = &p.closed_stage
+    {
+        if p.pre_dispatch
+            || p.by != crate::intent::Lander::Controller
+            || p.service_ask.as_ref() != Some(&closed.ask)
+            || hgl_ai_proto::check_head(&closed.merge).is_err()
+        {
+            return Verdict::Blocked("invalid closed landing checkpoint".into());
+        }
+        if !merged_as_intended(&pr, &intended)
+            || !pr
+                .merge_commit
+                .as_ref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(&closed.merge))
+        {
+            return Verdict::Blocked(format!(
+                "pending closure after both mains reached {} lacks a matching forge acknowledgement",
+                short(&closed.merge)
+            ));
+        }
+        Some(closed.merge.clone())
+    } else {
+        pr.merge_commit.clone().filter(|m| !m.is_empty())
+    };
     if pr.merged {
         // Rule 2: merged, but not as intended. Nothing claimed: an intent at it is
         // obsolete.
@@ -494,6 +522,38 @@ mod tests {
             Verdict::Partial { .. } => "PARTIAL".into(),
             Verdict::Unread(_) => "UNREAD".into(),
         }
+    }
+
+    #[test]
+    fn pending_closure_requires_the_recorded_merge_and_matching_ask() {
+        let mut p = Progress::intent(HEAD);
+        p.pre_dispatch = false;
+        let ask = format!("{}123.7", hgl_ai_proto::LANDER_ASK_PREFIX);
+        p.service_ask = Some(ask.clone());
+        p.closed_stage = Some(progress::ClosedStage {
+            ask,
+            merge: M.into(),
+        });
+        let check = |p: &Progress, pr, log| {
+            verdict(Ok(pr), Ok(Some(p.clone())), Ok(log), HEAD, Put::NotSent)
+        };
+        for shown in [
+            open(),
+            merged(None),
+            merged(Some(HEAD)),
+            pr(true, "closed", M, "main", Some(M)),
+            pr(true, "closed", HEAD, "release", Some(M)),
+        ] {
+            assert_eq!(word(&check(&p, shown, vec![])), "BLOCKED");
+        }
+        assert_eq!(
+            word(&check(&p, merged(Some(M)), vec![HEAD.into()])),
+            "BLOCKED"
+        );
+        let exact = check(&p, merged(Some(&M.to_uppercase())), vec![]);
+        assert!(matches!(exact, Verdict::Confirmed(m, Found::Recorded(_)) if m.merge() == M));
+        p.service_ask = None;
+        assert_eq!(word(&check(&p, merged(Some(M)), vec![])), "BLOCKED");
     }
 
     /// Every rule, and each adjacent pair in the order (the earlier rule wins).

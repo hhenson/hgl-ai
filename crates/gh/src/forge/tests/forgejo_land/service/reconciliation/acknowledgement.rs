@@ -202,8 +202,7 @@ async fn failed_closure_journal_keeps_the_stage_for_the_next_owner() {
     assert_closed_stage(&r, &main).await;
 }
 
-#[tokio::test]
-async fn recovered_closure_survives_a_lost_ask_checkpoint_and_conflicting_restart() {
+async fn lost_closure_checkpoint() -> (Rig, String) {
     let (r, main) = Box::pin(stopped_after_primary()).await;
     let key = intent(&r).await.service_ask.unwrap();
     let saved = r.b.state_get(&key).await.unwrap().unwrap();
@@ -224,10 +223,111 @@ async fn recovered_closure_survives_a_lost_ask_checkpoint_and_conflicting_restar
     pause.wait().await;
     pass.await;
     assert_eq!(r.records().await[0]["active"], true);
+    (r, main)
+}
+
+#[tokio::test]
+async fn recovered_closure_survives_a_lost_ask_checkpoint_and_conflicting_restart() {
+    let (r, main) = Box::pin(lost_closure_checkpoint()).await;
     r.fx.fake.state().pulls.get_mut(&7).unwrap().merged = Some(r.fx.repos.head(8));
     r.round().await;
     r.round().await;
     assert_closed_stage(&r, &main).await;
+}
+
+async fn direct_land(r: &Rig) -> crate::land::Landing {
+    forge::test_transport::CURRENT
+        .scope(
+            r.fx.fake.clone(),
+            Box::pin(crate::land::land(
+                &crate::exec::GhCli::no_github(),
+                &r.s,
+                &r.b,
+                "alpha",
+                7,
+                &r.head,
+                &crate::land::LandOpts {
+                    lock_wait: Duration::ZERO,
+                    ..Default::default()
+                },
+            )),
+        )
+        .await
+        .unwrap()
+}
+
+async fn assert_publication(r: &Rig, main: &str, published: bool) {
+    assert_eq!(r.fx.repos.main(), main);
+    assert_eq!(r.fx.repos.mirror_main(), main);
+    assert_eq!(r.fx.repos.landings(), 1);
+    assert_eq!(posts(r), 0);
+    let expected = published.then_some(main.to_owned());
+    assert_eq!(logged(&r.b, 7).await, expected.as_slice());
+    let notes: Vec<_> =
+        r.b.read_page(&[Seat::broadcast()], 1, 100)
+            .await
+            .unwrap()
+            .0
+            .into_iter()
+            .filter(|m| m.note.kind == NoteKind::Landed)
+            .collect();
+    let comments: Vec<_> =
+        r.fx.fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == Method::Post && c.path.ends_with("/issues/7/comments"))
+            .collect();
+    assert_eq!(notes.len(), usize::from(published));
+    assert_eq!(comments.len(), notes.len());
+    if published {
+        assert_eq!(notes[0].note.base, expected);
+        assert_eq!(notes[0].note.head.as_ref(), Some(&r.head));
+        assert!(notes[0].note.body.contains(crate::short(main)));
+        assert_eq!(
+            comments[0].body.as_ref().unwrap()["body"],
+            notes[0].note.body
+        );
+        assert!(
+            r.b.state_get(crate::state::KEY_MAIN)
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .contains(main)
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_land_cannot_adopt_a_conflict_before_the_closure_checkpoint() {
+    let (r, main) = Box::pin(lost_closure_checkpoint()).await;
+    let original = intent(&r).await;
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().merged = Some(r.fx.repos.head(8));
+    let result = direct_land(&r).await;
+    assert_publication(&r, &main, false).await;
+    assert_eq!(result.outcome.kind(), crate::gate::Kind::Blocked);
+    assert_eq!(intent(&r).await, original);
+    r.round().await;
+    assert_closed_stage(&r, &main).await;
+    assert_publication(&r, &main, false).await;
+}
+
+#[tokio::test]
+async fn direct_land_preserves_pending_closure_until_the_exact_merge_is_acknowledged() {
+    let (r, main) = Box::pin(lost_closure_checkpoint()).await;
+    let original = intent(&r).await;
+    assert_eq!(
+        direct_land(&r).await.outcome.kind(),
+        crate::gate::Kind::Blocked
+    );
+    assert_eq!(intent(&r).await, original);
+    assert_publication(&r, &main, false).await;
+    r.fx.fake.state().pulls.get_mut(&7).unwrap().merged = Some(main.clone());
+    assert!(direct_land(&r).await.outcome.is_landed());
+    r.round().await;
+    r.round().await;
+    assert_eq!(r.records().await[0]["state"], "landed");
+    assert_publication(&r, &main, true).await;
 }
 
 #[tokio::test]
