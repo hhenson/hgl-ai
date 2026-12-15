@@ -671,9 +671,20 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
     ready.sender = Seat::new("w2").unwrap();
     crate::authors::record_ready(&b, &ready).await.unwrap();
     let signed = format!("[codex] (w3) Ready: alpha#7 at {head} (family gpt, model gpt-6.2-sol)");
-    let pr = info(7, &head, "branch", &[comment(1, &signed)]);
+    let legacy = format!("[codex] (w4) Ready: alpha#7 at {head}");
+    let pr = info(
+        7,
+        &head,
+        "branch",
+        &[comment(1, &signed), comment(2, &legacy)],
+    );
     crate::authors::record_round(&b, &[pr], &[]).await.unwrap();
     assert!(b.trees().await.unwrap().is_empty());
+    let authors = crate::authors::bound(&b, "alpha", 7, "branch", None)
+        .await
+        .unwrap();
+    assert_eq!(authors.families, [Family::Gpt]);
+    assert!(authors.seats.contains("w4"));
 
     fx.run(async {
         let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
@@ -690,7 +701,7 @@ async fn neither_gate_accepts_a_contributor_after_handoff_and_tree_retirement() 
             facts: &facts,
             closes: None,
         };
-        for sender in ["w1", "w2", "w3", "r4"] {
+        for sender in ["w1", "w2", "w3", "w4", "r4"] {
             let mut body = crate::testutil::json("receipt.json");
             body["head"] = head.clone().into();
             body["main"] = git.base.clone().into();

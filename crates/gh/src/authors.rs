@@ -15,6 +15,7 @@ const RECORD_ATTEMPTS: usize = 200;
 pub(crate) struct Ledger {
     pub tasks: BTreeSet<u64>,
     pub families: BTreeSet<Family>,
+    seats: BTreeSet<String>,
     family_details: BTreeSet<(Family, String, String)>,
 }
 
@@ -34,9 +35,13 @@ impl Ledger {
                     }
                     ledger.tasks.insert(issue);
                 }
+                ["seat", seat] => {
+                    ledger.seats.insert((*seat).to_owned());
+                }
                 ["family", family] | ["family", family, _, _] => {
                     let family = family.parse().ok()?;
                     if fields.len() == 4 {
+                        ledger.seats.insert(fields[2].to_owned());
                         ledger.family_details.insert((
                             family,
                             fields[2].to_string(),
@@ -54,17 +59,18 @@ impl Ledger {
     // Stamps and trees name contributor seats without a historical model.
     // Keep the four-field form understood by older readers, including any
     // actual model details already on file.
-    fn contributor(&mut self, family: Family, seat: &str) {
-        self.families.insert(family);
-        self.family_details
-            .insert((family, seat.to_owned(), "-".into()));
+    fn contributor(&mut self, seat: &str, families: impl IntoIterator<Item = Family>) {
+        self.seats.insert(seat.to_owned());
+        for family in families {
+            self.families.insert(family);
+            self.family_details
+                .insert((family, seat.to_owned(), "-".into()));
+        }
     }
 
     fn tree(&mut self, tree: &TreeRecord) {
         self.tasks.insert(tree.task.issue);
-        for &family in &tree.families {
-            self.contributor(family, tree.seat.as_str());
-        }
+        self.contributor(tree.seat.as_str(), tree.families.iter().copied());
     }
 
     fn render(&self) -> String {
@@ -74,11 +80,14 @@ impl Ledger {
             .map(|issue| format!("task {issue}"))
             .collect::<Vec<_>>();
         let mut bare = self.families.clone();
+        let mut signers = self.seats.clone();
         for (family, seat, model) in &self.family_details {
             bare.remove(family);
+            signers.remove(seat);
             lines.push(format!("family {family} {seat} {model}"));
         }
         lines.extend(bare.iter().map(|family| format!("family {family}")));
+        lines.extend(signers.iter().map(|seat| format!("seat {seat}")));
         lines.sort();
         lines.join("\n") + if lines.is_empty() { "" } else { "\n" }
     }
@@ -132,6 +141,7 @@ async fn union(bus: &Bus, repo: &str, pr: u64, facts: &Ledger) -> Result<()> {
         };
         let before = ledger.clone();
         ledger.tasks.extend(&facts.tasks);
+        ledger.seats.extend(facts.seats.iter().cloned());
         ledger.families.extend(&facts.families);
         ledger
             .family_details
@@ -162,8 +172,8 @@ pub(crate) async fn record_round(bus: &Bus, infos: &[PrInfo], trees: &[TreeRecor
         let pr = info.row.number;
         let mut facts = Ledger::default();
         facts.families.extend(&info.ready_families);
-        for (family, seat) in &info.ready_signers {
-            facts.contributor(*family, seat);
+        for (seat, family) in &info.ready_signers {
+            facts.contributor(seat, *family);
         }
         for tree in trees.iter().filter(|tree| {
             !tree.review
@@ -187,9 +197,7 @@ pub(crate) async fn record_ready(bus: &Bus, note: &Note) -> Result<()> {
     };
     let mut facts = Ledger::default();
     facts.tasks.insert(stamp.task.issue);
-    for &family in &stamp.families {
-        facts.contributor(family, note.sender.as_str());
-    }
+    facts.contributor(note.sender.as_str(), stamp.families.iter().copied());
     union(bus, repo, note.issue, &facts).await?;
     for tree in bus
         .trees()
@@ -267,7 +275,7 @@ async fn from_ledger(
     let mut families = BTreeSet::new();
     let mut include = |ledger: Ledger| {
         families.extend(ledger.families);
-        seats.extend(ledger.family_details.into_iter().map(|(_, seat, _)| seat));
+        seats.extend(ledger.seats);
     };
     include(ledger);
     for task in &tasks {
