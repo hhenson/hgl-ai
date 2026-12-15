@@ -14,6 +14,8 @@ use hgl_ai_install::{
 use hgl_ai_proto::{Kind as NoteKind, Note, Seat, build::verdict_key};
 use std::collections::BTreeMap;
 
+mod reconciliation;
+
 const SOL: (&str, &str) = ("r1", "gpt-6.2-sol");
 const ASTRA: (&str, &str) = ("r2", "gpt-6.3-astra");
 
@@ -1250,8 +1252,7 @@ async fn retained_head_move_waits_for_both_mains_without_repairing_either() {
     assert_eq!(repos.staged(7), None);
 }
 
-#[tokio::test]
-async fn changed_open_pull_waits_for_primary_to_confirm_the_mirrored_landing() {
+async fn changed_open_pull_without_checkpoints() -> (Rig, String, String, String) {
     use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
     let r = Rig::new().await;
     r.receipt(&r.head).await;
@@ -1284,7 +1285,13 @@ async fn changed_open_pull_waits_for_primary_to_confirm_the_mirrored_landing() {
     assert_eq!(repos.mirror_main(), main);
     assert_eq!(repos.staged(7).as_ref(), Some(&main));
     assert_eq!(r.fx.fake.merged(7), None);
+    (r, key, main, new)
+}
 
+#[tokio::test]
+async fn changed_open_pull_waits_for_primary_to_confirm_the_mirrored_landing() {
+    let (r, key, main, new) = changed_open_pull_without_checkpoints().await;
+    let repos = &r.fx.repos;
     git(
         &repos.forge,
         &["update-ref", "refs/heads/main", &repos.base, &main],

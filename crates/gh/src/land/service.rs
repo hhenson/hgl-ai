@@ -327,11 +327,7 @@ impl Attempt<'_> {
             return Ok(());
         }
         if crate::guard::hold_now(bus).await?.is_some() {
-            if !r.active {
-                r.finish(s, bus, now(), State::Waiting, "forge hold")
-                    .await?;
-            }
-            return Ok(());
+            return r.finish(s, bus, now(), State::Waiting, "forge hold").await;
         }
         let open = if let Some(ask) = ask {
             queue::confirm(bus, ask, &mut |repo| {
@@ -472,14 +468,15 @@ impl Attempt<'_> {
                 Some(trigger),
             ))
             .await?;
-            r.main = report.main.clone();
             if let Some(source) = unread {
                 self.errors.insert(source);
+                // An active ask's base identifies the staged merge on restart.
                 if !r.active {
-                    r.finish(s, bus, now(), State::Waiting, source).await?;
+                    r.main = report.main;
                 }
-                return Ok(());
+                return r.finish(s, bus, now(), State::Waiting, source).await;
             }
+            r.main = report.main.clone();
             if let Some((state, why)) = deferral(&report) {
                 return r.finish(s, bus, now(), state, &why).await;
             }
@@ -488,6 +485,22 @@ impl Attempt<'_> {
         hgl_ai_proto::check_head(&main)?;
         if ask.is_some() && r.main.as_deref() != Some(&main) {
             return r.finish(s, bus, now(), State::Waiting, "main moved").await;
+        }
+        // The work snapshot can predate another process's push. Check under
+        // the repository lease, before the gate can retire an older intent
+        // or the provider can replace its stage. Recovery itself must run.
+        if ask.is_some()
+            && let Some(pr) = outstanding_dispatch(bus, &r.repo, &key).await?
+        {
+            return r
+                .finish(
+                    s,
+                    bus,
+                    now(),
+                    State::Waiting,
+                    &format!("awaiting reconciliation of #{pr}"),
+                )
+                .await;
         }
         // Save before entry. Recovery may finish a prior merge, but an open
         // branch still has to pass the same report and the fresh ask check.
@@ -570,6 +583,37 @@ impl Attempt<'_> {
         };
         r.finish(s, bus, now(), state, reason).await
     }
+}
+
+async fn outstanding_dispatch(bus: &Bus, repo: &str, key: &str) -> Result<Option<u64>> {
+    for pr in bus.landing_prs(repo).await? {
+        let Some(p) = progress::read(bus, repo, pr).await? else {
+            continue;
+        };
+        let Some(owner) = &p.service_ask else {
+            continue;
+        };
+        if owner == key || p.pre_dispatch || p.merge().is_some() {
+            continue;
+        }
+        if !owner.starts_with(hgl_ai_proto::LANDER_ASK_PREFIX) {
+            return Err(crate::invalid("invalid dispatch owner key"));
+        }
+        // A completed ask can outlive its Notes window and be retired.
+        // Active asks survive withdrawal, stream replacement and expiry.
+        if let Some(entry) = bus.state_get(owner).await? {
+            let prior: Record = serde_json::from_str(&entry.value)
+                .map_err(|_| crate::invalid("invalid dispatch owner"))?;
+            if prior.key() != *owner || prior.repo != repo || prior.pr != pr || prior.head != p.head
+            {
+                return Err(crate::invalid("landing intent owner mismatch"));
+            }
+            if prior.active {
+                return Ok(Some(pr));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn deferral(report: &check::Report) -> Option<(State, String)> {

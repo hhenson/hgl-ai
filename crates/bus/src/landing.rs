@@ -3,6 +3,19 @@
 use super::*;
 
 impl Bus {
+    /// Live per-PR intent keys under this repository's landing fence.
+    pub async fn landing_prs(&self, repo: &str) -> Result<Vec<u64>> {
+        hgl_ai_proto::build::check_repo(repo)
+            .map_err(|_| nats("listing landing intents", "invalid repository"))?;
+        let store = self.store(&self.state, KV_STATE).await?;
+        let prefix = format!("landing.{repo}.");
+        let keys = kv_read::filtered_keys(self, store, &format!("{prefix}*"), |_| true).await?;
+        Ok(keys
+            .into_iter()
+            .filter_map(|k| k.strip_prefix(&prefix)?.parse().ok())
+            .collect())
+    }
+
     /// Roll up the observed inactive ask and expire the purge marker too.
     /// LastPerSubject would otherwise deliver it on every subsequent round.
     pub async fn retire_landing_record(&self, key: &str, revision: u64) -> Result<()> {

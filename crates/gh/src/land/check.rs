@@ -2336,7 +2336,7 @@ pub(crate) async fn before_dispatch<F: Forge>(
 
     // The scoped hold read is the dispatch decision. Bracket it with the
     // replay and its unchanged stream and tail so the ask was current at
-    // that same read. Keep all other I/O before this final validation.
+    // that same read. Confirm continuous ownership across both reads.
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::BEFORE_HOLDS).await;
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
@@ -2354,7 +2354,7 @@ pub(crate) async fn before_dispatch<F: Forge>(
             return Err(Error::LandingStopped(line.text()));
         }
     }
-    Ok(())
+    guard.confirm_lock("dispatching the checked Land ask").await
 }
 
 async fn shared_facts(
@@ -2622,7 +2622,13 @@ async fn check_with_asks(
     let unread = std::iter::once(&facts)
         .chain(others.iter().flatten())
         .find_map(|f| {
-            if f.main.is_err() || f.merges.is_err() || f.changes.is_err() {
+            if f.main.is_err()
+                || f.merges.is_err()
+                || f.changes.is_err()
+                || f.carry.is_err()
+                || f.review_chain.is_err()
+                || f.same_patch.is_err()
+            {
                 Some("forge Git")
             } else if f.pull.is_err()
                 || f.threads.is_err()
@@ -2632,7 +2638,16 @@ async fn check_with_asks(
                 || matches!(f.rest.tier, Some(Err(_)))
             {
                 Some("forge")
-            } else if f.verdicts.is_err() || f.owner_question.is_err() {
+            } else if f.verdicts.is_err()
+                || f.owner_question.is_err()
+                || matches!(
+                    &f.review_chain,
+                    Ok(Some(ReviewChain {
+                        generated: Some((_, Err(_))),
+                        ..
+                    }))
+                )
+            {
                 Some("hub or forge")
             } else {
                 None

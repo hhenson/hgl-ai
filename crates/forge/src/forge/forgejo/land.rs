@@ -70,7 +70,8 @@ fn reconcile_fence_key(repo: &str) -> String {
 fn unfinished(e: Error) -> Error {
     let what = match &e {
         Error::Held { .. } => "the hold began".to_owned(),
-        Error::LeaseLost(_) => "the landing lock was lost".to_owned(),
+        // Only the successor can checkpoint the result or retire the stage.
+        Error::LeaseLost(_) => return e,
         e => e.to_string(),
     };
     Error::LandingIncomplete(format!(
@@ -564,7 +565,8 @@ impl ForgejoForge<'_> {
             }
             _ => self.mark_merged(target, merge, &r.lander).await?,
         };
-        self.checkpoint_finished(target, merge, r, &finished).await;
+        self.checkpoint_finished(target, merge, r, guard, &finished)
+            .await?;
         Ok(finished)
     }
 
@@ -573,21 +575,31 @@ impl ForgejoForge<'_> {
         target: &LandingTarget,
         merge: &str,
         r: &Remotes,
+        guard: Guard<'_>,
         finished: &Finished,
-    ) {
+    ) -> Result<()> {
         // A restart can see a closed PR even though the new head never landed.
         // Keep the staged evidence if journaling fails and still let the caller
-        // checkpoint the notice directly.
+        // checkpoint the notice directly while it still owns the lease.
+        guard
+            .confirm_lock("checkpointing the acknowledgement")
+            .await?;
         if let Finished::HeadMoved(reason) = finished
             && let Some(journal) = self.head_move_journal
-            && journal.record(target, reason).await.is_err()
+            && let Err(e) = journal.record(target, reason).await
         {
+            if matches!(e, Error::LeaseLost(_)) {
+                return Err(e);
+            }
+            guard
+                .confirm_lock("saving the head change without a journal")
+                .await?;
             tracing::warn!(
                 repo = target.repo,
                 number = target.number,
                 "could not journal the post-push head change"
             );
-            return;
+            return Ok(());
         }
         // 5. Both `main`s hold the merge: its staged ref is done with. A ref left behind is
         // harmless (it is in `main`), and is not an error of the landing.
@@ -601,6 +613,7 @@ impl ForgejoForge<'_> {
                 target.number
             );
         }
+        Ok(())
     }
 
     /// Mark the pull request merged by `merge`, which `main` holds, and read it back.
@@ -682,10 +695,10 @@ impl ForgejoForge<'_> {
         }
         guard.check("reading an earlier landing").await?;
         if !r.main_holds(&r.forge, &staged).await? {
-            // A changed PR may still be open because we never marked it.
-            // Mirror main advances only after the primary push, so it can
-            // distinguish a completed push from staging alone.
-            if changed && (!pr.open || r.main_holds(&r.mirror, &staged).await?) {
+            // Mirror main advances only after the primary push. For the
+            // dispatched ask this distinguishes a stale read from staging
+            // alone, even while the PR still shows its original head.
+            if recovery_base.is_some() && (!pr.open || r.main_holds(&r.mirror, &staged).await?) {
                 return Err(Error::LandingIncomplete(
                     "cannot verify the staged merge on the forge's main".into(),
                 ));
@@ -716,8 +729,8 @@ impl ForgejoForge<'_> {
             }
             guard.check("recording the recovered head change").await?;
             let finished = head_moved(target, &staged, &live.head, live.merged);
-            self.checkpoint_finished(target, &staged, &r, &finished)
-                .await;
+            self.checkpoint_finished(target, &staged, &r, guard, &finished)
+                .await?;
             finished
         } else {
             self.finish_moved(target, &staged, &r, guard)
