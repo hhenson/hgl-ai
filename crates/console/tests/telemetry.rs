@@ -354,6 +354,7 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
     let builder =
         |label: &str, platform: Platform, busy: u32, slots: u32, reachable: bool| BuilderRecord {
             running_version: String::new(),
+            running_commit: None,
             started_at: String::new(),
             pid: None,
             projected_bases: true,
