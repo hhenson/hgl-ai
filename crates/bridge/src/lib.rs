@@ -953,6 +953,7 @@ impl<B: BusApi> Bridge<B> {
         // handed over its notes (hgl-ai#872): a reassignment still in the stream proves
         // the tree is the task's again, and it must not be removed first.
         let mut cleanup_at = Instant::now();
+        let mut retry_audit_scan = !self.recover_audits(seat).await;
         let every = self.opts.in_progress_every;
         let mut tick = tokio::time::interval_at(Instant::now() + every, every);
         loop {
@@ -1048,7 +1049,7 @@ impl<B: BusApi> Bridge<B> {
             } else {
                 None
             };
-            let owed = !lock(&seat.cleanup).is_empty();
+            let owed = retry_audit_scan || !lock(&seat.cleanup).is_empty();
             tokio::select! {
                 _ = control.changed(), if control_open => {}
                 _ = down(&mut lost), if !forced => {}
@@ -1116,6 +1117,9 @@ impl<B: BusApi> Bridge<B> {
                         let _ = sync_tx.send(());
                         cleanup_at = Instant::now() + self.opts.fetch_wait;
                         continue;
+                    }
+                    if retry_audit_scan {
+                        retry_audit_scan = !self.recover_audits(seat).await;
                     }
                     self.retry_cleanup(seat, &mut st).await;
                     cleanup_at = Instant::now() + self.opts.cleanup_retry;

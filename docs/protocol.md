@@ -570,12 +570,14 @@ standing Ready while it is retained.
   delivered note newer than the end targets it, or the tree's record names a
   newer handoff or completed assign (hgl-ai#872): a later note of the task
   takes the tree over instead. For a completed cumulative review, the bridge
-  records the Review sequence in `HGL_ENDED` for the synthetic task and
-  journals the tree generation before local removal or acknowledgement. If
-  the end write fails, the bridge records the sequence in `assign_done_seq`
-  on that exact review registration before journaling. On handover the new
-  host can finish the end write and acknowledge without running the reviewer
-  again. The original host's journal keeps deregistration pending even if
+  first marks the original review registration with the Review sequence
+  in `assign_done_seq`. It journals that generation and records the sequence
+  in `HGL_ENDED` for the synthetic task before local removal. If the journal
+  write fails, only a verified registration permits the end write. On handover
+  the new host can finish the end write and acknowledge without running the
+  reviewer again. On restart the original host checks its local audit keys
+  for marked registrations and recovers any missing journal entries.
+  The journal keeps deregistration pending even if
   local removal already unlinked the task file. A retry checks the hub revision
   and leaves any replacement generation intact.
   A tree whose removal

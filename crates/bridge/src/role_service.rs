@@ -19,6 +19,8 @@ pub trait RoleService<B: BusApi>: Send + Sync + 'static {
     fn work_root(&self) -> &Path;
     fn task_dir(&self, seat: &Seat, task: &TaskKey, review: bool) -> Option<PathBuf>;
     fn existing(&self, seat: &Seat, task: &TaskKey, review: bool) -> Option<PathBuf>;
+    /// Local cumulative review keys to check for completion on seat startup.
+    fn audit_tasks(&self, seat: &Seat) -> crate::Result<Vec<TaskKey>>;
     /// Only a missing task file counts as absent during completion replay.
     fn task_file(
         &self,

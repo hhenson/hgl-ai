@@ -614,6 +614,20 @@ async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wide_review_handover_recovers_completion_without_the_first_hosts_journal() {
+    wide_review_handover(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_retires_the_original_after_failed_journal() {
+    wide_review_handover(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_recovers_from_the_marked_registration_alone() {
+    wide_review_handover(true, true).await;
+}
+
+async fn wide_review_handover(journal_blocked: bool, end_blocked: bool) {
     let h = harness();
     let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
     h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
@@ -627,15 +641,24 @@ async fn wide_review_handover_recovers_completion_without_the_first_hosts_journa
     review.sender = seat("coord");
     review.head = Some(head.trim().to_owned());
     let key = format!("build-1.r1.demo-{issue}-review");
-    h.bus.ended_down(false, true);
+    let dir = h.work().join(format!("r1/demo-{issue}-review"));
+    let journal = h.root.join("data/bridge/cleanup/r1.json");
+    let obstruction = journal.with_extension("json.tmp");
+    if journal_blocked {
+        std::fs::create_dir_all(&obstruction).unwrap();
+    }
+    h.bus.ended_down(false, end_blocked);
     let (tx, j) = h.start(&["r1"]);
     let seq = h.bus.push("r1", review);
     h.bus.wait_until(|| h.bus.ended_put_attempts() > 0).await;
     stop(tx, j).await;
-    assert_eq!(h.bus.ended("r1", "demo", issue), None);
+    assert_eq!(
+        h.bus.ended("r1", "demo", issue),
+        (!end_blocked).then_some(seq)
+    );
     assert_eq!(h.bus.last_ack_attempt(seq), None);
-    assert_eq!(h.bus.trees()[&key].assign_done_seq, Some(seq));
-    assert!(h.root.join("data/bridge/cleanup/r1.json").exists());
+    assert_eq!(journal.exists(), !journal_blocked);
+    assert!(dir.join("task.json").is_file());
 
     // The same service redelivers to the seat on a new host. Only the
     // first host has the worktree and can retire its registration.
@@ -654,12 +677,20 @@ async fn wide_review_handover_recovers_completion_without_the_first_hosts_journa
             .join(format!("build-2/work/r1/demo-{issue}-review"))
             .exists()
     );
-    assert!(h.bus.trees().contains_key(&key));
+    assert_eq!(
+        h.bus.trees()[&key].assign_done_seq,
+        Some(seq),
+        "the original generation must still owe cleanup after the successor ACK"
+    );
+    if journal_blocked {
+        std::fs::remove_dir(&obstruction).unwrap();
+    }
 
     let (tx, j) = h.start(&["r1"]);
     h.bus.wait_until(|| !h.bus.trees().contains_key(&key)).await;
     stop(tx, j).await;
-    assert!(!h.work().join(format!("r1/demo-{issue}-review")).exists());
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read_to_string(journal).unwrap(), "[]");
     assert_eq!(h.calls("claude").len(), 1);
 }
 
