@@ -1239,9 +1239,7 @@ pub(super) async fn drain(
     let mut error = None;
     let mut failed_prs = BTreeSet::new();
     for (seq, pr) in c.waiting.clone() {
-        let (notes, _) = bus
-            .read_page(&[s.coord_seat.clone(), s.controller.clone()], seq, 1)
-            .await?;
+        let (notes, _) = bus.read_page(&s.review_inboxes(), seq, 1).await?;
         if let Some(item) = notes.first().filter(|item| item.seq == seq)
             && let (Some(repo), Some(head)) = (item.note.repo.as_deref(), item.note.head.as_deref())
         {

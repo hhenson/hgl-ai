@@ -7,7 +7,7 @@ use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Family, Kind, Note, Role, Runtime, Seat, TaskClass};
 use hgl_ai_tree::TaskFile;
 
-use hgl_ai_bridge::BusApi;
+use hgl_ai_bridge::bus::PromptBus;
 
 /// A builder's receipt or coordinator build-recovery expiry reaches a task as the same
 /// bounded summary the CLI prints. Completion references are resolved into `resolved_receipts`
@@ -183,7 +183,7 @@ fn tick_lines(notes: &[Item], cadence: Option<u64>) -> String {
 /// Read the hub's runbook for a controller turn; a missing, unreadable or invalid one
 /// falls back to the built-in runbook (revision 0) with a warning.
 pub(crate) async fn load_controller_runbook(
-    bus: &impl BusApi,
+    bus: &impl PromptBus,
     seat: &Seat,
     cfg: &hgl_ai_config::Config,
 ) -> ControllerRunbook {
@@ -309,7 +309,7 @@ const FALLBACK_CHECKLIST: &str = "\
     - PC-22 Proof: name a test that fails without the fix; report validation scope (unit tests or live NATS JetStream).\n";
 
 pub(crate) async fn load_author_checklist(
-    bus: &impl BusApi,
+    bus: &impl PromptBus,
     seat: &Seat,
     owner: &str,
     repo: Option<&str>,
