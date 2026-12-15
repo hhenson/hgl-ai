@@ -1850,18 +1850,17 @@ fn forgejo_bad_gateway() -> Hook {
 // Use the actual GitHub open-head error for the failing read. All other
 // reads follow the same script as the Forgejo recovery cases.
 async fn github_failure(stderr: &str, status: u16) -> Hook {
-    github_read_error(stderr, Some(status)).await
+    let stdout = format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n{{}}");
+    github_failed_output(stdout, stderr, Some(status)).await
 }
 
-async fn github_read_error(stderr: &str, status: Option<u16>) -> Hook {
+async fn github_failed_output(stdout: String, stderr: &str, status: Option<u16>) -> Hook {
     use crate::builds::OpenHead;
 
     let gh = entry_reads_gh(0, |gh| gh);
     let out = crate::exec::Output {
         ok: false,
-        stdout: status.map_or_else(String::new, |code| {
-            format!("HTTP/2.0 {code}\r\nContent-Type: application/json\r\n\r\n{{}}")
-        }),
+        stdout,
         stderr: stderr.into(),
     };
     gh.rules
@@ -1889,9 +1888,18 @@ async fn github_transport_failure_resumes_the_same_ready() {
     for recovery in [Recovery::Reuse, Recovery::Replace] {
         shared_ready_after_error(
             recovery,
-            github_read_error("gh: unexpected EOF", None).await,
+            github_failed_output(String::new(), "gh: unexpected EOF", None).await,
         )
         .await;
+    }
+}
+
+#[tokio::test]
+async fn github_eof_after_success_headers_resumes_the_same_ready() {
+    for recovery in [Recovery::Reuse, Recovery::Replace] {
+        let partial = "HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n{\"number\":7,";
+        let failure = github_failed_output(partial.into(), "gh: unexpected EOF", Some(200)).await;
+        shared_ready_after_error(recovery, failure).await;
     }
 }
 

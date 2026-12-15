@@ -450,6 +450,31 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_success_keeps_the_last_complete_body_and_validator() {
+        let cache = Etags::default();
+        let get = PlainGet {
+            include: true,
+            ..held("p")
+        };
+        step(&cache, &get, out(true, FRESH));
+        let partial = Output {
+            ok: false,
+            stdout: "HTTP/1.1 200 OK\r\nEtag: W/\"v2\"\r\nContent-Length: 5\r\n\r\n[1,".into(),
+            stderr: "gh: unexpected EOF".into(),
+        };
+        assert_eq!(step(&cache, &get, partial.clone()), Settled::Other(partial));
+        assert_eq!(etag(&cache, &get).as_deref(), Some("W/\"v1\""));
+        assert_eq!(
+            step(
+                &cache,
+                &get,
+                out(false, "HTTP/1.1 304 Not Modified\r\n\r\n")
+            ),
+            Settled::NotModified(out(true, FRESH))
+        );
+    }
+
+    #[test]
     fn a_changed_answer_replaces_the_held_one() {
         let cache = Etags::default();
         let get = PlainGet {
