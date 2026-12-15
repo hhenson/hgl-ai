@@ -312,6 +312,47 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
 
     let broker = async_nats::jetstream::new(async_nats::connect(bus.url()).await.unwrap());
     let notes = broker.get_stream(STREAM_NOTES).await.unwrap();
+
+    let coverage_end = now + TimeDelta::minutes(1);
+    let coverage_windows = Windows::new(coverage_end, Duration::from_secs(3600)).unwrap();
+    let (mut outside, outside_job) = fixture("linux", 31, 40);
+    outside.ended_at = Some(utc_stamp(coverage_end + TimeDelta::seconds(1)));
+    let outside_seq = submit(&outside_job, "outside-window-completion").await;
+    prove(&outside, &outside_job, outside_seq).await;
+    store::run_put(&bus, &outside).await.unwrap();
+    let report = read(&bus, coverage_windows, coverage_end, RELEASE_REPO)
+        .await
+        .unwrap();
+    assert!(report.coverage.complete);
+    assert!(report.freeze_lift());
+
+    let unmatched = BuildJob {
+        head: BASE.into(),
+        ..outside_job.clone()
+    };
+    let unmatched_seq = submit(&unmatched, "different-head-same-build-id").await;
+    let report = read(&bus, coverage_windows, coverage_end, RELEASE_REPO)
+        .await
+        .unwrap();
+    assert_eq!(report.rows[0].current.count, 1);
+    assert_eq!(report.rows[1].current.count, 1);
+    assert_eq!(report.coverage.missing_runs, 1);
+    assert!(!report.coverage.complete);
+    assert_eq!(report.freeze_lift, None);
+    assert!(!report.awaiting_completions());
+
+    assert!(notes.delete_message(unmatched_seq).await.unwrap());
+    outside.head = Some(BASE.into());
+    store::run_put(&bus, &outside).await.unwrap();
+    let report = read(&bus, coverage_windows, coverage_end, RELEASE_REPO)
+        .await
+        .unwrap();
+    assert_eq!(report.coverage.missing_runs, 0);
+    assert_eq!(report.coverage.unreadable_rows, 1);
+    assert_eq!(report.freeze_lift, None);
+    assert!(notes.delete_message(outside_seq).await.unwrap());
+    bus.build_del(&run_key(&outside.id)).await.unwrap();
+
     let (mut inverted, inverted_job) = fixture("linux", 61, 40);
     inverted.started_at = utc_stamp(end + TimeDelta::minutes(1));
     let inverted_seq = submit(&inverted_job, "inverted-start").await;

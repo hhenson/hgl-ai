@@ -209,7 +209,7 @@ async fn delivered_run<'a>(
     bus: &Bus,
     windows: Windows,
     deliveries: &'a [Delivery],
-) -> Result<Option<(Summary, &'a BuildJob)>> {
+) -> Result<Option<(Summary, &'a Delivery)>> {
     let mut outside_window = None;
     for delivery in deliveries.iter().rev() {
         let Some(host) = builder_label(&delivery.inbox) else {
@@ -226,9 +226,9 @@ async fn delivered_run<'a>(
             && matches_run(&delivery.job, &run)
         {
             if completion(&run).is_none_or(|end| windows.contains(end)) {
-                return Ok(Some((run, &delivery.job)));
+                return Ok(Some((run, delivery)));
             }
-            outside_window.get_or_insert((run, &delivery.job));
+            outside_window.get_or_insert((run, delivery));
         }
     }
     Ok(outside_window)
@@ -423,7 +423,7 @@ pub async fn read(
     }
     // A delivery can carry an in-window completion even when its run row claims
     // otherwise. Look back to submission for unproved rows before trusting their timing.
-    let mut missing_runs = BTreeSet::new();
+    let mut missing_deliveries = HashMap::new();
     let mut deliveries: HashMap<String, Vec<Delivery>> = HashMap::new();
     let mut legacy_jobs = HashMap::new();
     let since = (unproved
@@ -474,7 +474,7 @@ pub async fn read(
                         legacy_jobs.insert(job.id.clone(), job);
                     }
                 } else if windows.contains(message.time) && gate {
-                    missing_runs.insert(job.id);
+                    missing_deliveries.insert(message.seq, job.id);
                 }
             }
             false
@@ -487,7 +487,7 @@ pub async fn read(
         }))
         .buffer_unordered(32);
     while let Some((id, result)) = recovered.next().await {
-        let (run, job) = match result {
+        let (run, delivery) = match result {
             Ok(Some(recovered)) => recovered,
             Ok(None) => continue,
             Err(crate::Error::Bus(BusError::InvalidBuildMovement { .. })) => {
@@ -500,7 +500,8 @@ pub async fn read(
         let in_window = completion(&run).is_none_or(|end| windows.contains(end));
         let candidate = candidates.remove(id).is_some();
         let legacy = legacy_jobs.remove(id).is_some();
-        let missing = missing_runs.remove(id);
+        // A different request with the same build ID can still be missing.
+        let missing = missing_deliveries.remove(&delivery.seq).is_some();
         if (in_window || candidate || legacy || missing)
             && inventory.get(id).is_none_or(|(saved, _, _)| *saved != run)
         {
@@ -510,7 +511,7 @@ pub async fn read(
         if in_window {
             // The builder's timing is usable. Without the run CAS binding, it
             // still cannot establish complete coverage for a freeze lift.
-            include_gate(&mut runs, &mut coverage, run, job, false);
+            include_gate(&mut runs, &mut coverage, run, &delivery.job, false);
         }
     }
     for (id, job) in legacy_jobs {
@@ -522,6 +523,7 @@ pub async fn read(
             false,
         );
     }
+    let mut missing_runs: BTreeSet<_> = missing_deliveries.into_values().collect();
     let mut ack_floors = HashMap::new();
     for (id, run) in candidates {
         if !awaiting_terminal(run) {
