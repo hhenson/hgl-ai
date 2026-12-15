@@ -355,7 +355,6 @@ pub fn is_local_origin(url: &str) -> bool {
     if url.lines().count() != 1 {
         return false;
     }
-    let url = strip_line_ending(url);
     if url.starts_with("file://") {
         return true;
     }
@@ -386,7 +385,6 @@ fn local_origin_path(url: &str, cwd: &str) -> Option<String> {
     if url.lines().count() != 1 {
         return None;
     }
-    let url = strip_line_ending(url);
     if let Some(rest) = url.strip_prefix("file://") {
         let path = if rest.starts_with('/') {
             rest.to_owned()
@@ -447,7 +445,6 @@ pub fn repo_from_url(url: &str) -> Option<String> {
     if url.lines().count() != 1 {
         return None;
     }
-    let url = strip_line_ending(url);
     let last = url.trim_end_matches('/').rsplit(['/', ':']).next()?;
     let name = last.strip_suffix(".git").unwrap_or(last);
     hgl_ai_proto::build::check_repo(name).ok()?;
@@ -1294,6 +1291,19 @@ mod tests {
                 Some("https://forge.example.test/owner/hgl_core.git"),
             );
         assert_eq!(nested.resolve("/work/review").as_deref(), Some("hgl_core"));
+    }
+
+    /// hgl-ai#2219: a literal trailing LF in a local origin path survives; the Git
+    /// delimiter is stripped only once.
+    #[test]
+    fn a_trailing_newline_in_a_local_origin_path_is_preserved() {
+        let git = FakeGit::default()
+            .worktree("/work/review", Some("/work/core checkout\n\n"))
+            .worktree(
+                "/work/core checkout\n",
+                Some("https://forge.example.test/owner/hgl_core.git"),
+            );
+        assert_eq!(git.resolve("/work/review").as_deref(), Some("hgl_core"));
     }
 
     /// hgl-ai#2219: a backslash is part of a Unix filename, not a path separator.

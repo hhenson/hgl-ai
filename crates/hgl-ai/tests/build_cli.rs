@@ -2099,7 +2099,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         );
     }
     git(&src, &["remote", "set-url", "origin", &origin]);
-    for name in ["core checkout ", "core checkout\r"] {
+    for name in ["core checkout ", "core checkout\r", "core checkout\n"] {
         let dir = hub.dir.0.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         git(&dir, &["init", "--quiet", "-b", "main"]);
@@ -2220,6 +2220,15 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     // A clean published task HEAD needs no snapshot, even on a host
     // opted into the worktree trial. The local edits above still did.
     git(&task, &["clone", "--quiet", &origin, "src"]);
+    git(
+        &task.join("src"),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://forge.example.test/owner/demo.git",
+        ],
+    );
     let o = hub
         .cmd(&["--json", "build", "run", "demo", "--steps", "pushed"])
         .env("HGL_AI_TASK_DIR", &task)
@@ -2489,6 +2498,144 @@ fn a_relative_clone_url_does_not_auto_route_a_local_origin() {
     let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(summary["status"], "pass", "{summary}");
     assert_eq!(summary["head"], head, "{summary}");
+    assert!(summary["builder_job"].is_null(), "{summary}");
+}
+
+/// hgl-ai#2219: an absolute requester origin still does not prove the selected builder's
+/// clone source contains HEAD; the build stays on the local path even with a selectable
+/// builder whose source lacks the commit.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn an_absolute_local_origin_with_a_builder_source_lacking_head_stays_local() {
+    let Some(hub) = Hub::start("absolute-local-origin") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let requester_remotes = hub.dir.0.join("requester-remotes");
+    std::fs::create_dir_all(&requester_remotes).unwrap();
+    git(
+        &requester_remotes,
+        &["init", "--quiet", "--bare", "-b", "main", "demo.git"],
+    );
+    let requester_remote = requester_remotes.join("demo.git");
+    let seed = hub.dir.0.join("seed");
+    git(
+        &hub.dir.0,
+        &[
+            "clone",
+            "--quiet",
+            &requester_remote.display().to_string(),
+            "seed",
+        ],
+    );
+    std::fs::write(seed.join("private"), "private\n").unwrap();
+    git(&seed, &["add", "private"]);
+    git(&seed, &["commit", "--quiet", "-m", "private"]);
+    git(&seed, &["push", "--quiet", "origin", "main"]);
+    let private = git(&seed, &["rev-parse", "HEAD"]);
+
+    // The selected builder's configured clone source lacks the private commit.
+    let builder_remotes = hub.dir.0.join("builder-remotes");
+    std::fs::create_dir_all(&builder_remotes).unwrap();
+    git(
+        &builder_remotes,
+        &["init", "--quiet", "--bare", "-b", "main", "demo.git"],
+    );
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.clone_url = format!("{}/requester-remotes/{{repo}}.git", hub.dir.0.display());
+    cfg.save(&hub.config).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let token = std::fs::read_to_string(&cfg.hub.token_file).unwrap();
+    let bus = runtime
+        .block_on(hgl_ai_bus::Bus::connect_url(
+            &cfg.hub.url,
+            Some(token.trim().to_string()),
+        ))
+        .unwrap();
+    let builder: BuilderRecord = serde_json::from_value(serde_json::json!({
+        "label": "other",
+        "inbox": "builder-other",
+        "platform": platform(),
+        "executor": "local",
+        "reachable": true,
+        "state": "active",
+        "slots": 1,
+        "busy": 0,
+        "toolchains": {"git": "fixture version"},
+        "updated_at": hgl_ai_proto::utc_now_stamp()
+    }))
+    .unwrap();
+    runtime.block_on(bus.builder_put(&builder)).unwrap();
+
+    let task = hub.dir.0.join("work/w1/demo-7");
+    let src = task.join("src");
+    std::fs::create_dir_all(&task).unwrap();
+    git(
+        &task,
+        &[
+            "clone",
+            "--quiet",
+            &requester_remote.display().to_string(),
+            "src",
+        ],
+    );
+    assert_eq!(git(&src, &["rev-parse", "HEAD"]), private);
+    assert_eq!(
+        git(&src, &["remote", "get-url", "origin"]),
+        requester_remote.display().to_string()
+    );
+    assert!(git(&src, &["for-each-ref", "refs/remotes/origin/"]).contains(&private));
+    hgl_ai_tree::write_task(
+        &task,
+        &hgl_ai_tree::TaskFile {
+            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
+            repo: "demo".into(),
+            issue: 7,
+            review: false,
+            head: None,
+            branch: Some("task".into()),
+            base: "origin/main".into(),
+            main: Some(private.clone()),
+            start: private.clone(),
+            created_at: "20261207T000000Z".into(),
+            conflicts: Vec::new(),
+            stamp: None,
+            earlier_fetched: false,
+            set: Vec::new(),
+            sessions: Default::default(),
+            seq: None,
+            handoff_seq: None,
+            assign_seq: None,
+            assign_done_seq: None,
+            sequence_start: None,
+            families: Vec::new(),
+            class: None,
+            class_seq: None,
+            local_branch: None,
+        },
+    )
+    .unwrap();
+    let recipe = hub.dir.0.join("demo.toml");
+    std::fs::write(
+        &recipe,
+        "repo = 'demo'\n[[step]]\nname = 'it'\nrun = 'true'\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let o = hub.run(&["build", "recipe", "import", recipe.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o));
+
+    let o = hub
+        .cmd(&["--json", "build", "run", "demo", "--steps", "it"])
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "absolute-local-origin")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{summary}");
+    assert_eq!(summary["head"], private, "{summary}");
     assert!(summary["builder_job"].is_null(), "{summary}");
 }
 

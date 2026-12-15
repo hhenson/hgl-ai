@@ -345,7 +345,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Run(mut a) => {
             if a.platform.is_none()
                 && in_turn()
-                && let Some(head) = pushed_task_head(ctx, &a)
+                && let Some(head) = pushed_task_head(&a)
             {
                 a.platform = Some(Target::Auto);
                 a.head = Some(head);
@@ -443,6 +443,12 @@ fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
         };
         out.to_owned()
     })
+}
+
+/// Raw Git stdout for the shared identity resolver, which strips the delimiter once.
+fn git_raw_out(dir: &str, args: &[&str]) -> Option<String> {
+    let o = Git::default().output(Path::new(dir), args).ok()?;
+    o.ok.then_some(o.stdout)
 }
 
 fn initialize_task_submodules(src: &Path) -> anyhow::Result<()> {
@@ -554,9 +560,7 @@ pub(super) fn repo_name(arg: Option<String>, src: &Path) -> anyhow::Result<Strin
     } else {
         None
     };
-    repo_name_with(arg, task_repo, src, &|dir, args| {
-        git_out(Path::new(dir), args)
-    })
+    repo_name_with(arg, task_repo, src, &|dir, args| git_raw_out(dir, args))
 }
 
 fn host_label(cfg: Option<&Config>) -> String {
@@ -1386,7 +1390,7 @@ async fn run_worktree(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     }
     // A private index stages the enclosing repository even from a subdirectory.
     if let Some(why) = worktree_repo_mismatch(&repo, &stored.recipe.repo, &src, &|dir, args| {
-        git_out(Path::new(dir), args)
+        git_raw_out(dir, args)
     }) {
         return Err(NotReady(why).into());
     }
@@ -1516,7 +1520,7 @@ fn worktree_repo_mismatch(
 
 /// Only clean, published task commits travel. Leave local options, unknown
 /// origins and work in progress on the existing foreground/snapshot paths.
-fn pushed_task_head(ctx: &Ctx, a: &RunArgs) -> Option<String> {
+fn pushed_task_head(a: &RunArgs) -> Option<String> {
     if a.dir.is_some()
         || a.recipe.is_some()
         || a.recipe_rev.is_some()
@@ -1538,14 +1542,10 @@ fn pushed_task_head(ctx: &Ctx, a: &RunArgs) -> Option<String> {
     if driver::repo_from_url(&origin)? != task.repo {
         return None;
     }
+    // A local-path origin is the requester's checkout; the selected builder fetches its
+    // own configured source, which is not known to contain HEAD.
     if driver::is_local_origin(&origin) {
-        let cfg = ctx.load_config().ok()?;
-        let clone_url = super::builder::configured_clone_url(&cfg, &task.repo);
-        // A relative clone URL resolves against different directories on the requester
-        // and the builder, so equality of the strings does not prove the same source.
-        if clone_url != origin || !Path::new(&clone_url).is_absolute() {
-            return None;
-        }
+        return None;
     }
     if a.repo.as_ref().is_some_and(|r| r != &task.repo)
         || a.issue != 0 && a.issue != task.issue
