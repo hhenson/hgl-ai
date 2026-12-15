@@ -1110,7 +1110,7 @@ fn exclusive_flock(info: &str) -> Option<&str> {
 #[cfg(any(target_os = "linux", test))]
 fn verified_turn_flock(
     lock: (u64, u64),
-    expected: &str,
+    direct_id: Option<&str>,
     stat: impl Fn() -> Option<(u64, u64)>,
     read: impl FnOnce() -> std::io::Result<String>,
     pin: impl FnOnce() -> Option<((u64, u64), String)>,
@@ -1125,10 +1125,9 @@ fn verified_turn_flock(
     if stat() != Some(lock) {
         return false;
     }
-    // OverlayFS can report a layer device in stat and the superblock
-    // device in fdinfo. Two stat calls alone cannot exclude an fd swapped
-    // away and back. Require both checks on a single pinned description.
-    record == expected
+    // Two stats cannot exclude an fd swapped away and back. On OverlayFS
+    // even an equal flock record requires the pinned description.
+    Some(record) == direct_id
         || pin().is_some_and(|(id, local)| id == lock && exclusive_flock(&local) == Some(record))
 }
 
@@ -1138,8 +1137,9 @@ fn only_an_exclusive_flock_on_the_expected_file_counts() {
     let fd = std::cell::Cell::new(lock);
     let stat = || Some(fd.get());
     let info = "mnt_id:\t18\nino:\t42\nlock:\t1: FLOCK  ADVISORY  WRITE 123 00:07:42 0 EOF\n";
-    let check =
-        |s: &str, pinned| verified_turn_flock(lock, "00:07:42", stat, || Ok(s.into()), || pinned);
+    let check = |s: &str, pinned| {
+        verified_turn_flock(lock, Some("00:07:42"), stat, || Ok(s.into()), || pinned)
+    };
     assert!(check(info, None));
     assert!(!check("ino:\t42\n", None));
     assert!(!check(&info.replace("FLOCK", "POSIX"), None));
@@ -1154,9 +1154,18 @@ fn only_an_exclusive_flock_on_the_expected_file_counts() {
     assert!(!check(&overlay, Some((lock, "ino:\t42\n".into()))));
     assert!(!check(&overlay, Some((lock, info.into()))));
     assert!(check(&overlay, Some((lock, overlay.clone()))));
+
+    // With xino overflow another layer can even produce the same record.
+    // Both stats still see the original descriptor after a swap and restore.
+    let equal_record =
+        |pinned| verified_turn_flock(lock, None, stat, || Ok(info.into()), || pinned);
+    assert!(!equal_record(None));
+    assert!(!equal_record(Some(((8, 42), info.into()))));
+    assert!(!equal_record(Some((lock, "ino:\t42\n".into()))));
+    assert!(equal_record(Some((lock, info.into()))));
     assert!(!verified_turn_flock(
         lock,
-        "00:07:42",
+        Some("00:07:42"),
         stat,
         || {
             fd.set((8, 42));
@@ -1166,7 +1175,7 @@ fn only_an_exclusive_flock_on_the_expected_file_counts() {
     ));
     assert!(!verified_turn_flock(
         lock,
-        "00:07:42",
+        Some("00:07:42"),
         stat,
         || panic!("wrong file"),
         || None
@@ -1181,14 +1190,37 @@ mod imp {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::fs::MetadataExt;
 
+    /// Only allow a direct record match after ruling out OverlayFS on
+    /// the bridge's open lock. An unknown filesystem requires pinning too.
+    fn direct_flock_id(file: &std::fs::File, dev: u64, ino: u64) -> Option<String> {
+        let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: file stays open and fs has space for one statfs result.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), fs.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: fstatfs initialized the result on success.
+        let fs = unsafe { fs.assume_init() };
+        if fs.f_type as u32 == libc::OVERLAYFS_SUPER_MAGIC as u32 {
+            return None;
+        }
+        Some(format!(
+            "{:02x}:{:02x}:{ino}",
+            libc::major(dev),
+            libc::minor(dev)
+        ))
+    }
+
     pub fn members(t: &TreeId) -> Vec<i32> {
         if t.cgroup.is_none() && t.lock.is_none() && t.marker.is_none() && t.pgid.is_none() {
             return Vec::new();
         }
         let me = std::process::id() as i32;
         let lock_id = t.lock_id().map(|(dev, ino)| {
-            let expected = format!("{:02x}:{:02x}:{ino}", libc::major(dev), libc::minor(dev));
-            ((dev, ino), expected)
+            let direct = t
+                .lock
+                .as_deref()
+                .and_then(|file| direct_flock_id(file, dev, ino));
+            ((dev, ino), direct)
         });
         let my_exe = std::fs::read_link("/proc/self/exe").ok();
         let mut out = BTreeSet::new();
@@ -1221,7 +1253,7 @@ mod imp {
                 if t.pgid.is_some_and(|g| g == pgrp)
                     || lock_id
                         .as_ref()
-                        .is_some_and(|(lock, expected)| holds(pid, *lock, expected))
+                        .is_some_and(|(lock, direct)| holds(pid, *lock, direct.as_deref()))
                     || marker.as_ref().is_some_and(|m| has_env(pid, m))
                 {
                     out.insert(pid);
@@ -1269,14 +1301,14 @@ mod imp {
         Some(((meta.dev(), meta.ino()), info))
     }
 
-    fn holds(pid: i32, lock: (u64, u64), expected: &str) -> bool {
+    fn holds(pid: i32, lock: (u64, u64), direct_id: Option<&str>) -> bool {
         let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
             return false;
         };
         rd.flatten().any(|e| {
             super::verified_turn_flock(
                 lock,
-                expected,
+                direct_id,
                 || std::fs::metadata(e.path()).ok().map(|m| (m.dev(), m.ino())),
                 || {
                     let path =
