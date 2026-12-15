@@ -9,9 +9,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use hgl_ai_build_client::store;
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildCompletion, BuildJob, BuildStatus, Platform, RunRecord, Summary,
-    builder_label, check_repo, completion_delivery_key, completion_digest, is_builder_inbox,
-    verdict_platform,
+    BUILD_VERSION, BuildCompletion, BuildJob, BuildStatus, CompletionProvenance, Platform,
+    RunRecord, Summary, builder_label, check_repo, completion_delivery_key, completion_digest,
+    is_builder_inbox, verdict_platform,
 };
 use hgl_ai_proto::{
     Kind, Note, STREAM_NOTES, SUBJECT_PREFIX, Seat, check_publisher, parse_stamp, utc_stamp,
@@ -23,6 +23,7 @@ use crate::{Result, invalid};
 
 const PLATFORMS: [Platform; 2] = [Platform::Linux, Platform::Macos];
 const TARGET_MS: u64 = 15 * 60 * 1_000;
+const REQUEST_GRACE: TimeDelta = TimeDelta::minutes(5);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Windows {
@@ -164,13 +165,11 @@ fn malformed_could_matter(bytes: &[u8], repos: &[&str], windows: Windows) -> boo
 
 /// The surviving run CAS binds the completion bytes to this execution. An orphan completion
 /// from a run that lost the publication race cannot establish gate provenance.
-async fn completion_job(bus: &Bus, record: &RunRecord) -> hgl_ai_bus::Result<Option<BuildJob>> {
-    if record.handoff.is_some() {
-        return Ok(None);
-    }
-    let Some(proof) = &record.completion else {
-        return Ok(None);
-    };
+async fn proved_completion(
+    bus: &Bus,
+    id: &str,
+    proof: &CompletionProvenance,
+) -> hgl_ai_bus::Result<Option<BuildCompletion>> {
     let Some(entry) = bus
         .build_get(&completion_delivery_key(proof.delivery))
         .await?
@@ -185,17 +184,16 @@ async fn completion_job(bus: &Bus, record: &RunRecord) -> hgl_ai_bus::Result<Opt
     };
     if completion.delivery != proof.delivery
         || completion.check().is_err()
-        || completion.summary != record.summary
-        || bus
-            .build_movement(&completion.job.id)
-            .await?
-            .is_some_and(|movement| {
-                !movement.owns_delivery(&completion.job, &record.summary.host, proof.delivery)
-            })
+        || completion.job.id != id
+        || completion.summary.v != BUILD_VERSION
+        || !matches_run(&completion.job, &completion.summary)
+        || bus.build_movement(id).await?.is_some_and(|movement| {
+            !movement.owns_delivery(&completion.job, &completion.summary.host, proof.delivery)
+        })
     {
         return Ok(None);
     }
-    Ok(Some(completion.job))
+    Ok(Some(completion))
 }
 
 struct Delivery {
@@ -296,37 +294,72 @@ pub async fn read(
         complete: true,
         ..Coverage::default()
     };
-    let mut reads =
-        stream::iter(keys.iter().map(|key| async move {
-            Ok::<_, hgl_ai_bus::BusError>((key, bus.build_get(key).await?))
-        }))
-        .buffer_unordered(32);
+    let mut reads = stream::iter(keys.iter().map(|key| async move {
+        let id = key.strip_prefix("run.").expect("run inventory key prefix");
+        let Some(entry) = bus.build_get(key).await? else {
+            return Ok((id, None));
+        };
+        let record = serde_json::from_slice::<RunRecord>(&entry.value).ok();
+        let reference = match &record {
+            Some(record) => record.completion.clone(),
+            None => serde_json::from_slice::<serde_json::Value>(&entry.value)
+                .ok()
+                .and_then(|v| serde_json::from_value(v["completion"].clone()).ok()),
+        };
+        let proof = match reference {
+            Some(reference) => proved_completion(bus, id, &reference).await,
+            None => Ok(None),
+        };
+        Ok::<_, BusError>((id, Some((entry, record, proof))))
+    }))
+    .buffer_unordered(32);
     // A usable row can account for a retained request without contributing a sample.
     let mut inventory = HashMap::new();
-    while let Some((key, entry)) = reads.try_next().await? {
-        let Some(entry) = entry else {
+    let mut runs = Vec::new();
+    while let Some((id, evidence)) = reads.try_next().await? {
+        let Some((entry, record, proof)) = evidence else {
             coverage.scan_changed = true;
             continue;
         };
-        let id = key.strip_prefix("run.").expect("run inventory key prefix");
-        let record = match serde_json::from_slice::<RunRecord>(&entry.value) {
-            Ok(record) if id == record.summary.id && record.summary.v == BUILD_VERSION => record,
-            _ => {
+        let proved = match proof {
+            Ok(proved) => proved,
+            Err(BusError::InvalidBuildMovement { .. }) => {
                 coverage.unreadable_rows += 1;
                 coverage.complete &= !malformed_could_matter(&entry.value, &repos, windows);
-                continue;
+                None
             }
+            Err(e) => return Err(e.into()),
         };
-        let run = &record.summary;
-        if row_index(run, &repos).is_some() && run.builder_job && !run.worktree {
-            inventory.insert(id, (record, entry.revision));
+        if let Some(BuildCompletion { summary, job, .. }) = proved {
+            let relevant =
+                row_index(&summary, &repos).is_some() && summary.builder_job && !summary.worktree;
+            let in_window = completion(&summary).is_none_or(|end| windows.contains(end));
+            if record.is_none_or(|r| r.summary != summary || r.handoff.is_some()) {
+                coverage.unreadable_rows += 1;
+                coverage.complete &= !(relevant && job.verdict.is_some() && in_window
+                    || malformed_could_matter(&entry.value, &repos, windows));
+            }
+            if relevant {
+                if in_window {
+                    include_gate(&mut runs, &mut coverage, summary.clone(), &job, true);
+                }
+                inventory.insert(id, (summary, entry.revision, true));
+            }
+        } else if let Some(record) =
+            record.filter(|r| id == r.summary.id && r.summary.v == BUILD_VERSION)
+        {
+            let run = record.summary;
+            if row_index(&run, &repos).is_some() && run.builder_job && !run.worktree {
+                inventory.insert(id, (run, entry.revision, false));
+            }
+        } else {
+            coverage.unreadable_rows += 1;
+            coverage.complete &= !malformed_could_matter(&entry.value, &repos, windows);
         }
     }
     let mut candidates = HashMap::new();
-    let mut runs = Vec::new();
-    for (&id, (record, _)) in &inventory {
-        let run = &record.summary;
-        if !possible_gate_run(run) {
+    for (&id, (run, _, proved)) in &inventory {
+        if *proved || !possible_gate_run(run) {
             continue;
         }
         // A saved result of this execution can predate the confirmed orphan stop.
@@ -350,20 +383,7 @@ pub async fn read(
         if !pending && completion(run).is_some_and(|ended| !windows.contains(ended)) {
             continue;
         }
-        let job = match completion_job(bus, record).await {
-            Ok(job) => job,
-            Err(BusError::InvalidBuildMovement { .. }) => {
-                coverage.unreadable_rows += 1;
-                coverage.complete = false;
-                None
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if let Some(job) = job.filter(|job| matches_run(job, run)) {
-            include_gate(&mut runs, &mut coverage, run.clone(), &job, true);
-        } else {
-            candidates.insert(id, run);
-        }
+        candidates.insert(id, run);
     }
     // Inspect requests in both windows for missing runs, and go back far enough to
     // identify retained candidates whose jobs were queued before either window.
@@ -374,13 +394,14 @@ pub async fn read(
         .min()
         .and_then(|id| submitted_at(id))
         .map_or(windows.previous_start, |at| at.min(windows.previous_start))
-        - TimeDelta::minutes(5);
+        - REQUEST_GRACE;
+    let request_cutoff = windows.end + REQUEST_GRACE;
     bus.history_find(
         STREAM_NOTES,
         &format!("{SUBJECT_PREFIX}.*"),
         since,
         |message| {
-            if message.time > windows.end + TimeDelta::minutes(5) {
+            if message.time > request_cutoff {
                 return true;
             }
             if let Ok(note) = serde_json::from_slice::<Note>(&message.payload)
@@ -389,7 +410,7 @@ pub async fn read(
             {
                 if inventory
                     .get(job.id.as_str())
-                    .is_some_and(|(record, _)| matches_run(&job, &record.summary))
+                    .is_some_and(|(run, _, _)| matches_run(&job, run))
                 {
                     if let Some(run) = candidates.get(job.id.as_str()) {
                         if awaiting_terminal(run) && job.verdict.is_some() {
@@ -450,10 +471,11 @@ pub async fn read(
             .or_else(|| parse_stamp(&run.started_at));
         if !orphan
             && known.is_empty()
+            && observed_at < request_cutoff
             && last_request.is_some_and(|at| at > oldest_request)
             && windows.end >= oldest_request
         {
-            // A fresh active row may have appeared during the request scan.
+            // Recheck a possibly late request without blocking this hour indefinitely.
             coverage.pending_runs += 1;
             continue;
         }

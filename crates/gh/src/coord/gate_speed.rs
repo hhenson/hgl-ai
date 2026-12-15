@@ -595,13 +595,9 @@ async fn publish_page(bus: &Bus, settings: &Settings, lock: &LandLock) -> Result
             gate_speed_lift: stamp.clone(),
         }).expect("gate-speed page encodes");
         lock.confirm("publishing the gate-speed page").await?;
-        bus.publish_event_after_with_id(
-            GATE_SPEED_PAGE,
-            &payload,
-            0,
-            Some(&format!("gate-speed-lift-{stamp}")),
-        )
-        .await?;
+        // Message IDs are deduplicated across the stream, including ordinary subjects.
+        bus.publish_event_after(GATE_SPEED_PAGE, &payload, 0)
+            .await?;
     }
     page.sent = true;
     lock.confirm("recording the gate-speed page publication")
@@ -785,6 +781,67 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(script.seen().len(), 1);
+        lock.release().await;
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn github_report_retries_only_after_a_confirmed_http_refusal() {
+        use crate::exec::fake::FakeGh;
+        use crate::forge::github::GithubForge;
+
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let (end, key, mut post) = test_report();
+        post.writer = None;
+        post.scan = None;
+        for status in [401, 403, 429, 503] {
+            let revision = bus.state_last(&key).await.unwrap().1;
+            save_post(&bus, &lock, &key, revision, &post).await.unwrap();
+            let message = if status == 503 {
+                "upstream HTTP 404"
+            } else {
+                "refused"
+            };
+            let gh = FakeGh::default()
+                .once("user", r#"{"login":"maker"}"#)
+                .on("user", r#"{"login":"replacement"}"#)
+                .fail_included_once("-X POST", status, message)
+                .on("-X POST", "HTTP/2 201\n\n{}")
+                .on("per_page=", "[]");
+            let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+            let first = post_report_keys(&forge, &bus, &lock, vec![key.clone()], end).await;
+            assert_eq!(first.is_ok(), status == 503, "{status}: {first:?}");
+            let entry = bus.state_get(&key).await.unwrap().unwrap();
+            let saved: ReportPost = serde_json::from_str(&entry.value).unwrap();
+            assert_eq!(saved.writer.as_deref(), Some("maker"));
+            assert_eq!(saved.prepared, status != 503, "{status}");
+
+            post_report_keys(&forge, &bus, &lock, vec![key.clone()], end)
+                .await
+                .unwrap();
+            let pending = bus.state_get(&key).await.unwrap();
+            let calls = gh.calls();
+            if status == 503 {
+                let saved: ReportPost = serde_json::from_str(&pending.unwrap().value).unwrap();
+                assert!(saved.needs_reconciliation());
+                assert_eq!(saved.writer.as_deref(), Some("maker"));
+                assert!(calls.iter().any(|call| call.contains("per_page=")));
+                assert_eq!(gh.sent_bodies("-X POST"), [post.body.clone()]);
+            } else {
+                assert!(pending.is_none(), "{status}");
+                assert_eq!(calls.len(), 4);
+                assert_eq!(
+                    gh.sent_bodies("-X POST"),
+                    [post.body.clone(), post.body.clone()]
+                );
+            }
+        }
         lock.release().await;
     }
 
@@ -1298,6 +1355,50 @@ mod tests {
             bus.state_get(CURSOR_KEY).await.unwrap().unwrap().value,
             utc_stamp(later)
         );
+        lock.release().await;
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn a_stream_duplicate_ack_cannot_substitute_for_the_protected_gate_page() {
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let settings = crate::testutil::settings();
+        let end = parse_stamp("20261215T100000Z").unwrap();
+        let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let old_id = format!("gate-speed-lift-{}", utc_stamp(end));
+        let subject = hgl_ai_owner::event::status_subject();
+        bus.publish_event(&subject, b"{}", &old_id).await.unwrap();
+        let duplicate = bus
+            .publish_event_after_with_id(GATE_SPEED_PAGE, b"{}", 0, Some(&old_id))
+            .await
+            .unwrap();
+        assert!(duplicate.duplicate);
+        assert!(
+            bus.owner_event_last(GATE_SPEED_PAGE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        reserve_page(&bus, &lock, end, &settings.release.repo)
+            .await
+            .unwrap();
+        publish_page(&bus, &settings, &lock).await.unwrap();
+        let message = bus
+            .owner_event_last(GATE_SPEED_PAGE)
+            .await
+            .unwrap()
+            .unwrap();
+        let alert: GateSpeedAlert = serde_json::from_slice(&message.payload).unwrap();
+        assert_eq!(alert.gate_speed_lift, utc_stamp(end));
+        let entry = bus.state_get(PAGE_KEY).await.unwrap().unwrap();
+        let page: Page = serde_json::from_str(&entry.value).unwrap();
+        assert!(page.sent);
         lock.release().await;
     }
 

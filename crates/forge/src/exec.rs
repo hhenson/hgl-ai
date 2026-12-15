@@ -1791,7 +1791,7 @@ pub async fn write_json<G: Gh>(gh: &G, method: &str, path: &str, body: &Value) -
     })
 }
 
-fn json_args(method: &str, path: &str) -> Vec<String> {
+pub(crate) fn json_args(method: &str, path: &str) -> Vec<String> {
     s(&["api", "-X", method, path, "--input", "-"])
 }
 

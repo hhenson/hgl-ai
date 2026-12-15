@@ -360,6 +360,36 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
     let report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
     assert_eq!(report.rows[0].current.median_ms, Some(1_440_000.0));
     assert_eq!(report.freeze_lift, Some(false));
+    let key = run_key(&slow.id);
+    let authenticated = bus.build_get(&key).await.unwrap().unwrap().value;
+    for (field, value) in [
+        ("ended_at", json!(utc_stamp(end + TimeDelta::minutes(1)))),
+        ("status", json!("not-run")),
+        (
+            "reused",
+            json!({"from": linux.id, "host": linux.host, "how": "pass"}),
+        ),
+        ("repo", json!("foreign")),
+        ("started_at", json!(false)),
+    ] {
+        let mut row: serde_json::Value = serde_json::from_slice(&authenticated).unwrap();
+        row[field] = value;
+        bus.build_put(&key, &serde_json::to_vec(&row).unwrap())
+            .await
+            .unwrap();
+        let report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+        assert_eq!(report.rows[0].current.count, 2, "{field}");
+        assert_eq!(
+            report.rows[0].current.median_ms,
+            Some(1_440_000.0),
+            "{field}"
+        );
+        assert_eq!(report.rows[1].current.count, 1, "{field}");
+        assert_eq!(report.coverage.unreadable_rows, 1, "{field}");
+        assert!(!report.coverage.complete, "{field}");
+        assert_eq!(report.freeze_lift, None, "{field}");
+    }
+    bus.build_put(&key, &authenticated).await.unwrap();
     assert_eq!(store::trim(&bus, 2).await.unwrap(), 1);
     let report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
     assert_eq!(report.rows[0].current.median_ms, Some(480_000.0));
@@ -379,6 +409,52 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
     assert!(!damaged.coverage.complete);
     assert!(!damaged.awaiting_completions());
     assert_eq!(damaged.freeze_lift, None);
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn a_running_gate_waits_beyond_the_grace_only_for_a_retained_delivery() {
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = crate::live_tests::bus(&hub).await;
+    let now = Utc::now();
+    let end = now + TimeDelta::minutes(1);
+    let windows = Windows::new(end, Duration::from_secs(3600)).unwrap();
+    let after_grace = end + REQUEST_GRACE;
+    let mut run = recorded_run(1, RELEASE_REPO, "linux", "running", &utc_stamp(now), 0);
+    run.started_at = utc_stamp(now);
+    run.ended_at = None;
+    run.id = format!("{}-000001", now.format("%Y%m%d-%H%M%S"));
+    store::run_put(&bus, &run).await.unwrap();
+
+    let early = read(&bus, windows, end, RELEASE_REPO).await.unwrap();
+    assert_eq!(early.coverage.pending_runs, 1);
+    assert!(early.awaiting_completions());
+    let missing = read(&bus, windows, after_grace, RELEASE_REPO)
+        .await
+        .unwrap();
+    assert_eq!(missing.coverage.missing_requests, 1);
+    assert!(!missing.awaiting_completions());
+    assert_eq!(missing.freeze_lift, None);
+
+    let job: BuildJob = serde_json::from_value(json!({
+        "v": BUILD_VERSION, "id": run.id, "repo": run.repo, "head": HEAD, "base": BASE,
+        "issue": 7, "reply_to": reply_seat(&run.id).unwrap(), "requester": "controller", "verdict": "linux"
+    })).unwrap();
+    let note = request::note_to(
+        Seat::new("controller").unwrap(),
+        Seat::new("builder-worker").unwrap(),
+        &job,
+    )
+    .unwrap();
+    bus.send(&note).await.unwrap();
+    let recoverable = read(&bus, windows, after_grace, RELEASE_REPO)
+        .await
+        .unwrap();
+    assert_eq!(recoverable.coverage.pending_runs, 1);
+    assert_eq!(recoverable.coverage.missing_requests, 0);
+    assert!(recoverable.awaiting_completions());
 }
 
 #[cfg(feature = "integration-tests")]
