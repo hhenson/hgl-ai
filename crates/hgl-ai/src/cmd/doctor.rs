@@ -43,7 +43,7 @@ pub async fn run(
         return Ok(EXIT_OK);
     }
     let mut checks = if let Some(repo) = released.as_deref() {
-        landing_handoff(&ctx.load_config()?, repo).await
+        Box::pin(landing_handoff(&sys, &ctx.load_config()?, repo)).await
     } else if let Some(mode) = landing.as_deref() {
         Box::pin(doctor::lander::checks(&sys, &ctx.load_config()?, mode)).await
     } else if podman {
@@ -71,23 +71,41 @@ pub async fn run(
     Ok(exit_code(&checks))
 }
 
-async fn landing_handoff(cfg: &Config, repo: &str) -> Vec<doctor::Check> {
+async fn landing_handoff(sys: &dyn System, cfg: &Config, repo: &str) -> Vec<doctor::Check> {
     use hgl_ai_gh::land::service;
     let name = "lander recovery";
     let fix = "keep all runners stopped and check the handover in docs/install-profiles.md#lander-service";
-    let Ok(bus) = hgl_ai_bus::Bus::connect(cfg).await else {
-        return vec![doctor::Check::fail(name, "cannot reach the hub", fix)];
+    let hub = match doctor::lander::LandingHub::open(sys, cfg, hgl_ai_install::users::Role::Lander)
+        .await
+    {
+        Ok(hub) => hub,
+        Err(c) => return vec![c],
     };
-    let mut checks = vec![doctor::lander::released(cfg, repo, &bus).await];
+    let Ok(settings) = hgl_ai_gh::Settings::from_config(cfg) else {
+        return vec![doctor::Check::fail(
+            name,
+            "cannot resolve landing settings",
+            fix,
+        )];
+    };
+    let mut checks = vec![doctor::lander::released(cfg, repo, &hub.bus).await];
     if !doctor::any_fail(&checks) {
-        checks.push(match service::recovery_pending(&bus, repo).await {
-            Ok(false) => doctor::Check::ok(name, "no landing journal or outstanding service work"),
-            Ok(true) => {
-                doctor::Check::fail(name, "unfinished work or retained landing journal", fix)
-            }
-            Err(_) => doctor::Check::fail(name, "cannot verify recovery state", fix),
-        });
+        checks.push(
+            match service::recovery_pending(&hub.bus, &settings, repo).await {
+                Ok(false) => doctor::Check::ok(
+                    name,
+                    "no retained ask, landing journal or outstanding service work",
+                ),
+                Ok(true) => doctor::Check::fail(
+                    name,
+                    "open ask, unfinished work or retained landing journal",
+                    fix,
+                ),
+                Err(_) => doctor::Check::fail(name, "cannot verify recovery state", fix),
+            },
+        );
     }
+    checks.push(hub.confirm().await);
     checks
 }
 

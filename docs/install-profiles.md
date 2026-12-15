@@ -396,7 +396,10 @@ the following on #2148. Keep secrets and private paths out of the record.
    them. Confirm admin `hgl-ai init` applied per-message TTL support to
    `HGL_STATE`. Check the hub account audit, including lander-only writes and
    coordinator reads for `controller.runbook.lander.>`. A declared credential
-   role alone cannot prove live grants.
+   role alone cannot prove live grants. From the intended hub inventory
+   record the creation times in Unix nanoseconds of the locks, state and
+   Notes streams. Record SHA-256 of the configured broker URL and each
+   role's public NKey (exact strings without a trailing newline).
 3. The Linux system install creates `hgl-ai-lander.service` only with the
    landing configuration. It preserves an existing unit and leaves activation
    to the operator. Inspect `systemctl cat hgl-ai-lander.service`, including
@@ -406,7 +409,8 @@ the following on #2148. Keep secrets and private paths out of the record.
 
 **Exclusive switch.** Stop new asks. Reconcile or withdraw open asks and
 finish outstanding journals and notifications under the sole current runner.
-Confirm `hgl-ai --json land pending` is empty for hgl-ai. Disable the operator's
+Save fresh `hgl-ai --json land pending` output showing no hgl-ai asks on
+#2148. Check the same controller identity in each configuration. Disable the operator's
 `forge-land.sh` path for hgl-ai and verify it has drained **before** switching
 the repository on. The script takes no service lease. With **all runners
 stopped** (including the unit, train, timers and coordinator landing) and the
@@ -416,10 +420,15 @@ switch still off, run the following as the lander and save the result on #2148.
 hgl-ai --config /etc/hgl-ai/landing.toml doctor --landing-released hgl-ai
 ```
 
-Keep hgl-ai listed in `github.repos`. Require `lock.land.hgl-ai` absent in
-`HGL_LOCKS`, no retained
-`landing.hgl-ai.<pr>` and no ask with `active`, `owed` or `repair_move` set
-for hgl-ai. A failed read or invalid service record blocks handover.
+Keep hgl-ai listed in `github.repos`. Compare the installed user, private
+lander key fingerprint, broker fingerprint and all three stream identities
+to the recorded baseline in both directions. Require `lock.land.hgl-ai`
+absent in `HGL_LOCKS`, no retained `landing.hgl-ai.<pr>` and no ask with
+`active`, `owed` or `repair_move` set for hgl-ai. The doctor also requires
+no open ask in retained Notes, even if `land pending` filters out a moved
+or closed head. Reconcile or explicitly withdraw such asks by their original
+sequence and head. Any mismatch, failed read or invalid service record
+blocks handover.
 
 **Interrupted dispatch.** A free lease, empty queue, withdrawal or missing
 stage cannot rule out an accepted push. Preserve the PR journal (including
@@ -434,14 +443,18 @@ Set `lander_serves = true` only in `[github.gate.hgl-ai]`, with `train` and
 gate map across the landing, controller, coordinator and authorized protection
 check configurations. Reload affected readers. Run the following read-only
 checks with the reviewed binary and each role's actual configuration.
-Stop on any failure or differing served list, target hash (API, owner and
-repository), lander identity, build commit or gate digest.
+Stop on any failure or differing served list, target hash (API, owner,
+repository and Git push URL), lander identity, build commit or gate digest.
+Compare the repository ID returned to the administrator and to the lander.
+Both must read the expected `full_name` and the exact configured HTTP(S)
+`clone_url` from the working forge's repository API. The service repeats
+this check on its loaded settings before processing asks.
 
 | Check | Required evidence |
 | --- | --- |
 | `doctor --landing protection` as the existing Forge administrator | GET main protection on the working forge for each served repository. Push and both allowlist switches on, push and merge users each exactly the configured lander, both team lists empty, deploy-key pushes off and administrators bound. |
-| `doctor --landing preflight` as the installed lander | Fixed landing config, lander hub role and heartbeat key readable, authenticated distinct non-admin Forge identities, profile reads main, `git ls-remote` reads mirror `refs/heads/main`. Compare those SHAs with forge main. |
-| `doctor --landing lander` as the installed lander | Repeat preflight and require active system unit under that account, matching MainPID and full running commit, no heartbeat errors, `last_round` age 0–120 seconds and matching gate digest. |
+| `doctor --landing preflight` as the installed lander | Fixed landing config, lander hub role and heartbeat key readable, authenticated distinct non-admin Forge identities, profile reads main, isolated landing Git workspace reads mirror `refs/heads/main` without global or system Git config or credential helpers. Compare those SHAs with forge main. |
+| `doctor --landing lander` as the installed lander | Repeat preflight and require active system unit under that account, matching MainPID, InvocationID and full running commit, no heartbeat errors, `last_round` age 0–120 seconds and matching gate digest and loaded targets. |
 | `doctor --landing coord` as the running coordinator with its own hub key | Same fresh heartbeat and running commit, SHA-256 of the full JSON gate map matches `gate_digest`, no competing runner in the served tables. |
 
 The #2153 inventory has **both the lander and owner** in both user lists.
@@ -461,16 +474,18 @@ queue empty and all asks paused through these checks.
    that store. Stop on a read error.
 2. Start the unit without enabling it at boot. Save the `ExecStartPre`
    journal evidence from the actual service user. Record the UTC process
-   start and active PID from `systemctl show hgl-ai-lander.service`
-   (`ExecMainStartTimestamp` and `MainPID`).
+   start, active PID and invocation from `systemctl show hgl-ai-lander.service`
+   (`ExecMainStartTimestamp`, `MainPID` and `InvocationID`).
 3. Require both `doctor --landing lander` and `doctor --landing coord` to
    pass on a fresh heartbeat **published after that start**. Both doctors
    check that the hub write and `last_round` are each 0–120 seconds old.
-   Compare the outputs with the baseline and unit. Require the original store,
-   the same new revision in both outputs (higher than any prior revision),
-   both times after start and both PIDs equal to `MainPID`. If the revision
+   Compare each role's key and broker fingerprints and the three stream
+   identities with the baseline. Require the same new revision in both outputs
+   (higher than any prior revision), both times after start and matching
+   `MainPID` and `InvocationID`. Verify the heartbeat's `targets` map covers
+   exactly the intended served set with the checked Git routes. If the revision
    changes between checks, capture a consistent pair again. Recheck that
-   start and PID are unchanged. Save both outputs with the agreed full commit
+   start, PID and invocation are unchanged. Save both outputs with the agreed full commit
    and gate digest. A restart invalidates this evidence. Keep fixture and
    ordinary traffic paused until the checks pass.
 
@@ -521,12 +536,22 @@ health.
    one landed notification per intended recipient. Count the task broadcast
    separately from review cleanup when the PR and task numbers differ.
    Retain the per-ask evidence for L3 (#2154).
-3. **Rollback drill.** Stop asks, finish partial work, switch hgl-ai off in
-   every copy and stop and disable the unit (last served repository). Verify
-   inactive and no remaining work. With **all runners stopped**, save a new
-   `doctor --landing-released hgl-ai` result with the same identity and
-   configuration on #2148. Require both lease release and no remaining
-   recovery work as above. Only then resume and verify the operator runner.
+3. **Rollback drill.** Pause asks for all served repositories. Reconcile
+   or withdraw open asks and drain partial work and notifications under
+   the sole service runner. Save fresh `hgl-ai --json land pending` output
+   showing an empty queue for these repositories. Switch hgl-ai off in
+   every copy and stop the unit **even if other repositories remain**.
+   Verify inactive, no old process and all other runners stopped. Disable
+   the unit at boot if this was the last repository. Save a fresh
+   `doctor --landing-released hgl-ai` result on #2148 with the same lander
+   configuration, identity and hub checks as above. Require lease release
+   and no outstanding asks or recovery work before proceeding.
+
+   Reload the affected readers. If other repositories remain, repeat
+   protection and preflight for the reduced set, start the unit and repeat
+   both runtime checks in the empty queue window. Require a new invocation
+   with exactly the remaining targets, excluding hgl-ai, and the new gate
+   digest. Only then resume and verify the operator runner for hgl-ai.
    Repeat the exclusive switch before enabling the accepted unit at boot.
 4. Exercise 24 hours with owner and operator disconnected. Record a normal
    landing, a refused or failed action and its recovery or alert, controller

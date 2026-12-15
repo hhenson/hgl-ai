@@ -566,6 +566,12 @@ pub(crate) async fn serve_landings(ctx: &Ctx) -> anyhow::Result<i32> {
     let mut replaced = upgrade::watch_binary();
     let mut clients = std::collections::BTreeMap::new();
     for repo in repos {
+        let target = hgl_ai_install::doctor::lander::service_target(&cfg, &s, &repo).await;
+        anyhow::ensure!(
+            target.level == hgl_ai_install::doctor::Level::Ok,
+            "{}",
+            target.line()
+        );
         let gh = repo_gh_checked(&cfg, &s, &repo, GhLaunch::Unattended).await?;
         clients.insert(repo, gh.for_landing(&s));
     }

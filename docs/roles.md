@@ -52,8 +52,9 @@ In practice:
     asks and let the service finish partial work. Check the merged head,
     ledger, forge/hub/mirror main, notification and applicable pins. Never
     repeat a service notification or run a competing landing.
-  - Elsewhere the operator merges. Verify the head on the forge, the closed
-    ask in `hgl-ai land pending` and the operator's `landed.log` entry.
+  - Elsewhere the operator merges. Verify the merged head on the forge,
+    the ask's absence from `hgl-ai land pending` and the operator's
+    `landed.log` entry. Closed and moved heads also disappear from the list.
     Request missing records, send `landed` or `closed` and raise applicable pins.
     Read forge `main` directly when hub state lags (hgl-ai#1592).
 

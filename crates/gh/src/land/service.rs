@@ -161,7 +161,7 @@ pub fn serves(s: &Settings, repo: &str) -> bool {
 /// Read-only handoff to a runner that cannot resume this journal. The
 /// caller has stopped all runners. A lease can be free between retries,
 /// even after the ask has been withdrawn or a landed note has closed it.
-pub async fn recovery_pending(bus: &Bus, repo: &str) -> Result<bool> {
+pub async fn recovery_pending(bus: &Bus, settings: &Settings, repo: &str) -> Result<bool> {
     if !bus.landing_prs(repo).await?.is_empty() {
         return Ok(true);
     }
@@ -171,7 +171,15 @@ pub async fn recovery_pending(bus: &Bus, repo: &str) -> Result<bool> {
             return Ok(true);
         }
     }
-    Ok(false)
+    // An unprocessed ask has no record. Refused and waiting asks can
+    // become eligible without another note. Require explicit withdrawal
+    // even if a forge read would hide an ask from `land pending`.
+    let mut history = queue::History::default();
+    let view = history.refresh(bus, settings).await?;
+    if !view.caught_up || bus.notes_tail().await? != history.position() {
+        return Err(crate::invalid("Land ask history changed during handover"));
+    }
+    Ok(view.asks.iter().any(|ask| ask.repo == repo))
 }
 
 type Errors = BTreeSet<&'static str>;
@@ -183,12 +191,16 @@ pub struct Service<'a> {
     bus: &'a Bus,
     clients: BTreeMap<String, GhCli>,
     digest: String,
+    targets: BTreeMap<String, String>,
+    invocation: Option<String>,
 }
 
 impl<'a> Service<'a> {
     pub fn new(s: &'a Settings, bus: &'a Bus, clients: BTreeMap<String, GhCli>) -> Result<Self> {
+        let mut targets = BTreeMap::new();
         for repo in s.repos.iter().filter(|repo| serves(s, repo)) {
             check_provider(s, repo)?;
+            targets.insert(repo.clone(), s.resolved_repo(repo).landing_route());
         }
         let tables = serde_json::to_vec(&s.gates).map_err(|_| crate::invalid("gate tables"))?;
         Ok(Self {
@@ -196,6 +208,8 @@ impl<'a> Service<'a> {
             bus,
             clients,
             digest: hex::encode(Sha256::digest(tables)),
+            targets,
+            invocation: std::env::var("INVOCATION_ID").ok(),
         })
     }
 
@@ -281,6 +295,7 @@ impl<'a> Service<'a> {
         let heartbeat = serde_json::json!({
             "process": std::process::id(), "version": env!("CARGO_PKG_VERSION"),
             "running_commit": upgrade::BUILD_COMMIT,
+            "invocation": self.invocation, "targets": self.targets,
             "last_round": now, "gate_digest": self.digest, "errors": errors,
         });
         self.bus

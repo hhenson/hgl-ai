@@ -16,7 +16,11 @@ use hgl_ai_proto::{LANDER_HEARTBEAT, land_lock_key};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
+
+mod hub;
+pub use hub::LandingHub;
 
 const GUIDE: &str = "see docs/install-profiles.md#lander-service";
 
@@ -26,7 +30,8 @@ fn fail(name: impl Into<String>, reason: &str) -> Check {
 
 pub async fn released(cfg: &Config, repo: &str, bus: &Bus) -> Check {
     let name = "lander lease";
-    if !cfg.github.repos.iter().any(|r| r == repo)
+    if hgl_ai_proto::repo_key(repo) != repo
+        || !cfg.github.repos.iter().any(|r| r == repo)
         || cfg
             .github
             .gate
@@ -101,16 +106,15 @@ pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
         return vec![fail("lander binary", "missing build commit")];
     };
     let mut out = vec![Check::ok("lander binary", commit)];
+    let mut targets = BTreeMap::new();
     for repo in &repos {
         let resolved = s.resolved_repo(repo);
         if s.github_serves(repo) {
             return vec![fail(format!("lander runner {repo}"), "requires Forgejo")];
         }
         // Identify the checked route across roles without printing private URLs.
-        let route = hex::encode(Sha256::digest(format!(
-            "{}/{}/{repo}",
-            resolved.api_base, resolved.owner
-        )));
+        let route = resolved.landing_route();
+        targets.insert((*repo).to_owned(), route.clone());
         out.push(Check::ok(
             format!("lander runner {repo}"),
             format!("train and coordinator_lands off, target {route}"),
@@ -127,76 +131,41 @@ pub async fn checks(sys: &dyn System, cfg: &Config, mode: &str) -> Vec<Check> {
         return out;
     }
     let coord = mode == Role::Coord.as_str();
-    let role = if coord { Role::Coord } else { Role::Lander }.as_str();
+    let role = if coord { Role::Coord } else { Role::Lander };
+    let hub = match LandingHub::open(sys, cfg, role).await {
+        Ok(hub) => hub,
+        Err(c) => return vec![c],
+    };
     if !coord {
-        let env = sys.env();
-        if env.config_path != Path::new(LANDER_CONFIG)
-            || env.credential_override.is_some()
-            || cfg.github.landing_via_sudo
-            || !sys
-                .query(&Cmd::new("id").arg("-un").timeout(PROBE))
-                .is_ok_and(|o| o.ok() && o.stdout.trim() == env.install.lander_user)
-        {
-            return vec![fail(
-                "lander identity",
-                "run as the installed lander with its fixed configuration and no credential override",
-            )];
-        }
-        out.extend(forge_checks(sys, cfg, &s, &repos).await);
+        out.extend(forge_checks(cfg, &s, &repos).await);
     }
-    let pid = if mode == Role::Lander.as_str() {
-        let Some(pid) = active_pid(sys) else {
+    let unit = if mode == Role::Lander.as_str() {
+        let Some(unit) = active_unit(sys) else {
             out.push(fail(
                 "lander unit",
                 "inactive, unreadable or wrong service user",
             ));
             return out;
         };
-        out.push(Check::ok("lander unit", format!("active pid {pid}")));
-        Some(pid)
+        out.push(Check::ok(
+            "lander unit",
+            format!("active pid {} invocation {}", unit.pid, unit.invocation),
+        ));
+        Some(unit)
     } else {
         None
     };
-    if !cfg
-        .token_file()
-        .is_ok_and(|path| sys.mode(&path).is_ok_and(crate::token::mode_ok))
-    {
-        out.push(fail("lander hub", "require a private role credential"));
-        return out;
-    }
-    let Ok(bus) = Bus::connect(cfg).await else {
-        out.push(fail("lander hub", "cannot connect"));
-        return out;
-    };
-    if bus.credential_role() != Some(role) {
-        out.push(fail("lander hub", "wrong hub credential role"));
-        return out;
-    }
-    let Ok(store) = bus.state_identity().await else {
-        out.push(fail("lander hub", "cannot identify heartbeat store"));
-        return out;
-    };
-    let Ok(entry) = bus.state_get(LANDER_HEARTBEAT).await else {
+    let Ok(entry) = hub.bus.state_get(LANDER_HEARTBEAT).await else {
         out.push(fail("lander hub", "cannot read heartbeat key"));
         return out;
     };
-    if !matches!(bus.state_identity().await, Ok(current) if current == store) {
-        out.push(fail(
-            "lander hub",
-            "cannot confirm the same heartbeat store",
-        ));
-        return out;
-    }
-    out.push(Check::ok(
-        "lander hub",
-        format!("{role} can read heartbeat key"),
-    ));
+    out.push(hub.confirm().await);
     let now = Utc::now();
     let preflight = mode == "preflight";
-    out.push(publication(store, entry.as_ref(), now, preflight));
+    out.push(publication(hub.state(), entry.as_ref(), now, preflight));
     if !preflight {
         let beat = entry.and_then(|e| serde_json::from_str(&e.value).ok());
-        out.extend(heartbeat(beat, now, commit, pid, cfg));
+        out.extend(heartbeat(beat, now, commit, unit.as_ref(), cfg, &targets));
     }
     out
 }
@@ -234,11 +203,26 @@ fn publication(
     )
 }
 
-fn active_pid(sys: &dyn System) -> Option<u32> {
+#[derive(Debug, PartialEq, Eq)]
+struct Unit {
+    pid: u32,
+    invocation: String,
+}
+
+fn valid_invocation(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()) && id.bytes().any(|c| c != b'0')
+}
+
+fn active_unit(sys: &dyn System) -> Option<Unit> {
     let o = sys
         .query(
             &Cmd::new("systemctl")
-                .args(["show", "-p", "ActiveState,User,MainPID", LANDER_UNIT])
+                .args([
+                    "show",
+                    "-p",
+                    "ActiveState,User,MainPID,InvocationID",
+                    LANDER_UNIT,
+                ])
                 .timeout(PROBE),
         )
         .ok()?;
@@ -249,12 +233,16 @@ fn active_pid(sys: &dyn System) -> Option<u32> {
     {
         return None;
     }
-    field("MainPID=")?.parse().ok().filter(|pid| *pid > 1)
+    let pid = field("MainPID=")?.parse().ok().filter(|pid| *pid > 1)?;
+    let invocation = field("InvocationID=")?.to_owned();
+    valid_invocation(&invocation).then_some(Unit { pid, invocation })
 }
 
 #[derive(Deserialize)]
 struct Heartbeat {
     process: u32,
+    invocation: String,
+    targets: BTreeMap<String, String>,
     running_commit: String,
     last_round: DateTime<Utc>,
     errors: Vec<String>,
@@ -265,8 +253,9 @@ fn heartbeat(
     beat: Option<Heartbeat>,
     now: DateTime<Utc>,
     commit: &str,
-    pid: Option<u32>,
+    unit: Option<&Unit>,
     cfg: &Config,
+    targets: &BTreeMap<String, String>,
 ) -> Vec<Check> {
     let name = "lander heartbeat";
     let Some(b) = beat else {
@@ -276,10 +265,22 @@ fn heartbeat(
         fail(name, "stale or future last_round")
     } else if !b.errors.is_empty() {
         fail(name, "service reported errors")
-    } else if b.process <= 1 || pid.is_some_and(|p| b.process != p) || b.running_commit != commit {
-        fail(name, "wrong process or running commit")
+    } else if b.targets != *targets {
+        fail(name, "service destinations or served repositories differ")
+    } else if b.process <= 1
+        || !valid_invocation(&b.invocation)
+        || unit.is_some_and(|u| b.process != u.pid || b.invocation != u.invocation)
+        || b.running_commit != commit
+    {
+        fail(name, "wrong service invocation, process or running commit")
     } else {
-        Check::ok(name, format!("{} pid {}", b.last_round, b.process))
+        Check::ok(
+            name,
+            format!(
+                "{} pid {} invocation {}",
+                b.last_round, b.process, b.invocation
+            ),
+        )
     };
     let gates = match gate_digest(cfg) {
         Some(local) if local == b.gate_digest => Check::ok("lander gate digest", local),
@@ -291,40 +292,21 @@ fn heartbeat(
     vec![health, gates]
 }
 
-fn mirror(sys: &dyn System, repo: &str, url: Option<&str>) -> Check {
+async fn mirror(repo: &str, url: Option<&str>) -> Check {
+    use forge::git::{GitEndpoint, GitWorkspace};
     let name = format!("lander mirror {repo}");
     let Some(url) = url.filter(|url| probe::host_port(url).is_some()) else {
         return fail(name, "missing remote staging mirror");
     };
-    // A local insteadOf rewrite could otherwise pass with a local clone.
-    let effective = Cmd::unattended("git")
-        .args(["ls-remote", "--get-url", "--", url])
-        .bounded_output(4096)
-        .timeout(PROBE);
-    if !sys
-        .query(&effective)
-        .is_ok_and(|o| o.ok() && !o.stdout_invalid && o.stdout.trim() == url)
+    // Match Remotes::mirror, including the isolated Git configuration.
+    if let Ok(ws) = GitWorkspace::new().await
+        && let Ok(Some(sha)) = ws
+            .remote_ref(&GitEndpoint::unauthenticated(url), "refs/heads/main")
+            .await
     {
-        return fail(name, "cannot confirm configured mirror destination");
-    }
-    let reference = "refs/heads/main";
-    let cmd = Cmd::unattended("git")
-        .args(["ls-remote", "--exit-code", "--", url, reference])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .bounded_output(4096)
-        .timeout(PROBE);
-    let head = sys
-        .query(&cmd)
-        .ok()
-        .filter(|o| o.ok() && !o.stdout_invalid)
-        .and_then(|o| {
-            hgl_ai_forge::forge::git::parse_ls_remote_head(&o.stdout, reference)
-                .ok()
-                .flatten()
-        });
-    match head {
-        Some(sha) => Check::ok(name, sha),
-        None => fail(name, "cannot read mirror main as lander"),
+        Check::ok(name, sha)
+    } else {
+        fail(name, "cannot read mirror main as lander")
     }
 }
 
@@ -340,11 +322,52 @@ fn installed(s: &Settings, f: &ForgeInstall, http: &Client, repo: &str) -> bool 
     let resolved = s.resolved_repo(repo);
     f.main_branch == "main"
         && f.repos.iter().any(|r| r == repo)
+        && resolved.repo == repo
         && resolved.owner == f.owner()
         && resolved.api_base.trim_end_matches('/') == http.base()
+        && resolved.clone_url == f.clone_url(repo)
 }
 
-async fn forge_checks(sys: &dyn System, cfg: &Config, s: &Settings, repos: &[&str]) -> Vec<Check> {
+// A clone template and the installation inventory can both be derived
+// from the same stale profile. Ask the protected API for its Git endpoint.
+async fn push_target(http: &Client, target: &forge::ResolvedRepo, token: &str) -> Check {
+    let name = format!("lander Git target {}", target.repo);
+    let full = format!("{}/{}", target.owner, target.repo);
+    if let Some(metadata) = get(http, &format!("/repos/{full}"), token).await
+        && metadata["full_name"] == full
+        && metadata["clone_url"] == target.clone_url
+        && hgl_ai_config::forge_install::plain_url(&target.clone_url)
+        && let Some(id) = metadata["id"].as_u64().filter(|id| *id > 0)
+    {
+        Check::ok(
+            name,
+            format!("repository {id} target {}", target.landing_route()),
+        )
+    } else {
+        fail(
+            name,
+            "cannot bind Git push URL to protected Forgejo repository",
+        )
+    }
+}
+
+/// Check the actual in-memory settings in land serve too. ExecStartPre
+/// and ExecStart load their configuration independently.
+pub async fn service_target(cfg: &Config, s: &Settings, repo: &str) -> Check {
+    if let Ok(Some(f)) = cfg.resolve_forge_install()
+        && let Ok(http) = Client::for_install(&f)
+        && installed(s, &f, &http, repo)
+        && let Ok(read) = forge::read_token(s, repo)
+    {
+        return push_target(&http, &s.resolved_repo(repo), &read).await;
+    }
+    fail(
+        format!("lander Git target {repo}"),
+        "cannot verify installed Forgejo profile",
+    )
+}
+
+async fn forge_checks(cfg: &Config, s: &Settings, repos: &[&str]) -> Vec<Check> {
     let name = "lander forge";
     let Ok(Some(f)) = cfg.resolve_forge_install() else {
         return vec![fail(name, "missing or invalid forge_install")];
@@ -379,8 +402,11 @@ async fn forge_checks(sys: &dyn System, cfg: &Config, s: &Settings, repos: &[&st
     }
     let mut out = vec![Check::ok(name, format!("non-admin lander {}", cred.user))];
     for &repo in repos {
-        out.push(mirror(sys, repo, s.landing_mirror(repo)));
+        out.push(mirror(repo, s.landing_mirror(repo)).await);
         let read = forge::read_token(s, repo).ok().filter(|t| *t != token);
+        if let Some(read) = &read {
+            out.push(push_target(&http, &s.resolved_repo(repo), read).await);
+        }
         out.push(profile(&http, f.owner(), repo, read.as_deref(), &cred.user).await);
     }
     out
@@ -430,6 +456,7 @@ async fn protections(sys: &dyn System, cfg: &Config, s: &Settings, repos: &[&str
             ));
             continue;
         }
+        out.push(push_target(&http, &s.resolved_repo(repo), &admin).await);
         out.push(protection(&http, f.owner(), repo, &admin, user).await);
     }
     out

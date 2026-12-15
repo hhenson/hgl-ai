@@ -362,12 +362,20 @@ async fn empty_round_publishes_one_heartbeat_readable_by_both_doctor_roles() {
     assert_eq!(beat["errors"], json!([]));
     assert_eq!(beat["process"], std::process::id());
     assert_eq!(
+        beat["targets"][r.fx.repo],
+        r.s.resolved_repo(r.fx.repo).landing_route()
+    );
+    assert_eq!(
+        beat["invocation"],
+        json!(std::env::var("INVOCATION_ID").ok())
+    );
+    assert_eq!(
         beat["gate_digest"],
         hex::encode(Sha256::digest(serde_json::to_vec(&r.s.gates).unwrap()))
     );
     r.round().await;
     assert!(read(&coord).await.unwrap().revision > first.revision);
-    assert!(!recovery_pending(&r.lander, r.fx.repo).await.unwrap());
+    assert!(!recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());
 }
 
 #[tokio::test]
@@ -444,7 +452,7 @@ async fn seat_claiming_controller_can_trigger_only_an_independently_landable_hea
         main
     );
     assert!(logged_for(&r.b, r.fx.repo, 7).await.is_empty());
-    assert!(!recovery_pending(&r.lander, r.fx.repo).await.unwrap());
+    assert!(recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());
     r.receipt(&r.head).await;
     r.round().await;
     r.assert_once().await;
@@ -624,6 +632,7 @@ async fn service_waits_for_the_new_tree_after_main_advances() {
     let main = r.fx.repos.advance_main();
     r.round().await;
     assert_eq!(r.records().await[0]["state"], "waiting");
+    assert!(recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());
     assert_eq!(r.fx.repos.main(), main);
     assert!(r.notices().await.is_empty());
     assert!(r.b.build_keys("run.").await.unwrap().is_empty());
@@ -689,7 +698,7 @@ async fn service_and_gh_land_contend_for_the_same_lease_on_one_tip() {
     r.round().await;
     r.assert_once().await;
     assert_eq!(released().await.level, hgl_ai_install::doctor::Level::Ok);
-    assert!(!recovery_pending(&r.lander, r.fx.repo).await.unwrap());
+    assert!(!recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());
 }
 
 #[tokio::test]
@@ -1008,7 +1017,7 @@ async fn service_finishes_the_journal_after_landed_notes_close_the_ask() {
             .unwrap()
             .is_none()
     );
-    assert!(recovery_pending(&r.lander, r.fx.repo).await.unwrap());
+    assert!(recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());
     assert!(
         crate::land::queue::history(&r.b, &r.s)
             .await
@@ -1018,7 +1027,7 @@ async fn service_finishes_the_journal_after_landed_notes_close_the_ask() {
     r.b.state_del("test.fault.notes-done").await.unwrap();
     r.round().await;
     r.assert_once().await;
-    assert!(!recovery_pending(&r.lander, r.fx.repo).await.unwrap());
+    assert!(!recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());
 }
 
 #[tokio::test]
@@ -1526,12 +1535,12 @@ async fn a_saved_refusal_is_delivered_even_after_withdrawal() {
     assert_eq!(r.records().await[0]["owed"], true);
     assert!(r.notices().await.is_empty());
     r.withdraw().await;
-    assert!(recovery_pending(&r.lander, r.fx.repo).await.unwrap());
+    assert!(recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());
     r.round().await;
     r.round().await;
     assert_eq!(r.records().await[0]["owed"], false);
     assert_eq!(r.notices().await.len(), 1);
-    assert!(!recovery_pending(&r.lander, r.fx.repo).await.unwrap());
+    assert!(!recovery_pending(&r.lander, &r.s, r.fx.repo).await.unwrap());
 }
 
 #[tokio::test]
@@ -1673,6 +1682,40 @@ async fn a_new_reason_in_the_same_item_gets_its_own_notice() {
 }
 
 #[tokio::test]
+async fn handover_requires_withdrawal_even_without_a_journal_or_lease() {
+    let r = Rig::with_accounts(true).await;
+    let blocked = || recovery_pending(&r.lander, &r.s, r.fx.repo);
+    r.ask().await;
+    assert!(r.records().await.is_empty());
+    assert!(blocked().await.unwrap());
+    r.round().await;
+    assert_eq!(r.records().await[0]["state"], "refused");
+    assert!(blocked().await.unwrap());
+    r.withdraw().await;
+    assert!(!blocked().await.unwrap());
+
+    let mut malformed = r.records().await.remove(0);
+    malformed["active"] = json!(true);
+    for (field, value) in [
+        ("repo", json!("ALPHA")),
+        ("repo", json!("alpha/bad")),
+        ("seq", json!(0)),
+        ("stream", json!("invalid")),
+        ("stream", json!("01")),
+        ("stream", json!("0")),
+    ] {
+        let mut bad = malformed.clone();
+        bad[field] = value;
+        let stream = bad["stream"].as_str().unwrap();
+        let key = format!("{}{stream}.{}", hgl_ai_proto::LANDER_ASK_PREFIX, bad["seq"]);
+        r.b.state_put(&key, &bad.to_string()).await.unwrap();
+        assert!(blocked().await.is_err(), "{field}");
+        r.b.state_del(&key).await.unwrap();
+    }
+    assert!(!blocked().await.unwrap());
+}
+
+#[tokio::test]
 async fn bad_and_pre_reload_records_cannot_suppress_a_live_ask() {
     let r = Rig::with_accounts(true).await;
     r.receipt(&r.head).await;
@@ -1688,7 +1731,7 @@ async fn bad_and_pre_reload_records_cannot_suppress_a_live_ask() {
         .await
         .unwrap();
     r.b.state_put(&format!("{prefix}1.1"), "{").await.unwrap();
-    assert!(recovery_pending(&r.lander, r.fx.repo).await.is_err());
+    assert!(recovery_pending(&r.lander, &r.s, r.fx.repo).await.is_err());
     r.round().await;
     assert_eq!(r.heartbeat().await["errors"], json!(["lander records"]));
     assert_eq!(r.fx.repos.landings(), 1);

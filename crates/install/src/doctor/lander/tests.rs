@@ -70,17 +70,35 @@ fn heartbeat_binds_running_binary_process_time_and_full_gate_map() {
     let mut cfg = config();
     let commit = "a".repeat(40);
     let now = DateTime::from_timestamp(500, 0).unwrap();
+    let unit = Unit {
+        pid: 42,
+        invocation: "1".repeat(32),
+    };
+    let targets = BTreeMap::from([("one".into(), "target".into())]);
     let good = json!({
+        "invocation": unit.invocation, "targets": targets,
         "process": 42, "running_commit": commit, "last_round": now,
         "gate_digest": hex::encode(Sha256::digest(serde_json::to_vec(&cfg.github.gate).unwrap())),
         "errors": [],
     });
-    let check =
-        |v, cfg: &Config| heartbeat(serde_json::from_value(v).ok(), now, &commit, Some(42), cfg);
+    let check = |v, cfg: &Config| {
+        heartbeat(
+            serde_json::from_value(v).ok(),
+            now,
+            &commit,
+            Some(&unit),
+            cfg,
+            &targets,
+        )
+    };
     assert!(!any_fail(&check(good.clone(), &cfg)));
     assert!(any_fail(&check(Value::Null, &cfg)));
     for (field, value) in [
         ("process", json!(43)),
+        ("invocation", json!("2".repeat(32))),
+        ("invocation", Value::Null),
+        ("targets", json!({"one":"other"})),
+        ("targets", json!({"one":"target", "old":"target"})),
         ("running_commit", json!("b".repeat(40))),
         ("last_round", json!(now - chrono::Duration::seconds(121))),
         ("last_round", json!(now + chrono::Duration::seconds(1))),
@@ -100,67 +118,137 @@ fn unit_must_be_active_under_the_installed_account() {
     let d = tempfile::tempdir().unwrap();
     let f = Fake::new(d.path(), Os::Linux);
     let user = &f.env.install.lander_user;
+    let invocation = "1".repeat(32);
     for (state, account, pid, expected) in [
         ("active", user.as_str(), 42, Some(42)),
         ("active", "other", 42, None),
         ("inactive", user.as_str(), 42, None),
         ("active", user.as_str(), 0, None),
     ] {
-        let response = format!("ActiveState={state}\nUser={account}\nMainPID={pid}\n");
+        let response = format!(
+            "ActiveState={state}\nUser={account}\nMainPID={pid}\nInvocationID={invocation}\n"
+        );
         f.on(move |cmd| {
             assert_eq!(cmd.program, "systemctl");
             assert_eq!(cmd.args.last().unwrap(), LANDER_UNIT);
             Output::success(&response)
         });
-        assert_eq!(active_pid(&f), expected);
+        assert_eq!(active_unit(&f).map(|u| u.pid), expected);
     }
 }
 
-#[test]
-fn mirror_requires_the_remote_main_and_keeps_failures_private() {
-    let d = tempfile::tempdir().unwrap();
-    let f = Fake::new(d.path(), Os::Linux);
-    let url = Some("ssh://backup.example/one.git");
-    f.on(|cmd| {
-        assert_eq!(cmd.program, "git");
-        if cmd.args[1] == "--get-url" {
-            return Output::success("ssh://backup.example/one.git\n");
-        }
-        assert_eq!(
-            cmd.args,
-            [
-                "ls-remote",
-                "--exit-code",
-                "--",
-                "ssh://backup.example/one.git",
-                "refs/heads/main"
-            ]
-        );
-        Output::success(format!("{}\trefs/heads/main\n", "a".repeat(40)))
+#[tokio::test]
+async fn mirror_requires_a_remote_without_disclosing_the_url() {
+    for url in [
+        None,
+        Some("private/one.git"),
+        Some("file:///private/one.git"),
+    ] {
+        let check = mirror("one", url).await;
+        assert!(!check.line().contains("private"));
+        assert!(any_fail(&[check]));
+    }
+}
+
+// The child isolates Git configuration from other test threads. Both SSH
+// transports stay local. Only the one in the global config can read main.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn mirror_cannot_borrow_a_global_ssh_command() {
+    use std::process::Command;
+    const FIXTURE: &str = "HGL_TEST_LANDER_MIRROR";
+    if let Some(root) = std::env::var_os(FIXTURE) {
+        let url = "ssh://backup.example/one.git";
+        let inherited = Command::new("git")
+            .current_dir(root)
+            .args(["ls-remote", "--exit-code", "--", url, "refs/heads/main"])
+            .output()
+            .unwrap();
+        assert!(inherited.status.success(), "{inherited:?}");
+        let check = mirror("one", Some(url)).await;
+        assert!(!check.line().contains(url));
+        assert!(any_fail(&[check]));
+        return;
+    }
+    let ws = forge::git::GitWorkspace::new().await.unwrap();
+    let tree = ws.run_checked(&["write-tree"], None, None).await.unwrap();
+    let sha = ws
+        .commit_tree(
+            tree.trim(),
+            &[],
+            "fixture",
+            &hgl_ai_config::CommitIdentity {
+                name: "fixture".into(),
+                email: "test@example.invalid".into(),
+            },
+            DateTime::UNIX_EPOCH,
+        )
+        .await
+        .unwrap();
+    ws.run_checked(&["update-ref", "refs/heads/main", &sha], None, None)
+        .await
+        .unwrap();
+    let config = ws.path().join("global");
+    std::fs::write(
+        &config,
+        r#"[core]
+    sshCommand = "sh -c 'git upload-pack \"$HGL_TEST_LANDER_MIRROR\"' --"
+"#,
+    )
+    .unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "doctor::lander::tests::mirror_cannot_borrow_a_global_ssh_command",
+        ])
+        .env(FIXTURE, ws.path())
+        .env("GIT_CONFIG_GLOBAL", config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_SSH", "false")
+        .env("GIT_SSH_VARIANT", "ssh")
+        .env_remove("GIT_SSH_COMMAND")
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+    assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+}
+
+#[tokio::test]
+async fn protection_and_service_must_agree_with_the_api_git_destination() {
+    let (http, _) = scripted(|r| {
+        assert_eq!(r.method, hgl_ai_forge::http::Method::Get);
+        assert_eq!(api_path(r.url).unwrap(), "/repos/fleet/one");
+        reply(
+            200,
+            r#"{"id":7,"full_name":"fleet/one","clone_url":"https://git.example/fleet/one.git"}"#,
+        )
     });
-    assert!(!any_fail(&[mirror(&f, "one", url)]));
-    assert!(any_fail(&[mirror(&f, "one", None)]));
-    assert!(any_fail(&[mirror(&f, "one", Some("local/one.git"))]));
-    f.on(|cmd| {
-        if cmd.args[1] == "--get-url" {
-            Output::success("ssh://backup.example/one.git")
-        } else {
-            Output::failure(1, "private failure")
+    let mut target = forge::ResolvedRepo::new(
+        "one",
+        forge::ForgeProvider::Forgejo,
+        "fleet",
+        "https://web.example",
+        http.base(),
+        "https://git.example/fleet/one.git",
+    );
+    let route = target.landing_route();
+    for token in ["admin", "reader"] {
+        let check = push_target(&http, &target, token).await;
+        assert!(!any_fail(std::slice::from_ref(&check)));
+        assert!(check.detail.contains(&route));
+    }
+    for url in [
+        "https://git.example/fleet/other.git",
+        "https://wrong.example/fleet/one.git",
+    ] {
+        target.clone_url = url.to_owned();
+        assert_ne!(target.landing_route(), route);
+        for token in ["admin", "reader"] {
+            let check = push_target(&http, &target, token).await;
+            assert!(!check.line().contains(url));
+            assert!(any_fail(&[check]));
         }
-    });
-    let check = mirror(&f, "one", url);
-    assert!(!check.line().contains("private failure"));
-    assert!(any_fail(&[check]));
-    f.on(|cmd| {
-        if cmd.args[1] == "--get-url" {
-            Output::success("ssh://backup.example/one.git")
-        } else {
-            Output::success(format!("{}\trefs/heads/other\n", "a".repeat(40)))
-        }
-    });
-    assert!(any_fail(&[mirror(&f, "one", url)]));
-    f.on(|_| Output::success("local/one.git"));
-    assert!(any_fail(&[mirror(&f, "one", url)]));
+    }
 }
 
 #[tokio::test]
