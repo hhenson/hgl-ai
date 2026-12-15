@@ -1226,6 +1226,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             local_trigger(a.pr_base, status.as_deref() == Some(""), a.steps.is_some())
         },
         gate: false,
+        gate_rerun: false,
         env: driver::build_env(&id, &ws),
         git_urls: driver::git_urls(&recipe, |repo| match &cfg {
             Some(cfg) => super::builder::configured_clone_url(cfg, repo),
@@ -1666,6 +1667,18 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         },
         requester: requester(Some(&cfg)),
     };
+    // An ordinary request carries no caller-supplied train parts. The builder
+    // recovers them from the gate completion and verifies the projected SHA.
+    let mut projected = HashSet::new();
+    for p in builders.iter().map(|b| b.platform).collect::<HashSet<_>>() {
+        if store::rerun::needs_projection(&bus, &job, p).await? {
+            projected.insert(p);
+        }
+    }
+    let supports_base = |b: &hgl_ai_proto::build::BuilderRecord| {
+        !projected.contains(&b.platform) || b.projected_bases
+    };
+    builders.retain(supports_base);
     let b = if let Some(label) = a.builder.as_deref() {
         let p = platform
             .or_else(|| builders.first().map(|b| b.platform))
@@ -1750,7 +1763,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             None
         } else {
             let mut candidates = bus.builders().await?;
-            candidates.retain(|b| !job.measurement || b.measurement_jobs);
+            candidates.retain(|b| supports_base(b) && (!job.measurement || b.measurement_jobs));
             hgl_ai_build::request::reroute(
                 &candidates,
                 &stored.recipe,

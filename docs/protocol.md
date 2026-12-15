@@ -1041,6 +1041,26 @@ empty author set or malformed ledger blocks; neither merge nor close deletes led
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 
+For a failed gate, `HGL_VERDICTS/verdict.<repo>.<pr>.rerun.<failed-id>` lists
+up to eight space-separated candidate build IDs (BUILD-15). On every attempt
+the publisher reads its run revision, reserves its ID by index CAS even if
+already listed, then commits the run at the observed revision. At capacity
+the builder keeps the verified winner and evicts the oldest other candidate.
+If that candidate could become the winner, the builder first advances its
+run revision by copying the exact row or marking an absent key deleted.
+A racing publication either retries its reservation or invalidates the
+eviction. The builder and readers require a protected
+`completion.<seq>` matching the failed verdict and its exact key, even if the
+verdict came through the legacy mirror. Without it the failure stands.
+Readers verify the winning run against its own protected completion and
+check inputs and coverage. Its delivery must exceed the failed gate's. Re-offers
+use their new delivery. A path skip needs the same exclusion in the gate
+completion.
+Each passing run links back to the failures it retried. Retention keeps these
+runs until PR cleanup removes the index. Land verifies an older citation against
+its own protected completion even after its ID leaves the index. A verified replacement can
+account for a cited failed ID even if the failed row was already trimmed.
+
 `# car <JSON>` is one pull request scheduled to land, for the console's page; the same
 rows are in `train.<repo>`'s `view` (hgl-ai#735): per
 repository with a train, the cars in order, then open PRs in preferred and Ready order,

@@ -3215,6 +3215,9 @@ async fn a_passing_gate_completion_cannot_override_another_runs_final_failure() 
     t.r.stop().await;
 }
 
+#[path = "rerun.rs"]
+mod rerun;
+
 #[tokio::test]
 async fn a_non_gate_citation_needs_the_winning_unfenced_builder_completion() {
     use hgl_ai_proto::build::{BuildMove, RunRecord, move_key, run_key};

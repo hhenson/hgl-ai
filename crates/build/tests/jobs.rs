@@ -3904,6 +3904,114 @@ async fn a_requeued_build_is_run_again_after_a_restart() {
     r.stop().await;
 }
 
+async fn failed_gate_and_rerun(r: &Rig) -> (BuildJob, BuildJob) {
+    let gate = gate_job(r, "20261214-120000-aaaaaa", &r.heads[1], mine());
+    let recipe = format!(
+        "repo = 'demo'\n[[step]]\nname = 'check'\nmemcap_gb = 1\nrun = 'test \"$HGL_AI_BUILD_ID\" != {}'\n",
+        gate.id
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    send_pr(r, &gate).await;
+    assert_eq!(r.receipt(&gate.id).await.status, BuildStatus::Fail);
+    let mut job = gate_job(r, "20261214-120001-bbbbbb", &r.heads[1], mine());
+    job.verdict = None;
+    (gate, job)
+}
+
+#[tokio::test]
+async fn rerun_publication_retries_after_exhausting_index_conflicts() {
+    use hgl_ai_proto::build::{KV_BUILD, RunRecord, completion_delivery_key, run_key};
+    let Some(r) = Rig::start().await else { return };
+    let (gate, job) = failed_gate_and_rerun(&r).await;
+
+    // Compaction reads the newest candidate after observing the index revision.
+    // Refresh that revision at each of the sixteen attempts, then let it settle.
+    let hint = store::rerun::key(&job.repo, job.issue, &gate.id);
+    let ids: Vec<_> = (0..8).map(|n| format!("20261215-110000-{n:06x}")).collect();
+    let target = format!("after-read:{}", run_key(ids.last().unwrap()));
+    let pending = ids.join(" ");
+    r.bus.verdict_put(&hint, &pending).await.unwrap();
+    let mut loss = r.watch_current(KV_BUILD, "completion.loss.lab1").await;
+    let mut pause = r.bus.pause_write_fixture(&target, 0);
+    send_pr(&r, &job).await;
+    let seq = r.last_seq("builder-lab1").await.unwrap();
+    let completion = completion_delivery_key(seq);
+    pause.wait().await;
+    let proof = r.bus.build_revision(&completion).await.unwrap();
+    assert_ne!(proof, 0);
+    for _ in 1..16 {
+        r.bus.verdict_put(&hint, &pending).await.unwrap();
+        let next = r.bus.pause_write_fixture(&target, 0);
+        pause.wait().await;
+        next.wait().await;
+        pause = next;
+    }
+    r.bus.verdict_put(&hint, &pending).await.unwrap();
+    assert!(store::finishing(
+        &store::run_get(&r.bus, &job.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(r.last_seq(job.reply_to.as_str()).await, None);
+    pause.wait().await;
+    let receipt = tokio::select! {
+        receipt = r.receipt(&job.id) => receipt,
+        reason = loss.until("delivery loss", |v| Some(String::from_utf8_lossy(v).into_owned())) => panic!("{reason}"),
+    };
+    assert_eq!(receipt.status, BuildStatus::Pass);
+    let row = r.bus.build_get(&run_key(&job.id)).await.unwrap().unwrap();
+    let record: RunRecord = serde_json::from_slice(&row.value).unwrap();
+    assert_eq!(record.summary, receipt);
+    assert_eq!(record.completion.unwrap().completion_rev, proof);
+    assert!(
+        r.bus
+            .verdict_get(&hint)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .ends_with(&job.id)
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_requeued_gate_rerun_cannot_conclude_an_old_toolchains_admission() {
+    use hgl_ai_build::admit;
+    use hgl_ai_proto::build::{ADMISSION_VERSION, Admission, admission_key};
+    let Some(r) = Rig::start().await else { return };
+    let (gate, job) = failed_gate_and_rerun(&r).await;
+
+    // The previous attempt led an admission under the same recipe before
+    // shutdown. The restarted builder must run this retry independently.
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), b"").unwrap();
+    let old = Admission {
+        v: ADMISSION_VERSION,
+        identity: "previous toolchain".into(),
+        leader: job.id.clone(),
+        label: "lab1".into(),
+        admitted_at: "20261214T120000Z".into(),
+        until: "20261214T130000Z".into(),
+        ended: None,
+    };
+    let key = admission_key(&old.identity);
+    let bytes = serde_json::to_vec(&old).unwrap();
+    r.bus.build_put(&key, &bytes).await.unwrap();
+    admit::save_lead(&dir, &key, recipe_rev(&r).await).unwrap();
+    send_pr(&r, &job).await;
+    let pass = r.receipt(&job.id).await;
+    assert_eq!(pass.status, BuildStatus::Pass, "{pass:?}");
+    assert_eq!(admit::bound_lead(&dir, &pass), None);
+    assert_eq!(r.bus.build_get(&key).await.unwrap().unwrap().value, bytes);
+    let hint = store::rerun::key(&job.repo, job.issue, &gate.id);
+    assert_eq!(
+        r.bus.verdict_get(&hint).await.unwrap().unwrap().value,
+        job.id
+    );
+    r.stop().await;
+}
+
 /// Set the age of `path`'s modification time.
 fn age_file(path: &Path, age: Duration) {
     std::fs::File::options()

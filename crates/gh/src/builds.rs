@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 
 pub mod ahead;
 pub mod at_ready;
+pub(crate) mod rerun;
 
 use crate::{Error, Result, lock::LandLock, store_err};
 
@@ -644,7 +645,20 @@ async fn tree_verdicts(
             && v.tree.is_some()
             && verdict_key(w.repo, w.pr, w.name, &v.head, &v.main, w.recipe) == key
         {
-            found.push((raw, v));
+            let pair = Want {
+                head: &v.head,
+                main: &v.main,
+                ..*w
+            };
+            if let Some(r) = Box::pin(rerun::replacement(bus, &pair, &v)).await? {
+                // An ordinary rerun clears its own failure only. It cannot
+                // supply a gate verdict for another projection of this tree.
+                if key == own {
+                    found.push((r.pass.render(), r.pass));
+                }
+            } else {
+                found.push((raw, v));
+            }
         }
     }
     Ok(found)
@@ -665,42 +679,23 @@ fn reuse(found: &[(String, VerdictValue)], tree: &str) -> Option<VerdictState> {
 
 /// The value in `key`: its text and what it says.
 async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<VerdictValue>)> {
-    let current = bus.verdict_get(key).await?;
-    let raw = current
-        .as_ref()
-        .map(|e| e.value.trim().to_string())
-        .unwrap_or_default();
-    let v = Box::pin(hgl_ai_build_client::store::effective_verdict(bus, &raw))
+    let (raw, value) = Box::pin(read_recorded(bus, key, w)).await?;
+    if let Some(v) = &value
+        && let Some(r) = Box::pin(rerun::replacement(bus, w, v)).await?
+    {
+        return Ok((r.pass.render(), Some(r.pass)));
+    }
+    Ok((raw, value))
+}
+
+async fn read_recorded(
+    bus: &Bus,
+    key: &str,
+    w: &Want<'_>,
+) -> Result<(String, Option<VerdictValue>)> {
+    store::read_recorded(bus, key, w.head, w.main)
         .await
-        .map_err(store_err)?;
-    if judged(&raw, &v, w).is_some() {
-        return Ok((raw, v));
-    }
-    if let Some(legacy) = bus.state_get(key).await? {
-        let text = legacy.value.trim().to_string();
-        let parsed = Box::pin(hgl_ai_build_client::store::effective_verdict(bus, &text))
-            .await
-            .map_err(store_err)?;
-        // A displaced verdict retains only the pending build ID. It cannot
-        // shadow the active builder's running bound or not-run reason in the other bucket.
-        let rank = |v: Option<&VerdictValue>| {
-            v.filter(|v| v.is_for(w.head, w.main))
-                .map(|v| v.builder.is_some())
-        };
-        let legacy_rank = rank(parsed.as_ref());
-        let current_rank = rank(v.as_ref());
-        if judged(&text, &parsed, w).is_some()
-            || legacy_rank > current_rank
-            || (legacy_rank.is_some()
-                && legacy_rank == current_rank
-                && current
-                    .as_ref()
-                    .is_none_or(|e| legacy.created_nanos > e.created_nanos))
-        {
-            return Ok((text, parsed));
-        }
-    }
-    Ok((raw, v))
+        .map_err(store_err)
 }
 
 /// Follow the original request across builder handoffs, including a displaced
@@ -1341,6 +1336,40 @@ async fn take_over(
     }))
 }
 
+/// Read the shared request or its legacy train slot. Only the publisher
+/// in resolve can release a retirement at the returned revision.
+async fn dispatch_for(
+    bus: &Bus,
+    w: &Want<'_>,
+    pair: &str,
+) -> Result<(Option<(Dispatch, hgl_ai_bus::StateEntry)>, u64)> {
+    let (source, revision) = match bus.state_get(pair).await? {
+        Some(entry) => {
+            let revision = entry.revision;
+            (Some(entry), revision)
+        }
+        None => (bus.state_get(&w.train_slot()).await?, 0),
+    };
+    let Some(entry) = source else {
+        return Ok((None, revision));
+    };
+    let d = serde_json::from_str(&entry.value)
+        .map_err(|_| Error::Invalid("unreadable gate build request".into()))?;
+    Ok((Some((d, entry)), revision))
+}
+
+fn dispatch_origin<'a>(w: &Want<'a>, dispatch: Option<&'a Dispatch>) -> Result<Want<'a>> {
+    let origin = Want {
+        pr: dispatch.and_then(|d| d.pr).unwrap_or(w.pr),
+        name: dispatch.and_then(|d| d.name.as_deref()).unwrap_or(w.name),
+        ..*w
+    };
+    if verdict_platform(origin.name) != verdict_platform(w.name) {
+        return Err(Error::Invalid("gate build request changed platform".into()));
+    }
+    Ok(origin)
+}
+
 async fn resolve(
     bus: &Bus,
     requests: Requests<'_>,
@@ -1355,19 +1384,9 @@ async fn resolve(
     // refusal is terminal for refill, including a race with dispatch.
     let inspect = matches!(requests, Requests::InspectAhead | Requests::RefillStatus(_));
     let refill = inspect || matches!(requests, Requests::Ahead(b, _) if b.spare_only);
-    let entry = bus.state_get(pair).await?;
-    let mut revision = entry.as_ref().map_or(0, |e| e.revision);
-    let legacy;
-    let source = if entry.is_none() {
-        legacy = bus.state_get(&w.train_slot()).await?;
-        legacy.as_ref()
-    } else {
-        entry.as_ref()
-    };
+    let (source, mut revision) = dispatch_for(bus, w, pair).await?;
     let mut dispatch = None;
-    if let Some(e) = source {
-        let mut d: Dispatch = serde_json::from_str(&e.value)
-            .map_err(|_| Error::Invalid("unreadable gate build request".into()))?;
+    if let Some((mut d, e)) = source {
         let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
         if w.matches(&d.asked) && (d.exhausted || e.created > cutoff) {
             // The pair is shared. Before any publisher can archive a retiring
@@ -1399,20 +1418,10 @@ async fn resolve(
         }
     }
     let builders = live_builders(bus).await?;
-    if value.is_none() && dispatch.is_none() && entry.is_none() {
+    if value.is_none() && dispatch.is_none() && revision == 0 {
         dispatch = pending_legacy(bus, w, &builders).await?;
     }
-    let origin = Want {
-        pr: dispatch.as_ref().and_then(|d| d.pr).unwrap_or(w.pr),
-        name: dispatch
-            .as_ref()
-            .and_then(|d| d.name.as_deref())
-            .unwrap_or(w.name),
-        ..*w
-    };
-    if verdict_platform(origin.name) != verdict_platform(w.name) {
-        return Err(Error::Invalid("gate build request changed platform".into()));
-    }
+    let origin = dispatch_origin(w, dispatch.as_ref())?;
     if origin.pr != w.pr || origin.name != w.name {
         let (raw, original) = read(bus, &origin.key(), &origin).await?;
         if let Some(result) = judged(&raw, &original, &origin) {

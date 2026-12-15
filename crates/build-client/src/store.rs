@@ -15,6 +15,8 @@ use hgl_ai_proto::{Kind, Note, Seat};
 use crate::recipe::{Recipe, RecipeError};
 use crate::summary::bounded;
 
+pub mod rerun;
+
 /// Run summaries kept on the hub (BUILD-7); the oldest go first.
 pub const RUN_RETENTION: usize = 1000;
 /// Largest receipt body; a larger summary is sent bounded.
@@ -954,16 +956,26 @@ pub async fn run_put_claimed(
 ) -> Result<bool, StoreError> {
     let key = run_key(&s.id);
     let summary = bounded(s);
+    let mut failures = Vec::new();
     let value = if summary.status.is_final() {
         let Some((summary, proof)) = completion_proof(bus, &summary, job, seq).await? else {
             return Ok(false);
         };
+        failures = Box::pin(rerun::eligible(bus, job, &summary, seq)).await?;
+        let retries = failures.iter().map(|f| f.id().to_owned()).collect();
         let record = RunRecord {
             summary,
             completion: Some(proof),
             handoff: None,
         };
-        serde_json::to_vec(&record)
+        #[derive(serde::Serialize)]
+        struct Terminal {
+            #[serde(flatten)]
+            record: RunRecord,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            retries: Vec<String>,
+        }
+        serde_json::to_vec(&Terminal { record, retries })
             .map_err(|_| StoreError::Other("encoding build run record".into()))?
     } else {
         progress_bytes(summary, seq)?
@@ -978,6 +990,12 @@ pub async fn run_put_claimed(
         } else {
             return Ok(false);
         };
+        // Read the run revision first, then reserve each index slot on
+        // every attempt. Eviction fences that revision before dropping a
+        // pending ID, so a displaced write must reserve its slots again.
+        for failure in &failures {
+            Box::pin(failure.index(bus, job)).await?;
+        }
         if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
             return Ok(false);
         }
@@ -1054,18 +1072,55 @@ pub async fn recorded_verdict(
     head: &str,
     main: &str,
 ) -> Result<Option<VerdictValue>, StoreError> {
+    Ok(read_recorded(bus, key, head, main)
+        .await?
+        .1
+        .filter(|v| v.is_for(head, main)))
+}
+
+/// Preserve the gate's mirror precedence even when the legacy copy is newer.
+pub async fn read_recorded(
+    bus: &Bus,
+    key: &str,
+    head: &str,
+    main: &str,
+) -> Result<(String, Option<VerdictValue>), StoreError> {
     let current = bus.verdict_get(key).await?;
-    let legacy = bus.state_get(key).await?;
-    let mut values = Vec::new();
-    for entry in [current, legacy].into_iter().flatten() {
-        if let Some(v) = effective_verdict(bus, &entry.value).await?
-            && v.is_for(head, main)
+    let raw = current
+        .as_ref()
+        .map(|e| e.value.trim().to_string())
+        .unwrap_or_default();
+    let v = Box::pin(effective_verdict(bus, &raw)).await?;
+    if v.as_ref()
+        .is_some_and(|v| v.is_for(head, main) && v.judged())
+    {
+        return Ok((raw, v));
+    }
+    if let Some(legacy) = bus.state_get(key).await? {
+        let text = legacy.value.trim().to_string();
+        let parsed = Box::pin(effective_verdict(bus, &text)).await?;
+        // A displaced verdict retains only the pending build ID. It cannot
+        // shadow the active builder's running bound or not-run reason in the other bucket.
+        let rank = |v: Option<&VerdictValue>| {
+            v.filter(|v| v.is_for(head, main))
+                .map(|v| v.builder.is_some())
+        };
+        let legacy_rank = rank(parsed.as_ref());
+        let current_rank = rank(v.as_ref());
+        if parsed
+            .as_ref()
+            .is_some_and(|v| v.is_for(head, main) && v.judged())
+            || legacy_rank > current_rank
+            || (legacy_rank.is_some()
+                && legacy_rank == current_rank
+                && current
+                    .as_ref()
+                    .is_none_or(|e| legacy.created_nanos > e.created_nanos))
         {
-            values.push((v.judged(), entry.created_nanos, v));
+            return Ok((text, parsed));
         }
     }
-    values.sort_by_key(|(judged, created, _)| (*judged, *created));
-    Ok(values.pop().map(|(_, _, v)| v))
+    Ok((raw, v))
 }
 
 /// Whether a gate job already has a pass or fail for its exact pair and recipe.
@@ -1419,6 +1474,9 @@ pub async fn trim(bus: &Bus, keep: usize) -> Result<usize, StoreError> {
                     && (s.status == BuildStatus::Queued || recorded_refusal(&s).is_some())
             {
                 // Keep active runs for their owner and refusals while a delivery can still arrive.
+                continue;
+            }
+            if rerun::retained(bus, &s, &e.value).await? {
                 continue;
             }
             if run_key(&s.id) == *key

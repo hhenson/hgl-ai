@@ -1881,6 +1881,29 @@ async fn execute_job(
             };
         }
     }
+    let platform = lane.exec.platform();
+    let retry = Box::pin(store::rerun::failures(
+        bus,
+        job,
+        platform,
+        stored.revision,
+        Some(seq),
+    ))
+    .await;
+    let (gate_rerun, projection) = match retry {
+        Ok(failed) => (
+            !failed.is_empty(),
+            store::rerun::projection(&failed).to_vec(),
+        ),
+        Err(e) => {
+            tracing::warn!("checking for a failed gate for {}: {e}", job.id);
+            return if retryable_read(&e) {
+                None
+            } else {
+                Some(driver::not_run(s0, "could not read gate failure"))
+            };
+        }
+    };
     // BUILD-26: an identical job running or recently passed answers this one.
     if let Some(Share::Starting(rx)) = &mut submission.share {
         // The claim either names the leader it follows or drops its sender.
@@ -1892,10 +1915,20 @@ async fn execute_job(
             return None;
         }
     }
-    let decision = admit(
-        bus, lane, settings, job, &stored, &s0, cancel, seq, submission,
-    )
-    .await;
+    // A requeued leader may now be a gate rerun under a different toolchain.
+    // Clear the previous attempt's binding even when bypassing admission.
+    let decision = if let Err(e) = crate::admit::begin_attempt(&log_dir) {
+        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
+        Admitted::Retry
+    } else if gate_rerun {
+        // A cached iteration pass cannot supply a new execution.
+        Admitted::Run
+    } else {
+        admit(
+            bus, lane, settings, job, &stored, &s0, cancel, seq, submission,
+        )
+        .await
+    };
     submission.starting.take();
     match decision {
         // A changed plan, expired pass or missing leader needs a fresh queue
@@ -1911,7 +1944,11 @@ async fn execute_job(
     };
     let checkout = Checkout {
         author: settings.author.clone(),
-        train_base: job.train_base.clone(),
+        train_base: if gate_rerun {
+            projection
+        } else {
+            job.train_base.clone()
+        },
         id: job.id.clone(),
         repo: job.repo.clone(),
         url: (settings.clone_url)(&job.repo),
@@ -2085,6 +2122,7 @@ async fn execute_job(
             }
         };
         let opts = Options {
+            gate_rerun,
             sdk_authority,
             // Only the unpinned lookup above selects the active recipe.
             cxx_origin: Some(driver::CxxOrigin {
@@ -2096,7 +2134,14 @@ async fn execute_job(
             keep_going: job.keep_going,
             // A full PR verdict still skips main/release-only steps while running every
             // PR-applicable step regardless of changed paths (hgl-ai#1385).
-            trigger: crate::selection::job_trigger(job, ws.base_sha.clone()),
+            trigger: if gate_rerun {
+                crate::selection::Trigger::PullRequest {
+                    base: ws.base_sha.clone(),
+                    full: true,
+                }
+            } else {
+                crate::selection::job_trigger(job, ws.base_sha.clone())
+            },
             gate: job.verdict.is_some(),
             env,
             git_urls,
@@ -2422,11 +2467,6 @@ async fn admit(
 ) -> Admitted {
     use crate::admit::{self, Outcome};
     let dir = lane.logs.join(&job.id);
-    // Whatever an earlier attempt led does not describe this one (hgl-ai#1710 r6).
-    if let Err(e) = admit::begin_attempt(&dir) {
-        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
-        return Admitted::Retry;
-    }
     let Some((identity, mut me)) = identity(lane, settings, job, stored) else {
         return Admitted::Run;
     };
@@ -2797,6 +2837,7 @@ async fn submit(
     settings: &Settings,
     job: &BuildJob,
     starting: &Starting,
+    seq: u64,
     retries_left: u8,
 ) -> Submission {
     use crate::admit;
@@ -2815,6 +2856,19 @@ async fn submit(
         }
         Err(_) => return Submission::default(),
     };
+    if !matches!(
+        Box::pin(store::rerun::failures(
+            bus,
+            job,
+            lane.exec.platform(),
+            stored.revision,
+            Some(seq)
+        ))
+        .await,
+        Ok(failed) if failed.is_empty()
+    ) {
+        return Submission::default();
+    }
     let Some((identity, me)) = identity(lane, settings, job, &stored) else {
         return Submission::default();
     };
