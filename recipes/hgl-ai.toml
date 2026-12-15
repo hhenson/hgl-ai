@@ -555,7 +555,7 @@ name = "fetch-integration"
 # `cargo build -p hgl-ai --locked && HGL_AI_TEST_HGL_AI_BIN=<target>/debug/hgl-ai cargo test
 # -p hgl-ai-build --locked --features integration-tests --lib exec::toolchain::live::mac --
 # --include-ignored`.
-run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source:: exec::local::tests::podman"
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain:: exec::source:: exec::local::tests::podman exec::local::ccache::tests::"
 platforms = ["linux", "macos"]
 paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 cargo_group = "hub"

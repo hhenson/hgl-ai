@@ -382,6 +382,13 @@ fn exclusion(c: &Case) -> Option<&'static str> {
         ("hgl-ai-build", _) if c.platform == "macos" && c.target == "test:takeover" => {
             Some("native builder account outside Seatbelt, automated on Linux")
         }
+        ("hgl-ai-build", _)
+            if c.target == "lib:hgl_ai_build"
+                && c.name
+                    == "exec::local::ccache::tests::cross_job_objects_follow_compiler_inputs" =>
+        {
+            Some("pinned platform archive in HGL_AI_TEST_CCACHE_ARCHIVE and a C++ compiler")
+        }
         (
             "hgl-ai-build",
             "limit_kills_only_the_over_budget_tree"
