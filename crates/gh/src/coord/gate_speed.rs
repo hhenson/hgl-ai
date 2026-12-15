@@ -965,16 +965,20 @@ mod tests {
         shifted.push(test_comment(101, end, &post.body));
         shifted.push(test_comment(102, end, "unrelated"));
         let api = crate::exec::GITHUB_API_BASE;
-        let link = format!(
-            "<{api}/repos/example/{REPO}/issues/{ISSUE}/comments?per_page=100&page=2>; rel=\"next\""
-        );
+        let url = format!("{api}/repos/example/{REPO}/issues/{ISSUE}/comments");
         let first = serde_json::to_string(&first).unwrap();
         let tail = serde_json::to_string(&shifted[99..]).unwrap();
         let shifted = serde_json::to_string(&shifted).unwrap();
         let gh = FakeGh::default()
-            .once("&page=1", &format!("HTTP/2 200\nLink: {link}\n\n{first}"))
+            .once(
+                "&page=1",
+                &format!("HTTP/2 200\nLink: <{url}?per_page=100&page=2>; rel=\"next\"\n\n{first}"),
+            )
             .on("&page=1", &format!("HTTP/2 200\n\n{shifted}"))
-            .on("&page=2", &format!("HTTP/2 200\n\n{tail}"));
+            .on(
+                "&page=2",
+                &format!("HTTP/2 200\nLink: <{url}?per_page=99&page=1>; rel=\"prev\"\n\n{tail}"),
+            );
         let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
 
         let error = retry_report(&bus, &forge, "operator", end, end)
@@ -1146,6 +1150,73 @@ mod tests {
             assert!(first.contains("per_page=100") && first.contains("&page=1"));
             assert!(next.contains("per_page=99") && next.contains("&page=2"));
         }
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn a_later_page_without_pagination_metadata_keeps_the_report_pending() {
+        use crate::exec::fake::FakeGh;
+        use crate::forge::github::GithubForge;
+
+        let Some(hub) = crate::live_tests::hub() else {
+            return;
+        };
+        let bus = crate::live_tests::bus(&hub).await;
+        let lock = LandLock::acquire_named(&bus, "lock.gate-speed", "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let (end, key, post) = test_report();
+        let revision = save_post(&bus, &lock, &key, 0, &post).await.unwrap();
+        lock.release().await;
+
+        let mut comments: Vec<_> = (1..=198)
+            .map(|id| test_comment(id, end, "unrelated"))
+            .collect();
+        comments.push(test_comment(199, end, &post.body));
+        let first = serde_json::to_string(&comments[..100]).unwrap();
+        let second = serde_json::to_string(&comments[99..198]).unwrap();
+        let last = serde_json::to_string(&comments[196..]).unwrap();
+        let api = crate::exec::GITHUB_API_BASE;
+        let url = format!("{api}/repos/example/{REPO}/issues/{ISSUE}/comments");
+        let gh = FakeGh::default()
+            .on(
+                "per_page=100",
+                &format!("HTTP/2 200\nLink: <{url}?per_page=100&page=2>; rel=\"next\"\n\n{first}"),
+            )
+            .once("per_page=99", &format!("HTTP/2 200\n\n{second}"))
+            .on(
+                "per_page=99",
+                &format!("HTTP/2 200\nLink: <{url}?per_page=99&page=3>; rel=\"next\"\n\n{second}"),
+            )
+            .on(
+                "per_page=98",
+                &format!("HTTP/2 200\nLink: <{url}?per_page=98&page=2>; rel=\"prev\"\n\n{last}"),
+            );
+        let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
+
+        let error = retry_report(&bus, &forge, "operator", end, end)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("check incomplete"));
+        let saved = bus.state_get(&key).await.unwrap().unwrap();
+        assert_eq!(saved.revision, revision);
+        let pending: ReportPost = serde_json::from_str(&saved.value).unwrap();
+        assert_eq!(pending.action(&[], "maker"), PostAction::Reconcile);
+        assert_eq!(gh.calls().len(), 2);
+
+        retry_report(&bus, &forge, "operator", end, end)
+            .await
+            .unwrap();
+        assert!(bus.state_get(&key).await.unwrap().is_none());
+        assert!(
+            retry_report(&bus, &forge, "operator", end, end)
+                .await
+                .is_err()
+        );
+        assert!(gh.sent_bodies("POST").is_empty());
+        let calls = gh.calls();
+        assert_eq!(calls.len(), 5);
+        assert!(calls[4].contains("per_page=98") && calls[4].contains("&page=3"));
     }
 
     #[cfg(feature = "integration-tests")]

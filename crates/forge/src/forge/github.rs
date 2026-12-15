@@ -1090,7 +1090,10 @@ impl<G: Gh> GithubForge<'_, G> {
             let has_next = if status == Some("200") {
                 match http::next_link_checked(&reply, self.api_base()) {
                     Ok(Some(_)) => Some(true),
-                    Ok(None) if reply.header_values("link").next().is_none() => Some(false),
+                    // Once pagination starts, the last page needs a validated previous link.
+                    Ok(None) if page.get() == 1 && reply.header_values("link").next().is_none() => {
+                        Some(false)
+                    }
                     Ok(None)
                         if page.get() > 1
                             && matches!(

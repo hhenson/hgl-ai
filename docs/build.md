@@ -882,8 +882,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   The command checks from the original attempt and leaves the report pending if
   it cannot verify the full range within eight reads. For GitHub, the command
   requests up to 100 comments per page. It uses overlapping offset pages and
-  checks that each page contains the previous page's last comment before a
-  complete scan can rearm a resend. A marker found on any page still settles
+  checks that each page contains the previous page's last comment. A scan
+  that follows a next link also needs a valid previous link on its final
+  page before it can rearm a resend. A marker found on any page still settles
   the report.
   Windows outside carry-in archive retention, trimmed carry-ins, legacy samples,
   and unreadable or missing inputs produce partial coverage in the table and
