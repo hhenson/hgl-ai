@@ -437,10 +437,14 @@ async fn service_refuses_incomplete_or_failed_evidence_once() {
         let before = r.fx.repos.main();
         r.ask().await;
         r.round().await;
-        r.round().await;
+        r.at(1801).await;
         let records = r.records().await;
         assert_eq!(r.fx.repos.main(), before, "{case}");
         assert_eq!(records[0]["state"], "refused", "{case}: {records:?}");
+        assert_eq!(
+            records[0]["refused_since"], "1970-01-01T00:00:00Z",
+            "{case}: {records:?}"
+        );
         assert_eq!(r.notices().await.len(), 1, "{case}: {records:?}");
     }
 }
@@ -1485,6 +1489,88 @@ async fn retained_refusal_in_a_replacement_stream_closes_the_publish_gap() {
     assert_eq!(r.records().await[0]["owed"], false);
     r.round().await;
     assert!(r.records().await.is_empty());
+}
+
+#[tokio::test]
+async fn refusal_clock_tracks_episodes_across_waits_restarts_and_reissue() {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let (stream, seq) = r.b.notes_tail().await.unwrap();
+    r.b.state_put("hold", "2100-01-01T00:00:00Z").await.unwrap();
+    r.at(0).await;
+    assert_eq!(r.records().await[0]["state"], "waiting");
+    r.b.state_del("hold").await.unwrap();
+    // Each check constructs a fresh service. A different refusal reason
+    // changes the notice, but the same episode still dates from minute 40.
+    for (second, label) in [
+        (2400, "hold"),
+        (2700, "hold"),
+        (4200, "freeze"),
+        (4201, "freeze"),
+    ] {
+        r.fx.fake.set(|repo| repo.set_labels(7, &[label]));
+        r.at(second).await;
+        let record = &r.records().await[0];
+        assert_eq!(record["state"], "refused");
+        assert!(record["reason"].as_str().unwrap().contains(label));
+        assert_eq!(record["first_check"], "1970-01-01T00:00:00Z");
+        assert_eq!(
+            record["last_check"],
+            json!(DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(second))
+        );
+        assert_eq!(record["refused_since"], "1970-01-01T00:40:00Z");
+    }
+    assert_eq!(r.notices().await.len(), 2);
+    r.b.state_put("hold", "2100-01-01T00:00:00Z").await.unwrap();
+    r.at(4260).await;
+    let waiting = &r.records().await[0];
+    assert_eq!(waiting["state"], "waiting");
+    assert!(waiting["refused_since"].is_null());
+    r.b.state_del("hold").await.unwrap();
+    r.at(4320).await;
+    assert_eq!(
+        r.records().await[0]["refused_since"],
+        "1970-01-01T01:12:00Z"
+    );
+
+    r.withdraw().await;
+    let replacement = r
+        .seat
+        .send_with_id(&r.ask_note(7), "reissue")
+        .await
+        .unwrap();
+    assert!(replacement.seq > seq);
+    r.at(4380).await;
+    let records = r.records().await;
+    let new = records
+        .iter()
+        .find(|v| v["seq"] == replacement.seq)
+        .unwrap();
+    assert_eq!(new["stream"], stream);
+    assert_eq!(new["state"], "refused");
+    assert_eq!(new["refused_since"], "1970-01-01T01:13:00Z");
+    assert_eq!(new["first_check"], new["refused_since"]);
+}
+
+#[tokio::test]
+async fn legacy_refusal_clock_starts_once_at_the_first_confirmed_recheck() {
+    let r = Rig::new().await;
+    r.ask().await;
+    let (stream, seq) = r.b.notes_tail().await.unwrap();
+    let key = format!("{}{stream}.{seq}", hgl_ai_proto::LANDER_ASK_PREFIX);
+    r.at(0).await;
+    let mut old = r.records().await.remove(0);
+    assert_eq!(old["state"], "refused");
+    old.as_object_mut().unwrap().remove("refused_since");
+    r.b.state_put(&key, &old.to_string()).await.unwrap();
+    for second in [3600, 5401] {
+        r.at(second).await;
+        let saved = &r.records().await[0];
+        assert_eq!(saved["first_check"], "1970-01-01T00:00:00Z");
+        assert_eq!(saved["refused_since"], "1970-01-01T01:00:00Z");
+    }
+    assert_eq!(r.notices().await.len(), 1);
 }
 
 #[tokio::test]

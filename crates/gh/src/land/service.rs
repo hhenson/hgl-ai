@@ -241,7 +241,7 @@ impl<'a> Service<'a> {
             if !serves(self.s, &ask.repo) {
                 continue;
             }
-            let r = Record::new(&view.stream, &ask, now);
+            let r = Record::new(&ask, now);
             if saved
                 .remove(&r.key())
                 .is_some_and(|old| old.matches(&ask) && old.done() && !old.outstanding())
@@ -583,8 +583,9 @@ impl Attempt<'_> {
         }
         // Save before entry. Recovery may finish a prior merge, but an open
         // branch still has to pass the same report and the fresh ask check.
-        if r.state != State::Partial {
-            r.state = State::Waiting;
+        // Starting a retry is not a new verdict. Keep the previous refusal
+        // and its clock until the delegated gate actually decides.
+        if r.state == State::Waiting {
             r.reason = "landing in progress".into();
         }
         r.active = true;

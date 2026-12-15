@@ -25,6 +25,10 @@ pub(super) struct Record {
     pub main: Option<String>,
     pub first_check: DateTime<Utc>,
     pub last_check: DateTime<Utc>,
+    /// First observed refusal in this episode. Older records start the
+    /// clock on the next confirmed refusal, never from the age of the ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_since: Option<DateTime<Utc>>,
     partial_since: Option<DateTime<Utc>>,
     // A crash can leave the ask out of the fold (landed notes already sent)
     // while the landing journal still owes a comment or pins.
@@ -55,9 +59,9 @@ impl Record {
         self.partial_since = None;
     }
 
-    pub fn new(stream: &str, ask: &LandAsk, now: DateTime<Utc>) -> Self {
+    pub fn new(ask: &LandAsk, now: DateTime<Utc>) -> Self {
         Self {
-            stream: stream.into(),
+            stream: ask.stream.clone(),
             seq: ask.seq,
             repo: ask.repo.clone(),
             pr: ask.pr,
@@ -67,6 +71,7 @@ impl Record {
             main: None,
             first_check: now,
             last_check: now,
+            refused_since: None,
             partial_since: None,
             active: false,
             owed: false,
@@ -81,7 +86,11 @@ impl Record {
     }
 
     pub fn matches(&self, ask: &LandAsk) -> bool {
-        self.seq == ask.seq && self.repo == ask.repo && self.pr == ask.pr && self.head == ask.head
+        self.stream == ask.stream
+            && self.seq == ask.seq
+            && self.repo == ask.repo
+            && self.pr == ask.pr
+            && self.head == ask.head
     }
 
     pub fn done(&self) -> bool {
@@ -111,6 +120,10 @@ impl Record {
     }
 
     pub async fn save(&mut self, bus: &Bus) -> Result<()> {
+        // Includes intermediate and error checkpoints outside finish().
+        if self.state != State::Refused {
+            self.refused_since = None;
+        }
         let value = serde_json::to_string(self).map_err(|_| crate::invalid("lander record"))?;
         self.revision = bus
             .state_replace(&self.key(), &value, self.revision)
@@ -133,6 +146,10 @@ impl Record {
         } else {
             state
         };
+        if state == State::Refused && (self.state != State::Refused || self.refused_since.is_none())
+        {
+            self.refused_since = Some(now);
+        }
         self.state = state;
         self.reason = status_line(reason);
         self.active = state == State::Partial || (self.active && state == State::Waiting);
