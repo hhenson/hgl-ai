@@ -4,6 +4,8 @@ use crate::lock::LandLock;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
+mod acknowledgement;
+
 async fn take_over(r: &Rig) -> LandLock {
     let old = r.b.lock_snapshot("lock.land.alpha").await.unwrap().unwrap();
     assert!(old.release_unchanged().await.unwrap());
@@ -21,6 +23,12 @@ async fn intent(r: &Rig) -> crate::progress::Progress {
 
 #[tokio::test]
 async fn takeover_during_dispatch_checks_stops_the_old_owner() {
+    let r = staged_only().await;
+    r.round().await;
+    r.assert_once().await;
+}
+
+async fn staged_only() -> Rig {
     use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
     let r = Rig::new().await;
     r.receipt(&r.head).await;
@@ -42,8 +50,7 @@ async fn takeover_during_dispatch_checks_stops_the_old_owner() {
     assert_eq!(repos.staged(7), Some(staged));
     assert!(r.notices().await.is_empty());
     successor.release().await;
-    r.round().await;
-    r.assert_once().await;
+    r
 }
 
 #[tokio::test]
@@ -326,27 +333,29 @@ async fn retargeted_replacement_cannot_authorize_repair_or_override_a_conflictin
     );
 }
 
-async fn assert_replacement_releases_peer(
-    mut r: Rig,
-    main: String,
-    replacement: String,
-    closed: bool,
-) {
-    let repos = &r.fx.repos;
-    let original = r.head.clone();
-    let owner = intent(&r).await.service_ask.unwrap();
-    r.withdraw().await;
-
-    // A separate, fully reviewed ask is already queued when we restart.
-    r.head = repos.head(8);
+async fn queue_peer(r: &mut Rig, main: &str) {
+    r.head = r.fx.repos.head(8);
     crate::authors::record(&r.b, "alpha", 8, [8], [hgl_ai_proto::Family::Gpt])
         .await
         .unwrap();
     for reviewer in [SOL, ASTRA] {
         r.review_for(8, &r.head, reviewer).await;
     }
-    r.verdict_for(8, &r.head, &main, "pass").await;
+    r.verdict_for(8, &r.head, main, "pass").await;
     r.ask_for(8).await;
+}
+
+async fn assert_replacement_releases_peer(
+    mut r: Rig,
+    main: String,
+    replacement: String,
+    closed: bool,
+) {
+    let original = r.head.clone();
+    let owner = intent(&r).await.service_ask.unwrap();
+    r.withdraw().await;
+    queue_peer(&mut r, &main).await;
+    let repos = &r.fx.repos;
     r.round().await;
     r.round().await;
     let p = intent(&r).await;
