@@ -1531,7 +1531,7 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
     let mut build = Build::from_recipe(super::compiler_recipe());
     build.opts.admission = Some(host.build());
     build.opts.gate = true;
-    // A full PR exercises the native groups and skips the two nightly variants.
+    // A full PR exercises the native groups and skips the nightly variants.
     build.opts.trigger = Trigger::PullRequest {
         base: None,
         full: true,
