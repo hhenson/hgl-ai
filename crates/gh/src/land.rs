@@ -1222,6 +1222,7 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
         })
         .await?;
         p.mark(progress::MAIN);
+        p.recipe_writes_started = Some(false);
         intent::step(bus, lock, repo, number, p).await?;
         recorded = true;
     }
@@ -1234,19 +1235,41 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
         ));
     }
     if !p.has(progress::CONFIG) {
-        let revisions = repo_config::activate(forge, s, bus, lock, repo, m).await?;
+        let landing = repo_config::Landing {
+            lock,
+            number,
+            progress: p,
+        };
+        let (recipes, release) = repo_config::activate(forge, s, bus, landing, repo, m).await?;
         #[cfg(test)]
         progress::fault(bus, "config-imported").await?;
-        p.config_revisions = revisions;
+        match recipes {
+            repo_config::LandingRecipes::Activated(revisions) => p.config_revisions = revisions,
+            repo_config::LandingRecipes::Unchanged => {}
+            repo_config::LandingRecipes::Deferred(lines) => p.deferred_recipes = lines,
+        }
+        p.config_revisions.extend(release);
+        p.recipe_writes_started = None;
         p.mark(progress::CONFIG);
         intent::step(bus, lock, repo, number, p).await?;
     }
-    let imports: Vec<_> = p
-        .config_revisions
-        .iter()
-        .map(|(key, revision)| format!("Imported {key} revision {revision}."))
-        .collect();
-    after.extend(imports.iter().cloned());
+    let config_lines: Vec<_> = match &p.landed_body {
+        // On retry, display the saved configuration paragraph between the
+        // status line and the blank line before any hosted checks.
+        Some(body) => body
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        None => p
+            .config_revisions
+            .iter()
+            .map(|(key, revision)| format!("Imported {key} revision {revision}."))
+            .chain(p.deferred_recipes.iter().cloned())
+            .collect(),
+    };
+    after.extend(config_lines.iter().cloned());
     // Steps this landing does not take are done as far as its record goes: the record says
     // what is left, and a record with nothing left may be retired.
     if (!o.notify && !p.has(progress::NOTES)) || (!o.comment && !p.has(progress::COMMENT)) {
@@ -1288,7 +1311,7 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
                 &what,
                 closed_task,
             );
-            for line in &imports {
+            for line in &config_lines {
                 b.push_str(line);
                 b.push('\n');
             }
@@ -1299,6 +1322,8 @@ async fn after_merge_with_forge<F: Forge, G: Gh>(
             }
             p.task = Some(task);
             p.landed_body = Some(b.clone());
+            // The same checkpoint transfers the report to the frozen body.
+            p.deferred_recipes.clear();
             if !p.has(progress::NOTES) && p.notes_at.is_none() {
                 p.notes_at = Some(utc_now_stamp());
             }

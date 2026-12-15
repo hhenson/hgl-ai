@@ -95,14 +95,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   rather than new `StepSelection` variants so older summary readers ignore it safely.
   Because `Step` uses `#[serde(deny_unknown_fields)]`, an older `hgl-ai` cannot parse a
   recipe with `on`: deploy the updated binary to all builders, controller, lander, and
-  reader hosts before activating an `on` recipe on the hub. If an older lander or
-  commit-scoped hook merges a PR introducing `on` before upgrade, `repo_config::activate`
-  (`gh land`) or `hgl-ai build recipe activate` rejects `unknown field 'on'` after the
-  merge, leaving the prior hub recipe active (`gh land` returns `PARTIAL`; `build recipe
-  check` reports drift). Do not retry the partial landing or re-run `activate` until the
-  new binary is deployed everywhere; once upgraded, retry `hgl-ai gh land` or run
-  `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>` and confirm with
-  `hgl-ai build recipe check`.
+  reader hosts before activating an `on` recipe on the hub. If the lander itself
+  cannot parse the file, `gh land` returns `PARTIAL`. Upgrade the lander and retry
+  the landing. If only the builders lack support, the landing defers activation
+  as described below.
 - A recipe may declare generated files and the step that checks them, next to the
   steps: `[[generated]]` with `step = "conformance-map"` and
   `paths = ["tests/conformance/rule-map.json"]` (exact repository-relative files, no
@@ -369,7 +365,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   allow activation.
   Retired, stale awake and power-expired records do not block; sleeping lanes within grace
   still count.
-  Every changed pending recipe is checked before the first write. The `--allow-missing`
+  Every changed pending recipe is checked before the first write. If a live builder
+  cannot read a field or reports a required tool missing, `gh land` leaves all
+  recipes at their previous revisions. The landing finishes and its `landed` notes
+  and comment name each deferred recipe and the reason. Upgrade the builders or
+  install the tools, run `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>`
+  and confirm with `hgl-ai build recipe check`. No landing retry is needed.
+  Forge read, parse and compare-and-set failures still leave the landing `PARTIAL`.
+  A refusal on retry also keeps the landing `PARTIAL` if recipe writes have
+  started or an older landing record cannot rule them out. Fix the builder
+  and retry the landing to finish the set.
+  Standalone activation and import still refuse incompatible recipes. The `--allow-missing`
   override accepts missing tools with a warning. Confirming identical active
   bytes does not re-gate a landing retry after either override. Review imports do not activate and
   need no override. `builder list` and `doctor`
