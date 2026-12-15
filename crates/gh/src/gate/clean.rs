@@ -1,5 +1,5 @@
-//! Independent review evidence at exact heads, before the remaining landing checks.
-use std::collections::{BTreeMap, BTreeSet};
+//! Required review evidence at exact heads, before the remaining landing checks.
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use hgl_ai_bus::Bus;
@@ -12,16 +12,18 @@ use crate::{GateRules, Result, Settings};
 /// Read the notes once for all candidate heads in the repository.
 pub(crate) struct Reviews<'a> {
     bus: &'a Bus,
+    settings: &'a Settings,
     repo: &'a str,
     rules: GateRules,
     evidence: BTreeMap<(String, u64), Evidence>,
 }
 
 impl<'a> Reviews<'a> {
-    pub(crate) async fn read(bus: &'a Bus, s: &Settings, repo: &'a str) -> Result<Self> {
+    pub(crate) async fn read(bus: &'a Bus, s: &'a Settings, repo: &'a str) -> Result<Self> {
         let seats = Seats::from_hosts(&bus.hosts().await?);
         Ok(Self {
             bus,
+            settings: s,
             repo,
             rules: s.gate_rules(repo),
             evidence: check::read_evidence(bus, s, &seats).await?,
@@ -37,20 +39,38 @@ impl<'a> Reviews<'a> {
             .is_some_and(|ev| ev.reviews.iter().any(|r| r.clean && r.head == head))
     }
 
-    pub(crate) async fn clean(&self, git: &Path, main: &str, pr: &Pr) -> Result<bool> {
+    pub(crate) async fn clean(
+        &self,
+        forge: &impl crate::forge::Forge,
+        git: &Path,
+        main: &str,
+        pr: &Pr,
+    ) -> Result<bool> {
         let Some(ev) = self.evidence(pr.number) else {
             return Ok(false);
         };
         let authors =
             crate::authors::authors_or_branch_tasks(self.bus, self.repo, pr.number, &pr.branch)
                 .await?;
-        if authors.is_empty() {
+        if authors.families.is_empty() {
             return Err(crate::invalid(format!(
                 "no author family recorded for #{}",
                 pr.number
             )));
         }
-        let mut excluded: BTreeSet<_> = authors.into_iter().collect();
+        let simple = super::policy::gpt(&authors.families)
+            && super::policy::simple(
+                forge,
+                self.settings,
+                self.repo,
+                pr.number,
+                &authors.tasks,
+                Some(main),
+                &pr.head,
+            )
+            .await?;
+        let rule = super::policy::Rule::for_authors(&authors.families, simple);
+        let mut excluded = super::policy::exclusions(&authors.families);
         if self.rules.owner_bar {
             let changes = signoff::changes_in(git, main, &pr.head).await?;
             if signoff::needed(true, &self.rules.signoff_paths, Ok(&changes)).required() {
@@ -76,6 +96,6 @@ impl<'a> Reviews<'a> {
             }
         }
         let bases = check::bases_on_main(git, main, ev).await;
-        Ok(check::clean_at(ev, &pr.head, &excluded, &bases).is_some())
+        Ok(check::clean_at(ev, &pr.head, &excluded, &bases, rule).is_some())
     }
 }

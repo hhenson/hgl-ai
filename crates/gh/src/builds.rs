@@ -956,7 +956,7 @@ pub async fn verdict_state(
 /// [`verdict_state`] for a gate that may act. With `trees`, a `pass` of the tree that would
 /// land counts before any build is asked (hgl-ai#600).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn verdict_state_with(
+pub(crate) fn verdict_state_with(
     bus: Option<&Bus>,
     requests: Requests<'_>,
     trees: Option<&LandingTrees>,
@@ -965,8 +965,8 @@ pub(crate) async fn verdict_state_with(
     name: &str,
     head: &str,
     main: &str,
-) -> Result<VerdictState> {
-    verdict_state_checked(bus, requests, trees, None, repo, pr, name, head, main).await
+) -> impl Future<Output = Result<VerdictState>> {
+    verdict_state_checked(bus, requests, trees, None, repo, pr, name, head, main)
 }
 
 #[allow(clippy::too_many_arguments)]

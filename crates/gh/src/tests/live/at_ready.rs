@@ -1699,12 +1699,12 @@ async fn delayed_retirement(other_landing: bool) {
 
 #[tokio::test]
 async fn ready_retries_a_failed_origin_read_and_replaces_a_superseded_run() {
-    retry_shared_ready(false, forgejo_bad_gateway()).await;
+    shared_ready_after_error(Recovery::Replace, forgejo_bad_gateway()).await;
 }
 
 #[tokio::test]
 async fn ready_retries_a_failed_origin_read_and_joins_the_restored_run() {
-    retry_shared_ready(true, forgejo_bad_gateway()).await;
+    shared_ready_after_error(Recovery::Reuse, forgejo_bad_gateway()).await;
 }
 
 fn forgejo_bad_gateway() -> Hook {
@@ -1713,32 +1713,42 @@ fn forgejo_bad_gateway() -> Hook {
 
 // Use the actual GitHub open-head error for the failing read. All other
 // reads follow the same script as the Forgejo recovery cases.
-async fn github_bad_gateway() -> Hook {
+async fn github_failure(stderr: &str, status: u16) -> Hook {
     use crate::builds::OpenHead;
 
-    let gh = entry_reads_gh(0, |gh| {
-        gh.push_fail_once("pulls/7", "gh: Bad Gateway (HTTP 502)")
-    });
+    let gh = entry_reads_gh(0, |gh| gh.push_fail_once("pulls/7", stderr));
     let s = settings();
     let forge = crate::forge::for_repo(&gh, &s, "demo").unwrap();
     let error = forge.open_head("demo", 7).await.unwrap_err();
-    assert!(
-        matches!(&error, Error::Command { msg, .. } if crate::exec::http_status(msg) == Some(502))
-    );
+    assert!(matches!(error, Error::Command { http_status: Some(code), .. } if code == status));
     Hook::After(Box::new(move |_| Err(error)))
 }
 
+const BAD_GATEWAY: &str = "gh: Gateway / upstream unavailable (HTTP 502)";
+
 #[tokio::test]
 async fn github_502_during_retirement_retries_and_replaces_a_superseded_run() {
-    retry_shared_ready(false, github_bad_gateway().await).await;
+    shared_ready_after_error(Recovery::Replace, github_failure(BAD_GATEWAY, 502).await).await;
 }
 
 #[tokio::test]
 async fn github_502_during_retirement_retries_and_joins_the_restored_run() {
-    retry_shared_ready(true, github_bad_gateway().await).await;
+    shared_ready_after_error(Recovery::Reuse, github_failure(BAD_GATEWAY, 502).await).await;
 }
 
-async fn retry_shared_ready(restored: bool, failure: Hook) {
+#[tokio::test]
+async fn github_404_quoting_a_502_releases_the_claim_without_a_retry() {
+    let failure = github_failure("gh: upstream (HTTP 502) / not found (HTTP 404)", 404).await;
+    shared_ready_after_error(Recovery::Release, failure).await;
+}
+
+enum Recovery {
+    Reuse,
+    Replace,
+    Release,
+}
+
+async fn shared_ready_after_error(recovery: Recovery, failure: Hook) {
     use crate::forge::http::Method;
     use hgl_ai_build::store;
 
@@ -1762,7 +1772,7 @@ async fn retry_shared_ready(restored: bool, failure: Hook) {
     // Only the originating PR lookup in PR 8's ask fails. The sweep
     // then sees either the restored head or the confirmed replacement.
     fx.api.on(Method::Get, "pulls/7", 1, failure);
-    if restored {
+    if matches!(recovery, Recovery::Reuse) {
         let head = t.r.head.clone();
         fx.api.change_on_read("pulls/7", 2, move |r| {
             r.pull(7, &head);
@@ -1771,24 +1781,36 @@ async fn retry_shared_ready(restored: bool, failure: Hook) {
     t.look(&fx).await;
     let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
     assert!(ledger["cursor"].as_u64().unwrap() > seq);
-    assert_eq!(ledger["prs"]["demo#8"]["asked"], false, "{ledger}");
+    if matches!(recovery, Recovery::Release) {
+        assert!(ledger["prs"].get("demo#8").is_none(), "{ledger}");
+    } else {
+        assert_eq!(ledger["prs"]["demo#8"]["asked"], false, "{ledger}");
+    }
     assert_eq!(t.jobs().await.len(), 1);
 
-    // No new Ready. Resume the durable claim, then check idempotence.
+    // No new Ready. Only a durable claim resumes. Check idempotence too.
     t.clock.advance(TimeDelta::seconds(61));
     t.look(&fx).await;
     t.look(&fx).await;
     let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
-    assert_eq!(ledger["prs"]["demo#8"]["asked"], true, "{ledger}");
     let jobs = t.jobs().await;
-    if restored {
-        assert_eq!(jobs.len(), 1);
-        assert_eq!(jobs[0].1.as_ref(), Some(&run));
-    } else {
-        assert_eq!(jobs.len(), 2);
-        assert!(store::cancelling(jobs[0].1.as_ref().unwrap()));
-        assert_eq!(jobs[1].0.issue, 8);
-        assert!(jobs[1].0.at_ready && queued(&jobs[1].1));
+    match recovery {
+        Recovery::Release => {
+            assert!(ledger["prs"].get("demo#8").is_none(), "{ledger}");
+            assert_eq!(jobs.len(), 1);
+        }
+        Recovery::Reuse => {
+            assert_eq!(ledger["prs"]["demo#8"]["asked"], true, "{ledger}");
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].1.as_ref(), Some(&run));
+        }
+        Recovery::Replace => {
+            assert_eq!(ledger["prs"]["demo#8"]["asked"], true, "{ledger}");
+            assert_eq!(jobs.len(), 2);
+            assert!(store::cancelling(jobs[0].1.as_ref().unwrap()));
+            assert_eq!(jobs[1].0.issue, 8);
+            assert!(jobs[1].0.at_ready && queued(&jobs[1].1));
+        }
     }
     t.r.stop().await;
 }

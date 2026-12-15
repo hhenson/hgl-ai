@@ -810,26 +810,21 @@ impl GhCli {
         if stdin.is_some() {
             cmd.stdin(Stdio::piped());
         }
-        let mut child = cmd.spawn().map_err(|e| Error::Command {
+        let command_error = |msg| Error::Command {
             args: shown.clone(),
-            msg: e.to_string(),
-        })?;
+            msg,
+            http_status: None,
+        };
+        let mut child = cmd.spawn().map_err(|e| command_error(e.to_string()))?;
         if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            pipe.write_all(&input).await.map_err(|e| Error::Command {
-                args: shown.clone(),
-                msg: e.to_string(),
-            })?;
+            pipe.write_all(&input)
+                .await
+                .map_err(|e| command_error(e.to_string()))?;
         }
         let out = tokio::time::timeout(self.timeout, child.wait_with_output())
             .await
-            .map_err(|_| Error::Command {
-                args: shown.clone(),
-                msg: format!("no answer in {:?}", self.timeout),
-            })?
-            .map_err(|e| Error::Command {
-                args: shown.clone(),
-                msg: e.to_string(),
-            })?;
+            .map_err(|_| command_error(format!("no answer in {:?}", self.timeout)))?
+            .map_err(|e| command_error(e.to_string()))?;
         Ok(Output {
             ok: out.status.success(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1499,9 +1494,10 @@ pub fn http_status(stderr: &str) -> Option<u16> {
 
 /// The error for a failed run: a rate limit, refused credentials, or the command's message.
 pub(crate) fn failure(shown: String, out: &Output) -> Error {
+    let status = http_status(&out.stderr);
     let msg = first_lines(&format!("{}\n{}", out.stderr, out.stdout));
     // HTTP 429 is a rate limit whatever its message says (r5 on #241, round 2, finding 9).
-    if is_rate_limit_text(&msg) || http_status(&out.stderr) == Some(429) {
+    if is_rate_limit_text(&msg) || status == Some(429) {
         return Error::RateLimited(msg);
     }
     if is_auth_text(&msg) {
@@ -1509,7 +1505,11 @@ pub(crate) fn failure(shown: String, out: &Output) -> Error {
             "`gh {shown}`: {msg}; run `gh auth login` or set GH_TOKEN"
         ));
     }
-    Error::Command { args: shown, msg }
+    Error::Command {
+        args: shown,
+        msg,
+        http_status: status,
+    }
 }
 
 /// Parse a sequence of JSON values, as `gh api --paginate` prints them (`[..][..]`).
@@ -2321,6 +2321,45 @@ mod tests {
     }
 
     #[test]
+    fn command_status_comes_from_stderr_before_combining_the_message_and_body() {
+        let failed = |stderr: &str, stdout: &str| {
+            failure(
+                "api pulls/7".into(),
+                &Output {
+                    ok: false,
+                    stderr: stderr.into(),
+                    stdout: stdout.into(),
+                },
+            )
+        };
+        for (stderr, body, expected) in [
+            ("gh: Bad Gateway (HTTP 502)", "", Some(502)),
+            ("", "upstream (HTTP 502)", None),
+            ("gh: Not Found (HTTP 404)", "upstream (HTTP 502)", Some(404)),
+            (
+                "gh: upstream (HTTP 502) / not found (HTTP 404)",
+                "",
+                Some(404),
+            ),
+            (
+                "gh: Gateway / upstream unavailable (HTTP 502)",
+                "HTTP 404",
+                Some(502),
+            ),
+        ] {
+            let error = failed(stderr, body);
+            let Error::Command { http_status, .. } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(http_status, expected, "{error}");
+        }
+        assert!(matches!(
+            failed("gh: Too Many Requests (HTTP 429)", ""),
+            Error::RateLimited(_)
+        ));
+    }
+
+    #[test]
     fn pages_and_rate_limits() {
         let v = parse_stream("x", "[1,2][3]\n").unwrap();
         assert_eq!(
@@ -2349,6 +2388,7 @@ mod tests {
         let cmd = |m: &str| Error::Command {
             args: "api x".into(),
             msg: m.into(),
+            http_status: http_status(m),
         };
         assert!(is_not_found(&cmd("gh: Not Found (HTTP 404)")));
         assert!(!is_not_found(&cmd("gh: Server Error (HTTP 502)")));

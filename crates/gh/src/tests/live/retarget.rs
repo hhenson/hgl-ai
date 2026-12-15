@@ -68,7 +68,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             branch: Some("codex/q980-fix".into()),
             created_at: utc_now_stamp(),
             size_bytes: 0,
-            families: vec![Family::Gpt],
+            families: vec![Family::Kimi],
             class: None,
             class_seq: None,
             seq: Some(1),

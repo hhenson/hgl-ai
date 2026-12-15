@@ -4914,10 +4914,10 @@ async fn non_front_docs_merge_carries_before_car_ahead_lands() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     register_pr_author(&b, "hgl-ai").await;
-    crate::authors::record(&b, "hgl-ai", 980, [980], [Family::Gpt])
+    crate::authors::record(&b, "hgl-ai", 980, [980], [Family::Kimi])
         .await
         .unwrap();
-    crate::authors::record(&b, "hgl-ai", 7, [980], [Family::Gpt])
+    crate::authors::record(&b, "hgl-ai", 7, [980], [Family::Kimi])
         .await
         .unwrap();
     let source = tempfile::tempdir().unwrap();
@@ -6270,6 +6270,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         base: "main".into(),
         note: Some(NoteState::Ready),
         ready_families: Vec::new(),
+        ready_signers: Vec::new(),
         ready_at: None,
         ready_cleared: None,
         carried_ready_at: None,
@@ -6647,7 +6648,7 @@ async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
     bus.tree_put(&parent_tree).await.unwrap();
     // The coordinator binds each Ready PR to its author's task before admission.
     for (pr, task) in [(7, 980), (8, 8)] {
-        crate::authors::record(&bus, repo, pr, [task], [hgl_ai_proto::Family::Gpt])
+        crate::authors::record(&bus, repo, pr, [task], [hgl_ai_proto::Family::Kimi])
             .await
             .unwrap();
     }
@@ -7497,7 +7498,7 @@ async fn stacked_car_failing_reset_records_classified_error_alerts_and_recovers_
         branch: Some("codex/q2-car2".into()),
         created_at: "20261202T180000Z".into(),
         size_bytes: 0,
-        families: vec![hgl_ai_proto::Family::Gpt],
+        families: vec![hgl_ai_proto::Family::Kimi],
         class: None,
         class_seq: None,
         seq: Some(1),
@@ -7910,10 +7911,10 @@ async fn failed_author_merged_car_requests_merge_only_review_before_leaving() {
         let Some(h) = hub() else { return };
         let b = bus(&h).await;
         register_pr_author(&b, "alpha").await;
-        crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+        crate::authors::record(&b, "alpha", 980, [980], [Family::Kimi])
             .await
             .unwrap();
-        crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+        crate::authors::record(&b, "alpha", 7, [980], [Family::Kimi])
             .await
             .unwrap();
 
@@ -8152,7 +8153,7 @@ async fn failed_author_merged_car_across_compatible_advance_requests_review_befo
         s.review_pools.clear();
         s.gates.entry("alpha".into()).or_default().train = true;
         register_pr_author(&b, "alpha").await;
-        crate::authors::record(&b, "alpha", 7, [1], [Family::Gpt])
+        crate::authors::record(&b, "alpha", 7, [1], [Family::Kimi])
             .await
             .unwrap();
         let reviewer = Seat::new("r1").unwrap();
@@ -8377,7 +8378,7 @@ async fn offline_reviewer_author_merged_car_across_compatible_advance_hands_off_
         s.review_pools.clear();
         s.gates.entry("alpha".into()).or_default().train = true;
         register_pr_author(&b, "alpha").await;
-        crate::authors::record(&b, "alpha", 7, [1], [hgl_ai_proto::Family::Gpt])
+        crate::authors::record(&b, "alpha", 7, [1], [hgl_ai_proto::Family::Kimi])
             .await
             .unwrap();
         // Original reviewer has a valid independent clean receipt at `own`, then goes offline
@@ -8602,4 +8603,47 @@ async fn offline_reviewer_author_merged_car_across_compatible_advance_hands_off_
         );
         lock.release().await;
     }
+}
+
+#[tokio::test]
+async fn moved_gpt_car_requests_full_sol_even_with_a_legacy_clean() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let fx = crate::testutil::forgejo::Fixture::new(&["alpha"]);
+    let head = "b".repeat(40);
+    fx.api.set(|r| {
+        r.pull(7, &head);
+    });
+    reviewed(&b, true, hgl_ai_proto::Family::Gpt).await;
+    let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&b, "alpha").await.unwrap();
+    let mut car = test_car(7, &head);
+    car.own = HEAD.to_string();
+    car.merge = Some(train::MergeKind::Author);
+    snapshot.train.cars.push(car);
+    fx.run(train::request_review(
+        &fx.gh,
+        &fx.s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snapshot,
+        0,
+    ))
+    .await
+    .unwrap();
+    let notes = b
+        .read_page(std::slice::from_ref(&fx.s.controller), 1, 100)
+        .await
+        .unwrap()
+        .0;
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.note.head.as_deref() == Some(&head)
+                && n.note.body.contains("Full Sol review"))
+    );
+    lock.release().await;
 }

@@ -99,11 +99,18 @@ fn pass(case: &Case) -> VerdictState {
 
 fn facts(r: &Recorded, case: &Case) -> Facts {
     let controller = Seat::new(&r.controller).unwrap();
+    let mut live = seats(case);
+    for n in &case.notes {
+        // The historical fixture predates model advertisements.
+        if let Some(r) = crate::state::parse_receipt(&n.note.body) {
+            live.models.insert(n.note.sender.to_string(), vec![r.model]);
+        }
+    }
     let notes = case
         .notes
         .iter()
         .map(|n| StreamNote::new(n.seq, n.note.clone()));
-    let evidence = evidence(notes, &r.owner, &controller, &seats(case))
+    let evidence = evidence(notes, &r.owner, &controller, &live)
         .remove(&(repo_key(&case.repo), case.pr))
         .unwrap_or_default();
     Facts {
@@ -134,6 +141,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
             })
             .collect()),
         merges: Ok(Merge::Clean),
+        simple: false,
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
@@ -256,7 +264,11 @@ fn a_gpt_waiver_is_reported_only_when_item_two_is_missing_and_never_counts() {
     f.evidence.reviews[0].head.clone_from(&c.head);
     assert_eq!(line(&alone(&f), 2), line(&baseline, 2));
     f.evidence.reviews[0].clean = false;
-    assert_eq!(line(&alone(&f), 2), line(&baseline, 2));
+    // A later Sol finding also invalidates the Sol stage.
+    assert_eq!(
+        line(&alone(&f), 2).record,
+        "need a clean Sol review at this head"
+    );
 }
 
 #[test]
@@ -325,7 +337,8 @@ fn each_removed_prerequisite_is_named() {
 
         // A receipt from the author's family: every reviewer family is an author's.
         let mut f = base.clone();
-        let reviewers: Vec<Family> = f.evidence.reviews.iter().map(|r| r.family).collect();
+        let mut reviewers: Vec<Family> = f.evidence.reviews.iter().map(|r| r.family).collect();
+        reviewers.push(Family::Claude);
         f.authors = Ok(reviewers);
         let report = refused(&f, 2, Status::Missing, &format!("{at} author's family"));
         assert!(line(&report, 2).record.contains("excluded families"));
@@ -344,6 +357,7 @@ fn each_removed_prerequisite_is_named() {
             family: Family::Gpt,
             head,
             clean: false,
+            model: String::new(),
             waiver_reason: None,
             review_base: None,
         });
@@ -602,6 +616,7 @@ fn two_ready_in_one_repository() {
         family: Family::Gpt,
         head,
         clean: false,
+        model: String::new(),
         waiver_reason: None,
         review_base: None,
     });
@@ -843,6 +858,7 @@ fn findings_are_judged_by_their_order() {
         family: Family::Gpt,
         head: head.clone(),
         clean: false,
+        model: String::new(),
         waiver_reason: None,
         review_base: None,
     });
@@ -1344,6 +1360,7 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
         family: Family::Gpt,
         head: f.head().unwrap().into(),
         clean: false,
+        model: String::new(),
         waiver_reason: None,
         review_base: None,
     });
@@ -1406,6 +1423,7 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
             family: parent_review.family,
             head: OTHER.into(),
             clean: true,
+            model: String::new(),
             waiver_reason: None,
             review_base: Some(c.head.clone()),
         });
@@ -1424,6 +1442,7 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
             family: *f.authors.as_ref().unwrap().first().unwrap(),
             head: OTHER.into(),
             clean: true,
+            model: String::new(),
             waiver_reason: None,
             review_base: None,
         });
@@ -1458,6 +1477,7 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
             family: parent_review.family,
             head: OTHER.into(),
             clean: true,
+            model: String::new(),
             waiver_reason: None,
             review_base: None,
         });
@@ -1931,5 +1951,117 @@ fn gate_and_land_agree_on_the_same_evidence() {
             holds,
             "{scenario}: {step:?}"
         );
+    }
+}
+
+#[test]
+fn gpt_land_check_needs_sol_then_astra_unless_simple() {
+    let r = recorded();
+    let mut f = facts(&r, case(&r, "hgl-compiler", 1560));
+    f.authors = Ok(vec![Family::Gpt]);
+    let reviews = f.evidence.reviews.clone();
+    assert_eq!(alone(&f).outcome, Outcome::Ready);
+    f.evidence.reviews.retain(|r| !r.model.ends_with("-astra"));
+    let report = refused(&f, 2, Status::Missing, "Sol alone");
+    assert!(line(&report, 2).record.contains("Astra final"));
+    f.simple = true;
+    let report = alone(&f);
+    assert_eq!(report.outcome, Outcome::Ready);
+    assert_eq!(report.sol.unwrap().head, f.head().unwrap());
+    for r in &mut f.evidence.reviews {
+        r.review_base = Some(OTHER.into());
+    }
+    assert!(
+        alone(&f).sol.is_none(),
+        "off-main deltas do not enter a wide review"
+    );
+    f.evidence.reviews = reviews;
+    assert!(alone(&f).sol.is_none(), "Astra already reviewed this head");
+    f.evidence.reviews.retain(|r| !r.model.ends_with("-sol"));
+    refused(&f, 2, Status::Missing, "no Sol");
+    f.simple = false;
+    refused(&f, 2, Status::Missing, "no pre-review");
+}
+
+#[test]
+fn an_absent_reviewer_needs_a_matching_send_time_identity() {
+    let mut note = Note::new(
+        Seat::new("r5").unwrap(),
+        Seat::new("controller").unwrap(),
+        hgl_ai_proto::Kind::Receipt,
+        "",
+    );
+    let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+    r.reviewer = note.sender.clone();
+    r.family = Family::Gpt;
+    r.model = "gpt-6.3-astra".into();
+    let seats = Seats::default();
+    assert!(!seats.review_identity(&note, &r, true));
+    note.receipt_identity = Some((Role::Implementor, "gpt".into(), r.model.clone()));
+    assert!(!seats.review_identity(&note, &r, true));
+    note.receipt_identity = Some((Role::Reviewer, "gpt".into(), r.model.clone()));
+    assert!(!seats.accepts_review(&StreamNote::new(1, note.clone()), &r));
+    assert!(seats.review_identity(&note, &r, true));
+    r.model = "gpt-6.2-sol".into();
+    assert!(!seats.review_identity(&note, &r, true));
+}
+
+#[test]
+fn stamped_findings_survive_reassignment_and_reset_the_sending_stage() {
+    let mut seats = Seats::default();
+    seats.insert("r1", Role::Implementor, Family::Claude);
+    seats.insert("r2", Role::Reviewer, Family::Kimi);
+    for (sender, model) in [("r2", "gpt-6.3-astra"), ("r1", "gpt-6.2-sol")] {
+        let mut rounds = policy::Reviews::new(policy::Rule::Final);
+        rounds.record(
+            OTHER,
+            1,
+            0,
+            Verdict::Clean,
+            true,
+            (Some(policy::Model::Sol), "r1"),
+        );
+        rounds.record(
+            OTHER,
+            2,
+            1,
+            Verdict::Clean,
+            true,
+            (Some(policy::Model::Astra), "r2"),
+        );
+        let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        r.verdict = Verdict::Findings;
+        r.family = Family::Gpt;
+        r.model = model.into();
+        r.reviewer = Seat::new(sender).unwrap();
+        let mut note = Note::new(
+            r.reviewer.clone(),
+            Seat::new("controller").unwrap(),
+            hgl_ai_proto::Kind::Receipt,
+            "",
+        );
+        note.receipt_identity = Some((Role::Reviewer, "gpt".into(), model.into()));
+        let ordinary = StreamNote::new(3, note.clone());
+        assert!(seats.accepts_review(&ordinary, &r));
+        let mut legacy = note.clone();
+        legacy.receipt_identity = None;
+        assert!(seats.review_identity(&legacy, &r, false));
+        assert!(seats.review_identity(&note, &r, true));
+        rounds.record(
+            OTHER,
+            3,
+            2,
+            r.verdict,
+            true,
+            (policy::Model::parse(r.family, &r.model), sender),
+        );
+        assert_eq!(rounds.at(OTHER).verdict(), Some(Verdict::Findings));
+        assert_eq!(rounds.follows_sol(OTHER, 4, "r3"), sender == "r2");
+        r.verdict = Verdict::Clean;
+        assert!(!seats.accepts_review(&ordinary, &r));
+        assert!(!seats.review_identity(&legacy, &r, false));
+        r.verdict = Verdict::Findings;
+        r.model = "wrong".into();
+        assert!(!seats.review_identity(&note, &r, true));
     }
 }

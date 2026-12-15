@@ -167,9 +167,23 @@ impl Intake {
         headers: Option<&HeaderMap>,
         published: i64,
     ) -> std::result::Result<Note, String> {
+        self.parse_with_provenance(allow_unknown, subject, payload, headers, published)
+            .map(|(note, _)| note)
+    }
+
+    /// The second result requires a verified sender signature or a verified
+    /// coordinator attestation for that sender. It never comes from the wire.
+    pub(super) fn parse_with_provenance(
+        &self,
+        allow_unknown: bool,
+        subject: &str,
+        payload: &[u8],
+        headers: Option<&HeaderMap>,
+        published: i64,
+    ) -> std::result::Result<(Note, bool), String> {
         let parsed = super::parse_delivery_note(subject, payload, allow_unknown, &self.coord);
         let Some(restricted) = &self.restricted else {
-            return parsed;
+            return parsed.map(|note| (note, false));
         };
         let refused = "note refused by single-user intake";
         let note = parsed.map_err(|_| refused)?;
@@ -219,7 +233,7 @@ impl Intake {
                 verified(key, headers, payload, published, None).ok_or(refused)?;
             }
         }
-        Ok(note)
+        Ok((note, !acl_authenticated))
     }
 }
 
@@ -228,6 +242,54 @@ mod tests {
     use super::*;
     use hgl_ai_config::SingleUser;
     use hgl_ai_proto::Kind;
+
+    #[test]
+    fn reviewer_provenance_requires_a_configured_signer_even_on_forwarding() {
+        let mut cfg = Config::new("test");
+        let reviewer = Seat::new("r1").unwrap();
+        let coord = Seat::new(&cfg.github.coord_seat).unwrap();
+        let key = KeyPair::new_user();
+        let router = KeyPair::new_user();
+        cfg.single_user = Some(SingleUser {
+            seat_keys: [
+                (reviewer.clone(), key.public_key()),
+                (coord.clone(), router.public_key()),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let intake = Intake::new(&cfg).unwrap();
+        let mut note = Note::new(reviewer, cfg.controller().unwrap(), Kind::Receipt, "review");
+        note.head = Some("a".repeat(40));
+        note.receipt_identity = Some((
+            hgl_ai_proto::Role::Reviewer,
+            "gpt".into(),
+            "gpt-6.2-sol".into(),
+        ));
+        let payload = serde_json::to_vec(&note).unwrap();
+        let id = note.msg_id();
+        let mut headers = HeaderMap::new();
+        let at = 120_000;
+        headers.insert(async_nats::header::NATS_MESSAGE_ID, id.as_str());
+        headers.insert(SIGNATURE, sign(&key, &id, at, &payload, None).unwrap());
+        let parse = |i: &Intake, h: &HeaderMap| {
+            i.parse_with_provenance(false, &note.subject(), &payload, Some(h), at)
+                .map(|(_, verified)| verified)
+        };
+        assert_eq!(parse(&Intake::default(), &headers), Ok(false));
+        assert_eq!(parse(&intake, &headers), Ok(true));
+        headers.insert(SIGNATURE, sign(&router, &id, at, &payload, None).unwrap());
+        assert!(parse(&intake, &headers).is_err());
+        let public = key.public_key();
+        headers.insert(ORIGINAL_KEY, public.as_str());
+        headers.insert(
+            SIGNATURE,
+            sign(&router, &id, at, &payload, Some((&coord, &public))).unwrap(),
+        );
+        assert_eq!(parse(&intake, &headers), Ok(true));
+        headers.insert(ORIGINAL_KEY, "unverified");
+        assert!(parse(&intake, &headers).is_err());
+    }
 
     #[test]
     fn single_user_rejects_unsigned_changed_and_misattributed_payloads() {

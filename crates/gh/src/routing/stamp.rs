@@ -290,10 +290,8 @@ mod tests {
 
         fn deliver(&mut self, note: Note, id: Option<&str>) -> u64 {
             self.seq += 1;
-            let item = StreamNote {
-                msg_id: id.map(str::to_string),
-                ..StreamNote::new(self.seq, note)
-            };
+            let mut item = StreamNote::new(self.seq, note);
+            item.msg_id = id.map(str::to_string);
             self.history.record(&item, id, &self.settings, &self.hosts);
             self.seq
         }
