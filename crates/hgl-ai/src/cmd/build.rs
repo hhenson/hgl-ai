@@ -1535,6 +1535,21 @@ fn pushed_task_head(a: &RunArgs) -> Option<String> {
     (!refs.is_empty()).then_some(head)
 }
 
+// Apply before explicit selection and the SDK fallback too. Older builders
+// terminate an unknown envelope without recording a run or sending a receipt.
+fn require_measurement_support(
+    builders: &mut Vec<hgl_ai_proto::build::BuilderRecord>,
+) -> anyhow::Result<()> {
+    builders.retain(|b| b.measurement_jobs);
+    if builders.is_empty() {
+        return Err(NotReady(
+            "no matching builder advertises support for --measurement (job version 6)".into(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let platform = match a.platform.expect("checked") {
         Target::Platform(p) => Some(p),
@@ -1579,6 +1594,9 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     builders.retain(|b| {
         platform.is_none_or(|p| p == b.platform) && a.builder.as_ref().is_none_or(|l| l == &b.label)
     });
+    if a.measurement {
+        require_measurement_support(&mut builders)?;
+    }
     if a.builder.is_none() {
         builders = request::committed(&bus, builders).await?;
     }
@@ -1703,8 +1721,10 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         let next = if retried || a.builder.is_some() {
             None
         } else {
+            let mut candidates = bus.builders().await?;
+            candidates.retain(|b| !job.measurement || b.measurement_jobs);
             hgl_ai_build::request::reroute(
-                &bus.builders().await?,
+                &candidates,
                 &stored.recipe,
                 &s,
                 platform,
@@ -3595,6 +3615,7 @@ mod tests {
             started_at: String::new(),
             pid: None,
             projected_bases: true,
+            measurement_jobs: true,
             recipe_schema: None,
             power: Default::default(),
             label: label.into(),
@@ -3625,6 +3646,19 @@ mod tests {
             remote_boot: None,
             restart_window: None,
         }
+    }
+
+    #[test]
+    fn explicit_measurement_rejects_a_legacy_builder_before_publish() {
+        let mut old = rec("old", Platform::Macos, true, 0);
+        old.measurement_jobs = false;
+        let mut pinned = vec![old.clone()];
+        let error = require_measurement_support(&mut pinned).unwrap_err();
+        assert!(error.to_string().contains("--measurement"));
+        let mut mixed = vec![old, rec("new", Platform::Macos, true, 1)];
+        require_measurement_support(&mut mixed).unwrap();
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].label, "new");
     }
 
     #[test]

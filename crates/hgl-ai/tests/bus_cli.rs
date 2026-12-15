@@ -937,6 +937,7 @@ async fn hub_startup_provisioning_restores_bridge_and_builder_registration() {
             started_at: String::new(),
             pid: None,
             projected_bases: false,
+            measurement_jobs: false,
             recipe_schema: None,
             power: Default::default(),
             label: "lab1".into(),

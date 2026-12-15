@@ -408,6 +408,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         started_at: String::new(),
         pid: None,
         projected_bases: true,
+        measurement_jobs: true,
         recipe_schema: None,
         power: Default::default(),
         label: "parked".into(),

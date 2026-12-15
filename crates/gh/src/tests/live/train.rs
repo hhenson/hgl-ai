@@ -384,6 +384,7 @@ pub(super) async fn parked_builder(r: &GateRig) -> BuilderRecord {
         started_at: String::new(),
         pid: None,
         projected_bases: true,
+        measurement_jobs: true,
         recipe_schema: None,
         power: Default::default(),
         label: "parked".into(),

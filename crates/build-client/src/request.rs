@@ -275,7 +275,7 @@ fn sdk_refusal(
 /// matched path, but not steps excluded by the trigger.
 fn runnable(recipe: &Recipe, job: &BuildJob, b: &BuilderRecord) -> bool {
     use hgl_ai_proto::build::StepSelection;
-    if !job.train_base.is_empty() && !b.projected_bases {
+    if job.measurement && !b.measurement_jobs || !job.train_base.is_empty() && !b.projected_bases {
         return false;
     }
     let Ok(steps) = recipe.plan(b.platform, job.steps.as_deref()) else {
@@ -614,6 +614,27 @@ needs = ["sdk:linux-sdk"]
             notify: None,
             requester: "w48".into(),
         }
+    }
+
+    #[test]
+    fn a_measurement_needs_an_explicit_capability_for_placement_and_reoffer() {
+        let recipe =
+            Recipe::parse("repo = 'hgl_core'\n[[step]]\nname = 'unit'\nrun = 'true'").unwrap();
+        let legacy = builder("legacy", 0, None);
+        let mut current = builder("current", 1, None);
+        current.measurement_jobs = true;
+        let mut j = job();
+        assert!(eligible(&recipe, &j, &legacy));
+        j.measurement = true;
+        j.v = hgl_ai_proto::build::MEASUREMENT_BUILD_VERSION;
+        assert!(!eligible(&recipe, &j, &legacy));
+        assert!(eligible(&recipe, &j, &current));
+        assert!(least_loaded(std::slice::from_ref(&legacy), &recipe, &j, None).is_none());
+        let lanes = [legacy, current];
+        assert_eq!(
+            least_loaded(&lanes, &recipe, &j, None).unwrap().label,
+            "current"
+        );
     }
 
     #[test]

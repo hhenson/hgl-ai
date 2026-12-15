@@ -768,6 +768,9 @@ pub struct BuilderRecord {
     /// The builder can reconstruct and verify the ordered train_base of a job.
     #[serde(default)]
     pub projected_bases: bool,
+    /// Accepts version 6 measurement envelopes and isolates their execution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub measurement_jobs: bool,
     /// Recipe reader revision, independent of the package version on development builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe_schema: Option<u32>,
