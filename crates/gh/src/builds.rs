@@ -1750,6 +1750,9 @@ pub async fn gate<G: crate::exec::Gh>(
         if let Some(lock) = &lock {
             let forge = crate::forge::for_repo(gh, s, repo)?;
             let request = ahead::Replacement::new(bus, repo, builds, lock, rules.verdicts).await?;
+            if ahead::defer_ready(bus, repo, pr, &p.head, s.train_allowed(repo)).await? {
+                return Ok((p.head, main, out));
+            }
             let states = Box::pin(request.ready(&forge, &trees, pr, &p.head, &main)).await?;
             return Ok((p.head, main, states));
         }

@@ -991,7 +991,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list
     asks for nothing. Each PR outside the queue gets a reason and an independent
-    check on current `main`. A single open draft also checks on `main`.
+    check on current `main`, except for a head explicitly dropped from the train.
+    A single open draft also checks on `main`.
     Pin a PR as `PR@HEAD` with `--ahead`. `--wait` includes queue refreshes and
     time waiting for an eligible builder slot. It checks every 30 s up
     to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
@@ -1005,15 +1006,20 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Unlisted PRs keep their recorded places. A changed head keeps an unlisted
     place only for the same projected tree. New and returning unlisted PRs join
     at the back, breaking simultaneous ties by PR number.
-    A PR waits for its open predecessors. For shared unlanded history, projection
-    and landing break cycles by fewest open tips contained, then train order,
-    then lowest PR number. An edit cannot put a child before its ancestor.
+    A PR waits for its open ancestors. For shared unlanded history, projection
+    and landing choose among tips whose ancestors have been placed, using
+    train order then lowest PR number. Land retries once if the order changes
+    during the target and peer scan. With both modes enabled, admitted train
+    heads keep the order established by the train, including its fixed front.
+    An explicit drop excludes that head until readmission or a head change.
     Edits share the gate queue lease. Manual gates wait for the coordinator to
     refresh a projection made before an edit. On each Ready watcher pass the coordinator fills
     free builder slots in that order, even for one clean PR or an unchanged
     queue (hgl-ai#2111). Queued deliveries count against capacity before the
     next heartbeat. Trains and clean queues share a lease per platform.
-    Ready and manual requests share the queue lease. Each closes prior
+    Ready defers to the coordinator for projected heads and can still request
+    standalone builds for outsiders. Ready and manual requests share the queue
+    lease. Each closes prior
     JetStream publish positions before scanning jobs and reserves a position
     before its final lease check. A delayed send cannot cross the next scan.
     When the PR head or main moves without changing the landing tree, Ready

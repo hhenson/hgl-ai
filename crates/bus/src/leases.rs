@@ -142,7 +142,46 @@ impl Bus {
             lease.release().await?;
             return Err(e);
         }
+        if let Some(repo) = lease
+            .name()
+            .strip_prefix("lock.gate.ahead.")
+            .or_else(|| lease.name().strip_prefix("lock.land."))
+            && let Err(e) = self.fence_order_edit(repo).await
+        {
+            lease.release().await?;
+            return Err(e);
+        }
         Ok(lease)
+    }
+
+    /// Register the exact CAS before confirming both leases. A successor
+    /// acquiring either lease must settle this revision before reading the
+    /// order. A late registration is harmless as confirmation then fails.
+    pub async fn begin_order_edit(&self, repo: &str, revision: u64) -> Result<u64> {
+        self.state_create(&format!("order.cas.{repo}"), &revision.to_string())
+            .await
+    }
+
+    pub async fn finish_order_edit(&self, repo: &str, marker: u64) -> Result<()> {
+        self.state_update(&format!("order.cas.{repo}"), "", marker)
+            .await?;
+        Ok(())
+    }
+
+    /// If the old order CAS hasn't landed, advance its revision with the
+    /// same contents. Only one CAS can win, including on a deleted key.
+    /// Never clear the marker after an ambiguous write or a lost race.
+    async fn fence_order_edit(&self, repo: &str) -> Result<()> {
+        let Some(marker) = self.state_get(&format!("order.cas.{repo}")).await? else {
+            return Ok(());
+        };
+        let key = format!("train.order.{repo}");
+        let (entry, revision) = self.state_last(&key).await?;
+        if marker.value == revision.to_string() {
+            let value = entry.as_ref().map_or(" ", |e| e.value.as_str());
+            self.state_replace(&key, value, revision).await?;
+        }
+        self.finish_order_edit(repo, marker.revision).await
     }
 
     /// The identity of `HGL_LOCKS` now: the creation time of its stream (nanoseconds),

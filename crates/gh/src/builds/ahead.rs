@@ -589,7 +589,7 @@ impl<'a> Replacement<'a> {
 mod active;
 mod coordinator;
 pub use coordinator::Coordinator;
-pub(super) use coordinator::managed;
+pub(super) use coordinator::{defer_ready, managed};
 
 /// Only a queued job owned by this repository's --ahead request may be
 /// cancelled. If the builder wins the start CAS, report its ID instead.

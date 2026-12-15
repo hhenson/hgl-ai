@@ -3,6 +3,9 @@ use crate::builds::ahead::Coordinator;
 use hgl_ai_proto::{Family, Verdict};
 use serde_json::{Value, json};
 
+#[path = "order.rs"]
+mod order;
+
 impl Rig {
     fn queue_forge(&self, landed: bool) -> Fixture {
         let fx = self.forge(&self.main);
@@ -1449,7 +1452,9 @@ async fn strict_ancestry_overrides_receipt_order_and_divergence_breaks_the_cycle
                     head,
                     &t.main,
                     None,
-                    Some(&t.r.b)
+                    &crate::gate::order::Preference::read(&t.r.b, "demo")
+                        .await
+                        .unwrap()
                 )
                 .await
                 .unwrap(),

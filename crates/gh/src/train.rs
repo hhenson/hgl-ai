@@ -322,6 +322,9 @@ pub struct Left {
     /// Original head recorded by an earlier train; its new history must be checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_head: Option<String>,
+    /// Exact head withdrawn by an explicit drop, even for a pristine car.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_head: Option<String>,
     /// Head that contained train merges when this car departed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contaminated_head: Option<String>,
@@ -456,6 +459,7 @@ impl Left {
             infrastructure: None,
             at,
             restore_head: None,
+            dropped_head: (why == "dropped").then(|| car.head.clone()),
             contaminated_head: built.then(|| car.head.clone()),
             contaminated_ahead: if built { ahead } else { Vec::new() },
             yielded: None,
@@ -557,6 +561,7 @@ async fn write_preference(
     lock: &LandLock,
     value: &str,
     revision: u64,
+    changed: Option<&mut Snapshot>,
 ) -> Result<()> {
     let queue = LandLock::acquire_named(
         bus,
@@ -566,15 +571,20 @@ async fn write_preference(
     )
     .await?;
     let result = async {
+        let marker = bus.begin_order_edit(repo, revision).await?;
         lock.confirm("train order write").await?;
         queue.confirm("train order write").await?;
         // Whitespace represents an empty order without deleting the key.
-        bus.state_update(
+        bus.state_replace(
             &format!("train.order.{repo}"),
             if value.is_empty() { " " } else { value },
             revision,
         )
         .await?;
+        bus.finish_order_edit(repo, marker).await?;
+        if let Some(snapshot) = changed {
+            write(bus, repo, lock, snapshot).await?;
+        }
         Ok(())
     }
     .await;
@@ -594,7 +604,7 @@ pub async fn edit_order(
     let lock = LandLock::acquire(bus, repo, "train order", std::time::Duration::ZERO).await?;
     let result = async {
         let key = format!("train.order.{repo}");
-        let entry = bus.state_get(&key).await?;
+        let (entry, revision) = bus.state_last(&key).await?;
         let mut order = match &edit {
             OrderEdit::Set(_) => Vec::new(),
             _ => match &entry {
@@ -642,10 +652,15 @@ pub async fn edit_order(
             builds: None,
         };
         let changed = reorder_waiting(&gate, &mut snapshot.train, &order).await?;
-        write_preference(bus, repo, &lock, &value, entry.map_or(0, |e| e.revision)).await?;
-        if changed {
-            write(bus, repo, &lock, &mut snapshot).await?;
-        }
+        write_preference(
+            bus,
+            repo,
+            &lock,
+            &value,
+            revision,
+            changed.then_some(&mut snapshot),
+        )
+        .await?;
         Ok(order)
     }
     .await;
@@ -682,7 +697,7 @@ pub(crate) async fn prune_order<G: crate::exec::Gh>(
             .map(u64::to_string)
             .collect::<Vec<_>>()
             .join(" ");
-        write_preference(bus, repo, lock, &value, entry.revision).await?;
+        write_preference(bus, repo, lock, &value, entry.revision, None).await?;
     }
     Ok(open)
 }
@@ -6008,7 +6023,20 @@ pub async fn drop_car<G: crate::exec::Gh>(
                 "dropped",
                 hgl_ai_proto::utc_now_stamp(),
             ));
-            write(bus, repo, &lock, &mut snapshot).await?;
+            if settings.gate_ahead(repo) {
+                let queue = LandLock::acquire_named(
+                    bus,
+                    &format!("lock.gate.ahead.{repo}"),
+                    "train drop",
+                    std::time::Duration::ZERO,
+                )
+                .await?;
+                let result = write(bus, repo, &lock, &mut snapshot).await;
+                queue.release().await;
+                result?;
+            } else {
+                write(bus, repo, &lock, &mut snapshot).await?;
+            }
         }
         Ok(true)
     }
@@ -6680,6 +6708,7 @@ mod tests {
             infrastructure: None,
             at: "20261129T010000Z".into(),
             restore_head: None,
+            dropped_head: None,
             contaminated_head: None,
             contaminated_ahead: vec![],
             yielded: None,
@@ -6707,6 +6736,7 @@ mod tests {
             infrastructure: None,
             at: "20261129T020000Z".into(),
             restore_head: None,
+            dropped_head: None,
             contaminated_head: None,
             contaminated_ahead: vec![],
             yielded: Some(Yielded {
