@@ -1079,14 +1079,18 @@ pub(crate) mod ps {
             .filter(|p| *p != me && *p > 1)
             .collect();
         for &(pid, pgid, zombie) in table {
+            // lsof runs after this snapshot. A zombie's PID may have been
+            // reused by a new holder, so leave that holder pending.
+            if zombie {
+                continue;
+            }
             let holder = pending.remove(&pid);
-            if !zombie && pid != me && pid > 1 && (holder || t.pgid == Some(pgid)) {
+            if pid != me && pid > 1 && (holder || t.pgid == Some(pgid)) {
                 out.insert(pid);
             }
         }
         Listing {
             pids: out.into_iter().collect(),
-            // A holder absent from the process snapshot may have just started.
             inconclusive: failed || !pending.is_empty(),
         }
     }
@@ -1126,6 +1130,13 @@ pub(crate) mod ps {
             pgid: Some(pid),
             ..tree.clone()
         };
+        let stale = [(pid, pid, true)];
+        assert!(turn_listing(&group, &stale, |_| Ok(vec![])).gone());
+        unverified(turn_listing(&group, &stale, |_| Ok(vec![pid])));
+        let mixed = [stale[0], (pid + 1, pid, false)];
+        let conflict = turn_listing(&group, &mixed, |_| Ok(vec![pid]));
+        assert_eq!(conflict.pids, [pid + 1]);
+        assert!(conflict.inconclusive);
         let partial = turn_listing(&group, &table, |_| Err(std::io::ErrorKind::NotFound.into()));
         assert_eq!(partial.pids, [pid]);
         assert!(partial.inconclusive);
