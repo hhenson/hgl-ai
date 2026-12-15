@@ -220,16 +220,21 @@ fn transient(e: &Error) -> bool {
     )
 }
 
-/// A server error during a gate read can leave an ask unfinished, including
-/// when checking another PR's retirement. Keep the claim for `resume` while
-/// the cursor and the sweep continue.
+/// A gate read may get no answer, including when checking another PR's
+/// retirement. Keep the claim for `resume` while the cursor and sweep continue.
 fn retry_claim(e: &Error) -> bool {
-    let status = match e {
-        Error::Response { msg, .. } => crate::exec::http_status(msg),
-        Error::Command { http_status, .. } => *http_status,
-        _ => return transient(e),
-    };
-    matches!(status, Some(500..=599))
+    match e {
+        // The HTTP transport reports a failed exchange as "forge request".
+        // A malformed resource also lacks a status, but is not a transport error.
+        Error::Response { what, msg } => match crate::exec::http_status(msg) {
+            Some(status) => matches!(status, 408 | 500..=599),
+            None => what == "forge request",
+        },
+        // A CLI timeout or EOF has no response status. Don't infer one from
+        // the diagnostic, which may quote an unrelated response.
+        Error::Command { http_status, .. } => matches!(http_status, None | Some(408 | 500..=599)),
+        _ => transient(e),
+    }
 }
 
 /// Serve it beside the coordinator's rounds, until the process ends. `sender` is the seat
@@ -497,11 +502,15 @@ async fn resume<P: Ports>(
             continue;
         }
         // PC-1 again: the pull request may have moved on while the claim waited.
-        let head = at.ports.pull(repo, pr).await?;
-        if !head.open || head.head != claim.head {
-            continue;
-        }
-        match ask(at, ledger, revision, &name).await {
+        // A failed recheck belongs to this claim just like a failed ask.
+        let result = match at.ports.pull(repo, pr).await {
+            Ok(head) if head.open && head.head == claim.head => {
+                ask(at, ledger, revision, &name).await
+            }
+            Ok(_) => continue,
+            Err(e) => Err(e),
+        };
+        match result {
             Ok(()) => {}
             Err(e) if transient(&e) => return Err(e),
             Err(e) => tracing::info!(repo, pr, "no gate build at Ready: {e}"),
@@ -566,7 +575,6 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
         String,
         Attempt,
         u64,
-        bool,
         Option<hgl_ai_proto::build::Summary>,
     );
     let mut owed: BTreeMap<String, Vec<Outstanding>> = BTreeMap::new();
@@ -589,7 +597,6 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                     d.asked.head.clone(),
                     attempt,
                     revision,
-                    d.retiring && d.asked.id == run.id,
                     (run.status == BuildStatus::Queued).then_some(run),
                 ));
             }
@@ -604,16 +611,17 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 continue;
             }
         };
-        for (dispatch_key, head, attempt, revision, retiring, queued) in builds {
+        for (dispatch_key, head, attempt, revision, queued) in builds {
             let id = &attempt.id;
             let moved =
                 pull.open && hgl_ai_proto::check_head(&pull.head).is_ok() && pull.head != head;
-            let restored = retiring && pull.open && pull.head == head;
-            if !restored && !moved && (pull.open || attempt.ahead || queued.is_none()) {
+            let matching = pull.open && pull.head == head;
+            if !matching && !moved && (pull.open || attempt.ahead || queued.is_none()) {
                 continue;
             }
             // A replacement may have archived this attempt or a landing
-            // may have taken ownership since discovery.
+            // may have taken ownership since discovery. Even a matching
+            // head must check for retirement begun during the PR read.
             let Some(e) = at.bus.state_get(&dispatch_key).await? else {
                 continue;
             };
@@ -621,7 +629,8 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 continue;
             };
             let active = d.owned().as_ref() == Some(&attempt);
-            if (!active && !d.previous.contains(&attempt))
+            if (matching && (!active || !d.retiring))
+                || (!active && !d.previous.contains(&attempt))
                 || d.asked.head != head
                 || d.repo.as_deref() != Some(repo)
             {
@@ -634,10 +643,8 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 if current.open != pull.open || current.head != pull.head {
                     return Ok(());
                 }
-                if restored {
-                    if active && d.retiring {
-                        release_retirement(at.bus, &dispatch_key, &mut d, e.revision, None).await?;
-                    }
+                if matching {
+                    release_retirement(at.bus, &dispatch_key, &mut d, e.revision, None).await?;
                     return Ok(());
                 }
                 // A sent Ready can be adopted only after a builder claim.
@@ -915,6 +922,7 @@ mod tests {
         };
         assert!(retry_claim(&response("HTTP 502")));
         assert!(retry_claim(&response("HTTP 503")));
+        assert!(retry_claim(&response("HTTP 408")));
         assert!(retry_claim(&Error::RateLimited("HTTP 429".into())));
         assert!(!retry_claim(&response("HTTP 404 not found")));
         assert!(!retry_claim(&response("HTTP 422")));
@@ -922,7 +930,7 @@ mod tests {
     }
 
     #[test]
-    fn github_ready_claims_use_the_status_from_stderr() {
+    fn github_ready_claims_retry_without_a_definitive_response() {
         let command = |http_status| Error::Command {
             args: "api pulls/7".into(),
             msg: "gh: upstream (HTTP 502) / not found (HTTP 404)".into(),
@@ -930,7 +938,8 @@ mod tests {
         };
         assert!(retry_claim(&command(Some(502))));
         assert!(!retry_claim(&command(Some(404))));
-        assert!(!retry_claim(&command(None)));
+        assert!(retry_claim(&command(Some(408))));
+        assert!(retry_claim(&command(None)));
     }
 
     #[test]
