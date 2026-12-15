@@ -88,6 +88,23 @@ pub(super) async fn bus(h: &Hub) -> Bus {
     b
 }
 
+/// Ordinary test hubs have no configured sender keys. Advertise the live
+/// identities used by the receipt checks there.
+async fn review_host(bus: &Bus, seats: &[(&str, &str, &str, &str)]) {
+    let seats: Vec<_> = seats.iter().map(|(seat, role, family, model)| {
+        serde_json::json!({"seat":seat,"role":role,"family":family,"model":model,"runtime":"codex"})
+    }).collect();
+    bus.host_put(
+        &serde_json::from_value(serde_json::json!({
+            "host":"review","updated_at":hgl_ai_proto::utc_now_stamp(),"memcap_gb":64,
+            "work_root_free_gb":100,"seats":seats
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+}
+
 const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
 
 /// Add complete, empty label and linked-issue replies to older train scripts.
@@ -260,6 +277,10 @@ const MERGE: &str = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
 const TEST_MERGE: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 
 async fn register_pr_author(b: &Bus, repo: &str) {
+    register_author(b, repo, hgl_ai_proto::Family::Kimi).await;
+}
+
+async fn register_author(b: &Bus, repo: &str, family: hgl_ai_proto::Family) {
     let tree = hgl_ai_proto::TreeRecord {
         host: "build-1".into(),
         seat: Seat::new("w1").unwrap(),
@@ -272,7 +293,7 @@ async fn register_pr_author(b: &Bus, repo: &str) {
         branch: Some("codex/980-format-patterns".into()),
         created_at: "20260101T000000Z".into(),
         size_bytes: 0,
-        families: vec![hgl_ai_proto::Family::Gpt],
+        families: vec![family],
         class: None,
         class_seq: None,
         seq: None,
@@ -288,16 +309,16 @@ async fn register_pr_author(b: &Bus, repo: &str) {
 /// family, and a clean review receipt from another family among the controller's notes
 /// (with notes that are not one for it around it).
 async fn authored_and_reviewed(b: &Bus) {
-    reviewed(b, true).await;
+    reviewed(b, true, hgl_ai_proto::Family::Kimi).await;
 }
 
-async fn reviewed(b: &Bus, bind_pr: bool) {
-    register_pr_author(b, "alpha").await;
+async fn reviewed(b: &Bus, bind_pr: bool, family: hgl_ai_proto::Family) {
+    register_author(b, "alpha", family).await;
     if bind_pr {
-        crate::authors::record(b, "alpha", 980, [980], [hgl_ai_proto::Family::Gpt])
+        crate::authors::record(b, "alpha", 980, [980], [family])
             .await
             .unwrap();
-        crate::authors::record(b, "alpha", 7, [980], [hgl_ai_proto::Family::Gpt])
+        crate::authors::record(b, "alpha", 7, [980], [family])
             .await
             .unwrap();
     }

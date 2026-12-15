@@ -73,16 +73,43 @@ impl<B: BusApi> RoleService<B> for Service {
         self.trees.existing(seat, task, review)
     }
 
-    fn assignment_file(
+    fn audit_tasks(&self, seat: &Seat) -> hgl_ai_bridge::Result<Vec<TaskKey>> {
+        let dir = self
+            .trees
+            .layout()
+            .seat_dir(seat)
+            .map_err(|e| hgl_ai_bridge::BridgeError::Tree(Box::new(e)))?;
+        let io = |e| hgl_ai_bridge::BridgeError::Tree(Box::new(e));
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io(e)),
+        };
+        let mut tasks = Vec::new();
+        for entry in entries {
+            let name = entry.map_err(io)?.file_name();
+            if let Some((task, true)) = name
+                .to_str()
+                .and_then(hgl_ai_tree::layout::parse_task_dir_name)
+                && task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0
+            {
+                tasks.push(task);
+            }
+        }
+        Ok(tasks)
+    }
+
+    fn task_file(
         &self,
         seat: &Seat,
         task: &TaskKey,
+        review: bool,
     ) -> hgl_ai_bridge::Result<Option<TaskFile>> {
         let tree_error = |e| hgl_ai_bridge::BridgeError::Tree(Box::new(e));
         let dir = self
             .trees
             .layout()
-            .task_dir(seat, task, false)
+            .task_dir(seat, task, review)
             .map_err(tree_error)?;
         match hgl_ai_tree::read_task(&dir) {
             Ok(file) => Ok(Some(file)),

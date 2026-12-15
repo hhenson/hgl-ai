@@ -250,7 +250,7 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
         seats: vec![
             record("r1", Role::Reviewer, Family::Claude),
             record("r2", Role::Reviewer, Family::Gemini),
-            record("w1", Role::Implementor, Family::Gpt),
+            record("w1", Role::Implementor, Family::Kimi),
         ],
         memcap_gb: 64,
         work_root_free_gb: 200,
@@ -276,7 +276,7 @@ async fn hosts_and_trees(b: &Bus, repos: &[&str]) {
             branch: Some(BRANCH.into()),
             created_at: utc_now_stamp(),
             size_bytes: 0,
-            families: vec![Family::Gpt],
+            families: vec![Family::Kimi],
             class: None,
             class_seq: None,
             seq: Some(1),

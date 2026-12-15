@@ -870,6 +870,7 @@ impl Forge for StubForge {
                 LandingAttempt::default(),
             ));
         }
+        checks.check_review().await?;
         guard.check_hold("confirming the landing target").await?;
         let pr = self.landing_pull(target).await?;
         if pr.number != target.number

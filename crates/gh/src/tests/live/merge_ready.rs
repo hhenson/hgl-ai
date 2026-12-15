@@ -577,7 +577,7 @@ async fn trial_e_defers_and_skips_merge_only_review_until_proof_or_build_fails()
             gate.carry_same_patch = carry_same_patch;
         }
         register_pr_author(&bus, "alpha").await;
-        crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+        crate::authors::record(&bus, "alpha", 7, [980], [Family::Kimi])
             .await
             .unwrap();
         bus.host_put(&HostRecord {
@@ -925,7 +925,7 @@ async fn trial_e_routing_followups_from_round_1_review() {
             gate.carry_same_patch = true;
         }
         register_pr_author(&bus, "alpha").await;
-        crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+        crate::authors::record(&bus, "alpha", 7, [980], [Family::Kimi])
             .await
             .unwrap();
         bus.host_put(&HostRecord {
@@ -1546,7 +1546,7 @@ async fn trial_e_routing_followups_from_round_2_review() {
             }
         }
         register_pr_author(&bus, "alpha").await;
-        crate::authors::record(&bus, "alpha", 7, [980], [Family::Gpt])
+        crate::authors::record(&bus, "alpha", 7, [980], [Family::Kimi])
             .await
             .unwrap();
         bus.host_put(&HostRecord {
