@@ -690,15 +690,6 @@ async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<Verd
     Ok((raw, v))
 }
 
-#[derive(PartialEq, Eq)]
-struct Placement<'a> {
-    id: &'a str,
-    label: String,
-    // A later delivery can return to the same builder.
-    through: Option<u64>,
-    displaced_verdict: bool,
-}
-
 /// Follow the original request across builder handoffs, including a displaced
 /// verdict whose builder was cleared by effective_verdict.
 async fn observed_build<'a>(
@@ -753,6 +744,15 @@ async fn observed_build<'a>(
             through: None,
             displaced_verdict: false,
         }))
+}
+
+#[derive(PartialEq, Eq)]
+struct Placement<'a> {
+    id: &'a str,
+    label: String,
+    // A later delivery can return to the same builder.
+    through: Option<u64>,
+    displaced_verdict: bool,
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
