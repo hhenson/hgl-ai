@@ -2096,10 +2096,7 @@ async fn read_receipts_for_owner(
 ) -> Result<Vec<SeenReceipt>> {
     let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
     let mut from = 1;
-    let mut seats = vec![s.controller.clone()];
-    if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
-        seats.push(s.coord_seat.clone());
-    }
+    let seats = s.review_inboxes();
     loop {
         let (got, last) = bus.read_page(&seats, from, RECEIPT_WINDOW).await?;
         // Page by delivery sequence, but judge reviews by source sequence.

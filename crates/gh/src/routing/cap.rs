@@ -364,7 +364,7 @@ impl History {
         while let (page, Some(last)) = bus.read_note_history_page(self.through + 1, 1000).await? {
             for n in page {
                 fold(&mut self.pending, n.seq, &n.note);
-                if (n.note.recipient == s.controller || n.note.recipient == s.coord_seat)
+                if s.is_review_inbox(&n.note.recipient)
                     && !hgl_ai_proto::build::is_build_address(&n.note.sender)
                     && matches!(n.note.kind, Kind::Receipt | Kind::Note)
                 {
@@ -512,7 +512,7 @@ async fn scan_notes(
                     pr.clean = false;
                     pr.reason = format!("gate failed at {}", pr.head);
                 }
-            } else if n.note.recipient == s.controller || n.note.recipient == s.coord_seat {
+            } else if s.is_review_inbox(&n.note.recipient) {
                 tail.push(n);
             }
         }

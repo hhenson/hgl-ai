@@ -18,7 +18,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::time::DelayQueue;
 
-use hgl_ai_bridge::bus::{BuildDelivery, BusApi, DeliveryApi, InboxApi, LeaseApi};
+use hgl_ai_bridge::bus::{
+    BuildDelivery, BusApi, CheckoutBus, CompletionBus, DeliveryApi, EventBus, HistoryBus, HostBus,
+    InboxApi, InboxBus, LeaseApi, LeaseBus, NoteBus, PromptBus, StateRead, TaskBus,
+};
 use hgl_ai_bridge::disk::DiskProbe;
 
 /// JetStream's `max_deliver` of an inbox (docs/protocol.md §3): unlimited.
@@ -178,7 +181,7 @@ struct Inner {
     turns: Mutex<Vec<hgl_ai_proto::turns::TurnRecord>>,
     usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
-    /// Hub events published through [`BusApi::publish_event`], with their sequence and
+    /// Hub events published through [`EventBus::publish_event`], with their sequence and
     /// publish time.
     events_published: Mutex<Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>>,
     /// The event stream's next sequence.
@@ -1118,34 +1121,13 @@ impl Registry for FakeBus {
     }
 }
 
-impl BusApi for FakeBus {
+impl InboxBus for FakeBus {
     type Inbox = FakeInbox;
     type Delivery = FakeDelivery;
-    type Lease = FakeLease;
-
-    fn soft_limit_applied(&self, warning: &str) {
-        g(&self.0.answered).insert(warning.to_owned());
-        self.0.changed.notify_waiters();
-    }
-
     fn delivery_queued(&self, seq: u64) {
         g(&self.0.admitted).insert(seq);
         self.0.changed.notify_waiters();
     }
-
-    fn seat_lease_stop(&self, seat: &Seat, finished: bool) {
-        let mut stops = g(&self.0.lease_stops);
-        if finished {
-            if let Some((_, end)) = stops.get_mut(seat) {
-                end.get_or_insert_with(tokio::time::Instant::now);
-            }
-        } else {
-            stops
-                .entry(seat.clone())
-                .or_insert_with(|| (tokio::time::Instant::now(), None));
-        }
-    }
-
     async fn inbox(&self, seat: &Seat) -> Result<FakeInbox> {
         Ok(FakeInbox {
             bus: self.clone(),
@@ -1157,10 +1139,6 @@ impl BusApi for FakeBus {
     }
     async fn screen_delivery(&self, log: &hgl_ai_proto::screen::ScreenLog) -> Result<()> {
         g(&self.0.decisions).push(log.clone());
-        Ok(())
-    }
-    async fn screen_turn(&self, trigger: Kind, seq: u64) -> Result<()> {
-        g(&self.0.controller_turns).push((trigger, seq));
         Ok(())
     }
     async fn inbox_held(&self, seat: &Seat, rec: &hgl_ai_bus::InboxHeld) -> Result<()> {
@@ -1508,6 +1486,147 @@ impl BusApi for FakeBus {
             ReceiptCheck::Invalid(why) => BuildDelivery::Rejected(why),
         })
     }
+    async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
+        note.validate().map_err(BusError::Proto)?;
+        g(&self.0.sent_id_calls).push((id.to_string(), note.clone()));
+        if let Some(n) = g(&self.0.send_failures)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "send failed".into(),
+            });
+        }
+        if g(&self.0.sent_ids).insert(id.to_string()) {
+            let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            g(&self.0.sent).push(note.clone());
+            self.0.changed.notify_waiters();
+            g(&self.0.retained_notes).push((
+                note.recipient.clone(),
+                note.subject(),
+                seq,
+                id.to_string(),
+            ));
+            self.0.watch.bump();
+        }
+        if let Some(n) = g(&self.0.send_lost_replies)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "send reply lost".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl LeaseBus for FakeBus {
+    type Lease = FakeLease;
+    fn seat_lease_stop(&self, seat: &Seat, finished: bool) {
+        let mut stops = g(&self.0.lease_stops);
+        if finished {
+            if let Some((_, end)) = stops.get_mut(seat) {
+                end.get_or_insert_with(tokio::time::Instant::now);
+            }
+        } else {
+            stops
+                .entry(seat.clone())
+                .or_insert_with(|| (tokio::time::Instant::now(), None));
+        }
+    }
+    async fn lease_max_age(&self) -> Result<Duration> {
+        Ok(match self.0.lease_max_age_ms.load(Ordering::SeqCst) {
+            0 => hgl_ai_bus::LOCKS_MAX_AGE,
+            ms => Duration::from_millis(ms),
+        })
+    }
+    async fn lock_acquire(&self, name: &str, holder: &str) -> Result<FakeLease> {
+        self.take_lease(name, holder, None)
+    }
+    async fn lock_take_over(&self, name: &str, holder: &str, stale: &str) -> Result<FakeLease> {
+        self.take_lease(name, holder, Some(stale))
+    }
+}
+
+impl CheckoutBus for FakeBus {
+    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
+        if self.0.tree_read_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        Ok(g(&self.0.trees).get(key).cloned())
+    }
+}
+
+impl StateRead for FakeBus {
+    async fn state_get(&self, key: &str) -> Result<Option<String>> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        let mut failures = g(&self.0.state_get_failures);
+        if let Some(remaining) = failures.get_mut(key)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            return Err(no_responders());
+        }
+        drop(failures);
+        Ok(g(&self.0.state).get(key).cloned())
+    }
+}
+
+impl PromptBus for FakeBus {
+    async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
+        Ok(g(&self.0.precheck_rules).clone())
+    }
+    async fn hosts(&self) -> Result<Vec<HostRecord>> {
+        let hosts = g(&self.0.hosts);
+        let mut latest: BTreeMap<String, HostRecord> = BTreeMap::new();
+        for h in hosts.iter() {
+            latest.insert(h.key(), h.clone());
+        }
+        Ok(latest.into_values().collect())
+    }
+}
+
+impl EventBus for FakeBus {
+    fn soft_limit_applied(&self, warning: &str) {
+        g(&self.0.answered).insert(warning.to_owned());
+        self.0.changed.notify_waiters();
+    }
+    async fn publish_event(&self, event: &hgl_ai_proto::Event) -> Result<()> {
+        event.check().map_err(|e| BusError::Nats(e.to_string()))?;
+        if take_one(&self.0.event_publish_hangs) {
+            std::future::pending::<()>().await;
+        }
+        if take_one(&self.0.event_publish_failures) {
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "event publish failed".into(),
+            });
+        }
+        let mut ids = g(&self.0.published_ids);
+        if !ids.insert(event.id.clone()) {
+            return Ok(());
+        }
+        let seq = self.0.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        g(&self.0.events_published).push((seq, chrono::Utc::now(), event.clone()));
+        self.0.changed.notify_waiters();
+        if take_one(&self.0.event_publish_lost_replies) {
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "event publish reply lost".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl NoteBus for FakeBus {
     async fn send(&self, note: &Note) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
         if let Some(n) = g(&self.0.send_failures)
@@ -1546,189 +1665,11 @@ impl BusApi for FakeBus {
             duplicate: false,
         })
     }
-    async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
-        note.validate().map_err(BusError::Proto)?;
-        g(&self.0.sent_id_calls).push((id.to_string(), note.clone()));
-        if let Some(n) = g(&self.0.send_failures)
-            .get_mut(&note.kind)
-            .filter(|n| **n > 0)
-        {
-            *n -= 1;
-            return Err(BusError::Unreachable {
-                url: "fake".into(),
-                reason: "send failed".into(),
-            });
-        }
-        if g(&self.0.sent_ids).insert(id.to_string()) {
-            let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
-            g(&self.0.sent).push(note.clone());
-            self.0.changed.notify_waiters();
-            g(&self.0.retained_notes).push((
-                note.recipient.clone(),
-                note.subject(),
-                seq,
-                id.to_string(),
-            ));
-            self.0.watch.bump();
-        }
-        if let Some(n) = g(&self.0.send_lost_replies)
-            .get_mut(&note.kind)
-            .filter(|n| **n > 0)
-        {
-            *n -= 1;
-            return Err(BusError::Unreachable {
-                url: "fake".into(),
-                reason: "send reply lost".into(),
-            });
-        }
-        Ok(())
-    }
-    async fn publish_event(&self, event: &hgl_ai_proto::Event) -> Result<()> {
-        event.check().map_err(|e| BusError::Nats(e.to_string()))?;
-        if take_one(&self.0.event_publish_hangs) {
-            std::future::pending::<()>().await;
-        }
-        if take_one(&self.0.event_publish_failures) {
-            return Err(BusError::Unreachable {
-                url: "fake".into(),
-                reason: "event publish failed".into(),
-            });
-        }
-        let mut ids = g(&self.0.published_ids);
-        if !ids.insert(event.id.clone()) {
-            return Ok(());
-        }
-        let seq = self.0.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        g(&self.0.events_published).push((seq, chrono::Utc::now(), event.clone()));
-        self.0.changed.notify_waiters();
-        if take_one(&self.0.event_publish_lost_replies) {
-            return Err(BusError::Unreachable {
-                url: "fake".into(),
-                reason: "event publish reply lost".into(),
-            });
-        }
-        Ok(())
-    }
-    async fn state_get(&self, key: &str) -> Result<Option<String>> {
-        if self.0.state_down.load(Ordering::SeqCst) {
-            return Err(no_responders());
-        }
-        let mut failures = g(&self.0.state_get_failures);
-        if let Some(remaining) = failures.get_mut(key)
-            && *remaining > 0
-        {
-            *remaining -= 1;
-            return Err(no_responders());
-        }
-        drop(failures);
-        Ok(g(&self.0.state).get(key).cloned())
-    }
-    async fn state_put(&self, key: &str, value: &str) -> Result<()> {
-        if self.0.state_down.load(Ordering::SeqCst) {
-            return Err(no_responders());
-        }
-        g(&self.0.state).insert(key.into(), value.into());
-        Ok(())
-    }
-    async fn history_events(
-        &self,
-        filter: &str,
-        since: chrono::DateTime<chrono::Utc>,
-        max: usize,
-    ) -> Result<Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>> {
-        if self.0.state_down.load(Ordering::SeqCst) {
-            return Err(no_responders());
-        }
-        let rows: Vec<_> = g(&self.0.events_published)
-            .iter()
-            .filter(|(_, at, event)| *at >= since && event.kind.subject() == filter)
-            .cloned()
-            .collect();
-        let skip = rows.len().saturating_sub(max);
-        Ok(rows.into_iter().skip(skip).collect())
-    }
-    async fn event_after(
-        &self,
-        filter: &str,
-        after: u64,
-    ) -> Result<Option<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>> {
-        if self.0.state_down.load(Ordering::SeqCst) {
-            return Err(no_responders());
-        }
-        Ok(g(&self.0.events_published)
-            .iter()
-            .find(|(seq, _, event)| *seq > after && event.kind.subject() == filter)
-            .cloned())
-    }
-    async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
-        Ok(g(&self.0.precheck_rules).clone())
-    }
-    async fn host_put(&self, rec: &HostRecord) -> Result<()> {
-        g(&self.0.hosts).push(rec.clone());
-        self.0.changed.notify_waiters();
-        Ok(())
-    }
-    async fn power_event(
-        &self,
-        _: &str,
-        _: hgl_ai_bus::power::Presence,
-        _: hgl_ai_bus::power::PowerEvent,
-    ) -> Result<hgl_ai_proto::Power> {
-        unreachable!("legacy host")
-    }
-    async fn power_salvage(
-        &self,
-        _: &str,
-        _: &str,
-        _: &Seat,
-    ) -> Result<Vec<(String, hgl_ai_bus::power::DisplacedTree)>> {
-        Ok(vec![])
-    }
-    async fn power_salvaged(&self, _: &str, _: &hgl_ai_bus::power::DisplacedTree) -> Result<()> {
-        Ok(())
-    }
-    async fn power_exit(&self, _: &str) -> Result<()> {
-        unreachable!("legacy host")
-    }
-    async fn host_del(&self, host: &str) -> Result<()> {
-        g(&self.0.deleted_hosts).push(host.to_string());
-        Ok(())
-    }
-    async fn host_del_if_unchanged(&self, rec: &HostRecord) -> Result<()> {
-        let key = rec.key();
-        let mut hosts = g(&self.0.hosts);
-        if hosts.iter().rev().find(|h| h.key() == key) == Some(rec) {
-            hosts.retain(|h| h.key() != key);
-        }
-        Ok(())
-    }
-    async fn bridge_host(&self, seat: &Seat) -> Result<Option<String>> {
-        let hosts = g(&self.0.hosts);
-        let mut latest = BTreeMap::new();
-        for h in hosts.iter() {
-            latest.insert(h.key(), h);
-        }
-        Ok(latest
-            .values()
-            .find(|h| h.seats.iter().any(|s| &s.seat == seat))
-            .map(|h| h.host.clone()))
-    }
-    async fn lease_max_age(&self) -> Result<Duration> {
-        Ok(match self.0.lease_max_age_ms.load(Ordering::SeqCst) {
-            0 => hgl_ai_bus::LOCKS_MAX_AGE,
-            ms => Duration::from_millis(ms),
-        })
-    }
-    async fn hosts(&self) -> Result<Vec<HostRecord>> {
-        let hosts = g(&self.0.hosts);
-        let mut latest: BTreeMap<String, HostRecord> = BTreeMap::new();
-        for h in hosts.iter() {
-            latest.insert(h.key(), h.clone());
-        }
-        Ok(latest.into_values().collect())
-    }
-    async fn usage_put(&self, rec: UsageRecord) -> Result<()> {
-        g(&self.0.usage).push(rec);
+}
+
+impl CompletionBus for FakeBus {
+    async fn screen_turn(&self, trigger: Kind, seq: u64) -> Result<()> {
+        g(&self.0.controller_turns).push((trigger, seq));
         Ok(())
     }
     async fn provider_turn(&self, event: &ProviderTurnUsage, _turn_id: &str) -> Result<()> {
@@ -1740,24 +1681,9 @@ impl BusApi for FakeBus {
         g(&self.0.turns).push(rec.clone());
         Ok(())
     }
-    async fn quota_refusal(&self, event: &QuotaRefusal, turn_id: &str) -> Result<()> {
-        g(&self.0.quota_refusals).push(event.clone());
-        self.publish_event_best_effort(hgl_ai_proto::Event::for_refusal(turn_id, event))
-            .await;
-        Ok(())
-    }
-    async fn lock_acquire(&self, name: &str, holder: &str) -> Result<FakeLease> {
-        self.take_lease(name, holder, None)
-    }
-    async fn lock_take_over(&self, name: &str, holder: &str, stale: &str) -> Result<FakeLease> {
-        self.take_lease(name, holder, Some(stale))
-    }
-    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
-        if self.0.tree_read_down.load(Ordering::SeqCst) {
-            return Err(no_responders());
-        }
-        Ok(g(&self.0.trees).get(key).cloned())
-    }
+}
+
+impl TaskBus for FakeBus {
     async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {
         if self.0.tree_put_down.load(Ordering::SeqCst) {
             return Err(no_responders());
@@ -1809,6 +1735,111 @@ impl BusApi for FakeBus {
         Ok(())
     }
 }
+
+impl HistoryBus for FakeBus {
+    async fn history_events(
+        &self,
+        filter: &str,
+        since: chrono::DateTime<chrono::Utc>,
+        max: usize,
+    ) -> Result<Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        let rows: Vec<_> = g(&self.0.events_published)
+            .iter()
+            .filter(|(_, at, event)| *at >= since && event.kind.subject() == filter)
+            .cloned()
+            .collect();
+        let skip = rows.len().saturating_sub(max);
+        Ok(rows.into_iter().skip(skip).collect())
+    }
+    async fn event_after(
+        &self,
+        filter: &str,
+        after: u64,
+    ) -> Result<Option<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        Ok(g(&self.0.events_published)
+            .iter()
+            .find(|(seq, _, event)| *seq > after && event.kind.subject() == filter)
+            .cloned())
+    }
+    async fn state_put(&self, key: &str, value: &str) -> Result<()> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        g(&self.0.state).insert(key.into(), value.into());
+        Ok(())
+    }
+}
+
+impl HostBus for FakeBus {
+    async fn host_put(&self, rec: &HostRecord) -> Result<()> {
+        g(&self.0.hosts).push(rec.clone());
+        self.0.changed.notify_waiters();
+        Ok(())
+    }
+    async fn power_event(
+        &self,
+        _: &str,
+        _: hgl_ai_bus::power::Presence,
+        _: hgl_ai_bus::power::PowerEvent,
+    ) -> Result<hgl_ai_proto::Power> {
+        unreachable!("legacy host")
+    }
+    async fn power_salvage(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Seat,
+    ) -> Result<Vec<(String, hgl_ai_bus::power::DisplacedTree)>> {
+        Ok(vec![])
+    }
+    async fn power_salvaged(&self, _: &str, _: &hgl_ai_bus::power::DisplacedTree) -> Result<()> {
+        Ok(())
+    }
+    async fn power_exit(&self, _: &str) -> Result<()> {
+        unreachable!("legacy host")
+    }
+    async fn host_del(&self, host: &str) -> Result<()> {
+        g(&self.0.deleted_hosts).push(host.to_string());
+        Ok(())
+    }
+    async fn host_del_if_unchanged(&self, rec: &HostRecord) -> Result<()> {
+        let key = rec.key();
+        let mut hosts = g(&self.0.hosts);
+        if hosts.iter().rev().find(|h| h.key() == key) == Some(rec) {
+            hosts.retain(|h| h.key() != key);
+        }
+        Ok(())
+    }
+    async fn bridge_host(&self, seat: &Seat) -> Result<Option<String>> {
+        let hosts = g(&self.0.hosts);
+        let mut latest = BTreeMap::new();
+        for h in hosts.iter() {
+            latest.insert(h.key(), h);
+        }
+        Ok(latest
+            .values()
+            .find(|h| h.seats.iter().any(|s| &s.seat == seat))
+            .map(|h| h.host.clone()))
+    }
+    async fn usage_put(&self, rec: UsageRecord) -> Result<()> {
+        g(&self.0.usage).push(rec);
+        Ok(())
+    }
+    async fn quota_refusal(&self, event: &QuotaRefusal, turn_id: &str) -> Result<()> {
+        g(&self.0.quota_refusals).push(event.clone());
+        self.publish_event_best_effort(hgl_ai_proto::Event::for_refusal(turn_id, event))
+            .await;
+        Ok(())
+    }
+}
+
+impl BusApi for FakeBus {}
 
 fn no_responders() -> BusError {
     BusError::Nats("HGL_LOCKS: no responders".into())

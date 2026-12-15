@@ -1588,10 +1588,7 @@ pub(crate) async fn read_evidence(
     s: &Settings,
     seats: &Seats,
 ) -> Result<BTreeMap<(String, u64), Evidence>> {
-    let mut read = vec![s.controller.clone()];
-    if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
-        read.push(s.coord_seat.clone());
-    }
+    let read = s.review_inboxes();
     let mut notes = Vec::new();
     let mut from = 1;
     loop {

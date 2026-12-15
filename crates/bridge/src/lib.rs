@@ -48,6 +48,7 @@ use tokio::time::Instant;
 pub use bus::{BusApi, DeliveryApi, InboxApi, LeaseApi};
 pub use disk::{DiskProbe, Statvfs};
 pub use hgl_ai_cap::Method as CapMethod;
+pub use seat_lease::take_seat_lease;
 use seats::usage;
 pub use seats::{adapter, proc};
 

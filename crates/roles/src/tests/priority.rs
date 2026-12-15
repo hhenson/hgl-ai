@@ -1,7 +1,7 @@
 //! Priority dispatch wakes promptly even when the inbox normally waits much longer.
 
 use super::*;
-use hgl_ai_bridge::{BusApi, InboxApi};
+use hgl_ai_bridge::bus::{InboxApi, InboxBus};
 
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_pull_does_not_cancel_a_scheduled_redelivery() {
