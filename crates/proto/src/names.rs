@@ -32,6 +32,7 @@ pub const KEY_DECISIONS: &str = "decisions.log";
 pub const LANDER_KEYS: &str = "controller.runbook.lander.>";
 pub const LANDER_HEARTBEAT: &str = "controller.runbook.lander.heartbeat";
 pub const LANDER_ASK_PREFIX: &str = "controller.runbook.lander.ask.";
+pub const LANDER_SUBMISSION_PREFIX: &str = "controller.runbook.lander.submission.";
 
 /// The coordinator's operator inbox snapshot (hgl-ai#2110). It suppresses
 /// owner pages, so only the coordinator writes it.

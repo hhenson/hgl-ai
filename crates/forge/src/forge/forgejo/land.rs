@@ -34,7 +34,7 @@ use hgl_ai_config::CommitIdentity;
 use serde_json::{Value, json};
 
 use super::{ForgejoForge, MAX_JSON, check_sha, pull_ref, resp};
-use crate::forge::git::{GitEndpoint, GitWorkspace};
+use crate::forge::git::{GitEndpoint, GitWorkspace, PushStatus};
 use crate::forge::http::Method;
 use crate::forge::release_back::basic_git_auth;
 use crate::forge::{
@@ -508,10 +508,19 @@ impl ForgejoForge<'_> {
             }
         }
         Box::pin(checks.before_dispatch(Some(&merge))).await?;
-        if let Err(e) =
-            r.ws.push_ref(&r.forge, &merge, "refs/heads/main", Some(main))
-                .await
+        let push = match r
+            .ws
+            .push_ref_status(&r.forge, &merge, "refs/heads/main", Some(main))
+            .await
         {
+            Ok(PushStatus::Pushed) => Ok(()),
+            Ok(PushStatus::Rejected) => {
+                checks.push_stopped().await?;
+                Err(invalid("git push failed"))
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = push {
             // The answer lost after the move is the move; another `main` refuses.
             match r.ws.remote_ref(&r.forge, "refs/heads/main").await? {
                 Some(now) if now == merge => {}
@@ -525,8 +534,7 @@ impl ForgejoForge<'_> {
                 .await
                 .map_err(unfinished)?;
         }
-        match self
-            .finish_moved(target, &merge, &r, guard, None)
+        match Box::pin(self.finish_moved(target, &merge, &r, guard, None))
             .await
             .map_err(unfinished)?
         {
@@ -795,7 +803,9 @@ impl ForgejoForge<'_> {
             .ok_or_else(|| Error::LandingIncomplete("cannot verify a missing main ref".into()))?;
         if !primary {
             if let Some((base, _)) = recovery
-                && !self.landing_journal.is_some_and(|j| j.before_push())
+                && !self
+                    .landing_journal
+                    .is_some_and(|j| j.submission_excluded())
             {
                 // The exact-base push may have succeeded before either
                 // confirmation was saved. Seeing that base again proves

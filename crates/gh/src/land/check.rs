@@ -2299,6 +2299,7 @@ pub(crate) mod dispatch_fixture {
     tokio::task_local! {
         pub(crate) static BEFORE_GUARD: Arc<Barrier>;
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
+        pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
     }
 
@@ -2348,6 +2349,8 @@ pub(crate) async fn before_dispatch<F: Forge>(
         .confirm_lock("recording the primary push attempt")
         .await?;
     start_push.await?;
+    #[cfg(all(test, feature = "integration-tests"))]
+    dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
     guard.check("dispatching the checked Land ask").await?;
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     let (stream, first, last) = bus.notes_window().await?;

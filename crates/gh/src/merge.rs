@@ -84,6 +84,7 @@ struct GateLandingChecks<'a, F> {
     dispatch: Option<(&'a crate::lock::LandLock, &'a crate::progress::Progress)>,
     review: Option<crate::gate::DispatchReview<'a>>,
     approval: std::sync::OnceLock<Option<crate::gate::policy::SolApproval>>,
+    submission: std::sync::OnceLock<u64>,
     automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
     checked_ask: Option<(&'a Settings, crate::land::service::CheckedAsk)>,
     /// The review bot's login, for the gate's rule on which threads block.
@@ -188,6 +189,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                         base: self.main.into(),
                         merge: merge.into(),
                         before_push: true,
+                        submission: None,
                         primary_confirmed: false,
                         adopted_on: None,
                     },
@@ -213,7 +215,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
             let (repo, pr) = (&self.target.repo, self.target.number);
             crate::intent::change(bus, lock, repo, pr, &change).await?;
             if let Some((s, ask)) = self.checked_ask {
-                let start_push = async {
+                let start_push = Box::pin(async {
                     let crate::intent::Change::Write(p) = &mut change else {
                         return Err(crate::invalid("missing service dispatch"));
                     };
@@ -221,9 +223,14 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                         .staged
                         .as_mut()
                         .ok_or_else(|| crate::invalid("missing service stage"))?;
+                    let revision = crate::land::service::arm_submission(bus, lock, repo).await?;
+                    self.submission
+                        .set(revision)
+                        .map_err(|_| crate::invalid("duplicate service dispatch"))?;
+                    stage.submission = Some(revision);
                     stage.before_push = false;
                     crate::intent::change(bus, lock, repo, pr, &change).await
-                };
+                });
                 let result = Box::pin(crate::land::check::before_dispatch(
                     self.forge,
                     s,
@@ -234,22 +241,25 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                     start_push,
                 ))
                 .await;
-                // Only this caller knows it stopped before returning to
-                // the Git writer. Restore that proof under the same fence.
-                if result.is_err()
-                    && !matches!(result, Err(Error::LeaseLost(_)))
-                    && let crate::intent::Change::Write(p) = &mut change
-                    && let Some(stage) = p.staged.as_mut()
-                    && !stage.before_push
-                {
-                    stage.before_push = true;
-                    lock.confirm("retaining an unsubmitted landing").await?;
-                    crate::intent::change(bus, lock, repo, pr, &change).await?;
+                if result.is_err() {
+                    self.push_stopped().await?;
                 }
                 result?;
             }
         } else if self.checked_ask.is_some() {
             return Err(crate::invalid("missing service dispatch lock"));
+        }
+        Ok(())
+    }
+
+    async fn push_stopped(&self) -> Result<()> {
+        if let (Some(bus), Some(&revision)) = (self.guard.bus(), self.submission.get()) {
+            Box::pin(crate::land::service::stopped_submission(
+                bus,
+                &self.target.repo,
+                revision,
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -323,6 +333,7 @@ pub(crate) async fn approved_request_with<F: Forge>(
         dispatch,
         review,
         approval: Default::default(),
+        submission: Default::default(),
         automatic,
         checked_ask,
         review_bot,
@@ -866,6 +877,7 @@ mod tests {
             dispatch: None,
             review: None,
             approval: Default::default(),
+            submission: Default::default(),
             automatic: None,
             checked_ask: None,
             review_bot: "reviewer",

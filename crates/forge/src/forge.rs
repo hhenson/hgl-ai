@@ -575,9 +575,9 @@ pub trait LandingJournal: Sync {
     /// Original base and merge, only for the ask that dispatched this push.
     fn recovery_stage(&self) -> Option<(&str, &str)>;
 
-    /// The durable dispatch still rules out submission, even if the
-    /// temporary ref has since disappeared.
-    fn before_push(&self) -> bool;
+    /// Durable proof the worker stopped before pushing or Git rejected
+    /// this exact attempt. The main histories must still be checked.
+    fn submission_excluded(&self) -> bool;
 
     /// Retain the exact primary push before attempting replication.
     fn primary_confirmed<'a>(
@@ -640,6 +640,12 @@ pub trait LandingChecks: Sync {
     /// Supply the staged commit when pushing an already constructed merge.
     /// An error here must prevent that write.
     fn before_dispatch(&self, _staged: Option<&str>) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Only for a pre-submission stop or a definite primary rejection.
+    /// A transport failure or missing status must leave submission pending.
+    fn push_stopped(&self) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
 

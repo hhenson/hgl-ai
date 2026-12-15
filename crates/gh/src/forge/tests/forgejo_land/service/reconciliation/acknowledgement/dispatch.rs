@@ -483,6 +483,120 @@ async fn assert_interrupted_push(r: &Rig, lose_stage: bool) {
 }
 
 #[tokio::test]
+async fn displaced_before_submission_releases_peer_after_withdrawal() {
+    use crate::land::check::dispatch_fixture::AFTER_START_PUSH;
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(AFTER_START_PUSH.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed the durable start of dispatch"),
+        _ = barrier.wait() => {}
+    }
+    let original = intent(&r).await;
+    assert!(!original.staged.as_ref().unwrap().before_push);
+    let successor = take_over(&r).await;
+    tokio::join!(barrier.wait(), pass);
+    successor.confirm("checking displacement").await.unwrap();
+    assert_eq!(intent(&r).await, original);
+    successor.release().await;
+    Box::pin(assert_unsubmitted_releases_peer(r)).await;
+}
+
+async fn rejected_primary() -> Rig {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let repos = &r.fx.repos;
+    let lock = repos.forge.join("refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    r.round().await;
+    std::fs::remove_file(lock).unwrap();
+    let stage = intent(&r).await.staged.unwrap();
+    assert_eq!(repos.staged(7), Some(stage.merge));
+    assert_eq!(repos.main(), repos.base);
+    assert_eq!(repos.mirror_main(), repos.base);
+    assert_eq!(posts(&r), 0);
+    r
+}
+
+#[tokio::test]
+async fn rejected_primary_allows_the_same_current_ask_to_retry() {
+    let r = Box::pin(rejected_primary()).await;
+    let key = intent(&r).await.service_ask.unwrap();
+    r.at(1).await;
+    r.at(2).await;
+    assert_eq!(r.records().await.len(), 1);
+    assert_eq!(r.records().await[0]["state"], "landed", "{key}");
+    r.assert_once().await;
+    assert_after_steps(&r, &r.fx.repos.main(), true).await;
+}
+
+#[tokio::test]
+async fn rejected_primary_cannot_release_an_accepted_retry_of_the_same_ask() {
+    use crate::land::check::dispatch_fixture::BEFORE_PRIMARY_CONFIRMATION;
+    let r = Box::pin(rejected_primary()).await;
+    let rejected = intent(&r).await;
+    let revision = rejected.staged.unwrap().submission.unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(BEFORE_PRIMARY_CONFIRMATION.scope(barrier.clone(), r.at(1)));
+    tokio::select! {
+        _ = &mut pass => panic!("missed accepted retry"),
+        _ = barrier.wait() => {}
+    }
+    let retry = intent(&r).await;
+    assert_eq!(retry.service_ask, rejected.service_ask);
+    assert_ne!(retry.staged.unwrap().submission.unwrap(), revision);
+    let successor = take_over(&r).await;
+    drop(pass);
+    assert!(matches!(
+        crate::land::service::stopped_submission(&r.lander, "alpha", revision).await,
+        Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+    ));
+    successor.release().await;
+    Box::pin(assert_interrupted_push(&r, true)).await;
+}
+
+#[tokio::test]
+async fn rejected_primary_releases_peer_after_withdrawal() {
+    let r = Box::pin(rejected_primary()).await;
+    Box::pin(assert_unsubmitted_releases_peer(r)).await;
+}
+
+async fn assert_unsubmitted_releases_peer(mut r: Rig) {
+    let repos = r.fx.repos.clone();
+    assert_eq!(repos.main(), repos.base);
+    assert_eq!(repos.mirror_main(), repos.base);
+    r.withdraw().await;
+    queue_peer(&mut r, &repos.base).await;
+    git(
+        &repos.mirror,
+        &["update-ref", "-d", "refs/heads/main", &repos.base],
+    );
+    r.at(1).await;
+    assert_eq!(
+        r.records().await.iter().find(|v| v["pr"] == 7).unwrap()["active"],
+        true
+    );
+    assert_eq!(repos.staged(8), None);
+    git(
+        &repos.mirror,
+        &["update-ref", "refs/heads/main", &repos.base, ""],
+    );
+    r.at(2).await;
+    r.at(3600).await;
+    let records = r.records().await;
+    let old = records.iter().find(|v| v["pr"] == 7).unwrap();
+    assert_eq!(old["state"], "closed", "{old}");
+    assert_eq!(old["active"], false);
+    assert_eq!(posts(&r), 0);
+    assert!(logged(&r.b, 7).await.is_empty());
+    assert_landed_once(&r.fx, 8, &repos.base);
+    assert_eq!(repos.landings(), 1);
+}
+
+#[tokio::test]
 async fn failed_start_push_checkpoint_prevents_submission_and_allows_retry() {
     let r = Rig::new().await;
     r.receipt(&r.head).await;
@@ -519,6 +633,10 @@ async fn a_competing_advance_rules_out_the_original_conditional_push() {
     tokio::join!(barrier.wait(), pass);
     let stage = intent(&r).await.staged.unwrap();
     assert!(!stage.before_push && !stage.pushed());
+    // Losing the rejection record still permits proof from a competing tip.
+    r.b.state_del(&format!("{}alpha", hgl_ai_proto::LANDER_SUBMISSION_PREFIX))
+        .await
+        .unwrap();
     assert_eq!(repos.main(), main);
     assert_ne!(stage.merge, main);
     r.withdraw().await;

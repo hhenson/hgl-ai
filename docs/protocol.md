@@ -1177,11 +1177,19 @@ read point and the merge request cannot be excluded; the third read point then b
 everything kept.
 
 The service records the staged SHA and `before_push` under the landing lease.
-It clears that flag durably before the final hold and Notes checks. An
-interrupted check that still has the flag proves submission never began.
-After submission becomes possible, seeing the original base again cannot
-exclude a successful push. This also applies to older records without the
-flag. Recovery waits for the merge or a competing advance from the same
+Under that fence it writes `pending` to `controller.runbook.lander.submission.<repo>`
+and saves the revision with the staged SHA when it clears `before_push`.
+Only then does it make the final hold, Notes and lease checks. If a check
+stops dispatch or Git explicitly rejects the exact ref update, the worker
+can replace that revision with `stopped <revision>` even after lease loss.
+The compare-and-set cannot affect a retry of the same ask. Each repository
+uses one slot because a pending dispatch fences fresh submissions.
+
+The original flag or a matching stop record rules out acceptance of that
+attempt. A lost reply, absent status or missing checkpoint leaves the
+outcome unknown. In that case seeing the original base again cannot exclude
+a successful push. This also applies to older records without proof of a
+stop. Recovery waits for the merge or a competing advance from the same
 base that rules out the conditional push.
 
 Before replication the service records primary confirmation on the exact

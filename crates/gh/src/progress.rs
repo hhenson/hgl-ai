@@ -50,6 +50,10 @@ pub(crate) struct Staged {
     /// push. Older dispatches lack this proof and must be reconciled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_push: bool,
+    /// Revision of this attempt's submission record, unique even for a
+    /// retry of the same ask, main and staged SHA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<u64>,
     /// Primary accepted this exact dispatch. The mirror can still be behind.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub primary_confirmed: bool,

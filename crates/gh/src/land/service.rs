@@ -12,6 +12,40 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod record;
 
+// One slot per repository. Only a lease holder may arm a new submission.
+// The outgoing worker can report a definite stop even after displacement,
+// but its CAS cannot overwrite the next attempt or edit the landing journal.
+fn submission_key(repo: &str) -> String {
+    format!("{}{repo}", hgl_ai_proto::LANDER_SUBMISSION_PREFIX)
+}
+
+pub(crate) async fn arm_submission(bus: &Bus, lock: &LandLock, repo: &str) -> Result<u64> {
+    lock.write_under_fence_seq(bus, &submission_key(repo), "pending")
+        .await
+}
+
+pub(crate) async fn stopped_submission(bus: &Bus, repo: &str, revision: u64) -> Result<()> {
+    bus.state_update(
+        &submission_key(repo),
+        &format!("stopped {revision}"),
+        revision,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn stopped(bus: &Bus, repo: &str, stage: &progress::Staged) -> Result<bool> {
+    if let Some(revision) = stage.submission
+        && !stage.pushed()
+    {
+        return Ok(bus
+            .state_get(&submission_key(repo))
+            .await?
+            .is_some_and(|e| e.value == format!("stopped {revision}")));
+    }
+    Ok(false)
+}
+
 /// The gate may rely on item 6 only at the checked pair on Forgejo.
 /// Revalidate the trigger after staging, just before committing to dispatch.
 #[derive(Debug, Clone, Copy)]
@@ -470,6 +504,7 @@ impl Attempt<'_> {
                     return Err(crate::invalid("primary checkpoint does not match dispatch"));
                 }
                 recovery = Some(Recovery {
+                    stopped: stopped(bus, &r.repo, &staged).await?,
                     staged,
                     closed: std::sync::OnceLock::new(),
                 });
@@ -804,6 +839,7 @@ fn deferral(report: &check::Report) -> Option<(State, String)> {
 /// Return a committed closure directly to the running pass. A restart
 /// reads the same result from Progress instead.
 pub(super) struct Recovery {
+    stopped: bool,
     staged: Box<progress::Staged>,
     closed: std::sync::OnceLock<progress::ClosedStage>,
 }
@@ -872,8 +908,10 @@ impl forge::LandingJournal for Journal<'_> {
             .map(|r| (r.staged.base.as_str(), r.staged.merge.as_str()))
     }
 
-    fn before_push(&self) -> bool {
-        self.recovery.as_ref().is_some_and(|r| r.staged.before_push)
+    fn submission_excluded(&self) -> bool {
+        self.recovery
+            .as_ref()
+            .is_some_and(|r| r.staged.before_push || r.stopped)
     }
 
     fn adopt<'a>(
@@ -908,6 +946,7 @@ impl forge::LandingJournal for Journal<'_> {
                 base: base.into(),
                 merge: merge.into(),
                 before_push: false,
+                submission: None,
                 primary_confirmed: true,
                 adopted_on: Some(main),
             };
