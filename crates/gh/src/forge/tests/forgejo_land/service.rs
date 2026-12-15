@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     Settings,
     land::service::Service,
-    live_tests::{Hub, forge_gate::GitHttp, hub_with_auth},
+    live_tests::{Hub, forge_gate::GitHttp, hub_with_auth, review_host},
 };
 use chrono::{DateTime, Utc};
 use hgl_ai_install::{
@@ -13,6 +13,9 @@ use hgl_ai_install::{
 };
 use hgl_ai_proto::{Kind as NoteKind, Note, Seat, build::verdict_key};
 use std::collections::BTreeMap;
+
+const SOL: (&str, &str) = ("r1", "gpt-6.2-sol");
+const ASTRA: (&str, &str) = ("r2", "gpt-6.3-astra");
 
 struct Rig {
     fx: Fx,
@@ -49,6 +52,11 @@ impl Rig {
         };
         let b = connect(&admin).await;
         b.provision().await.unwrap();
+        review_host(
+            &b,
+            &[SOL, ASTRA].map(|(seat, model)| (seat, "reviewer", "gpt", model)),
+        )
+        .await;
         let seat = connect(&worker).await;
         let lander = connect(&landing).await;
         let mut s = settings();
@@ -112,7 +120,15 @@ impl Rig {
     }
 
     async fn receipt(&self, head: &str) {
+        self.review(head, SOL).await;
+        self.review(head, ASTRA).await;
+    }
+
+    async fn review(&self, head: &str, (seat, model): (&str, &str)) {
         let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
+        receipt.reviewer = Seat::new(seat).unwrap();
+        receipt.family = hgl_ai_proto::Family::Gpt;
+        receipt.model = model.into();
         receipt.head = head.into();
         receipt.main = self.fx.repos.base.clone();
         let mut note = Note::new(
@@ -271,6 +287,21 @@ impl Rig {
         );
         assert_eq!(self.records().await[0]["state"], "landed");
     }
+}
+
+#[tokio::test]
+async fn complex_gpt_ask_requires_an_astra_final_after_sol_on_this_head() {
+    let mut r = Rig::new().await;
+    r.s.gates.get_mut("alpha").unwrap().small_lines = 0;
+    r.review(&r.head, SOL).await;
+    r.review(&r.fx.repos.base, ASTRA).await;
+    r.ask().await;
+    r.round().await;
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base);
+    assert!(r.notices().await[0].contains("Astra final"));
+    r.review(&r.head, ASTRA).await;
+    r.round().await;
+    r.assert_once().await;
 }
 
 #[tokio::test]
@@ -616,7 +647,7 @@ async fn lander_receives_ask_receipt_verdict_and_main_wakeups() {
         .unwrap();
     r.ask().await;
     changes.next().await.unwrap().unwrap();
-    r.receipt(&r.head).await;
+    r.review(&r.head, SOL).await;
     changes.next().await.unwrap().unwrap();
     r.verdict(&r.fx.repos.base, "pass").await;
     changes.next().await.unwrap().unwrap();

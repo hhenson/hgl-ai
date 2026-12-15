@@ -90,7 +90,7 @@ pub(super) async fn bus(h: &Hub) -> Bus {
 
 /// Ordinary test hubs have no configured sender keys. Advertise the live
 /// identities used by the receipt checks there.
-async fn review_host(bus: &Bus, seats: &[(&str, &str, &str, &str)]) {
+pub(super) async fn review_host(bus: &Bus, seats: &[(&str, &str, &str, &str)]) {
     let seats: Vec<_> = seats.iter().map(|(seat, role, family, model)| {
         serde_json::json!({"seat":seat,"role":role,"family":family,"model":model,"runtime":"codex"})
     }).collect();
