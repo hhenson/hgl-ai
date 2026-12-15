@@ -504,16 +504,15 @@ impl ForgejoForge<'_> {
         }
     }
 
-    /// Steps 3 to 5, once the forge's `main` holds `merge`. Each is done once whatever an
-    /// earlier attempt did.
-    async fn finish_moved(
+    /// Step 3. Once primary holds the merge, mirror it independently of
+    /// whether the PR head can still be acknowledged (FORGE-15).
+    async fn advance_mirror(
         &self,
         target: &LandingTarget,
         merge: &str,
         r: &Remotes,
         guard: Guard<'_>,
-    ) -> Result<Finished> {
-        // 3. The second host's `main` follows, before the acknowledgement (FORGE-15).
+    ) -> Result<()> {
         guard.check("moving the second host's main").await?;
         const NOT_TAKEN: &str = "did not take `main`";
         let shown = match r.ws.remote_ref(&r.mirror, "refs/heads/main").await {
@@ -541,6 +540,7 @@ impl ForgejoForge<'_> {
             None => Some(""),
         };
         if let Some(old) = old {
+            guard.check("pushing the second host's main").await?;
             // The ref read back from the host that took it, before the acknowledgement.
             let pushed =
                 r.ws.push_ref(&r.mirror, merge, "refs/heads/main", Some(old))
@@ -556,6 +556,18 @@ impl ForgejoForge<'_> {
                     .await);
             }
         }
+        Ok(())
+    }
+
+    /// Steps 3 to 5, once the forge's `main` holds `merge`.
+    async fn finish_moved(
+        &self,
+        target: &LandingTarget,
+        merge: &str,
+        r: &Remotes,
+        guard: Guard<'_>,
+    ) -> Result<Finished> {
+        self.advance_mirror(target, merge, r, guard).await?;
         // 4. The pull request shown merged by this commit, only while it is at the head that
         // landed: one pushed since is not marked (Forgejo would mark it whatever its head).
         guard.check("marking the pull request merged").await?;
@@ -708,13 +720,24 @@ impl ForgejoForge<'_> {
         self.admitted(&target.repo, guard, "finishing an earlier landing")
             .await?;
         let finished = if changed {
-            // The PR can be closed at a newer head after the acknowledgement
-            // raced a push. Recover the notice only. Never push or mark again.
+            // The service may have stopped between the two pushes. Finish
+            // only the verified old merge. A closed PR can already have
+            // been acknowledged, so wait for both hosts in that case.
             if !r.main_holds(&r.mirror, &staged).await? {
-                return Err(unfinished(invalid(
-                    "second host main does not hold the staged merge",
-                )));
+                if !pr.open
+                    || pr.number != target.number
+                    || pr.base != "main"
+                    || hgl_ai_proto::check_head(&pr.head).is_err()
+                {
+                    return Err(unfinished(invalid(
+                        "second host main does not hold the staged merge",
+                    )));
+                }
+                self.advance_mirror(target, &staged, &r, guard)
+                    .await
+                    .map_err(unfinished)?;
             }
+            // Read back the replacement for the notice. Never mark it merged.
             let live =
                 super::parse_pr(&self.pr_value(&target.repo, target.number, MAX_JSON).await?)?;
             if live.number != target.number

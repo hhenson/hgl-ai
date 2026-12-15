@@ -149,6 +149,128 @@ async fn fresh_ask_cannot_replace_an_unconfirmed_dispatch() {
     assert_eq!(repos.staged(7), None);
 }
 
+async fn stopped_after_primary() -> (Rig, String) {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let repos = &r.fx.repos;
+    // Allow staging, but stop the second push at Git's ref transaction.
+    let lock = repos.mirror.join("refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    r.round().await;
+    std::fs::remove_file(lock).unwrap();
+    let main = repos.main();
+    assert_eq!(
+        repos.parents(&repos.forge, &main),
+        [repos.base.clone(), r.head.clone()]
+    );
+    assert_eq!(repos.mirror_main(), repos.base);
+    assert_eq!(repos.staged(7).as_ref(), Some(&main));
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert_eq!(r.records().await[0]["state"], "partial");
+    (r, main)
+}
+
+#[tokio::test]
+async fn restart_after_primary_finishes_the_unchanged_head_after_withdrawal() {
+    let (r, main) = stopped_after_primary().await;
+    r.withdraw().await;
+    r.round().await;
+    r.round().await;
+    r.assert_once().await;
+    assert_eq!(r.fx.repos.main(), main);
+}
+
+#[tokio::test]
+async fn restart_after_primary_mirrors_the_old_head_and_releases_the_repository() {
+    for withdraw in [true, false] {
+        let (mut r, main) = Box::pin(stopped_after_primary()).await;
+        let repos = &r.fx.repos;
+        let owner = intent(&r).await.service_ask.unwrap();
+        let replacement = repos.push_to_pull(7);
+        if withdraw {
+            r.withdraw().await;
+        }
+        r.round().await;
+        r.round().await;
+        assert_eq!(repos.mirror_main(), main);
+        assert_eq!(repos.main(), main);
+        assert_eq!(repos.landings(), 1);
+        assert_eq!(repos.staged(7), None);
+        let p = intent(&r).await;
+        assert_eq!(p.head, r.head);
+        assert_eq!(p.head_moved.unwrap().ask, owner);
+        let record = &r.records().await[0];
+        assert_eq!(record["state"], "head_moved");
+        assert_eq!(record["active"], false);
+        let notices = r.notices().await;
+        let mut moves = notices.iter().filter(|n| n.contains("left open"));
+        let notice = moves.next().unwrap();
+        for sha in [&main, &r.head, &replacement] {
+            assert!(notice.contains(crate::short(sha)), "{notice}");
+        }
+        assert!(moves.next().is_none());
+
+        // A new ask on this repository can land without acknowledging #7.
+        r.head = repos.head(8);
+        crate::authors::record(&r.b, "alpha", 8, [8], [hgl_ai_proto::Family::Gpt])
+            .await
+            .unwrap();
+        for reviewer in [SOL, ASTRA] {
+            r.review_for(8, &r.head, reviewer).await;
+        }
+        r.verdict_for(8, &r.head, &main, "pass").await;
+        r.ask_for(8).await;
+        r.round().await;
+        assert_landed_once(&r.fx, 8, &main);
+        assert_eq!(repos.landings(), 2);
+        assert_eq!(r.fx.fake.merged(7), None);
+        assert!(
+            !r.fx
+                .fake
+                .calls()
+                .iter()
+                .any(|c| c.method == Method::Post && c.path.ends_with("/pulls/7/merge"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn restart_after_primary_preserves_a_divergent_mirror_and_a_later_primary() {
+    let (r, main) = stopped_after_primary().await;
+    let repos = &r.fx.repos;
+    repos.push_to_pull(7);
+    let later = repos.advance_main();
+    let divergent = repos.head(8);
+    git(
+        &repos.work,
+        &[
+            "push",
+            "-q",
+            repos.mirror.to_str().unwrap(),
+            &format!("{divergent}:refs/heads/main"),
+        ],
+    );
+    r.round().await;
+    assert_eq!(repos.main(), later);
+    assert_eq!(repos.mirror_main(), divergent);
+    assert_eq!(repos.staged(7).as_ref(), Some(&main));
+    assert!(intent(&r).await.head_moved.is_none());
+    assert_eq!(r.records().await[0]["state"], "partial");
+
+    // Once the divergence is reconciled, copy only the staged merge.
+    git(
+        &repos.mirror,
+        &["update-ref", "refs/heads/main", &repos.base, &divergent],
+    );
+    r.round().await;
+    assert_eq!(repos.main(), later);
+    assert_eq!(repos.mirror_main(), main);
+    assert_eq!(repos.staged(7), None);
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert_eq!(r.records().await[0]["state"], "head_moved");
+}
+
 async fn failed_ack() -> Rig {
     let r = Rig::new().await;
     r.receipt(&r.head).await;
