@@ -255,9 +255,16 @@ pub struct StreamNote {
     /// The `Nats-Msg-Id` header stored with the note, if any.
     pub msg_id: Option<String>,
     pub note: Note,
+    signed_sender: bool,
 }
 
 impl StreamNote {
+    /// Whether intake verified the signature against the configured sender
+    /// key, directly or through the coordinator's signed forwarding record.
+    pub fn signed_sender(&self) -> bool {
+        self.signed_sender
+    }
+
     pub fn new(seq: u64, note: Note) -> Self {
         let subject = note.subject();
         Self {
@@ -265,6 +272,7 @@ impl StreamNote {
             subject,
             msg_id: None,
             note,
+            signed_sender: false,
         }
     }
 
@@ -274,6 +282,7 @@ impl StreamNote {
             subject,
             msg_id,
             note,
+            signed_sender: false,
         }
     }
 }
@@ -1292,18 +1301,20 @@ async fn take_read(
             continue;
         }
         let subject = msg.subject.to_string();
-        match intake.parse(
+        match intake.parse_with_provenance(
+            false,
             &subject,
             &msg.payload,
             msg.headers.as_ref(),
             info.published.unix_timestamp(),
         ) {
-            Ok(note) => out.push((
+            Ok((note, signed_sender)) => out.push((
                 StreamNote {
                     seq,
                     subject,
                     msg_id: id.clone(),
                     note,
+                    signed_sender,
                 },
                 id,
             )),

@@ -428,7 +428,7 @@ async fn exercise_responder(scenario: Scenario) {
                 "repos":{"alpha":{"main":MERGE,"count":0,"cap":cap,"pulls":[{
                     "number":pr,"head":head,"branch":branch,"draft":false,"ready":true,
                     "clean":true,"exempt":false,"reason":"clean",
-                    "release":{"authors":["gpt"],"skipped_verdicts":false}
+                    "release":{"authors":["gpt"],"simple":false,"skipped_verdicts":false}
                 }],"tasks":[]}}
             });
             (covered, snap)
@@ -760,7 +760,7 @@ async fn exercise_responder(scenario: Scenario) {
         snapshot["repos"]["alpha"]["pulls"] = json!([{
             "number":77,"head":REVIEWED,"branch":"covered","draft":false,"ready":true,
             "clean":true,"exempt":false,"reason":"clean",
-            "release":{"authors":["gpt"],"skipped_verdicts":false}
+            "release":{"authors":["gpt"],"simple":false,"skipped_verdicts":false}
         }]);
         bus.state_put("caps", &snapshot.to_string()).await.unwrap();
         let moved = responder

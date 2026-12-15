@@ -62,6 +62,9 @@ pub struct Note {
     /// For a note from `owner`: the handle of the signed-in owner who wrote it (OWN-10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// Receipt sender's role, family and model stamped by the bridge, outside the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_identity: Option<(Role, String, String)>,
     /// An implementor Ready's `task.json` authorship at send time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready_authors: Option<ReadyAuthors>,
@@ -110,7 +113,16 @@ pub fn handle_key(h: &str) -> String {
         .to_lowercase()
 }
 
+/// Cumulative review worktrees have no forge PR to end their lifetime.
+pub const WIDE_REVIEW_BIT: u64 = 1 << 52;
+
 impl Note {
+    pub fn is_wide_review(&self) -> bool {
+        self.kind == Kind::Review
+            && self.issue & WIDE_REVIEW_BIT != 0
+            && self.body.starts_with("[coord] Wide Astra review ")
+    }
+
     pub fn new(sender: Seat, recipient: Seat, kind: Kind, body: impl Into<String>) -> Self {
         let mut body = body.into();
         if !body.ends_with('\n') {
@@ -131,6 +143,7 @@ impl Note {
             base: None,
             by: None,
             ready_authors: None,
+            receipt_identity: None,
             class: None,
             sendback_class: None,
             review: None,
@@ -184,6 +197,11 @@ impl Note {
             && (pr == 0 || self.kind != Kind::Landed || self.repo.is_none() || self.issue == 0)
         {
             return Err(ProtoError::Note("a PR number needs a landed task".into()));
+        }
+        if self.receipt_identity.is_some() && self.kind != Kind::Receipt {
+            return Err(ProtoError::Note(
+                "receipt identity requires a receipt".into(),
+            ));
         }
         if let Some(authors) = &self.ready_authors
             && (self.kind != Kind::Ready
@@ -355,6 +373,12 @@ impl Note {
             .review
             .as_ref()
             .map(|r| format!("review={}", serde_json::to_string(r).unwrap_or_default()));
+        let identity = self.receipt_identity.as_ref().map(|id| {
+            format!(
+                "receipt-identity={}",
+                serde_json::to_string(id).expect("identity encodes")
+            )
+        });
         let ready_authors = self.ready_authors.as_ref().map(|authors| {
             format!(
                 "ready-authors={}:{}",
@@ -384,6 +408,7 @@ impl Note {
         .chain(branch.as_deref().map(Some))
         .chain(pr.as_deref().map(Some))
         .chain(self.sendback_class.map(|c| Some(c.as_str())))
+        .chain(identity.as_deref().map(Some))
         .chain(ready_authors.as_deref().map(Some))
         .chain(review.as_deref().map(Some))
         {

@@ -188,8 +188,7 @@ impl HostedChecks {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoGate {
-    /// A merge needs a clean review receipt (docs/protocol.md PROTO-19) for the exact head,
-    /// from a model family other than the author's (docs/roles.md ROLE-11). Default `true`.
+    /// Require the review receipts in docs/roles.md ROLE-11 (PROTO-19). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub review_receipt: bool,
     /// Reserved for GPT waivers. Enabling requires the batch review implementation.

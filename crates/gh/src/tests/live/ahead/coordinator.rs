@@ -22,7 +22,7 @@ impl Rig {
 
     async fn review(&self, pr: u64, head: &str, verdict: Verdict) {
         let bus = &self.r.b;
-        crate::authors::record(bus, "demo", pr, [pr], [Family::Gpt])
+        crate::authors::record(bus, "demo", pr, [pr], [Family::Kimi])
             .await
             .unwrap();
         let mut r = state::parse_receipt(&fixture("receipt.json")).unwrap();

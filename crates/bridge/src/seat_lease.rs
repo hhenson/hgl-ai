@@ -27,6 +27,7 @@ impl<B: BusApi> Bridge<B> {
         &self,
         seat: &Arc<SeatRt>,
         path: &std::path::Path,
+        data: &std::path::Path,
         control: &mut SeatControl,
     ) -> Option<FileLock> {
         let key = seat_lock_key(seat.name());
@@ -83,6 +84,11 @@ impl<B: BusApi> Bridge<B> {
                         }
                     },
                     Err(BusError::Held { holder, since, .. }) => {
+                        // We hold this host's file lock. The successor owns
+                        // delivery and acknowledgement, but cannot retire a
+                        // checkout on this host.
+                        seat.load_cleanup(data);
+                        self.retire_ended_audits(seat).await;
                         format!("the seat lease {key} is held by {holder} since {since}")
                     }
                     Err(e) => format!("taking the seat lease {key}: {e}"),

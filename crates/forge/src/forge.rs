@@ -585,6 +585,12 @@ pub trait LandingChecks: Sync {
         async { Ok(None) }
     }
 
+    /// Refresh the review requirement and receipts before the final
+    /// confirmation of a target whose head the write itself cannot fence.
+    fn check_review(&self) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Persist the start of a potentially successful submission. Call after
     /// preflight, immediately before the merge request or push to main.
     /// An error here must prevent that write.

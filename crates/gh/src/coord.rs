@@ -717,10 +717,7 @@ where
                         "routing",
                         Box::pin(async {
                             let router = routing::Coordinator::new(gh, s, b, judgement);
-                            router
-                                .route_through(&infos, Utc::now(), through?)
-                                .await
-                                .map(|_| ())
+                            router.route_through(&infos, Utc::now(), through?).await
                         })
                         .instrument(
                             tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
@@ -739,7 +736,7 @@ where
                         }
                         Err(e) if o.once => return Err(first_error(operator_error, e)),
                         Err(e) => tracing::warn!("routing review notes: {e}"),
-                        Ok(()) => {}
+                        Ok(_) => {}
                     }
                 }
                 if bus.is_some()

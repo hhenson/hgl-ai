@@ -717,10 +717,10 @@ off_host_dir = "{dumps}"
     assert_eq!(rec.branch, "recovered/1");
     assert_eq!(rec.head, h1);
 
-    // Record restored authorship for recovered PR so gate evaluates receipt policy cleanly.
+    // Exercise independent-family review with the same Claude reviewer after recovery.
     bus.state_put(
         &format!("authors.one.{}", rec.pr),
-        &format!("task {}\nfamily gpt w19 gpt-5.3\n", rec.pr),
+        &format!("task {}\nfamily gemini w19 gemini-test\n", rec.pr),
     )
     .await
     .unwrap();

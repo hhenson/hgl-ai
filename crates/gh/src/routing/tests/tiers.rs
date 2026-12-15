@@ -152,7 +152,7 @@ async fn staged_pool_replays_reviewer_choices() {
             &[
                 ("docs/readme.md", &[][..], Family::Claude, [0, 0], "r1"),
                 ("docs/readme.md", &[][..], Family::Claude, [1, 0], "r2"),
-                ("docs/readme.md", &[][..], Family::Gpt, [0, 0], "r2"),
+                ("docs/readme.md", &[][..], Family::Kimi, [0, 0], "r2"),
                 (
                     "docs/readme.md",
                     &[][..],
@@ -165,7 +165,7 @@ async fn staged_pool_replays_reviewer_choices() {
                 (
                     "docs/readme.md",
                     &["tier-3"][..],
-                    Family::Gpt,
+                    Family::Kimi,
                     [0, 0],
                     "no eligible reviewer",
                 ),
@@ -367,7 +367,7 @@ async fn only_an_omitted_tier_can_use_the_fallback() {
         (None, Family::Claude, Some("r2")),
         (Some(seats(&[])), Family::Claude, None),
         (Some(seats(&["offline"])), Family::Claude, None),
-        (Some(seats(&["r1"])), Family::Gpt, None),
+        (Some(seats(&["r1"])), Family::Kimi, None),
     ] {
         let fx = Fixture::new(&["alpha"]);
         let (mut s, mut infos) = (settings(&fx), Vec::new());
@@ -454,5 +454,22 @@ async fn tiered_review_refuses_an_intervening_push_main_move_or_risk_raise() {
             assert_eq!(calls.last().unwrap().path, path, "{case}");
             assert_eq!(calls.iter().filter(|c| c.path == path).count(), n, "{case}");
         }
+    }
+}
+
+#[tokio::test]
+async fn sol_cannot_bypass_an_empty_tier_or_risk_escalation() {
+    for labels in [vec!["tier-3"], vec!["risk-high"]] {
+        let fx = Fixture::new(&["alpha"]);
+        let (mut s, mut infos) = (settings(&fx), Vec::new());
+        s.review_pools.get_mut("alpha").unwrap().tier3 = Some(Vec::new());
+        script(&fx, FIRST, "docs/readme.md", &labels);
+        let mut f = facts(&mut s, &mut infos, &[(7, FIRST, BRANCH)], &[(980, BRANCH)]);
+        f.trees[0].families = vec![Family::Gpt];
+        let seat = &mut f.hosts[0].seats[0];
+        seat.family = Family::Gpt;
+        seat.model = "gpt-6.2-sol".into();
+        let action = fx.run(f.plan(&fx.gh, &ready(980, FIRST))).await.unwrap();
+        assert!(matches!(action, Action::Forward { .. }), "{action:?}");
     }
 }
