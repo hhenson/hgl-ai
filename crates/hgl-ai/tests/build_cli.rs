@@ -2099,6 +2099,28 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         );
     }
     git(&src, &["remote", "set-url", "origin", &origin]);
+    let spaced = hub.dir.0.join("core checkout ");
+    std::fs::create_dir_all(&spaced).unwrap();
+    git(&spaced, &["init", "--quiet", "-b", "main"]);
+    git(
+        &spaced,
+        &["commit", "--quiet", "--allow-empty", "-m", "seed"],
+    );
+    git(
+        &spaced,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://forge.example.test/owner/hgl_core.git",
+        ],
+    );
+    let mismatch = rejected(&spaced, "w1");
+    assert!(
+        !mismatch.status.success() && text(&mismatch).contains("checkout belongs to hgl_core"),
+        "{}",
+        text(&mismatch)
+    );
     // The caller has staged a bundle when the envelope check rejects notify.
     let invalid = rejected(&src, "owner");
     assert!(
@@ -2283,6 +2305,110 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
             "{summary}"
         );
     }
+}
+
+/// hgl-ai#2219: a task clone of a local origin cache does not auto-route a private
+/// commit. Its `refs/remotes/origin` tracks the cache, not the builder's configured remote.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn a_private_commit_in_a_local_origin_cache_stays_local() {
+    let Some(hub) = Hub::start("local-origin-cache") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let remotes = hub.dir.0.join("remotes");
+    std::fs::create_dir_all(&remotes).unwrap();
+    git(
+        &remotes,
+        &["init", "--quiet", "--bare", "-b", "main", "demo.git"],
+    );
+    let upstream = remotes.join("demo.git");
+    let seed = hub.dir.0.join("seed");
+    git(
+        &hub.dir.0,
+        &["clone", "--quiet", &upstream.display().to_string(), "seed"],
+    );
+    std::fs::write(seed.join("file"), "initial\n").unwrap();
+    git(&seed, &["add", "file"]);
+    git(&seed, &["commit", "--quiet", "-m", "initial"]);
+    git(&seed, &["push", "--quiet", "origin", "main"]);
+
+    let cache = hub.dir.0.join("source-cache");
+    git(
+        &hub.dir.0,
+        &[
+            "clone",
+            "--quiet",
+            &upstream.display().to_string(),
+            cache.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(cache.join("private"), "private\n").unwrap();
+    git(&cache, &["add", "private"]);
+    git(&cache, &["commit", "--quiet", "-m", "private"]);
+    let private = git(&cache, &["rev-parse", "HEAD"]);
+
+    let task = hub.dir.0.join("work/w1/demo-7");
+    std::fs::create_dir_all(&task).unwrap();
+    let src = task.join("src");
+    git(&task, &["clone", "--quiet", cache.to_str().unwrap(), "src"]);
+    assert_eq!(git(&src, &["rev-parse", "HEAD"]), private);
+    assert!(
+        git(&src, &["for-each-ref", "refs/remotes/origin/"]).contains(&private),
+        "the task clone's local origin ref points at the private commit"
+    );
+    hgl_ai_tree::write_task(
+        &task,
+        &hgl_ai_tree::TaskFile {
+            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
+            repo: "demo".into(),
+            issue: 7,
+            review: false,
+            head: None,
+            branch: Some("task".into()),
+            base: "origin/main".into(),
+            main: Some(private.clone()),
+            start: private.clone(),
+            created_at: "20261207T000000Z".into(),
+            conflicts: Vec::new(),
+            stamp: None,
+            earlier_fetched: false,
+            set: Vec::new(),
+            sessions: Default::default(),
+            seq: None,
+            handoff_seq: None,
+            assign_seq: None,
+            assign_done_seq: None,
+            sequence_start: None,
+            families: Vec::new(),
+            class: None,
+            class_seq: None,
+            local_branch: None,
+        },
+    )
+    .unwrap();
+    let recipe = hub.dir.0.join("demo.toml");
+    std::fs::write(
+        &recipe,
+        "repo = 'demo'\n[[step]]\nname = 'it'\nrun = 'true'\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let o = hub.run(&["build", "recipe", "import", recipe.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o));
+
+    let o = hub
+        .cmd(&["--json", "build", "run", "demo", "--steps", "it"])
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "local-cache")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{summary}");
+    assert_eq!(summary["head"], private, "{summary}");
+    assert!(summary["builder_job"].is_null(), "{summary}");
 }
 
 /// Carbon's finding 7 on #12: a detached build inside an agent turn would end with the

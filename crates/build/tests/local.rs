@@ -1266,6 +1266,44 @@ fn a_local_origin_originless_bare_hop_keeps_the_known_identity() {
     assert!(s.steps.is_empty(), "{:?}", s.steps);
 }
 
+/// hgl-ai#2219: a percent-escaped file origin falls back to the decoded checkout path
+/// when its bare origin has no origin remote.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_encoded_file_url_uses_the_decoded_bare_name() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bare = root.join("hgl_core.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+    let encoded = bare.display().to_string().replace('_', "%5F");
+    let review = root.join("review");
+    checkout_with_origin(&review, &format!("file://{encoded}"));
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::NotRun, "{:?}", s.reason);
+    let reason = s.reason.unwrap_or_default();
+    assert!(reason.contains("hgl_core"), "{reason}");
+    assert!(reason.contains("hgl-ai"), "{reason}");
+    assert!(s.steps.is_empty(), "{:?}", s.steps);
+}
+
+/// hgl-ai#2219: an unprefixed relative origin with a slash before its colon is a local
+/// path as Git classifies it.
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_relative_path_with_a_colon_resolves() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let review = root.join("review");
+    checkout_with_origin(&review, "cache/source:mirror");
+    let source = review.join("cache/source:mirror");
+    checkout_with_origin(&source, "https://forge.example.test/owner/hgl-ai.git");
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+}
+
 /// hgl-ai#1196: a plain directory is no repository's checkout, even inside another
 /// repository's tree (a test fixture under a target dir in a checkout, as on GitHub CI).
 /// The enclosing repository's origin names another repository, and the recipe still runs.

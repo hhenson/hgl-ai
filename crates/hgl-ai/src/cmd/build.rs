@@ -345,7 +345,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Run(mut a) => {
             if a.platform.is_none()
                 && in_turn()
-                && let Some(head) = pushed_task_head(&a)
+                && let Some(head) = pushed_task_head(ctx, &a)
             {
                 a.platform = Some(Target::Auto);
                 a.head = Some(head);
@@ -434,7 +434,7 @@ fn task_dir() -> Option<PathBuf> {
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
     let o = Git::default().output(dir, args).ok()?;
-    o.ok.then(|| o.stdout.trim().to_string())
+    o.ok.then(|| o.stdout.trim_end_matches(['\r', '\n']).to_string())
 }
 
 fn initialize_task_submodules(src: &Path) -> anyhow::Result<()> {
@@ -517,10 +517,6 @@ fn resolved_repo_with(
     git: &impl Fn(&str, &[&str]) -> Option<String>,
 ) -> Option<String> {
     driver::repo_at(&src.to_string_lossy(), git)
-}
-
-fn resolved_repo(src: &Path) -> Option<String> {
-    resolved_repo_with(src, &|dir, args| git_out(Path::new(dir), args))
 }
 
 fn repo_name_with(
@@ -1512,7 +1508,7 @@ fn worktree_repo_mismatch(
 
 /// Only clean, published task commits travel. Leave local options, unknown
 /// origins and work in progress on the existing foreground/snapshot paths.
-fn pushed_task_head(a: &RunArgs) -> Option<String> {
+fn pushed_task_head(ctx: &Ctx, a: &RunArgs) -> Option<String> {
     if a.dir.is_some()
         || a.recipe.is_some()
         || a.recipe_rev.is_some()
@@ -1530,8 +1526,17 @@ fn pushed_task_head(a: &RunArgs) -> Option<String> {
     let root = task_dir()?;
     let task = hgl_ai_tree::read_task(&root).ok()?;
     let src = root.join("src");
-    if resolved_repo(&src)? != task.repo
-        || a.repo.as_ref().is_some_and(|r| r != &task.repo)
+    let origin = git_out(&src, &["remote", "get-url", "origin"])?;
+    if driver::repo_from_url(&origin)? != task.repo {
+        return None;
+    }
+    if driver::is_local_origin(&origin) {
+        let cfg = ctx.load_config().ok()?;
+        if super::builder::configured_clone_url(&cfg, &task.repo) != origin {
+            return None;
+        }
+    }
+    if a.repo.as_ref().is_some_and(|r| r != &task.repo)
         || a.issue != 0 && a.issue != task.issue
         || !git_out(
             &src,
@@ -3278,6 +3283,29 @@ mod tests {
             &core,
         )
         .expect("cross-repository checkout is refused");
+        assert!(why.contains("hgl_core"), "{why}");
+    }
+
+    /// hgl-ai#2219: a worktree root that ends in a space is not trimmed; the guard
+    /// compares the exact checkout path to the requested repository.
+    #[test]
+    fn worktree_guard_preserves_a_trailing_space_checkout_path() {
+        let git = |dir: &str, args: &[&str]| match args {
+            ["rev-parse", "--show-toplevel"] if dir == "/work/core checkout " => {
+                Some("/work/core checkout \n".to_owned())
+            }
+            ["rev-parse", "--show-prefix"] if dir == "/work/core checkout " => Some(String::new()),
+            ["rev-parse", "--is-bare-repository"] if dir == "/work/core checkout " => {
+                Some("false".to_owned())
+            }
+            ["remote", "get-url", "origin"] if dir == "/work/core checkout " => {
+                Some("https://forge.example.test/owner/hgl_core.git".to_owned())
+            }
+            _ => None,
+        };
+        let why =
+            worktree_repo_mismatch("hgl-ai", "hgl-ai", Path::new("/work/core checkout "), &git)
+                .expect("the trailing-space checkout is a mismatch");
         assert!(why.contains("hgl_core"), "{why}");
     }
 
