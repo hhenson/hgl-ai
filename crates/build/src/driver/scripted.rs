@@ -449,7 +449,7 @@ paths = ['crates/**']
         seen.lock().unwrap().push((step.name.clone(), given));
         pass()
     });
-    for gate in [false, true] {
+    for (gate, gate_rerun) in [(false, false), (true, false), (false, true)] {
         seen.lock().unwrap().clear();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().display().to_string();
@@ -468,6 +468,7 @@ paths = ['crates/**']
                 full: false,
             },
             gate,
+            gate_rerun,
             log_dir: tmp.path().join("logs"),
             ..Default::default()
         };
@@ -492,7 +493,7 @@ paths = ['crates/**']
                 "HGL_AI_CHANGED_ALL=".to_owned(),
             ]
         };
-        let test = if gate {
+        let test = if gate || gate_rerun {
             empty()
         } else {
             vec![
@@ -510,9 +511,9 @@ paths = ['crates/**']
             "gate {gate}"
         );
         let counts: Vec<_> = s.steps.iter().map(|st| st.changed_paths).collect();
-        let want = if gate { None } else { Some(2) };
+        let want = if gate || gate_rerun { None } else { Some(2) };
         assert_eq!(counts, [None, want, None], "gate {gate}");
-        assert_eq!(s.narrowed(), !gate);
+        assert_eq!(s.narrowed(), !(gate || gate_rerun));
         assert!(!s.ran_full());
     }
 }

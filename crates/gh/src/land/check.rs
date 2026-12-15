@@ -1035,13 +1035,33 @@ fn verdicts_found(f: &Facts, main: &str, snapshot: &policy::Snapshot<'_>, out: &
             detail.map(|d| format!(": {d}")).unwrap_or_default()
         ));
     }
-    let passed = builds
-        .passes
-        .into_iter()
-        .map(|(name, v)| format!("{name} pass {v}"))
-        .collect::<Vec<_>>();
-    out.held
-        .push(format!("on main {main}: {}", passed.join("; ")));
+    // Put every platform's evidence before optional details in the bounded line.
+    let mut ids = Vec::new();
+    let mut details = Vec::new();
+    for (name, raw) in builds.passes {
+        let mut evidence = format!("{name} pass");
+        if let Some(v) = hgl_ai_proto::build::VerdictValue::parse(raw)
+            && let Some(id) = v.id
+        {
+            evidence.push_str(&format!(" {id}"));
+            let mut reason = v.reason.as_deref().unwrap_or_default();
+            if let Some(prior) = reason.strip_prefix("supersedes ") {
+                let (failed, rest) = prior.split_once(", ").unwrap_or((prior, ""));
+                if hgl_ai_proto::build::check_build_id(failed).is_ok() {
+                    evidence.push_str(&format!(" supersedes {failed}"));
+                    reason = rest;
+                }
+            }
+            if !reason.is_empty() {
+                details.push(format!("{name} {reason}"));
+            }
+        } else {
+            details.push(format!("{name} {raw}"));
+        }
+        ids.push(evidence);
+    }
+    ids.extend(details);
+    out.held.push(format!("on main {main}: {}", ids.join("; ")));
 }
 
 /// The tier label and the stack, as [`crate::gate::decide`] judges them.
