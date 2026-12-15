@@ -415,6 +415,21 @@ async fn train_follows_a_third_attempt_handed_off_between_placement_and_run_read
 }
 
 #[tokio::test]
+async fn train_discards_the_expired_verdict_when_a_third_attempt_moves_before_placement() {
+    retiring_third_attempt(Retirement::AfterVerdict).await;
+}
+
+#[tokio::test]
+async fn train_rejects_a_third_attempt_when_the_current_delivery_has_expired() {
+    retiring_third_attempt(Retirement::Expired).await;
+}
+
+#[tokio::test]
+async fn train_follows_a_third_attempt_that_returns_during_placement_revalidation() {
+    retiring_third_attempt(Retirement::Return).await;
+}
+
+#[tokio::test]
 async fn train_rejects_an_unconfirmed_builder_change_on_a_retiring_third_attempt() {
     retiring_third_attempt(Retirement::WrongBuilder).await;
 }
@@ -426,6 +441,9 @@ enum Retirement {
     Shared,
     Superseded,
     Handoff,
+    AfterVerdict,
+    Expired,
+    Return,
     WrongBuilder,
 }
 
@@ -441,23 +459,36 @@ async fn last_build_delivery(bus: &Bus, inbox: Seat, expected: usize) -> ActiveB
     }
 }
 
-async fn move_running_attempt(t: &Rig, active: &ActiveBuild) -> Summary {
+async fn move_running_attempt(
+    t: &Rig,
+    active: &ActiveBuild,
+    dest: &str,
+    count: usize,
+) -> ActiveBuild {
     let bus = &t.r.b;
-    let source = Rig::idle_builder(&t.r).await;
-    let mut spare = source.clone();
-    spare.label = "spare".into();
-    spare.inbox = builder_inbox(&spare.label).unwrap();
-    bus.builder_put(&spare).await.unwrap();
+    let host = t.run(&active.job).await.host;
+    let source = bus
+        .builders()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|b| b.label == host)
+        .unwrap();
     crate::power::recover_build(bus, &t.s, &source, active)
         .await
         .unwrap();
-    let ActiveBuild { seq, job } = last_build_delivery(bus, spare.inbox, 1).await;
-    assert_eq!(job, active.job);
-    let mut run = t.run(&job).await;
-    assert_eq!(run.host, spare.label);
+    let next = last_build_delivery(bus, builder_inbox(dest).unwrap(), count).await;
+    assert_eq!(next.job, active.job);
+    assert!(next.seq > active.seq);
+    let mut run = t.run(&next.job).await;
+    assert_eq!(run.host, dest);
     run.status = BuildStatus::Running;
-    assert!(runs::run_put_claimed(bus, &run, &job, seq).await.unwrap());
-    run
+    assert!(
+        runs::run_put_claimed(bus, &run, &next.job, next.seq)
+            .await
+            .unwrap()
+    );
+    next
 }
 
 async fn retire_third_attempt(t: &Rig, stopped: bool) -> (Fixture, ActiveBuild) {
@@ -527,6 +558,13 @@ async fn retiring_third_attempt(case: Retirement) {
         run.host = "spare".into();
         runs::run_put(bus, &run).await.unwrap();
     }
+    if matches!(case, AfterVerdict | Expired) {
+        assert!(
+            runs::verdict_put_claimed(bus, job, &run, Some("20000101T000000Z".into()), active.seq)
+                .await
+                .unwrap()
+        );
+    }
     let car = test_car(if shared { 6 } else { 7 }, &t.r.head);
     let gate = GateAdapter {
         gh: &fx.gh,
@@ -538,28 +576,57 @@ async fn retiring_third_attempt(case: Retirement) {
     };
     let lost = CarGate::Failed(crate::gate::GateFailure::BuildNotRun);
     let (reader, writer) = match case {
-        Restored | Shared | Handoff => (CarGate::BuildWait, CarGate::BuildWait),
+        Restored | Shared | Handoff | AfterVerdict | Return => {
+            (CarGate::BuildWait, CarGate::BuildWait)
+        }
         Superseded => (CarGate::BuildWait, lost),
-        Stopped | WrongBuilder => (lost.clone(), lost),
+        Stopped | Expired | WrongBuilder => (lost.clone(), lost),
     };
     let key = bus.state_keys("gate.build.").await.unwrap().remove(0);
     let revision = bus.state_get(&key).await.unwrap().unwrap().revision;
     let mut before = runs::run_revision(bus, &job.id).await.unwrap();
     let inspect = fx.run(Box::pin(gate.inspect(&car, &t.main)));
-    let result = if case == Handoff {
-        let pause = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let result = if matches!(case, Handoff | AfterVerdict | Return) {
+        use crate::builds::{AFTER_PLACEMENT, AFTER_SUMMARY, AFTER_VERDICT};
+        use std::cell::Cell;
+
+        let mut spare = Rig::idle_builder(&t.r).await;
+        spare.label = "spare".into();
+        spare.inbox = builder_inbox(&spare.label).unwrap();
+        bus.builder_put(&spare).await.unwrap();
+        // Start on an already moved delivery so returning to the same
+        // builder changes only the generation of the observed placement.
+        let mut delivery = if case == Return {
+            move_running_attempt(&t, &active, "spare", 1).await
+        } else {
+            active.clone()
+        };
+        let pause = std::sync::Arc::new(crate::builds::ReadPause::default());
+        let first = if case == AfterVerdict {
+            &AFTER_VERDICT
+        } else {
+            &AFTER_PLACEMENT
+        };
+        let inspect = first.scope(Cell::new(Some(pause.clone())), inspect);
         let mut read = Box::pin(
-            crate::builds::AFTER_PLACEMENT
-                .scope(std::cell::Cell::new(Some(pause.clone())), inspect),
+            AFTER_SUMMARY.scope(Cell::new((case == Return).then(|| pause.clone())), inspect),
         );
-        tokio::select! {
-            _ = pause.wait() => {}
-            result = &mut read => panic!("missed placement read: {result:?}"),
+        let hops: &[(&str, usize)] = if case == Return {
+            &[("parked", 4), ("spare", 2)]
+        } else {
+            &[("spare", 1)]
+        };
+        for &(dest, count) in hops {
+            tokio::select! {
+                _ = pause.reached.notified() => {}
+                result = &mut read => panic!("missed handoff to {dest}: {result:?}"),
+            }
+            delivery = move_running_attempt(&t, &delivery, dest, count).await;
+            pause.resume.notify_one();
         }
-        run = move_running_attempt(&t, &active).await;
+        run = t.run(job).await;
         before = runs::run_revision(bus, &job.id).await.unwrap();
-        let (_, result) = tokio::join!(pause.wait(), read);
-        result
+        read.await
     } else {
         inspect.await
     };
@@ -616,7 +683,10 @@ async fn retiring_third_attempt(case: Retirement) {
         assert_eq!(restored["asked"]["asks"], 3);
         assert_eq!(t.run(job).await, run);
     }
-    assert_eq!(t.jobs().await.len(), 3);
+    // A return to parked redelivers the third job, without a fourth ask.
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), if case == Return { 4 } else { 3 });
+    assert!(jobs[2..].iter().all(|j| j == job));
     t.r.stop().await;
 }
 

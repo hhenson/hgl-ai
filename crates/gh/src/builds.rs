@@ -690,6 +690,15 @@ async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<Verd
     Ok((raw, v))
 }
 
+#[derive(PartialEq, Eq)]
+struct Placement<'a> {
+    id: &'a str,
+    label: String,
+    // A later delivery can return to the same builder.
+    through: Option<u64>,
+    displaced_verdict: bool,
+}
+
 /// Follow the original request across builder handoffs, including a displaced
 /// verdict whose builder was cleared by effective_verdict.
 async fn observed_build<'a>(
@@ -697,7 +706,7 @@ async fn observed_build<'a>(
     origin: &Want<'_>,
     dispatch: Option<&'a Dispatch>,
     value: Option<&'a VerdictValue>,
-) -> Result<Option<(&'a str, String, bool)>> {
+) -> Result<Option<Placement<'a>>> {
     let Some(id) = dispatch
         .map(|d| d.asked.id.as_str())
         .or_else(|| value?.id.as_deref())
@@ -715,6 +724,11 @@ async fn observed_build<'a>(
         && m.job.issue == origin.pr
         && m.job.recipe_rev.is_none_or(|rev| rev == origin.recipe)
     {
+        // A handoff can displace the saved verdict after effective_verdict
+        // checked it. A demoted verdict already has no builder or deadline.
+        let displaced_verdict = value.is_some_and(|v| {
+            v.id.as_deref() == Some(id) && v.builder.is_some() && !m.owns_verdict(v)
+        });
         let label = match m.to.or(m.from) {
             Some(label) => Some(label),
             None => store::run_get(bus, id)
@@ -723,17 +737,47 @@ async fn observed_build<'a>(
                 .filter(|s| s.status == BuildStatus::NotRun)
                 .map(|s| s.host),
         };
-        return Ok(label.map(|label| (id, label, true)));
+        return Ok(label.map(|label| Placement {
+            id,
+            label,
+            through: Some(m.through),
+            displaced_verdict,
+        }));
     }
     Ok(dispatch
         .map(|d| &d.asked.builder)
         .or_else(|| value?.builder.as_ref())
-        .map(|label| (id, label.clone(), false)))
+        .map(|label| Placement {
+            id,
+            label: label.clone(),
+            through: None,
+            displaced_verdict: false,
+        }))
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
+#[derive(Default)]
+pub(crate) struct ReadPause {
+    pub reached: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+type PauseOnce = std::cell::Cell<Option<Arc<ReadPause>>>;
+
+#[cfg(all(test, feature = "integration-tests"))]
 tokio::task_local! {
-    pub(crate) static AFTER_PLACEMENT: std::cell::Cell<Option<Arc<tokio::sync::Barrier>>>;
+    pub(crate) static AFTER_VERDICT: PauseOnce;
+    pub(crate) static AFTER_PLACEMENT: PauseOnce;
+    pub(crate) static AFTER_SUMMARY: PauseOnce;
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+async fn pause_read(point: &'static tokio::task::LocalKey<PauseOnce>) {
+    if let Ok(Some(pause)) = point.try_with(std::cell::Cell::take) {
+        pause.reached.notify_one();
+        pause.resume.notified().await;
+    }
 }
 
 /// A verdict as the console shows it: `pass`, `fail`, `queued`, `building`, `not run` or
@@ -831,7 +875,7 @@ pub(crate) async fn observe(
         ours.as_ref(),
     ))
     .await?
-    .map(|(id, label, _)| (id.to_owned(), label));
+    .map(|p| (p.id.to_owned(), p.label));
     let of = |state: &'static str, asked: Option<(String, String)>| {
         let (job, builder) = asked.unzip();
         Observed {
@@ -1366,42 +1410,42 @@ async fn resolve(
     }
     let value = value.as_ref();
     let a = dispatch.as_ref().map(|d| &d.asked);
+    #[cfg(all(test, feature = "integration-tests"))]
+    pause_read(&AFTER_VERDICT).await;
     let placement = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
     #[cfg(all(test, feature = "integration-tests"))]
-    if let Ok(Some(pause)) = AFTER_PLACEMENT.try_with(std::cell::Cell::take) {
-        pause.wait().await;
-        pause.wait().await;
-    }
-    let moved = placement.as_ref().is_some_and(|(_, _, moved)| *moved);
-    let observed = placement
-        .as_ref()
-        .map(|(id, label, _)| (*id, label.as_str()));
-    let run = match observed {
-        Some((id, label)) => {
-            let run = store::run_get(bus, id)
-                .await
-                .map_err(store_err)?
-                .filter(|s| {
-                    s.repo == w.repo
-                        && s.head.as_deref() == Some(w.head)
-                        && s.base.as_deref() == Some(w.main)
-                });
-            // A handoff can commit between the placement and summary reads.
-            // Retry the whole lookup only if the verified placement changed.
-            if train
-                && run.as_ref().is_some_and(|s| s.host != label)
-                && Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?
-                    != placement
-            {
-                return Err(Error::Bus(BusError::Conflict {
-                    key: pair.into(),
-                    expected: revision,
-                }));
-            }
-            run.filter(|s| s.host == label)
-        }
+    pause_read(&AFTER_PLACEMENT).await;
+    let run = match &placement {
+        Some(p) => store::run_get(bus, p.id)
+            .await
+            .map_err(store_err)?
+            .filter(|s| {
+                s.repo == w.repo
+                    && s.head.as_deref() == Some(w.head)
+                    && s.base.as_deref() == Some(w.main)
+            }),
         None => None,
     };
+    #[cfg(all(test, feature = "integration-tests"))]
+    pause_read(&AFTER_SUMMARY).await;
+    let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
+    let expired = ours.is_some_and(|v| v.expired(&utc_now_stamp()));
+    if train && let Some(p) = &placement {
+        // A handoff can race either read. Recheck a suspect summary or
+        // deadline even when a new delivery could be on the same host.
+        let recheck = expired || run.as_ref().is_some_and(|s| s.host != p.label);
+        if p.displaced_verdict
+            || recheck
+                && Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?
+                    != placement
+        {
+            return Err(Error::Bus(BusError::Conflict {
+                key: pair.into(),
+                expected: revision,
+            }));
+        }
+    }
+    let run = run.filter(|s| placement.as_ref().is_some_and(|p| p.label == s.host));
     let retiring = dispatch.as_ref().is_some_and(|d| d.retiring);
     let recoverable_retirement = retiring
         && dispatch.as_ref().zip(run.as_ref()).is_some_and(|(d, run)| {
@@ -1417,8 +1461,6 @@ async fn resolve(
                 .is_some_and(|d| d.asked_ahead || d.ahead_priority)
     });
     let memory = builds.and_then(|b| b.asked(w));
-    let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
-    let now = utc_now_stamp();
     let mut avoid = None;
     let mut lost = None;
     let mut attempts = a.map_or(0, |a| a.asks);
@@ -1426,7 +1468,9 @@ async fn resolve(
     // The keys of the steps a build that lacked an SDK selected, for its one retry.
     let mut lacked = std::collections::BTreeSet::new();
     let mut lacked_run = None;
-    if let Some((id, label)) = observed {
+    if let Some(p) = &placement {
+        let (id, label) = (p.id, p.label.as_str());
+        let moved = p.through.is_some();
         let queued = run
             .as_ref()
             .is_some_and(|s| s.status == BuildStatus::Queued);
@@ -1519,7 +1563,7 @@ async fn resolve(
                 return take_over(bus, pair, d.clone(), revision, lock, queued).await;
             }
             return Ok(VerdictState::Building(format!("paused {id} on {label}")));
-        } else if ours.is_some_and(|v| v.expired(&now)) {
+        } else if expired {
             lost = Some(format!("{id} on {label} ran past its bound"));
         } else if run.as_ref().is_some_and(|s| s.status.is_final()) {
             // A final verdict is published before the summary. Re-read across the race.
