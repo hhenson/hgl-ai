@@ -38,6 +38,32 @@ async fn lander_retirement_expires_only_the_observed_ask_and_its_marker(layout: 
     );
 }
 
+// The lander can reach the slot through overlapping account imports. The
+// returned revision must still be the one a stopped dispatch can replace.
+async fn fenced_submission_returns_one_revision_per_call(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let bus = hub.as_role(HubRole::Lander).await;
+    let filter = Bus::state_filter("landing.alpha.");
+    let epoch = bus.state_put("landing.alpha.e", "first").await.unwrap();
+    bus.fence_check(&filter, "landing.alpha.p").await.unwrap();
+    let key = format!("{}1.alpha", hgl_ai_proto::LANDER_SUBMISSION_PREFIX);
+    let submit = || bus.fenced_write(&key, Some("pending"), &filter, epoch);
+    let first = submit().await.unwrap();
+    assert_eq!(bus.state_get(&key).await.unwrap().unwrap().revision, first);
+    let next = submit().await.unwrap();
+    assert!(next > first);
+    assert!(matches!(
+        bus.state_update(&key, "stopped", first).await,
+        Err(BusError::Conflict { .. })
+    ));
+    bus.state_update(&key, "stopped", next).await.unwrap();
+    bus.state_put("landing.alpha.e", "second").await.unwrap();
+    assert!(matches!(submit().await, Err(BusError::Fenced { .. })));
+}
+
 async fn state_put_get_delete_with_revisions(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
         return;
@@ -917,6 +943,7 @@ live_cases! { deployed_single_account: OldUsers; { coordination_reads_use_grante
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     lander_retirement_expires_only_the_observed_ask_and_its_marker,
+    fenced_submission_returns_one_revision_per_call,
     state_put_get_delete_with_revisions,
     state_exists_does_not_decode,
     the_fence_refuses_a_former_holder,

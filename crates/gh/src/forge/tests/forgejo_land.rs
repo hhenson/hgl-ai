@@ -56,6 +56,7 @@ impl Transport for LandingTransport {
 #[cfg(feature = "integration-tests")]
 struct Fx {
     repos: Arc<Repos>,
+    repo: &'static str,
     fake: Arc<Fake>,
     owner: String,
     _dir: tempfile::TempDir,
@@ -70,12 +71,17 @@ impl Fx {
     }
 
     fn owned(owner: &str) -> Self {
+        Self::for_repo(owner, "alpha")
+    }
+
+    fn for_repo(owner: &str, repo: &'static str) -> Self {
         let repos = Arc::new(Repos::new());
         let dir = tempfile::tempdir().unwrap();
         let tok = write_secret_file(dir.path(), "lander.tok", TOKEN);
         let profile = write_secret_file(dir.path(), "profile.tok", PROFILE);
         Self {
-            fake: Fake::landing(repos.clone(), owner, API),
+            fake: Fake::landing(repos.clone(), owner, repo, API),
+            repo,
             repos,
             owner: owner.into(),
             _dir: dir,
@@ -93,7 +99,7 @@ impl Fx {
         let f = ForgejoForge::with_transport(
             Arc::new(LandingTransport(self.fake.clone())),
             ResolvedRepo::new(
-                "alpha",
+                self.repo,
                 ForgeProvider::Forgejo,
                 self.owner.clone(),
                 WEB,
@@ -116,7 +122,12 @@ impl Fx {
     }
 
     fn target(&self, n: u64) -> LandingTarget {
-        LandingTarget::from_full(&format!("{}/alpha", self.owner), n, &self.repos.head(n)).unwrap()
+        LandingTarget::from_full(
+            &format!("{}/{}", self.owner, self.repo),
+            n,
+            &self.repos.head(n),
+        )
+        .unwrap()
     }
 }
 
@@ -1218,10 +1229,15 @@ fn land_opts() -> LandOpts {
 /// `landed.log`'s lines for `alpha #n`.
 #[cfg(feature = "integration-tests")]
 async fn logged(bus: &Bus, n: u64) -> Vec<String> {
+    logged_for(bus, "alpha", n).await
+}
+
+#[cfg(feature = "integration-tests")]
+async fn logged_for(bus: &Bus, repo: &str, n: u64) -> Vec<String> {
     bus.state_get(crate::state::KEY_LANDED)
         .await
         .unwrap()
-        .map(|e| progress::log_merges_of(&e.value, "alpha", n))
+        .map(|e| progress::log_merges_of(&e.value, repo, n))
         .unwrap_or_default()
 }
 

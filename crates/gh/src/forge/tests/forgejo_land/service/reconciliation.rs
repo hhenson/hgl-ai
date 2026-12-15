@@ -15,7 +15,7 @@ async fn take_over(r: &Rig) -> LandLock {
 }
 
 async fn intent(r: &Rig) -> crate::progress::Progress {
-    crate::progress::read(&r.b, "alpha", 7)
+    crate::progress::read(&r.b, r.fx.repo, 7)
         .await
         .unwrap()
         .unwrap()

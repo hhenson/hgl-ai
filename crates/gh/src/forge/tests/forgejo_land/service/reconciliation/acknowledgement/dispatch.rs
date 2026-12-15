@@ -530,6 +530,11 @@ async fn displaced_before_submission_releases_peer_after_withdrawal() {
 
 async fn rejected_primary() -> Rig {
     let r = Rig::new().await;
+    reject_push(&r).await;
+    r
+}
+
+async fn reject_push(r: &Rig) {
     r.receipt(&r.head).await;
     r.ask().await;
     let repos = &r.fx.repos;
@@ -537,12 +542,28 @@ async fn rejected_primary() -> Rig {
     std::fs::write(&lock, "").unwrap();
     r.round().await;
     std::fs::remove_file(lock).unwrap();
-    let stage = intent(&r).await.staged.unwrap();
+    let stage = intent(r).await.staged.unwrap();
     assert_eq!(repos.staged(7), Some(stage.merge));
     assert_eq!(repos.main(), repos.base);
     assert_eq!(repos.mirror_main(), repos.base);
-    assert_eq!(posts(&r), 0);
-    r
+    assert_eq!(posts(r), 0);
+}
+
+#[tokio::test]
+async fn dispatch_with_production_length_repository_names() {
+    for (repo, accounts) in [("app_spec", false), ("app-compiler", true)] {
+        let r = Rig::for_repo(repo, accounts).await;
+        reject_push(&r).await;
+        let stage = intent(&r).await.staged.unwrap();
+        assert!(!stage.before_push, "{repo} never reached Git submission");
+        let id = stage.submission_id.unwrap();
+        let slot = crate::land::service::submission_key(repo, id.store);
+        let entry = r.b.state_get(&slot).await.unwrap().unwrap();
+        assert_eq!(entry.value, format!("stopped {}", id.revision));
+        r.at(1).await;
+        r.at(2).await;
+        r.assert_once().await;
+    }
 }
 
 #[tokio::test]

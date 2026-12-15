@@ -1178,9 +1178,15 @@ everything kept.
 
 The service records the staged SHA and `before_push` under the landing lease.
 Under that fence it writes `pending` to
-`controller.runbook.lander.submission.<store>.<repo>`. The store is the
-creation time of the HGL_STATE stream in Unix nanoseconds, read before and
-after the write. A change stops dispatch. Clearing `before_push` saves
+`controller.runbook.lander.submission.<store>.<repo>` when that key fits
+HGL_STATE. For longer keys, keep the same prefix and replace `<store>.<repo>`
+with the first 20 bytes of the full key's SHA-256 digest encoded as unpadded
+base64url. The resulting key is 64 characters. Each fenced state write
+uses a fresh JetStream message ID so that overlapping account imports
+deliver one revision and a later call checks the fence again.
+
+The store is the creation time of the HGL_STATE stream in Unix nanoseconds,
+read before and after the write. A change stops dispatch. Clearing `before_push` saves
 both the store and revision with the staged SHA as `submission_id`.
 Only then does it make the final hold, Notes and lease checks. If a check
 stops dispatch or Git explicitly rejects the exact ref update, the worker

@@ -38,6 +38,10 @@ impl Rig {
     }
 
     async fn with_accounts(accounts: bool) -> Self {
+        Self::for_repo("alpha", accounts).await
+    }
+
+    async fn for_repo(repo: &'static str, accounts: bool) -> Self {
         let mut users = Registry::default();
         let admin = users.issue("admin", Role::Admin, false).unwrap();
         let worker = users.issue("worker", Role::Seat, false).unwrap();
@@ -63,14 +67,14 @@ impl Rig {
         let seat = connect(&worker).await;
         let lander = connect(&landing).await;
         let mut s = settings();
-        let fx = Fx::owned(&s.owner);
+        let fx = Fx::for_repo(&s.owner, repo);
         let head = fx.repos.head(7);
-        s.repos = vec!["alpha".into()];
+        s.repos = vec![repo.into()];
         s.pins.clear();
         s.resolved_repos
-            .insert("alpha".into(), fx.forge().resolved().clone());
+            .insert(repo.into(), fx.forge().resolved().clone());
         s.repo_credentials.insert(
-            "alpha".into(),
+            repo.into(),
             RoleCredential {
                 role: Some("lander".into()),
                 token_file: Some(fx.tok.clone()),
@@ -82,21 +86,21 @@ impl Rig {
         git(bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
         let http = GitHttp::serve(
             bare,
-            "org/alpha.git",
-            forge::git_read_header(&s, "alpha").unwrap(),
+            &format!("org/{repo}.git"),
+            forge::git_read_header(&s, repo).unwrap(),
         )
         .await;
-        s.resolved_repos.get_mut("alpha").unwrap().clone_url = http.url.clone();
+        s.resolved_repos.get_mut(repo).unwrap().clone_url = http.url.clone();
         s.landing_mirrors
-            .insert("alpha".into(), fx.repos.mirror.display().to_string());
-        let g = s.gates.entry("alpha".into()).or_default();
+            .insert(repo.into(), fx.repos.mirror.display().to_string());
+        let g = s.gates.entry(repo.into()).or_default();
         g.lander_serves = true;
         g.verdicts = vec!["linux".into()];
-        let recipe = "repo = 'alpha'\n[[step]]\nname = 'test'\nrun = 'true'\n";
-        let (_, rev) = hgl_ai_build::store::recipe_put(&b, recipe, None)
+        let recipe = format!("repo = '{repo}'\n[[step]]\nname = 'test'\nrun = 'true'\n");
+        let (_, rev) = hgl_ai_build::store::recipe_put(&b, &recipe, None)
             .await
             .unwrap();
-        crate::authors::record(&b, "alpha", 7, [7], [hgl_ai_proto::Family::Gpt])
+        crate::authors::record(&b, repo, 7, [7], [hgl_ai_proto::Family::Gpt])
             .await
             .unwrap();
         let r = Self {
@@ -120,7 +124,7 @@ impl Rig {
     }
 
     async fn verdict_for(&self, pr: u64, head: &str, main: &str, result: &str) {
-        let key = verdict_key("alpha", pr, "linux", head, main, self.rev);
+        let key = verdict_key(self.fx.repo, pr, "linux", head, main, self.rev);
         self.b
             .verdict_put(&key, &format!("{head} {main} {result}"))
             .await
@@ -138,6 +142,7 @@ impl Rig {
 
     async fn review_for(&self, pr: u64, head: &str, (seat, model): (&str, &str)) {
         let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
+        receipt.repo = self.fx.repo.into();
         receipt.pr = pr;
         receipt.reviewer = Seat::new(seat).unwrap();
         receipt.family = hgl_ai_proto::Family::Gpt;
@@ -150,7 +155,7 @@ impl Rig {
             NoteKind::Receipt,
             serde_json::to_string(&receipt).unwrap(),
         );
-        note.repo = Some("alpha".into());
+        note.repo = Some(self.fx.repo.into());
         note.issue = pr;
         note.head = Some(head.into());
         self.b.send(&note).await.unwrap();
@@ -170,11 +175,11 @@ impl Rig {
             Seat::new("operator").unwrap(),
             NoteKind::Note,
             format!(
-                "Land: alpha#{pr} head {}, --closes 999 --hygiene-read --dry-run",
-                self.head
+                "Land: {}#{pr} head {}, --closes 999 --hygiene-read --dry-run",
+                self.fx.repo, self.head
             ),
         );
-        note.repo = Some("alpha".into());
+        note.repo = Some(self.fx.repo.into());
         note.issue = pr;
         note.head = Some(self.head.clone());
         note
@@ -185,9 +190,9 @@ impl Rig {
             self.s.controller.clone(),
             Seat::new("operator").unwrap(),
             NoteKind::Note,
-            "Land update: alpha#7 withdrawn.",
+            format!("Land update: {}#7 withdrawn.", self.fx.repo),
         );
-        n.repo = Some("alpha".into());
+        n.repo = Some(self.fx.repo.into());
         n.issue = 7;
         n.head = Some(self.head.clone());
         self.b.send(&n).await.unwrap();
@@ -252,7 +257,7 @@ impl Rig {
         let mut service = Service::new(
             &self.s,
             &self.lander,
-            BTreeMap::from([("alpha".into(), crate::exec::GhCli::no_github())]),
+            BTreeMap::from([(self.fx.repo.into(), crate::exec::GhCli::no_github())]),
         )
         .unwrap();
         forge::test_transport::CURRENT
@@ -286,7 +291,10 @@ impl Rig {
     async fn assert_once(&self) {
         let main = assert_landed_once(&self.fx, 7, &self.fx.repos.base);
         assert_eq!(self.fx.repos.landings(), 1);
-        assert_eq!(logged(&self.b, 7).await, std::slice::from_ref(&main));
+        assert_eq!(
+            logged_for(&self.b, self.fx.repo, 7).await,
+            std::slice::from_ref(&main)
+        );
         assert!(
             self.b
                 .state_get(crate::state::KEY_MAIN)

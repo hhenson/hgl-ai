@@ -17,7 +17,45 @@ mod record;
 // itself so replacement between the last read and the CAS cannot redirect
 // a displaced worker's stop to a new attempt at the same revision.
 pub(crate) fn submission_key(repo: &str, store: i128) -> String {
-    format!("{}{store}.{repo}", hgl_ai_proto::LANDER_SUBMISSION_PREFIX)
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use hgl_ai_proto::{LANDER_SUBMISSION_PREFIX, check_state_key};
+
+    // Keep existing slots readable across restart. The prefix leaves 27
+    // characters for a single token, distinct from the dotted suffix.
+    let key = format!("{LANDER_SUBMISSION_PREFIX}{store}.{repo}");
+    if check_state_key(&key).is_ok() {
+        return key;
+    }
+    let digest = Sha256::digest(key.as_bytes());
+    let token = URL_SAFE_NO_PAD.encode(&digest[..20]);
+    format!("{LANDER_SUBMISSION_PREFIX}{token}")
+}
+
+#[test]
+fn submission_slots_bind_the_whole_repository_and_store_within_the_state_limit() {
+    use hgl_ai_proto::{LANDER_SUBMISSION_PREFIX, check_state_key};
+
+    let store = 1_800_000_000_000_000_000;
+    let boundary = submission_key("app_std", store);
+    assert_eq!(
+        boundary,
+        format!("{LANDER_SUBMISSION_PREFIX}{store}.app_std")
+    );
+    assert_eq!(boundary.len(), 64);
+    let repo = "a".repeat(64);
+    let keys = [
+        boundary,
+        submission_key("app_spec", store),
+        submission_key("app-compiler", store),
+        submission_key("app-compiler", store + 1),
+        submission_key(&repo, i128::MAX),
+        submission_key(&format!("{repo}b"), i128::MAX),
+    ];
+    for key in &keys {
+        check_state_key(key).unwrap();
+        assert!(key.starts_with(LANDER_SUBMISSION_PREFIX));
+    }
+    assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), keys.len());
 }
 
 pub(crate) async fn arm_submission(bus: &Bus, lock: &LandLock, repo: &str) -> Result<SubmissionId> {
