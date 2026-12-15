@@ -434,7 +434,15 @@ fn task_dir() -> Option<PathBuf> {
 
 fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
     let o = Git::default().output(dir, args).ok()?;
-    o.ok.then(|| o.stdout.trim_end_matches(['\r', '\n']).to_string())
+    o.ok.then(|| {
+        let out = o.stdout.strip_suffix('\n').unwrap_or(&o.stdout);
+        let out = if cfg!(windows) {
+            out.strip_suffix('\r').unwrap_or(out)
+        } else {
+            out
+        };
+        out.to_owned()
+    })
 }
 
 fn initialize_task_submodules(src: &Path) -> anyhow::Result<()> {
@@ -1532,7 +1540,10 @@ fn pushed_task_head(ctx: &Ctx, a: &RunArgs) -> Option<String> {
     }
     if driver::is_local_origin(&origin) {
         let cfg = ctx.load_config().ok()?;
-        if super::builder::configured_clone_url(&cfg, &task.repo) != origin {
+        let clone_url = super::builder::configured_clone_url(&cfg, &task.repo);
+        // A relative clone URL resolves against different directories on the requester
+        // and the builder, so equality of the strings does not prove the same source.
+        if clone_url != origin || !Path::new(&clone_url).is_absolute() {
             return None;
         }
     }
@@ -3306,6 +3317,29 @@ mod tests {
         let why =
             worktree_repo_mismatch("hgl-ai", "hgl-ai", Path::new("/work/core checkout "), &git)
                 .expect("the trailing-space checkout is a mismatch");
+        assert!(why.contains("hgl_core"), "{why}");
+    }
+
+    /// hgl-ai#2219: a literal trailing carriage return in a Unix checkout name is
+    /// preserved; only Git's LF delimiter is stripped.
+    #[test]
+    fn worktree_guard_preserves_a_trailing_carriage_return_path() {
+        let git = |dir: &str, args: &[&str]| match args {
+            ["rev-parse", "--show-toplevel"] if dir == "/work/core checkout\r" => {
+                Some("/work/core checkout\r\n".to_owned())
+            }
+            ["rev-parse", "--show-prefix"] if dir == "/work/core checkout\r" => Some(String::new()),
+            ["rev-parse", "--is-bare-repository"] if dir == "/work/core checkout\r" => {
+                Some("false".to_owned())
+            }
+            ["remote", "get-url", "origin"] if dir == "/work/core checkout\r" => {
+                Some("https://forge.example.test/owner/hgl_core.git".to_owned())
+            }
+            _ => None,
+        };
+        let why =
+            worktree_repo_mismatch("hgl-ai", "hgl-ai", Path::new("/work/core checkout\r"), &git)
+                .expect("the trailing-carriage-return checkout is a mismatch");
         assert!(why.contains("hgl_core"), "{why}");
     }
 

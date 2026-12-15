@@ -1304,6 +1304,25 @@ fn a_local_origin_relative_path_with_a_colon_resolves() {
     assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
 }
 
+/// hgl-ai#2219: a backslash is a literal Unix filename character, not a separator, so
+/// an originless bare `mirror\hgl_core.git` does not supply a false hgl_core identity.
+#[cfg(unix)]
+#[test]
+#[cfg(feature = "integration-tests")]
+fn a_local_origin_backslash_in_bare_name_is_not_a_separator() {
+    use hgl_ai_proto::build::BuildStatus;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bare = root.join("mirror\\hgl_core.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--quiet", "--bare", "-b", "main"]);
+    let encoded = bare.display().to_string().replace('\\', "%5C");
+    let review = root.join("review");
+    checkout_with_origin(&review, &format!("file://{encoded}"));
+    let s = local_recipe_summary(root, &review, "hgl-ai");
+    assert_eq!(s.status, BuildStatus::Pass, "{:?}", s.reason);
+}
+
 /// hgl-ai#1196: a plain directory is no repository's checkout, even inside another
 /// repository's tree (a test fixture under a target dir in a checkout, as on GitHub CI).
 /// The enclosing repository's origin names another repository, and the recipe still runs.

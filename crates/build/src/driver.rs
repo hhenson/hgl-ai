@@ -267,9 +267,15 @@ fn checkout_repo(exec: &dyn Executor, ws: &Workspace) -> Option<String> {
     resolve_checkout_repo(&ws.src, &git)
 }
 
-/// Strip Git's line terminator without trimming spaces that belong to a path.
+/// Strip Git's output delimiter without trimming path bytes (a Unix path may end
+/// with a carriage return before Git's LF).
 fn strip_line_ending(out: &str) -> &str {
-    out.trim_end_matches(['\r', '\n'])
+    let out = out.strip_suffix('\n').unwrap_or(out);
+    if cfg!(windows) {
+        out.strip_suffix('\r').unwrap_or(out)
+    } else {
+        out
+    }
 }
 
 /// Resolve the repository of `dir`, which may be a subdirectory of its checkout.
@@ -399,11 +405,11 @@ fn local_origin_path(url: &str, cwd: &str) -> Option<String> {
     Some(Path::new(cwd).join(url).display().to_string())
 }
 
-/// The repository name a decoded local checkout path carries.
+/// The repository name a decoded local checkout path carries, using the host's
+/// path basename semantics (a backslash is a filename character on Unix).
 fn repo_from_path(path: &str) -> Option<String> {
-    let path = path.trim_end_matches(['/', '\\']);
-    let last = path.rsplit(['/', '\\']).next()?;
-    let name = last.strip_suffix(".git").unwrap_or(last);
+    let name = Path::new(path).file_name()?.to_str()?;
+    let name = name.strip_suffix(".git").unwrap_or(name);
     hgl_ai_proto::build::check_repo(name).ok()?;
     Some(name.to_owned())
 }
@@ -1265,6 +1271,39 @@ mod tests {
                 Some("https://forge.example.test/owner/hgl_core.git"),
             );
         assert_eq!(nested.resolve("/work/review").as_deref(), Some("hgl_core"));
+    }
+
+    /// hgl-ai#2219: a literal trailing carriage return is part of a Unix checkout
+    /// name; only Git's LF output delimiter is stripped.
+    #[test]
+    fn a_trailing_carriage_return_checkout_path_is_preserved() {
+        let git = FakeGit::default()
+            .worktree(
+                "/work/core checkout \r",
+                Some("https://forge.example.test/owner/hgl_core.git"),
+            )
+            .toplevel("/work/core checkout \r", "/work/core checkout \r\n");
+        assert_eq!(
+            repo_at("/work/core checkout \r", &|dir, args| git.git(dir, args)).as_deref(),
+            Some("hgl_core")
+        );
+        let nested = FakeGit::default()
+            .worktree("/work/review", Some("/work/core checkout \r"))
+            .worktree(
+                "/work/core checkout \r",
+                Some("https://forge.example.test/owner/hgl_core.git"),
+            );
+        assert_eq!(nested.resolve("/work/review").as_deref(), Some("hgl_core"));
+    }
+
+    /// hgl-ai#2219: a backslash is part of a Unix filename, not a path separator.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_is_part_of_a_local_checkout_name_on_unix() {
+        let git = FakeGit::default()
+            .worktree("/work/review", Some("file:///work/mirror%5Chgl_core.git"))
+            .bare("/work/mirror\\hgl_core.git", None);
+        assert_eq!(git.resolve("/work/review"), None);
     }
 
     /// hgl-ai#2219: a local origin whose first slash precedes its colon is a local

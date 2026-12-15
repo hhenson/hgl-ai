@@ -2099,28 +2099,27 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         );
     }
     git(&src, &["remote", "set-url", "origin", &origin]);
-    let spaced = hub.dir.0.join("core checkout ");
-    std::fs::create_dir_all(&spaced).unwrap();
-    git(&spaced, &["init", "--quiet", "-b", "main"]);
-    git(
-        &spaced,
-        &["commit", "--quiet", "--allow-empty", "-m", "seed"],
-    );
-    git(
-        &spaced,
-        &[
-            "remote",
-            "add",
-            "origin",
-            "https://forge.example.test/owner/hgl_core.git",
-        ],
-    );
-    let mismatch = rejected(&spaced, "w1");
-    assert!(
-        !mismatch.status.success() && text(&mismatch).contains("checkout belongs to hgl_core"),
-        "{}",
-        text(&mismatch)
-    );
+    for name in ["core checkout ", "core checkout\r"] {
+        let dir = hub.dir.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "--quiet", "-b", "main"]);
+        git(&dir, &["commit", "--quiet", "--allow-empty", "-m", "seed"]);
+        git(
+            &dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://forge.example.test/owner/hgl_core.git",
+            ],
+        );
+        let mismatch = rejected(&dir, "w1");
+        assert!(
+            !mismatch.status.success() && text(&mismatch).contains("checkout belongs to hgl_core"),
+            "{name:?}: {}",
+            text(&mismatch)
+        );
+    }
     // The caller has staged a bundle when the envelope check rejects notify.
     let invalid = rejected(&src, "owner");
     assert!(
@@ -2408,6 +2407,88 @@ fn a_private_commit_in_a_local_origin_cache_stays_local() {
     let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(summary["status"], "pass", "{summary}");
     assert_eq!(summary["head"], private, "{summary}");
+    assert!(summary["builder_job"].is_null(), "{summary}");
+}
+
+/// hgl-ai#2219: a relative clone URL equal to the task origin reaches the URL equality
+/// check but cannot prove the builder resolves the same repository, so the build stays
+/// on the local path.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn a_relative_clone_url_does_not_auto_route_a_local_origin() {
+    let Some(hub) = Hub::start("relative-clone-url") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.clone_url = "../mirrors/{repo}.git".into();
+    cfg.save(&hub.config).unwrap();
+
+    let task = hub.dir.0.join("work/w1/demo-7");
+    let src = task.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    git(&src, &["init", "--quiet", "-b", "main"]);
+    git(
+        &src,
+        &["commit", "--quiet", "--allow-empty", "-m", "private"],
+    );
+    git(&src, &["remote", "add", "origin", "../mirrors/demo.git"]);
+    let head = git(&src, &["rev-parse", "HEAD"]);
+    git(
+        &src,
+        &["update-ref", "refs/remotes/origin/main", head.as_str()],
+    );
+    hgl_ai_tree::write_task(
+        &task,
+        &hgl_ai_tree::TaskFile {
+            seat: hgl_ai_proto::Seat::new("w1").unwrap(),
+            repo: "demo".into(),
+            issue: 7,
+            review: false,
+            head: None,
+            branch: Some("task".into()),
+            base: "origin/main".into(),
+            main: Some(head.clone()),
+            start: head.clone(),
+            created_at: "20261207T000000Z".into(),
+            conflicts: Vec::new(),
+            stamp: None,
+            earlier_fetched: false,
+            set: Vec::new(),
+            sessions: Default::default(),
+            seq: None,
+            handoff_seq: None,
+            assign_seq: None,
+            assign_done_seq: None,
+            sequence_start: None,
+            families: Vec::new(),
+            class: None,
+            class_seq: None,
+            local_branch: None,
+        },
+    )
+    .unwrap();
+    let recipe = hub.dir.0.join("demo.toml");
+    std::fs::write(
+        &recipe,
+        "repo = 'demo'\n[[step]]\nname = 'it'\nrun = 'true'\nmemcap_gb = 1\n",
+    )
+    .unwrap();
+    let o = hub.run(&["build", "recipe", "import", recipe.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o));
+
+    let o = hub
+        .cmd(&["--json", "build", "run", "demo", "--steps", "it"])
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("HGL_AI_TURN", "relative-clone-url")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(summary["status"], "pass", "{summary}");
+    assert_eq!(summary["head"], head, "{summary}");
     assert!(summary["builder_job"].is_null(), "{summary}");
 }
 
