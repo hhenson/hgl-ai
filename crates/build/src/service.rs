@@ -3946,6 +3946,47 @@ time = "2m"
     }
 
     #[test]
+    fn retirement_copies_do_not_split_a_claim_or_hide_an_intervening_start() {
+        let note = "20261207T101500Z";
+        let dispatch = hgl_ai_proto::parse_stamp(note).unwrap();
+        let now = dispatch + chrono::Duration::seconds(960);
+        let entry = |revision, elapsed: i64, value| hgl_ai_bus::BuildEntry {
+            revision,
+            created: dispatch.timestamp() + elapsed,
+            value: serde_json::to_vec(&value).unwrap(),
+        };
+        let mut run = summary(vec![]);
+        run.status = BuildStatus::Queued;
+        let previous = (run, 10);
+        let claim = |base: u64| {
+            serde_json::json!({
+                "status": "running", "stop_delivery": 42, "claim_base": base
+            })
+        };
+        let mut history = [
+            entry(2, 0, serde_json::json!({"status":"queued"})),
+            entry(7, 910, claim(2)),
+            entry(8, 920, claim(2)),
+            entry(9, 925, claim(2)),
+            entry(
+                10,
+                930,
+                serde_json::json!({
+                    "status":"queued", "stop_delivery":42, "rolled_back_claim":9
+                }),
+            ),
+        ];
+        let wait = |rows: &[_]| attempt_wait(note, Some(&previous), rows, now);
+        assert_eq!(wait(&history), Some(960_000));
+
+        // The same delivery actually started at r7. Only the later claim
+        // against r7 and its copy were provisional, even with identical summaries.
+        history[2] = entry(8, 920, claim(7));
+        history[3] = entry(9, 925, claim(7));
+        assert_eq!(wait(&history), Some(30_000));
+    }
+
+    #[test]
     fn late_first_intake_keeps_the_dispatch_wait() {
         let now = hgl_ai_proto::parse_stamp("20261207T111530Z").unwrap();
         let mut run = summary(vec![]);
