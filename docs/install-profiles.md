@@ -189,7 +189,7 @@ D3 alone selects Forge main. Run `sudo -n /usr/local/sbin/hgl-ai-deploy VERB`.
 one `artifact BASENAME` per selected file and the journal tail. Stage each
 basename under `HGL_AI_DEPLOY_STAGE` from that build (binary, up to 512 MiB)
 or its `packaging/` tree (scripts, up to 1 MiB each). The landing wrapper's
-train, review and merge dispatches run with a private echo stand-in.
+train, review and merge dispatches run with a private argument recorder.
 Resolve D1's 12 hex digits uniquely in the clone. Compare
 `check`'s final `checked SHORT over SHORT` with the target and baseline before
 `install`. A new check invalidates the old one. Each account's doctor failure

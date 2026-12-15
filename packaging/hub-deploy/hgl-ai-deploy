@@ -31,8 +31,9 @@ dispatch() {
     kind=$1
     expected=$2
     shift 2
-    run_probe wrapper "$server" "$script" "$@" > "$state/dispatch" || die "$kind probe failed"
-    printf '%s\n' "$config $expected" | /usr/bin/cmp -s - "$state/dispatch" ||
+    run_probe wrapper "$server" "$script" "$@" > "$state/dispatch" || die "$kind probe failed ($?)"
+    # All expected words are fixed here. Compare each argument separately.
+    printf '%s\000' $config $expected | /usr/bin/cmp -s - "$state/dispatch" ||
         die "wrong $kind dispatch"
 }
 
@@ -47,12 +48,17 @@ validate_scripts() {
             as_service "$server" /bin/sh -n "$script" || die "invalid script $name"
         case $name in
             hgl-approve-and-merge)
+                # A standalone script also works on hosts whose coreutils
+                # executables select their command by argv[0].
+                printf '%s\n' '#!/bin/sh' 'printf "%s\000" "$@"' > "$base/record-args"
+                /usr/bin/chmod 0755 "$base/record-args"
                 sha=0123456789abcdef0123456789abcdef01234567
                 config='--config /etc/hgl-ai/landing.toml'
                 dispatch landing 'gh check-train-local demo' --check-train demo
                 dispatch review "build recipe import --review --repo demo --pr 1 --head $sha --imported-by probe" \
                     --review-recipe demo 1 "$sha" probe
                 dispatch merge "gh approve-and-merge demo 1 $sha $sha" demo 1 "$sha" "$sha"
+                /usr/bin/rm "$base/record-args"
                 ;;
             hgl-buildwatch) /usr/bin/grep -Fq 'exec hgl-ai build watch' "$script" || die 'invalid watcher' ;;
             hgl-builder-step) /usr/bin/grep -Fq 'exec /usr/bin/setpriv' "$script" || die 'invalid step' ;;

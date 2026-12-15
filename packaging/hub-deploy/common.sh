@@ -140,12 +140,12 @@ run_probe() (
         "$@"
     if [ "$mode" = wrapper ]; then
         # Exercise the actual script without importing a recipe or landing.
-        # Only its private mount namespace sees echo in place of hgl-ai.
+        # Only its private mount namespace sees the argument recorder.
         set -- /usr/bin/unshare --mount --propagation private /bin/sh -ec '
-            /usr/bin/mount -n --bind /usr/bin/echo "$1"
-            shift
+            /usr/bin/mount -n --bind "$1" "$2"
+            shift 2
             exec "$@"
-        ' sh "$binary" "$@"
+        ' sh "$base/record-args" "$binary" "$@"
     fi
     exec /usr/bin/unshare --pid --fork --kill-child \
         /usr/bin/timeout --signal=KILL 120 "$@" 9<&- </dev/null 2>/dev/null

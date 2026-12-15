@@ -10,7 +10,8 @@ mkdir -p etc/hgl-ai usr/local/bin usr/local/libexec var/lib/hgl-ai-deploy/privat
 chmod 0711 usr usr/local usr/local/bin var var/lib var/lib/hgl-ai-deploy
 chmod 0700 stage var/lib/hgl-ai-deploy/private
 trap 'chown -R 0 stage' EXIT
-sed 's|^root=/$|root=.|; s|/usr/bin/sudo |./sudo |' "$src/common.sh" > ./common.sh
+# The fixture contains only synthetic data. Preserve probe diagnostics here.
+sed 's|^root=/$|root=.|; s|/usr/bin/sudo |./sudo |; s| 2>/dev/null$||' "$src/common.sh" > ./common.sh
 sed 's|^\. /usr/local/libexec/hgl-ai-deploy-common.sh$|. ./common.sh|' "$src/hgl-ai-deploy" > ./deploy
 sed '/^        \/usr\/bin\/mv -fT "\$tmp"/a\
         exit 42
@@ -99,7 +100,9 @@ case "$*" in
     *) exit 9 ;;
 esac
 EOF
-sed 's|^cd /$|cd .|; s|    /usr/local/bin/hgl-ai --config|    ./usr/local/bin/hgl-ai --config|' \
+# Keep the inherited directory. Even "cd ." can resolve through private
+# ancestors that the mapped service UID cannot traverse.
+sed '/^cd \//d; s|    /usr/local/bin/hgl-ai --config|    ./usr/local/bin/hgl-ai --config|' \
     "$src/../hgl-approve-and-merge" > "$other"
 echo '# original' >> "$other"
 chmod 0755 "$binary" "$other"
