@@ -80,6 +80,50 @@ impl Drop for Proc {
     }
 }
 
+/// The hub and the FIFO reader both outlive the process producing their events.
+struct Producer {
+    child: tokio::process::Child,
+    log: PathBuf,
+}
+
+impl Producer {
+    fn spawn(command: Command, log: PathBuf) -> Self {
+        let child = tokio::process::Command::from(command)
+            .kill_on_drop(true)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        Self { child, log }
+    }
+
+    async fn expect_event<T>(&mut self, name: &str, event: impl Future<Output = T>) -> T {
+        tokio::select! {
+            value = event => value,
+            status = self.child.wait() => panic!(
+                "producer exited before {name} ({})\n{}",
+                status.unwrap(),
+                std::fs::read_to_string(&self.log).unwrap_or_default()
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+#[should_panic(
+    expected = "producer exited before shell readiness (exit status: 17)\nfixture failed"
+)]
+async fn producer_exit_reports_its_status_and_log_without_a_fifo_signal() {
+    let dir = Scratch::new("early-exit");
+    let started = hgl_ai_test_hub::signal::Signal::new(&dir.0.join("ready"));
+    let mut command = Command::new("sh");
+    command.args(["-c", "echo 'fixture failed' >&2; exit 17"]);
+    let mut producer = Producer::spawn(command, dir.0.join("shell.log"));
+    producer
+        .expect_event("shell readiness", started.next())
+        .await;
+}
+
 #[cfg(feature = "integration-tests")]
 struct Hub {
     _nats: hgl_ai_test_hub::TestHub,
@@ -209,6 +253,25 @@ impl Hub {
             .block_on(hgl_ai_bus::Bus::connect_configured(&cfg, fixture))
             .unwrap();
         (runtime, bus)
+    }
+
+    fn ready_builder(
+        &self,
+        command: Command,
+    ) -> (tokio::runtime::Runtime, hgl_ai_bus::Bus, Producer) {
+        let (runtime, bus) = self.connection();
+        let builder = runtime.block_on(async {
+            let mut builder = Producer::spawn(command, self.dir.0.join("builder.log"));
+            builder
+                .expect_event(
+                    "builder readiness",
+                    bus.wait_builder("lab1", BuilderRecord::ready),
+                )
+                .await
+                .unwrap();
+            builder
+        });
+        (runtime, bus, builder)
     }
 
     fn listed_builder(&self) -> BuilderRecord {
@@ -1226,19 +1289,9 @@ fn builder_runs_a_remote_build_through_the_hub() {
 
     let builder_home = hub.dir.0.join("builder-home");
     std::fs::create_dir_all(&builder_home).unwrap();
-    let builder = Proc(
-        hub.cmd(&["builder", "run"])
-            .env("HOME", &builder_home)
-            .env("HGL_AI_LOG", "info")
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(hub.dir.0.join("builder.log")).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let (runtime, bus) = hub.connection();
-    runtime
-        .block_on(bus.wait_builder("lab1", BuilderRecord::ready))
-        .unwrap();
+    let mut command = hub.cmd(&["builder", "run"]);
+    command.env("HOME", &builder_home).env("HGL_AI_LOG", "info");
+    let (runtime, bus, mut builder) = hub.ready_builder(command);
     let b = hub.listed_builder();
     assert!(b.ready(), "{b:?}");
     assert_eq!(b.platform.as_str(), platform(), "{b:?}");
@@ -1312,7 +1365,10 @@ fn builder_runs_a_remote_build_through_the_hub() {
     assert!(s["queued_ms"].is_u64(), "{s}");
     assert!(s.get("worktree").is_none(), "{s}");
     runtime
-        .block_on(bus.wait_builder("lab1", |b| b.queue.is_some()))
+        .block_on(builder.expect_event(
+            "builder queue statistics",
+            bus.wait_builder("lab1", |b| b.queue.is_some()),
+        ))
         .unwrap();
     let q = hub.listed_builder().queue.unwrap();
     assert!(q.jobs >= 1 && q.max_ms >= q.mean_ms, "{q:?}");
@@ -1824,12 +1880,11 @@ fn builder_runs_a_remote_build_through_the_hub() {
 
     // Shutdown removes the record.
     // SAFETY: plain kill(2) of our child.
-    unsafe { libc::kill(builder.0.id() as i32, libc::SIGTERM) };
-    let mut builder = builder;
+    unsafe { libc::kill(builder.child.id().unwrap() as i32, libc::SIGTERM) };
     assert!(
-        builder.0.wait().unwrap().success(),
+        runtime.block_on(builder.child.wait()).unwrap().success(),
         "{}",
-        std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap_or_default()
+        std::fs::read_to_string(&builder.log).unwrap_or_default()
     );
     let o = hub.run(&["builder", "list"]);
     assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{}", text(&o));
@@ -1933,17 +1988,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
     .unwrap();
     let o = hub.run(&["build", "recipe", "import", &recipe.display().to_string()]);
     assert!(o.status.success(), "{}", text(&o));
-    let _builder = Proc(
-        hub.cmd(&["builder", "run"])
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(hub.dir.0.join("builder.log")).unwrap())
-            .spawn()
-            .unwrap(),
-    );
-    let (runtime, bus) = hub.connection();
-    runtime
-        .block_on(bus.wait_builder("lab1", BuilderRecord::ready))
-        .unwrap();
+    let (runtime, bus, mut builder) = hub.ready_builder(hub.cmd(&["builder", "run"]));
     assert!(hub.listed_builder().ready());
 
     let task = hub.dir.0.join("work/w1/demo-7");
@@ -2083,7 +2128,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
                     .join("request.json")
             )
             .unwrap_or_default(),
-            std::fs::read_to_string(hub.dir.0.join("builder.log")).unwrap_or_default()
+            std::fs::read_to_string(&builder.log).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -2214,6 +2259,7 @@ fn worktree_submission_and_turn_platform_run_return_for_a_session_receipt() {
         by_id
     });
     assert_eq!(received.len(), expected.len());
+    runtime.block_on(builder.child.kill()).unwrap();
     for (build_id, head, worktree, step) in expected {
         let summary = received
             .get(build_id)
@@ -3110,24 +3156,23 @@ async fn a_shell_checkout_survives_a_builder_starting() {
     .unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let child = Proc(
-        hgl_ai()
-            .arg("--config")
-            .arg(&config)
-            .args(["build", "shell", "--platform", platform(), "demo", "--dir"])
-            .arg(&seed)
-            .env("SHELL", &sh)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env_remove("HGL_AI_TASK_DIR")
-            .env_remove("HGL_AI_TURN")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
+    let mut command = hgl_ai();
+    command
+        .arg("--config")
+        .arg(&config)
+        .args(["build", "shell", "--platform", platform(), "demo", "--dir"])
+        .arg(&seed)
+        .env("SHELL", &sh)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_TURN")
+        .stdin(Stdio::null());
+    let mut shell = Producer::spawn(command, dir.0.join("shell.log"));
+    assert_eq!(
+        shell.expect_event("shell readiness", started.next()).await,
+        "ready"
     );
-    assert_eq!(started.next().await, "ready");
     // A builder starts on this host: it removes leftover job directories.
     use hgl_ai_build::exec::Executor;
     hgl_ai_build::exec::local::Local::new(
@@ -3138,8 +3183,7 @@ async fn a_shell_checkout_survives_a_builder_starting() {
     .clean_all(&Default::default())
     .unwrap();
     resume.release();
-    let mut child = child;
-    assert!(child.0.wait().unwrap().success());
+    assert!(shell.child.wait().await.unwrap().success());
     assert_eq!(std::fs::read_to_string(&result).unwrap(), "kept\n");
 }
 
