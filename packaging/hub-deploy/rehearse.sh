@@ -99,6 +99,17 @@ set -eu
 [ -z "${POISON-}" ]
 grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
 case $(id -u) in 2) config=/server ;; 3) config=/client ;; *) exit 5 ;; esac
+if [ "$*" = 'config check /server' ] && [ "$0" != ./usr/local/bin/hgl-ai ] && [ -e pause-probe ]; then
+    echo started > probe-started
+    read resume < probe-release
+    if [ -d /proc/self/fd/9 ]; then
+        echo inherited-lock
+    elif grep -qx '# held candidate' "$0"; then
+        echo original
+    else
+        echo replaced
+    fi > probe-observed
+fi
 case "$*" in
     --version) echo 'hgl-ai 1 (aaaaaaaaaaaa)' ;;
     "config check $config") exit 0 ;;
@@ -237,6 +248,35 @@ grep '^unrelated$' "$base/probe.keep/hgl-ai"
 rm "$base/probe.keep/hgl-ai"
 rmdir "$base/probe.keep"
 assert_clean
+
+# Kill the helper during a direct probe, outside the version subshell.
+# The orphan must retain its original pathname until its namespace exits.
+mkfifo -m 0666 probe-started probe-release probe-observed
+touch pause-probe
+echo '# held candidate' >> stage/hgl-ai
+./deploy check > held-check 2>&1 &
+helper_pid=$!
+read started < probe-started
+[ "$started" = started ]
+kill -KILL "$helper_pid"
+rc=0
+wait "$helper_pid" || rc=$?
+[ "$rc" = 137 ]
+rm pause-probe
+stage_good
+retry=0
+./deploy check > out 2>&1 || retry=$?
+echo resume > probe-release
+read observed < probe-observed
+[ "$retry" = 1 ]
+grep '^deploy: busy$' out
+[ "$observed" = original ]
+# Wait on the actual release event, then let the next check reclaim the path.
+flock "$state" /usr/bin/true
+./deploy check
+cmp good "$state/checked/new/hgl-ai"
+assert_clean
+
 sed s/existing/different/ good > stage/hgl-ai
 refuse ./deploy check
 grep 'installed .*existing' out
