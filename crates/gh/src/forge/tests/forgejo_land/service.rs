@@ -159,6 +159,10 @@ impl Rig {
     }
 
     async fn ask_for(&self, pr: u64) {
+        self.seat.send(&self.ask_note(pr)).await.unwrap();
+    }
+
+    fn ask_note(&self, pr: u64) -> Note {
         let mut note = Note::new(
             self.s.controller.clone(),
             Seat::new("operator").unwrap(),
@@ -171,7 +175,7 @@ impl Rig {
         note.repo = Some("alpha".into());
         note.issue = pr;
         note.head = Some(self.head.clone());
-        self.seat.send(&note).await.unwrap();
+        note
     }
 
     async fn withdraw(&self) {
@@ -711,7 +715,8 @@ async fn dispatch_boundary_stop(withdraw: bool) {
 
     let r = Rig::new().await;
     r.receipt(&r.head).await;
-    r.ask().await;
+    let ask = r.ask_note(7);
+    let original = r.seat.send(&ask).await.unwrap();
     let point = if withdraw {
         &BEFORE_HOLDS
     } else {
@@ -757,7 +762,15 @@ async fn dispatch_boundary_stop(withdraw: bool) {
         r.round().await;
         assert_eq!(r.records().await[0]["state"], "closed");
         assert_eq!(r.fx.repos.main(), r.fx.repos.base);
-        r.ask().await;
+        // Two asks in one UTC second can have identical envelopes. Reuse
+        // the first verbatim and identify the new event after withdrawal.
+        let renewed = r
+            .seat
+            .send_with_id(&ask, "replacement-ask-after-withdrawal")
+            .await
+            .unwrap();
+        assert!(!renewed.duplicate, "{renewed:?}");
+        assert!(renewed.seq > original.seq);
     } else {
         r.hold_dispatch_for(&Seat::new("w1").unwrap()).await;
     }
