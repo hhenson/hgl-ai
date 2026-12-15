@@ -2038,9 +2038,11 @@ impl<F: Forge> Gather<'_, F> {
         };
         let predecessor = match &at {
             Err(e) => Err(e.clone()),
-            Ok((main, head)) => stack::predecessor(self.forge, self.repo, pr, head, main, None)
-                .await
-                .map_err(|e| reason(&e)),
+            Ok((main, head)) => {
+                stack::predecessor(self.forge, self.repo, pr, head, main, None, Some(self.bus))
+                    .await
+                    .map_err(|e| reason(&e))
+            }
         };
         let tier = match (pull, &at) {
             (Ok(p), _) if !policy::tiered(self.repo, &p.branch) => None,

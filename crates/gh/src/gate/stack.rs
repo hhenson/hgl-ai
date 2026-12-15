@@ -7,12 +7,18 @@ use crate::forge::Forge;
 /// A strict descendant includes every open tip its parent contains, plus
 /// its own. Diverged branches sharing an older tip used to block each other.
 /// Break those cycles by the same total order at projection and landing.
+/// An order edit can choose between siblings but never invert ancestry.
 pub(crate) fn rank(
     commits: &BTreeSet<String>,
     open: &BTreeSet<String>,
     number: u64,
-) -> (usize, u64) {
-    (commits.intersection(open).count(), number)
+    order: &[u64],
+) -> (usize, usize, u64) {
+    (
+        commits.intersection(open).count(),
+        crate::train::priority(order, number),
+        number,
+    )
 }
 
 /// A speculative train position can include an open predecessor already ahead of it.
@@ -24,6 +30,7 @@ pub(crate) async fn predecessor(
     head: &str,
     main: &str,
     position: Option<&str>,
+    bus: Option<&hgl_ai_bus::Bus>,
 ) -> Result<Option<u64>> {
     let mut others = Vec::new();
     for pr in forge.open_pr_heads(repo).await? {
@@ -44,7 +51,11 @@ pub(crate) async fn predecessor(
     }
     let mut open: BTreeSet<_> = others.iter().map(|p| p.head.clone()).collect();
     open.insert(head.to_string());
-    let mine_rank = rank(&mine, &open, number);
+    let order = match bus {
+        Some(bus) => crate::train::preferred_order(bus, repo).await?,
+        None => Vec::new(),
+    };
+    let mine_rank = rank(&mine, &open, number, &order);
     let mut ahead = None;
     for pr in others {
         let other = pr.head.as_str();
@@ -60,7 +71,7 @@ pub(crate) async fn predecessor(
             if theirs.contains(head) && other != head || mine.is_disjoint(theirs) {
                 continue;
             }
-            let other_rank = rank(theirs, &open, pr.number);
+            let other_rank = rank(theirs, &open, pr.number, &order);
             let (first, second) = if mine_rank < other_rank {
                 (number, pr.number)
             } else {
@@ -157,13 +168,13 @@ mod tests {
         fx.run(async {
             let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
             assert_eq!(
-                predecessor(&forge, "r", 9, &head, &main, None)
+                predecessor(&forge, "r", 9, &head, &main, None, None)
                     .await
                     .unwrap(),
                 Some(4)
             );
             assert_eq!(
-                predecessor(&forge, "r", 4, &peer, &main, None)
+                predecessor(&forge, "r", 4, &peer, &main, None, None)
                     .await
                     .unwrap(),
                 None
@@ -204,7 +215,7 @@ mod tests {
         fx.run(async {
             let forge = forge::for_repo(&fx.gh, &fx.s, "r").unwrap();
             assert!(
-                predecessor(&forge, "r", 9, &head, &main, None)
+                predecessor(&forge, "r", 9, &head, &main, None, None)
                     .await
                     .is_err()
             );

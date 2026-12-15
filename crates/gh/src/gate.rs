@@ -2177,7 +2177,8 @@ async fn fill<F: Forge>(
         }
         Need::Predecessor => {
             f.predecessor = Some(
-                stack::predecessor(forge, repo, n, &head, main, f.verdict_base.as_deref()).await?,
+                stack::predecessor(forge, repo, n, &head, main, f.verdict_base.as_deref(), bus)
+                    .await?,
             );
         }
         Need::Parents => {

@@ -497,11 +497,28 @@ pub fn legacy_key(repo: &str) -> Result<String> {
 
 /// The owner-maintained order is also used by the interim landing driver.
 pub async fn preferred_order(bus: &Bus, repo: &str) -> Result<Vec<u64>> {
-    hgl_ai_proto::build::check_repo(repo)?;
-    let Some(entry) = bus.state_get(&format!("train.order.{repo}")).await? else {
-        return Ok(Vec::new());
-    };
-    parse_order(&entry.value)
+    Ok(Preference::read(bus, repo).await?.prs)
+}
+
+pub(crate) struct Preference {
+    pub prs: Vec<u64>,
+    pub revision: u64,
+}
+
+impl Preference {
+    pub async fn read(bus: &Bus, repo: &str) -> Result<Self> {
+        hgl_ai_proto::build::check_repo(repo)?;
+        let (entry, revision) = bus.state_last(&format!("train.order.{repo}")).await?;
+        let prs = entry
+            .map(|e| parse_order(&e.value))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self { prs, revision })
+    }
+}
+
+pub(crate) fn priority(order: &[u64], pr: u64) -> usize {
+    order.iter().position(|n| *n == pr).unwrap_or(usize::MAX)
 }
 
 fn parse_order(value: &str) -> Result<Vec<u64>> {
@@ -531,12 +548,7 @@ async fn reorder_waiting(
     train: &mut Train,
     order: &[u64],
 ) -> Result<bool> {
-    let rank = |car: &Car| {
-        order
-            .iter()
-            .position(|pr| *pr == car.pr)
-            .unwrap_or(usize::MAX)
-    };
+    let rank = |car: &Car| priority(order, car.pr);
     if train.cars.is_sorted_by_key(rank) {
         return Ok(false);
     }
@@ -569,6 +581,39 @@ async fn reorder_waiting(
     // index. Pristine branches can go straight to the gate at their new base.
     mark_rebuild(&mut suffix[first..]);
     Ok(true)
+}
+
+/// Serialize order changes with both projection and manual gate admission.
+/// Only the writer takes both leases, always landing first.
+async fn write_preference(
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    value: &str,
+    revision: u64,
+) -> Result<()> {
+    let queue = LandLock::acquire_named(
+        bus,
+        &format!("lock.gate.ahead.{repo}"),
+        "train order",
+        std::time::Duration::ZERO,
+    )
+    .await?;
+    let result = async {
+        lock.confirm("train order write").await?;
+        queue.confirm("train order write").await?;
+        // Whitespace represents an empty order without deleting the key.
+        bus.state_update(
+            &format!("train.order.{repo}"),
+            if value.is_empty() { " " } else { value },
+            revision,
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    queue.release().await;
+    result
 }
 
 /// Edits share the train's lease and use CAS so stale writers cannot overwrite an edit.
@@ -631,14 +676,7 @@ pub async fn edit_order(
             builds: None,
         };
         let changed = reorder_waiting(&gate, &mut snapshot.train, &order).await?;
-        lock.confirm("train order write").await?;
-        // A nonempty whitespace value represents an empty order without deleting the key.
-        bus.state_update(
-            &key,
-            if value.is_empty() { " " } else { &value },
-            entry.map_or(0, |e| e.revision),
-        )
-        .await?;
+        write_preference(bus, repo, &lock, &value, entry.map_or(0, |e| e.revision)).await?;
         if changed {
             write(bus, repo, &lock, &mut snapshot).await?;
         }
@@ -678,25 +716,14 @@ pub(crate) async fn prune_order<G: crate::exec::Gh>(
             .map(u64::to_string)
             .collect::<Vec<_>>()
             .join(" ");
-        lock.confirm("train order pruning").await?;
-        bus.state_update(
-            &key,
-            if value.is_empty() { " " } else { &value },
-            entry.revision,
-        )
-        .await?;
+        write_preference(bus, repo, lock, &value, entry.revision).await?;
     }
     Ok(open)
 }
 
 pub(crate) fn prioritize(candidates: &mut [crate::candidates::Candidate], order: &[u64]) {
     // Stable sort preserves Ready order for unlisted candidates.
-    candidates.sort_by_key(|candidate| {
-        order
-            .iter()
-            .position(|n| *n == candidate.number)
-            .unwrap_or(usize::MAX)
-    });
+    candidates.sort_by_key(|candidate| priority(order, candidate.number));
 }
 
 pub async fn read(bus: &Bus, repo: &str) -> Result<Snapshot> {

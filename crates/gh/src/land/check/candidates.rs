@@ -152,6 +152,7 @@ impl Candidates {
         bus: &Bus,
         repo: &str,
         main: &str,
+        order: &[u64],
     ) -> Result<Vec<Candidate>> {
         self.refresh(bus, s).await?;
         let hosts = bus.hosts().await?;
@@ -255,7 +256,7 @@ impl Candidates {
             self.git
                 .get_mut(repo)
                 .expect("cached checkout")
-                .mark_stack(&mut list, &open)
+                .mark_stack(&mut list, &open, order)
                 .await?;
         }
         Ok(list)
@@ -269,6 +270,7 @@ impl Checkout {
         &mut self,
         list: &mut [Candidate],
         open: &[crate::forge::OpenPrHead],
+        order: &[u64],
     ) -> Result<()> {
         let tips: BTreeSet<_> = open.iter().map(|p| p.head.clone()).collect();
         let mut ranks = BTreeMap::new();
@@ -291,11 +293,11 @@ impl Checkout {
             }
             ranks.insert(
                 c.number,
-                stack::rank(&self.histories[&c.head], &tips, c.number),
+                stack::rank(&self.histories[&c.head], &tips, c.number, order),
             );
         }
         for c in list {
-            // At the same commit, the lower PR number ranks first.
+            // At the same commit the preferred PR (then lower number) wins.
             // A descendant needs only one copy of that commit in its prefix.
             c.predecessors = open
                 .iter()

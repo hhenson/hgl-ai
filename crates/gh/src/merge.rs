@@ -101,6 +101,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
             &self.target.head,
             self.main,
             None,
+            self.guard.bus(),
         ))
         .await?
         {
