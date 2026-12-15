@@ -1028,6 +1028,11 @@ mod tests {
             );
             let writes_runbook = role == Role::Lander;
             assert_eq!(
+                deny.iter().any(|d| d.ends_with(hgl_ai_proto::LANDER_KEYS)),
+                role != Role::Lander,
+                "{account}"
+            );
+            assert_eq!(
                 deny.iter().any(|d| d.ends_with("controller.runbook")),
                 !writes_runbook,
                 "{account}"
@@ -1141,6 +1146,7 @@ mod tests {
             [
                 "$KV.HGL_STATE.controller.runbook".into(),
                 "$KV.HGL_STATE.controller.runbook.>".into(),
+                "$KV.HGL_STATE.controller.runbook.lander.>".into(),
                 // FORGE-5's finding records (hgl-ai#833).
                 "$KV.HGL_STATE.forge.findings.>".into(),
             ],

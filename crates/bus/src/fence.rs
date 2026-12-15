@@ -418,13 +418,18 @@ impl Bus {
             Some(v) => KvWrite::Put(v.as_bytes()),
             None => KvWrite::Purge { marker_ttl: None },
         };
+        // Overlapping account imports can deliver one publish several times.
+        // A key outside the filter does not advance the fence, so each copy
+        // could otherwise supersede the revision we return for a later CAS.
+        // Only copies of this call share an ID. A retry must check its fence.
+        let msg_id = format!("hgl.subject.{}", crate::lease_token());
         let r = self
             .publish_fenced_kv(
                 KV_STATE,
                 key,
                 write,
                 FenceCondition::Subject { filter, token },
-                None,
+                Some(&msg_id),
             )
             .await;
         if self.client.server_info().server_id != server {

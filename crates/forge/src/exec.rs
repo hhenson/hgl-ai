@@ -696,16 +696,17 @@ use crate::meter;
 impl GhCli {
     /// `args` as a conditional read under this runner's credential and origin, if it is one.
     ///
-    /// Only a read of the body alone: a caller that asks for the headers is following pages,
-    /// and a `304` does not say whether the pages it links changed. Nor one without a token
-    /// of its own (see [`conditional::scope_of`]). It is sent to github.com whatever the
-    /// environment says ([`conditional::request_args`]).
+    /// A body-only read or a single resource that needs the status line. Reads
+    /// following pages need fresh headers because a `304` says nothing about
+    /// changes to linked pages. Only a runner with its own credential can
+    /// revalidate (see [`conditional::scope_of`]).
     ///
     /// Every such read is one `gh` run: a `304` is answered from what was held when the
     /// request was made and a refusal is the caller's to handle, so a landing guard's check
     /// before the call (`guard::Checked`) is the check before every run.
     fn conditional_get<'a>(&self, args: &'a [String]) -> Option<conditional::PlainGet<'a>> {
-        let mut get = conditional::plain_get(args).filter(|g| !g.include)?;
+        let mut get = conditional::plain_get(args)
+            .filter(|g| !g.include || args == single_get_args(g.path))?;
         get.scope = conditional::scope_of(self.token.as_deref())?;
         Some(get)
     }
@@ -810,26 +811,21 @@ impl GhCli {
         if stdin.is_some() {
             cmd.stdin(Stdio::piped());
         }
-        let mut child = cmd.spawn().map_err(|e| Error::Command {
+        let command_error = |msg| Error::Command {
             args: shown.clone(),
-            msg: e.to_string(),
-        })?;
+            msg,
+            http_status: None,
+        };
+        let mut child = cmd.spawn().map_err(|e| command_error(e.to_string()))?;
         if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            pipe.write_all(&input).await.map_err(|e| Error::Command {
-                args: shown.clone(),
-                msg: e.to_string(),
-            })?;
+            pipe.write_all(&input)
+                .await
+                .map_err(|e| command_error(e.to_string()))?;
         }
         let out = tokio::time::timeout(self.timeout, child.wait_with_output())
             .await
-            .map_err(|_| Error::Command {
-                args: shown.clone(),
-                msg: format!("no answer in {:?}", self.timeout),
-            })?
-            .map_err(|e| Error::Command {
-                args: shown.clone(),
-                msg: e.to_string(),
-            })?;
+            .map_err(|_| command_error(format!("no answer in {:?}", self.timeout)))?
+            .map_err(|e| command_error(e.to_string()))?;
         Ok(Output {
             ok: out.status.success(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1323,10 +1319,14 @@ pub fn is_rate_limit_text(t: &str) -> bool {
     t.contains("rate limit") || t.contains("rate_limited") || t.contains("submitted too quickly")
 }
 
-/// Whether a failed run says the object does not exist (HTTP 404), as opposed to a failure
-/// that a retry may cure (HTTP 5xx, a timeout, an unreadable answer).
+/// Only consult diagnostic text when no status is available. A gateway
+/// failure can quote a different response, including "404 Not Found".
 pub fn is_not_found(e: &Error) -> bool {
     match e {
+        Error::Command {
+            http_status: Some(status),
+            ..
+        } => *status == 404,
         Error::Command { msg, .. } => {
             let m = msg.to_ascii_lowercase();
             m.contains("http 404") || m.contains("not found")
@@ -1499,17 +1499,29 @@ pub fn http_status(stderr: &str) -> Option<u16> {
 
 /// The error for a failed run: a rate limit, refused credentials, or the command's message.
 pub(crate) fn failure(shown: String, out: &Output) -> Error {
-    let msg = first_lines(&format!("{}\n{}", out.stderr, out.stdout));
+    command_failure(shown, &out.stderr, &out.stdout, None)
+}
+
+fn command_failure(shown: String, stderr: &str, body: &str, response: Option<u16>) -> Error {
+    let status = response.or_else(|| http_status(stderr));
+    let msg = first_lines(&format!("{stderr}\n{body}"));
+    // A message can quote another response, including a rate limit or auth error.
+    // GitHub also uses 403 for quota failures, distinguished by their text.
+    let check_text = matches!(response, None | Some(403));
     // HTTP 429 is a rate limit whatever its message says (r5 on #241, round 2, finding 9).
-    if is_rate_limit_text(&msg) || http_status(&out.stderr) == Some(429) {
+    if status == Some(429) || (check_text && is_rate_limit_text(&msg)) {
         return Error::RateLimited(msg);
     }
-    if is_auth_text(&msg) {
+    if response == Some(401) || (check_text && is_auth_text(&msg)) {
         return Error::Auth(format!(
             "`gh {shown}`: {msg}; run `gh auth login` or set GH_TOKEN"
         ));
     }
-    Error::Command { args: shown, msg }
+    Error::Command {
+        args: shown,
+        msg,
+        http_status: status,
+    }
 }
 
 /// Parse a sequence of JSON values, as `gh api --paginate` prints them (`[..][..]`).
@@ -1538,6 +1550,31 @@ pub fn flatten(pages: Vec<Value>) -> Vec<Value> {
 pub async fn get<G: Gh>(gh: &G, path: &str) -> Result<Value> {
     let t = text(gh, s(&["api", path])).await?;
     serde_json::from_str(&t).map_err(|e| Error::Response {
+        what: path.into(),
+        msg: e.to_string(),
+    })
+}
+
+/// Reserve this argument shape for single-resource reads. Unlike page reads,
+/// these can revalidate with an ETag even though they request headers.
+fn single_get_args(path: &str) -> [&str; 4] {
+    ["api", "--include", "--", path]
+}
+
+/// Read a gate input with its response status. The CLI can print the server's
+/// multiline message verbatim on stderr, including conflicting HTTP codes.
+pub(crate) async fn get_with_status<G: Gh>(gh: &G, path: &str) -> Result<Value> {
+    let out = gh.exec(s(&single_get_args(path)), None).await?;
+    let (headers, body) = split_included(&out.stdout);
+    if !out.ok {
+        return Err(command_failure(
+            format!("api {path}"),
+            &out.stderr,
+            body,
+            headers.and_then(conditional::status_of),
+        ));
+    }
+    serde_json::from_str(body).map_err(|e| Error::Response {
         what: path.into(),
         msg: e.to_string(),
     })
@@ -2321,6 +2358,45 @@ mod tests {
     }
 
     #[test]
+    fn command_status_comes_from_stderr_before_combining_the_message_and_body() {
+        let failed = |stderr: &str, stdout: &str| {
+            failure(
+                "api pulls/7".into(),
+                &Output {
+                    ok: false,
+                    stderr: stderr.into(),
+                    stdout: stdout.into(),
+                },
+            )
+        };
+        for (stderr, body, expected) in [
+            ("gh: Bad Gateway (HTTP 502)", "", Some(502)),
+            ("", "upstream (HTTP 502)", None),
+            ("gh: Not Found (HTTP 404)", "upstream (HTTP 502)", Some(404)),
+            (
+                "gh: upstream (HTTP 502) / not found (HTTP 404)",
+                "",
+                Some(404),
+            ),
+            (
+                "gh: Gateway / upstream unavailable (HTTP 502)",
+                "HTTP 404",
+                Some(502),
+            ),
+        ] {
+            let error = failed(stderr, body);
+            let Error::Command { http_status, .. } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(http_status, expected, "{error}");
+        }
+        assert!(matches!(
+            failed("gh: Too Many Requests (HTTP 429)", ""),
+            Error::RateLimited(_)
+        ));
+    }
+
+    #[test]
     fn pages_and_rate_limits() {
         let v = parse_stream("x", "[1,2][3]\n").unwrap();
         assert_eq!(
@@ -2349,8 +2425,11 @@ mod tests {
         let cmd = |m: &str| Error::Command {
             args: "api x".into(),
             msg: m.into(),
+            http_status: http_status(m),
         };
         assert!(is_not_found(&cmd("gh: Not Found (HTTP 404)")));
+        assert!(is_not_found(&cmd("gh: Not Found")));
+        assert!(!is_not_found(&cmd("gh: upstream Not Found (HTTP 502)")));
         assert!(!is_not_found(&cmd("gh: Server Error (HTTP 502)")));
         assert!(!is_not_found(&Error::RateLimited("x".into())));
         assert!(is_read_only(&a("auth status --hostname github.com")));

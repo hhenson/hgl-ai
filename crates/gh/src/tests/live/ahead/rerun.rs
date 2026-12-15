@@ -25,6 +25,306 @@ async fn gate_request(bus: &Bus, job: &BuildJob) -> u64 {
 }
 
 #[tokio::test]
+async fn rerun_skips_only_unrepresentable_mac_aliases() {
+    use hgl_ai_proto::build::{Platform, StepStatus, StepSummary, reply_seat, verdict_key};
+    let t = Rig::manual(false).await;
+    let bus = &t.r.b;
+    let report = t.ask("7").await;
+    let mut gate = t.jobs().await.remove(0);
+    let mut run = t.run(&gate).await;
+    let repo = "example-test-repo-name";
+    let (_, recipe) = runs::recipe_put(bus, &GATE_RECIPE.replace("demo", repo), None)
+        .await
+        .unwrap();
+    run.platform = Platform::Macos;
+    run.tree = Some(report.positions[0].tree.clone());
+    run.base_sha.clone_from(&gate.base);
+    run.total_steps = Some(1);
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    run.recipe_rev = Some(recipe);
+    gate.repo = repo.into();
+    run.repo = repo.into();
+    for (pr, name, len) in [(12, "macos", 64), (123, "mac", 65), (1234, "mac", 66)] {
+        let alias = verdict_key(repo, pr, "macos", &gate.head, &t.main, recipe);
+        assert_eq!(alias.len(), len);
+        gate.issue = pr;
+        gate.verdict = Some(name.into());
+        gate.id = format!("20261214-111111-{pr:06x}");
+        gate.reply_to = reply_seat(&gate.id).unwrap();
+        run.issue = Some(pr);
+        run.id.clone_from(&gate.id);
+        run.status = BuildStatus::Fail;
+        run.steps[0].status = StepStatus::Fail;
+        let mut job = gate.clone();
+        job.at_ready = false;
+        job.verdict = None;
+        job.id = format!("20261214-222222-{pr:06x}");
+        job.reply_to = reply_seat(&job.id).unwrap();
+        // A normal --issue dispatch checks placement even without a gate.
+        assert!(
+            !runs::rerun::needs_projection(bus, &job, run.platform)
+                .await
+                .unwrap()
+        );
+        assert!(
+            runs::verdict_put_claimed(bus, &gate, &run, None, pr)
+                .await
+                .unwrap()
+        );
+        assert!(runs::run_put_claimed(bus, &run, &gate, pr).await.unwrap());
+        run.id.clone_from(&job.id);
+        run.status = BuildStatus::Pass;
+        run.steps[0].status = StepStatus::Pass;
+        assert!(
+            runs::run_put_claimed(bus, &run, &job, pr + 1)
+                .await
+                .unwrap()
+        );
+        let hint = runs::rerun::key(repo, pr, &gate.id);
+        assert_eq!(bus.verdict_get(&hint).await.unwrap().unwrap().value, job.id);
+        let state =
+            crate::builds::verdict_state(Some(bus), None, repo, pr, name, &gate.head, &t.main)
+                .await
+                .unwrap();
+        assert!(matches!(state, VerdictState::Pass(raw) if raw.contains(&job.id)));
+        let mut fx = Fixture::with_clone_url(repo, &t.git.url);
+        fx.s.gates.entry(repo.into()).or_default().verdicts = vec![name.into()];
+        fx.api.set(|r| {
+            r.main.clone_from(&t.main);
+            r.pull(pr, &gate.head);
+        });
+        fx.run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, repo).unwrap();
+            let ids = [job.id.clone(), gate.id.clone()].into_iter().collect();
+            crate::land::citations::verify(&forge, &fx.s, bus, repo, pr, &gate.head, &ids)
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+    t.r.stop().await;
+}
+
+enum Publication {
+    BeforeFence,
+    AfterFence,
+    AfterEviction,
+}
+
+#[tokio::test]
+async fn rerun_eviction_and_terminal_publication_preserve_the_only_pass() {
+    for order in [
+        Publication::BeforeFence,
+        Publication::AfterFence,
+        Publication::AfterEviction,
+    ] {
+        let t = Rig::manual(false).await;
+        eviction_race(&t, order).await;
+        t.r.stop().await;
+    }
+}
+
+async fn eviction_race(t: &Rig, order: Publication) {
+    use hgl_ai_proto::build::{StepStatus, StepSummary, reply_seat, run_key};
+    let bus = &t.r.b;
+    let report = t.ask("7").await;
+    let mut job = t.jobs().await.remove(0);
+    let mut run = t.run(&job).await;
+    run.tree = Some(report.positions[0].tree.clone());
+    run.base_sha.clone_from(&job.base);
+    run.total_steps = Some(1);
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    run.status = BuildStatus::Fail;
+    assert!(
+        runs::verdict_put_claimed(bus, &job, &run, None, 41)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, &run, &job, 41).await.unwrap());
+    let failed = job.id.clone();
+    let hint = runs::rerun::key("demo", 7, &failed);
+    job.at_ready = false;
+    job.verdict = None;
+    run.status = BuildStatus::Pass;
+    run.steps[0].status = StepStatus::Pass;
+    let candidate = |seq: u64| {
+        let mut job = job.clone();
+        job.id = format!("20261214-123456-{seq:06x}");
+        job.reply_to = reply_seat(&job.id).unwrap();
+        let mut run = run.clone();
+        run.id.clone_from(&job.id);
+        (job, run)
+    };
+    // Hold the oldest publisher at its terminal CAS. Cover both an
+    // absent run and a previously published progress row.
+    let (first, pass) = candidate(42);
+    if matches!(order, Publication::AfterEviction) {
+        let mut progress = pass.clone();
+        progress.status = BuildStatus::Running;
+        runs::run_put(bus, &progress).await.unwrap();
+    }
+    let key = run_key(&first.id);
+    let publish = bus.pause_write_fixture(&key, 0);
+    let oldest = runs::run_put_claimed(bus, &pass, &first, 42);
+    tokio::pin!(oldest);
+    tokio::select! {
+        _ = publish.wait() => {}
+        result = &mut oldest => panic!("missed first terminal CAS: {result:?}"),
+    }
+    for seq in 43..=49 {
+        let (job, run) = candidate(seq);
+        let pause = bus.pause_write_fixture(&run_key(&job.id), 0);
+        tokio::select! {
+            _ = pause.wait() => {}
+            result = runs::run_put_claimed(bus, &run, &job, seq) => panic!("missed pending CAS: {result:?}"),
+        }
+    }
+    let (ninth, pending) = candidate(50);
+    let read = bus.pause_write_fixture(&format!("after-read:{key}"), 0);
+    let compact = runs::run_put_claimed(bus, &pending, &ninth, 50);
+    tokio::pin!(compact);
+    tokio::select! {
+        _ = read.wait() => {}
+        result = &mut compact => panic!("missed compaction read: {result:?}"),
+    }
+    let visible = async || {
+        let ids = bus.verdict_get(&hint).await.unwrap().unwrap().value;
+        assert_eq!(ids.split_whitespace().count(), 8);
+        assert!(
+            matches!(t.gate(&t.main, 7).await, VerdictState::Pass(raw)
+                if raw.contains(&first.id) && raw.contains(&failed)),
+            "{ids}"
+        );
+        let ask = format!(
+            "Land: demo#7 head {}\nBuilds: {} {}\nEarlier failure {failed}",
+            t.r.head, t.r.name, first.id
+        );
+        verify_ask(&t.queue_forge(false), bus, 7, &t.r.head, ask)
+            .await
+            .unwrap()
+            .unwrap();
+    };
+    // Also exercise a publisher retry after the run fence while the
+    // original index still contains its ID. Refreshing that reservation
+    // must invalidate the outstanding eviction.
+    let resume = if matches!(order, Publication::AfterFence) {
+        let (arrived, resume) = bus.pause_delete_reply_fixture(&key);
+        tokio::select! {
+            _ = async { read.wait().await; arrived.await.unwrap(); } => {}
+            result = &mut compact => panic!("missed run fence: {result:?}"),
+        }
+        Some(resume)
+    } else {
+        None
+    };
+    if !matches!(order, Publication::AfterEviction) {
+        let (_, result) = tokio::join!(publish.wait(), &mut oldest);
+        assert!(result.unwrap());
+        visible().await;
+    }
+    // Interrupt the ninth publisher after it has changed the index.
+    let stop = bus.pause_write_fixture(&run_key(&ninth.id), 0);
+    tokio::select! {
+        _ = async {
+            if let Some(resume) = resume {
+                resume.send(()).unwrap();
+            } else {
+                read.wait().await;
+            }
+            stop.wait().await;
+        } => {}
+        result = &mut compact => panic!("missed ninth terminal CAS: {result:?}"),
+    }
+    if matches!(order, Publication::AfterEviction) {
+        let (_, result) = tokio::join!(publish.wait(), &mut oldest);
+        assert!(result.unwrap());
+    }
+    runs::trim(bus, 0).await.unwrap();
+    visible().await;
+}
+
+#[tokio::test]
+async fn rerun_compaction_keeps_citations_and_the_winner_during_interrupted_publication() {
+    use hgl_ai_proto::build::{StepStatus, StepSummary, reply_seat, run_key};
+    let t = Rig::manual(false).await;
+    let bus = &t.r.b;
+    let report = t.ask("7").await;
+    let mut job = t.jobs().await.remove(0);
+    let mut run = t.run(&job).await;
+    run.tree = Some(report.positions[0].tree.clone());
+    run.base_sha.clone_from(&job.base);
+    run.total_steps = Some(1);
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    run.status = BuildStatus::Fail;
+    assert!(
+        runs::verdict_put_claimed(bus, &job, &run, None, 41)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, &run, &job, 41).await.unwrap());
+    let failed = job.id.clone();
+    let hint = runs::rerun::key("demo", 7, &failed);
+    job.at_ready = false;
+    job.verdict = None;
+    run.status = BuildStatus::Pass;
+    run.steps[0].status = StepStatus::Pass;
+    let id = |seq: u64| format!("20261214-123456-{seq:06x}");
+    for seq in 42..=60 {
+        job.id = id(seq);
+        job.reply_to = reply_seat(&job.id).unwrap();
+        run.id.clone_from(&job.id);
+        if seq <= 43 {
+            assert!(runs::run_put_claimed(bus, &run, &job, seq).await.unwrap());
+        } else {
+            let pause = bus.pause_write_fixture(&run_key(&job.id), 0);
+            tokio::select! {
+                _ = pause.wait() => {}
+                result = runs::run_put_claimed(bus, &run, &job, seq) => panic!("missed run CAS: {result:?}"),
+            }
+        }
+    }
+    let value = bus.verdict_get(&hint).await.unwrap().unwrap().value;
+    assert!(value.split_whitespace().count() <= 8, "{value}");
+    assert!(!value.contains(&id(42)));
+    runs::trim(bus, 0).await.unwrap();
+    assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Pass(raw) if raw.contains(&id(43))));
+    let fx = t.queue_forge(false);
+    let ask = format!(
+        "Land: demo#7 head {}\nBuilds: {} {}\nEarlier failure {failed}",
+        t.r.head,
+        t.r.name,
+        id(42)
+    );
+    verify_ask(&fx, bus, 7, &t.r.head, ask.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runs::run_put_claimed(bus, &run, &job, 60).await.unwrap());
+    assert!(matches!(t.gate(&t.main, 7).await, VerdictState::Pass(raw) if raw.contains(&job.id)));
+    // Land needs the winner (60) and the cited run (42), never the other
+    // candidates. Trap a read of the previous winner, still in the index.
+    let reader = crate::live_tests::bus(&t.r.h).await;
+    let pause = reader.pause_write_fixture(&format!("before-read:{}", run_key(&id(43))), 0);
+    tokio::select! {
+        _ = pause.wait() => panic!("read an uncited older candidate"),
+        result = verify_ask(&fx, &reader, 7, &t.r.head, ask.clone()) => { result.unwrap().unwrap(); }
+    }
+    // The reverse link alone must never authorize a compacted citation.
+    let key = run_key(&id(42));
+    let mut row: Value =
+        serde_json::from_slice(&bus.build_get(&key).await.unwrap().unwrap().value).unwrap();
+    row["completion"]["digest"] = json!("0".repeat(64));
+    bus.build_put(&key, &serde_json::to_vec(&row).unwrap())
+        .await
+        .unwrap();
+    assert!(verify_ask(&fx, bus, 7, &t.r.head, ask).await.is_err());
+    bus.verdict_del(&hint).await.unwrap();
+    runs::trim(bus, 0).await.unwrap();
+    assert!(runs::run_get(bus, &id(42)).await.unwrap().is_none());
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn rerun_prefers_the_targets_reusable_pass_before_shared_failure() {
     use hgl_ai_proto::build::reply_seat;
     let t = Rig::manual(false).await;
@@ -151,6 +451,81 @@ async fn rerun_reoffered_after_the_failure_counts_by_delivery() {
         .await
         .unwrap()
         .unwrap();
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn rerun_allows_a_supplemental_cold_comparison_but_requires_the_warm_replacement() {
+    use hgl_ai_proto::build::{COLD_BUILD_VERSION, StepStatus, StepSummary, reply_seat};
+    let t = Rig::manual(false).await;
+    let bus = &t.r.b;
+    let report = t.ask("7").await;
+    let gate = t.jobs().await.remove(0);
+    let mut run = t.run(&gate).await;
+    run.tree = Some(report.positions[0].tree.clone());
+    run.base_sha.clone_from(&gate.base);
+    run.total_steps = Some(1);
+    run.steps.push(StepSummary::new("check", StepStatus::Fail));
+    run.status = BuildStatus::Fail;
+    assert!(
+        runs::verdict_put_claimed(bus, &gate, &run, None, 41)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, &run, &gate, 41).await.unwrap());
+
+    let mut retry = gate.clone();
+    retry.verdict = None;
+    retry.at_ready = false;
+    retry.id = "20261215-123400-00002a".into();
+    retry.reply_to = reply_seat(&retry.id).unwrap();
+    run.id.clone_from(&retry.id);
+    run.status = BuildStatus::Pass;
+    run.steps[0].status = StepStatus::Pass;
+    assert!(runs::run_put_claimed(bus, &run, &retry, 42).await.unwrap());
+
+    let mut cold = gate.clone();
+    cold.v = COLD_BUILD_VERSION;
+    cold.cold = true;
+    cold.at_ready = false;
+    cold.id = "20261215-123401-00002b".into();
+    cold.reply_to = reply_seat(&cold.id).unwrap();
+    run.id.clone_from(&cold.id);
+    assert!(
+        runs::verdict_put_claimed(bus, &cold, &run, None, 43)
+            .await
+            .unwrap()
+    );
+    assert!(runs::run_put_claimed(bus, &run, &cold, 43).await.unwrap());
+
+    let fx = t.queue_forge(false);
+    let ask = |required: &str, extra: &str| {
+        format!(
+            "Land: demo#7 head {}\nBuilds: {} {required}\n{extra}",
+            t.r.head, t.r.name
+        )
+    };
+    for body in [
+        ask(&retry.id, &format!("Cold comparison {}", cold.id)),
+        ask(&format!("{} {}", retry.id, cold.id), ""),
+    ] {
+        let verified = verify_ask(&fx, bus, 7, &t.r.head, body)
+            .await
+            .unwrap()
+            .unwrap();
+        for id in [&gate.id, &retry.id, &cold.id] {
+            assert!(verified.text().contains(id));
+        }
+    }
+    for extra in ["", &format!("Rerun {}", retry.id)] {
+        let err = verify_ask(&fx, bus, 7, &t.r.head, ask(&cold.id, extra))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("missing gate verdict citations"),
+            "{err}"
+        );
+    }
     t.r.stop().await;
 }
 

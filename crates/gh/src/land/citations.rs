@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
-use hgl_ai_build_client::store;
+use hgl_ai_build_client::store::{self, rerun::completion_confirms};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{
     Kind, Note, Seat,
@@ -17,7 +17,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use super::queue;
-use crate::builds::rerun::{Failures, completion_confirms, failures};
+use crate::builds::rerun::{Failures, failures};
 use crate::forge::{self, Forge};
 use crate::land::history::{self, Prediction};
 use crate::{Result, Settings, invalid};
@@ -224,11 +224,7 @@ fn sha(value: Option<&str>) -> &str {
 /// A seat may write run summaries. Use the summary to find the builder's
 /// protected verdict and bind the pass, tree and build ID to that evidence.
 /// The job can originate on another PR or a projected base.
-async fn confirmed_verdicts(
-    bus: &Bus,
-    run: &Summary,
-    failed: &Failures,
-) -> Result<BTreeSet<String>> {
+async fn confirmed_verdicts(bus: &Bus, run: &Summary) -> Result<BTreeSet<String>> {
     let mut confirmed = BTreeSet::new();
     let (Some(pr), Some(head), Some(base), Some(recipe)) =
         (run.issue, &run.head, &run.base, run.recipe_rev)
@@ -237,9 +233,6 @@ async fn confirmed_verdicts(
     };
     let alias = (run.platform == Platform::Macos).then_some("mac");
     for name in std::iter::once(run.platform.as_str()).chain(alias) {
-        if failed.contains_key(name) {
-            continue;
-        }
         for key_for in [
             verdict_key,
             full_verdict_key,
@@ -247,9 +240,9 @@ async fn confirmed_verdicts(
             cold_full_verdict_key,
         ] {
             let key = key_for(&run.repo, pr, name, head, base, recipe);
-            if let Some(v) = Box::pin(store::recorded_verdict(bus, &key, head, base))
+            if let Some(v) = Box::pin(store::rerun::optional_verdict(bus, &key, head, base))
                 .await
-                .map_err(|_| invalid(format!("cannot read verdict for {}", run.id)))?
+                .map_err(crate::store_err)?
                 && v.word == VerdictWord::Pass
                 && v.id.as_ref() == Some(&run.id)
                 && v.builder.as_ref() == Some(&run.host)
@@ -388,28 +381,35 @@ async fn verify_inner(
             let clean_pass = run.tree.as_deref() == Some(tree.as_str())
                 && run.status == BuildStatus::Pass
                 && !run.dirty;
-            let mut verdicts = if clean_pass {
-                Box::pin(confirmed_verdicts(bus, run, &failed)).await?
-            } else {
-                BTreeSet::new()
-            };
-            for (name, replacements) in &failed {
+            let on_builds = builds_ids.is_none_or(|cited| cited.contains(raw_id));
+            let mut verified = false;
+            for (name, replacement) in &failed {
                 if clean_pass
-                    && let Some(r) = replacements
-                        .iter()
-                        .find(|r| r.confirms(&id, entry.revision))
+                    && let Some(r) = replacement
+                    && Box::pin(r.confirms(bus, &record, &entry)).await?
                 {
-                    verdicts.insert(name.clone());
+                    verified = true;
                     detail.push_str(&format!(" supersedes {}", r.failed));
-                    if builds_ids.is_none_or(|cited| cited.contains(raw_id)) {
+                    if on_builds {
+                        confirmed.insert(name.clone());
                         superseded.insert(&r.failed);
                     }
                 }
             }
-            if !verdicts.is_empty() {
-                if builds_ids.is_none_or(|cited| cited.contains(raw_id)) {
-                    confirmed.extend(verdicts);
+            if clean_pass && !verified {
+                // A comparison may be valid in its own scope. Only a verified
+                // replacement can supply coverage for a failed gate.
+                let verdicts = Box::pin(confirmed_verdicts(bus, run)).await?;
+                verified = !verdicts.is_empty();
+                if on_builds {
+                    confirmed.extend(
+                        verdicts
+                            .into_iter()
+                            .filter(|name| !failed.contains_key(name)),
+                    );
                 }
+            }
+            if verified {
                 builds.push(detail);
             } else if !run.builder_job && record.completion.is_none() {
                 let on_builds_line = builds_ids.is_some_and(|cited| cited.contains(raw_id));
@@ -443,7 +443,10 @@ async fn verify_inner(
             } else if !clean_pass {
                 errors.push(detail);
             } else {
-                match Box::pin(completion_confirms(bus, &record, entry.revision)).await? {
+                match Box::pin(completion_confirms(bus, &record, entry.revision))
+                    .await
+                    .map_err(crate::store_err)?
+                {
                     Ok(_) => builds.push(detail),
                     Err(why) => errors.push(format!(
                         "{detail} no matching builder verdict or completion: {why}"

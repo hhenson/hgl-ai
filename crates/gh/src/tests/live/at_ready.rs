@@ -12,7 +12,7 @@ use super::train::parked_builder;
 use super::*;
 use crate::builds::at_ready::{self, Clock, Ports, Pull};
 use crate::builds::{GateBuilds, VerdictState};
-use crate::testutil::forgejo::Fixture;
+use crate::testutil::forgejo::{Fixture, Hook};
 
 struct Scripted(Mutex<DateTime<Utc>>);
 
@@ -168,6 +168,10 @@ impl Rig {
 
     /// A `ready` note from `w1` to the controller, as the clock stands.
     async fn ready(&self, head: &str, body: &str) {
+        self.ready_for(7, head, body).await;
+    }
+
+    async fn ready_for(&self, pr: u64, head: &str, body: &str) -> u64 {
         let mut n = Note::new(
             Seat::new("w1").unwrap(),
             Seat::new("controller").unwrap(),
@@ -175,22 +179,24 @@ impl Rig {
             body,
         );
         n.repo = Some("demo".into());
-        n.issue = 7;
+        n.issue = pr;
         n.head = Some(head.into());
         n.created_at = hgl_ai_proto::utc_stamp(self.clock.now());
-        self.r.b.send(&n).await.unwrap();
+        self.r.b.send(&n).await.unwrap().seq
     }
 
     async fn look(&self, fx: &Fixture) {
+        self.try_look(fx).await.unwrap();
+    }
+
+    async fn try_look(&self, fx: &Fixture) -> crate::Result<()> {
         let ports = TestPorts {
             fx,
             s: &self.s,
             cancel_fails: &self.cancel_fails,
             before: Mutex::new(None),
         };
-        at_ready::look(&ports, &self.r.b, &self.s, &self.s.coord_seat, &self.clock)
-            .await
-            .unwrap();
+        at_ready::look(&ports, &self.r.b, &self.s, &self.s.coord_seat, &self.clock).await
     }
 
     /// The build jobs sent to the builder, oldest first, and the run each one has.
@@ -791,6 +797,69 @@ async fn two_coordinators_and_a_restart_ask_once() {
     t.look(&fx).await;
     assert_eq!(t.jobs().await.len(), 1);
     assert!(t.ledger().await.contains("\"asked\":true"));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn repeated_resume_failures_leave_other_claims_cancellations_and_verdicts_live() {
+    use crate::forge::http::{Method, Reply};
+
+    let Some(t) = Rig::start().await else { return };
+    let fx = t.forge(&t.r.head, &t.r.m1);
+    let h8 = commit_on(&t.r.seed, "eight", &t.r.m1, "eight", "8");
+    let h9 = commit_on(&t.r.seed, "nine", &t.r.m1, "nine", "9");
+    t.ready(&t.r.head, "[codex] Ready").await;
+    for (pr, head) in [(8, &h8), (9, &h9)] {
+        fx.api.set(|r| {
+            r.pull(pr, head);
+        });
+        t.ready_for(pr, head, "[codex] Ready").await;
+        // The initial lookup succeeds. The gate fails after claiming.
+        fx.api.on(
+            Method::Get,
+            &format!("pulls/{pr}"),
+            2,
+            forgejo_bad_gateway(),
+        );
+    }
+    t.look(&fx).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+    fx.api.on(
+        Method::Get,
+        "pulls/8",
+        3,
+        Hook::Fail(Reply::new(429, "slow down")),
+    );
+    t.clock.advance(TimeDelta::seconds(61));
+    assert!(matches!(t.try_look(&fx).await, Err(Error::RateLimited(_))));
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert!(queued(&jobs[0].1));
+
+    // PR 8 keeps failing its head read. PR 9 retries and PR 7 retires.
+    for read in [4, 5] {
+        fx.api
+            .on(Method::Get, "pulls/8", read, forgejo_bad_gateway());
+    }
+    t.look(&fx).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
+    assert_eq!(jobs[1].0.issue, 9);
+    let rev = t.r.rev().await;
+    let key = hgl_ai_proto::build::verdict_key("demo", 9, t.r.name, &h9, &t.r.m1, rev);
+    let value = format!("{h9} {} pass {} parked r{rev}", t.r.m1, jobs[1].0.id);
+    t.r.b.state_put(&key, &value).await.unwrap();
+    t.clock.advance(TimeDelta::seconds(61));
+    t.look(&fx).await;
+    let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    assert_eq!(ledger["prs"]["demo#8"]["asked"], false);
+    assert!(ledger["prs"].get("demo#9").is_none(), "{ledger}");
+    t.look(&fx).await;
+    assert_eq!(t.jobs().await.len(), 3);
+    assert_eq!(t.jobs().await[2].0.issue, 8);
     t.r.stop().await;
 }
 
@@ -1679,6 +1748,399 @@ async fn ready_publication_of_an_unsent_ahead_intent_is_still_coordinator_owned(
 }
 
 #[tokio::test]
+async fn running_ready_restoration_rechecks_a_marker_written_during_discovery() {
+    let Some(t) = Rig::start().await else { return };
+    let run = running_ready(&t).await;
+    let mut fx = t.forge(&t.r.head, &t.r.m1);
+    fx.s.gates.clone_from(&t.s.gates);
+    restore_across_marker(&fx, &t.r, &run).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+pub(super) async fn restore_across_marker(
+    fx: &Fixture,
+    r: &GateRig,
+    run: &hgl_ai_proto::build::Summary,
+) {
+    use crate::forge::http::Method;
+    use tokio::sync::oneshot;
+
+    let bus = &r.b;
+    let key = bus.state_keys("gate.build.").await.unwrap().remove(0);
+    for early in [false, true] {
+        fx.api
+            .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+        let mut restore = Box::pin(look_at_ready(fx, bus, None));
+        let (resume, wait) = oneshot::channel();
+        if early {
+            // B discovered the run before A's marker. Hold its first PR read.
+            let (arrived, held) = oneshot::channel();
+            fx.api.on(
+                Method::Get,
+                "pulls/7",
+                pulls_read(fx) + 1,
+                Hook::Hold(arrived, wait),
+            );
+            tokio::select! {
+                result = held => result.unwrap(),
+                () = &mut restore => panic!("missed discovery"),
+            }
+        }
+        let pause = bus.pause_write_fixture(&hgl_ai_proto::build::run_key(&run.id), 0);
+        let mut stop = Box::pin(look_at_ready(fx, bus, None));
+        tokio::select! {
+            _ = pause.wait() => {}
+            () = &mut stop => panic!("missed the run write"),
+        }
+        // A confirmed H2. B now observes H1 and must fence A in either order.
+        fx.api
+            .set(|repo| repo.pulls.get_mut(&7).unwrap().head.clone_from(&r.head));
+        if early {
+            resume.send(()).unwrap();
+        }
+        restore.await;
+        tokio::join!(stop, pause.wait());
+        assert_eq!(
+            hgl_ai_build::store::run_get(bus, &run.id)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(run),
+            "early={early}"
+        );
+        let raw = bus.state_get(&key).await.unwrap().unwrap().value;
+        let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(dispatch["asked"]["id"], run.id);
+        assert!(dispatch.get("retiring").is_none(), "{raw}");
+    }
+    let landing = checked_landing(r, fx, 7, run.base.as_deref().unwrap(), false).await;
+    assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&run.id)));
+}
+
+#[tokio::test]
+async fn a_delayed_retirement_spares_the_restored_running_build() {
+    delayed_retirement(false).await;
+}
+
+#[tokio::test]
+async fn another_pr_joins_the_restored_run_before_retirement_confirmation() {
+    delayed_retirement(true).await;
+}
+
+async fn delayed_retirement(other_landing: bool) {
+    use crate::forge::http::Method;
+    use tokio::sync::oneshot;
+
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let run = running_ready(&t).await;
+    let key = b.state_keys("gate.build.").await.unwrap().remove(0);
+    let fx = t.forge(MERGE, &t.r.m1);
+    let pause = b.pause_write_fixture(&key, 0);
+    let mut stop = Box::pin(t.look(&fx));
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = &mut stop => panic!("missed the retirement write"),
+    }
+    // Both reads saw the replacement. The restored look finishes
+    // before the old coordinator can mark the dispatch retiring.
+    assert_eq!(pulls_read(&fx), 2);
+    fx.api.set(|r| {
+        r.pull(7, &t.r.head);
+        r.pull(8, &t.r.head);
+    });
+    t.look(&fx).await;
+    if other_landing {
+        // PR 8 wants the same pair after the marker becomes visible,
+        // while the coordinator is still confirming PR 7.
+        let (arrived, held) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        fx.api.on(
+            Method::Get,
+            "pulls/7",
+            pulls_read(&fx) + 1,
+            Hook::Hold(arrived, wait),
+        );
+        tokio::select! {
+            () = async { pause.wait().await; held.await.unwrap(); } => {}
+            () = &mut stop => panic!("missed the confirmation read"),
+        }
+        let landing = checked_landing(&t.r, &fx, 8, &t.r.m1, false).await;
+        assert_eq!(t.jobs().await.len(), 1, "{landing:?}");
+        assert!(
+            matches!(&landing, VerdictState::Building(msg) if msg.contains(&run.id)),
+            "{landing:?}"
+        );
+        let raw = b.state_get(&key).await.unwrap().unwrap().value;
+        let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(dispatch["asked"]["id"], run.id);
+        assert!(dispatch.get("retiring").is_none());
+        assert!(dispatch.get("at_ready").is_none());
+        resume.send(()).unwrap();
+        stop.await;
+        t.look(&fx).await;
+    } else {
+        tokio::join!(stop, pause.wait());
+    }
+    assert_eq!(t.jobs().await[0].1.as_ref(), Some(&run));
+    let raw = b.state_get(&key).await.unwrap().unwrap().value;
+    let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(dispatch.get("retiring").is_none(), "{raw}");
+    let landing = t.landing(&t.r.head, &t.r.m1).await;
+    assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&run.id)));
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn ready_retries_a_failed_origin_read_and_replaces_a_superseded_run() {
+    shared_ready_after_error(Recovery::Replace, forgejo_bad_gateway()).await;
+}
+
+#[tokio::test]
+async fn ready_retries_a_failed_origin_read_and_joins_the_restored_run() {
+    shared_ready_after_error(Recovery::Reuse, forgejo_bad_gateway()).await;
+}
+
+fn forgejo_bad_gateway() -> Hook {
+    Hook::Fail(crate::forge::http::Reply::new(502, "Bad Gateway"))
+}
+
+// Use the actual GitHub open-head error for the failing read. All other
+// reads follow the same script as the Forgejo recovery cases.
+async fn github_failure(stderr: &str, status: u16) -> Hook {
+    let stdout = format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n{{}}");
+    github_failed_output(stdout, stderr, Some(status)).await
+}
+
+async fn github_failed_output(stdout: String, stderr: &str, status: Option<u16>) -> Hook {
+    use crate::builds::OpenHead;
+
+    let gh = entry_reads_gh(0, |gh| gh);
+    let out = crate::exec::Output {
+        ok: false,
+        stdout,
+        stderr: stderr.into(),
+    };
+    gh.rules
+        .lock()
+        .unwrap()
+        .insert(0, ("pulls/7".into(), out, true));
+    let s = settings();
+    let forge = crate::forge::for_repo(&gh, &s, "demo").unwrap();
+    let error = forge.open_head("demo", 7).await.unwrap_err();
+    assert!(gh.calls().iter().any(|call| call.contains("--include")));
+    if status == Some(429) {
+        assert!(matches!(error, Error::RateLimited(_)));
+    } else {
+        assert!(matches!(error, Error::Command { http_status, .. } if http_status == status));
+    }
+    Hook::After(Box::new(move |_| Err(error)))
+}
+
+const BAD_GATEWAY: &str = "gh: Gateway / upstream unavailable (HTTP 502)";
+const MULTILINE_GATEWAY: &str =
+    "gh: Gateway / upstream returned (HTTP 404)\nupstream unavailable (HTTP 502)";
+
+#[tokio::test]
+async fn github_transport_failure_resumes_the_same_ready() {
+    for recovery in [Recovery::Reuse, Recovery::Replace] {
+        shared_ready_after_error(
+            recovery,
+            github_failed_output(String::new(), "gh: unexpected EOF", None).await,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn github_eof_after_success_headers_resumes_the_same_ready() {
+    for recovery in [Recovery::Reuse, Recovery::Replace] {
+        let partial = "HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n{\"number\":7,";
+        let failure = github_failed_output(partial.into(), "gh: unexpected EOF", Some(200)).await;
+        shared_ready_after_error(recovery, failure).await;
+    }
+}
+
+#[tokio::test]
+async fn github_408_resumes_the_same_ready() {
+    for recovery in [Recovery::Reuse, Recovery::Replace] {
+        shared_ready_after_error(
+            recovery,
+            github_failure("gh: Request Timeout (HTTP 408)", 408).await,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn forgejo_transport_failure_resumes_the_same_ready() {
+    for recovery in [Recovery::Reuse, Recovery::Replace] {
+        let failure = Hook::After(Box::new(|_| {
+            Err(Error::Response {
+                what: "forge request".into(),
+                msg: "timed out".into(),
+            })
+        }));
+        shared_ready_after_error(recovery, failure).await;
+    }
+}
+
+#[tokio::test]
+async fn forgejo_408_resumes_the_same_ready() {
+    for recovery in [Recovery::Reuse, Recovery::Replace] {
+        let failure = Hook::Fail(crate::forge::http::Reply::new(408, "Request Timeout"));
+        shared_ready_after_error(recovery, failure).await;
+    }
+}
+
+#[tokio::test]
+async fn github_multiline_502_reuses_the_restored_run() {
+    shared_ready_after_error(
+        Recovery::Reuse,
+        github_failure(MULTILINE_GATEWAY, 502).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn github_multiline_502_replaces_the_superseded_run() {
+    shared_ready_after_error(
+        Recovery::Replace,
+        github_failure(MULTILINE_GATEWAY, 502).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn github_429_during_retirement_resumes_the_restored_run() {
+    let failure = github_failure("gh: upstream (HTTP 502)\nslow down (HTTP 429)", 429).await;
+    shared_ready_after_error(Recovery::RateLimited, failure).await;
+}
+
+#[tokio::test]
+async fn github_502_during_retirement_retries_and_replaces_a_superseded_run() {
+    shared_ready_after_error(Recovery::Replace, github_failure(BAD_GATEWAY, 502).await).await;
+}
+
+#[tokio::test]
+async fn github_502_during_retirement_retries_and_joins_the_restored_run() {
+    shared_ready_after_error(Recovery::Reuse, github_failure(BAD_GATEWAY, 502).await).await;
+}
+
+#[tokio::test]
+async fn github_404_quoting_a_502_releases_the_claim_without_a_retry() {
+    let failure = github_failure("gh: upstream (HTTP 502) / not found (HTTP 404)", 404).await;
+    shared_ready_after_error(Recovery::Release, failure).await;
+}
+
+enum Recovery {
+    Reuse,
+    RateLimited,
+    Replace,
+    Release,
+}
+
+async fn shared_ready_after_error(recovery: Recovery, failure: Hook) {
+    use crate::forge::http::Method;
+    use hgl_ai_build::store;
+
+    let Some(t) = Rig::start().await else { return };
+    let run = running_ready(&t).await;
+    let moved = t.forge(MERGE, &t.r.m1);
+    // Interrupt PR 7's retirement after the dispatch write.
+    let pause =
+        t.r.b
+            .pause_write_fixture(&hgl_ai_proto::build::run_key(&run.id), 0);
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = t.look(&moved) => panic!("missed the run write"),
+    }
+
+    let fx = t.forge(MERGE, &t.r.m1);
+    fx.api.set(|r| {
+        r.pull(8, &t.r.head);
+    });
+    let seq = t.ready_for(8, &t.r.head, "[codex] Ready").await;
+    // Only the originating PR lookup in PR 8's ask fails. The sweep
+    // then sees either the restored head or the confirmed replacement.
+    fx.api.on(Method::Get, "pulls/7", 1, failure);
+    if matches!(recovery, Recovery::Reuse | Recovery::RateLimited) {
+        let head = t.r.head.clone();
+        fx.api.change_on_read("pulls/7", 2, move |r| {
+            r.pull(7, &head);
+        });
+    }
+    if matches!(recovery, Recovery::RateLimited) {
+        assert!(matches!(t.try_look(&fx).await, Err(Error::RateLimited(_))));
+        let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+        assert_eq!(ledger["prs"]["demo#8"]["asked"], false, "{ledger}");
+        assert!(ledger["cursor"].as_u64().unwrap() <= seq);
+    }
+    t.look(&fx).await;
+    let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    assert!(ledger["cursor"].as_u64().unwrap() > seq);
+    if matches!(recovery, Recovery::Release) {
+        assert!(ledger["prs"].get("demo#8").is_none(), "{ledger}");
+    } else {
+        assert_eq!(ledger["prs"]["demo#8"]["asked"], false, "{ledger}");
+    }
+    assert_eq!(t.jobs().await.len(), 1);
+
+    // No new Ready. Only a durable claim resumes. Check idempotence too.
+    t.clock.advance(TimeDelta::seconds(61));
+    t.look(&fx).await;
+    t.look(&fx).await;
+    let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    let jobs = t.jobs().await;
+    match recovery {
+        Recovery::Release => {
+            assert!(ledger["prs"].get("demo#8").is_none(), "{ledger}");
+            assert_eq!(jobs.len(), 1);
+        }
+        Recovery::Reuse | Recovery::RateLimited => {
+            assert_eq!(ledger["prs"]["demo#8"]["asked"], true, "{ledger}");
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].1.as_ref(), Some(&run));
+        }
+        Recovery::Replace => {
+            assert_eq!(ledger["prs"]["demo#8"]["asked"], true, "{ledger}");
+            assert_eq!(jobs.len(), 2);
+            assert!(store::cancelling(jobs[0].1.as_ref().unwrap()));
+            assert_eq!(jobs[1].0.issue, 8);
+            assert!(jobs[1].0.at_ready && queued(&jobs[1].1));
+        }
+    }
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_confirmation_after_retirement_defers_the_stop_to_the_next_look() {
+    use crate::forge::http::{Method, Reply};
+    use hgl_ai_build::store;
+
+    let Some(t) = Rig::start().await else { return };
+    let run = running_ready(&t).await;
+    let fx = t.forge(MERGE, &t.r.m1);
+    fx.api.on(
+        Method::Get,
+        "pulls/7",
+        3,
+        Hook::Fail(Reply::new(502, "Server Error")),
+    );
+    t.look(&fx).await;
+    assert_eq!(t.jobs().await[0].1.as_ref(), Some(&run));
+    t.look(&fx).await;
+    let stopped = store::run_get(&t.r.b, &run.id).await.unwrap().unwrap();
+    assert_eq!(
+        store::stop_reason(&stopped),
+        Some(format!("superseded by a Ready at {}", &MERGE[..12]).as_str())
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn restored_head_releases_retirement_and_fences_a_delayed_stop() {
     restore_during_stop(First::Sweep).await;
 }
@@ -1705,9 +2167,15 @@ enum First {
     Train,
 }
 
-async fn checked_landing(t: &Rig, fx: &Fixture, train: bool) -> VerdictState {
+pub(super) async fn checked_landing(
+    r: &GateRig,
+    fx: &Fixture,
+    pr: u64,
+    main: &str,
+    train: bool,
+) -> VerdictState {
     use crate::builds::Requests;
-    let b = &t.r.b;
+    let b = &r.b;
     let builds = controller_builds();
     let lock = if train {
         Some(
@@ -1731,10 +2199,10 @@ async fn checked_landing(t: &Rig, fx: &Fixture, train: bool) -> VerdictState {
                 None,
                 Some(&forge),
                 "demo",
-                7,
-                t.r.name,
-                &t.r.head,
-                &t.r.m1,
+                pr,
+                r.name,
+                &r.head,
+                main,
             )
             .await
             .unwrap()
@@ -1765,7 +2233,7 @@ async fn takeover_conflict(train: bool, restored: bool) {
     let key = b.state_keys("gate.build.").await.unwrap().remove(0);
     let takeover = b.pause_write_fixture(&key, 0);
     let fx = t.forge(&t.r.head, &t.r.m1);
-    let mut landing = Box::pin(checked_landing(&t, &fx, train));
+    let mut landing = Box::pin(checked_landing(&t.r, &fx, 7, &t.r.m1, train));
     tokio::select! {
         _ = takeover.wait() => {}
         state = &mut landing => panic!("missed takeover CAS: {state:?}"),
@@ -1834,7 +2302,8 @@ async fn restore_during_stop(first: First) {
             First::Ready => t.ready(&t.r.head, "[codex] Ready restored head").await,
             First::Landing | First::Train => {
                 let fx = t.forge(&t.r.head, &t.r.m1);
-                let state = checked_landing(&t, &fx, matches!(first, First::Train)).await;
+                let state =
+                    checked_landing(&t.r, &fx, 7, &t.r.m1, matches!(first, First::Train)).await;
                 assert!(
                     matches!(&state, VerdictState::Building(msg) if msg.contains(&run.id)),
                     "{state:?}"

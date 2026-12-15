@@ -63,6 +63,13 @@ impl Bus {
 }
 
 impl Bus {
+    /// Creation time of the current HGL_STATE stream in Unix nanoseconds,
+    /// read fresh. A replacement bucket can reuse the same KV revisions.
+    pub async fn state_identity(&self) -> Result<i128> {
+        let store = self.store(&self.state, KV_STATE).await?;
+        leases::stream_identity(store, &self.url).await
+    }
+
     /// Whether `key` holds a value, whatever its bytes: not decoded, so a value that is not
     /// UTF-8 still counts. Only a store failure is an error.
     pub async fn state_exists(&self, key: &str) -> Result<bool> {

@@ -721,18 +721,18 @@ async fn landing_refuses_a_recipe_written_during_its_main_read() {
 
 #[tokio::test]
 async fn landing_cannot_defer_a_partially_written_recipe_set_after_restart() {
-    check_recipe_restart(RecipeRestart::Cas).await;
-    check_recipe_restart(RecipeRestart::Recheck).await;
+    Box::pin(check_recipe_restart(RecipeRestart::Cas)).await;
+    Box::pin(check_recipe_restart(RecipeRestart::Recheck)).await;
 }
 
 #[tokio::test]
 async fn landing_cannot_defer_a_recipe_discovered_after_the_first_write() {
-    check_recipe_restart(RecipeRestart::NewTarget).await;
+    Box::pin(check_recipe_restart(RecipeRestart::NewTarget)).await;
 }
 
 #[tokio::test]
 async fn landing_cannot_defer_a_partial_write_from_a_legacy_record() {
-    check_recipe_restart(RecipeRestart::Legacy).await;
+    Box::pin(check_recipe_restart(RecipeRestart::Legacy)).await;
 }
 
 enum RecipeRestart {

@@ -21,6 +21,13 @@ pub(super) fn rows() -> Vec<Row> {
         row(keys(KV_THREADS, "*"), [No, No, No, No, No, No, R, No, No]),
         row(all(KV_STATE), [RW, RW, RW, R, No, R, No, No, No]),
         Row {
+            lander: RW,
+            ..row(
+                keys(KV_STATE, hgl_ai_proto::LANDER_KEYS),
+                [R, R, R, R, No, R, No, No, No],
+            )
+        },
+        Row {
             forge_backup: RW,
             ..row(keys(KV_STATE, KEY_FORGE_FIXES), [No; 9])
         },

@@ -46,6 +46,19 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
         unreachable!()
     }
+    fn cxx_store(
+        &self,
+        _: &Workspace,
+        repo: &str,
+        url: &str,
+        _: &Cancel,
+    ) -> Option<crate::exec::CxxStore> {
+        let mut store = crate::exec::CxxStore::new(Path::new(url), repo, 1 << 20);
+        store.seed = store
+            .select(&format!("{} {}", "b".repeat(40), "c".repeat(40)))
+            .unwrap();
+        Some(store)
+    }
     fn stage_ccache(
         &self,
         ws: &Workspace,
@@ -326,11 +339,65 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
     }
 }
 
+#[test]
+fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
+    let recipe = Recipe::parse(include_str!("../../tests/fixtures/ccache.toml")).unwrap();
+    let lane = tempfile::tempdir().unwrap();
+    for (active, fails, seeded) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active,
+        });
+        let cache = b.tmp.path().join("ccache");
+        let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            assert_eq!(step.cxx_seed.is_some(), seeded);
+            assert_eq!(
+                step.env.iter().any(|(k, _)| k == "CCACHE_REMOTE_STORAGE"),
+                seeded
+            );
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("object"), "data").unwrap();
+            let scratch = step.scratch.as_deref().unwrap();
+            std::fs::create_dir_all(scratch).unwrap();
+            std::fs::write(Path::new(scratch).join("ccache.stats"), "# bypassed\n").unwrap();
+            if fails && step.name == "sdk-sanitize" {
+                return StepRun {
+                    exit: Some(2),
+                    ..Default::default()
+                };
+            }
+            pass()
+        });
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status == BuildStatus::Fail, fails);
+        assert_eq!(cache.exists(), !active || fails);
+        assert_eq!(
+            crate::summary::render(&s).contains(&format!(
+                "ccache 0/0 1 uncacheable selected seed {}",
+                "b".repeat(40)
+            )),
+            seeded
+        );
+    }
+    crate::exec::CxxStore::new(lane.path(), "demo", 0)
+        .select(&format!("{} {}", "b".repeat(40), "c".repeat(40)))
+        .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn deps_only_steps_recheck_the_selected_sdk() {
     let b = Build::new(&[("consumer", &["sdk:hgraph-deps"])]);
     let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
     let ctx = super::StepContext {
+        seed: None,
         cxx_tools: Default::default(),
         started: tokio::time::Instant::now().into_std(),
         build_stop: &Cancel::default(),

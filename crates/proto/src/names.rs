@@ -27,6 +27,13 @@ pub const KV_STATE: &str = "HGL_STATE";
 /// The controller's decision log in `HGL_STATE` (OWN-8).
 pub const KEY_DECISIONS: &str = "decisions.log";
 
+/// Under the existing lander-only grant even before a grants reload. Runbook
+/// history is confined to the sibling r<N> keys.
+pub const LANDER_KEYS: &str = "controller.runbook.lander.>";
+pub const LANDER_HEARTBEAT: &str = "controller.runbook.lander.heartbeat";
+pub const LANDER_ASK_PREFIX: &str = "controller.runbook.lander.ask.";
+pub const LANDER_SUBMISSION_PREFIX: &str = "controller.runbook.lander.submission.";
+
 /// The coordinator's operator inbox snapshot (hgl-ai#2110). It suppresses
 /// owner pages, so only the coordinator writes it.
 pub const KEY_COORD_OPERATOR: &str = "coord.operator";
@@ -209,6 +216,24 @@ pub const RESERVED_SEATS: [&str; 5] = [BROADCAST, OWNER, CONSOLE, SCREEN, PRECHE
 /// A repository argument as the lower-case name used by configuration.
 pub fn repo_key(repo: &str) -> String {
     repo.to_ascii_lowercase()
+}
+
+/// A bare repository name usable in a task directory and a dot-separated hub key.
+pub fn check_task_repo(repo: &str) -> Result<(), crate::ProtoError> {
+    if repo.is_empty()
+        || repo.len() > 100
+        || repo.starts_with('.')
+        || repo.ends_with('.')
+        || repo.contains("..")
+        || !repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(crate::ProtoError::Note(
+            "invalid repository name: use a bare repository name such as hgl-ai".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Stable `Nats-Msg-Id` for a dead-letter notice about `seq` on `seat` (hgl-ai#764).

@@ -178,6 +178,7 @@ impl Gh for FakeGh {
             return Err(Error::Command {
                 args: shown,
                 msg: out.stderr,
+                http_status: None,
             });
         }
         Ok(if out.stdout.contains("up-to-date") {
@@ -246,6 +247,7 @@ impl Gh for FakeGh {
             None => Err(Error::Command {
                 args: joined,
                 msg: "no fake rule".into(),
+                http_status: None,
             }),
         }
     }

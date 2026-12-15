@@ -13,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant;
 
-const MAX_HELPER_TIME: Duration = Duration::from_secs(18 * 60);
+use land::service::MAX_HELPER_TIME;
 const TERM_GRACE: Duration = Duration::from_secs(10);
 
 struct Signals {
@@ -462,7 +462,7 @@ fn decode(
     Ok(request)
 }
 
-/// Only the helper may bind the installed lander's credential, and only to the
+/// Bind the installed lander's credential only to the
 /// authorized target. Neither the profile's read token nor a GitHub merge token
 /// grants a Forgejo landing.
 fn bind_landing_credentials(
@@ -513,18 +513,78 @@ fn bind_operation_credentials(
     operation: &Operation,
 ) -> anyhow::Result<()> {
     let (repo, _, _) = operation.target();
-    bind_landing_credentials(cfg, s, repo)?;
     let sync_pins = match operation {
         Operation::Land(a) => !a.no_pins,
         Operation::TrainFront(_) => true,
         Operation::Once(_) => false,
     };
+    bind_targets(cfg, s, repo, sync_pins)
+}
+
+fn bind_targets(
+    cfg: &hgl_ai_config::Config,
+    s: &mut Settings,
+    repo: &str,
+    sync_pins: bool,
+) -> anyhow::Result<()> {
+    bind_landing_credentials(cfg, s, repo)?;
     if sync_pins && s.pin_sources().contains(&repo) {
         let wrapper = s.wrapper.clone();
         authorize_repo(cfg, &wrapper)?;
         bind_landing_credentials(cfg, s, &wrapper)?;
     }
     Ok(())
+}
+
+fn service_settings(cfg: &hgl_ai_config::Config) -> anyhow::Result<(Settings, Vec<String>)> {
+    let mut s = Settings::from_config(cfg)?;
+    let repos: Vec<_> = cfg
+        .github
+        .repos
+        .iter()
+        .filter(|repo| land::service::serves(&s, repo))
+        .cloned()
+        .collect();
+    anyhow::ensure!(
+        !repos.is_empty(),
+        "land serve needs an enabled repository in github.repos"
+    );
+    for repo in &repos {
+        authorize_repo(cfg, repo)?;
+        land::service::check_provider(&s, repo).map_err(lift)?;
+        bind_targets(cfg, &mut s, repo, true)?;
+    }
+    Ok((s, repos))
+}
+
+pub(crate) async fn serve_landings(ctx: &Ctx) -> anyhow::Result<i32> {
+    use hgl_ai_bus::upgrade;
+    let cfg = ctx.load_config()?;
+    let (mut s, repos) = service_settings(&cfg)?;
+    s.landing_host_id = Some(landing_host_id(&cfg)?);
+    let mut signals = Signals::install()?;
+    let mut replaced = upgrade::watch_binary();
+    let mut clients = std::collections::BTreeMap::new();
+    for repo in repos {
+        let gh = repo_gh_checked(&cfg, &s, &repo, GhLaunch::Unattended).await?;
+        clients.insert(repo, gh.for_landing(&s));
+    }
+    let bus = Arc::new(Bus::connect(&cfg).await?);
+    let mut service = land::service::Service::new(&s, &bus, clients).map_err(lift)?;
+    let (result, release) = lock::drain_on_exit(bus.clone(), TERM_GRACE / 2, async {
+        tokio::select! {
+            _ = signals.term.recv() => Ok(EXIT_OK),
+            _ = signals.interrupt.recv() => Ok(EXIT_OK),
+            _ = signals.hangup.recv() => Ok(EXIT_OK),
+            result = upgrade::until_stopped(upgrade::work(), Box::pin(service.run()),
+                upgrade::fired(&mut replaced)) => match result {
+                    Some(res) => res.map(|()| EXIT_OK).map_err(lift),
+                    None => Ok(upgrade::EXIT_RESTART),
+                }
+        }
+    })
+    .await;
+    helper_result(result, release)
 }
 
 pub(super) async fn receive(
@@ -835,6 +895,35 @@ other = "/nonexistent/other.token"
     }
 
     #[test]
+    fn service_binds_only_listed_opt_ins_under_the_installed_lander() {
+        let mut cfg = forgejo_config();
+        assert!(service_settings(&cfg).is_err());
+        cfg.github
+            .gate
+            .entry("alpha".into())
+            .or_default()
+            .lander_serves = true;
+        cfg.github
+            .gate
+            .entry("absent".into())
+            .or_default()
+            .lander_serves = true;
+        let (s, repos) = service_settings(&cfg).unwrap();
+        assert_eq!(repos, ["alpha"]);
+        assert!(s.role_credential_for("alpha").landing_token_file.is_some());
+        assert!(s.role_credential_for("beta").landing_token_file.is_none());
+        cfg.github.landing_via_sudo = true;
+        assert!(service_settings(&cfg).is_err());
+        cfg.github.landing_via_sudo = false;
+        cfg.github
+            .gate
+            .entry("beta".into())
+            .or_default()
+            .lander_serves = true;
+        assert!(service_settings(&cfg).is_err());
+    }
+
+    #[test]
     fn forgejo_receiver_binds_only_its_installed_lander_to_the_target() {
         let mut cfg = forgejo_config();
         assert!(cfg.github.token_file.is_none() && cfg.github.merge_token_file.is_none());
@@ -920,6 +1009,19 @@ other = "/nonexistent/other.token"
         cfg.github.merge_token_file = Some("/nonexistent/merge.token".into());
         assert!(check(&cfg).is_err());
         cfg.github.token_file = Some("/nonexistent/github.token".into());
+        check(&cfg).unwrap();
+        cfg.github
+            .gate
+            .entry("alpha".into())
+            .or_default()
+            .lander_serves = true;
+        assert!(
+            service_settings(&cfg)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("GitHub")
+        );
         check(&cfg).unwrap();
         cfg.github.landing_via_sudo = true;
         assert!(check(&cfg).is_err());
@@ -1142,6 +1244,7 @@ other = "/nonexistent/other.token"
             Error::Command {
                 args: "private-marker".into(),
                 msg: "private-marker".into(),
+                http_status: None,
             },
             Error::Response {
                 what: "private-marker".into(),

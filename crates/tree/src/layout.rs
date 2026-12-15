@@ -163,19 +163,8 @@ pub fn parse_task_dir_name(name: &str) -> Option<(TaskKey, bool)> {
 /// doubled dot. Names go into bucket keys whose dot-separated parts must not be empty
 /// (`HGL_TREES`, `HGL_ENDED`), so `.github` is refused here rather than at registration.
 pub fn check_repo(name: &str) -> Result<()> {
-    let ok = !name.is_empty()
-        && name.len() <= 100
-        && !name.starts_with('.')
-        && !name.ends_with('.')
-        && !name.contains("..")
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if ok {
-        Ok(())
-    } else {
-        Err(TreeError::Invalid(format!("repository name {name:?}")))
-    }
+    hgl_ai_proto::check_task_repo(name)
+        .map_err(|_| TreeError::Invalid(format!("repository name {name:?}")))
 }
 
 fn normalize(p: &Path) -> PathBuf {

@@ -233,6 +233,49 @@ async fn a_push_closure_or_draft_during_projection_invalidates_the_suffix() {
 }
 
 #[tokio::test]
+async fn github_absence_uses_the_response_status_for_main_and_ahead_prs() {
+    use crate::forge::Forge as _;
+
+    let s = settings();
+    for (status, stderr) in [
+        (
+            502,
+            "gh: upstream rate limit (HTTP 404)\nBad Gateway (HTTP 502)",
+        ),
+        (404, "gh: upstream (HTTP 502)"),
+    ] {
+        let gh = entry_reads_gh(0, |gh| gh);
+        let out = crate::exec::Output {
+            ok: false,
+            stdout: format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n{{}}"),
+            stderr: stderr.into(),
+        };
+        gh.rules
+            .lock()
+            .unwrap()
+            .insert(0, ("--include -- ".into(), out, false));
+        let forge = crate::forge::for_repo(&gh, &s, "demo").unwrap();
+        let main = forge.main_head_if_present("demo").await;
+        let pr = forge.fetch_pr("demo", 7).await.unwrap_err();
+        assert_eq!(crate::land::queue::missing(&pr), status == 404, "{pr}");
+        if status == 404 {
+            assert_eq!(main.unwrap(), None);
+        } else {
+            assert!(
+                matches!(
+                    main,
+                    Err(Error::Command {
+                        http_status: Some(502),
+                        ..
+                    })
+                ),
+                "{main:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn missing_pr_keeps_the_prefix_and_only_a_definitive_stop_replaces_the_queue() {
     let t = Rig::manual(false).await;
     t.ask("7 8 9").await;

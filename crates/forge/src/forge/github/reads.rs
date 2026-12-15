@@ -289,7 +289,11 @@ pub(super) async fn gitlink<G: Gh>(
     {
         Ok(v) => v,
         Err(e) if exec::is_not_found(&e) => return Ok(None),
-        Err(Error::Command { msg, .. }) if msg.contains("404") => return Ok(None),
+        Err(Error::Command {
+            msg,
+            http_status: None,
+            ..
+        }) if msg.contains("404") => return Ok(None),
         Err(e) => return Err(e),
     };
     gitlink_of(&v)

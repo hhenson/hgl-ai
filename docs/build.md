@@ -146,6 +146,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `test` paths include each of these, so one alone selects the step. The step log's `test selection:` line gives the choice;
   `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
   defaults to `HGL_AI_CHANGED_PATHS` there).
+  Git and process fixtures use the same selection. `test-workspace --fixture-skips`
+  lists unaffected packages once per step. A missing offer or failed plan runs
+  every command. Each timing line names the package, target and elapsed seconds,
+  including compilation and failed attempts.
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
 - `test-schedule` lists the default and `integration-tests` workspace cases on
   nightly and release builds or on request with
@@ -199,10 +203,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   over 60 s, where the Linux step runs, as in a seat's turn sandbox, leaves its step *not run* with that
   error and stops no other step (hgl-ai#1842).
 - For `sdk:hgraph-sdks`, configure both `hgraph-sdks` and `hgraph-deps`.
-  The native builder account needs write access to the SDK directory, its
+  To provision, the native builder account needs write access to the SDK directory, its
   parent and the dependency prefix. A missing prefix needs micromamba on PATH.
-  At first start the builder marks whole existing installations once.
-  `builder list` shows marked tags as of the latest builder heartbeat.
+  At first start the builder marks existing installations once if it can write.
+  A read-only cache serves tags with matching stamps and markers. A private
+  staging directory that the builder cannot enter disables provisioning
+  but leaves those tags available. On first start with a legacy read-only
+  cache the builder keeps matching stamps in memory and rechecks them at use.
+  Restart after granting write access to persist markers and provision new tags.
+  `builder list` shows the tags and flags read-only caches at the latest heartbeat.
   Remove `HGL_HGRAPH_SDK` and `HGL_HGRAPH_DEPS` from service drop-ins.
   Builder steps discard inherited values before applying the recipe environment.
   - Only the active recipe authorizes provisioning. `HGL_HGRAPH_TAG_FILE`
@@ -293,6 +302,36 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   even when they use different tool archives. Repository and mode namespaces
   separate their objects. Each build starts fresh, including in a warm slot.
 
+  A native lane also keeps up to `[builder] cxx_cache_gib` GiB of seeds and
+  candidates (default 96, zero disables reads and collection). After all
+  selected cache steps pass, the supervisor moves the build's cache out of
+  the job and records the pre-step tree. It rejects links, special files
+  and caches that ccache trimmed during the build. On macOS, steps with
+  tracked profiles drain before publication. With session cleanup alone,
+  the supervisor makes private APFS clones of the checked files so an
+  open writer cannot change them. If cloning fails it skips publication.
+  Only active-recipe builds qualify. A worktree or `--recipe-rev` run,
+  including a review import, cannot contribute a candidate.
+  A cache the supervisor does not take stays in the job for ordinary slot cleanup.
+
+  Before steps start, the supervisor fetches forge `main` through the lane's
+  checkout transport. A matching tree on its first-parent history advances
+  the seed only to a newer commit. The step summary names the selected
+  seed even if all compiler calls bypass ccache.
+  ccache reads this seed through its read-only file backend and stores hits
+  in the fresh cache too. A failed lookup leaves ordinary compilation available.
+  Eviction starts with the oldest candidates and skips all active readers.
+
+  The supervisor keeps `builder/cxx-store` across lane takeovers. An
+  incompatible index starts empty. An unindexed entry that is still in
+  use or cannot be removed consumes the whole collection budget until a
+  sweep reclaims it. Existing seeds remain readable. A profiled macOS step
+  gets read-only access to its selected seed's `cache` directory alone,
+  outside its work and cache grants. Each publication uses a fresh random
+  directory name so a surviving process's grant cannot reach a later cache.
+  On native Linux, steps run as the store owner, so another change's step
+  can write the store as it can the SDK prefix (hgl-ai#2175).
+
   CMake uses `CMAKE_CXX_COMPILER_LAUNCHER`. Add `direct = true` for drivers
   invoking the step's `CXX` directly. GCC keys also cover the resolved
   front end and assembler.
@@ -328,10 +367,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     dist. Scans share `checks`. The filtered role image builds in `role-image`.
   - Integration invocations in the default group share Cargo fingerprints,
     including forge and CLI tests. Hub steps keep their own group. Each command
-    still builds its own targets with its original features and filters. No
+    builds its own targets with the requested features and filters. No
     command needs an earlier step's output. Live fixtures keep private servers,
     ports, accounts and stores. Only `build_cli` redirects both Cargo directories
-    to the ignored checkout target. The other layout uses the default group.
+    to the ignored checkout target. Both layouts run every `build_cli` case.
   - Only the musl step writes the release directory. No other step consumes it.
     All steps retain their individual names for `--steps`.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
@@ -551,9 +590,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     before that preference. Gate requests use an older builder that reports no
     keys only when none advertises them. With none, the request is
     refused at submit time naming the missing key. A build that
-    still does not run for a missing SDK (on any step) is asked again once, on another
-    builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without
-    `--builder`; a detached or in-turn request gets the not-run receipt. The gate records
+    still does not run for a missing SDK during preparation or on any step
+    gets one retry from the gate or a waiting `build run --platform` without
+    `--builder`. A detached or in-turn request gets the not-run receipt.
+    The new builder must advertise every SDK key the selected steps need.
+    Without step results it must cover every SDK the plan could select.
+    If a read-only cache lacks the tag selected at checkout, the retry stays
+    on a peer that advertises the tag or provisioning. The gate records
     the retry with its request, so the retry's own missing SDK is the verdict for any gate
     client, and acts on a not-run only once its final summary is written. Without that
     summary (its builder gone, or its record), the retry needs every key the job may need,
