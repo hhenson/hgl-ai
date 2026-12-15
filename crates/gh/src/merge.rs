@@ -104,6 +104,9 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
             }
             None => Default::default(),
         };
+        if preference.dropped(self.target.number, &self.target.head) {
+            return Ok(Some("dropped from the train at this head".into()));
+        }
         if let Some(pr) = Box::pin(crate::gate::stack::predecessor(
             &checked,
             &self.target.repo,

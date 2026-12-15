@@ -458,6 +458,8 @@ pub struct Threads {
 pub struct Rest {
     /// The tier label check; `None`: the repository and branch are not tiered.
     pub tier: Option<Read<LandingTier>>,
+    /// The train explicitly withdrew this head and has not readmitted it.
+    pub dropped: bool,
     /// An open pull request this one is stacked on and that has not landed.
     pub predecessor: Read<Option<u64>>,
     /// The hosted checks at the head.
@@ -478,6 +480,7 @@ impl Default for Rest {
     fn default() -> Rest {
         Rest {
             tier: None,
+            dropped: false,
             predecessor: Ok(None),
             checks: Ok(Vec::new()),
         }
@@ -1131,6 +1134,10 @@ fn tier_and_stack_found(f: &Facts, out: &mut Found) {
         Some(Ok(LandingTier::Moved)) => out
             .missing
             .push("the pull request or main moved while the tier was read".into()),
+    }
+    if f.rest.dropped {
+        out.missing
+            .push("dropped from the train at this head".into());
     }
     match &f.rest.predecessor {
         Err(e) => out.missing.push(format!("stack not read: {e}")),
@@ -2065,6 +2072,7 @@ impl<F: Forge> Gather<'_, F> {
         };
         Rest {
             tier,
+            dropped: head.is_some_and(|h| self.preference.dropped(pr, h)),
             predecessor,
             checks,
         }
