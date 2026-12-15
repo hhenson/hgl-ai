@@ -615,7 +615,7 @@ impl Replacement<'_> {
                 || ((round.recorded || next.active) && changed && !landing)
             {
                 Box::pin(round.confirm(self.bus, repo, &next.main)).await?;
-                revalidate(forge, repo, &next.main, &mut report).await?;
+                revalidate(forge, repo, &next.main, &mut report, true).await?;
                 if report.pin_changed {
                     return Err(Error::Locked(report.stopped.unwrap_or_default()));
                 }

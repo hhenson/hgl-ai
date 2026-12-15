@@ -32,6 +32,29 @@ impl LockSnapshot {
     }
 }
 
+/// The landing fence covers both this intent and the train. For a paired
+/// edit the train write commits the decision, then the preference follows.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum QueueWrite {
+    Train,
+    Preference {
+        revision: u64,
+    },
+    Reorder {
+        revision: u64,
+        order: String,
+        /// Recovery first moves the landing fence, retaining the original
+        /// intent revision so another restart can still decide the outcome.
+        prepared: Option<u64>,
+    },
+}
+
+impl QueueWrite {
+    pub fn key(repo: &str) -> String {
+        format!("landing.{repo}.q")
+    }
+}
+
 impl Bus {
     /// Take the lease `name` for `holder` if nobody holds it (create-if-absent: of
     /// concurrent callers on any host, one wins). Fails with [`BusError::Held`], naming
@@ -154,34 +177,76 @@ impl Bus {
         Ok(lease)
     }
 
-    /// Register the exact CAS before confirming both leases. A successor
-    /// acquiring either lease must settle this revision before reading the
-    /// order. A late registration is harmless as confirmation then fails.
-    pub async fn begin_order_edit(&self, repo: &str, revision: u64) -> Result<u64> {
-        self.state_create(&format!("order.cas.{repo}"), &revision.to_string())
-            .await
-    }
-
-    pub async fn finish_order_edit(&self, repo: &str, marker: u64) -> Result<()> {
-        self.state_update(&format!("order.cas.{repo}"), "", marker)
-            .await?;
-        Ok(())
-    }
-
-    /// If the old order CAS hasn't landed, advance its revision with the
-    /// same contents. Only one CAS can win, including on a deleted key.
-    /// Never clear the marker after an ambiguous write or a lost race.
+    /// Called before either successor can inspect the order. Replacing or
+    /// clearing the intent moves the same landing fence as the train write.
+    /// A paused writer therefore cannot commit a train behind its successor.
     async fn fence_order_edit(&self, repo: &str) -> Result<()> {
-        let Some(marker) = self.state_get(&format!("order.cas.{repo}")).await? else {
+        let key = QueueWrite::key(repo);
+        let Some(marker) = self.state_get(&key).await? else {
             return Ok(());
         };
-        let key = format!("train.order.{repo}");
-        let (entry, revision) = self.state_last(&key).await?;
-        if marker.value == revision.to_string() {
-            let value = entry.as_ref().map_or(" ", |e| e.value.as_str());
-            self.state_replace(&key, value, revision).await?;
+        let pending: QueueWrite =
+            serde_json::from_str(&marker.value).map_err(|e| nats("reading queue write", e))?;
+        let mut clear = marker.revision;
+        let preference = format!("train.order.{repo}");
+        match pending {
+            QueueWrite::Train => {}
+            QueueWrite::Preference { revision } => {
+                // No train change. Invalidate an outstanding preference CAS
+                // without changing its contents, even after a tombstone.
+                let (entry, current) = self.state_last(&preference).await?;
+                if current == revision {
+                    let value = entry.as_ref().map_or(" ", |e| e.value.as_str());
+                    self.state_replace(&preference, value, revision).await?;
+                }
+            }
+            QueueWrite::Reorder {
+                revision,
+                order,
+                prepared,
+            } => {
+                let start = prepared.unwrap_or(marker.revision);
+                if prepared.is_none() {
+                    let settling = QueueWrite::Reorder {
+                        revision,
+                        order: order.clone(),
+                        prepared: Some(start),
+                    };
+                    clear = self
+                        .state_replace(
+                            &key,
+                            &serde_json::to_string(&settling).expect("queue intent encodes"),
+                            marker.revision,
+                        )
+                        .await?;
+                }
+                // The old train write either preceded the fence or lost it.
+                // Only the first outcome can have a pending preference CAS.
+                let (_, train) = self.state_last(&format!("landing.{repo}.t")).await?;
+                if train > start {
+                    // A second recovery could have already aborted this edit
+                    // and admitted another train. Bind the observed train to
+                    // this intent before attempting the preference CAS.
+                    if self.state_last(&key).await?.1 != clear {
+                        return Err(BusError::Conflict {
+                            key,
+                            expected: clear,
+                        });
+                    }
+                    let (entry, current) = self.state_last(&preference).await?;
+                    if current == revision {
+                        self.state_replace(&preference, &order, revision).await?;
+                    } else if entry.is_none_or(|e| e.value != order) {
+                        return Err(BusError::Conflict {
+                            key: preference,
+                            expected: revision,
+                        });
+                    }
+                }
+            }
         }
-        self.finish_order_edit(repo, marker.revision).await
+        self.state_update(&key, "", clear).await?;
+        Ok(())
     }
 
     /// The identity of `HGL_LOCKS` now: the creation time of its stream (nanoseconds),

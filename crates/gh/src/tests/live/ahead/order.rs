@@ -88,7 +88,13 @@ async fn displaced_order_writer_cannot_commit_after_successor_admission() {
     // A crash after commit but before clearing the marker must leave the
     // committed value and its revision intact.
     let (_, revision) = bus.state_last(key).await.unwrap();
-    bus.begin_order_edit("demo", revision).await.unwrap();
+    let intent = hgl_ai_bus::QueueWrite::Preference { revision };
+    bus.state_put(
+        &hgl_ai_bus::QueueWrite::key("demo"),
+        &serde_json::to_string(&intent).unwrap(),
+    )
+    .await
+    .unwrap();
     let committed = bus.state_replace(key, "9", revision).await.unwrap();
     let successor = bus
         .lock_acquire("lock.gate.ahead.demo", "restart")
@@ -299,5 +305,295 @@ async fn land_retries_if_the_order_changes_between_target_and_peer() {
             .count(),
         6
     );
+    t.r.stop().await;
+}
+
+async fn unfixed_train() -> Rig {
+    let mut t = Rig::start(false).await;
+    t.s.gates.get_mut("demo").unwrap().train = true;
+    let mut cars = Vec::new();
+    for (pr, head) in [(7, &t.r.head), (8, &t.b)] {
+        t.review(pr, head, Verdict::Clean).await;
+        cars.push(json!({"pr":pr, "head":head, "own":head, "ready_at":"20261212T100000Z"}));
+    }
+    t.r.b
+        .state_put("train.demo", &json!({"cars":cars,"left":[]}).to_string())
+        .await
+        .unwrap();
+    t
+}
+
+async fn displace_queue(bus: &hgl_ai_bus::Bus) {
+    assert!(
+        bus.lock_snapshot("lock.gate.ahead.demo")
+            .await
+            .unwrap()
+            .unwrap()
+            .release_unchanged()
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn held_pinned_standalone_request_still_builds() {
+    let t = Rig::manual(false).await;
+    let fx = t.queue_forge(false);
+    fx.api.set(|r| r.set_labels(7, &["hold"]));
+    let pin = format!("7@{}", t.r.head);
+    let report = t.poll(&mut Queue::default(), &fx, &pin).await.unwrap();
+    assert_eq!(report.stopped, None);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].head, t.r.head);
+    assert_eq!(jobs[0].base.as_ref(), Some(&t.main));
+    let stale = format!("7@{}", t.b);
+    let report = t.poll(&mut Queue::default(), &fx, &stale).await.unwrap();
+    assert!(report.stopped.unwrap().contains("head changed"));
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn headless_legacy_drop_does_not_claim_a_clean_replacement() {
+    let mut t = Rig::start(false).await;
+    t.s.gates.get_mut("demo").unwrap().train = true;
+    let bus = &t.r.b;
+    bus.state_put(
+        "train.demo",
+        &json!({"cars":[],"left":[{"pr":8,"why":"dropped","at":"20261212T100000Z"}]}).to_string(),
+    )
+    .await
+    .unwrap();
+    t.b = commit_on(&t.r.seed, "b", &t.b, "new", "withdrawn head replaced");
+    t.review(8, &t.b, Verdict::Clean).await;
+    let fx = t.queue_forge(false);
+    t.look(&mut Coordinator::default(), &fx).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"][0]["expected"], t.b);
+    assert_eq!(t.ask("8").await.stopped, None);
+    look_at_ready(&fx, bus, Some((8, &t.b))).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn unbuilt_target_that_loses_eligibility_keeps_its_ready() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut builder = Rig::idle_builder(&t.r).await;
+    builder.busy = builder.slots;
+    bus.builder_put(&builder).await.unwrap();
+    let fx = t.queue_forge(false);
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.look(&mut Coordinator::default(), &fx).await.unwrap();
+    assert_eq!(t.snapshot().await["targets"][1]["pr"], 8);
+    fx.api.set(|r| r.set_labels(8, &["hold"]));
+    look_at_ready(&fx, bus, Some((8, &t.b))).await;
+    assert!(t.jobs().await.is_empty());
+    t.look(&mut Coordinator::default(), &fx).await.unwrap();
+    assert!(t.jobs().await.is_empty());
+    Rig::idle_builder(&t.r).await;
+    look_at_ready(&fx, bus, None).await;
+    look_at_ready(&fx, bus, None).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].head, t.b);
+    assert_eq!(jobs[0].base.as_ref(), Some(&t.main));
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn displaced_drop_cannot_commit_after_the_successor_reads_the_pins() {
+    let t = unfixed_train().await;
+    let bus = &t.r.b;
+    let fx = t.queue_forge(false);
+    let pause = bus.pause_write_fixture("landing.demo.t", 0);
+    let mut drop_car = Box::pin(fx.run(crate::train::drop_car(
+        &fx.gh, &fx.s, bus, "demo", 8, &t.git.url, false,
+    )));
+    tokio::select! {
+        _ = pause.wait() => {}
+        result = &mut drop_car => panic!("missed train write {result:?}"),
+    }
+    displace_queue(bus).await;
+    let successor = bus
+        .lock_acquire("lock.gate.ahead.demo", "successor")
+        .await
+        .unwrap();
+    let before = crate::gate::order::Preference::for_gate(bus, "demo", true)
+        .await
+        .unwrap();
+    assert!(!before.dropped(8, &t.b));
+    let (result, _) = tokio::join!(drop_car, pause.wait());
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        crate::gate::order::Preference::for_gate(bus, "demo", true)
+            .await
+            .unwrap()
+            == before
+    );
+    assert_eq!(
+        crate::train::read(bus, "demo")
+            .await
+            .unwrap()
+            .train
+            .cars
+            .len(),
+        2
+    );
+    successor.release().await.unwrap();
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn restart_between_the_train_and_preference_writes_completes_the_effective_order() {
+    let t = unfixed_train().await;
+    let bus = &t.r.b;
+    let fx = t.queue_forge(false);
+    let pause = bus.pause_write_fixture("train.order.demo", 0);
+    let mut edit = Box::pin(fx.run(edit_order(
+        &fx.gh,
+        &fx.s,
+        bus,
+        "demo",
+        OrderEdit::Set(vec![8, 7]),
+    )));
+    tokio::select! {
+        _ = pause.wait() => {}
+        result = &mut edit => panic!("missed preference barrier {result:?}"),
+    }
+    assert!(matches!(
+        crate::gate::order::Preference::for_gate(bus, "demo", true).await,
+        Err(crate::Error::Locked(_))
+    ));
+    displace_queue(bus).await;
+    // A second restart after the first successor has fenced the train but
+    // before it completes the preference still knows the original revision.
+    let recovery = bus.pause_write_fixture("train.order.demo", 0);
+    let mut first = Box::pin(bus.lock_acquire("lock.gate.ahead.demo", "recovering"));
+    tokio::select! {
+        _ = recovery.wait() => {}
+        _ = &mut first => panic!("missed the recovering preference CAS"),
+    }
+    displace_queue(bus).await;
+    t.look(&mut Coordinator::default(), &fx).await.unwrap();
+    let (stale, _) = tokio::join!(first, recovery.wait());
+    assert!(stale.is_err());
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.iter().map(|job| job.issue).collect::<Vec<_>>(), [8, 7]);
+    assert_eq!(jobs[0].base.as_ref(), Some(&t.main));
+    assert_eq!(jobs[1].train_base, [t.main.clone(), t.b.clone()]);
+    let (result, _) = tokio::join!(edit, pause.wait());
+    assert!(result.is_err());
+    assert_eq!(
+        crate::train::preferred_order(bus, "demo").await.unwrap(),
+        [8, 7]
+    );
+    assert_eq!(
+        crate::train::read(bus, "demo").await.unwrap().train.cars[0].pr,
+        8
+    );
+    t.look(&mut Coordinator::default(), &fx).await.unwrap();
+    assert_eq!(t.jobs().await.len(), 2);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn prefix_selection_already_excludes_gate_publishers() {
+    let t = unfixed_train().await;
+    let bus = &t.r.b;
+    let fx = t.queue_forge(false);
+    let (arrived, held) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    fx.api
+        .on(Method::Get, "branches/main", 1, Hook::Hold(arrived, wait));
+    let mut edit = Box::pin(fx.run(edit_order(
+        &fx.gh,
+        &fx.s,
+        bus,
+        "demo",
+        OrderEdit::Set(vec![8, 7]),
+    )));
+    tokio::select! {
+        result = &mut edit => panic!("missed protected prefix read {result:?}"),
+        arrived = held => arrived.unwrap(),
+    }
+    assert!(matches!(
+        bus.lock_acquire("lock.gate.ahead.demo", "publisher").await,
+        Err(hgl_ai_bus::BusError::Held { .. })
+    ));
+    resume.send(()).unwrap();
+    edit.await.unwrap();
+    assert_eq!(
+        crate::train::read(bus, "demo").await.unwrap().train.cars[0].pr,
+        8
+    );
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn displaced_before_the_train_commit_keeps_both_old_values() {
+    let t = unfixed_train().await;
+    let bus = &t.r.b;
+    let fx = t.queue_forge(false);
+    bus.state_put("train.order.demo", "7 8").await.unwrap();
+    let pause = bus.pause_write_fixture("landing.demo.t", 0);
+    let mut edit = Box::pin(fx.run(edit_order(
+        &fx.gh,
+        &fx.s,
+        bus,
+        "demo",
+        OrderEdit::Set(vec![8, 7]),
+    )));
+    tokio::select! {
+        _ = pause.wait() => {}
+        result = &mut edit => panic!("missed train commit {result:?}"),
+    }
+    displace_queue(bus).await;
+    let successor = bus
+        .lock_acquire("lock.gate.ahead.demo", "successor")
+        .await
+        .unwrap();
+    let (result, _) = tokio::join!(edit, pause.wait());
+    assert!(result.is_err());
+    assert_eq!(
+        crate::train::preferred_order(bus, "demo").await.unwrap(),
+        [7, 8]
+    );
+    assert_eq!(
+        crate::train::read(bus, "demo").await.unwrap().train.cars[0].pr,
+        7
+    );
+    successor.release().await.unwrap();
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn delayed_coordinator_delivery_cannot_cross_a_drop() {
+    let t = unfixed_train().await;
+    let bus = &t.r.b;
+    let fx = t.queue_forge(false);
+    let pause = bus.pause_write_fixture(&builder_inbox("parked").unwrap().subject(), 0);
+    let mut coordinator = Coordinator::default();
+    let mut look = Box::pin(t.look(&mut coordinator, &fx));
+    tokio::select! {
+        _ = pause.wait() => {}
+        result = &mut look => panic!("missed gate publish {result:?}"),
+    }
+    displace_queue(bus).await;
+    assert!(
+        crate::train::drop_car(&fx.gh, &fx.s, bus, "demo", 7, &t.git.url, false)
+            .await
+            .unwrap()
+    );
+    let (result, _) = tokio::join!(look, pause.wait());
+    assert!(result.is_err());
+    assert!(t.jobs().await.is_empty());
+    t.look(&mut Coordinator::default(), &fx).await.unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].issue, 8);
+    assert_eq!(jobs[0].base.as_ref(), Some(&t.main));
     t.r.stop().await;
 }

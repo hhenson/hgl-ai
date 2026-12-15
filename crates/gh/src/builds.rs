@@ -225,6 +225,8 @@ pub struct GateBuilds {
     asked: Arc<Mutex<BTreeMap<String, Asked>>>,
     /// Each verdict in one Ready claim can join a different live job.
     reused: Mutex<BTreeMap<String, VerdictSource>>,
+    /// A projected head can leave the queue before its first dispatch.
+    deferred: std::sync::atomic::AtomicBool,
     ahead: Option<Vec<String>>,
     /// Automatic projections share the last free slot across repositories.
     spare_only: bool,
@@ -305,6 +307,7 @@ impl GateBuilds {
             requester: requester.into(),
             asked: Arc::default(),
             reused: Mutex::default(),
+            deferred: Default::default(),
             ahead: None,
             spare_only: false,
             at_ready: false,
@@ -421,7 +424,10 @@ impl GateBuilds {
                 Err(e) => return Err(store_err(e)),
             }
         }
-        if matches!(requests, Requests::Ready(..) | Requests::Manual(..)) {
+        if matches!(
+            requests,
+            Requests::Ready(..) | Requests::Manual(..) | Requests::Ahead(..)
+        ) {
             // Reserve *before* confirming. The next owner's pre-scan marker
             // closes this position even if we stall inside the send. An
             // unrelated note also conflicts, so try_verdict_for re-reads
@@ -1887,6 +1893,9 @@ pub async fn gate<G: crate::exec::Gh>(
         if let Some(lock) = &lock {
             let request = ahead::Replacement::new(bus, repo, builds, lock, rules.verdicts).await?;
             if ahead::defer_ready(bus, repo, pr, &p.head, s.train_allowed(repo)).await? {
+                builds
+                    .deferred
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 return Ok((p.head, main, out));
             }
             let states = Box::pin(request.ready(&forge, &trees, pr, &p.head, &main)).await?;

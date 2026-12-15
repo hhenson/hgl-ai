@@ -553,16 +553,9 @@ async fn reorder_waiting(
     Ok(true)
 }
 
-/// Serialize order changes with both projection and manual gate admission.
-/// Only the writer takes both leases, always landing first.
-async fn write_preference(
-    bus: &Bus,
-    repo: &str,
-    lock: &LandLock,
-    value: &str,
-    revision: u64,
-    changed: Option<&mut Snapshot>,
-) -> Result<()> {
+/// Take the landing lock first. Keep publishers out from the first protected
+/// prefix read through commit, including ordinary train reconciliation.
+async fn queue_lock(bus: &Bus, repo: &str) -> Result<LandLock> {
     let queue = LandLock::acquire_named(
         bus,
         &format!("lock.gate.ahead.{repo}"),
@@ -570,26 +563,53 @@ async fn write_preference(
         std::time::Duration::ZERO,
     )
     .await?;
-    let result = async {
-        let marker = bus.begin_order_edit(repo, revision).await?;
-        lock.confirm("train order write").await?;
-        queue.confirm("train order write").await?;
-        // Whitespace represents an empty order without deleting the key.
-        bus.state_replace(
-            &format!("train.order.{repo}"),
-            if value.is_empty() { " " } else { value },
-            revision,
-        )
-        .await?;
-        bus.finish_order_edit(repo, marker).await?;
-        if let Some(snapshot) = changed {
-            write(bus, repo, lock, snapshot).await?;
-        }
-        Ok(())
+    // Close delayed Ready, manual and coordinator publishes before selecting
+    // a protected prefix or changing train pins.
+    if let Err(e) = bus.reserve_note_position().await {
+        queue.release().await;
+        return Err(e.into());
     }
-    .await;
-    queue.release().await;
-    result
+    Ok(queue)
+}
+
+async fn commit_queue_write(
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    queue: &LandLock,
+    mut changed: Option<&mut Snapshot>,
+    preference: Option<(&str, u64)>,
+) -> Result<()> {
+    use hgl_ai_bus::QueueWrite;
+    let prepared = match changed.as_deref_mut() {
+        Some(snapshot) => Some(prepare_write(bus, repo, lock, snapshot).await?),
+        None => None,
+    };
+    let intent = match preference {
+        Some((order, revision)) if prepared.is_some() => QueueWrite::Reorder {
+            revision,
+            order: order.to_owned(),
+            prepared: None,
+        },
+        Some((_, revision)) => QueueWrite::Preference { revision },
+        None => QueueWrite::Train,
+    };
+    let key = QueueWrite::key(repo);
+    let marker = serde_json::to_string(&intent).expect("queue intent encodes");
+    // Install the intent under the same fence as the train before checking
+    // both leases. A successor can now fence even a delayed broker write.
+    lock.record_write(bus, &key, Some(&marker)).await?;
+    lock.confirm("train queue write").await?;
+    queue.confirm("train queue write").await?;
+    if let (Some(snapshot), Some((fenced, legacy, value))) = (changed, prepared) {
+        commit_fenced_write(bus, lock, snapshot, &fenced, &value).await?;
+        mirror_fenced_write(bus, lock, &legacy, &value).await?;
+    }
+    if let Some((order, revision)) = preference {
+        bus.state_replace(&format!("train.order.{repo}"), order, revision)
+            .await?;
+    }
+    lock.record_write(bus, &key, None).await
 }
 
 /// Edits share the train's lease and use CAS so stale writers cannot overwrite an edit.
@@ -651,16 +671,10 @@ pub async fn edit_order(
             url: &settings.clone_url_for(repo),
             builds: None,
         };
-        let changed = reorder_waiting(&gate, &mut snapshot.train, &order).await?;
-        write_preference(
-            bus,
-            repo,
-            &lock,
-            &value,
-            revision,
-            changed.then_some(&mut snapshot),
-        )
-        .await?;
+        // Whitespace represents an empty order without deleting the key.
+        let value = if value.is_empty() { " " } else { &value };
+        Box::pin(gate.reorder_locked(&lock, &mut snapshot, &order, Some((value, revision))))
+            .await?;
         Ok(order)
     }
     .await;
@@ -697,7 +711,19 @@ pub(crate) async fn prune_order<G: crate::exec::Gh>(
             .map(u64::to_string)
             .collect::<Vec<_>>()
             .join(" ");
-        write_preference(bus, repo, lock, &value, entry.revision, None).await?;
+        let value = if value.is_empty() { " " } else { &value };
+        let queue = queue_lock(bus, repo).await?;
+        let result = Box::pin(commit_queue_write(
+            bus,
+            repo,
+            lock,
+            &queue,
+            None,
+            Some((value, entry.revision)),
+        ))
+        .await;
+        queue.release().await;
+        result?;
     }
     Ok(open)
 }
@@ -1051,9 +1077,10 @@ pub(crate) async fn mirror_fenced_write(
 /// `train.<repo>` under the same fence for the console.
 pub async fn write(bus: &Bus, repo: &str, lock: &LandLock, snapshot: &mut Snapshot) -> Result<()> {
     Box::pin(async move {
-        let (fenced, legacy, value) = prepare_write(bus, repo, lock, snapshot).await?;
-        commit_fenced_write(bus, lock, snapshot, &fenced, &value).await?;
-        mirror_fenced_write(bus, lock, &legacy, &value).await
+        let queue = queue_lock(bus, repo).await?;
+        let result = commit_queue_write(bus, repo, lock, &queue, Some(snapshot), None).await;
+        queue.release().await;
+        result
     })
     .await
 }
@@ -1172,6 +1199,53 @@ impl crate::gate::Position for BuildPosition<'_> {
 }
 
 impl<G: crate::exec::Gh> GateAdapter<'_, G> {
+    async fn reorder_locked(
+        &self,
+        lock: &LandLock,
+        snapshot: &mut Snapshot,
+        order: &[u64],
+        edit: Option<(&str, u64)>,
+    ) -> Result<()> {
+        let (bus, repo) = (self.bus, self.repo);
+        if edit.is_none()
+            && snapshot
+                .train
+                .cars
+                .is_sorted_by_key(|car| priority(order, car.pr))
+        {
+            return Ok(());
+        }
+        let queue = queue_lock(bus, repo).await?;
+        let result = async {
+            check_snapshot_current(bus, &key(repo)?, &legacy_key(repo)?, snapshot).await?;
+            if let Some((_, revision)) = edit {
+                if bus.state_last(&format!("train.order.{repo}")).await?.1 != revision {
+                    return Err(Error::Locked(format!("{repo}: order changed before edit")));
+                }
+            } else if preferred_order(bus, repo).await? != order {
+                return Err(Error::Locked(format!(
+                    "{repo}: order changed before reconciliation"
+                )));
+            }
+            let changed = reorder_waiting(self, &mut snapshot.train, order).await?;
+            if changed || edit.is_some() {
+                Box::pin(commit_queue_write(
+                    bus,
+                    repo,
+                    lock,
+                    &queue,
+                    changed.then_some(snapshot),
+                    edit,
+                ))
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        queue.release().await;
+        result
+    }
+
     async fn evaluate(&self, number: u64, head: &str, base: &str) -> Result<crate::gate::Outcome> {
         // The separate capacity-limited pass owns follower requests. Admission
         // can see an unstacked predecessor whose head alone omits earlier cars.
@@ -5364,6 +5438,7 @@ async fn step_pass<G: crate::exec::Gh>(
             || (!coordinator
                 && !dry_run
                 && !snapshot.train.left.iter().any(|l| l.yielded.is_some())))
+        && !bus.state_exists(&hgl_ai_bus::QueueWrite::key(repo)).await?
         && preferred_order(bus, repo).await?.is_empty()
         && bus
             .state_get(crate::state::KEY_PRS)
@@ -5826,9 +5901,7 @@ async fn step_pass<G: crate::exec::Gh>(
         let mut infos = open_prs(gh, settings, repo).await?;
         let order = prune_order(gh, settings, bus, repo, &lock).await?;
         // Reconcile the durable preference after an interrupted edit or a change to the train.
-        if reorder_waiting(&gate, &mut snapshot.train, &order).await? {
-            write(bus, repo, &lock, &mut snapshot).await?;
-        }
+        Box::pin(gate.reorder_locked(&lock, &mut snapshot, &order, None)).await?;
         if snapshot
             .train
             .left
@@ -6023,20 +6096,7 @@ pub async fn drop_car<G: crate::exec::Gh>(
                 "dropped",
                 hgl_ai_proto::utc_now_stamp(),
             ));
-            if settings.gate_ahead(repo) {
-                let queue = LandLock::acquire_named(
-                    bus,
-                    &format!("lock.gate.ahead.{repo}"),
-                    "train drop",
-                    std::time::Duration::ZERO,
-                )
-                .await?;
-                let result = write(bus, repo, &lock, &mut snapshot).await;
-                queue.release().await;
-                result?;
-            } else {
-                write(bus, repo, &lock, &mut snapshot).await?;
-            }
+            write(bus, repo, &lock, &mut snapshot).await?;
         }
         Ok(true)
     }

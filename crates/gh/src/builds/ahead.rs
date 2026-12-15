@@ -248,12 +248,20 @@ async fn project(
 
 /// Git fetch and projection can take long enough for a push, closure or
 /// draft conversion. Even unpinned targets must still have the projected HEAD.
-async fn revalidate(forge: &impl Forge, repo: &str, main: &str, report: &mut Report) -> Result<()> {
+async fn revalidate(
+    forge: &impl Forge,
+    repo: &str,
+    main: &str,
+    report: &mut Report,
+    coordinator: bool,
+) -> Result<()> {
     for (i, pos) in report.positions.iter().enumerate() {
-        if let Some(reason) = current_head(forge, repo, pos.pr, Some(&pos.head), false)
-            .await?
-            .prefix_block(repo, pos.pr)
-        {
+        let current = current_head(forge, repo, pos.pr, Some(&pos.head), false).await?;
+        let reason = match current {
+            Head::Current { .. } if !coordinator => None,
+            other => other.prefix_block(repo, pos.pr),
+        };
+        if let Some(reason) = reason {
             report.pin_changed = true;
             report.positions.truncate(i);
             report.stopped = Some(reason);
@@ -342,7 +350,7 @@ impl Queue {
                 return Box::pin(request.join(forge, s, &main, targets)).await;
             }
             let mut report = project(forge, s, repo, &main, targets).await?;
-            revalidate(forge, repo, &main, &mut report).await?;
+            revalidate(forge, repo, &main, &mut report, false).await?;
             self.replace(&request, targets, &mut report, None).await?;
             Ok(report)
         }

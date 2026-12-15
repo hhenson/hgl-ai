@@ -1035,6 +1035,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     With `[github.gate.<repo>] ahead = false`, a single request asks on `main`
     and `--ahead` projects the supplied order up to the first conflict or invalid PR,
     cancelling obsolete queued jobs and listing superseded running ones.
+    An explicit check of a held PR still honors its supplied head pin.
   - **Clean queue** (hgl-ai#2057, #2072, #2274). With `ahead` enabled, only the coordinator
     projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. The coordinator
     takes eligible PRs in `train.order.<repo>` order, skipping unavailable PRs.
@@ -1047,14 +1048,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     during the target and peer scan. With both modes enabled, admitted train
     heads keep the order established by the train, including its fixed front.
     An explicit drop excludes that head until readmission or a head change.
-    Edits share the gate queue lease. Manual gates wait for the coordinator to
+    A legacy drop without a recorded head cannot exclude a specific revision.
+    Train writers hold the gate queue lease from protected prefix selection
+    through commit. A successor settles an interrupted edit before admission.
+    Manual gates wait for the coordinator to
     refresh a projection made before an edit. On each Ready watcher pass the coordinator fills
     free builder slots in that order, even for one clean PR or an unchanged
     queue (hgl-ai#2111). Queued deliveries count against capacity before the
     next heartbeat. Trains and clean queues share a lease per platform.
-    Ready defers to the coordinator for projected heads and can still request
-    standalone builds for outsiders. Ready and manual requests share the queue
-    lease. Each closes prior
+    A Ready deferred to a projected head remains pending. When the queue
+    releases the head, Ready can ask for a standalone build on current main.
+    Ready and manual requests share the queue lease. Each closes prior
     JetStream publish positions before scanning jobs and reserves a position
     before its final lease check. A delayed send cannot cross the next scan.
     When the PR head or main moves without changing the landing tree, Ready

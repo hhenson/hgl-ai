@@ -132,7 +132,9 @@ struct Entry {
     /// The ask was made; until then a look after [`RESUME`] makes it.
     #[serde(default)]
     asked: bool,
-    /// `main` the verdicts were asked on.
+    /// The main observed by the gate. An unasked claim with a main was
+    /// deferred to the projection. Keep the strict ledger schema readable
+    /// by older coordinators, which resume all unasked claims after RESUME.
     #[serde(default)]
     main: String,
     /// Joined builds write verdicts under their original head and base.
@@ -453,6 +455,7 @@ async fn ask<P: Ports>(
             return Err(e);
         }
     };
+    let deferred = builds.deferred.into_inner();
     let names: Vec<String> = states.into_iter().map(|(n, _)| n).collect();
     let reused = builds
         .reused
@@ -460,7 +463,10 @@ async fn ask<P: Ports>(
         .unwrap_or_else(|e| e.into_inner());
     commit(at.bus, ledger, revision, |l| {
         if let Some(e) = l.prs.get_mut(name).filter(|e| e.head == claim.head) {
-            e.asked = true;
+            if e.asked {
+                return;
+            }
+            e.asked = !deferred;
             e.main.clone_from(&main);
             e.reused.clone_from(&reused);
             e.names.clone_from(&names);
@@ -480,8 +486,19 @@ async fn resume<P: Ports>(
     let now = at.clock.now();
     for (name, claim) in ledger.prs.clone() {
         let (repo, pr) = split(&name)?;
-        let due = parse_stamp(&claim.at).is_some_and(|t| now - t >= RESUME && now - t <= KEEP);
+        let deferred = !claim.asked && !claim.main.is_empty();
+        let due = parse_stamp(&claim.at)
+            .is_some_and(|t| (deferred || now - t >= RESUME) && now - t <= KEEP);
         if claim.asked || !due || !wants(s, repo) {
+            continue;
+        }
+        // This read only saves an unnecessary ask. The gate takes the
+        // queue lease and checks the projection again before admission.
+        if deferred
+            && s.gate_ahead(repo)
+            && super::ahead::defer_ready(at.bus, repo, pr, &claim.head, s.train_allowed(repo))
+                .await?
+        {
             continue;
         }
         // PC-1 again: the pull request may have moved on while the claim waited.

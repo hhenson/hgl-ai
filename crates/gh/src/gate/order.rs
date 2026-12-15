@@ -30,6 +30,11 @@ impl Preference {
     /// The legacy train has already applied the preference to its movable
     /// suffix. Preserve its admitted prefix at the exact heads it recorded.
     pub async fn for_gate(bus: &Bus, repo: &str, train: bool) -> Result<Self> {
+        let key = hgl_ai_bus::QueueWrite::key(repo);
+        let (pending, revision_before) = bus.state_last(&key).await?;
+        if pending.is_some() {
+            return Err(Error::Locked(format!("{repo}: train update in progress")));
+        }
         let mut order = Self::read(bus, repo).await?;
         if train {
             let (mut entry, mut revision) = bus.state_last(&crate::lock::train_key(repo)).await?;
@@ -42,6 +47,11 @@ impl Preference {
                     .map_err(|_| Error::Invalid("unreadable train order".into()))?;
             }
             order.train_revision = revision;
+        }
+        if bus.state_last(&key).await?.1 != revision_before {
+            return Err(Error::Locked(format!(
+                "{repo}: train changed during order read"
+            )));
         }
         Ok(order)
     }
@@ -64,11 +74,12 @@ impl Preference {
                 .rev()
                 .find(|d| d.pr == pr)
                 .is_some_and(|d| {
+                    // Headless legacy departures provide no evidence about this tip.
                     d.why == "dropped"
                         && d.dropped_head
                             .as_deref()
                             .or(d.contaminated_head.as_deref())
-                            .is_none_or(|h| h == head)
+                            .is_some_and(|h| h == head)
                 })
     }
 }

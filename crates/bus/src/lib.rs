@@ -461,7 +461,7 @@ mod hosts;
 pub use hosts::Registry;
 pub use hosts::TreeEntry;
 mod leases;
-pub use leases::{LeaseTiming, LockSnapshot};
+pub use leases::{LeaseTiming, LockSnapshot, QueueWrite};
 pub use state::StateWatch;
 pub mod main_node;
 mod note_auth;
