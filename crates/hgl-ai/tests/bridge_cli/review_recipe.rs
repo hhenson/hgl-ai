@@ -775,6 +775,83 @@ fn stages_same_and_cross_repository_pull_request_recipes_without_a_checkout() {
             "{key}"
         );
     }
+
+    // A seat credential in the controller's inbox takes the authenticated
+    // endpoint before any local install-profile or sudo access (hgl-ai#2248).
+    let mut cfg = Config::load(&seat).unwrap();
+    cfg.github.landing_via_sudo = true;
+    cfg.save(&seat).unwrap();
+    let endpoint = rt.block_on(Endpoint::bind()).unwrap();
+    let (address, token) = (endpoint.address(), endpoint.token().to_string());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let serving = rt.spawn(async move {
+        endpoint
+            .serve(stopped, &ControllerTurn(plugin.revision))
+            .await
+    });
+    let delegate = |token: &str, head: &str| {
+        hgl(
+            &seat,
+            &[
+                "build",
+                "recipe",
+                "import",
+                "--review",
+                "--repo",
+                PLUGIN,
+                "--source-repo",
+                "hgl-ai",
+                "--pr",
+                "41",
+                "--head",
+                head,
+            ],
+        )
+        .current_dir(&treeless)
+        .env("HGL_AI_TURN", "fixture")
+        .env("HGL_AI_SEAT", &cfg.github.controller)
+        .env("HGL_AI_NOTE_ENDPOINT", &address)
+        .env("HGL_AI_NOTE_TOKEN", token)
+        .output()
+        .unwrap()
+    };
+    refusal(
+        delegate("wrong", PLUGIN_RECIPE_HEAD),
+        "refused the turn token",
+    );
+    refusal(delegate(&token, &head), "host profile refused");
+    let delegated = delegate(&token, PLUGIN_RECIPE_HEAD);
+    assert!(delegated.status.success(), "{}", err(&delegated));
+    assert_eq!(out(&delegated), out(&staged));
+    stop.send(true).unwrap();
+    rt.block_on(serving).unwrap();
+}
+
+/// Stand in for the host helper with the real lander revision from the fixture.
+struct ControllerTurn(u64);
+
+impl Handler for ControllerTurn {
+    fn send(
+        &self,
+        _: Draft,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Sent, String>> + Send + '_>> {
+        unreachable!()
+    }
+
+    fn import_pr_review(
+        &self,
+        request: hgl_ai_proto::build::PrRecipe,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<u64, String>> + Send + '_>> {
+        Box::pin(async move {
+            assert_eq!(request.repo, PLUGIN);
+            assert_eq!(request.source_repo(), "hgl-ai");
+            assert_eq!(request.pr, 41);
+            if request.head != PLUGIN_RECIPE_HEAD {
+                return Err("host profile refused".into());
+            }
+            Ok(self.0)
+        })
+    }
 }
 
 /// The bare remote's `main`: a commit the fixture forge does not know on pull request 41.

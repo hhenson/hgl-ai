@@ -186,15 +186,17 @@ impl Rig {
     }
 
     async fn look(&self, fx: &Fixture) {
+        self.try_look(fx).await.unwrap();
+    }
+
+    async fn try_look(&self, fx: &Fixture) -> crate::Result<()> {
         let ports = TestPorts {
             fx,
             s: &self.s,
             cancel_fails: &self.cancel_fails,
             before: Mutex::new(None),
         };
-        at_ready::look(&ports, &self.r.b, &self.s, &self.s.coord_seat, &self.clock)
-            .await
-            .unwrap();
+        at_ready::look(&ports, &self.r.b, &self.s, &self.s.coord_seat, &self.clock).await
     }
 
     /// The build jobs sent to the builder, oldest first, and the run each one has.
@@ -1716,15 +1718,55 @@ fn forgejo_bad_gateway() -> Hook {
 async fn github_failure(stderr: &str, status: u16) -> Hook {
     use crate::builds::OpenHead;
 
-    let gh = entry_reads_gh(0, |gh| gh.push_fail_once("pulls/7", stderr));
+    let gh = entry_reads_gh(0, |gh| gh);
+    let out = crate::exec::Output {
+        ok: false,
+        stdout: format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n{{}}"),
+        stderr: stderr.into(),
+    };
+    gh.rules
+        .lock()
+        .unwrap()
+        .insert(0, ("pulls/7".into(), out, true));
     let s = settings();
     let forge = crate::forge::for_repo(&gh, &s, "demo").unwrap();
     let error = forge.open_head("demo", 7).await.unwrap_err();
-    assert!(matches!(error, Error::Command { http_status: Some(code), .. } if code == status));
+    assert!(gh.calls().iter().any(|call| call.contains("--include")));
+    if status == 429 {
+        assert!(matches!(error, Error::RateLimited(_)));
+    } else {
+        assert!(matches!(error, Error::Command { http_status: Some(code), .. } if code == status));
+    }
     Hook::After(Box::new(move |_| Err(error)))
 }
 
 const BAD_GATEWAY: &str = "gh: Gateway / upstream unavailable (HTTP 502)";
+const MULTILINE_GATEWAY: &str =
+    "gh: Gateway / upstream returned (HTTP 404)\nupstream unavailable (HTTP 502)";
+
+#[tokio::test]
+async fn github_multiline_502_reuses_the_restored_run() {
+    shared_ready_after_error(
+        Recovery::Reuse,
+        github_failure(MULTILINE_GATEWAY, 502).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn github_multiline_502_replaces_the_superseded_run() {
+    shared_ready_after_error(
+        Recovery::Replace,
+        github_failure(MULTILINE_GATEWAY, 502).await,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn github_429_during_retirement_resumes_the_restored_run() {
+    let failure = github_failure("gh: upstream (HTTP 502)\nslow down (HTTP 429)", 429).await;
+    shared_ready_after_error(Recovery::RateLimited, failure).await;
+}
 
 #[tokio::test]
 async fn github_502_during_retirement_retries_and_replaces_a_superseded_run() {
@@ -1744,6 +1786,7 @@ async fn github_404_quoting_a_502_releases_the_claim_without_a_retry() {
 
 enum Recovery {
     Reuse,
+    RateLimited,
     Replace,
     Release,
 }
@@ -1772,11 +1815,17 @@ async fn shared_ready_after_error(recovery: Recovery, failure: Hook) {
     // Only the originating PR lookup in PR 8's ask fails. The sweep
     // then sees either the restored head or the confirmed replacement.
     fx.api.on(Method::Get, "pulls/7", 1, failure);
-    if matches!(recovery, Recovery::Reuse) {
+    if matches!(recovery, Recovery::Reuse | Recovery::RateLimited) {
         let head = t.r.head.clone();
         fx.api.change_on_read("pulls/7", 2, move |r| {
             r.pull(7, &head);
         });
+    }
+    if matches!(recovery, Recovery::RateLimited) {
+        assert!(matches!(t.try_look(&fx).await, Err(Error::RateLimited(_))));
+        let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+        assert_eq!(ledger["prs"]["demo#8"]["asked"], false, "{ledger}");
+        assert!(ledger["cursor"].as_u64().unwrap() <= seq);
     }
     t.look(&fx).await;
     let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
@@ -1799,7 +1848,7 @@ async fn shared_ready_after_error(recovery: Recovery, failure: Hook) {
             assert!(ledger["prs"].get("demo#8").is_none(), "{ledger}");
             assert_eq!(jobs.len(), 1);
         }
-        Recovery::Reuse => {
+        Recovery::Reuse | Recovery::RateLimited => {
             assert_eq!(ledger["prs"]["demo#8"]["asked"], true, "{ledger}");
             assert_eq!(jobs.len(), 1);
             assert_eq!(jobs[0].1.as_ref(), Some(&run));

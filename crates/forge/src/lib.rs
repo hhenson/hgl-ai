@@ -54,7 +54,7 @@ pub enum Error {
     Command {
         args: String,
         msg: String,
-        /// Status reported on stderr before formatting the diagnostic with stdout.
+        /// Response status, with the CLI diagnostic as a fallback for headerless runs.
         http_status: Option<u16>,
     },
     #[error("GitHub API rate limit reached: {0}")]

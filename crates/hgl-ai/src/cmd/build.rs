@@ -664,13 +664,25 @@ async fn import_pr_review(
         hgl_ai_proto::check_head(head).is_ok(),
         "--head must be the full 40-character commit ID"
     );
-    let seat = review_importer(imported_by, in_turn())?;
+    let turn = in_turn();
+    let seat = review_importer(imported_by, turn)?;
     if bus.credential_role() == Some("seat") {
         anyhow::ensure!(
             cfg.github.landing_via_sudo,
             "a seat credential cannot stage a review recipe: set [github] landing_via_sudo so \
              the lander helper stages it, or use a controller, lander or admin hub credential"
         );
+        // Codex may see unmapped owners and cannot run sudo. Let the bridge
+        // check the host path and stamp its own seat. Never retry a refusal.
+        if turn && seat == cfg.controller()? {
+            let (endpoint, token) = review_endpoint()?;
+            let revision =
+                hgl_ai_bridge::note_send::submit_pr_review(&endpoint, &token, request.clone())
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+            println!("review-recipe.{repo} revision {revision} (#{pr} at {head})");
+            return Ok(EXIT_OK);
+        }
         let lander = hgl_ai_config::install::InstallProfile::load()?.lander_user;
         let mut cmd = super::gh::review_recipe_helper(&lander, request, &seat);
         let status = cmd.status().await.context("running the landing helper")?;
@@ -701,14 +713,21 @@ async fn import_pr_review(
     Ok(EXIT_OK)
 }
 
-async fn import_turn_review(text: &str, repo: Option<String>) -> anyhow::Result<(String, u64)> {
-    use hgl_ai_bridge::note_send::{self, ReviewRecipe};
-    use sha2::{Digest, Sha256};
+fn review_endpoint() -> anyhow::Result<(String, String)> {
+    use hgl_ai_bridge::note_send;
 
     let endpoint = std::env::var(note_send::ENDPOINT_ENV)
         .context("review recipe imports need the bridge's turn endpoint")?;
     let token = std::env::var(note_send::TOKEN_ENV)
         .context("review recipe imports need the bridge's turn token")?;
+    Ok((endpoint, token))
+}
+
+async fn import_turn_review(text: &str, repo: Option<String>) -> anyhow::Result<(String, u64)> {
+    use hgl_ai_bridge::note_send::{self, ReviewRecipe};
+    use sha2::{Digest, Sha256};
+
+    let (endpoint, token) = review_endpoint()?;
     let checkout = task_dir()
         .context("review recipe imports need a task checkout")?
         .join("src");
