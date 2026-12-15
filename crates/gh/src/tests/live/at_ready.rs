@@ -1620,15 +1620,53 @@ async fn ready_publication_of_an_unsent_ahead_intent_is_still_coordinator_owned(
 
 #[tokio::test]
 async fn restored_head_releases_retirement_and_fences_a_delayed_stop() {
-    restore_during_stop(false).await;
+    restore_during_stop(First::Sweep).await;
 }
 
 #[tokio::test]
 async fn fresh_ready_at_a_restored_head_reuses_the_running_build() {
-    restore_during_stop(true).await;
+    restore_during_stop(First::Ready).await;
 }
 
-async fn restore_during_stop(fresh_ready: bool) {
+#[tokio::test]
+async fn landing_at_a_restored_head_reuses_the_running_build_before_the_sweep() {
+    restore_during_stop(First::Landing).await;
+}
+
+#[tokio::test]
+async fn train_at_a_restored_head_reuses_the_running_build_before_the_sweep() {
+    restore_during_stop(First::Train).await;
+}
+
+enum First {
+    Sweep,
+    Ready,
+    Landing,
+    Train,
+}
+
+async fn train_landing(t: &Rig) -> VerdictState {
+    let b = &t.r.b;
+    let lock = crate::lock::LandLock::acquire(b, "demo", "restore", Duration::ZERO)
+        .await
+        .unwrap();
+    let state = crate::builds::verdict_state_with(
+        Some(b),
+        crate::builds::Requests::Train(Some((&controller_builds(), &lock))),
+        None,
+        "demo",
+        7,
+        t.r.name,
+        &t.r.head,
+        &t.r.m1,
+    )
+    .await
+    .unwrap();
+    lock.release().await;
+    state
+}
+
+async fn restore_during_stop(first: First) {
     let Some(t) = Rig::start().await else { return };
     let b = &t.r.b;
     let run = running_ready(&t).await;
@@ -1648,11 +1686,30 @@ async fn restore_during_stop(fresh_ready: bool) {
             _sent: bool,
         }
         assert!(serde_json::from_str::<Legacy>(&raw).is_err());
-        if fresh_ready {
-            t.ready(&t.r.head, "[codex] Ready restored head").await;
+        // H1 is back, but the sweep has not seen the restoration yet.
+        match first {
+            First::Sweep => {}
+            First::Ready => t.ready(&t.r.head, "[codex] Ready restored head").await,
+            First::Landing | First::Train => {
+                let state = if matches!(first, First::Train) {
+                    train_landing(&t).await
+                } else {
+                    t.landing(&t.r.head, &t.r.m1).await
+                };
+                assert!(
+                    matches!(&state, VerdictState::Building(msg) if msg.contains(&run.id)),
+                    "{state:?}"
+                );
+                assert_eq!(t.jobs().await.len(), 2);
+                let raw = b.state_get(&key).await.unwrap().unwrap().value;
+                let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(dispatch["asked"]["id"], run.id);
+                assert!(dispatch.get("retiring").is_none());
+                assert!(dispatch.get("at_ready").is_none());
+            }
         }
         t.look(&t.forge(&t.r.head, &t.r.m1)).await;
-        if fresh_ready {
+        if matches!(first, First::Ready) {
             assert!(t.ledger().await.contains(&t.r.head));
         }
         let jobs = t.jobs().await;

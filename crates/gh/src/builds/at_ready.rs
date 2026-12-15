@@ -517,8 +517,8 @@ fn coordinator_run(d: &Dispatch, attempt: &Attempt, run: &hgl_ai_proto::build::S
         && run.base.as_ref() == Some(&d.asked.main)
 }
 
-/// Ready can reach a restored pair before the end-of-look sweep. Invalidate
-/// any delayed stop before permitting adoption, preserving claim metadata.
+/// Invalidate any delayed stop before permitting adoption of a restored
+/// pair, preserving claim metadata.
 pub(super) async fn release_retirement(
     bus: &Bus,
     pair: &str,

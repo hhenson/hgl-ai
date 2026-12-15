@@ -1265,13 +1265,15 @@ async fn resolve(
             .map_err(|_| Error::Invalid("unreadable gate build request".into()))?;
         let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
         if w.matches(&d.asked) && (d.exhausted || e.created > cutoff) {
-            // Ready has confirmed this PR's head. Reconcile its interrupted
-            // stop before treating the ID as lost. A different PR sharing
-            // the same pair cannot establish that the original head returned.
+            // Ready or a landing can reach the restored head before the sweep.
+            // Only a publisher for the original PR can release its retirement.
             if d.retiring
                 && d.pr == Some(w.pr)
                 && d.repo.as_deref() == Some(w.repo)
-                && builds.is_some_and(|b| b.at_ready && b.ahead.is_none())
+                && matches!(
+                    requests,
+                    Requests::Ready(..) | Requests::Landing(Some(_)) | Requests::Train(Some(_))
+                )
             {
                 revision = at_ready::release_retirement(bus, pair, &mut d, revision, lock).await?;
             }
