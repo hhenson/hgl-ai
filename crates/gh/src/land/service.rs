@@ -349,6 +349,12 @@ struct Attempt<'a> {
     now: Clock<'a>,
 }
 
+enum Preflight {
+    Eligible,
+    Acknowledged,
+    Deferred,
+}
+
 impl Attempt<'_> {
     async fn run(&mut self, r: &mut Record, ask: Option<&LandAsk>) -> Result<()> {
         let (s, bus, now) = (self.s, self.bus, self.now);
@@ -451,6 +457,49 @@ impl Attempt<'_> {
         r.save(bus).await
     }
 
+    // Keep the report future out of the dispatch stack. The read must use
+    // the same guard and the same pull for acknowledgement and eligibility.
+    async fn fresh_preflight(
+        &mut self,
+        forge: &impl Forge,
+        r: &mut Record,
+        trigger: &LandAsk,
+        resume: bool,
+    ) -> Result<Preflight> {
+        let (s, bus, now) = (self.s, self.bus, self.now);
+        let pull = forge.land_pull(&r.repo, r.pr).await?;
+        // A late acknowledgement must not become an item 1 refusal and
+        // discard the outstanding journal.
+        if resume && pull.merged && pull.base == "main" && pull.head == r.head {
+            return Ok(Preflight::Acknowledged);
+        }
+        let (report, unread) = Box::pin(check::read_report(
+            forge,
+            s,
+            bus,
+            &r.repo,
+            r.pr,
+            Some(&r.head),
+            Some((trigger, pull)),
+        ))
+        .await?;
+        if let Some(source) = unread {
+            self.errors.insert(source);
+            // An active ask's base identifies the staged merge on restart.
+            if !r.active {
+                r.main = report.main;
+            }
+            r.finish(s, bus, now(), State::Waiting, source).await?;
+            return Ok(Preflight::Deferred);
+        }
+        r.main = report.main.clone();
+        if let Some((state, why)) = deferral(&report) {
+            r.finish(s, bus, now(), state, &why).await?;
+            return Ok(Preflight::Deferred);
+        }
+        Ok(Preflight::Eligible)
+    }
+
     async fn locked(
         &mut self,
         r: &mut Record,
@@ -539,7 +588,7 @@ impl Attempt<'_> {
         // any result left on the second host.
         if resume && (ask.is_some() || journal.recovery.is_some()) {
             let target = forge::LandingTarget::new(s, &r.repo, r.pr, &r.head)?;
-            let result = adapter.resume_landing(&target, guard).await;
+            let result = Box::pin(adapter.resume_landing(&target, guard)).await;
             if let Some(merge) = primary.get() {
                 r.primary_merge = Some(merge.clone());
             }
@@ -586,42 +635,11 @@ impl Attempt<'_> {
                 Err(e) => return Err(e),
             }
         }
-        // Forgejo returns false on an already acknowledged push. Use the
-        // report's own pull read so that a late acknowledgement cannot become
-        // an item 1 refusal and discard the outstanding journal.
-        let fresh = if let Some(trigger) = ask {
-            let pull = forge.land_pull(&r.repo, r.pr).await?;
-            if resume && pull.merged && pull.base == "main" && pull.head == r.head {
-                ask = None;
-                None
-            } else {
-                Some((trigger, pull))
-            }
-        } else {
-            None
-        };
-        if let Some(trigger) = fresh {
-            let (report, unread) = Box::pin(check::read_report(
-                &forge,
-                s,
-                bus,
-                &r.repo,
-                r.pr,
-                Some(&r.head),
-                Some(trigger),
-            ))
-            .await?;
-            if let Some(source) = unread {
-                self.errors.insert(source);
-                // An active ask's base identifies the staged merge on restart.
-                if !r.active {
-                    r.main = report.main;
-                }
-                return r.finish(s, bus, now(), State::Waiting, source).await;
-            }
-            r.main = report.main.clone();
-            if let Some((state, why)) = deferral(&report) {
-                return r.finish(s, bus, now(), state, &why).await;
+        if let Some(trigger) = ask {
+            match Box::pin(self.fresh_preflight(&forge, r, trigger, resume)).await? {
+                Preflight::Eligible => {}
+                Preflight::Acknowledged => ask = None,
+                Preflight::Deferred => return Ok(()),
             }
         }
         let main = forge.landing_main_head(&r.repo).await?;
