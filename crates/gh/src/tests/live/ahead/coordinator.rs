@@ -370,6 +370,107 @@ async fn replaced_heads_stop_coordinator_ahead_jobs_without_another_ready() {
 }
 
 #[tokio::test]
+async fn train_recovers_a_retiring_third_attempt_before_the_sweep() {
+    restored_third_attempt(false).await;
+}
+
+#[tokio::test]
+async fn train_exhausts_a_third_attempt_when_the_stop_won() {
+    restored_third_attempt(true).await;
+}
+
+async fn restored_third_attempt(stopped: bool) {
+    use super::super::{at_ready::look_at_ready, train::test_car};
+    use crate::train::{CarGate, GateAdapter, Inspect};
+
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let mut coord = Coordinator::default();
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    for attempt in 1..=2 {
+        t.reconcile(&mut coord, false).await.unwrap();
+        let jobs = t.jobs().await;
+        assert_eq!(jobs.len(), attempt);
+        runs::cancel_queued(bus, &jobs[attempt - 1].id)
+            .await
+            .unwrap();
+    }
+    t.reconcile(&mut coord, false).await.unwrap();
+    let job = t.jobs().await.remove(2);
+    let mut run = t.run(&job).await;
+    run.status = BuildStatus::Running;
+    assert!(runs::run_put_claimed(bus, &run, &job, 1).await.unwrap());
+
+    let mut fx = t.queue_forge(false);
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+    if stopped {
+        look_at_ready(&fx, bus, None).await;
+        assert!(runs::cancelling(&t.run(&job).await));
+    } else {
+        // Interrupt retirement after the dispatch CAS, before the run CAS.
+        let pause = bus.pause_write_fixture(&hgl_ai_proto::build::run_key(&job.id), 0);
+        tokio::select! {
+            _ = pause.wait() => {}
+            () = look_at_ready(&fx, bus, None) => panic!("missed run CAS"),
+        }
+    }
+
+    // H1 returns. The train inspects before the next coordinator sweep.
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head));
+    fx.s = without_receipts(fx.s, &["demo"]);
+    let car = test_car(7, &t.r.head);
+    let mut gate = GateAdapter {
+        gh: &fx.gh,
+        settings: &fx.s,
+        bus,
+        repo: "demo",
+        url: &t.git.url,
+        builds: None,
+    };
+    let expected = if stopped {
+        CarGate::Failed(crate::gate::GateFailure::BuildNotRun)
+    } else {
+        CarGate::BuildWait
+    };
+    let key = bus.state_keys("gate.build.").await.unwrap().remove(0);
+    let revision = bus.state_get(&key).await.unwrap().unwrap().revision;
+    let before = runs::run_revision(bus, &job.id).await.unwrap();
+    assert_eq!(
+        fx.run(Box::pin(gate.inspect(&car, &t.main))).await.unwrap(),
+        expected
+    );
+    assert_eq!(
+        bus.state_get(&key).await.unwrap().unwrap().revision,
+        revision
+    );
+    assert_eq!(runs::run_revision(bus, &job.id).await.unwrap(), before);
+
+    let lock = crate::lock::LandLock::acquire(bus, "demo", "train", Duration::ZERO)
+        .await
+        .unwrap();
+    let builds = controller_builds();
+    gate.builds = Some((&builds, &lock));
+    assert_eq!(
+        fx.run(Box::pin(gate.inspect(&car, &t.main))).await.unwrap(),
+        expected
+    );
+    lock.release().await;
+    if !stopped {
+        let dispatch: Value =
+            serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+        assert_eq!(dispatch["asked"]["id"], job.id);
+        assert_eq!(dispatch["asked"]["asks"], 3);
+        assert!(dispatch.get("retiring").is_none());
+        assert!(dispatch.get("asked_ahead").is_none());
+        assert_eq!(t.run(&job).await, run);
+    }
+    assert_eq!(t.jobs().await.len(), 3);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn a_landing_after_retirement_gets_its_own_run_and_restart_stops_the_old_attempt() {
     let t = Rig::start(false).await;
     let bus = &t.r.b;

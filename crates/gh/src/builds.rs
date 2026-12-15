@@ -1425,7 +1425,17 @@ async fn resolve(
             .as_ref()
             .is_some_and(|s| matches!(s.status, BuildStatus::NotRun | BuildStatus::Stopped))
             || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
-        if retiring {
+        // The train reads before its writer can verify the restored head.
+        // Judge the original PR's recoverable run by the usual loss checks
+        // below. Only the verified writer can release the retirement.
+        let pending_recovery = retiring
+            && matches!(requests, Requests::Train(None))
+            && dispatch.as_ref().zip(run.as_ref()).is_some_and(|(d, run)| {
+                d.pr == Some(w.pr)
+                    && d.owned()
+                        .is_some_and(|a| at_ready::coordinator_run(d, &a, run))
+            });
+        if retiring && !pending_recovery {
             lost = Some(format!("{id} on {label} is retiring"));
         } else if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
