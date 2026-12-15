@@ -235,7 +235,7 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
     let submit = async |job: &BuildJob, delivery_id: &str| {
         let note = request::note_to(
             Seat::new("controller").unwrap(),
-            Seat::new("builder-worker").unwrap(),
+            Seat::new("builder-worker-1").unwrap(),
             job,
         )
         .unwrap();
@@ -372,22 +372,33 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
         ("repo", json!("foreign")),
         ("started_at", json!(false)),
     ] {
-        let mut row: serde_json::Value = serde_json::from_slice(&authenticated).unwrap();
-        row[field] = value;
-        bus.build_put(&key, &serde_json::to_vec(&row).unwrap())
-            .await
-            .unwrap();
-        let report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
-        assert_eq!(report.rows[0].current.count, 2, "{field}");
-        assert_eq!(
-            report.rows[0].current.median_ms,
-            Some(1_440_000.0),
-            "{field}"
-        );
-        assert_eq!(report.rows[1].current.count, 1, "{field}");
-        assert_eq!(report.coverage.unreadable_rows, 1, "{field}");
-        assert!(!report.coverage.complete, "{field}");
-        assert_eq!(report.freeze_lift, None, "{field}");
+        for has_reference in [true, false] {
+            let mut row: serde_json::Value = serde_json::from_slice(&authenticated).unwrap();
+            row[field] = value.clone();
+            if !has_reference {
+                row.as_object_mut().unwrap().remove("completion");
+            }
+            bus.build_put(&key, &serde_json::to_vec(&row).unwrap())
+                .await
+                .unwrap();
+            let report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+            let case = format!("{field}, reference present: {has_reference}");
+            assert_eq!(report.rows[0].current.count, 2, "{case}");
+            assert_eq!(
+                report.rows[0].current.median_ms,
+                Some(1_440_000.0),
+                "{case}"
+            );
+            assert_eq!(report.rows[1].current.count, 1, "{case}");
+            assert_eq!(report.coverage.unreadable_rows, 1, "{case}");
+            assert_eq!(
+                report.coverage.legacy_runs,
+                usize::from(!has_reference),
+                "{case}"
+            );
+            assert!(!report.coverage.complete, "{case}");
+            assert_eq!(report.freeze_lift, None, "{case}");
+        }
     }
     bus.build_put(&key, &authenticated).await.unwrap();
     assert_eq!(store::trim(&bus, 2).await.unwrap(), 1);
@@ -442,13 +453,27 @@ async fn a_running_gate_waits_beyond_the_grace_only_for_a_retained_delivery() {
         "v": BUILD_VERSION, "id": run.id, "repo": run.repo, "head": HEAD, "base": BASE,
         "issue": 7, "reply_to": reply_seat(&run.id).unwrap(), "requester": "controller", "verdict": "linux"
     })).unwrap();
-    let note = request::note_to(
-        Seat::new("controller").unwrap(),
-        Seat::new("builder-worker").unwrap(),
-        &job,
-    )
-    .unwrap();
-    bus.send(&note).await.unwrap();
+    let submit = async |job: &BuildJob| {
+        let note = request::note_to(
+            Seat::new("controller").unwrap(),
+            Seat::new("builder-worker").unwrap(),
+            job,
+        )
+        .unwrap();
+        bus.send(&note).await.unwrap();
+    };
+    submit(&BuildJob {
+        head: BASE.into(),
+        ..job.clone()
+    })
+    .await;
+    let mismatched = read(&bus, windows, after_grace, RELEASE_REPO)
+        .await
+        .unwrap();
+    assert_eq!(mismatched.coverage.missing_requests, 1);
+    assert!(!mismatched.awaiting_completions());
+
+    submit(&job).await;
     let recoverable = read(&bus, windows, after_grace, RELEASE_REPO)
         .await
         .unwrap();

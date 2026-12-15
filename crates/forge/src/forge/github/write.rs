@@ -21,6 +21,14 @@ const RESOLVE_THREAD: &str = "mutation ResolveThread($threadId: ID!) {
   resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } }
 }";
 
+fn throttled_comment(out: &exec::Output) -> bool {
+    let reply = crate::forge::http::Reply::from_included(&out.stdout);
+    reply.header("x-ratelimit-remaining") == Some("0")
+        || reply.header("retry-after").is_some()
+        || exec::is_rate_limit_text(&reply.body)
+        || exec::is_rate_limit_text(&out.stderr)
+}
+
 /// The first twelve characters of a commit ID, for a temporary branch name.
 fn short12(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
@@ -562,6 +570,9 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         match status {
             Some(200 | 201) => {}
             None if out.ok && headers.is_none() => {}
+            Some(403) if throttled_comment(&out) => {
+                return Err(Error::RateLimited("comment (HTTP 403)".into()));
+            }
             Some(status @ (401 | 403 | 404)) => {
                 tracing::warn!("{repo}#{number}: the forge declined the comment (HTTP {status})");
                 return Ok(CommentOutcome::Declined);

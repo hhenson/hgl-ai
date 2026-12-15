@@ -104,13 +104,19 @@ impl FakeGh {
         )
     }
     /// A failed included API call still writes the response status and body to stdout.
-    pub fn fail_included_once(self, pattern: &str, status: u16, message: &str) -> Self {
+    pub fn fail_included_once(
+        self,
+        pattern: &str,
+        status: u16,
+        headers: &str,
+        message: &str,
+    ) -> Self {
         self.push(
             pattern,
             Output {
                 ok: false,
                 stdout: format!(
-                    "HTTP/2 {status}\n\n{}",
+                    "HTTP/2 {status}\n{headers}\n{}",
                     serde_json::json!({"message": message})
                 ),
                 stderr: format!("gh: {message} (HTTP {status})"),

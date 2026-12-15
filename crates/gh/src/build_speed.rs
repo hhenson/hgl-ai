@@ -203,6 +203,37 @@ struct Delivery {
     at: DateTime<Utc>,
 }
 
+/// A retained request can identify builder evidence independently of the run row.
+/// Only the owning delivery's execution can supply a timing sample.
+async fn delivered_run<'a>(
+    bus: &Bus,
+    windows: Windows,
+    deliveries: &'a [Delivery],
+) -> Result<Option<(Summary, &'a BuildJob)>> {
+    let mut outside_window = None;
+    for delivery in deliveries.iter().rev() {
+        let Some(host) = builder_label(&delivery.inbox) else {
+            continue;
+        };
+        if let Some((run, _)) = store::completion_result(bus, host, &delivery.job, delivery.seq)
+            .await
+            .map_err(crate::store_err)?
+            && run.v == BUILD_VERSION
+            && possible_gate_run(&run)
+            && run.builder_job
+            && !run.worktree
+            && matches!(run.status, BuildStatus::Pass | BuildStatus::Fail)
+            && matches_run(&delivery.job, &run)
+        {
+            if completion(&run).is_none_or(|end| windows.contains(end)) {
+                return Ok(Some((run, &delivery.job)));
+            }
+            outside_window.get_or_insert((run, &delivery.job));
+        }
+    }
+    Ok(outside_window)
+}
+
 /// A builder binds its refusal before publishing the run or ACKing the request.
 /// The create-once result rules out a recoverable sample for this delivery even
 /// when an older delivery keeps the durable's contiguous ACK floor behind it.
@@ -229,7 +260,7 @@ async fn can_recover(
     id: &str,
     orphan: bool,
     oldest: DateTime<Utc>,
-    deliveries: &[Delivery],
+    deliveries: &[&Delivery],
     ack_floors: &mut HashMap<Seat, u64>,
 ) -> hgl_ai_bus::Result<bool> {
     if deliveries.is_empty() {
@@ -315,6 +346,8 @@ pub async fn read(
     .buffer_unordered(32);
     // A usable row can account for a retained request without contributing a sample.
     let mut inventory = HashMap::new();
+    let mut unproved = BTreeSet::new();
+    let mut unreadable = BTreeSet::new();
     let mut runs = Vec::new();
     while let Some((id, evidence)) = reads.try_next().await? {
         let Some((entry, record, proof)) = evidence else {
@@ -324,18 +357,21 @@ pub async fn read(
         let proved = match proof {
             Ok(proved) => proved,
             Err(BusError::InvalidBuildMovement { .. }) => {
-                coverage.unreadable_rows += 1;
+                coverage.unreadable_rows += usize::from(unreadable.insert(id));
                 coverage.complete &= !malformed_could_matter(&entry.value, &repos, windows);
                 None
             }
             Err(e) => return Err(e.into()),
         };
+        if proved.is_none() {
+            unproved.insert(id);
+        }
         if let Some(BuildCompletion { summary, job, .. }) = proved {
             let relevant =
                 row_index(&summary, &repos).is_some() && summary.builder_job && !summary.worktree;
             let in_window = completion(&summary).is_none_or(|end| windows.contains(end));
             if record.is_none_or(|r| r.summary != summary || r.handoff.is_some()) {
-                coverage.unreadable_rows += 1;
+                coverage.unreadable_rows += usize::from(unreadable.insert(id));
                 coverage.complete &= !(relevant && job.verdict.is_some() && in_window
                     || malformed_could_matter(&entry.value, &repos, windows));
             }
@@ -353,7 +389,7 @@ pub async fn read(
                 inventory.insert(id, (run, entry.revision, false));
             }
         } else {
-            coverage.unreadable_rows += 1;
+            coverage.unreadable_rows += usize::from(unreadable.insert(id));
             coverage.complete &= !malformed_could_matter(&entry.value, &repos, windows);
         }
     }
@@ -385,16 +421,17 @@ pub async fn read(
         }
         candidates.insert(id, run);
     }
-    // Inspect requests in both windows for missing runs, and go back far enough to
-    // identify retained candidates whose jobs were queued before either window.
+    // A delivery can carry an in-window completion even when its run row claims
+    // otherwise. Look back to submission for unproved rows before trusting their timing.
     let mut missing_runs = BTreeSet::new();
     let mut deliveries: HashMap<String, Vec<Delivery>> = HashMap::new();
-    let since = candidates
-        .keys()
-        .min()
-        .and_then(|id| submitted_at(id))
+    let mut legacy_jobs = HashMap::new();
+    let since = (unproved
+        .iter()
+        .find_map(|id| submitted_at(id))
         .map_or(windows.previous_start, |at| at.min(windows.previous_start))
-        - REQUEST_GRACE;
+        - REQUEST_GRACE)
+        .max(oldest_request);
     let request_cutoff = windows.end + REQUEST_GRACE;
     bus.history_find(
         STREAM_NOTES,
@@ -408,34 +445,35 @@ pub async fn read(
                 && message.subject == note.recipient.subject()
                 && let Some(job) = build_job(&note)
             {
-                if inventory
-                    .get(job.id.as_str())
-                    .is_some_and(|(run, _, _)| matches_run(&job, run))
-                {
-                    if let Some(run) = candidates.get(job.id.as_str()) {
-                        if awaiting_terminal(run) && job.verdict.is_some() {
-                            deliveries
-                                .entry(job.id.clone())
-                                .or_default()
-                                .push(Delivery {
-                                    inbox: note.recipient,
-                                    seq: message.seq,
-                                    at: message.time,
-                                    job,
-                                });
-                        } else {
-                            include_gate(&mut runs, &mut coverage, (*run).clone(), &job, false);
-                            candidates.remove(job.id.as_str());
-                        }
-                    }
-                } else if windows.contains(message.time)
-                    && repos.iter().any(|r| r.eq_ignore_ascii_case(&job.repo))
+                let gate = repos.iter().any(|r| r.eq_ignore_ascii_case(&job.repo))
                     && job
                         .verdict
                         .as_deref()
                         .and_then(verdict_platform)
-                        .is_some_and(|p| PLATFORMS.contains(&p))
+                        .is_some_and(|p| PLATFORMS.contains(&p));
+                if gate && unproved.contains(job.id.as_str()) {
+                    deliveries
+                        .entry(job.id.clone())
+                        .or_default()
+                        .push(Delivery {
+                            inbox: note.recipient,
+                            seq: message.seq,
+                            at: message.time,
+                            job: job.clone(),
+                        });
+                }
+                if inventory
+                    .get(job.id.as_str())
+                    .is_some_and(|(run, _, _)| matches_run(&job, run))
                 {
+                    if candidates
+                        .get(job.id.as_str())
+                        .is_some_and(|run| !awaiting_terminal(run) || job.verdict.is_none())
+                    {
+                        candidates.remove(job.id.as_str());
+                        legacy_jobs.insert(job.id.clone(), job);
+                    }
+                } else if windows.contains(message.time) && gate {
                     missing_runs.insert(job.id);
                 }
             }
@@ -443,6 +481,47 @@ pub async fn read(
         },
     )
     .await?;
+    let mut recovered =
+        stream::iter(deliveries.iter().map(|(id, known)| async move {
+            (id.as_str(), delivered_run(bus, windows, known).await)
+        }))
+        .buffer_unordered(32);
+    while let Some((id, result)) = recovered.next().await {
+        let (run, job) = match result {
+            Ok(Some(recovered)) => recovered,
+            Ok(None) => continue,
+            Err(crate::Error::Bus(BusError::InvalidBuildMovement { .. })) => {
+                coverage.unreadable_rows += usize::from(unreadable.insert(id));
+                coverage.complete = false;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let in_window = completion(&run).is_none_or(|end| windows.contains(end));
+        let candidate = candidates.remove(id).is_some();
+        let legacy = legacy_jobs.remove(id).is_some();
+        let missing = missing_runs.remove(id);
+        if (in_window || candidate || legacy || missing)
+            && inventory.get(id).is_none_or(|(saved, _, _)| *saved != run)
+        {
+            coverage.unreadable_rows += usize::from(unreadable.insert(id));
+            coverage.complete = false;
+        }
+        if in_window {
+            // The builder's timing is usable. Without the run CAS binding, it
+            // still cannot establish complete coverage for a freeze lift.
+            include_gate(&mut runs, &mut coverage, run, job, false);
+        }
+    }
+    for (id, job) in legacy_jobs {
+        include_gate(
+            &mut runs,
+            &mut coverage,
+            inventory[id.as_str()].0.clone(),
+            &job,
+            false,
+        );
+    }
     let mut ack_floors = HashMap::new();
     for (id, run) in candidates {
         if !awaiting_terminal(run) {
@@ -450,15 +529,20 @@ pub async fn read(
             continue;
         }
         let orphan = store::is_orphan_stop(run);
-        let known = deliveries.get(id).map_or(&[][..], Vec::as_slice);
-        match can_recover(bus, id, orphan, oldest_request, known, &mut ack_floors).await {
+        let known: Vec<_> = deliveries
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|delivery| matches_run(&delivery.job, run))
+            .collect();
+        match can_recover(bus, id, orphan, oldest_request, &known, &mut ack_floors).await {
             Ok(true) => {
                 coverage.pending_runs += 1;
                 continue;
             }
             Ok(false) => {}
             Err(BusError::InvalidBuildMovement { .. }) => {
-                coverage.unreadable_rows += 1;
+                coverage.unreadable_rows += usize::from(unreadable.insert(id));
                 coverage.complete = false;
             }
             Err(e) => return Err(e.into()),

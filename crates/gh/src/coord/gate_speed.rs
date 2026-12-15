@@ -800,23 +800,36 @@ mod tests {
         let (end, key, mut post) = test_report();
         post.writer = None;
         post.scan = None;
-        for status in [401, 403, 429, 503] {
+        for (status, headers, message, rate_limited) in [
+            (401, "", "refused", false),
+            (403, "", "refused", false),
+            (
+                403,
+                "X-RateLimit-Remaining: 0\n",
+                "API rate limit exceeded",
+                true,
+            ),
+            (403, "Retry-After: 60\n", "Forbidden", true),
+            (403, "", "You have exceeded a secondary rate limit", true),
+            (429, "", "refused", true),
+            (503, "", "upstream HTTP 404: API rate limit exceeded", false),
+        ] {
             let revision = bus.state_last(&key).await.unwrap().1;
             save_post(&bus, &lock, &key, revision, &post).await.unwrap();
-            let message = if status == 503 {
-                "upstream HTTP 404"
-            } else {
-                "refused"
-            };
             let gh = FakeGh::default()
                 .once("user", r#"{"login":"maker"}"#)
                 .on("user", r#"{"login":"replacement"}"#)
-                .fail_included_once("-X POST", status, message)
+                .fail_included_once("-X POST", status, headers, message)
                 .on("-X POST", "HTTP/2 201\n\n{}")
                 .on("per_page=", "[]");
             let forge = forge::Adapter::Github(GithubForge::new(&gh, "example"));
             let first = post_report_keys(&forge, &bus, &lock, vec![key.clone()], end).await;
             assert_eq!(first.is_ok(), status == 503, "{status}: {first:?}");
+            assert_eq!(
+                matches!(first, Err(crate::Error::RateLimited(_))),
+                rate_limited,
+                "{status}: {first:?}"
+            );
             let entry = bus.state_get(&key).await.unwrap().unwrap();
             let saved: ReportPost = serde_json::from_str(&entry.value).unwrap();
             assert_eq!(saved.writer.as_deref(), Some("maker"));
