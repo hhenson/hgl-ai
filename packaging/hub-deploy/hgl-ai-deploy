@@ -62,7 +62,9 @@ validate_landing() {
     landing_dispatch source "$review --source-repo upstream" --review-recipe demo 1 "$head" probe upstream
     landing_dispatch merge "gh approve-and-merge demo 1 $head $main" demo 1 "$head" "$main"
     landing_dispatch stale '--json gh release-stale-local demo --dry-run' --release-stale demo check json
+    landing_dispatch stale-check-text 'gh release-stale-local demo --dry-run' --release-stale demo check text
     landing_dispatch stale 'gh release-stale-local demo' --release-stale demo release text
+    landing_dispatch stale-release-json '--json gh release-stale-local demo' --release-stale demo release json
 }
 
 validate_watcher() {
@@ -143,6 +145,19 @@ diagnose() {
     /usr/bin/cat "$state/$2"
 }
 
+# The lock reserves a single directory. After a killed check, unlink only
+# our known files there. Never follow a replacement link or sweep siblings.
+clean_probe() {
+    if [ -e "$probe" ] || [ -L "$probe" ]; then
+        protected "$probe" d
+        /usr/bin/rm -f "$probe/hgl-ai" "$probe/hgl-approve-and-merge" \
+            "$probe/hgl-buildwatch" "$probe/hgl-builder-step" \
+            "$probe/record-args" "$probe/buildwatch.last"
+        /usr/bin/rmdir "$probe"
+    fi
+    /usr/bin/rm -f "$state/report" "$state/version" "$state/dispatch" "$state/setpriv"
+}
+
 check() {
     case $phase in
         grants-owed|grants-failed|landing-owed|landing-failed) verify_installed "$live" "$active"; return ;;
@@ -154,9 +169,8 @@ check() {
     /usr/bin/rm -rf "$next"
     /usr/bin/mkdir "$next"
     snapshot
-    probe=$(/usr/bin/mktemp -d "$base/probe.XXXXXXXX")
-    trap '/usr/bin/rm -rf "$probe"; /usr/bin/rm -f "$state/report" "$state/version" "$state/dispatch" "$state/setpriv"' EXIT
-    /usr/bin/chmod 0711 "$probe"
+    /usr/bin/mkdir -m 0711 "$probe"
+    trap clean_probe EXIT
     validate_scripts
     /usr/bin/ln "$next/new/hgl-ai" "$probe/hgl-ai"
     candidate=
@@ -257,9 +271,11 @@ rollback() {
 }
 
 lock_state
+probe=$base/probe
 case $1 in
     check|rollback) /usr/bin/rm -f "$state/checked"; /usr/bin/sync "$state" ;;
 esac
+if [ "$1" != status ]; then clean_probe; fi
 read_profile
 identities
 current

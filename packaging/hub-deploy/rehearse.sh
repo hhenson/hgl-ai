@@ -25,7 +25,10 @@ sed '/mv -Tf .*restored.*journal/a\
 sed '/publish_phase .* grants-owed/a\
     exit 45
 ' ./deploy > ./before-grants
-chmod 0755 ./deploy ./interrupt ./before-journal ./after-journal ./before-grants
+sed '/ln .*new\/hgl-ai.*probe\/hgl-ai/a\
+    kill -KILL "$$"
+' ./deploy > ./after-link
+chmod 0755 ./deploy ./interrupt ./before-journal ./after-journal ./before-grants ./after-link
 sed -n '/^bootstrap() {/,/^}/p; /^sudoers() {/,/^}/p; /^service_unit() {/,/^}/p' "$src/install.sh" > ./setup
 . ./common.sh
 . ./setup
@@ -176,6 +179,15 @@ grep 'wrong source dispatch' out
 sed 's/release-stale-local/broken-stale/' wrapper > stage/hgl-approve-and-merge
 refuse ./deploy check
 grep 'wrong stale dispatch' out
+# A wrapper that ties dry-run to JSON gets both diagonal cases right.
+sed 's/case "$action" in check)/case "$output" in json)/; s/;; release)/;; text)/' \
+    wrapper > stage/hgl-approve-and-merge
+refuse ./deploy check
+grep 'wrong stale-check-text dispatch' out
+sed 's/json) set -- --json "$@"/json) if [ "$action" = check ]; then set -- --json "$@"; fi/' \
+    wrapper > stage/hgl-approve-and-merge
+refuse ./deploy check
+grep 'wrong stale-release-json dispatch' out
 cp wrapper stage/hgl-approve-and-merge
 printf '%s\n' '#!/bin/sh' '# exec hgl-ai build watch' 'exit 1' > stage/hgl-buildwatch
 refuse ./deploy check
@@ -202,7 +214,28 @@ sed 's|^exec /usr/bin/setpriv|/usr/bin/setpriv|; s/"$@"$/"$@" || exit 0/' \
 refuse ./deploy check
 grep 'builder probe returned 0, expected 38' out
 cp "$src/../hgl-builder-step" stage/hgl-builder-step
+for name in hgl-buildwatch hgl-builder-step; do
+    printf '\n# staged variant of %s\n' "$name" >> "stage/$name"
+    if cmp -s "stage/$name" "./usr/local/bin/$name"; then exit 1; fi
+done
+(cd stage && sha256sum hgl-buildwatch hgl-builder-step) > updated
+
+# Recovery must leave lookalikes alone, even when a symlink points at one.
+mkdir "$base/probe.keep"
+echo unrelated > "$base/probe.keep/hgl-ai"
+ln -s probe.keep "$base/probe"
+refuse ./deploy check
+grep 'unprotected .*probe' out
+rm "$base/probe"
+refuse ./after-link check
+[ "$result" = 137 ]
+cmp good "$base/probe/hgl-ai"
+./deploy status > out
+cmp good "$base/probe/hgl-ai"
 ./deploy check
+grep '^unrelated$' "$base/probe.keep/hgl-ai"
+rm "$base/probe.keep/hgl-ai"
+rmdir "$base/probe.keep"
 assert_clean
 sed s/existing/different/ good > stage/hgl-ai
 refuse ./deploy check
@@ -229,6 +262,7 @@ echo unchecked > stage/hgl-ai
 ./deploy install
 cmp good "$binary"
 cmp wrapper "$other"
+(cd ./usr/local/bin && sha256sum -c -) < updated
 ./deploy status > out
 grep '^installed bbbbbbbbbbbb$' out
 grep '^previous aaaaaaaaaaaa$' out
