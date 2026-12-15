@@ -31,6 +31,9 @@ pub const KEY_DECISIONS: &str = "decisions.log";
 /// owner pages, so only the coordinator writes it.
 pub const KEY_COORD_OPERATOR: &str = "coord.operator";
 
+/// Evidence for stopping task builds of replaced PR heads. Only the coordinator writes it.
+pub const KEY_COORD_TASK_HEADS: &str = "coord.task-heads";
+
 /// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
 /// thread, written by the bridges and the coordinator, read by no caller of the port.
 pub const KEY_FORGE_FINDINGS: &str = "forge.findings";

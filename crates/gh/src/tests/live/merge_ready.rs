@@ -654,8 +654,9 @@ async fn trial_e_defers_and_skips_merge_only_review_until_proof_or_build_fails()
         (bus, fx, s, reviewer, rev, vkey, seq)
     };
 
+    // Keep each scenario's poll frame separate on the default Linux test stack.
     // 1. Proof holds & builds pending -> no request; builds pass -> still none.
-    {
+    Box::pin(async {
         let Some(hub) = hub() else { return };
         let (bus, fx, s, reviewer, rev, vkey, seq) = setup_case(&hub, true).await;
         assert!(
@@ -702,10 +703,11 @@ async fn trial_e_defers_and_skips_merge_only_review_until_proof_or_build_fails()
             bus.routing_last(seq).await.unwrap().unwrap().rule,
             "ready-merge-only-carried"
         );
-    }
+    })
+    .await;
 
     // 2. Proof holds & builds pending -> a build fails -> asked once (including PC-10 restart).
-    {
+    Box::pin(async {
         let Some(hub) = hub() else { return };
         let (bus, fx, s, reviewer, rev, vkey, seq) = setup_case(&hub, true).await;
         route(&fx, &bus, &infos(&s, &head)).await.unwrap();
@@ -772,10 +774,11 @@ async fn trial_e_defers_and_skips_merge_only_review_until_proof_or_build_fails()
             restarted.routing_last(seq).await.unwrap().unwrap().rule,
             "ready-merge-only-review"
         );
-    }
+    })
+    .await;
 
     // 3. `carry_same_patch = false` -> asked immediately at Ready even with pending builds.
-    {
+    Box::pin(async {
         let Some(hub) = hub() else { return };
         let (bus, fx, s, reviewer, _, _, seq) = setup_case(&hub, false).await;
         assert!(
@@ -796,10 +799,11 @@ async fn trial_e_defers_and_skips_merge_only_review_until_proof_or_build_fails()
             bus.routing_last(seq).await.unwrap().unwrap().rule,
             "ready-merge-only-review"
         );
-    }
+    })
+    .await;
 
     // 4. Proof holds & builds pending -> main advances breaking proof -> review asked once.
-    {
+    Box::pin(async {
         let Some(hub) = hub() else { return };
         let (bus, fx, s, reviewer, _, _, seq) = setup_case(&hub, true).await;
         route(&fx, &bus, &infos(&s, &head)).await.unwrap();
@@ -857,7 +861,8 @@ async fn trial_e_defers_and_skips_merge_only_review_until_proof_or_build_fails()
             1,
             "broken proof on newer main must ask review once: {reviews:?}"
         );
-    }
+    })
+    .await;
 }
 
 /// PR #1957 round 1 follow-ups (r23): stale `MergeReviewCarried` / proof loss after normal pass

@@ -90,7 +90,14 @@ impl Identity {
     /// `None`: the job is not admitted (a gate build, which BUILD-15 dedupes by its
     /// verdict key, a fresh nightly or release suite, a train base, or a movable branch).
     pub fn of(job: &BuildJob, recipe_rev: u64, plan: &[&str], lane: &LaneFacts) -> Option<Self> {
-        if job.is_release() || job.verdict.is_some() || job.full || !job.train_base.is_empty() {
+        // A measurement must own its execution even when an identical
+        // ordinary build is running and could be stopped on the next push.
+        if job.measurement
+            || job.is_release()
+            || job.verdict.is_some()
+            || job.full
+            || !job.train_base.is_empty()
+        {
             return None;
         }
         hgl_ai_proto::check_head(&job.head).ok()?;

@@ -216,7 +216,7 @@ async fn an_unreachable_queue_and_expired_run_fail_over_to_a_spare() {
     let jobs = t.jobs().await;
     let mut run = t.run(&jobs[1]).await;
     run.status = BuildStatus::Running;
-    runs::run_put(bus, &run).await.unwrap();
+    assert!(runs::run_put_claimed(bus, &run, &jobs[1], 1).await.unwrap());
     runs::verdict_put(bus, &jobs[1], &run, Some("20000101T000000Z".into()))
         .await
         .unwrap();
@@ -239,6 +239,17 @@ async fn an_unreachable_queue_and_expired_run_fail_over_to_a_spare() {
         [7, 8]
     );
     assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::NotRun);
+    // Expiry replaced the dispatch but did not stop the first process.
+    // Its original PR owns both attempts when the old builder returns.
+    first.reachable = true;
+    bus.builder_put(&first).await.unwrap();
+    let replacement: BuildJob = serde_json::from_str(&replacements[1].note.body).unwrap();
+    let fx = t.queue_forge(false);
+    fx.api
+        .set(|r| r.pulls.get_mut(&8).unwrap().head = MERGE.into());
+    super::super::at_ready::look_at_ready(&fx, bus, None).await;
+    assert!(runs::cancelling(&t.run(&jobs[1]).await));
+    assert_eq!(t.run(&replacement).await.status, BuildStatus::NotRun);
     t.r.stop().await;
 }
 
@@ -308,6 +319,100 @@ async fn identical_trees_on_distinct_pairs_need_each_prs_verdict() {
     t.reconcile(&mut coord, false).await.unwrap();
     assert_eq!(t.jobs().await.len(), 3);
     assert_eq!(t.run(&jobs[0]).await.status, BuildStatus::Queued);
+    assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::Queued);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn replaced_heads_stop_coordinator_ahead_jobs_without_another_ready() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.review(8, &t.b, Verdict::Clean).await;
+    t.review(9, &t.c, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 3);
+    for job in &jobs[..2] {
+        let mut run = t.run(job).await;
+        assert!(job.requester.ends_with(", ahead"));
+        run.status = BuildStatus::Running;
+        assert!(runs::run_put_claimed(bus, &run, job, 1).await.unwrap());
+    }
+    let mut fx = t.queue_forge(false);
+    fx.s.gates.get_mut("demo").unwrap().at_ready = false;
+    super::super::at_ready::look_at_ready(&fx, bus, None).await;
+    assert!(!runs::cancelling(&t.run(&jobs[1]).await));
+
+    // A landing may still adopt a running ahead dispatch. Once adopted,
+    // its priority bit and original requester must not authorize a stop.
+    let landing = crate::builds::verdict_state(
+        Some(bus),
+        Some(&controller_builds()),
+        "demo",
+        7,
+        t.r.name,
+        &t.r.head,
+        &t.main,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&jobs[0].id)));
+    fx.api.set(|r| {
+        for pr in [7, 8, 9] {
+            r.pulls.get_mut(&pr).unwrap().head = MERGE.into();
+        }
+    });
+    super::super::at_ready::look_at_ready(&fx, bus, None).await;
+    assert!(!runs::cancelling(&t.run(&jobs[0]).await));
+    assert!(runs::cancelling(&t.run(&jobs[1]).await));
+    assert_eq!(t.run(&jobs[2]).await.status, BuildStatus::NotRun);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn a_landing_after_retirement_gets_its_own_run_and_restart_stops_the_old_attempt() {
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let job = t.jobs().await.remove(0);
+    let mut run = t.run(&job).await;
+    run.status = BuildStatus::Running;
+    assert!(runs::run_put_claimed(bus, &run, &job, 1).await.unwrap());
+    let fx = t.queue_forge(false);
+    fx.api.set(|r| {
+        r.pulls.get_mut(&7).unwrap().head = MERGE.into();
+        r.pulls.get_mut(&8).unwrap().head.clone_from(&t.r.head);
+    });
+    let pause = bus.pause_write_fixture(&hgl_ai_proto::build::run_key(&job.id), 0);
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = super::super::at_ready::look_at_ready(&fx, bus, None) => panic!("missed run CAS"),
+    }
+    // The first coordinator died after its dispatch CAS. Another PR now
+    // wants the very same pair and must not wait on the retiring attempt.
+    let landing = crate::builds::verdict_state(
+        Some(bus),
+        Some(&controller_builds()),
+        "demo",
+        8,
+        t.r.name,
+        &t.r.head,
+        &t.main,
+    )
+    .await
+    .unwrap();
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2, "{landing:?}");
+    assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&jobs[1].id)));
+    assert_eq!(t.run(&job).await, run);
+    super::super::at_ready::look_at_ready(&fx, bus, None).await;
+    assert!(runs::cancelling(&t.run(&job).await));
     assert_eq!(t.run(&jobs[1]).await.status, BuildStatus::Queued);
     t.r.stop().await;
 }
@@ -3045,6 +3150,7 @@ async fn land_accepts_a_finished_recipe_run_without_a_gate_verdict() {
         keep_going: false,
         cold: false,
         worktree: false,
+        measurement: false,
         worktree_trigger: None,
         source: None,
         verdict: None,

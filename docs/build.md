@@ -513,8 +513,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     (hgl-ai#1928). The sender and the gate say why a builder was chosen: explicit choice,
     free capacity or queue fallback, its load, and the slot holder.
   - The coordinator checks queued jobs on its recovery pass (hgl-ai#1931).
-    It considers ordinary and landing jobs before at-Ready jobs, then follows
-    publication order. A free peer of the same platform must meet the recipe,
+    It considers landing gates first, then Ready and ahead gates, then ordinary
+    jobs, in publication order within each class. After five minutes on a lane,
+    a queued gate can move even if its rank fits the advertised free slots.
+    A shutdown retry ages from the recorded requeue. A replacement gets
+    five minutes from its JetStream publication, including after recovery.
+    A peer starting held jobs can still accept work in its remaining slots.
+    A free peer of the same platform must meet the recipe,
     SDK, tool and projected-base constraints. The coordinator leaves shared
     admission ranks together. Explicit pins, host-local snapshots and unmarked
     older CLI requests stay on their builder.
@@ -532,7 +537,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     and the console. The build list, builder list, fleet health and console
     show queue depth by platform. Each queued ID counts once, including
     requests awaiting intake. `builder list --json` reports `platform_queued`
-    on each row. Fleet health JSON keeps its findings-only format.
+    on each row. Fleet health reports each build queued over 15 minutes,
+    including requests awaiting intake. It requires an outstanding delivery
+    or a committed handoff with a matching recovery record. A move keeps
+    the same incident and wait.
   - Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them and the installed SDK tags at the last probe).
     The sender, `build compare` and the gate place a job only
@@ -593,8 +601,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   a day after the notes retention period. Changed gitlinks and dirty submodules
   are refused. The builder verifies all checked-out pins recursively. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder
   does (hgl-ai#1530). It takes the jobs in its inbox as they arrive, up to 64 beyond its
-  running builds. It ranks manual and landing jobs before at-Ready jobs, then by stream
-  sequence within each class. Identical waiting jobs share one place (BUILD-26).
+  running builds. It ranks held jobs in the same order as the coordinator.
+  Identical waiting jobs share one place (BUILD-26).
   Each waiting job shows as `queued` with `queue_position` (1 next) and
   why it waits in `reason`, e.g. `3/3 slots busy` or, during a handover, `3/3 slots
   busy, 2 by outgoing PID N`; `build status` and `build list` show it, and the builder record's `waiting`
@@ -652,9 +660,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   the job ID even when all 64 places are taken. Its position appears in `build status`
   once the lane pulls it. The coordinator/lander comparison path still records
   its queued run before sending.
-  Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the
-  start of execution; the builder record's `queue` and `hgl-ai builder list` show the last,
-  mean and longest wait of its last 32 jobs.
+  A builder job's `queued_ms` measures the wait from dispatch or the latest
+  requeue to this start. The hub's transition back to queued establishes
+  the retry time even when an older builder kept the previous start stamp.
+  Trimmed history gives a lower bound. An unknown wait is omitted.
+  The builder record's `queue` and `hgl-ai builder list` show the last, mean and
+  longest wait of the last 32 measured starts.
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`
     to merge onto). The builder checks it out in the change's build slot (below), or under
     `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
@@ -809,6 +820,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
     says what is left. The requester can run `hgl-ai build cancel ID` on its
     own builder jobs. A controller or console hub credential can cancel any job.
+    Select it for the command with `HGL_AI_HUB_CREDENTIAL`. A controller
+    seat running with the ordinary seat credential can cancel only its own.
     A queued job becomes `not-run` atomically. If the builder claimed it first,
     the command records the request and caller on `run.<id>`. A builder advertises
     running stops on each claim and progress write with `stop_delivery`. During
@@ -967,26 +980,48 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `at_ready`. `HGL_STATE/coord.atready` claims the head by compare-and-set before the
     ask, so a redelivered Ready, two coordinators or a restart start one build (PC-10,
     PC-11). A Ready older than 6 h is left to the controller. Each look checks
-    the forge for each PR with a queued or running Ready dispatch. A new PR
-    head cancels the coordinator's Ready jobs for the old head. A running one
+    the forge for each PR with a queued or running Ready or coordinator
+    ahead dispatch. A new PR head cancels both kinds of job for the old
+    head without waiting for a new Ready. A running one
     ends `stopped` with reason `superseded by a Ready at <12-digit head>`.
     A stopped gate writes `not-run` with its reason. A gate that still needs
     the verdict asks again. A change to main alone leaves the job in place.
-    A closure still cancels only queued Ready jobs. A landing marks its dispatch
-    `at_ready` false before sending. The coordinator checks the dispatch revision
-    with a compare-and-set before cancellation, so a takeover wins or the landing
-    asks for its own job. After that fence the coordinator rechecks the PR
-    head and open state before each stop. If either changes, an unsent job
-    remains recoverable under its original ID. If the coordinator exits between
-    blocking adoption and stopping the run, `recover_send` tells the next Ready
-    attempt to check for the note and send it if missing.
-    A builder starts the jobs it holds that are not `at_ready`
-    first, so a landing's build is never behind one asked at Ready; a landing that finds
+    A closure still cancels only queued Ready jobs here. A queued Ready stop
+    applies only to the observed run revision. A builder claim wins against
+    that stop and the next look checks the running job afresh. For a running
+    Ready or an ahead job, the coordinator confirms the PR head and open state
+    and marks the attempt `retiring` by compare-and-set. A landing either takes
+    ownership first, including while paused for sleep, or asks for its own job.
+    A retry carries earlier unsettled coordinator attempts and their PRs in the
+    same dispatch write. The next look can finish their stops after a crash.
+    If the original head returns before the stop commits, the coordinator
+    advances the run revision to invalidate delayed stops before it releases
+    retirement. Upgrade gate writers before the coordinator. A dispatch with
+    a retirement or earlier attempts uses `fenced_sent` in place of `sent`
+    so older writers reject it and cannot adopt the job or discard history.
+    For an interrupted, unsent Ready at a restored head,
+    `recover_send` tells the next Ready to send the original note if missing.
+    A builder starts held landing gates before `at_ready` gates. A landing that finds
     the pair's build queued as `at_ready` cancels it and asks as its own, and waits for
     one already started. A `fail` of a build goes to the Ready's author as one note
     with the summary, at once. What a landing requires does not change: the verdict is keyed by
     head, `main` and recipe revision, and a pass counts only by that key or by the same
     tree (hgl-ai#600).
+  - Each coordinator round also checks full task builds sent to a builder
+    by the current implementor. `HGL_STATE/coord.task-heads` records a job
+    only when its head matches the unique open PR on its registered branch.
+    A later round confirms the replacement head with the forge and rechecks
+    the submitter, branch and delivery before stopping that job. Reoffers and
+    sleep handoffs trace back to the original delivery. A concurrent run
+    write defers the stop until the next round confirms the head. Heads never
+    observed on the PR, worktree snapshots and named-step runs are left alone.
+    The receipt keeps the task number. `build run --measurement` on a pushed
+    build requests a separate execution that survives pushes. These jobs
+    use version 6. For detached measurements specify `--platform auto` or
+    a platform explicitly. Placement, retries, reoffers and sleep handoffs
+    require a builder heartbeat advertising `measurement_jobs`. Without one
+    the client refuses the request before publishing and sleep expiry reports
+    `not-run`.
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` and
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list
