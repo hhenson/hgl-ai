@@ -856,15 +856,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   with at least 20 runs.
 
   `hgl-ai build speed [--since 1h] [--json]` reports Linux and macOS gate
-  wall times for hgl-compiler and hgl-ai. It joins retained `build list`
-  summaries to their gate requests and counts executions that finished with
-  pass or fail. Each row shows count, median, nearest-rank p90, and hosts
-  for the requested window and the preceding window of the same length.
+  wall times for `[github.release].repo` and the automation repository.
+  It joins retained `build list` summaries to their gate requests and counts
+  executions that finished with pass or fail. Each row shows count, median,
+  nearest-rank p90, and hosts for the requested and preceding equal windows.
   Windows include their end and exclude their start.
 
   The coordinator's `gate-speed` hub schedule posts the completed UTC hour
-  to hgl-ai#1794 at minute 1. The first hour with a compiler median strictly
-  under 15 minutes on both platforms pages the owner. Both platforms need
+  to hgl-ai#1794 at minute 1. The first hour with a release repository median
+  strictly under 15 minutes on both platforms pages the owner. Both platforms need
   a sample in that hour. The hub stores the one-time page record under
   `coord.gate-speed.lift`. Enable the schedule from `examples/hgl-fleet.toml`
   after provisioning the `gate-speed` consumer and reloading the hub grants.

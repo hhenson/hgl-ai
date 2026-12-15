@@ -5,6 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{Bus, TickSubscriber};
 use hgl_ai_owner::event::{EVENT_VERSION, GateSpeedAlert, Status, status_subject};
+use hgl_ai_proto::build::check_repo;
 use hgl_ai_proto::timer::SCHEDULE_GATE_SPEED;
 use hgl_ai_proto::{STREAM_OWNER, utc_stamp};
 use serde::{Deserialize, Serialize};
@@ -14,9 +15,9 @@ use crate::exec::{GhCli, GhLaunch};
 use crate::forge::{self, Forge, Guarded};
 use crate::guard::Guard;
 use crate::lock::LandLock;
+use crate::tier::LANDING_REPO as REPO;
 use crate::{Result, Settings, invalid};
 
-const REPO: &str = "hgl-ai";
 const ISSUE: u64 = 1794;
 const PAGE_KEY: &str = "coord.gate-speed.lift";
 const HOUR: u64 = 3600;
@@ -74,7 +75,12 @@ async fn report_hour(
     }) {
         return Ok(());
     }
-    let report = build_speed::read(bus, Windows::new(end, Duration::from_secs(HOUR))?).await?;
+    let report = build_speed::read(
+        bus,
+        Windows::new(end, Duration::from_secs(HOUR))?,
+        &settings.release.repo,
+    )
+    .await?;
     page_once(bus, settings, lock, end, report.freeze_lift()).await?;
     forge
         .post_comment(
@@ -88,6 +94,7 @@ async fn report_hour(
 #[derive(Deserialize, Serialize)]
 struct Page {
     end: DateTime<Utc>,
+    repo: String,
     sent: bool,
 }
 
@@ -110,7 +117,11 @@ async fn page_once(
         serde_json::from_str::<Page>(&entry.value)
             .map_err(|_| invalid("invalid gate-speed page record"))?
     } else if qualifies {
-        let page = Page { end, sent: false };
+        let page = Page {
+            end,
+            repo: settings.release.repo.clone(),
+            sent: false,
+        };
         lock.confirm("recording the first qualifying gate-speed hour")
             .await?;
         revision = page.save(bus, revision).await?;
@@ -121,6 +132,7 @@ async fn page_once(
     if page.sent {
         return Ok(());
     }
+    check_repo(&page.repo).map_err(|_| invalid("invalid repository in gate-speed page record"))?;
 
     let stamp = utc_stamp(page.end);
     let subject = status_subject();
@@ -143,7 +155,7 @@ async fn page_once(
                 v: EVENT_VERSION,
                 sender: settings.coord_seat.clone(),
                 at: stamp.clone(),
-                body: format!("Compiler freeze-lift test passed on Linux and macOS for the hour ending {stamp}. See hgl-ai#{ISSUE}."),
+                body: format!("Freeze-lift test passed for {} on Linux and macOS for the hour ending {stamp}. See {REPO}#{ISSUE}.", page.repo),
                 review_checkpoint: last.as_ref().and_then(|m| Status::checkpoint(&m.payload)),
             },
             gate_speed_lift: stamp.clone(),

@@ -414,8 +414,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Cmd::Speed { since } => {
             let windows = hgl_ai_gh::build_speed::Windows::new(chrono::Utc::now(), since)
                 .map_err(super::gh::lift)?;
-            let (_, bus) = connect(ctx).await?;
-            let report = hgl_ai_gh::build_speed::read(&bus, windows)
+            let (cfg, bus) = connect(ctx).await?;
+            let report = hgl_ai_gh::build_speed::read(&bus, windows, &cfg.github.release.repo)
                 .await
                 .map_err(super::gh::lift)?;
             if ctx.json {

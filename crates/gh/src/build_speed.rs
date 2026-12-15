@@ -9,16 +9,16 @@ use futures::{StreamExt, TryStreamExt, stream};
 use hgl_ai_build_client::store;
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::build::{
-    BuildJob, BuildStatus, Platform, Summary, is_builder_inbox, verdict_platform,
+    BuildJob, BuildStatus, Platform, Summary, check_repo, is_builder_inbox, verdict_platform,
 };
 use hgl_ai_proto::{
     Kind, Note, STREAM_NOTES, SUBJECT_PREFIX, check_publisher, parse_stamp, utc_stamp,
 };
 use serde::Serialize;
 
+use crate::tier::LANDING_REPO;
 use crate::{Result, invalid};
 
-const REPOS: [&str; 2] = ["hgl-compiler", "hgl-ai"];
 const PLATFORMS: [Platform; 2] = [Platform::Linux, Platform::Macos];
 const TARGET_MS: u64 = 15 * 60 * 1_000;
 
@@ -65,7 +65,7 @@ pub struct Report {
 
 #[derive(Debug, Serialize)]
 struct Row {
-    repo: &'static str,
+    repo: String,
     platform: Platform,
     current: Stats,
     previous: Stats,
@@ -79,8 +79,18 @@ struct Stats {
     hosts: BTreeSet<String>,
 }
 
-fn row_index(run: &Summary) -> Option<usize> {
-    let repo = REPOS.iter().position(|&repo| repo == run.repo)?;
+fn repositories(release_repo: &str) -> Vec<&str> {
+    let mut repos = vec![release_repo];
+    if !release_repo.eq_ignore_ascii_case(LANDING_REPO) {
+        repos.push(LANDING_REPO);
+    }
+    repos
+}
+
+fn row_index(run: &Summary, repos: &[&str]) -> Option<usize> {
+    let repo = repos
+        .iter()
+        .position(|repo| repo.eq_ignore_ascii_case(&run.repo))?;
     let platform = PLATFORMS.iter().position(|&p| p == run.platform)?;
     Some(repo * PLATFORMS.len() + platform)
 }
@@ -119,7 +129,10 @@ fn take_gate(note: &Note, candidates: &mut HashMap<String, Summary>) -> Option<S
 
 /// Read the same retained run records as `build list`. Look up the actual gate jobs:
 /// a base and a PR number also occur on non-gating iteration builds.
-pub async fn read(bus: &Bus, windows: Windows) -> Result<Report> {
+pub async fn read(bus: &Bus, windows: Windows, release_repo: &str) -> Result<Report> {
+    check_repo(release_repo)
+        .map_err(|_| invalid("invalid [github.release].repo for gate speed"))?;
+    let repos = repositories(release_repo);
     let keys = bus.build_keys("run.").await?;
     let mut reads = stream::iter(
         keys.iter()
@@ -130,7 +143,7 @@ pub async fn read(bus: &Bus, windows: Windows) -> Result<Report> {
     let mut candidates = HashMap::new();
     while let Some(run) = reads.try_next().await.map_err(crate::builds::store_err)? {
         if let Some(run) = run
-            && row_index(&run).is_some()
+            && row_index(&run, &repos).is_some()
             && completion(&run).is_some_and(|ended| windows.contains(ended))
         {
             candidates.insert(run.id.clone(), run);
@@ -159,7 +172,7 @@ pub async fn read(bus: &Bus, windows: Windows) -> Result<Report> {
         )
         .await?;
     }
-    Ok(aggregate(windows, &runs))
+    Ok(aggregate(windows, release_repo, &runs))
 }
 
 fn summarize(runs: &[&Summary]) -> Stats {
@@ -181,21 +194,23 @@ fn summarize(runs: &[&Summary]) -> Stats {
     }
 }
 
-fn aggregate(windows: Windows, runs: &[Summary]) -> Report {
-    let mut samples: [[Vec<&Summary>; 2]; REPOS.len() * PLATFORMS.len()] = Default::default();
+fn aggregate(windows: Windows, release_repo: &str, runs: &[Summary]) -> Report {
+    let repos = repositories(release_repo);
+    let mut samples = vec![[Vec::new(), Vec::new()]; repos.len() * PLATFORMS.len()];
     for run in runs {
-        if let Some(index) = row_index(run)
+        if let Some(index) = row_index(run, &repos)
             && let Some(ended) = completion(run).filter(|&ended| windows.contains(ended))
         {
             samples[index][usize::from(ended <= windows.start)].push(run);
         }
     }
-    let rows: Vec<_> = REPOS
-        .into_iter()
+    let rows: Vec<_> = repos
+        .iter()
+        .copied()
         .flat_map(|repo| PLATFORMS.map(|platform| (repo, platform)))
         .zip(samples)
         .map(|((repo, platform), [current, previous])| Row {
-            repo,
+            repo: repo.to_owned(),
             platform,
             current: summarize(&current),
             previous: summarize(&previous),
@@ -207,11 +222,13 @@ fn aggregate(windows: Windows, runs: &[Summary]) -> Report {
         end: windows.end,
         target_ms: TARGET_MS,
         freeze_lift: (windows.end - windows.start == TimeDelta::hours(1)).then(|| {
-            rows.iter().filter(|row| row.repo == REPOS[0]).all(|row| {
-                row.current
-                    .median_ms
-                    .is_some_and(|median| median < TARGET_MS as f64)
-            })
+            rows.iter()
+                .filter(|row| row.repo == release_repo)
+                .all(|row| {
+                    row.current
+                        .median_ms
+                        .is_some_and(|median| median < TARGET_MS as f64)
+                })
         }),
         rows,
     }
@@ -269,9 +286,9 @@ impl Report {
         }
         if let Some(pass) = self.freeze_lift {
             body.push_str(if pass {
-                "\nCompiler freeze-lift test passed on Linux and macOS.\n"
+                "\nRelease repository freeze-lift test passed on Linux and macOS.\n"
             } else {
-                "\nCompiler freeze-lift test pending.\n"
+                "\nRelease repository freeze-lift test pending.\n"
             });
         }
         body
