@@ -490,18 +490,26 @@ in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen
     prompts/    the last turns' prompts, <UTC>-<runtime>.md beside their logs
   clones/<repo>/  one bare-ish clone per repository and host, shared by seats
   clones/.locks/turn-<sha256>.lock  stable flock for a seat and task directory
+  clones/.locks/turn-<sha256>.owner  exact spelling of the last turn's seat and task directory
   salvage/<seat>-<repo>-<issue>-<UTC>.patch
 ```
 
 A cleanup reaps strays by the open lock's device and inode. On Linux the
-descriptor's `fdinfo` must show an exclusive flock on that file. On macOS
-the path must match before and after the holder listing. Cleanup proceeds
-only once it has acquired the lock, even when no holders are visible.
+descriptor's `fdinfo` must show an exclusive flock on that file. OverlayFS
+and unknown filesystems require a duplicate of the same open file description.
+An unverified flock cannot authorize a signal and blocks the turn-end commit
+and push. On macOS the path must match before and after the holder listing.
+Cleanup proceeds only once it has acquired the lock, even when no holders are visible.
 
 The digest covers `<seat>/<task directory name>`, including review trees and `_inbox`.
 All hosts fold the task name to ASCII lowercase before hashing, so repository
-case variants share a lock even before the checkout exists. A waiting inspection closes
-failed opens between attempts so the reaper cannot mistake it for a holder.
+case variants share a lock even before the checkout exists. The bridge holds
+an exclusive lock on the owner file through each operation. Only the prompt
+lock goes to the agent. A reap of an inherited lock requires the exact spelling
+recorded at turn start, so cleanup for one spelling leaves another alone.
+Relabel takes each shared guard once and checks every legacy path.
+A waiting inspection closes failed opens between attempts so the reaper
+cannot mistake it for a holder.
 The first clone, registry or turn lock user removes group and other write access
 from `clones` and sets `clones/.locks` to mode 0700 in place. The bridge checks
 both at startup. A link, another owner or a macOS extended ACL on either

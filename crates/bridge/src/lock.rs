@@ -42,6 +42,9 @@ pub struct FileLock {
     /// reap without extending the lifetime of the child's read lock descriptor.
     writer: Option<Arc<File>>,
     path: PathBuf,
+    /// Held only by the bridge or maintenance command. The agent inherits
+    /// the prompt lock alone. No successor can start during a stray reap.
+    owner: Option<File>,
     /// Explicitly unlock unless a child inherits the lock for a turn.
     unlock: bool,
 }
@@ -54,6 +57,10 @@ impl Drop for FileLock {
             // SAFETY: flock(2) on our own open descriptor. Unlocks the open file
             // description, whoever else holds a copy of it.
             unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+            if let Some(owner) = &self.owner {
+                // SAFETY: this maintenance guard owns the companion flock too.
+                unsafe { libc::flock(owner.as_raw_fd(), libc::LOCK_UN) };
+            }
         }
     }
 }
@@ -81,6 +88,7 @@ impl FileLock {
             file: Arc::new(file),
             writer: None,
             path: path.to_path_buf(),
+            owner: None,
             unlock: true,
         }))
     }
@@ -110,9 +118,8 @@ impl FileLock {
 
     /// A name outlives its checkout. Use only the two layout components, even
     /// for a tree that does not exist yet. Never unlink a lock file.
-    fn open_turn(root: &Path, dir: &Path, purpose: Purpose) -> std::io::Result<Self> {
+    fn turn_key(root: &Path, dir: &Path) -> std::io::Result<String> {
         use sha2::{Digest, Sha256};
-        use std::os::unix::fs::OpenOptionsExt as _;
         use std::path::Component::Normal;
         let invalid = || std::io::Error::other("expected a seat and task under work_root");
         let mut key = dir.strip_prefix(root).map_err(|_| invalid())?.components();
@@ -128,7 +135,6 @@ impl FileLock {
                 "turn lock names must be ASCII",
             ));
         }
-        let locks = hgl_ai_config::work_locks::ensure(root)?;
         // Seat names are lowercase. Repository names allow mixed ASCII case
         // and even individual directories can have case folding enabled.
         let task = task.to_ascii_lowercase();
@@ -139,8 +145,33 @@ impl FileLock {
                 .chain_update(task.as_encoded_bytes())
                 .finalize(),
         );
+        Ok(hash)
+    }
+
+    fn open_turn(root: &Path, dir: &Path, purpose: Purpose) -> std::io::Result<Option<Self>> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let hash = Self::turn_key(root, dir)?;
+        let locks = hgl_ai_config::work_locks::ensure(root)?;
         let path = locks.join(format!("turn-{hash}.lock"));
         let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(flags);
+        let not_regular = || std::io::Error::other("the turn lock is not a regular file");
+        // Serialize ownership changes with the entire listing and reap, including
+        // the gap between the last stray exiting and taking its prompt lock.
+        let owner = options.open(path.with_extension("owner"))?;
+        if !owner.metadata()?.is_file() {
+            return Err(not_regular());
+        }
+        if !try_flock(&owner)? {
+            return Ok(None);
+        }
         // Darwin can keep even the brief open-before-flock window out of lsof.
         #[cfg(target_os = "macos")]
         let flags = if matches!(purpose, Purpose::Inspect) {
@@ -148,25 +179,17 @@ impl FileLock {
         } else {
             flags
         };
-        let mut options = OpenOptions::new();
-        options.read(true).mode(0o600).custom_flags(flags);
-        let not_regular = || std::io::Error::other("the turn lock is not a regular file");
-        let file = options
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| {
-                // Darwin rejects O_EXLOCK on a FIFO before fstat. Use the
-                // name only to explain a failed open, never to accept one.
-                if e.kind() == std::io::ErrorKind::Unsupported
-                    && path.symlink_metadata().is_ok_and(|m| !m.is_file())
-                {
-                    not_regular()
-                } else {
-                    e
-                }
-            })?;
+        let file = options.custom_flags(flags).open(&path).map_err(|e| {
+            // Darwin rejects O_EXLOCK on a FIFO before fstat. Use the
+            // name only to explain a failed open, never to accept one.
+            if e.kind() == std::io::ErrorKind::Unsupported
+                && path.symlink_metadata().is_ok_and(|m| !m.is_file())
+            {
+                not_regular()
+            } else {
+                e
+            }
+        })?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(not_regular());
@@ -182,12 +205,13 @@ impl FileLock {
         } else {
             (file, None)
         };
-        Ok(Self {
+        Ok(Some(Self {
             file: Arc::new(file),
             writer,
             path,
+            owner: Some(owner),
             unlock: false,
-        })
+        }))
     }
 
     /// A waiting inspector must not appear in the ending turn's holder
@@ -198,7 +222,7 @@ impl FileLock {
         if matches!(&opened, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
             return Ok(None);
         }
-        let lock = opened?;
+        let Some(lock) = opened? else { return Ok(None) };
         #[cfg(not(target_os = "macos"))]
         if !try_flock(&lock.file)? {
             return Ok(None);
@@ -217,6 +241,26 @@ impl FileLock {
         })
     }
 
+    /// While guarding an entire client, case variants share a guard but
+    /// each checkout can have its own pre-transition lock.
+    pub fn guard_turn(
+        root: &Path,
+        dir: &Path,
+        held: &mut std::collections::BTreeMap<String, Self>,
+    ) -> std::io::Result<bool> {
+        use std::collections::btree_map::Entry;
+        match held.entry(Self::turn_key(root, dir)?) {
+            Entry::Occupied(_) => Ok(!legacy_busy(dir)?),
+            Entry::Vacant(entry) => {
+                let Some(lock) = Self::try_turn(root, dir)? else {
+                    return Ok(false);
+                };
+                entry.insert(lock);
+                Ok(true)
+            }
+        }
+    }
+
     /// Allow transient fork copies to close before reporting contention. A reap
     /// only succeeds once this very descriptor holds the lock, even if the
     /// process listing failed or returned nothing.
@@ -227,9 +271,32 @@ impl FileLock {
                 None => Ok(TurnLock::Busy("held by another process".into())),
             };
         }
-        let lock = Self::open_turn(root, dir, purpose)?;
+        let Some(lock) = patient_turn(|| Self::open_turn(root, dir, purpose)).await? else {
+            return Ok(TurnLock::Busy(
+                "held, holder not found (active bridge or maintenance guard)".into(),
+            ));
+        };
+        let mut owner = lock.owner.as_ref().expect("turn guard");
+        let spelling = dir
+            .strip_prefix(root)
+            .expect("validated layout")
+            .as_os_str()
+            .as_encoded_bytes();
         let acquire = || try_flock(&lock.file).map(|taken| taken.then_some(()));
         if patient_turn(acquire).await?.is_none() {
+            // Dispatch and salvage checked the generation of this exact
+            // tree. Their evidence does not cover a case-folded sibling.
+            if matches!(purpose, Purpose::Reap(_)) {
+                let mut recorded = Vec::new();
+                owner
+                    .take(spelling.len() as u64 + 1)
+                    .read_to_end(&mut recorded)?;
+                if recorded != spelling {
+                    return Ok(TurnLock::Busy(
+                        "held, turn belongs to another or unknown tree".into(),
+                    ));
+                }
+            }
             let tree = TreeId {
                 lock: Some(lock.file.clone()),
                 lock_path: Some(lock.path.clone()),
@@ -247,6 +314,10 @@ impl FileLock {
             if patient_turn(acquire).await?.is_none() {
                 return Ok(TurnLock::Busy("a process survived the reap".into()));
             }
+        }
+        if matches!(purpose, Purpose::Start) {
+            owner.set_len(0)?;
+            owner.write_all(spelling)?;
         }
         lock.acquired(dir, purpose)
     }
@@ -476,6 +547,27 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_stray_needs_an_exact_owner_before_listing() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let dir = root.join("w1/demo-7");
+        let lock = start(root, &dir).await;
+        let owner = lock.path().with_extension("owner");
+        let _stray = lock.share().unwrap();
+        drop(lock);
+        let reap = Purpose::Reap(Duration::ZERO);
+        assert!(matches!(
+            FileLock::turn(root, &root.join("w1/Demo-7"), reap).await.unwrap(),
+            TurnLock::Busy(why) if why.contains("unknown tree")
+        ));
+        std::fs::write(owner, []).unwrap();
+        assert!(matches!(
+            FileLock::turn(root, &dir, reap).await.unwrap(),
+            TurnLock::Busy(why) if why.contains("unknown tree")
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn only_a_held_legacy_file_blocks_the_new_lock() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("w1/_inbox");
@@ -497,7 +589,8 @@ mod tests {
             );
         }
         assert!(FileLock::try_turn(d.path(), &dir).unwrap().is_none());
-        drop(old);
+        // A parallel fork can retain this fixture descriptor until exec.
+        old.unlock().unwrap();
         let lock = start(d.path(), &dir).await;
         lock.input(b"next prompt").unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");

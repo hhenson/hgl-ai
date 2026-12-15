@@ -343,6 +343,9 @@ fn open_turns(_work_root: &Path) -> usize {
 
 #[cfg(unix)]
 fn open_turns(work_root: &Path) -> usize {
+    if !work_root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return 0;
+    }
     stable_open_turns(work_root) + legacy_open_turns(work_root)
 }
 
@@ -369,7 +372,8 @@ fn legacy_open_turns(work_root: &Path) -> usize {
 #[cfg(unix)]
 fn stable_open_turns(work_root: &Path) -> usize {
     let dir = hgl_ai_config::work_locks::path(work_root);
-    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+    let real_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if !dir.parent().is_some_and(real_dir) || !real_dir(&dir) {
         return 0;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1642,9 +1646,15 @@ mod tests {
         let old = std::fs::File::create(task.join("turn.lock")).unwrap();
         old.try_lock().unwrap();
         assert_eq!(open_turns(work), 2, "old and new turns during handover");
-        drop(held_file);
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(work.join("clones"), linked.path().join("clones")).unwrap();
+        assert_eq!(open_turns(linked.path()), 0, "skip a linked clones parent");
+        let alias = linked.path().join("work");
+        std::os::unix::fs::symlink(work, &alias).unwrap();
+        assert_eq!(open_turns(&alias), 0, "skip a linked work root");
+        held_file.unlock().unwrap();
         assert_eq!(open_turns(work), 1, "only the old bridge is running");
-        drop(old);
+        old.unlock().unwrap();
         assert_eq!(open_turns(work), 0);
     }
 

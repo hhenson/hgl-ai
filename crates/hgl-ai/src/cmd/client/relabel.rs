@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -348,8 +348,8 @@ async fn quiet_labels(
 }
 
 /// Check the two layout levels without sizing trees or changing their contents.
-fn guard_turns(root: &Path) -> anyhow::Result<Vec<FileLock>> {
-    let mut locks = Vec::new();
+fn guard_turns(root: &Path) -> anyhow::Result<BTreeMap<String, FileLock>> {
+    let mut locks = BTreeMap::new();
     let seats = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(locks),
@@ -373,9 +373,9 @@ fn guard_turns(root: &Path) -> anyhow::Result<Vec<FileLock>> {
                 continue;
             }
             let path = task.path();
-            match FileLock::try_turn(root, &path) {
-                Ok(Some(lock)) => locks.push(lock),
-                Ok(None) => {
+            match FileLock::guard_turn(root, &path, &mut locks) {
+                Ok(true) => {}
+                Ok(false) => {
                     return Err(
                         NotReady(format!("a turn lock is held at {}", path.display())).into(),
                     );
@@ -385,6 +385,23 @@ fn guard_turns(root: &Path) -> anyhow::Result<Vec<FileLock>> {
         }
     }
     Ok(locks)
+}
+
+#[test]
+fn relabel_shares_case_variant_guards_but_checks_each_legacy_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let dirs = [root.join("w1/Demo-7"), root.join("w1/demo-7")];
+    for dir in &dirs {
+        fs::create_dir_all(dir).unwrap();
+    }
+    assert_eq!(guard_turns(root).unwrap().len(), 1);
+    for dir in &dirs {
+        let legacy = File::create(dir.join("turn.lock")).unwrap();
+        legacy.try_lock().unwrap();
+        assert!(guard_turns(root).is_err());
+        legacy.unlock().unwrap();
+    }
 }
 
 fn replace_host(mut text: String, old: &str, new: &str) -> anyhow::Result<String> {

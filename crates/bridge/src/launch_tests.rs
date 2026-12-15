@@ -147,6 +147,20 @@ async fn replacing_the_checkout_does_not_replace_its_lock_or_its_holder() {
     let lock = start(d.path()).await;
     let id = lock.id();
     let mut stray = child(lock.share().unwrap());
+    #[cfg(target_os = "linux")]
+    let missing_proof =
+        crate::proc::missing_pin(&lock.listing_file().unwrap(), stray.id() as i32, 1);
+    #[cfg(not(target_os = "linux"))]
+    let missing_proof = false;
+    if missing_proof {
+        let tree = crate::proc::TreeId {
+            lock: lock.listing_file(),
+            lock_path: Some(lock.path().to_owned()),
+            ..Default::default()
+        };
+        assert!(!crate::proc::reap(&tree, Duration::ZERO, Duration::ZERO).await);
+        assert!(stray.try_wait().unwrap().is_none());
+    }
     drop(lock);
     std::fs::remove_dir(&dir).unwrap();
     std::fs::create_dir(&dir).unwrap();
@@ -157,15 +171,28 @@ async fn replacing_the_checkout_does_not_replace_its_lock_or_its_holder() {
             .unwrap(),
         Acquisition::Busy(_)
     ));
-    let result = FileLock::turn(d.path(), &dir, Purpose::Reap(Duration::from_secs(1)))
-        .await
-        .unwrap();
+    // A cleanup owed for a case variant has no claim on this stray, even
+    // after its directory has gone. The exact name can still reap it.
+    let reap = Purpose::Reap(Duration::from_secs(1));
+    let alias = d.path().join("w1/Demo-1");
+    std::fs::create_dir_all(&alias).unwrap();
+    assert!(matches!(
+        FileLock::turn(d.path(), &alias, reap).await.unwrap(),
+        Acquisition::Busy(_)
+    ));
+    assert!(stray.try_wait().unwrap().is_none());
+    let result = FileLock::turn(d.path(), &dir, reap).await.unwrap();
     let stray_status = stray.wait().unwrap();
     assert!(unrelated.wait().unwrap().success());
     match result {
         Acquisition::Taken(held) => {
+            assert!(!missing_proof);
             assert_eq!(held.id(), id);
             assert!(!stray_status.success());
+        }
+        Acquisition::Busy(why) if missing_proof => {
+            assert!(why.contains("holder not found"), "{why}");
+            assert!(stray_status.success(), "cat exited on EOF without a signal");
         }
         Acquisition::Busy(why) => panic!("stray still holds the lock: {why}"),
     }

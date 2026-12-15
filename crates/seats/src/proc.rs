@@ -6,8 +6,7 @@
 //! per-line bound.
 //! Whatever ends the turn (exit, time or memory limit, stop, shutdown, a panic in the
 //! bridge) the cap's [`Stopper`] ends the tree, and [`run`] then kills any leftover and
-//! returns only once none is left, so a note is never naked while an agent of the turn
-//! still runs.
+//! reports whether it could verify that none is left.
 //!
 //! The leftovers of a turn are the processes of its process group (the cap starts the
 //! agent as a group leader), and on Linux also those of its cgroup (the turn's slice, which
@@ -193,7 +192,7 @@ pub struct Run {
     pub stderr_tail: String,
     /// Stdout lines longer than the bound, skipped.
     pub long_lines: usize,
-    /// `false` if some process of the turn outlived every kill (logged).
+    /// False if a process survived or cleanup could not verify its exit.
     pub reaped: bool,
 }
 
@@ -859,11 +858,31 @@ impl Drop for Guard {
     }
 }
 
+#[derive(Default)]
+struct Listing {
+    pids: Vec<i32>,
+    // An unproven flock can block completion but cannot authorize a signal.
+    inconclusive: bool,
+}
+
+impl Listing {
+    #[cfg(any(target_os = "linux", test))]
+    fn confirmed(&mut self, proof: FlockProof) -> bool {
+        self.inconclusive |= proof == FlockProof::Inconclusive;
+        proof == FlockProof::Held
+    }
+
+    fn gone(&self) -> bool {
+        self.pids.is_empty() && !self.inconclusive
+    }
+}
+
 /// SIGTERM what is left of the tree, wait up to `grace`, SIGKILL, wait up to `wait`.
 /// `true` when nothing of it is left.
 pub async fn reap(t: &TreeId, grace: Duration, wait: Duration) -> bool {
-    if members(t).is_empty() {
-        return true;
+    let initial = imp::listing(t);
+    if initial.pids.is_empty() {
+        return initial.gone();
     }
     imp::signal(t, libc::SIGTERM);
     if gone_within(t, grace).await {
@@ -873,14 +892,14 @@ pub async fn reap(t: &TreeId, grace: Duration, wait: Duration) -> bool {
     if gone_within(t, wait).await {
         return true;
     }
-    tracing::error!(left = ?members(t), "processes of a turn survived SIGKILL");
+    tracing::error!(left = ?members(t), "could not verify turn cleanup after SIGKILL");
     false
 }
 
 async fn gone_within(t: &TreeId, d: Duration) -> bool {
     let end = Instant::now() + d;
     loop {
-        if members(t).is_empty() {
+        if imp::listing(t).gone() {
             return true;
         }
         if Instant::now() >= end {
@@ -892,7 +911,7 @@ async fn gone_within(t: &TreeId, d: Duration) -> bool {
 
 /// Live (non-zombie) processes of the tree, never this process.
 pub fn members(t: &TreeId) -> Vec<i32> {
-    imp::members(t)
+    imp::listing(t).pids
 }
 
 /// The scope cgroup the cap moved `pid` into, once it has.
@@ -1108,31 +1127,47 @@ fn exclusive_flock(info: &str) -> Option<&str> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlockProof {
+    Absent,
+    Inconclusive,
+    Held,
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn verified_turn_flock(
     lock: (u64, u64),
     direct_id: Option<&str>,
     stat: impl Fn() -> Option<(u64, u64)>,
     read: impl FnOnce() -> std::io::Result<String>,
     pin: impl FnOnce() -> Option<((u64, u64), String)>,
-) -> bool {
+) -> FlockProof {
     if stat() != Some(lock) {
-        return false;
+        return FlockProof::Absent;
     }
-    let Ok(info) = read() else { return false };
+    let Ok(info) = read() else {
+        return FlockProof::Inconclusive;
+    };
     let Some(record) = exclusive_flock(&info) else {
-        return false;
+        return FlockProof::Absent;
     };
     if stat() != Some(lock) {
-        return false;
+        return FlockProof::Inconclusive;
     }
     // Two stats cannot exclude an fd swapped away and back. On OverlayFS
     // even an equal flock record requires the pinned description.
-    Some(record) == direct_id
+    if Some(record) == direct_id
         || pin().is_some_and(|(id, local)| id == lock && exclusive_flock(&local) == Some(record))
+    {
+        FlockProof::Held
+    } else {
+        FlockProof::Inconclusive
+    }
 }
 
 #[test]
 fn only_an_exclusive_flock_on_the_expected_file_counts() {
+    use FlockProof::{Absent, Held, Inconclusive};
     let lock = (7, 42);
     let fd = std::cell::Cell::new(lock);
     let stat = || Some(fd.get());
@@ -1140,51 +1175,72 @@ fn only_an_exclusive_flock_on_the_expected_file_counts() {
     let check = |s: &str, pinned| {
         verified_turn_flock(lock, Some("00:07:42"), stat, || Ok(s.into()), || pinned)
     };
-    assert!(check(info, None));
-    assert!(!check("ino:\t42\n", None));
-    assert!(!check(&info.replace("FLOCK", "POSIX"), None));
-    assert!(!check(&info.replace("WRITE", "READ"), None));
-    assert!(!check(&info.replace("07:42", "07:43"), None));
+    assert_eq!(check(info, None), Held);
+    assert_eq!(check("ino:\t42\n", None), Absent);
+    assert_eq!(check(&info.replace("FLOCK", "POSIX"), None), Absent);
+    assert_eq!(check(&info.replace("WRITE", "READ"), None), Absent);
+    assert_eq!(check(&info.replace("07:42", "07:43"), None), Inconclusive);
 
     // Both remote stats see the unlocked original. The intervening read
     // sees a flock on a different layer with the same inode number.
     let overlay = info.replace("00:07", "00:ab");
-    assert!(!check(&overlay, None));
-    assert!(!check(&overlay, Some(((8, 42), overlay.clone()))));
-    assert!(!check(&overlay, Some((lock, "ino:\t42\n".into()))));
-    assert!(!check(&overlay, Some((lock, info.into()))));
-    assert!(check(&overlay, Some((lock, overlay.clone()))));
+    assert_eq!(check(&overlay, None), Inconclusive);
+    assert_eq!(
+        check(&overlay, Some(((8, 42), overlay.clone()))),
+        Inconclusive
+    );
+    assert_eq!(
+        check(&overlay, Some((lock, "ino:\t42\n".into()))),
+        Inconclusive
+    );
+    assert_eq!(check(&overlay, Some((lock, info.into()))), Inconclusive);
+    assert_eq!(check(&overlay, Some((lock, overlay.clone()))), Held);
 
     // With xino overflow another layer can even produce the same record.
     // Both stats still see the original descriptor after a swap and restore.
     let equal_record =
         |pinned| verified_turn_flock(lock, None, stat, || Ok(info.into()), || pinned);
-    assert!(!equal_record(None));
-    assert!(!equal_record(Some(((8, 42), info.into()))));
-    assert!(!equal_record(Some((lock, "ino:\t42\n".into()))));
-    assert!(equal_record(Some((lock, info.into()))));
-    assert!(!verified_turn_flock(
-        lock,
-        Some("00:07:42"),
-        stat,
-        || {
-            fd.set((8, 42));
-            Ok(info.into())
-        },
-        || None
-    ));
-    assert!(!verified_turn_flock(
-        lock,
-        Some("00:07:42"),
-        stat,
-        || panic!("wrong file"),
-        || None
-    ));
+    let mut listing = Listing::default();
+    assert!(listing.gone());
+    assert!(
+        !listing.confirmed(equal_record(None)),
+        "no signal without proof"
+    );
+    assert!(!listing.gone(), "no commit or push without proof of exit");
+    assert_eq!(equal_record(Some(((8, 42), info.into()))), Inconclusive);
+    assert_eq!(
+        equal_record(Some((lock, "ino:\t42\n".into()))),
+        Inconclusive
+    );
+    assert_eq!(equal_record(Some((lock, info.into()))), Held);
+    assert_eq!(
+        verified_turn_flock(
+            lock,
+            Some("00:07:42"),
+            stat,
+            || {
+                fd.set((8, 42));
+                Ok(info.into())
+            },
+            || None
+        ),
+        Inconclusive
+    );
+    assert_eq!(
+        verified_turn_flock(
+            lock,
+            Some("00:07:42"),
+            stat,
+            || panic!("wrong file"),
+            || None
+        ),
+        Absent
+    );
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::{MARKER, TreeId, cgroup_procs, signal_group};
+    use super::{FlockProof, Listing, MARKER, TreeId, cgroup_procs, signal_group};
     use std::collections::BTreeSet;
     use std::io::Read as _;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -1210,9 +1266,9 @@ mod imp {
         ))
     }
 
-    pub fn members(t: &TreeId) -> Vec<i32> {
+    pub(super) fn listing(t: &TreeId) -> Listing {
         if t.cgroup.is_none() && t.lock.is_none() && t.marker.is_none() && t.pgid.is_none() {
-            return Vec::new();
+            return Listing::default();
         }
         let me = std::process::id() as i32;
         let lock_id = t.lock_id().map(|(dev, ino)| {
@@ -1231,6 +1287,10 @@ mod imp {
             .marker
             .as_ref()
             .map(|m| format!("{MARKER}={m}").into_bytes());
+        let mut result = Listing {
+            inconclusive: t.lock.is_some() && lock_id.is_none(),
+            ..Listing::default()
+        };
         if let Ok(rd) = std::fs::read_dir("/proc") {
             for e in rd.flatten() {
                 let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
@@ -1251,20 +1311,24 @@ mod imp {
                     continue;
                 }
                 if t.pgid.is_some_and(|g| g == pgrp)
-                    || lock_id
-                        .as_ref()
-                        .is_some_and(|(lock, direct)| holds(pid, *lock, direct.as_deref()))
+                    || lock_id.as_ref().is_some_and(|(lock, direct)| {
+                        result.confirmed(holds(pid, *lock, direct.as_deref()))
+                    })
                     || marker.as_ref().is_some_and(|m| has_env(pid, m))
                 {
                     out.insert(pid);
                 }
             }
+        } else {
+            result.inconclusive = true;
         }
-        out.into_iter()
+        result.pids = out
+            .into_iter()
             .filter(|p| {
                 *p != me && *p > 1 && stat(*p).is_some_and(|(s, _, _)| s != 'Z' && s != 'X')
             })
-            .collect()
+            .collect();
+        result
     }
 
     /// `(state, ppid, pgrp)`.
@@ -1301,12 +1365,19 @@ mod imp {
         Some(((meta.dev(), meta.ino()), info))
     }
 
-    fn holds(pid: i32, lock: (u64, u64), direct_id: Option<&str>) -> bool {
+    #[cfg(feature = "test-util")]
+    pub fn missing_pin(file: &std::fs::File, pid: i32, fd: i32) -> bool {
+        let meta = file.metadata().unwrap();
+        direct_flock_id(file, meta.dev(), meta.ino()).is_none() && pinned_flock(pid, fd).is_none()
+    }
+
+    fn holds(pid: i32, lock: (u64, u64), direct_id: Option<&str>) -> FlockProof {
         let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-            return false;
+            return FlockProof::Absent;
         };
-        rd.flatten().any(|e| {
-            super::verified_turn_flock(
+        let mut proof = FlockProof::Absent;
+        for e in rd.flatten() {
+            match super::verified_turn_flock(
                 lock,
                 direct_id,
                 || std::fs::metadata(e.path()).ok().map(|m| (m.dev(), m.ino())),
@@ -1316,8 +1387,13 @@ mod imp {
                     std::fs::read_to_string(path)
                 },
                 || pinned_flock(pid, e.file_name().to_str()?.parse().ok()?),
-            )
-        })
+            ) {
+                FlockProof::Held => return FlockProof::Held,
+                FlockProof::Inconclusive => proof = FlockProof::Inconclusive,
+                FlockProof::Absent => {}
+            }
+        }
+        proof
     }
 
     fn has_env(pid: i32, needle: &[u8]) -> bool {
@@ -1332,7 +1408,7 @@ mod imp {
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
-        for pid in members(t) {
+        for pid in listing(t).pids {
             // SAFETY: kill(2) only sends a signal; no memory is shared.
             unsafe {
                 libc::kill(pid, sig);
@@ -1345,10 +1421,10 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     //! Without `/proc`: the turn's process group (libproc) and the turn lock's holders (`lsof`).
-    use super::{TreeId, ps, signal_group};
+    use super::{Listing, TreeId, ps, signal_group};
     use std::collections::BTreeSet;
 
-    pub fn members(t: &TreeId) -> Vec<i32> {
+    pub(super) fn listing(t: &TreeId) -> Listing {
         let me = std::process::id() as i32;
         let mut out = BTreeSet::new();
         let table = if t.pgid.is_some() || t.lock_path.is_some() {
@@ -1376,11 +1452,14 @@ mod imp {
                     .filter(|p| live.contains(p)),
             );
         }
-        out.into_iter().filter(|p| *p != me && *p > 1).collect()
+        Listing {
+            pids: out.into_iter().filter(|p| *p != me && *p > 1).collect(),
+            inconclusive: false,
+        }
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {
-        for pid in members(t) {
+        for pid in listing(t).pids {
             // SAFETY: kill(2) only sends a signal; no memory is shared.
             unsafe {
                 libc::kill(pid, sig);
@@ -1493,6 +1572,10 @@ fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>, masker: &Masker) 
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
 pub mod testing;
+
+#[cfg(all(target_os = "linux", feature = "test-util"))]
+#[doc(hidden)]
+pub use imp::missing_pin;
 
 #[cfg(test)]
 mod tests {

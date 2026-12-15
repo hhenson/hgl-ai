@@ -1641,7 +1641,7 @@ impl<B: CompletionBus, H: TreeLocks> Execution<'_, B, H> {
                 tracing::warn!(seat = %name, %error, "reconciling turn builds");
             }
         } else {
-            tracing::error!(seat = %name, "a process of the turn survived; the turn lock stays held by it");
+            tracing::error!(seat = %name, "turn cleanup unverified, skipping commit and push");
         }
         drop(held);
         let ready_check_error = if let (Some(push_state), Some(f)) = (push_check, file.as_ref()) {
