@@ -391,9 +391,9 @@ async fn a_landing_after_retirement_gets_its_own_run_and_restart_stops_the_old_a
         _ = pause.wait() => {}
         () = super::super::at_ready::look_at_ready(&fx, bus, None) => panic!("missed run CAS"),
     }
-    // The first coordinator died after its dispatch CAS. Another PR now
-    // wants the very same pair and must not wait on the retiring attempt.
-    let landing = crate::builds::verdict_state(
+    // The first coordinator died after its dispatch CAS. Without a forge
+    // lookup PR 8 cannot tell whether PR 7 has restored the pair.
+    let unchecked = crate::builds::verdict_state(
         Some(bus),
         Some(&controller_builds()),
         "demo",
@@ -404,6 +404,10 @@ async fn a_landing_after_retirement_gets_its_own_run_and_restart_stops_the_old_a
     )
     .await
     .unwrap();
+    assert!(matches!(unchecked, VerdictState::Missing(_)));
+    assert_eq!(t.jobs().await.len(), 1);
+    // Once PR 7's move is confirmed, PR 8 can ask for its own run.
+    let landing = super::super::at_ready::checked_landing(&t.r, &fx, 8, &t.main, false).await;
     let jobs = t.jobs().await;
     assert_eq!(jobs.len(), 2, "{landing:?}");
     assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&jobs[1].id)));

@@ -1620,6 +1620,19 @@ async fn ready_publication_of_an_unsent_ahead_intent_is_still_coordinator_owned(
 
 #[tokio::test]
 async fn a_delayed_retirement_spares_the_restored_running_build() {
+    delayed_retirement(false).await;
+}
+
+#[tokio::test]
+async fn another_pr_joins_the_restored_run_before_retirement_confirmation() {
+    delayed_retirement(true).await;
+}
+
+async fn delayed_retirement(other_landing: bool) {
+    use crate::forge::http::Method;
+    use crate::testutil::forgejo::Hook;
+    use tokio::sync::oneshot;
+
     let Some(t) = Rig::start().await else { return };
     let b = &t.r.b;
     let run = running_ready(&t).await;
@@ -1636,9 +1649,41 @@ async fn a_delayed_retirement_spares_the_restored_running_build() {
     assert_eq!(pulls_read(&fx), 2);
     fx.api.set(|r| {
         r.pull(7, &t.r.head);
+        r.pull(8, &t.r.head);
     });
     t.look(&fx).await;
-    tokio::join!(stop, pause.wait());
+    if other_landing {
+        // PR 8 wants the same pair after the marker becomes visible,
+        // while the coordinator is still confirming PR 7.
+        let (arrived, held) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        fx.api.on(
+            Method::Get,
+            "pulls/7",
+            pulls_read(&fx) + 1,
+            Hook::Hold(arrived, wait),
+        );
+        tokio::select! {
+            () = async { pause.wait().await; held.await.unwrap(); } => {}
+            () = &mut stop => panic!("missed the confirmation read"),
+        }
+        let landing = checked_landing(&t.r, &fx, 8, &t.r.m1, false).await;
+        assert_eq!(t.jobs().await.len(), 1, "{landing:?}");
+        assert!(
+            matches!(&landing, VerdictState::Building(msg) if msg.contains(&run.id)),
+            "{landing:?}"
+        );
+        let raw = b.state_get(&key).await.unwrap().unwrap().value;
+        let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(dispatch["asked"]["id"], run.id);
+        assert!(dispatch.get("retiring").is_none());
+        assert!(dispatch.get("at_ready").is_none());
+        resume.send(()).unwrap();
+        stop.await;
+        t.look(&fx).await;
+    } else {
+        tokio::join!(stop, pause.wait());
+    }
     assert_eq!(t.jobs().await[0].1.as_ref(), Some(&run));
     let raw = b.state_get(&key).await.unwrap().unwrap().value;
     let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -1702,9 +1747,15 @@ enum First {
     Train,
 }
 
-async fn checked_landing(t: &Rig, fx: &Fixture, train: bool) -> VerdictState {
+pub(super) async fn checked_landing(
+    r: &GateRig,
+    fx: &Fixture,
+    pr: u64,
+    main: &str,
+    train: bool,
+) -> VerdictState {
     use crate::builds::Requests;
-    let b = &t.r.b;
+    let b = &r.b;
     let builds = controller_builds();
     let lock = if train {
         Some(
@@ -1728,10 +1779,10 @@ async fn checked_landing(t: &Rig, fx: &Fixture, train: bool) -> VerdictState {
                 None,
                 Some(&forge),
                 "demo",
-                7,
-                t.r.name,
-                &t.r.head,
-                &t.r.m1,
+                pr,
+                r.name,
+                &r.head,
+                main,
             )
             .await
             .unwrap()
@@ -1762,7 +1813,7 @@ async fn takeover_conflict(train: bool, restored: bool) {
     let key = b.state_keys("gate.build.").await.unwrap().remove(0);
     let takeover = b.pause_write_fixture(&key, 0);
     let fx = t.forge(&t.r.head, &t.r.m1);
-    let mut landing = Box::pin(checked_landing(&t, &fx, train));
+    let mut landing = Box::pin(checked_landing(&t.r, &fx, 7, &t.r.m1, train));
     tokio::select! {
         _ = takeover.wait() => {}
         state = &mut landing => panic!("missed takeover CAS: {state:?}"),
@@ -1831,7 +1882,8 @@ async fn restore_during_stop(first: First) {
             First::Ready => t.ready(&t.r.head, "[codex] Ready restored head").await,
             First::Landing | First::Train => {
                 let fx = t.forge(&t.r.head, &t.r.m1);
-                let state = checked_landing(&t, &fx, matches!(first, First::Train)).await;
+                let state =
+                    checked_landing(&t.r, &fx, 7, &t.r.m1, matches!(first, First::Train)).await;
                 assert!(
                     matches!(&state, VerdictState::Building(msg) if msg.contains(&run.id)),
                     "{state:?}"
