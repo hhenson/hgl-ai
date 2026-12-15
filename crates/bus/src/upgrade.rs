@@ -21,6 +21,18 @@ pub const EXIT_RESTART: i32 = 75;
 /// How often the binary is looked at.
 pub const EVERY: Duration = Duration::from_secs(30);
 
+/// Deploy builds supply the full commit. Cargo tracks this input without consulting Git.
+pub const BUILD_COMMIT: Option<&str> = {
+    let commit = option_env!("HGL_AI_BUILD_COMMIT");
+    if let Some(sha) = commit {
+        assert!(
+            hgl_ai_proto::turns::is_head(sha),
+            "HGL_AI_BUILD_COMMIT must be 40 hex digits"
+        );
+    }
+    commit
+};
+
 /// Captured on entry to the binary, shared by all its lanes and heartbeats.
 pub fn started_at() -> &'static str {
     static START: std::sync::OnceLock<String> = std::sync::OnceLock::new();
