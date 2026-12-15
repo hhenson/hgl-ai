@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
-use hgl_ai_build_client::{request, store};
+use hgl_ai_build_client::store;
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
     BUILD_VERSION, BuildCompletion, BuildJob, BuildStatus, Platform, RunRecord, Summary,
@@ -164,7 +164,7 @@ fn malformed_could_matter(bytes: &[u8], repos: &[&str], windows: Windows) -> boo
 
 /// The surviving run CAS binds the completion bytes to this execution. An orphan completion
 /// from a run that lost the publication race cannot establish gate provenance.
-async fn completion_job(bus: &Bus, record: &RunRecord) -> Result<Option<BuildJob>> {
+async fn completion_job(bus: &Bus, record: &RunRecord) -> hgl_ai_bus::Result<Option<BuildJob>> {
     if record.handoff.is_some() {
         return Ok(None);
     }
@@ -186,9 +186,12 @@ async fn completion_job(bus: &Bus, record: &RunRecord) -> Result<Option<BuildJob
     if completion.delivery != proof.delivery
         || completion.check().is_err()
         || completion.summary != record.summary
-        || !request::owns_delivery(bus, &completion.job, &record.summary.host, proof.delivery)
-            .await
-            .map_err(crate::store_err)?
+        || bus
+            .build_movement(&completion.job.id)
+            .await?
+            .is_some_and(|movement| {
+                !movement.owns_delivery(&completion.job, &record.summary.host, proof.delivery)
+            })
     {
         return Ok(None);
     }
@@ -202,8 +205,27 @@ struct Delivery {
     at: DateTime<Utc>,
 }
 
+/// A builder binds its refusal before publishing the run or ACKing the request.
+/// The create-once result rules out a recoverable sample for this delivery even
+/// when an older delivery keeps the durable's contiguous ACK floor behind it.
+async fn refused(bus: &Bus, delivery: &Delivery, label: &str) -> hgl_ai_bus::Result<bool> {
+    let completion = bus
+        .build_get(&completion_delivery_key(delivery.seq))
+        .await?
+        .and_then(|entry| serde_json::from_slice::<BuildCompletion>(&entry.value).ok());
+    Ok(completion.is_some_and(|completion| {
+        completion.delivery == delivery.seq
+            && completion.job == delivery.job
+            && completion.summary.host == label
+            && completion.summary.builder_job
+            && completion.summary.status == BuildStatus::NotRun
+            && matches_run(&delivery.job, &completion.summary)
+            && completion.check().is_ok()
+    }))
+}
+
 /// A request in retained history can already have been ACKed. A builder durable's
-/// floor only proves settlement when it covers this inbox and delivery sequence.
+/// floor and builder-bound refusal are independent evidence about recovery.
 async fn can_recover(
     bus: &Bus,
     id: &str,
@@ -211,7 +233,7 @@ async fn can_recover(
     oldest: DateTime<Utc>,
     deliveries: &[Delivery],
     ack_floors: &mut HashMap<Seat, u64>,
-) -> Result<bool> {
+) -> hgl_ai_bus::Result<bool> {
     if deliveries.is_empty() {
         return Ok(false);
     }
@@ -238,13 +260,13 @@ async fn can_recover(
                         info.ack_floor
                     }
                     Ok(_) | Err(BusError::ConsumerNotFound(_)) => 0,
-                    Err(e) => return Err(e.into()),
+                    Err(e) => return Err(e),
                 };
                 ack_floors.insert(delivery.inbox.clone(), floor);
                 floor
             }
         };
-        if delivery.seq > floor {
+        if delivery.seq > floor && !refused(bus, delivery, label).await? {
             return Ok(true);
         }
     }
@@ -328,10 +350,16 @@ pub async fn read(
         if !pending && completion(run).is_some_and(|ended| !windows.contains(ended)) {
             continue;
         }
-        if let Some(job) = completion_job(bus, record)
-            .await?
-            .filter(|job| matches_run(job, run))
-        {
+        let job = match completion_job(bus, record).await {
+            Ok(job) => job,
+            Err(BusError::InvalidBuildMovement { .. }) => {
+                coverage.unreadable_rows += 1;
+                coverage.complete = false;
+                None
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(job) = job.filter(|job| matches_run(job, run)) {
             include_gate(&mut runs, &mut coverage, run.clone(), &job, true);
         } else {
             candidates.insert(id, run);
@@ -402,9 +430,17 @@ pub async fn read(
         }
         let orphan = store::is_orphan_stop(run);
         let known = deliveries.get(id).map_or(&[][..], Vec::as_slice);
-        if can_recover(bus, id, orphan, oldest_request, known, &mut ack_floors).await? {
-            coverage.pending_runs += 1;
-            continue;
+        match can_recover(bus, id, orphan, oldest_request, known, &mut ack_floors).await {
+            Ok(true) => {
+                coverage.pending_runs += 1;
+                continue;
+            }
+            Ok(false) => {}
+            Err(BusError::InvalidBuildMovement { .. }) => {
+                coverage.unreadable_rows += 1;
+                coverage.complete = false;
+            }
+            Err(e) => return Err(e.into()),
         }
         let last_request = known
             .iter()

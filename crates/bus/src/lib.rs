@@ -173,6 +173,8 @@ pub enum BusError {
     /// are what is wrong (unlike a store failure).
     #[error("state {key} is not UTF-8")]
     Undecodable { key: String },
+    #[error("invalid build movement for {id}: {reason}")]
+    InvalidBuildMovement { id: String, reason: &'static str },
     #[error("{0}")]
     Nats(String),
 }

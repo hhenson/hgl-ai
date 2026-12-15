@@ -283,6 +283,16 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
             .freeze_lift()
     );
 
+    bus.state_put(&request::move_key(&mac.id), "{bad movement")
+        .await
+        .unwrap();
+    let damaged = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+    assert_eq!(damaged.rows[1].current.count, 1);
+    assert_eq!(damaged.coverage.unreadable_rows, 1);
+    assert!(!damaged.coverage.complete);
+    assert!(!damaged.awaiting_completions());
+    assert_eq!(damaged.freeze_lift, None);
+
     bus.state_put(
         &request::move_key(&mac.id),
         &serde_json::to_string(&request::BuildMove {
@@ -330,6 +340,15 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
     assert!(later.coverage.complete);
     let slow_seq = submit(&slow_job, "recovered-delivery").await;
     assert!(slow_seq > old_delivery);
+    bus.state_put(&request::move_key(&slow.id), "{bad movement")
+        .await
+        .unwrap();
+    let damaged = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
+    assert_eq!(damaged.coverage.unreadable_rows, 1);
+    assert_eq!(damaged.coverage.missing_runs, 1);
+    assert!(!damaged.awaiting_completions());
+    assert_eq!(damaged.freeze_lift, None);
+    bus.state_del(&request::move_key(&slow.id)).await.unwrap();
     let mut report = read(&bus, windows, now, RELEASE_REPO).await.unwrap();
     report.coverage.historical_gap = true;
     assert!(report.awaiting_completions());
@@ -365,6 +384,8 @@ async fn live_gate_speed_rejects_unproved_samples_and_waits_for_an_orphan_before
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn settled_orphans_and_expired_active_runs_release_the_hourly_cursor() {
+    use hgl_ai_proto::build::BUILD_COMPLETION_VERSION;
+
     let Some(hub) = crate::live_tests::hub() else {
         return;
     };
@@ -384,9 +405,25 @@ async fn settled_orphans_and_expired_active_runs_release_the_hourly_cursor() {
     })).unwrap();
     let recipient = Seat::new("builder-settled").unwrap();
     let mut inbox = bus.inbox(&recipient).await.unwrap();
-    let note = request::note_to(Seat::new("controller").unwrap(), recipient.clone(), &job).unwrap();
+    let note = |job: &BuildJob| {
+        request::note_to(Seat::new("controller").unwrap(), recipient.clone(), job).unwrap()
+    };
+    let older_id = format!("{}-000003", started.format("%Y%m%d-%H%M%S"));
+    let older_job = BuildJob {
+        reply_to: reply_seat(&older_id).unwrap(),
+        id: older_id,
+        verdict: None,
+        ..job.clone()
+    };
+    let older_seq = bus.send(&note(&older_job)).await.unwrap().seq;
     store::run_put(&bus, &orphan).await.unwrap();
-    let seq = bus.send(&note).await.unwrap().seq;
+    let seq = bus.send(&note(&job)).await.unwrap().seq;
+    let older = inbox
+        .fetch(1, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(older.seq, older_seq);
     let delivery = inbox
         .fetch(1, Duration::from_secs(30))
         .await
@@ -400,6 +437,37 @@ async fn settled_orphans_and_expired_active_runs_release_the_hourly_cursor() {
             .awaiting_completions()
     );
     delivery.ack().await.unwrap();
+    assert!(bus.inbox_info(&recipient).await.unwrap().ack_floor < seq);
+    let refused = BuildCompletion {
+        v: BUILD_COMPLETION_VERSION,
+        delivery: seq,
+        job,
+        summary: Summary {
+            status: BuildStatus::NotRun,
+            ..orphan
+        },
+    };
+    let write_refusal = async |key_seq, evidence: &BuildCompletion| {
+        bus.build_put(
+            &completion_delivery_key(key_seq),
+            &serde_json::to_vec(evidence).unwrap(),
+        )
+        .await
+        .unwrap();
+    };
+    write_refusal(older_seq, &refused).await;
+    let report = read(&bus, windows, end, RELEASE_REPO).await.unwrap();
+    assert!(report.awaiting_completions());
+
+    write_refusal(seq, &refused).await;
+    let report = read(&bus, windows, end, RELEASE_REPO).await.unwrap();
+    assert!(!report.awaiting_completions());
+    assert_eq!(report.coverage.missing_runs, 1);
+    assert!(!report.coverage.complete);
+    assert_eq!(report.freeze_lift, None);
+    assert!(bus.inbox_info(&recipient).await.unwrap().ack_floor < seq);
+
+    older.ack().await.unwrap();
     assert!(bus.inbox_info(&recipient).await.unwrap().ack_floor >= seq);
     let report = read(&bus, windows, end, RELEASE_REPO).await.unwrap();
     assert!(!report.awaiting_completions());

@@ -904,8 +904,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Windows outside carry-in archive retention, trimmed carry-ins, legacy samples,
   and unreadable or missing inputs produce partial coverage in the table and
   JSON. An orphan can publish a saved result while its delivery is still
-  recoverable. A settled or expired delivery makes the affected coverage
-  partial and allows later hours to advance.
+  recoverable. A builder refusal bound to the delivery can settle report
+  coverage even while older deliveries hold back the inbox's ACK floor.
+  Settled or expired deliveries and unreadable handoff records make the
+  affected coverage partial and allow later hours to advance.
 
   The first fully covered hour with authenticated builder completions and a release
   repository median strictly under 15 minutes on both platforms pages the owner.

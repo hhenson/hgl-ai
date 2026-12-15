@@ -811,22 +811,26 @@ impl Bus {
         struct Pending {
             handoff: Option<BuildMove>,
         }
+        let malformed = |reason| BusError::InvalidBuildMovement {
+            id: id.to_owned(),
+            reason,
+        };
         let pending = self
             .build_get(&run_key(id))
             .await?
             .map(|e| serde_json::from_slice::<Pending>(&e.value))
             .transpose()
-            .map_err(|_| BusError::Nats("invalid build summary".into()))?
+            .map_err(|_| malformed("invalid run record"))?
             .and_then(|p| p.handoff);
-        let saved = self
-            .state_get(&move_key(id))
-            .await?
-            .map(|e| serde_json::from_str::<BuildMove>(&e.value))
+        let (saved, _) = self.state_last_bytes(&move_key(id)).await?;
+        let saved = saved
+            .as_deref()
+            .map(serde_json::from_slice::<BuildMove>)
             .transpose()
-            .map_err(|_| BusError::Nats("invalid build handoff".into()))?;
+            .map_err(|_| malformed("invalid handoff journal"))?;
         let latest = saved.into_iter().chain(pending).max_by_key(|m| m.through);
         if latest.as_ref().is_some_and(|m| m.job.id != id) {
-            return Err(BusError::Nats("build handoff id mismatch".into()));
+            return Err(malformed("handoff build id mismatch"));
         }
         Ok(latest)
     }
