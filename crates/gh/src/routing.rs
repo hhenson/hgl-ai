@@ -212,22 +212,39 @@ impl PullHistory {
         head: &str,
         hosts: &[HostRecord],
     ) -> Result<bool> {
-        // Like the gate, only count clean deltas whose omitted base has landed.
+        // A full pair or pending final needs no historical ancestry reads.
+        let mut landed = BTreeSet::new();
+        if self.covered_with(head, hosts, &landed) {
+            return Ok(true);
+        }
         let bases: BTreeSet<_> = self
             .stages
             .iter()
             .filter(|(_, (_, _, verdict))| *verdict == Verdict::Clean)
             .filter_map(|(seq, _)| self.delta_bases.get(seq))
             .collect();
-        let mut pending = BTreeSet::new();
-        if !bases.is_empty() {
-            let main = forge.main_head(repo).await?;
-            for base in bases {
-                if !crate::gate::stack::on_main(forge, repo, &main, base).await? {
-                    pending.insert(base);
+        if bases.is_empty() {
+            return Ok(false);
+        }
+        let main = forge.main_head(repo).await?;
+        let mut failure = None;
+        for base in bases {
+            match crate::gate::stack::on_main(forge, repo, &main, base).await {
+                Ok(true) => {
+                    landed.insert(base.as_str());
                 }
+                Ok(false) => {}
+                Err(e) if stop_round(&e) => return Err(e),
+                Err(e) => failure = Some(e),
             }
         }
+        if self.covered_with(head, hosts, &landed) {
+            return Ok(true);
+        }
+        failure.map_or(Ok(false), Err)
+    }
+
+    fn covered_with(&self, head: &str, hosts: &[HostRecord], landed: &BTreeSet<&str>) -> bool {
         let mut rounds = policy::Reviews::new(policy::Rule::Final);
         for (index, (&seq, (model, seat, verdict))) in self.stages.iter().enumerate() {
             rounds.record(
@@ -237,17 +254,17 @@ impl PullHistory {
                 *verdict,
                 self.delta_bases
                     .get(&seq)
-                    .is_none_or(|b| !pending.contains(b)),
+                    .is_none_or(|b| landed.contains(b.as_str())),
                 (Some(*model), seat.as_str()),
             );
         }
-        Ok(rounds.at(head).verdict() == Some(Verdict::Clean)
+        rounds.at(head).verdict() == Some(Verdict::Clean)
             || self.reviews.iter().any(|(review @ (sha, seat), &request)| {
                 sha == head
                     && !self.answered(review, request)
                     && Model::Astra.serves(hosts, seat)
                     && rounds.follows_sol(head, request, seat.as_str())
-            }))
+            })
     }
 
     fn handoff(&self, pr: u64, head: &str, reason: ReadyReason) -> ReadyHandoff {
@@ -626,6 +643,8 @@ enum Action {
         repo: String,
         pr: u64,
     },
+    /// Retry an inconclusive final once, independently of the inbox cursor.
+    RetryDelta,
     AlreadyRouted,
 }
 
@@ -1057,11 +1076,21 @@ impl Facts<'_> {
                         {
                             return Ok(Action::Candidate { pr });
                         }
-                        if past
-                            .final_covered(&forge, &key.repo, head, &self.hosts)
-                            .await?
+                        match Box::pin(past.final_covered(&forge, &key.repo, head, &self.hosts))
+                            .await
                         {
-                            return Ok(Action::AlreadyRouted);
+                            Ok(true) => return Ok(Action::AlreadyRouted),
+                            Ok(false) => {}
+                            Err(e) if stop_round(&e) => return Err(e),
+                            Err(_) => {
+                                tracing::warn!(
+                                    repo = key.repo,
+                                    pr,
+                                    head,
+                                    "cannot verify review delta ancestry"
+                                );
+                                return Ok(Action::RetryDelta);
+                            }
                         }
                         let requirement = if self.capabilities.is_empty() {
                             None
@@ -1514,6 +1543,7 @@ impl Pending {
             | Action::MergeReviewCarried { .. }
             | Action::Sendback { .. }
             | Action::Superseded { .. }
+            | Action::RetryDelta
             | Action::AlreadyRouted => None,
         };
         Self {
@@ -1537,6 +1567,7 @@ impl Pending {
             | Action::Candidate { .. }
             | Action::Superseded { .. }
             | Action::Draft { .. }
+            | Action::RetryDelta
             | Action::AlreadyRouted => None,
         }
     }
@@ -1568,6 +1599,9 @@ struct Checkpoint {
     /// Source sequence to PR number. Bodies stay in HGL_NOTES.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     waiting: BTreeMap<u64, u64>,
+    /// Sol receipts awaiting one more comparison after the next fresh page.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    delta_retry: BTreeSet<u64>,
     /// Source sequence to repository and PR number of a `ready` parked while its PR is
     /// a draft.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1633,6 +1667,9 @@ impl Checkpoint {
             && *parked == seq
         {
             match action {
+                Action::RetryDelta => {
+                    self.delta_retry.insert(seq);
+                }
                 Action::Draft { repo, pr } => {
                     self.drafts.insert(seq, (repo.clone(), *pr));
                 }
@@ -2091,7 +2128,7 @@ async fn run<G: Gh>(
                         Action::Review { .. } | Action::MergeReviewCarried { .. }
                     ) {
                         let facts = Facts::load(bus, settings, infos).await?;
-                        let action = facts.plan(gh, &item.note).await?;
+                        let action = Box::pin(facts.plan(gh, &item.note)).await?;
                         if let Some(pr) = screen_review(bus, &item.note, &action).await? {
                             c.waiting.insert(seq, pr);
                             c.finish(seq, None);
@@ -2151,6 +2188,27 @@ async fn run<G: Gh>(
         notes.retain(|(item, _)| item.seq <= through);
         last = Some(through);
     }
+    // Snapshot only previous failures. Read new inputs first even when a
+    // historical comparison keeps failing, and never rewind the checkpoint.
+    for seq in c
+        .delta_retry
+        .iter()
+        .copied()
+        .take(ROUND_NOTES)
+        .collect::<Vec<_>>()
+    {
+        let (retry, _) = Box::pin(bus.read_page_with_ids(&inbox, seq, 1)).await?;
+        if let Some(source) = retry
+            .into_iter()
+            .find(|(item, _)| item.seq == seq && item.note.recipient == settings.coord_seat)
+        {
+            notes.push(source);
+        } else {
+            tracing::warn!(seq, "review delta source is no longer retained");
+            c.delta_retry.remove(&seq);
+            c.save(bus, lease, &mut revision).await?;
+        }
+    }
     let mut facts = None;
     for (item, id) in notes {
         let n = &item.note;
@@ -2166,7 +2224,7 @@ async fn run<G: Gh>(
                 return Err(invalid("stopped after recording Ready authorship"));
             }
         }
-        let action = if let Err(error) = check_incoming_receipt(settings, &item) {
+        let mut action = if let Err(error) = check_incoming_receipt(settings, &item) {
             Action::RejectReceipt {
                 to: n.sender.clone(),
                 diagnostic: error.to_string(),
@@ -2183,8 +2241,21 @@ async fn run<G: Gh>(
             if direct {
                 report_direct_ready(bus, settings, &facts.hosts, lease, &item).await?;
             }
-            facts.plan(gh, n).await?
+            // Keep both planning sites off the routing pass's stack.
+            Box::pin(facts.plan(gh, n)).await?
         };
+        if c.delta_retry.remove(&item.seq) {
+            if matches!(action, Action::Review { .. } | Action::RetryDelta) {
+                c.undraft_digest = Some(item.seq);
+            }
+            if matches!(action, Action::RetryDelta) {
+                c.add_line(Some(format!(
+                    "Receipt {} → delta ancestry still unavailable, forwarded to controller",
+                    item.seq
+                )));
+                action = Action::forward(&settings.controller);
+            }
+        }
         // Boxed: two inline copies of this future overflow a test thread's stack.
         Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
     }
@@ -3436,7 +3507,9 @@ async fn execute<G: Gh>(
             ))
             .await;
         }
-        Action::MergeReviewWait { .. } => return Ok(ExecOutcome::done(None, None)),
+        Action::MergeReviewWait { .. } | Action::RetryDelta => {
+            return Ok(ExecOutcome::done(None, None));
+        }
         Action::MergeReviewCarried {
             pr,
             head: planned_head,
@@ -4986,6 +5059,119 @@ mod tests {
     #[cfg(feature = "integration-tests")]
     mod live_tests {
         use super::*;
+        #[tokio::test]
+        async fn failed_delta_comparisons_leave_the_inbox_and_retry_once() {
+            use crate::forge::http::{Method, Reply};
+            use crate::testutil::forgejo::Hook;
+            let Some(h) = crate::live_tests::hub() else {
+                return;
+            };
+            let bus = crate::live_tests::bus(&h).await;
+            let fx = Fixture::new(&["alpha"]);
+            let head = "b".repeat(40);
+            let mut s = fx.s.clone();
+            s.gates.entry("alpha".into()).or_default().small_lines = 0;
+            let mut infos = Vec::new();
+            let mut f = facts(
+                &mut s,
+                &mut infos,
+                &[(7, &head, "codex/q980-fix")],
+                &[(980, "codex/q980-fix")],
+            );
+            f.trees[0].families = vec![Family::Gpt];
+            bus.tree_put(&f.trees[0]).await.unwrap();
+            for (seat, model) in f.hosts[0]
+                .seats
+                .iter_mut()
+                .zip(["gpt-6.3-astra", "gpt-6.2-sol"])
+            {
+                seat.family = Family::Gpt;
+                seat.model = model.into();
+            }
+            bus.host_put(&f.hosts[0]).await.unwrap();
+            let mut request = ready(7, &head);
+            request.kind = Kind::Review;
+            request.sender = s.controller.clone();
+            request.recipient = Seat::new("r2").unwrap();
+            bus.send(&request).await.unwrap();
+            let receipt = |reviewer: &str, model: &str, base: Option<String>| {
+                let mut note = ready(7, &head);
+                note.kind = Kind::Receipt;
+                note.sender = Seat::new(reviewer).unwrap();
+                note.recipient = if reviewer == "r2" {
+                    s.coord_seat.clone()
+                } else {
+                    s.controller.clone()
+                };
+                note.body = serde_json::json!({
+                    "repo":"alpha","pr":7,"head":head,"main":"a".repeat(40),"family":"gpt",
+                    "model":model,"verdict":"clean","reviewer":reviewer,"review_base":base,
+                    "evidence":"ok","limitations":"none"
+                })
+                .to_string();
+                note
+            };
+            let sol = receipt("r2", "gpt-6.2-sol", None);
+            let seq = bus.send(&sol).await.unwrap().seq;
+            bus.send(&receipt("r1", "gpt-6.3-astra", Some("d".repeat(40))))
+                .await
+                .unwrap();
+            let later = bus.send(&ready(981, &head)).await.unwrap().seq;
+            for n in [1, 2] {
+                // The ancestry endpoint omits its required total count.
+                fx.api
+                    .on(Method::Get, "commits", n, Hook::Fail(Reply::new(200, "[]")));
+            }
+            let run = || fx.run(round(&fx.gh, &s, &bus, &infos));
+            run().await.unwrap();
+            let (c, _) = Checkpoint::load(&bus).await.unwrap();
+            assert!(c.after >= later);
+            assert!(c.delta_retry.contains(&seq));
+            assert!(
+                bus.retained_note(Some(&s.controller), later + 1, &routed_id(later))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            run().await.unwrap();
+            assert!(
+                Checkpoint::load(&bus)
+                    .await
+                    .unwrap()
+                    .0
+                    .delta_retry
+                    .is_empty()
+            );
+            assert!(
+                bus.retained_note(Some(&s.controller), seq + 1, &routed_id(seq))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            // A later full pair covers the head without touching the broken comparison.
+            let again = bus.send_with_id(&sol, "fresh-sol").await.unwrap().seq;
+            assert!(again > later);
+            bus.send(&receipt("r1", "gpt-6.3-astra", None))
+                .await
+                .unwrap();
+            run().await.unwrap();
+            assert_eq!(
+                fx.api
+                    .calls()
+                    .iter()
+                    .filter(|c| c.path.ends_with("/commits"))
+                    .count(),
+                2
+            );
+            assert!(
+                bus.retained_note(None, again + 1, &routed_id(again))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
         #[tokio::test]
         async fn only_ready_waits_for_implementor_screening() {
             let Some(h) = crate::live_tests::hub() else {
