@@ -207,7 +207,7 @@ async fn commit(
     }))
 }
 
-/// A look that must be tried again; any other error ends only the one Ready it came from.
+/// Errors that interrupt the whole look.
 fn transient(e: &Error) -> bool {
     matches!(
         e,
@@ -218,6 +218,16 @@ fn transient(e: &Error) -> bool {
             | Error::LeaseLost(_)
             | Error::Auth(_)
     )
+}
+
+/// A server error during a gate read can leave an ask unfinished, including
+/// when checking another PR's retirement. Keep the claim for `resume` while
+/// the cursor and the sweep continue.
+fn retry_claim(e: &Error) -> bool {
+    match e {
+        Error::Response { msg, .. } => matches!(crate::exec::http_status(msg), Some(500..=599)),
+        _ => transient(e),
+    }
 }
 
 /// Serve it beside the coordinator's rounds, until the process ends. `sender` is the seat
@@ -441,7 +451,7 @@ async fn ask<P: Ports>(
         Ok(asked) => asked,
         Err(e) => {
             // A claim that can ask no more is let go, so a later Ready may try again.
-            if !transient(&e) {
+            if !retry_claim(&e) {
                 let head = claim.head.clone();
                 commit(at.bus, ledger, revision, |l| {
                     if l.prs.get(name).is_some_and(|e| e.head == head && !e.asked) {
@@ -893,6 +903,20 @@ mod tests {
         n.head = Some(head.into());
         n.created_at = at.into();
         n
+    }
+
+    #[test]
+    fn ready_claims_retry_server_errors_but_release_permanent_responses() {
+        let response = |msg: &str| Error::Response {
+            what: "pull request".into(),
+            msg: msg.into(),
+        };
+        assert!(retry_claim(&response("HTTP 502")));
+        assert!(retry_claim(&response("HTTP 503")));
+        assert!(retry_claim(&Error::RateLimited("pull request".into())));
+        assert!(!retry_claim(&response("HTTP 404 not found")));
+        assert!(!retry_claim(&response("HTTP 422")));
+        assert!(!retry_claim(&response("invalid pull request")));
     }
 
     #[test]

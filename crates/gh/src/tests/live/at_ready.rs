@@ -168,6 +168,10 @@ impl Rig {
 
     /// A `ready` note from `w1` to the controller, as the clock stands.
     async fn ready(&self, head: &str, body: &str) {
+        self.ready_for(7, head, body).await;
+    }
+
+    async fn ready_for(&self, pr: u64, head: &str, body: &str) -> u64 {
         let mut n = Note::new(
             Seat::new("w1").unwrap(),
             Seat::new("controller").unwrap(),
@@ -175,10 +179,10 @@ impl Rig {
             body,
         );
         n.repo = Some("demo".into());
-        n.issue = 7;
+        n.issue = pr;
         n.head = Some(head.into());
         n.created_at = hgl_ai_proto::utc_stamp(self.clock.now());
-        self.r.b.send(&n).await.unwrap();
+        self.r.b.send(&n).await.unwrap().seq
     }
 
     async fn look(&self, fx: &Fixture) {
@@ -1691,6 +1695,77 @@ async fn delayed_retirement(other_landing: bool) {
     let landing = t.landing(&t.r.head, &t.r.m1).await;
     assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&run.id)));
     assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
+async fn ready_retries_a_failed_origin_read_and_replaces_a_superseded_run() {
+    retry_shared_ready(false).await;
+}
+
+#[tokio::test]
+async fn ready_retries_a_failed_origin_read_and_joins_the_restored_run() {
+    retry_shared_ready(true).await;
+}
+
+async fn retry_shared_ready(restored: bool) {
+    use crate::forge::http::{Method, Reply};
+    use crate::testutil::forgejo::Hook;
+    use hgl_ai_build::store;
+
+    let Some(t) = Rig::start().await else { return };
+    let run = running_ready(&t).await;
+    let moved = t.forge(MERGE, &t.r.m1);
+    // Interrupt PR 7's retirement after the dispatch write.
+    let pause =
+        t.r.b
+            .pause_write_fixture(&hgl_ai_proto::build::run_key(&run.id), 0);
+    tokio::select! {
+        _ = pause.wait() => {}
+        () = t.look(&moved) => panic!("missed the run write"),
+    }
+
+    let fx = t.forge(MERGE, &t.r.m1);
+    fx.api.set(|r| {
+        r.pull(8, &t.r.head);
+    });
+    let seq = t.ready_for(8, &t.r.head, "[codex] Ready").await;
+    // Only the originating PR lookup in PR 8's ask fails. The sweep
+    // then sees either the restored head or the confirmed replacement.
+    fx.api.on(
+        Method::Get,
+        "pulls/7",
+        1,
+        Hook::Fail(Reply::new(502, "Bad Gateway")),
+    );
+    if restored {
+        let head = t.r.head.clone();
+        fx.api.change_on_read("pulls/7", 2, move |r| {
+            r.pull(7, &head);
+        });
+    }
+    t.look(&fx).await;
+    let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    assert!(ledger["cursor"].as_u64().unwrap() > seq);
+    assert_eq!(ledger["prs"]["demo#8"]["asked"], false, "{ledger}");
+    assert_eq!(t.jobs().await.len(), 1);
+
+    // No new Ready. Resume the durable claim, then check idempotence.
+    t.clock.advance(TimeDelta::seconds(61));
+    t.look(&fx).await;
+    t.look(&fx).await;
+    let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    assert_eq!(ledger["prs"]["demo#8"]["asked"], true, "{ledger}");
+    let jobs = t.jobs().await;
+    if restored {
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].1.as_ref(), Some(&run));
+    } else {
+        assert_eq!(jobs.len(), 2);
+        assert!(store::cancelling(jobs[0].1.as_ref().unwrap()));
+        assert_eq!(jobs[1].0.issue, 8);
+        assert!(jobs[1].0.at_ready && queued(&jobs[1].1));
+    }
     t.r.stop().await;
 }
 
