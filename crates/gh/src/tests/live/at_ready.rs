@@ -800,6 +800,69 @@ async fn two_coordinators_and_a_restart_ask_once() {
     t.r.stop().await;
 }
 
+#[tokio::test]
+async fn repeated_resume_failures_leave_other_claims_cancellations_and_verdicts_live() {
+    use crate::forge::http::{Method, Reply};
+
+    let Some(t) = Rig::start().await else { return };
+    let fx = t.forge(&t.r.head, &t.r.m1);
+    let h8 = commit_on(&t.r.seed, "eight", &t.r.m1, "eight", "8");
+    let h9 = commit_on(&t.r.seed, "nine", &t.r.m1, "nine", "9");
+    t.ready(&t.r.head, "[codex] Ready").await;
+    for (pr, head) in [(8, &h8), (9, &h9)] {
+        fx.api.set(|r| {
+            r.pull(pr, head);
+        });
+        t.ready_for(pr, head, "[codex] Ready").await;
+        // The initial lookup succeeds. The gate fails after claiming.
+        fx.api.on(
+            Method::Get,
+            &format!("pulls/{pr}"),
+            2,
+            forgejo_bad_gateway(),
+        );
+    }
+    t.look(&fx).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+    fx.api.on(
+        Method::Get,
+        "pulls/8",
+        3,
+        Hook::Fail(Reply::new(429, "slow down")),
+    );
+    t.clock.advance(TimeDelta::seconds(61));
+    assert!(matches!(t.try_look(&fx).await, Err(Error::RateLimited(_))));
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert!(queued(&jobs[0].1));
+
+    // PR 8 keeps failing its head read. PR 9 retries and PR 7 retires.
+    for read in [4, 5] {
+        fx.api
+            .on(Method::Get, "pulls/8", read, forgejo_bad_gateway());
+    }
+    t.look(&fx).await;
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].1.as_ref().unwrap().status, BuildStatus::NotRun);
+    assert_eq!(jobs[1].0.issue, 9);
+    let rev = t.r.rev().await;
+    let key = hgl_ai_proto::build::verdict_key("demo", 9, t.r.name, &h9, &t.r.m1, rev);
+    let value = format!("{h9} {} pass {} parked r{rev}", t.r.m1, jobs[1].0.id);
+    t.r.b.state_put(&key, &value).await.unwrap();
+    t.clock.advance(TimeDelta::seconds(61));
+    t.look(&fx).await;
+    let ledger: serde_json::Value = serde_json::from_str(&t.ledger().await).unwrap();
+    assert_eq!(ledger["prs"]["demo#8"]["asked"], false);
+    assert!(ledger["prs"].get("demo#9").is_none(), "{ledger}");
+    t.look(&fx).await;
+    assert_eq!(t.jobs().await.len(), 3);
+    assert_eq!(t.jobs().await[2].0.issue, 8);
+    t.r.stop().await;
+}
+
 /// The loser of a claim moves the cursor past the Ready and the winner stops after the
 /// claim: the claim is asked once, by a later look, not by the Ready.
 #[tokio::test]
@@ -1625,6 +1688,77 @@ async fn ready_publication_of_an_unsent_ahead_intent_is_still_coordinator_owned(
 }
 
 #[tokio::test]
+async fn running_ready_restoration_rechecks_a_marker_written_during_discovery() {
+    let Some(t) = Rig::start().await else { return };
+    let run = running_ready(&t).await;
+    let mut fx = t.forge(&t.r.head, &t.r.m1);
+    fx.s.gates.clone_from(&t.s.gates);
+    restore_across_marker(&fx, &t.r, &run).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+pub(super) async fn restore_across_marker(
+    fx: &Fixture,
+    r: &GateRig,
+    run: &hgl_ai_proto::build::Summary,
+) {
+    use crate::forge::http::Method;
+    use tokio::sync::oneshot;
+
+    let bus = &r.b;
+    let key = bus.state_keys("gate.build.").await.unwrap().remove(0);
+    for early in [false, true] {
+        fx.api
+            .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+        let mut restore = Box::pin(look_at_ready(fx, bus, None));
+        let (resume, wait) = oneshot::channel();
+        if early {
+            // B discovered the run before A's marker. Hold its first PR read.
+            let (arrived, held) = oneshot::channel();
+            fx.api.on(
+                Method::Get,
+                "pulls/7",
+                pulls_read(fx) + 1,
+                Hook::Hold(arrived, wait),
+            );
+            tokio::select! {
+                result = held => result.unwrap(),
+                () = &mut restore => panic!("missed discovery"),
+            }
+        }
+        let pause = bus.pause_write_fixture(&hgl_ai_proto::build::run_key(&run.id), 0);
+        let mut stop = Box::pin(look_at_ready(fx, bus, None));
+        tokio::select! {
+            _ = pause.wait() => {}
+            () = &mut stop => panic!("missed the run write"),
+        }
+        // A confirmed H2. B now observes H1 and must fence A in either order.
+        fx.api
+            .set(|repo| repo.pulls.get_mut(&7).unwrap().head.clone_from(&r.head));
+        if early {
+            resume.send(()).unwrap();
+        }
+        restore.await;
+        tokio::join!(stop, pause.wait());
+        assert_eq!(
+            hgl_ai_build::store::run_get(bus, &run.id)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(run),
+            "early={early}"
+        );
+        let raw = bus.state_get(&key).await.unwrap().unwrap().value;
+        let dispatch: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(dispatch["asked"]["id"], run.id);
+        assert!(dispatch.get("retiring").is_none(), "{raw}");
+    }
+    let landing = checked_landing(r, fx, 7, run.base.as_deref().unwrap(), false).await;
+    assert!(matches!(landing, VerdictState::Building(msg) if msg.contains(&run.id)));
+}
+
+#[tokio::test]
 async fn a_delayed_retirement_spares_the_restored_running_build() {
     delayed_retirement(false).await;
 }
@@ -1716,12 +1850,18 @@ fn forgejo_bad_gateway() -> Hook {
 // Use the actual GitHub open-head error for the failing read. All other
 // reads follow the same script as the Forgejo recovery cases.
 async fn github_failure(stderr: &str, status: u16) -> Hook {
+    github_read_error(stderr, Some(status)).await
+}
+
+async fn github_read_error(stderr: &str, status: Option<u16>) -> Hook {
     use crate::builds::OpenHead;
 
     let gh = entry_reads_gh(0, |gh| gh);
     let out = crate::exec::Output {
         ok: false,
-        stdout: format!("HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n{{}}"),
+        stdout: status.map_or_else(String::new, |code| {
+            format!("HTTP/2.0 {code}\r\nContent-Type: application/json\r\n\r\n{{}}")
+        }),
         stderr: stderr.into(),
     };
     gh.rules
@@ -1732,10 +1872,10 @@ async fn github_failure(stderr: &str, status: u16) -> Hook {
     let forge = crate::forge::for_repo(&gh, &s, "demo").unwrap();
     let error = forge.open_head("demo", 7).await.unwrap_err();
     assert!(gh.calls().iter().any(|call| call.contains("--include")));
-    if status == 429 {
+    if status == Some(429) {
         assert!(matches!(error, Error::RateLimited(_)));
     } else {
-        assert!(matches!(error, Error::Command { http_status: Some(code), .. } if code == status));
+        assert!(matches!(error, Error::Command { http_status, .. } if http_status == status));
     }
     Hook::After(Box::new(move |_| Err(error)))
 }
@@ -1743,6 +1883,49 @@ async fn github_failure(stderr: &str, status: u16) -> Hook {
 const BAD_GATEWAY: &str = "gh: Gateway / upstream unavailable (HTTP 502)";
 const MULTILINE_GATEWAY: &str =
     "gh: Gateway / upstream returned (HTTP 404)\nupstream unavailable (HTTP 502)";
+
+#[tokio::test]
+async fn github_transport_failure_resumes_the_same_ready() {
+    for recovery in [Recovery::Reuse, Recovery::Replace] {
+        shared_ready_after_error(
+            recovery,
+            github_read_error("gh: unexpected EOF", None).await,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn github_408_resumes_the_same_ready() {
+    for recovery in [Recovery::Reuse, Recovery::Replace] {
+        shared_ready_after_error(
+            recovery,
+            github_failure("gh: Request Timeout (HTTP 408)", 408).await,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn forgejo_transport_failure_resumes_the_same_ready() {
+    for recovery in [Recovery::Reuse, Recovery::Replace] {
+        let failure = Hook::After(Box::new(|_| {
+            Err(Error::Response {
+                what: "forge request".into(),
+                msg: "timed out".into(),
+            })
+        }));
+        shared_ready_after_error(recovery, failure).await;
+    }
+}
+
+#[tokio::test]
+async fn forgejo_408_resumes_the_same_ready() {
+    for recovery in [Recovery::Reuse, Recovery::Replace] {
+        let failure = Hook::Fail(crate::forge::http::Reply::new(408, "Request Timeout"));
+        shared_ready_after_error(recovery, failure).await;
+    }
+}
 
 #[tokio::test]
 async fn github_multiline_502_reuses_the_restored_run() {

@@ -371,6 +371,25 @@ async fn replaced_heads_stop_coordinator_ahead_jobs_without_another_ready() {
 }
 
 #[tokio::test]
+async fn running_ahead_restoration_rechecks_a_marker_written_during_discovery() {
+    let t = Rig::start(false).await;
+    t.review(7, &t.r.head, Verdict::Clean).await;
+    t.reconcile(&mut Coordinator::default(), false)
+        .await
+        .unwrap();
+    let job = t.jobs().await.remove(0);
+    assert!(job.requester.ends_with(", ahead"));
+    let mut run = t.run(&job).await;
+    run.status = BuildStatus::Running;
+    assert!(runs::run_put_claimed(&t.r.b, &run, &job, 1).await.unwrap());
+    let mut fx = t.queue_forge(false);
+    fx.s.gates.get_mut("demo").unwrap().at_ready = false;
+    super::super::at_ready::restore_across_marker(&fx, &t.r, &run).await;
+    assert_eq!(t.jobs().await.len(), 1);
+    t.r.stop().await;
+}
+
+#[tokio::test]
 async fn train_recovers_a_retiring_third_attempt_before_the_sweep() {
     retiring_third_attempt(Retirement::Restored).await;
 }
