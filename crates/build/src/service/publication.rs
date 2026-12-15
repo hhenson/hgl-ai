@@ -167,6 +167,7 @@ pub(super) trait Publisher {
     async fn conclude(&self, key: &str, s: &Summary) -> Result<(), store::StoreError>;
     async fn verdict(&self, s: &Summary) -> Result<bool, store::StoreError>;
     async fn run(&self, s: &Summary) -> Result<bool, store::StoreError>;
+    async fn bind_completion(&self, s: &Summary) -> Result<Option<Summary>, store::StoreError>;
     async fn send(&self, seat: &Seat, s: &Summary, relay: bool) -> Result<bool, store::StoreError>;
     async fn retire(&self) -> Result<(), store::StoreError>;
 }
@@ -267,6 +268,9 @@ impl Publisher for Hub<'_> {
     async fn run(&self, s: &Summary) -> Result<bool, store::StoreError> {
         store::run_put_claimed(self.bus, s, self.job, self.seq).await
     }
+    async fn bind_completion(&self, s: &Summary) -> Result<Option<Summary>, store::StoreError> {
+        store::bind_completion(self.bus, s, self.job, self.seq).await
+    }
     async fn send(&self, seat: &Seat, s: &Summary, relay: bool) -> Result<bool, store::StoreError> {
         if !crate::request::owns_delivery(self.bus, self.job, &self.lane.label, self.seq).await? {
             return Ok(false);
@@ -342,6 +346,26 @@ pub(super) async fn finish(
 
 /// A local save failure alone must not discard the in-memory result.
 async fn publish(publisher: &impl Publisher, s: &Summary, cancel: &Cancel) -> Settlement {
+    // The old Stopped run survives an orphan refusal. Bind the result to the
+    // delivery here, including when a retry loaded the refusal from disk.
+    let retained = if s.status == BuildStatus::NotRun
+        && matches!(s.reason.as_deref(), Some(store::RESTARTED | store::STALE))
+    {
+        if !publisher.awake().await {
+            return Settlement::Retry;
+        }
+        match publisher.bind_completion(s).await {
+            Ok(Some(summary)) => Some(summary),
+            Ok(None) => return Settlement::Ack,
+            Err(e) => {
+                tracing::warn!(id = %s.id, "recording orphan refusal: {e}; retrying");
+                return Settlement::Retry;
+            }
+        }
+    } else {
+        None
+    };
+    let s = retained.as_ref().unwrap_or(s);
     let (mut saved, admission) = publisher.save(s);
     let admission = admission.as_deref();
     let can_sleep = publisher.can_sleep();

@@ -3782,6 +3782,52 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
     r.stop().await;
 }
 
+#[tokio::test]
+async fn orphan_refusal_is_retained_before_the_builder_acks_out_of_order() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let older = r.job("20261127-150000-aaaaaa", &r.heads[0]);
+    let job = gate_job(&r, "20261127-150001-bbbbbb", &r.heads[1], mine());
+    let mut orphan = hgl_ai_build::request::queued(&job, &r.lane.record());
+    orphan.status = BuildStatus::Stopped;
+    orphan.reason = Some(store::RESTARTED.into());
+    orphan.ended_at = Some(orphan.started_at.clone());
+    store::run_put(&r.bus, &orphan).await.unwrap();
+    let saved = store::run_revision(&r.bus, &job.id).await.unwrap();
+
+    let mut former = r.bus.inbox(&r.lane.inbox).await.unwrap();
+    r.send(&older).await;
+    send_pr(&r, &job).await;
+    let mut deliveries = former.fetch(2, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(deliveries.len(), 2);
+    let delivery = deliveries.pop().unwrap();
+    let outstanding = deliveries.pop().unwrap();
+    assert_eq!(delivery.note.head.as_deref(), Some(job.head.as_str()));
+    assert_eq!(outstanding.note.head.as_deref(), Some(older.head.as_str()));
+    assert!(outstanding.seq < delivery.seq);
+    delivery.nak(Duration::ZERO).await.unwrap();
+
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    let receipt = r.receipt(&job.id).await;
+    assert_eq!(receipt.status, BuildStatus::NotRun);
+    assert_eq!(receipt.reason.as_deref(), Some(store::RESTARTED));
+    let completion = store::completion_result(&r.bus, &r.lane.label, &job, delivery.seq)
+        .await
+        .unwrap();
+    r.halt().await;
+    assert_eq!(r.inbox_counts().await.0, 1);
+    assert!(r.bus.inbox_info(&r.lane.inbox).await.unwrap().ack_floor < delivery.seq);
+    assert_eq!(store::run_revision(&r.bus, &job.id).await.unwrap(), saved);
+    assert_eq!(completion.map(|(summary, _)| summary), Some(receipt));
+
+    outstanding.ack().await.unwrap();
+    assert!(r.bus.inbox_info(&r.lane.inbox).await.unwrap().ack_floor >= delivery.seq);
+}
+
 /// hgl-ai#1699: a build the builder stopped to run again, whose queued write did not land
 /// (the hub still shows it running), is not stopped as `owner restarted` at the next start:
 /// its redelivery claims and runs it.

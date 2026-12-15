@@ -1163,7 +1163,8 @@ pub struct RunRecord {
 }
 
 /// Builder-written durable completion evidence stored at `HGL_BUILD/completion.<delivery>`
-/// before the winning terminal `run.<id>` CAS (hgl-ai#1323, #1383).
+/// before a terminal run CAS or before acknowledging a refusal that preserves a stopped run
+/// (hgl-ai#1323, #1383).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildCompletion {
     pub v: u32,
