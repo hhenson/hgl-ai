@@ -507,7 +507,7 @@ impl ForgejoForge<'_> {
                 return Ok(Merge::Refused { why, stop: None });
             }
         }
-        checks.before_dispatch(Some(&merge)).await?;
+        Box::pin(checks.before_dispatch(Some(&merge))).await?;
         if let Err(e) =
             r.ws.push_ref(&r.forge, &merge, "refs/heads/main", Some(main))
                 .await
@@ -794,6 +794,20 @@ impl ForgejoForge<'_> {
             .map_err(|_| Error::LandingIncomplete("cannot verify the primary main".into()))?
             .ok_or_else(|| Error::LandingIncomplete("cannot verify a missing main ref".into()))?;
         if !primary {
+            if let Some((base, _)) = recovery
+                && !self.landing_journal.is_some_and(|j| j.before_push())
+            {
+                // The exact-base push may have succeeded before either
+                // confirmation was saved. Seeing that base again proves
+                // nothing. Only a different advance from it, excluding
+                // our merge, can rule out the conditional push.
+                let tip = r.ws.resolve_commit("refs/hgl/main").await?;
+                if tip == base || !r.ws.is_ancestor(base, &tip).await? {
+                    return Err(Error::LandingIncomplete(
+                        "primary push outcome is still unknown".into(),
+                    ));
+                }
+            }
             // A vanished stage need not be present in a fresh workspace.
             // Exclusion needs both full histories, but no parent objects
             // for a commit that is on neither host.

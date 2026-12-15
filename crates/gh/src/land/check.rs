@@ -2299,6 +2299,7 @@ pub(crate) mod dispatch_fixture {
     tokio::task_local! {
         pub(crate) static BEFORE_GUARD: Arc<Barrier>;
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
+        pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
     }
 
     pub(crate) async fn pause(point: &'static tokio::task::LocalKey<Arc<Barrier>>) {
@@ -2317,6 +2318,7 @@ pub(crate) async fn before_dispatch<F: Forge>(
     target: &crate::forge::LandingTarget,
     ask: super::service::CheckedAsk,
     main: &str,
+    start_push: impl Future<Output = Result<()>> + Send,
 ) -> Result<()> {
     let bus = guard
         .bus()
@@ -2339,6 +2341,14 @@ pub(crate) async fn before_dispatch<F: Forge>(
     // that same read. Confirm continuous ownership across both reads.
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::BEFORE_HOLDS).await;
+    // Losing the lease during preflight must leave proof of staging alone.
+    // Cross the durable submission boundary before the final hold and Notes
+    // reads so a change during the write still stops the push.
+    guard
+        .confirm_lock("recording the primary push attempt")
+        .await?;
+    start_push.await?;
+    guard.check("dispatching the checked Land ask").await?;
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     let (stream, first, last) = bus.notes_window().await?;
     if (stream, last) != confirmed || !(first..=last).contains(&ask.seq) {

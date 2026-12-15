@@ -826,6 +826,9 @@ impl forge::LandingJournal for Journal<'_> {
         Box::pin(async move {
             // Save the same proof with a partial ask if the journal write
             // fails. A successful journal survives loss of the ask CAS.
+            #[cfg(all(test, feature = "integration-tests"))]
+            check::dispatch_fixture::pause(&check::dispatch_fixture::BEFORE_PRIMARY_CONFIRMATION)
+                .await;
             self.primary.get_or_init(|| merge.to_owned());
             if self.recovery.as_ref().is_some_and(|r| r.staged.pushed()) {
                 return Ok(());
@@ -846,6 +849,7 @@ impl forge::LandingJournal for Journal<'_> {
                 .as_mut()
                 .filter(|s| s.merge == merge)
                 .ok_or_else(|| crate::invalid("missing primary dispatch identity"))?;
+            staged.before_push = false;
             staged.primary_confirmed = true;
             let change = intent::Change::Write(Box::new(p));
             if let Err(e) = intent::change(self.bus, self.lock, repo, pr, &change).await {
@@ -866,6 +870,10 @@ impl forge::LandingJournal for Journal<'_> {
         self.recovery
             .as_ref()
             .map(|r| (r.staged.base.as_str(), r.staged.merge.as_str()))
+    }
+
+    fn before_push(&self) -> bool {
+        self.recovery.as_ref().is_some_and(|r| r.staged.before_push)
     }
 
     fn adopt<'a>(
@@ -899,6 +907,7 @@ impl forge::LandingJournal for Journal<'_> {
             let stage = progress::Staged {
                 base: base.into(),
                 merge: merge.into(),
+                before_push: false,
                 primary_confirmed: true,
                 adopted_on: Some(main),
             };

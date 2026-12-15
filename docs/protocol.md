@@ -1176,14 +1176,21 @@ held lock, or a pin merge recorded since the first scan, is `WAIT`, the source `
 read point and the merge request cannot be excluded; the third read point then blocks with
 everything kept.
 
+The service records the staged SHA and `before_push` under the landing lease.
+It clears that flag durably before the final hold and Notes checks. An
+interrupted check that still has the flag proves submission never began.
+After submission becomes possible, seeing the original base again cannot
+exclude a successful push. This also applies to older records without the
+flag. Recovery waits for the merge or a competing advance from the same
+base that rules out the conditional push.
+
 Before replication the service records primary confirmation on the exact
 dispatch. The ask also saves the merge SHA with its partial result. Either
 checkpoint keeps recovery active across withdrawal or a stale primary read.
-A partial result alone can mean an unreadable ref. Without push evidence or
-a forge acknowledgement, the service can retire a dispatch once both main
-histories exclude its SHA, even if the temporary stage has disappeared.
-Repair and acknowledgement still require the original base and head as
-the merge's ordered parents.
+Retiring unpushed work requires evidence that submission stopped or lost
+the base, both readable main histories excluding the SHA and no forge
+acknowledgement. A missing temporary ref alone decides nothing. Repair and
+acknowledgement require the original base and head as ordered parents.
 
 If both hosts hold the staged merge and the original head closes or changes
 base without acknowledgement, the service keeps `closed_stage` in the PR's

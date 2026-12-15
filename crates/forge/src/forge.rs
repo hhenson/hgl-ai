@@ -575,6 +575,10 @@ pub trait LandingJournal: Sync {
     /// Original base and merge, only for the ask that dispatched this push.
     fn recovery_stage(&self) -> Option<(&str, &str)>;
 
+    /// The durable dispatch still rules out submission, even if the
+    /// temporary ref has since disappeared.
+    fn before_push(&self) -> bool;
+
     /// Retain the exact primary push before attempting replication.
     fn primary_confirmed<'a>(
         &'a self,
@@ -2425,7 +2429,7 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     async fn resume_landing(&self, target: &LandingTarget, guard: Guard<'_>) -> Result<bool> {
         match self {
             Self::Github(f) => f.resume_landing(target, guard).await,
-            Self::Forgejo(f) => f.resume_landing(target, guard).await,
+            Self::Forgejo(f) => Box::pin(f.resume_landing(target, guard)).await,
         }
     }
 

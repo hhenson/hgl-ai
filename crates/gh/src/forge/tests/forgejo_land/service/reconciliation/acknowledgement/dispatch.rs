@@ -247,7 +247,7 @@ async fn direct_land_cannot_publish_a_conflict_or_skip_the_mirror() {
         let (r, main) = if behind {
             Box::pin(stopped_after_primary()).await
         } else {
-            let r = failed_ack().await;
+            let r = Box::pin(failed_ack()).await;
             let main = r.fx.repos.main();
             (r, main)
         };
@@ -398,6 +398,136 @@ async fn primary_proof_survives_either_checkpoint_loss_and_a_missing_stage() {
         assert_eq!(posts(&r), 1);
         assert_after_steps(&r, &main, true).await;
     }
+}
+
+#[tokio::test]
+async fn withdrawn_push_interrupted_before_primary_confirmation_keeps_its_dispatch() {
+    use crate::land::check::dispatch_fixture::BEFORE_PRIMARY_CONFIRMATION;
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(BEFORE_PRIMARY_CONFIRMATION.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed the accepted primary push"),
+        _ = barrier.wait() => {}
+    }
+    let successor = take_over(&r).await;
+    drop(pass);
+    successor.release().await;
+    assert_interrupted_push(&r, false).await;
+}
+
+#[tokio::test]
+async fn withdrawn_push_without_confirmation_writes_or_stage_keeps_its_dispatch() {
+    use crate::land::check::dispatch_fixture::BEFORE_PRIMARY_CONFIRMATION;
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let lock = r.fx.repos.mirror.join("refs/heads/main.lock");
+    std::fs::write(&lock, "").unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(BEFORE_PRIMARY_CONFIRMATION.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed the accepted primary push"),
+        _ = barrier.wait() => {}
+    }
+    let key = intent(&r).await.service_ask.unwrap();
+    let active = r.b.state_get(&key).await.unwrap().unwrap();
+    r.b.state_put(&key, &active.value).await.unwrap();
+    r.b.state_put("test.fault.intent", "1").await.unwrap();
+    tokio::join!(barrier.wait(), pass);
+    std::fs::remove_file(lock).unwrap();
+    r.b.state_del("test.fault.intent").await.unwrap();
+    assert_interrupted_push(&r, true).await;
+}
+
+async fn assert_interrupted_push(r: &Rig, lose_stage: bool) {
+    let repos = &r.fx.repos;
+    let main = repos.main();
+    let original = intent(r).await;
+    let stage = original.staged.as_ref().unwrap();
+    assert_eq!(stage.merge, main);
+    assert_eq!(stage.base, repos.base);
+    assert_eq!(original.head, r.head);
+    assert!(!stage.before_push);
+    assert!(!stage.pushed());
+    assert!(r.records().await[0].get("primary_merge").is_none());
+    assert_eq!(repos.mirror_main(), repos.base);
+    assert_eq!(repos.staged(7).as_ref(), Some(&main));
+    if lose_stage {
+        git(
+            &repos.mirror,
+            &["update-ref", "-d", "refs/landing/7", &main],
+        );
+    }
+    r.withdraw().await;
+    primary(repos, &main, &repos.base);
+    for second in [1, 2] {
+        r.at(second).await;
+        let record = &r.records().await[0];
+        assert_eq!(record["state"], "partial");
+        assert_eq!(record["active"], true);
+        assert_eq!(intent(r).await, original);
+        assert_eq!(repos.main(), repos.base);
+        assert_eq!(repos.mirror_main(), repos.base);
+        assert_eq!(posts(r), 0);
+        assert!(logged(&r.b, 7).await.is_empty());
+    }
+    primary(repos, &repos.base, &main);
+    r.at(3).await;
+    r.at(4).await;
+    r.assert_once().await;
+    assert_eq!(posts(r), 1);
+    assert_after_steps(r, &main, true).await;
+}
+
+#[tokio::test]
+async fn failed_start_push_checkpoint_prevents_submission_and_allows_retry() {
+    let r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    r.b.state_put("test.fault.start_push", "1").await.unwrap();
+    r.round().await;
+    let repos = &r.fx.repos;
+    let staged = intent(&r).await.staged.unwrap();
+    assert!(staged.before_push);
+    assert_eq!(repos.staged(7), Some(staged.merge));
+    assert_eq!(repos.main(), repos.base);
+    assert_eq!(repos.mirror_main(), repos.base);
+    assert_eq!(posts(&r), 0);
+    r.b.state_del("test.fault.start_push").await.unwrap();
+    r.round().await;
+    r.round().await;
+    r.assert_once().await;
+}
+
+#[tokio::test]
+async fn a_competing_advance_rules_out_the_original_conditional_push() {
+    use crate::land::check::dispatch_fixture::BEFORE_HOLDS;
+    let mut r = Rig::new().await;
+    r.receipt(&r.head).await;
+    r.ask().await;
+    let repos = r.fx.repos.clone();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut pass = Box::pin(BEFORE_HOLDS.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed dispatch"),
+        _ = barrier.wait() => {}
+    }
+    let main = repos.advance_main();
+    tokio::join!(barrier.wait(), pass);
+    let stage = intent(&r).await.staged.unwrap();
+    assert!(!stage.before_push && !stage.pushed());
+    assert_eq!(repos.main(), main);
+    assert_ne!(stage.merge, main);
+    r.withdraw().await;
+    queue_peer(&mut r, &main).await;
+    r.round().await;
+    r.round().await;
+    assert_eq!(posts(&r), 0);
+    assert!(logged(&r.b, 7).await.is_empty());
+    assert_landed_once(&r.fx, 8, &main);
 }
 
 #[tokio::test]

@@ -187,6 +187,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                     crate::progress::Staged {
                         base: self.main.into(),
                         merge: merge.into(),
+                        before_push: true,
                         primary_confirmed: false,
                         adopted_on: None,
                     },
@@ -208,25 +209,47 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                 )
                 .await?;
             }
-            crate::intent::change(
-                bus,
-                lock,
-                &self.target.repo,
-                self.target.number,
-                &crate::intent::dispatch(record, service),
-            )
-            .await?;
-        }
-        if let Some((s, ask)) = self.checked_ask {
-            crate::land::check::before_dispatch(
-                self.forge,
-                s,
-                self.guard,
-                self.target,
-                ask,
-                self.main,
-            )
-            .await?;
+            let mut change = crate::intent::dispatch(record, service);
+            let (repo, pr) = (&self.target.repo, self.target.number);
+            crate::intent::change(bus, lock, repo, pr, &change).await?;
+            if let Some((s, ask)) = self.checked_ask {
+                let start_push = async {
+                    let crate::intent::Change::Write(p) = &mut change else {
+                        return Err(crate::invalid("missing service dispatch"));
+                    };
+                    let stage = p
+                        .staged
+                        .as_mut()
+                        .ok_or_else(|| crate::invalid("missing service stage"))?;
+                    stage.before_push = false;
+                    crate::intent::change(bus, lock, repo, pr, &change).await
+                };
+                let result = Box::pin(crate::land::check::before_dispatch(
+                    self.forge,
+                    s,
+                    self.guard,
+                    self.target,
+                    ask,
+                    self.main,
+                    start_push,
+                ))
+                .await;
+                // Only this caller knows it stopped before returning to
+                // the Git writer. Restore that proof under the same fence.
+                if result.is_err()
+                    && !matches!(result, Err(Error::LeaseLost(_)))
+                    && let crate::intent::Change::Write(p) = &mut change
+                    && let Some(stage) = p.staged.as_mut()
+                    && !stage.before_push
+                {
+                    stage.before_push = true;
+                    lock.confirm("retaining an unsubmitted landing").await?;
+                    crate::intent::change(bus, lock, repo, pr, &change).await?;
+                }
+                result?;
+            }
+        } else if self.checked_ask.is_some() {
+            return Err(crate::invalid("missing service dispatch lock"));
         }
         Ok(())
     }

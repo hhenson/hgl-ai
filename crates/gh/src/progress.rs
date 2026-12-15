@@ -46,6 +46,10 @@ pub(crate) struct HeadMoved {
 pub(crate) struct Staged {
     pub base: String,
     pub merge: String,
+    /// Positive proof the provider cannot yet have submitted the primary
+    /// push. Older dispatches lack this proof and must be reconciled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_push: bool,
     /// Primary accepted this exact dispatch. The mirror can still be behind.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub primary_confirmed: bool,
@@ -369,6 +373,12 @@ pub(crate) async fn write(
             "merged"
         } else if p.sent {
             "sent"
+        } else if p.pending_dispatch()
+            && p.staged
+                .as_ref()
+                .is_some_and(|s| !s.before_push && !s.pushed())
+        {
+            "start_push"
         } else {
             "intent"
         },
@@ -384,7 +394,7 @@ pub(crate) async fn delete(bus: &Bus, lock: &LandLock, repo: &str, pr: u64) -> R
 }
 
 /// A test's injected hub failure: `test.fault.<what>` set fails the read or write `what`
-/// once it is reached (`read`; `intent`, `sent`, `merged` writes; `step` writes).
+/// once it is reached (`read`; `intent`, `start_push`, `sent`, `merged` writes; `step` writes).
 #[cfg(test)]
 pub(crate) async fn fault(bus: &Bus, what: &str) -> Result<()> {
     // An unreadable hub injects nothing: the operation itself meets it.
