@@ -1645,25 +1645,107 @@ enum First {
     Train,
 }
 
-async fn train_landing(t: &Rig) -> VerdictState {
+async fn checked_landing(t: &Rig, fx: &Fixture, train: bool) -> VerdictState {
+    use crate::builds::Requests;
     let b = &t.r.b;
-    let lock = crate::lock::LandLock::acquire(b, "demo", "restore", Duration::ZERO)
-        .await
-        .unwrap();
-    let state = crate::builds::verdict_state_with(
-        Some(b),
-        crate::builds::Requests::Train(Some((&controller_builds(), &lock))),
-        None,
-        "demo",
-        7,
-        t.r.name,
-        &t.r.head,
-        &t.r.m1,
-    )
-    .await
-    .unwrap();
-    lock.release().await;
+    let builds = controller_builds();
+    let lock = if train {
+        Some(
+            crate::lock::LandLock::acquire(b, "demo", "restore", Duration::ZERO)
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let requests = match &lock {
+        Some(lock) => Requests::Train(Some((&builds, lock))),
+        None => Requests::Landing(Some(&builds)),
+    };
+    let state = fx
+        .run(async {
+            let forge = crate::forge::for_repo(&fx.gh, &fx.s, "demo").unwrap();
+            crate::builds::verdict_state_checked(
+                Some(b),
+                requests,
+                None,
+                Some(&forge),
+                "demo",
+                7,
+                t.r.name,
+                &t.r.head,
+                &t.r.m1,
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+    if let Some(lock) = lock {
+        lock.release().await;
+    }
     state
+}
+
+#[tokio::test]
+async fn direct_takeover_conflict_rechecks_the_open_head() {
+    takeover_conflict(false, false).await;
+    takeover_conflict(false, true).await;
+}
+
+#[tokio::test]
+async fn train_takeover_conflict_rechecks_the_open_head() {
+    takeover_conflict(true, false).await;
+    takeover_conflict(true, true).await;
+}
+
+async fn takeover_conflict(train: bool, restored: bool) {
+    let Some(t) = Rig::start().await else { return };
+    let b = &t.r.b;
+    let run = running_ready(&t).await;
+    let key = b.state_keys("gate.build.").await.unwrap().remove(0);
+    let takeover = b.pause_write_fixture(&key, 0);
+    let fx = t.forge(&t.r.head, &t.r.m1);
+    let mut landing = Box::pin(checked_landing(&t, &fx, train));
+    tokio::select! {
+        _ = takeover.wait() => {}
+        state = &mut landing => panic!("missed takeover CAS: {state:?}"),
+    }
+    // H2 wins retirement while the landing still holds H1. Retry the
+    // landing before the coordinator can write its stop to the run.
+    fx.api
+        .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+    let moved = t.forge(MERGE, &t.r.m1);
+    let stop = b.pause_write_fixture(&hgl_ai_proto::build::run_key(&run.id), 0);
+    let retry = async {
+        stop.wait().await;
+        let fenced = b.state_get(&key).await.unwrap().unwrap();
+        if restored {
+            fx.api
+                .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head));
+        }
+        let (_, state) = tokio::join!(takeover.wait(), landing);
+        assert_eq!(pulls_read(&fx), 1);
+        if restored {
+            assert!(matches!(state, VerdictState::Building(msg) if msg.contains(&run.id)));
+        } else {
+            assert!(matches!(state, VerdictState::Missing(_)), "{state:?}");
+            assert_eq!(
+                b.state_get(&key).await.unwrap().unwrap().revision,
+                fenced.revision
+            );
+        }
+        stop.wait().await;
+    };
+    tokio::join!(t.look(&moved), retry);
+    let jobs = t.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0.id, run.id);
+    if restored {
+        assert_eq!(jobs[0].1.as_ref(), Some(&run));
+    } else {
+        assert!(hgl_ai_build::store::cancelling(jobs[0].1.as_ref().unwrap()));
+    }
+    t.r.stop().await;
 }
 
 async fn restore_during_stop(first: First) {
@@ -1691,11 +1773,8 @@ async fn restore_during_stop(first: First) {
             First::Sweep => {}
             First::Ready => t.ready(&t.r.head, "[codex] Ready restored head").await,
             First::Landing | First::Train => {
-                let state = if matches!(first, First::Train) {
-                    train_landing(&t).await
-                } else {
-                    t.landing(&t.r.head, &t.r.m1).await
-                };
+                let fx = t.forge(&t.r.head, &t.r.m1);
+                let state = checked_landing(&t, &fx, matches!(first, First::Train)).await;
                 assert!(
                     matches!(&state, VerdictState::Building(msg) if msg.contains(&run.id)),
                     "{state:?}"

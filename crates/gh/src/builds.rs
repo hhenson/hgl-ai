@@ -232,9 +232,33 @@ pub struct GateBuilds {
     at_ready: bool,
 }
 
+/// A retirement may have won the dispatch after the caller read the PR.
+/// Only the forge can confirm that the original head is current again.
+pub(crate) trait OpenHead: Sync {
+    fn open_head<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> futures::future::BoxFuture<'a, Result<Option<String>>>;
+}
+
+impl<F: crate::forge::Forge> OpenHead for F {
+    fn open_head<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> futures::future::BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let pull = self.fetch_pr(repo, pr).await?;
+            Ok((!pull.merged && pull.state == "open").then_some(pull.head))
+        })
+    }
+}
+
 /// What one verdict needs: the gate's pull request, name, head, `main` and the recipe
 /// revision on the hub.
 struct Want<'a> {
+    forge: Option<&'a dyn OpenHead>,
     repo: &'a str,
     pr: u64,
     name: &'a str,
@@ -741,6 +765,7 @@ pub(crate) async fn observe(
         return Ok(Observed::missing());
     };
     let w = Want {
+        forge: None,
         repo,
         pr,
         name,
@@ -936,6 +961,21 @@ pub(crate) async fn verdict_state_with(
     head: &str,
     main: &str,
 ) -> Result<VerdictState> {
+    verdict_state_checked(bus, requests, trees, None, repo, pr, name, head, main).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verdict_state_checked(
+    bus: Option<&Bus>,
+    requests: Requests<'_>,
+    trees: Option<&LandingTrees>,
+    forge: Option<&dyn OpenHead>,
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+) -> Result<VerdictState> {
     let Some(bus) = bus else {
         return Ok(VerdictState::Missing(None));
     };
@@ -956,6 +996,7 @@ pub(crate) async fn verdict_state_with(
         ))));
     };
     let w = Want {
+        forge,
         repo,
         pr,
         name,
@@ -1275,6 +1316,18 @@ async fn resolve(
                     Requests::Ready(..) | Requests::Landing(Some(_)) | Requests::Train(Some(_))
                 )
             {
+                // Recheck after reading this dispatch revision on every attempt.
+                // A stale lookup must neither adopt nor replace the retiring ID.
+                let current = match w.forge {
+                    Some(forge) => forge.open_head(w.repo, w.pr).await?,
+                    None => None,
+                };
+                if current.as_deref() != Some(w.head) {
+                    return Ok(VerdictState::Missing(Some(format!(
+                        "waiting for a current PR head before restoring {}",
+                        d.asked.id
+                    ))));
+                }
                 revision = at_ready::release_retirement(bus, pair, &mut d, revision, lock).await?;
             }
             dispatch = Some(d);
@@ -1808,7 +1861,9 @@ pub async fn gate<G: crate::exec::Gh>(
         None
     };
     let result = async {
-        let p = crate::gate::fetch_pr(gh, s, repo, pr).await?;
+        use crate::forge::Forge as _;
+        let forge = crate::forge::for_repo(gh, s, repo)?;
+        let p = forge.fetch_pr(repo, pr).await?;
         if p.merged || p.state != "open" {
             return Err(Error::Invalid(format!("{repo} #{pr} is not open")));
         }
@@ -1830,16 +1885,16 @@ pub async fn gate<G: crate::exec::Gh>(
         }
         let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
         if let Some(lock) = &lock {
-            let forge = crate::forge::for_repo(gh, s, repo)?;
             let request = ahead::Replacement::new(bus, repo, builds, lock, rules.verdicts).await?;
             let states = Box::pin(request.ready(&forge, &trees, pr, &p.head, &main)).await?;
             return Ok((p.head, main, states));
         }
         for name in rules.verdicts {
-            let st = verdict_state_with(
+            let st = verdict_state_checked(
                 Some(bus),
                 Requests::Landing(Some(builds)),
                 Some(&trees),
+                Some(&forge),
                 repo,
                 pr,
                 &name,
@@ -1895,6 +1950,7 @@ mod tests {
         let builds = GateBuilds::new(Seat::new("controller").unwrap(), "test");
         let (head, main) = ("1".repeat(40), "2".repeat(40));
         let w = Want {
+            forge: None,
             repo: "demo",
             pr: 7,
             name: "linux",
