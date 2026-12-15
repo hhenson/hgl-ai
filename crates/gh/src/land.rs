@@ -421,7 +421,12 @@ async fn land_locked<G: Gh>(
     let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
     let journal = front
         .and_then(FrontCheck::ask_key)
-        .map(|ask| service::Journal { bus, lock, ask });
+        .map(|ask| service::Journal {
+            bus,
+            lock,
+            ask,
+            recovery_base: None,
+        });
     let forge = match landing_forge(gh, s, repo, Some(bus)) {
         Ok(f) => match &journal {
             Some(journal) => f.with_head_move_journal(journal),

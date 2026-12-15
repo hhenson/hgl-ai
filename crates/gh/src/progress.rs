@@ -63,6 +63,10 @@ pub struct Progress {
     /// before dispatch. Older records lack this proof even when `sent` is false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) pre_dispatch: bool,
+    /// The exact service request that crossed the dispatch fence. A replacement
+    /// ask for the same PR and head cannot claim an earlier staged result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) service_ask: Option<String>,
     /// The id GitHub gave the accepted request, to poll.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
@@ -124,6 +128,7 @@ impl Progress {
             by,
             sent: false,
             pre_dispatch: true,
+            service_ask: None,
             uuid: None,
             last_failure: None,
             head_moved: None,

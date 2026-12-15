@@ -23,6 +23,10 @@ pub struct CheckedAsk {
 }
 
 impl CheckedAsk {
+    pub(crate) fn key(self) -> String {
+        record::key(&self.stream.to_string(), self.seq)
+    }
+
     pub(crate) fn git_clean(self, head: &str, main: &str) -> bool {
         self.head == head.as_bytes() && self.main == main.as_bytes()
     }
@@ -378,17 +382,23 @@ impl Attempt<'_> {
         }
         r.notify(s, bus, now()).await?;
         let lock = lease.as_ref().expect("acquired");
+        let key = r.key();
+        let mut recovery_base = None;
         let resume = if r.active
             && let Some(p) = progress::read(bus, &r.repo, r.pr).await?
             && p.head == r.head
             && p.by == Lander::Controller
+            && p.service_ask.as_ref().is_none_or(|owner| owner == &key)
         {
             // The provider finished both pushes. A restart between lease
             // release and the ask checkpoint must not close this silently.
-            if let Some(moved) = p.head_moved
-                && moved.ask == r.key()
+            if let Some(moved) = &p.head_moved
+                && moved.ask == key
             {
-                return Err(Error::LandingHeadMoved(moved.reason));
+                return Err(Error::LandingHeadMoved(moved.reason.clone()));
+            }
+            if p.merge().is_none() && !p.pre_dispatch && p.service_ask.is_some() {
+                recovery_base = r.main.clone();
             }
             true
         } else {
@@ -404,20 +414,21 @@ impl Attempt<'_> {
                 .finish(s, bus, now(), state, "no outstanding landing")
                 .await;
         }
-        let key = r.key();
         let journal = Journal {
             bus,
             lock,
             ask: &key,
+            recovery_base: recovery_base.as_deref(),
         };
         let adapter =
             landing_forge(self.gh, s, &r.repo, Some(bus))?.with_head_move_journal(&journal);
         let guard = Guard::new(Some(bus), Some(lock));
         let forge = forge::Guarded::new(&adapter, guard);
-        // A dispatched Git push may already be in main even though Forgejo
-        // still reports the PR open. Finish that move before any fresh report.
+        // Finish a prior push before any fresh report. Withdrawal or a
+        // changed PR removes the trigger but the original ask still owns
+        // any result left on the second host.
         let mut ask = ask;
-        if resume && ask.is_some() {
+        if resume && (ask.is_some() || recovery_base.is_some()) {
             let target = forge::LandingTarget::new(s, &r.repo, r.pr, &r.head)?;
             match adapter.resume_landing(&target, guard).await {
                 Ok(true) => ask = None,
@@ -582,9 +593,14 @@ pub(super) struct Journal<'a> {
     pub(super) bus: &'a Bus,
     pub(super) lock: &'a LandLock,
     pub(super) ask: &'a str,
+    pub(super) recovery_base: Option<&'a str>,
 }
 
 impl forge::HeadMoveJournal for Journal<'_> {
+    fn recovery_base(&self) -> Option<&str> {
+        self.recovery_base
+    }
+
     fn record<'a>(
         &'a self,
         target: &'a forge::LandingTarget,
@@ -594,7 +610,12 @@ impl forge::HeadMoveJournal for Journal<'_> {
             let mut p = progress::read(self.bus, &target.repo, target.number)
                 .await?
                 .filter(|p| {
-                    p.head == target.head && p.by == Lander::Controller && p.merge().is_none()
+                    p.head == target.head
+                        && p.by == Lander::Controller
+                        && p.merge().is_none()
+                        && p.service_ask
+                            .as_deref()
+                            .is_none_or(|owner| owner == self.ask)
                 })
                 .ok_or_else(|| crate::invalid("missing matching landing intent"))?;
             p.pre_dispatch = false;

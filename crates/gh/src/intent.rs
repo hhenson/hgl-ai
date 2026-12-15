@@ -330,12 +330,13 @@ pub fn begin(
 
 /// Fence the last point before submission. Once this write succeeds, even
 /// losing the acknowledgement cannot let a retry change the carry marker.
-pub(crate) fn dispatch(p: &Progress) -> Change {
-    if !p.pre_dispatch || p.sent {
+pub(crate) fn dispatch(p: &Progress, ask: Option<String>) -> Change {
+    if p.sent || (!p.pre_dispatch && (ask.is_none() || p.service_ask == ask)) {
         return Change::Keep;
     }
     let mut p = p.clone();
     p.pre_dispatch = false;
+    p.service_ask = ask;
     p.updated_at = hgl_ai_proto::utc_now_stamp();
     Change::Write(Box::new(p))
 }
@@ -725,7 +726,7 @@ mod tests {
             assert_eq!(updated.same_patch, !carried);
             // Dispatch accepted, acknowledgement write interrupted. The
             // durable record still has sent=false, as do legacy intents.
-            let Change::Write(in_flight) = dispatch(&prior) else {
+            let Change::Write(in_flight) = dispatch(&prior, None) else {
                 panic!("dispatch must be durable before submission")
             };
             assert!(!in_flight.sent && !in_flight.pre_dispatch);
@@ -948,7 +949,7 @@ mod tests {
             c => panic!("{c:?}"),
         }
         // A dispatch that may have reached the forge never records a later UUID.
-        let Change::Write(in_flight) = dispatch(&new) else {
+        let Change::Write(in_flight) = dispatch(&new, None) else {
             panic!("dispatch clears pre_dispatch")
         };
         match sent(&in_flight, &accepted, true, None) {

@@ -561,6 +561,9 @@ pub struct PullReview {
 
 /// Record an exceptional post-push result before the provider drops the staged ref.
 pub trait HeadMoveJournal: Sync {
+    /// Original base, only for recovery of the ask that dispatched this push.
+    fn recovery_base(&self) -> Option<&str>;
+
     fn record<'a>(
         &'a self,
         target: &'a LandingTarget,

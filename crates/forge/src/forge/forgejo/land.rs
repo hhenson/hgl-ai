@@ -110,6 +110,19 @@ struct Remotes {
     lander: String,
 }
 
+impl Remotes {
+    async fn main_holds(&self, host: &GitEndpoint, staged: &str) -> Result<bool> {
+        let Some(tip) = self
+            .ws
+            .fetch_ref_history(host, "refs/heads/main", "refs/hgl/main")
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(tip == staged || self.ws.is_ancestor(staged, &tip).await?)
+    }
+}
+
 struct ConfirmedPull {
     held: bool,
     body: String,
@@ -551,10 +564,21 @@ impl ForgejoForge<'_> {
             }
             _ => self.mark_merged(target, merge, &r.lander).await?,
         };
+        self.checkpoint_finished(target, merge, r, &finished).await;
+        Ok(finished)
+    }
+
+    async fn checkpoint_finished(
+        &self,
+        target: &LandingTarget,
+        merge: &str,
+        r: &Remotes,
+        finished: &Finished,
+    ) {
         // A restart can see a closed PR even though the new head never landed.
         // Keep the staged evidence if journaling fails and still let the caller
         // checkpoint the notice directly.
-        if let Finished::HeadMoved(reason) = &finished
+        if let Finished::HeadMoved(reason) = finished
             && let Some(journal) = self.head_move_journal
             && journal.record(target, reason).await.is_err()
         {
@@ -563,7 +587,7 @@ impl ForgejoForge<'_> {
                 number = target.number,
                 "could not journal the post-push head change"
             );
-            return Ok(finished);
+            return;
         }
         // 5. Both `main`s hold the merge: its staged ref is done with. A ref left behind is
         // harmless (it is in `main`), and is not an error of the landing.
@@ -577,7 +601,6 @@ impl ForgejoForge<'_> {
                 target.number
             );
         }
-        Ok(finished)
     }
 
     /// Mark the pull request merged by `merge`, which `main` holds, and read it back.
@@ -627,7 +650,9 @@ impl ForgejoForge<'_> {
         let head = target.head.to_ascii_lowercase();
         guard.check("reading an earlier landing").await?;
         let pr = self.landing_pull(target).await?;
-        if !pr.open || !pr.head.eq_ignore_ascii_case(&head) {
+        let changed = !pr.head.eq_ignore_ascii_case(&head);
+        let recovery_base = self.head_move_journal.and_then(|j| j.recovery_base());
+        if (changed && recovery_base.is_none()) || (!changed && !pr.open) {
             return Ok(false);
         }
         let r = self.remotes().await?;
@@ -650,23 +675,55 @@ impl ForgejoForge<'_> {
         if parents.len() != 2 || parents[1] != head {
             return Ok(false);
         }
-        guard.check("reading an earlier landing").await?;
-        let Some(main) =
-            r.ws.fetch_ref_history(&r.forge, "refs/heads/main", "refs/hgl/main")
-                .await?
-        else {
+        if let Some(base) = recovery_base
+            && parents[0] != base
+        {
             return Ok(false);
-        };
-        if main != staged && !r.ws.is_ancestor(&staged, &main).await? {
+        }
+        guard.check("reading an earlier landing").await?;
+        if !r.main_holds(&r.forge, &staged).await? {
+            // A closed PR cannot resolve a missing acknowledgement on its
+            // own. Keep the exact staged evidence until both hosts agree.
+            if changed && !pr.open {
+                return Err(Error::LandingIncomplete(
+                    "cannot verify the staged merge on the forge's main".into(),
+                ));
+            }
             return Ok(false);
         }
         self.admitted(&target.repo, guard, "finishing an earlier landing")
             .await?;
-        match self
-            .finish_moved(target, &staged, &r, guard)
-            .await
-            .map_err(unfinished)?
-        {
+        let finished = if changed {
+            // The PR can be closed at a newer head after the acknowledgement
+            // raced a push. Recover the notice only. Never push or mark again.
+            if !r.main_holds(&r.mirror, &staged).await? {
+                return Err(unfinished(invalid(
+                    "second host main does not hold the staged merge",
+                )));
+            }
+            let live =
+                super::parse_pr(&self.pr_value(&target.repo, target.number, MAX_JSON).await?)?;
+            if live.number != target.number
+                || live.base != "main"
+                || !live.head.eq_ignore_ascii_case(&pr.head)
+                || (live.merged && live.merge_commit.as_deref() != Some(&staged))
+                || (!live.merged && live.state != "open")
+            {
+                return Err(unfinished(invalid(
+                    "unconfirmed head change at acknowledgement",
+                )));
+            }
+            guard.check("recording the recovered head change").await?;
+            let finished = head_moved(target, &staged, &live.head, live.merged);
+            self.checkpoint_finished(target, &staged, &r, &finished)
+                .await;
+            finished
+        } else {
+            self.finish_moved(target, &staged, &r, guard)
+                .await
+                .map_err(unfinished)?
+        };
+        match finished {
             Finished::Marked => Ok(true),
             Finished::HeadMoved(reason) => Err(Error::LandingHeadMoved(reason)),
         }

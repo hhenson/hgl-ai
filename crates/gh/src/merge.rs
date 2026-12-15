@@ -195,7 +195,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
                 lock,
                 &self.target.repo,
                 self.target.number,
-                &crate::intent::dispatch(record),
+                &crate::intent::dispatch(record, self.checked_ask.map(|(_, ask)| ask.key())),
             )
             .await?;
         }
