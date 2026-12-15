@@ -410,6 +410,18 @@ enum Retirement {
     WrongBuilder,
 }
 
+async fn last_build_delivery(bus: &Bus, inbox: Seat, expected: usize) -> ActiveBuild {
+    let (mut notes, _) = bus.read_page(&[inbox], 1, expected + 1).await.unwrap();
+    assert_eq!(notes.len(), expected);
+    let delivery = notes.pop().unwrap();
+    let job: BuildJob = serde_json::from_str(&delivery.note.body).unwrap();
+    job.check(&delivery.note).unwrap();
+    ActiveBuild {
+        seq: delivery.seq,
+        job,
+    }
+}
+
 async fn move_running_attempt(t: &Rig, active: &ActiveBuild) -> Summary {
     let bus = &t.r.b;
     let source = Rig::idle_builder(&t.r).await;
@@ -420,11 +432,7 @@ async fn move_running_attempt(t: &Rig, active: &ActiveBuild) -> Summary {
     crate::power::recover_build(bus, &t.s, &source, active)
         .await
         .unwrap();
-    let (seq, job, _, _) = bus
-        .builder_inbox_jobs(&spare.inbox, true)
-        .await
-        .unwrap()
-        .remove(0);
+    let ActiveBuild { seq, job } = last_build_delivery(bus, spare.inbox, 1).await;
     assert_eq!(job, active.job);
     let mut run = t.run(&job).await;
     assert_eq!(run.host, spare.label);
@@ -448,15 +456,11 @@ async fn retire_third_attempt(t: &Rig, stopped: bool) -> (Fixture, ActiveBuild) 
             .unwrap();
     }
     t.reconcile(&mut coord, false).await.unwrap();
-    let inbox = builder_inbox("parked").unwrap();
-    let (seq, job, _, _) = bus
-        .builder_inbox_jobs(&inbox, true)
-        .await
-        .unwrap()
-        .remove(2);
-    let mut run = t.run(&job).await;
+    let active = last_build_delivery(bus, builder_inbox("parked").unwrap(), 3).await;
+    let ActiveBuild { seq, job } = &active;
+    let mut run = t.run(job).await;
     run.status = BuildStatus::Running;
-    assert!(runs::run_put_claimed(bus, &run, &job, seq).await.unwrap());
+    assert!(runs::run_put_claimed(bus, &run, job, *seq).await.unwrap());
 
     let mut fx = t.queue_forge(false);
     fx.s = without_receipts(fx.s, &["demo"]);
@@ -466,7 +470,7 @@ async fn retire_third_attempt(t: &Rig, stopped: bool) -> (Fixture, ActiveBuild) 
     });
     if stopped {
         look_at_ready(&fx, bus, None).await;
-        assert!(runs::cancelling(&t.run(&job).await));
+        assert!(runs::cancelling(&t.run(job).await));
     } else {
         // Interrupt retirement after the dispatch CAS, before the run CAS.
         let pause = bus.pause_write_fixture(&hgl_ai_proto::build::run_key(&job.id), 0);
@@ -475,7 +479,7 @@ async fn retire_third_attempt(t: &Rig, stopped: bool) -> (Fixture, ActiveBuild) 
             () = look_at_ready(&fx, bus, None) => panic!("missed run CAS"),
         }
     }
-    (fx, ActiveBuild { seq, job })
+    (fx, active)
 }
 
 async fn retiring_third_attempt(case: Retirement) {
