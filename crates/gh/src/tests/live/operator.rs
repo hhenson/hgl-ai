@@ -549,6 +549,30 @@ async fn a_duplicate_land_ask_keeps_its_sol_approval() {
     let after = b.state_get(&key).await.unwrap().unwrap();
     assert_eq!(after.value, before.value);
     assert_eq!(after.revision, before.revision);
+
+    // A second duplicate captured M1, but M2 won and published its new
+    // citations before the duplicate read the open queue.
+    let mut replacement: SolApproval = serde_json::from_str(&after.value).unwrap();
+    replacement.main = "b".repeat(40);
+    SolApproval::record(&b, "alpha", 7, after.revision, Some(replacement))
+        .await
+        .unwrap();
+    let mut newest = ask("alpha");
+    newest.body.push_str("\nBuilds: 123abc");
+    b.send(&newest).await.unwrap();
+    let result = fx
+        .run(land::check::record_ask_review_at(
+            &forge,
+            &fx.s,
+            &b,
+            &open[0],
+            Some(&"a".repeat(40)),
+            Some(after),
+        ))
+        .await;
+    assert!(result.unwrap_err().to_string().contains("approval changed"));
+    let queued = land::queue::history(&b, &fx.s).await.unwrap();
+    assert_eq!(queued[0].body, newest.body);
 }
 
 #[tokio::test]

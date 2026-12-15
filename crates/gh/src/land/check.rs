@@ -2280,10 +2280,23 @@ pub async fn record_ask_review(
     ask: &LandAsk,
     verified_main: Option<&str>,
 ) -> Result<()> {
-    let LandAsk { repo, pr, head, .. } = ask;
     // A replacement must still own the revision it validated against. On
     // conflict refuse publication so a retry checks the new target afresh.
-    let record = bus.state_get(&policy::SolApproval::key(repo, *pr)).await?;
+    let record = bus
+        .state_get(&policy::SolApproval::key(&ask.repo, ask.pr))
+        .await?;
+    record_ask_review_at(forge, s, bus, ask, verified_main, record).await
+}
+
+pub(crate) async fn record_ask_review_at(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    ask: &LandAsk,
+    verified_main: Option<&str>,
+    record: Option<hgl_ai_bus::StateEntry>,
+) -> Result<()> {
+    let LandAsk { repo, pr, head, .. } = ask;
     let revision = record.as_ref().map_or(0, |r| r.revision);
     let mut asks = queue::history(bus, s).await?;
     // The queue coalesces by head. The review decision also depends on
@@ -2300,6 +2313,15 @@ pub async fn record_ask_review(
             && saved.head == *head
             && Some(&saved.main) == base.as_ref()
         {
+            // This no-op skips the conditional write below. A replacement
+            // during the queue read must still invalidate the duplicate.
+            if bus
+                .state_get(&policy::SolApproval::key(repo, *pr))
+                .await?
+                .is_none_or(|current| current.revision != revision)
+            {
+                return Err(crate::invalid("Land approval changed during duplicate ask"));
+            }
             return Ok(());
         }
         // Only this replacement can ignore its own open ask at item 8.
