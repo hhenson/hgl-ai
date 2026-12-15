@@ -1,5 +1,6 @@
 use super::*;
 use crate::builds::ahead::Coordinator;
+use hgl_ai_bus::power::ActiveBuild;
 use hgl_ai_proto::{Family, Verdict};
 use serde_json::{Value, json};
 
@@ -371,19 +372,70 @@ async fn replaced_heads_stop_coordinator_ahead_jobs_without_another_ready() {
 
 #[tokio::test]
 async fn train_recovers_a_retiring_third_attempt_before_the_sweep() {
-    restored_third_attempt(false).await;
+    retiring_third_attempt(Retirement::Restored).await;
 }
 
 #[tokio::test]
 async fn train_exhausts_a_third_attempt_when_the_stop_won() {
-    restored_third_attempt(true).await;
+    retiring_third_attempt(Retirement::Stopped).await;
 }
 
-async fn restored_third_attempt(stopped: bool) {
-    use super::super::{at_ready::look_at_ready, train::test_car};
-    use crate::train::{CarGate, GateAdapter, Inspect};
+#[tokio::test]
+async fn train_adopts_a_shared_third_attempt_after_the_origin_returns() {
+    retiring_third_attempt(Retirement::Shared).await;
+}
 
-    let t = Rig::start(false).await;
+#[tokio::test]
+async fn train_refuses_a_shared_third_attempt_while_the_origin_is_superseded() {
+    retiring_third_attempt(Retirement::Superseded).await;
+}
+
+#[tokio::test]
+async fn train_follows_a_third_attempt_handed_off_between_placement_and_run_reads() {
+    retiring_third_attempt(Retirement::Handoff).await;
+}
+
+#[tokio::test]
+async fn train_rejects_an_unconfirmed_builder_change_on_a_retiring_third_attempt() {
+    retiring_third_attempt(Retirement::WrongBuilder).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+    Restored,
+    Stopped,
+    Shared,
+    Superseded,
+    Handoff,
+    WrongBuilder,
+}
+
+async fn move_running_attempt(t: &Rig, active: &ActiveBuild) -> Summary {
+    let bus = &t.r.b;
+    let source = Rig::idle_builder(&t.r).await;
+    let mut spare = source.clone();
+    spare.label = "spare".into();
+    spare.inbox = builder_inbox(&spare.label).unwrap();
+    bus.builder_put(&spare).await.unwrap();
+    crate::power::recover_build(bus, &t.s, &source, active)
+        .await
+        .unwrap();
+    let (seq, job, _, _) = bus
+        .builder_inbox_jobs(&spare.inbox, true)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(job, active.job);
+    let mut run = t.run(&job).await;
+    assert_eq!(run.host, spare.label);
+    run.status = BuildStatus::Running;
+    assert!(runs::run_put_claimed(bus, &run, &job, seq).await.unwrap());
+    run
+}
+
+async fn retire_third_attempt(t: &Rig, stopped: bool) -> (Fixture, ActiveBuild) {
+    use super::super::at_ready::look_at_ready;
+
     let bus = &t.r.b;
     let mut coord = Coordinator::default();
     t.review(7, &t.r.head, Verdict::Clean).await;
@@ -396,14 +448,22 @@ async fn restored_third_attempt(stopped: bool) {
             .unwrap();
     }
     t.reconcile(&mut coord, false).await.unwrap();
-    let job = t.jobs().await.remove(2);
+    let inbox = builder_inbox("parked").unwrap();
+    let (seq, job, _, _) = bus
+        .builder_inbox_jobs(&inbox, true)
+        .await
+        .unwrap()
+        .remove(2);
     let mut run = t.run(&job).await;
     run.status = BuildStatus::Running;
-    assert!(runs::run_put_claimed(bus, &run, &job, 1).await.unwrap());
+    assert!(runs::run_put_claimed(bus, &run, &job, seq).await.unwrap());
 
     let mut fx = t.queue_forge(false);
-    fx.api
-        .set(|r| r.pulls.get_mut(&7).unwrap().head = MERGE.into());
+    fx.s = without_receipts(fx.s, &["demo"]);
+    fx.api.set(|r| {
+        r.commit(MERGE, &t.main);
+        r.pulls.get_mut(&7).unwrap().head = MERGE.into();
+    });
     if stopped {
         look_at_ready(&fx, bus, None).await;
         assert!(runs::cancelling(&t.run(&job).await));
@@ -415,12 +475,36 @@ async fn restored_third_attempt(stopped: bool) {
             () = look_at_ready(&fx, bus, None) => panic!("missed run CAS"),
         }
     }
+    (fx, ActiveBuild { seq, job })
+}
 
-    // H1 returns. The train inspects before the next coordinator sweep.
-    fx.api
-        .set(|r| r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head));
-    fx.s = without_receipts(fx.s, &["demo"]);
-    let car = test_car(7, &t.r.head);
+async fn retiring_third_attempt(case: Retirement) {
+    use super::super::train::test_car;
+    use crate::train::{CarGate, GateAdapter, Inspect};
+    use Retirement::*;
+
+    let t = Rig::start(false).await;
+    let bus = &t.r.b;
+    let (fx, active) = retire_third_attempt(&t, case == Stopped).await;
+    let job = &active.job;
+    let mut run = t.run(job).await;
+
+    // PR 6 wants the same pair. Only the writer can confirm whether PR 7
+    // returned to H1 before the next coordinator sweep.
+    let shared = matches!(case, Shared | Superseded);
+    fx.api.set(|r| {
+        if case != Superseded {
+            r.pulls.get_mut(&7).unwrap().head.clone_from(&t.r.head);
+        }
+        if shared {
+            r.pull(6, &t.r.head);
+        }
+    });
+    if case == WrongBuilder {
+        run.host = "spare".into();
+        runs::run_put(bus, &run).await.unwrap();
+    }
+    let car = test_car(if shared { 6 } else { 7 }, &t.r.head);
     let mut gate = GateAdapter {
         gh: &fx.gh,
         settings: &fx.s,
@@ -429,18 +513,34 @@ async fn restored_third_attempt(stopped: bool) {
         url: &t.git.url,
         builds: None,
     };
-    let expected = if stopped {
-        CarGate::Failed(crate::gate::GateFailure::BuildNotRun)
-    } else {
-        CarGate::BuildWait
+    let lost = CarGate::Failed(crate::gate::GateFailure::BuildNotRun);
+    let (reader, writer) = match case {
+        Restored | Shared | Handoff => (CarGate::BuildWait, CarGate::BuildWait),
+        Superseded => (CarGate::BuildWait, lost),
+        Stopped | WrongBuilder => (lost.clone(), lost),
     };
     let key = bus.state_keys("gate.build.").await.unwrap().remove(0);
     let revision = bus.state_get(&key).await.unwrap().unwrap().revision;
-    let before = runs::run_revision(bus, &job.id).await.unwrap();
-    assert_eq!(
-        fx.run(Box::pin(gate.inspect(&car, &t.main))).await.unwrap(),
-        expected
-    );
+    let mut before = runs::run_revision(bus, &job.id).await.unwrap();
+    let inspect = fx.run(Box::pin(gate.inspect(&car, &t.main)));
+    let result = if case == Handoff {
+        let pause = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let mut read = Box::pin(
+            crate::builds::AFTER_PLACEMENT
+                .scope(std::cell::Cell::new(Some(pause.clone())), inspect),
+        );
+        tokio::select! {
+            _ = pause.wait() => {}
+            result = &mut read => panic!("missed placement read: {result:?}"),
+        }
+        run = move_running_attempt(&t, &active).await;
+        before = runs::run_revision(bus, &job.id).await.unwrap();
+        let (_, result) = tokio::join!(pause.wait(), read);
+        result
+    } else {
+        inspect.await
+    };
+    assert_eq!(result.unwrap(), reader);
     assert_eq!(
         bus.state_get(&key).await.unwrap().unwrap().revision,
         revision
@@ -452,19 +552,20 @@ async fn restored_third_attempt(stopped: bool) {
         .unwrap();
     let builds = controller_builds();
     gate.builds = Some((&builds, &lock));
-    assert_eq!(
-        fx.run(Box::pin(gate.inspect(&car, &t.main))).await.unwrap(),
-        expected
-    );
+    let result = fx.run(Box::pin(gate.inspect(&car, &t.main))).await.unwrap();
     lock.release().await;
-    if !stopped {
-        let dispatch: Value =
-            serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
-        assert_eq!(dispatch["asked"]["id"], job.id);
-        assert_eq!(dispatch["asked"]["asks"], 3);
+    assert_eq!(result, writer);
+    let dispatch: Value =
+        serde_json::from_str(&bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(dispatch["asked"]["id"], job.id);
+    assert_eq!(dispatch["asked"]["asks"], 3);
+    if writer == CarGate::BuildWait {
         assert!(dispatch.get("retiring").is_none());
         assert!(dispatch.get("asked_ahead").is_none());
-        assert_eq!(t.run(&job).await, run);
+        assert_eq!(t.run(job).await, run);
+    } else {
+        assert_eq!(dispatch["retiring"], true);
+        assert_eq!(dispatch["asked_ahead"], true);
     }
     assert_eq!(t.jobs().await.len(), 3);
     t.r.stop().await;

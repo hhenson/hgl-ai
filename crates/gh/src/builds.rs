@@ -1277,6 +1277,11 @@ async fn take_over(
     }))
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    pub(crate) static AFTER_PLACEMENT: std::cell::Cell<Option<Arc<tokio::sync::Barrier>>>;
+}
+
 async fn resolve(
     bus: &Bus,
     requests: Requests<'_>,
@@ -1361,21 +1366,40 @@ async fn resolve(
     }
     let value = value.as_ref();
     let a = dispatch.as_ref().map(|d| &d.asked);
-    let observed = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
-    let moved = observed.as_ref().is_some_and(|(_, _, moved)| *moved);
-    let observed = observed
+    let placement = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
+    #[cfg(all(test, feature = "integration-tests"))]
+    if let Ok(Some(pause)) = AFTER_PLACEMENT.try_with(std::cell::Cell::take) {
+        pause.wait().await;
+        pause.wait().await;
+    }
+    let moved = placement.as_ref().is_some_and(|(_, _, moved)| *moved);
+    let observed = placement
         .as_ref()
         .map(|(id, label, _)| (*id, label.as_str()));
     let run = match observed {
-        Some((id, label)) => store::run_get(bus, id)
-            .await
-            .map_err(store_err)?
-            .filter(|s| {
-                s.repo == w.repo
-                    && s.head.as_deref() == Some(w.head)
-                    && s.base.as_deref() == Some(w.main)
-                    && s.host == label
-            }),
+        Some((id, label)) => {
+            let run = store::run_get(bus, id)
+                .await
+                .map_err(store_err)?
+                .filter(|s| {
+                    s.repo == w.repo
+                        && s.head.as_deref() == Some(w.head)
+                        && s.base.as_deref() == Some(w.main)
+                });
+            // A handoff can commit between the placement and summary reads.
+            // Retry the whole lookup only if the verified placement changed.
+            if train
+                && run.as_ref().is_some_and(|s| s.host != label)
+                && Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?
+                    != placement
+            {
+                return Err(Error::Bus(BusError::Conflict {
+                    key: pair.into(),
+                    expected: revision,
+                }));
+            }
+            run.filter(|s| s.host == label)
+        }
         None => None,
     };
     let retiring = dispatch.as_ref().is_some_and(|d| d.retiring);
@@ -1426,15 +1450,13 @@ async fn resolve(
             .as_ref()
             .is_some_and(|s| matches!(s.status, BuildStatus::NotRun | BuildStatus::Stopped))
             || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
-        // The train reads before its writer can verify the restored head.
-        // Judge the original PR's recoverable run by the usual loss checks
-        // below. Only the verified writer can release the retirement.
+        // Any PR sharing this pair can wait for the train writer to check
+        // the originating PR's head. Only that writer can adopt the run.
         let pending_recovery = retiring
             && matches!(requests, Requests::Train(None))
             && dispatch.as_ref().zip(run.as_ref()).is_some_and(|(d, run)| {
-                d.pr == Some(w.pr)
-                    && d.owned()
-                        .is_some_and(|a| at_ready::coordinator_run(d, &a, run))
+                d.owned()
+                    .is_some_and(|a| at_ready::coordinator_run(d, &a, run))
             });
         if retiring && !pending_recovery {
             lost = Some(format!("{id} on {label} is retiring"));
