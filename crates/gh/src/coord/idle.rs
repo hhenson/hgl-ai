@@ -156,15 +156,22 @@ impl Snapshot {
         });
     }
 
-    async fn reconcile_controller(&mut self, bus: &Bus, recipient: &Seat) -> Result<()> {
-        let Some(alert) = self.controller.as_mut() else {
-            return Ok(());
+    async fn reconcile_controller(
+        &mut self,
+        bus: &Bus,
+        recipient: &Seat,
+        revision: u64,
+    ) -> Result<u64> {
+        let Some(alert) = self.controller.as_ref() else {
+            return Ok(revision);
         };
         let Some(position) = &alert.position else {
-            return Ok(());
+            return Ok(revision);
         };
-        // Close the old broker position before saving any superseding observation.
-        // A delayed publisher can no longer send there once the position is closed.
+        // Advance the snapshot revision before closing the broker position so the
+        // old scan also loses authority to post owner reports. Keep the position
+        // in the saved snapshot so another scan can resume recovery if interrupted.
+        let revision = self.save(bus, revision).await?;
         match bus
             .close_note_position(
                 Some(&position.stream_created),
@@ -175,11 +182,16 @@ impl Snapshot {
             .await?
         {
             Some(true) => self.controller_sent(),
-            Some(false) => alert.position = None,
+            Some(false) => {
+                self.controller
+                    .as_mut()
+                    .expect("reserved controller alert")
+                    .position = None;
+            }
             // The history is inconclusive. Keep the position until the set changes.
             None => {}
         }
-        Ok(())
+        Ok(revision)
     }
 
     fn controller_sent(&mut self) {
@@ -279,8 +291,8 @@ async fn check(
         return Ok(());
     }
     snapshot.restore_controller(previous_revision);
-    snapshot
-        .reconcile_controller(bus, &settings.controller)
+    let previous_revision = snapshot
+        .reconcile_controller(bus, &settings.controller, previous_revision)
         .await?;
     let (hosts, trees, holds) =
         tokio::join!(bus.hosts(), bus.trees(), bus.state_get(dispatch_hold::KEY));
@@ -831,6 +843,57 @@ mod tests {
                     .is_empty(),
                 "a superseded scan posted an owner report for the held seat"
             );
+        }
+
+        #[tokio::test]
+        async fn closing_a_position_fences_the_old_owner_report_before_the_hold_is_saved() {
+            let Some(hub) = hub() else { return };
+            let script = Script::new(bus(&hub).await);
+            let bus = &script.bus;
+            script.defer_controller_until_owner_due().await;
+
+            let publish = bus.pause_write_fixture(&script.settings.controller.subject(), 0);
+            let older = script.scan(60);
+            tokio::pin!(older);
+            tokio::select! {
+                _ = publish.wait() => {}
+                result = &mut older => panic!("publish did not reach the barrier: {result:?}"),
+            }
+            let (_, reserved_sequence) = bus.notes_tail().await.unwrap();
+            let mut holds = dispatch_hold::Holds::default();
+            holds.add(script.hold(None, &["w1"])).unwrap();
+            script.save_holds(&holds).await;
+
+            // The first write claims the revision. Pause the subsequent hold-aware save.
+            let save = bus.pause_write_fixture(DISPATCH_IDLE_STATE_KEY, 1);
+            let newer = script.scan(61);
+            tokio::pin!(newer);
+            tokio::select! {
+                _ = save.wait() => {}
+                result = &mut newer => panic!("hold-aware save did not reach the barrier: {result:?}"),
+            }
+            assert!(bus.notes_tail().await.unwrap().1 > reserved_sequence);
+            let (_, older_result) = tokio::join!(publish.wait(), &mut older);
+            older_result.unwrap();
+            let (_, newer_result) = tokio::join!(save.wait(), &mut newer);
+            newer_result.unwrap();
+
+            let reports = hgl_ai_owner::statuses(bus, DateTime::UNIX_EPOCH, 10)
+                .await
+                .unwrap();
+            let saved = bus
+                .state_get(DISPATCH_IDLE_STATE_KEY)
+                .await
+                .unwrap()
+                .unwrap();
+            let snapshot: Snapshot = serde_json::from_str(&saved.value).unwrap();
+            assert_eq!(
+                (reports.len(), snapshot.seats.len()),
+                (0, 0),
+                "the older scan must skip the owner report and leave the hold-aware snapshot current"
+            );
+            assert!(script.notes().await.is_empty());
+            assert!(snapshot.controller.is_none());
         }
 
         #[tokio::test]
