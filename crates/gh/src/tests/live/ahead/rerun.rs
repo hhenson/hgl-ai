@@ -676,7 +676,7 @@ async fn rerun_requires_projection_support_on_reoffer_and_sleep_recovery() {
     let source = request::load(bus, old.clone()).await.unwrap();
     let q = source.queued.iter().find(|q| q.seq == seq).unwrap();
     assert!(
-        !crate::power::reoffer::commit(bus, &source, q, &peer)
+        !crate::power::reoffer::commit(bus, &source, q, &peer, 0)
             .await
             .unwrap()
     );
