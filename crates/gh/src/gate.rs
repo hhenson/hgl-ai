@@ -3358,10 +3358,6 @@ async fn merge_step<F: Forge>(
     {
         p.hosted_advisory = advisory.map(str::to_owned);
     }
-    let mut rec = match &begun.change {
-        Change::Write(p) => Some(p.as_ref().clone()),
-        _ => record,
-    };
     // The lease's max age, read before the request.
     let lease = match (lock, bus) {
         (Some(_), Some(b)) => Some(b.locks_max_age().await?),
@@ -3377,8 +3373,19 @@ async fn merge_step<F: Forge>(
         Err(Error::Held { until, .. }) => return held(&until),
         Err(e) => return Err(e),
     }
+    if let (Some(previous), Some(bus), Some(lock)) = (&record, bus, lock)
+        && previous.closed_stage.is_some()
+        && !Box::pin(intent::archive_closure(bus, lock, repo, number, previous)).await?
+    {
+        return Landing::Blocked("previous Land ask still active".into())
+            .outcome(repo, number, head);
+    }
     // The intent first, fenced: no request when it cannot be written.
     change(&begun.change).await?;
+    let mut rec = match &begun.change {
+        Change::Write(p) => Some(p.as_ref().clone()),
+        _ => record,
+    };
     if opts.by == Lander::Coordinator {
         let checked = Guarded::new(forge, g);
         let safe = async {

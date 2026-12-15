@@ -249,6 +249,27 @@ pub fn key(repo: &str, pr: u64) -> String {
     format!("landing.{repo}.{pr}")
 }
 
+/// Previous heads pushed to both mains but never acknowledged. Kept apart
+/// from the live intent so that its refusal or retirement cannot erase them.
+pub(crate) type ClosedPushes = std::collections::BTreeMap<String, String>;
+
+pub(super) fn closed_key(repo: &str, pr: u64) -> String {
+    format!("landing.{repo}.closed-{pr}")
+}
+
+pub(crate) async fn closed_pushes(bus: &Bus, repo: &str, pr: u64) -> Result<ClosedPushes> {
+    let Some(entry) = bus.state_get(&closed_key(repo, pr)).await? else {
+        return Ok(ClosedPushes::new());
+    };
+    let pushes: ClosedPushes = serde_json::from_str(&entry.value)
+        .map_err(|_| crate::invalid("unreadable closed landing history"))?;
+    for (head, merge) in &pushes {
+        hgl_ai_proto::check_head(head)?;
+        hgl_ai_proto::check_head(merge)?;
+    }
+    Ok(pushes)
+}
+
 pub async fn read(bus: &Bus, repo: &str, pr: u64) -> Result<Option<Progress>> {
     #[cfg(test)]
     fault(bus, "read").await?;

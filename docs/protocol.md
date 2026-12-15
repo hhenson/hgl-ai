@@ -1004,6 +1004,7 @@ standing Ready while it is retained.
 | `forge.fixes.log` | forge doctor (the `forge-backup` role) | One JSON line per actual provisioning change: stable ID, UTC time, manual or scheduled trigger, the failed checks found and the change put back. Retrying the same line is idempotent; scheduled clean passes append nothing (FORGE-4, I1d). |
 | `controller.runbook`, `controller.runbook.r<N>` | `hgl-ai runbook publish`, as the lander only | The controller's runbook and fleet policy, one versioned JSON document (docs/owner.md §5); `.r<N>` keeps each revision. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","hosted_advisory","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. An optional `hosted_advisory` keeps the gate's report for the landed note. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
+| `landing.<repo>.closed-<pr>` | landing gate | Map of earlier closed heads to the merge SHA verified on both mains. The landing lock fences writes. |
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
 | `landing.<repo>.t` | acting train passes | JSON `{"cars","pending","left","view"}`: the durable train (cars in landing order, the pending merge/reset/sendback operation, departures with their reason) and `view.rows`, the console's rows as the last pass published them (the same JSON as a `# car` line). Written under the landing lock and fenced by the landing epoch (hgl-ai#765), then mirrored under the same fence to `train.<repo>`. Readers fall back to `train.<repo>` only while `landing.<repo>.t` has never been written. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
@@ -1179,7 +1180,11 @@ If both hosts hold the staged merge and the original head closes or changes
 base without acknowledgement, the service keeps `closed_stage` in the PR's
 landing record. This closed state preserves the ask and merge SHA after the
 ask expires. Only an acknowledgement of that SHA at that head into `main`
-allows the landing steps to run. A retarget never authorizes mirror repair.
+allows the landing steps for that push to run. A retarget never authorizes
+mirror repair. A reopened PR at a new head into `main` goes through the
+normal gate. Once the old ask is inactive, the gate saves its head and SHA
+under `closed-<pr>` before replacing the intent. The archive guards against
+conflicting acknowledgements even if the new attempt fails or retires.
 
 The other record states (crates/gh/src/intent.rs, the table on hgl-ai#123): none; an
 intent, new (written by this attempt, no request of it may be in); an intent, sent (a

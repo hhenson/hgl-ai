@@ -248,6 +248,7 @@ async fn direct_land(r: &Rig) -> crate::land::Landing {
                 &r.head,
                 &crate::land::LandOpts {
                     lock_wait: Duration::ZERO,
+                    timeout: Duration::ZERO,
                     ..Default::default()
                 },
             )),
@@ -357,6 +358,114 @@ async fn direct_land_still_requires_the_recorded_merge_after_terminal_closure() 
         crate::gate::Kind::Blocked
     );
     assert_publication(&r, &main, true).await;
+}
+
+async fn reopen(r: &mut Rig, main: &str) {
+    let repos = &r.fx.repos;
+    git(
+        &repos.forge,
+        &["update-ref", "refs/pull/7/head", main, &r.head],
+    );
+    r.head = repos.push_to_pull(7);
+    r.fx.fake.set(|repo| repo.issue(7).closed = false);
+    r.verdict(main, "pass").await;
+}
+
+async fn assert_reopened_landing(r: &Rig, old_merge: &str) {
+    let merge = assert_landed_once(&r.fx, 7, old_merge);
+    assert_eq!(r.fx.repos.landings(), 2);
+    assert_eq!(posts(r), 1);
+    assert_eq!(logged(&r.b, 7).await, [merge]);
+    assert!(r.b.build_keys("run.").await.unwrap().is_empty());
+    let old_head = &r.fx.repos.parents(&r.fx.repos.forge, old_merge)[1];
+    assert_eq!(
+        crate::progress::closed_pushes(&r.b, "alpha", 7)
+            .await
+            .unwrap(),
+        BTreeMap::from([(old_head.clone(), old_merge.to_string())])
+    );
+}
+
+#[tokio::test]
+async fn reopened_service_ask_needs_fresh_reviews_and_lands_once() {
+    let (mut r, main) = Box::pin(lost_closure_checkpoint()).await;
+    r.round().await;
+    assert_closed_stage(&r, &main).await;
+    reopen(&mut r, &main).await;
+    let old = intent(&r).await;
+    r.ask().await;
+    r.round().await;
+    assert_eq!(intent(&r).await, old);
+    assert_publication(&r, &main, false).await;
+    r.receipt(&r.head).await;
+    r.round().await;
+    r.round().await;
+    let records = r.records().await;
+    let state = |head: &str| records.iter().find(|v| v["head"] == head).unwrap();
+    assert_eq!(state(&old.head)["state"], "closed");
+    assert_eq!(state(&r.head)["state"], "landed", "{records:?}");
+    assert_reopened_landing(&r, &main).await;
+}
+
+#[tokio::test]
+async fn reopened_direct_land_needs_fresh_reviews_and_lands_once() {
+    let (mut r, main) = Box::pin(lost_closure_checkpoint()).await;
+    r.round().await;
+    assert_closed_stage(&r, &main).await;
+    reopen(&mut r, &main).await;
+    let old = intent(&r).await;
+    assert!(!direct_land(&r).await.outcome.is_landed());
+    assert_eq!(intent(&r).await, old);
+    assert_publication(&r, &main, false).await;
+    r.receipt(&r.head).await;
+    let landed = direct_land(&r).await;
+    assert!(landed.outcome.is_landed(), "{landed:?}");
+    r.round().await;
+    assert_eq!(
+        direct_land(&r).await.outcome.kind(),
+        crate::gate::Kind::AlreadyMerged
+    );
+    assert_reopened_landing(&r, &main).await;
+}
+
+#[tokio::test]
+async fn reopened_head_waits_for_the_old_ask_and_recovers_a_failed_intent_write() {
+    let (mut r, main) = Box::pin(lost_closure_checkpoint()).await;
+    reopen(&mut r, &main).await;
+    let old = intent(&r).await;
+    r.receipt(&r.head).await;
+    let attempt = direct_land(&r).await;
+    assert_eq!(attempt.outcome.kind(), crate::gate::Kind::Blocked);
+    assert!(
+        attempt
+            .outcome
+            .line
+            .contains("previous Land ask still active")
+    );
+    assert_eq!(intent(&r).await, old);
+    r.round().await;
+    assert_closed_stage(&r, &main).await;
+    Box::pin(retry_reopened_intent(&r, &main)).await;
+}
+
+async fn retry_reopened_intent(r: &Rig, main: &str) {
+    let old = intent(r).await;
+    r.ask().await;
+    // Interrupt between the fenced archive and replacement intent writes.
+    r.b.state_put("test.fault.intent", "1").await.unwrap();
+    r.round().await;
+    assert_eq!(intent(r).await, old);
+    assert_eq!(
+        crate::progress::closed_pushes(&r.b, "alpha", 7)
+            .await
+            .unwrap()[&old.head],
+        main
+    );
+    assert_publication(r, main, false).await;
+    r.b.state_del("test.fault.intent").await.unwrap();
+    r.round().await;
+    r.round().await;
+    assert_reopened_landing(r, main).await;
 }
 
 #[tokio::test]

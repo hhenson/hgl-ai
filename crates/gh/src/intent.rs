@@ -24,6 +24,7 @@
 //! | 5a | Intent | verdict WAIT, rule 3 | same | keep, whatever the PUT said |
 //! | PC-10 | Intent | both mains confirmed, original head closed or retargeted unmerged | Closed | retain the staged SHA across ask retirement |
 //! | PC-10 | Closed | forge confirms that SHA at the original head into main | Merged | keep the closure otherwise |
+//! | PC-10 | Closed | reopened on main at another reviewed head | Intent, new | archive the old push before replacing the record |
 //! | 6 | Intent + uuid | the poll of that uuid failed, verdict REFUSED | none active | retain the failed intent for diagnosis |
 //! | 7 | Intent | poll pending at the deadline | Intent | keep; WAIT |
 //! | 8 | Intent | verdict OBSOLETE (rule 2, 7, `C` empty), or open at another head, on entry or at the read back | none | delete (any lander) |
@@ -301,6 +302,9 @@ pub fn begin(
     };
     match (state_of(record), record) {
         (State::None, _) => Ok(fresh(Progress::intent_by(head, by))),
+        (State::Closed, Some(p)) if !p.head.eq_ignore_ascii_case(head) => {
+            Ok(fresh(Progress::intent_by(head, by)))
+        }
         (State::New | State::Sent, Some(p)) if p.head.eq_ignore_ascii_case(head) => {
             if p.by != by && by != Lander::Controller {
                 return Err(format!(
@@ -333,6 +337,42 @@ pub fn begin(
         // Not after a MERGE verdict (rules 1, 6); never rewritten (row 18).
         (s, _) => Err(format!("its landing record is {s:?}; left as it is")),
     }
+}
+
+/// Write before replacing the closed record. Losing the lease between the
+/// two fenced writes leaves both copies and a retry can safely repeat this.
+pub(crate) async fn archive_closure(
+    bus: &Bus,
+    lock: &LandLock,
+    repo: &str,
+    pr: u64,
+    prior: &Progress,
+) -> Result<bool> {
+    let closed = prior
+        .verified_closure()
+        .ok_or_else(|| crate::invalid("invalid closed landing"))?;
+    if Box::pin(crate::land::service::dispatch_active(
+        bus,
+        repo,
+        pr,
+        &prior.head,
+        &closed.ask,
+    ))
+    .await?
+    {
+        return Ok(false);
+    }
+    let mut pushes = Box::pin(progress::closed_pushes(bus, repo, pr)).await?;
+    if let Some(merge) = pushes.get(&prior.head) {
+        if !merge.eq_ignore_ascii_case(&closed.merge) {
+            return Err(crate::invalid("conflicting closed landing history"));
+        }
+        return Ok(true);
+    }
+    pushes.insert(prior.head.clone(), closed.merge.clone());
+    let text = serde_json::to_string(&pushes).expect("closed push history encodes");
+    Box::pin(lock.record_write(bus, &progress::closed_key(repo, pr), Some(&text))).await?;
+    Ok(true)
 }
 
 /// Fence the last point before submission. Once this write succeeds, even

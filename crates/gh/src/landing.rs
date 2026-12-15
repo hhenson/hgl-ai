@@ -1,7 +1,7 @@
 //! One landing verdict (hgl-ai#123; the architect's design on #123, "One landing
 //! verdict"). GitHub's pull request, the hub's landing record and `landed.log` are read at
 //! three points under the landing lock (on entry, right before the intent is written, and
-//! after the merge request), and one pure function, [`verdict`], decides from them what
+//! after the merge request), and one pure function, `verdict_with_history`, decides what
 //! the landing may do. [`Verdict::outcome`] is the only mapping from a verdict to an
 //! outcome; no call site reads the claims or decides from them itself.
 //!
@@ -14,7 +14,8 @@
 //! | 0a | a read failed, and a merge is evidenced (reported merged, or read merged as intended) | | | PARTIAL |
 //! | 0b | a read failed, otherwise | | | the error |
 //! | 1 | any | record unreadable, or `C` has two commits | | BLOCKED |
-//! | 1a | no exact acknowledgement of the staged merge into main | recorded closure | | BLOCKED |
+//! | 1a | same head without exact acknowledgement or same merge at another head | archived push | | BLOCKED |
+//! | 1b | no exact acknowledgement of the staged merge into main | recorded closure | | BLOCKED except a new open head into main at gate entry |
 //! | 2 | merged at another head or base | | | BLOCKED (OBSOLETE with `C` empty) |
 //! | 3 | merged as intended, no merge commit shown | | any, refused too | WAIT |
 //! | 4 | merged as intended at `m` | `C` empty or `{m}` | | CONFIRMED |
@@ -236,12 +237,15 @@ pub async fn assess_read(
     let (record, logged) = match bus {
         Some(b) => (
             progress::read(b, repo, number).await,
-            logged(b, repo, number).await,
+            tokio::try_join!(
+                Box::pin(logged(b, repo, number)),
+                Box::pin(progress::closed_pushes(b, repo, number))
+            ),
         ),
-        None => (Ok(None), Ok(Vec::new())),
+        None => (Ok(None), Ok(Default::default())),
     };
     let read = record.as_ref().ok().cloned().flatten();
-    (verdict(pr, record, logged, asked, put), read)
+    (verdict_with_history(pr, record, logged, asked, put), read)
 }
 
 /// [`assess`]'s verdict, the pull request it read, if it could, and the record.
@@ -265,11 +269,27 @@ fn merged_as_intended(pr: &Pr, intended: &str) -> bool {
     pr.merged && pr.base == "main" && pr.head.eq_ignore_ascii_case(intended)
 }
 
-/// The verdict from what was read: pure and total; the first rule that matches wins.
+/// The verdict for a PR without archived closed pushes.
 pub fn verdict(
     pr: Result<Pr>,
     record: Result<Option<Progress>>,
     logged: Result<Vec<String>>,
+    asked: &str,
+    put: Put,
+) -> Verdict {
+    verdict_with_history(
+        pr,
+        record,
+        logged.map(|log| (log, progress::ClosedPushes::new())),
+        asked,
+        put,
+    )
+}
+
+fn verdict_with_history(
+    pr: Result<Pr>,
+    record: Result<Option<Progress>>,
+    logged: Result<(Vec<String>, progress::ClosedPushes)>,
     asked: &str,
     put: Put,
 ) -> Verdict {
@@ -280,7 +300,7 @@ pub fn verdict(
             .unwrap_or_else(|| asked.to_string())
     };
     // Rules 0a, 0b: a read failed.
-    let (pr, record, logged) = match (pr, record, logged) {
+    let (pr, record, (logged, history)) = match (pr, record, logged) {
         (Ok(pr), Ok(r), Ok(l)) => (pr, r, l),
         (pr, r, l) => {
             let intended = r
@@ -336,6 +356,23 @@ pub fn verdict(
         ));
     }
     let intended = intended_of(&record);
+    // An archived push constrains only its head and its merge. It never
+    // supplies a merge claim, a review receipt or eligibility for a new head.
+    for (head, merge) in &history {
+        let same_head = pr.head.eq_ignore_ascii_case(head);
+        let same_merge = pr.merged
+            && pr
+                .merge_commit
+                .as_ref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(merge));
+        if (same_head || same_merge) && !(same_head && same_merge && pr.base == "main") {
+            return Verdict::Blocked(format!(
+                "pull request conflicts with the recorded push of {} as {}",
+                short(head),
+                short(merge)
+            ));
+        }
+    }
     // The same proof applies before and after the service closes the ask.
     // Direct Land may finish the recorded push only if the forge confirms it.
     let merge = if let Some(p) = &record
@@ -344,6 +381,16 @@ pub fn verdict(
         let Some(closed) = p.verified_closure() else {
             return Verdict::Blocked("invalid closed landing checkpoint".into());
         };
+        if put == Put::NotSent
+            && claimed.is_empty()
+            && !pr.merged
+            && pr.state == "open"
+            && pr.base == "main"
+            && pr.head.eq_ignore_ascii_case(asked)
+            && !pr.head.eq_ignore_ascii_case(&intended)
+        {
+            return Verdict::Merge(pr);
+        }
         if !merged_as_intended(&pr, &intended)
             || !pr
                 .merge_commit
@@ -550,6 +597,33 @@ mod tests {
         assert!(matches!(exact, Verdict::Confirmed(m, Found::Recorded(_)) if m.merge() == M));
         p.service_ask = None;
         assert_eq!(word(&check(&p, merged(Some(M)), vec![])), "BLOCKED");
+    }
+
+    #[test]
+    fn archived_push_binds_only_the_original_head_and_merge() {
+        let other = "b".repeat(40);
+        let check = |shown: Pr| {
+            let asked = shown.head.clone();
+            let history = progress::ClosedPushes::from([(HEAD.into(), M.into())]);
+            word(&verdict_with_history(
+                Ok(shown),
+                Ok(None),
+                Ok((vec![], history)),
+                &asked,
+                Put::NotSent,
+            ))
+        };
+        for shown in [
+            open(),
+            merged(None),
+            merged(Some(&other)),
+            pr(true, "closed", HEAD, "release", Some(M)),
+            pr(true, "closed", &other, "main", Some(M)),
+        ] {
+            assert_eq!(check(shown), "BLOCKED");
+        }
+        assert_eq!(check(merged(Some(M))), "CONFIRMED unrecorded");
+        assert_eq!(check(pr(false, "open", &other, "main", None)), "MERGE");
     }
 
     /// Every rule, and each adjacent pair in the order (the earlier rule wins).

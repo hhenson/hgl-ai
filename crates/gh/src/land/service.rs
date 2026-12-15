@@ -646,24 +646,34 @@ async fn outstanding_dispatch(bus: &Bus, repo: &str, key: &str) -> Result<Option
         if owner == key || p.pre_dispatch || p.merge().is_some() {
             continue;
         }
-        if !owner.starts_with(hgl_ai_proto::LANDER_ASK_PREFIX) {
-            return Err(crate::invalid("invalid dispatch owner key"));
-        }
-        // A completed ask can outlive its Notes window and be retired.
-        // Active asks survive withdrawal, stream replacement and expiry.
-        if let Some(entry) = bus.state_get(owner).await? {
-            let prior: Record = serde_json::from_str(&entry.value)
-                .map_err(|_| crate::invalid("invalid dispatch owner"))?;
-            if prior.key() != *owner || prior.repo != repo || prior.pr != pr || prior.head != p.head
-            {
-                return Err(crate::invalid("landing intent owner mismatch"));
-            }
-            if prior.active {
-                return Ok(Some(pr));
-            }
+        if dispatch_active(bus, repo, pr, &p.head, owner).await? {
+            return Ok(Some(pr));
         }
     }
     Ok(None)
+}
+
+/// Active asks survive withdrawal and expiry. Only a finished ask can
+/// disappear when its Notes window expires.
+pub(crate) async fn dispatch_active(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    head: &str,
+    owner: &str,
+) -> Result<bool> {
+    if !owner.starts_with(hgl_ai_proto::LANDER_ASK_PREFIX) {
+        return Err(crate::invalid("invalid dispatch owner key"));
+    }
+    let Some(entry) = bus.state_get(owner).await? else {
+        return Ok(false);
+    };
+    let prior: Record =
+        serde_json::from_str(&entry.value).map_err(|_| crate::invalid("invalid dispatch owner"))?;
+    if prior.key() != owner || prior.repo != repo || prior.pr != pr || prior.head != head {
+        return Err(crate::invalid("landing intent owner mismatch"));
+    }
+    Ok(prior.active)
 }
 
 fn deferral(report: &check::Report) -> Option<(State, String)> {
