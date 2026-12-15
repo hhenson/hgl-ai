@@ -731,6 +731,11 @@ async fn observed_build<'a>(
         .map(|label| (id, label.clone(), false)))
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    pub(crate) static AFTER_PLACEMENT: std::cell::Cell<Option<Arc<tokio::sync::Barrier>>>;
+}
+
 /// A verdict as the console shows it: `pass`, `fail`, `queued`, `building`, `not run` or
 /// `missing`, with the builder and job where known.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1275,11 +1280,6 @@ async fn take_over(
         key: pair.into(),
         expected: revision,
     }))
-}
-
-#[cfg(all(test, feature = "integration-tests"))]
-tokio::task_local! {
-    pub(crate) static AFTER_PLACEMENT: std::cell::Cell<Option<Arc<tokio::sync::Barrier>>>;
 }
 
 async fn resolve(
