@@ -2,8 +2,8 @@
 # and C++ conformance/core_conformance runs on Linux; the compiler also builds on macOS.
 # Import: hgl-ai build recipe import recipes/hgl_core.toml
 #
-# Compiler pin: hgl-compiler main at 480102a3367ea6571e01cf2f44638ab769ae3036
-# (2026.12.12, HGRAPH_TAG 0.9.35), so Core pull requests are gated against the
+# Compiler pin: hgl-compiler main at f8bd3281cfa6e2bfc71ce6a030d3091132708e5f
+# (2026.12.14, HGRAPH_TAG 0.9.35), so Core pull requests are gated against the
 # current compiler. Its Core spec gitlink is the core pin below.
 #
 # The compiler step builds hgl with --release (hgl-ai#1723): the rejection
@@ -33,7 +33,7 @@ sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 [[git]]
 name = "compiler"
 repo = "hgl-compiler"
-rev = "480102a3367ea6571e01cf2f44638ab769ae3036"
+rev = "f8bd3281cfa6e2bfc71ce6a030d3091132708e5f"
 cargo = true
 
 [[git]]

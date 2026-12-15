@@ -61,20 +61,22 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
     // ROLE-26: capacity frees only on an eligible clean review at the current head.
     let current;
     let f = if f.carry.as_ref().is_ok_and(Option::is_none)
+        && f.review_chain.as_ref().is_ok_and(Option::is_none)
         && f.same_patch.as_ref().is_ok_and(Option::is_none)
     {
         f
     } else {
         current = Facts {
             carry: Ok(None),
+            review_chain: Ok(None),
             same_patch: Ok(None),
             ..f.clone()
         };
         &current
     };
-    let lines = check::judge(f, shared);
+    let (lines, clean) = check::reviewed_decision(f, shared);
     let head = f.head().unwrap_or_default();
-    let reason = if let Some(why) = mutable_failure(f, shared, &lines) {
+    let reason = if let Some(why) = mutable_failure(f, &lines) {
         why
     } else if f
         .evidence
@@ -83,7 +85,7 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
         .any(|h| h.as_deref().is_none_or(|h| h.eq_ignore_ascii_case(head)))
     {
         "receipt not read"
-    } else if lines[1].status != Status::Holds {
+    } else if clean.is_none() {
         "no eligible clean review"
     } else if lines[5].status == Status::Fails {
         "conflict"
@@ -111,7 +113,7 @@ pub(crate) fn counted(f: &Facts, shared: &Shared) -> (bool, String) {
     (true, format!("{reason} at {head}"))
 }
 
-fn mutable_failure(f: &Facts, shared: &Shared, lines: &[check::Line]) -> Option<&'static str> {
+fn mutable_failure(f: &Facts, lines: &[check::Line]) -> Option<&'static str> {
     let head = f.head().unwrap_or_default();
     Some(
         if lines[0].status != Status::Holds || check_head(head).is_err() {
@@ -123,13 +125,13 @@ fn mutable_failure(f: &Facts, shared: &Shared, lines: &[check::Line]) -> Option<
         } else if lines[4].status == Status::Fails {
             "gate failed"
         } else if f.verdicts.is_err()
+            || f.comparison.is_err()
             || f.rest.predecessor.is_err()
             || matches!(
                 &f.rest.tier,
                 Some(Err(_) | Ok(crate::tier::LandingTier::Moved))
             )
-            || (f.rest.checks.is_err()
-                && (!shared.hosted.advisory || matches!(f.verdicts, Ok(check::Verdicts::Skipped))))
+            || f.rest.checks.is_err()
         {
             "record not read"
         } else {
@@ -362,7 +364,7 @@ impl History {
         while let (page, Some(last)) = bus.read_note_history_page(self.through + 1, 1000).await? {
             for n in page {
                 fold(&mut self.pending, n.seq, &n.note);
-                if (n.note.recipient == s.controller || n.note.recipient == s.coord_seat)
+                if s.is_review_inbox(&n.note.recipient)
                     && !hgl_ai_proto::build::is_build_address(&n.note.sender)
                     && matches!(n.note.kind, Kind::Receipt | Kind::Note)
                 {
@@ -509,7 +511,7 @@ async fn scan_notes(
                     pr.clean = false;
                     pr.reason = format!("gate failed at {}", pr.head);
                 }
-            } else if n.note.recipient == s.controller || n.note.recipient == s.coord_seat {
+            } else if s.is_review_inbox(&n.note.recipient) {
                 tail.push(n);
             }
         }
@@ -774,7 +776,7 @@ async fn refresh_inventory<F: Forge>(
             if facts.authors.as_ref().ok() != Some(&release.authors) {
                 Some("authors changed or unread")
             } else {
-                let failure = mutable_failure(&facts, &shared, &check::judge(&facts, &shared));
+                let failure = mutable_failure(&facts, &check::judge(&facts, &shared));
                 if failure.is_none()
                     && let Ok(pull) = facts.pull
                 {
@@ -1183,6 +1185,9 @@ impl PendingState {
             &mut self.prior_tasks,
         )
         .await?;
+        let rotation =
+            super::rotation::blocked_seat_for(bus, s, hosts, &note.recipient, chrono::Utc::now())
+                .await;
         Ok(check_admission(
             s,
             hosts,
@@ -1193,6 +1198,7 @@ impl PendingState {
             over_cap,
             second_task,
             ready,
+            rotation.as_deref(),
         ))
     }
 }
@@ -1208,6 +1214,7 @@ fn check_admission(
     over_cap: Option<&str>,
     second_task: Option<&str>,
     ready: &BTreeSet<(&str, &str)>,
+    rotation: Option<&str>,
 ) -> std::result::Result<(), String> {
     if let Some(task) = note.task() {
         let foreign: BTreeSet<_> = work
@@ -1231,13 +1238,21 @@ fn check_admission(
             .pending
             .iter()
             .find(|a| a.task.issue == task.issue && a.task.repo == repo)
-            && a.seat != note.recipient
         {
+            if a.seat == note.recipient {
+                // The pending holder branch also exempts a resend from the rotation gate
+                // (hgl-ai#2188): an assignment accepted below the limit may still be in
+                // transit after usage rises or its reading goes stale.
+                return Ok(());
+            }
             return Err(format!(
                 "task {repo}#{} is already held by {}",
                 task.issue, a.seat
             ));
         }
+    }
+    if let Some(why) = rotation {
+        return Err(why.to_string());
     }
     if let Some(why) = repo_refusal(s, hosts, snapshot, repo, note, over_cap) {
         return Err(why);
@@ -1299,6 +1314,11 @@ async fn assignment<F: Forge>(
                 task.issue, a.seat
             ))
         });
+    }
+    if let Some(why) =
+        super::rotation::blocked_seat_for(bus, s, hosts, &note.recipient, chrono::Utc::now()).await
+    {
+        return Ok(Preflight::Refused(why));
     }
     if let Some(why) = repo_refusal(s, hosts, &snapshot, &repo, note, over_cap) {
         return Ok(Preflight::Refused(why));
@@ -1508,5 +1528,70 @@ mod tests {
         row.pulls[0].clean = true;
         work.recount(&s, &[], "demo", &mut row);
         assert_eq!(row.count, 0);
+    }
+    #[test]
+    fn pending_holder_is_exempt_from_rotation_on_resend_and_recheck() {
+        let s = crate::testutil::settings();
+        let snapshot = Snapshot::default();
+        let ready = BTreeSet::new();
+        let w1 = Seat::new("w1").unwrap();
+        let mut note = Note::new(s.controller.clone(), w1.clone(), Kind::Assign, "work");
+        note.repo = Some("demo".into());
+        note.issue = 7;
+
+        // No pending assignment: a new assignment is refused by the rotation gate.
+        let empty = Work::default();
+        let err = check_admission(
+            &s,
+            &[],
+            &snapshot,
+            &empty,
+            "demo",
+            &note,
+            None,
+            None,
+            &ready,
+            Some("seat w1 is out of rotation: profile claude-e-hn all-models week is 90% used (rotation limit 85%)"),
+        )
+        .unwrap_err();
+        assert!(err.contains("out of rotation"), "{err}");
+
+        // An assignment to the same recipient already in transit is exempt, as in the
+        // preflight pending-holder branch.
+        let mut work = Work::default();
+        fold(&mut work.pending, 1, &note);
+        assert_eq!(
+            check_admission(
+                &s,
+                &[],
+                &snapshot,
+                &work,
+                "demo",
+                &note,
+                None,
+                None,
+                &ready,
+                Some("seat w1 is out of rotation"),
+            ),
+            Ok(())
+        );
+        // Another recipient's pending holder is still a refusal.
+        let w2 = Seat::new("w2").unwrap();
+        let mut foreign = note.clone();
+        foreign.recipient = w2;
+        let err = check_admission(
+            &s,
+            &[],
+            &snapshot,
+            &work,
+            "demo",
+            &foreign,
+            None,
+            None,
+            &ready,
+            Some("seat w2 is out of rotation"),
+        )
+        .unwrap_err();
+        assert!(err.contains("already held by w1"), "{err}");
     }
 }

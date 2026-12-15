@@ -1,5 +1,24 @@
 use super::*;
 
+/// Seat and builder lease timing, from `HGL_LOCKS`' `max_age` (PROTO-6): written every `every`
+/// (the heartbeat, or a sixth of `max_age` when that is shorter), each attempt bounded by
+/// `every`. A lease not refreshed for `deadline` (half of `max_age`) stops its holder
+/// before the lease expires.
+#[derive(Debug, Clone, Copy)]
+pub struct LeaseTiming {
+    pub every: Duration,
+    pub deadline: Duration,
+}
+
+impl LeaseTiming {
+    pub fn of(max_age: Duration, heartbeat: Duration) -> LeaseTiming {
+        LeaseTiming {
+            every: heartbeat.min(max_age / 6).max(Duration::from_millis(50)),
+            deadline: max_age / 2,
+        }
+    }
+}
+
 /// The observed generation of a lease. Recovery can only delete that revision.
 pub struct LockSnapshot(pub(crate) Lease);
 

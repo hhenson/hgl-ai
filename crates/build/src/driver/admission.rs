@@ -6,6 +6,8 @@ use super::peaks::Peaks;
 use crate::Step;
 use crate::exec::HostError;
 use std::collections::{BTreeMap, VecDeque};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -33,6 +35,8 @@ struct State {
     reserved: u64,
     next_id: u64,
     running: BTreeMap<u64, Running>,
+    /// The step worker still owns the permit, even after its heartbeat stops.
+    draining: bool,
     // Each ready step keeps its place across backfills, even within one build.
     queue: VecDeque<Waiting>,
     waiter_dirty: bool,
@@ -40,9 +44,46 @@ struct State {
     wakes: BTreeMap<u64, Wake>,
 }
 
+#[cfg(target_os = "macos")]
+const MAX_POOL_BYTES: u64 = (u32::MAX as u64) << 30;
+
 impl State {
+    // Publish the largest configurable pool to peers before opening a
+    // profile's launch gate. Even if the watchdog later loses access to
+    // the ledger, a serial successor cannot spend the old balance.
+    // Our own scheduler continues to charge the individual caps.
+    fn charge(&self) -> u64 {
+        if self.draining {
+            return u64::MAX;
+        }
+        #[cfg(target_os = "macos")]
+        if self.running.values().any(|r| r.profile.is_some()) {
+            return MAX_POOL_BYTES;
+        }
+        self.reserved
+    }
+
+    fn release(&mut self, id: u64) {
+        let running = self.running.remove(&id).expect("live step");
+        self.reserved -= running.bytes;
+        if let Some(waiter) = self
+            .queue
+            .iter_mut()
+            .find(|w| w.suspended && w.key.0 == running.client)
+            && !self.running.values().any(|r| r.client == running.client)
+        {
+            waiter.suspended = false;
+            self.waiter_dirty = true;
+        }
+        self.notify();
+    }
+
+    fn eligible(&self) -> impl Iterator<Item = &Waiting> {
+        self.queue.iter().filter(|w| !w.suspended)
+    }
+
     fn head(&self) -> Option<Duration> {
-        self.queue.front().map(|w| w.since)
+        self.eligible().next().map(|w| w.since)
     }
 
     fn notify(&mut self) {
@@ -56,10 +97,13 @@ struct Waiting {
     key: (u64, usize),
     minimum: u64,
     since: Duration,
+    suspended: bool,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Running {
+    #[serde(skip)]
+    client: u64,
     bytes: u64,
     jobs: usize,
     slice: Option<String>,
@@ -87,16 +131,40 @@ impl Running {
     }
 }
 
-type Start = (SliceRegistration, Option<String>, Duration);
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+struct CensusHold {
+    lost: AtomicBool,
+    queued: AtomicBool,
+}
+
+enum Usage {
+    Start(SliceRegistration, Option<String>, Duration),
+    #[cfg(target_os = "macos")]
+    CensusLost(SliceRegistration, String),
+    #[cfg(all(target_os = "macos", test))]
+    Flush(std::sync::mpsc::Sender<()>),
+}
 
 pub(crate) struct Host {
-    starts: std::sync::mpsc::Sender<Start>,
+    usage: std::sync::mpsc::Sender<Usage>,
+    #[cfg(target_os = "macos")]
+    census_holds: AtomicUsize,
     pub total: u64,
     sample: Box<dyn Fn() -> std::io::Result<Capacity> + Send + Sync>,
     pub allows_slices: bool,
     pub profiles: bool,
+    serial: std::sync::OnceLock<()>,
+    #[cfg(target_os = "macos")]
+    pub(crate) on_serial: std::sync::OnceLock<Wake>,
     #[cfg(target_os = "macos")]
     records: Option<crate::exec::record::Records>,
+    // Health reporting on the async runtime must not wait on ledger I/O.
+    // Writers hold state first and mirror non-emptiness in state.draining.
+    #[cfg(target_os = "macos")]
+    cleanup: Mutex<BTreeMap<u64, String>>,
+    #[cfg(target_os = "macos")]
+    shared_cleanup: Mutex<Option<String>>,
     pub(crate) fence: std::sync::OnceLock<String>,
     session_jobs: Option<usize>,
     sdk_jobs: usize,
@@ -219,24 +287,43 @@ impl Host {
         // Never wait on a pool lock or ledger I/O between spawn and child.wait().
         // The worker holds only weak registrations while idle. If unavailable,
         // the full byte and job reservations remain in force until release.
-        let (starts, reports) = std::sync::mpsc::channel::<Start>();
+        let (usage, reports) = std::sync::mpsc::channel();
         if let Err(e) = std::thread::Builder::new()
             .name("step-usage".into())
             .spawn(move || {
-                for (registration, slice, at) in reports {
-                    registration.record_start(slice, at);
+                for report in reports {
+                    match report {
+                        Usage::Start(registration, slice, at) => {
+                            registration.record_start(slice, at)
+                        }
+                        #[cfg(target_os = "macos")]
+                        Usage::CensusLost(registration, reason) => {
+                            registration.publish_loss(reason)
+                        }
+                        #[cfg(all(target_os = "macos", test))]
+                        Usage::Flush(done) => done.send(()).unwrap(),
+                    }
                 }
             })
         {
             tracing::warn!("step usage worker unavailable: {e}");
         }
         Arc::new(Self {
-            starts,
+            usage,
+            #[cfg(target_os = "macos")]
+            census_holds: AtomicUsize::new(0),
             total,
             sample: Box::new(sample),
             profiles: false,
+            serial: Default::default(),
+            #[cfg(target_os = "macos")]
+            on_serial: Default::default(),
             #[cfg(target_os = "macos")]
             records: None,
+            #[cfg(target_os = "macos")]
+            cleanup: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            shared_cleanup: Mutex::default(),
             fence: Default::default(),
             session_jobs: None,
             sdk_jobs: 4,
@@ -258,6 +345,79 @@ impl Host {
         self.profiles || self.session_jobs.is_some()
     }
 
+    pub(crate) fn profiling(&self) -> bool {
+        self.profiles && self.serial.get().is_none()
+    }
+
+    fn width(&self) -> usize {
+        if self.allows_slices || self.profiling() {
+            8
+        } else {
+            1
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn fall_back(&self) {
+        let mut state = self.state.lock().unwrap();
+        if self.serial.set(()).is_ok() {
+            // Keep each client's earliest recipe step in its original
+            // position, including single-request SDK clients.
+            let mut first = BTreeMap::new();
+            for w in &state.queue {
+                let (client, step) = w.key;
+                let index = first.entry(client).or_insert(step);
+                *index = (*index).min(step);
+            }
+            // A serial build cannot launch another step until its last
+            // permit drops. Keep its place without blocking backfills.
+            let before = state.head();
+            let State { queue, running, .. } = &mut *state;
+            queue.retain_mut(|w| {
+                let (client, step) = w.key;
+                w.suspended = running.values().any(|r| r.client == client);
+                first[&client] == step
+            });
+            self.waiters_changed(&mut state, before);
+            drop(state);
+            #[cfg(target_os = "macos")]
+            if let Some(report) = self.on_serial.get() {
+                report();
+            }
+        }
+    }
+
+    pub(crate) fn cleanup_pending(&self) -> Option<String> {
+        #[cfg(target_os = "macos")]
+        return self
+            .cleanup
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .cloned()
+            .or_else(|| {
+                (self.census_holds.load(Ordering::SeqCst) != 0)
+                    .then(|| "step profile cleanup pending, waiting for the usage worker".into())
+            })
+            .or_else(|| self.shared_cleanup.lock().unwrap().clone());
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
+
+    fn capacity(&self) -> std::io::Result<Capacity> {
+        if self.serial.get().is_some()
+            && let Some(cores) = self.session_jobs
+        {
+            return Ok(Capacity {
+                since: None,
+                bytes: self.total,
+                cores,
+            });
+        }
+        (self.sample)()
+    }
+
     /// The gate covers both ledger generations and the live memory sample.
     fn free(
         &self,
@@ -271,13 +431,13 @@ impl Host {
             Some(ledger) => ledger.peers(&mut running, since, now)?,
             None => Peers::default(),
         };
-        if peers.blocked {
+        if peers.blocked || state.draining {
             pool = 0;
         }
         // Bracket MemAvailable with the same local and peer RSS reads.
         // Credit only residency observed on both sides of the sample.
         let before: Vec<_> = running.iter().map(|r| r.rss(self.rss)).collect();
-        let mut free = (self.sample)()?;
+        let mut free = self.capacity()?;
         for (r, first) in running.iter().zip(before) {
             free.deduct(
                 &mut pool,
@@ -293,14 +453,24 @@ impl Host {
                 .iter()
                 .filter_map(|r| r.profile.clone().map(|nonce| (nonce, r.bytes)))
                 .collect();
-            if !records
-                .check_profiles(&profiles, &peers.missing_details)
+            use crate::exec::record::ProfileCheck;
+            let check = records
+                .check_profiles(&profiles, &peers.missing_details, peers.unmapped_full_hold)
                 .inspect_err(|e| {
                     let _ = self.fence.set(e.to_string());
-                })?
-            {
-                // Wait for a live writer to repair its details under this gate.
-                pool = 0;
+                })?;
+            let mut pending = self.shared_cleanup.lock().unwrap();
+            *pending = peers.draining.then(|| "outgoing builder step profile cleanup pending. Check access to its launch records if this persists".into());
+            match check {
+                ProfileCheck::Covered => {}
+                ProfileCheck::MissingDetails => pool = 0,
+                ProfileCheck::Unreadable(kind) => {
+                    let reason = format!(
+                        "cannot read charged step profile ({kind:?}). Restore the original launch record and check its permissions"
+                    );
+                    *pending = Some(reason.clone());
+                    return Err(std::io::Error::other(reason));
+                }
             }
         }
         free.bytes = free.bytes.min(pool);
@@ -313,6 +483,12 @@ impl Host {
         self.ledger.is_some()
     }
 
+    /// Use the existing ledger wake to keep a recent CPU baseline even
+    /// when all steps are running. Admission still samples under the gate.
+    pub(super) fn refresh_capacity(&self) {
+        let _ = self.capacity();
+    }
+
     /// Rewrite this pool's record if its last write failed (hgl-ai#1530 r23): a pool that
     /// tore the write of its last release and then went idle would otherwise leave its
     /// peers stopped on that record until it reserved again. The lane calls this each
@@ -323,7 +499,7 @@ impl Host {
             return Ok(());
         };
         // Keep an interval baseline even while the lane is idle.
-        (self.sample)()?;
+        self.capacity()?;
         let mut state = self.state.lock().unwrap();
         let stale = ledger.stale.load(std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_os = "macos")]
@@ -348,6 +524,12 @@ impl Host {
         let before = state.head();
         let len = state.queue.len();
         state.queue.retain(|w| !remove(w.key));
+        if state.queue.len() != len {
+            self.waiters_changed(state, before);
+        }
+    }
+
+    fn waiters_changed(&self, state: &mut State, before: Option<Duration>) {
         if state.head() != before
             && let Some(l) = &self.ledger
         {
@@ -361,9 +543,14 @@ impl Host {
         }
         // Any earlier fundable waiter can block backfill, even when the
         // oldest timestamp published to peers stays the same.
-        if state.queue.len() != len {
-            state.notify();
-        }
+        state.notify();
+    }
+
+    #[cfg(all(target_os = "macos", test))]
+    pub(crate) fn flush_usage(&self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.usage.send(Usage::Flush(tx)).unwrap();
+        rx.recv().unwrap();
     }
 
     #[cfg(test)]
@@ -384,15 +571,7 @@ impl Host {
     }
 
     pub fn build(self: &Arc<Self>) -> BuildAdmission {
-        let width = if self.allows_slices || self.profiles {
-            8
-        } else {
-            1
-        };
-        BuildAdmission {
-            host: self.clone(),
-            width,
-        }
+        BuildAdmission { host: self.clone() }
     }
 }
 
@@ -401,19 +580,22 @@ impl Host {
 #[derive(Clone)]
 pub struct BuildAdmission {
     pub(super) host: Arc<Host>,
-    pub(super) width: usize,
 }
 
 impl std::fmt::Debug for BuildAdmission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BuildAdmission")
             .field("pool_bytes", &self.host.total)
-            .field("width", &self.width)
+            .field("width", &self.width())
             .finish()
     }
 }
 
 impl BuildAdmission {
+    pub(super) fn width(&self) -> usize {
+        self.host.width()
+    }
+
     /// A preparation command runs alone, before the scheduler starts the plan.
     pub(crate) fn provision(
         &self,
@@ -481,7 +663,7 @@ impl Client {
         step: &Step,
         starting: usize,
     ) -> Result<Option<Permit>, HostError> {
-        self.admit_ready(index, repo, step, starting, &[])
+        self.admit_ready(index, repo, step, starting, &[], self.host.width())
     }
 
     pub fn admit_ready(
@@ -491,10 +673,22 @@ impl Client {
         step: &Step,
         starting: usize,
         ready: &[&Step],
+        width: usize,
     ) -> Result<Option<Permit>, HostError> {
         let mut state = self.host.state.lock().unwrap();
         if let Some(reason) = self.host.fence.get() {
             return Err(HostError::Unreachable(reason.clone()));
+        }
+        if width != self.host.width() {
+            // Fallback raced preparation. The coordinator must recheck
+            // running siblings and order before requesting a serial permit.
+            return Ok(None);
+        }
+        if width == 1 && self.host.profiles {
+            // A dependency or group can make an earlier step eligible
+            // after fallback. Only this step can run next for this build.
+            self.host
+                .remove_waiters(&mut state, |k| k.0 == self.id && k.1 != index);
         }
         let expected = state
             .peaks
@@ -523,12 +717,12 @@ impl Client {
             )));
         }
         let permit = self.request(&mut state, index, minimum, monotonic, true, |free| {
-            let jobs = match self.host.session_jobs.filter(|_| !self.host.profiles) {
+            let jobs = match self.host.session_jobs.filter(|_| !self.host.profiling()) {
                 Some(share) if exclusive => free.jobs(step, 1).min(share),
                 Some(share) => step.job_budget_mib.map_or(share, |mib| {
                     share.min(((u64::from(mib) << 20) / step.job_bytes()) as usize)
                 }),
-                None if self.host.profiles => {
+                None if self.host.profiling() => {
                     let mut bytes = free.bytes - minimum;
                     let group = |s: &Step| {
                         s.cargo_group
@@ -612,6 +806,7 @@ impl Client {
                     key,
                     minimum,
                     since: requested,
+                    suspended: false,
                 });
                 #[cfg(test)]
                 self.host.queued.notify_all();
@@ -654,8 +849,12 @@ impl Client {
         }
         let since = state.queue.iter().find(|w| w.key == key).map(|w| w.since);
         let free = self.host.free(state, since, now)?;
+        #[cfg(target_os = "macos")]
+        if self.host.census_holds.load(Ordering::SeqCst) != 0 {
+            return Ok(None);
+        }
         if minimum > free.bytes
-            || state.queue.iter().take_while(|w| w.key != key).any(|w| {
+            || state.eligible().take_while(|w| w.key != key).any(|w| {
                 w.minimum <= free.bytes || now.saturating_sub(w.since) >= self.host.backfill
             })
         {
@@ -670,6 +869,7 @@ impl Client {
         state.running.insert(
             id,
             Running {
+                client: self.id,
                 bytes,
                 jobs,
                 slice: None,
@@ -686,10 +886,24 @@ impl Client {
             let _ = l.publish_state(state);
             return Err(e);
         }
+        // A watchdog may have closed admission while the gate was held.
+        // Roll back before returning the permit to the scheduler.
+        #[cfg(target_os = "macos")]
+        if self.host.census_holds.load(Ordering::SeqCst) != 0 {
+            state.running.remove(&id);
+            state.reserved -= bytes;
+            if let Some(l) = ledger {
+                l.publish_state(state)?;
+            }
+            return Ok(None);
+        }
         Ok(Some(Permit {
             host: self.host.clone(),
             id,
             jobs,
+            track_profile: self.host.profiling(),
+            #[cfg(target_os = "macos")]
+            census: Arc::default(),
             #[cfg(test)]
             free,
         }))
@@ -702,16 +916,93 @@ impl Client {
 pub struct SliceRegistration {
     host: Weak<Host>,
     id: u64,
+    #[cfg(target_os = "macos")]
+    census: Arc<CensusHold>,
 }
 
 impl SliceRegistration {
     #[cfg(target_os = "macos")]
-    pub(crate) fn fence(&self, reason: &str) {
-        if let Some(host) = self.host.upgrade() {
-            let mut state = host.state.lock().unwrap();
-            let _ = host.fence.set(reason.to_owned());
-            state.notify();
+    fn pause(&self, cause: String) {
+        let Some(host) = self.host.upgrade() else {
+            return;
+        };
+        let mut state = host.state.lock().unwrap();
+        if !state.running.contains_key(&self.id) {
+            return;
         }
+        let reason = format!(
+            "step profile cleanup pending ({cause}), retrying automatically. Check access to the builder launch records"
+        );
+        let mut cleanup = host.cleanup.lock().unwrap();
+        if cleanup.get(&self.id) != Some(&reason) {
+            tracing::warn!("{reason}");
+            cleanup.insert(self.id, reason);
+        }
+        drop(cleanup);
+        let first = !state.draining;
+        state.draining = true;
+        // During handover the worker may be the only remaining writer.
+        if let Some(ledger) = &host.ledger
+            && (first || ledger.stale.load(std::sync::atomic::Ordering::SeqCst))
+            && let Err(e) = ledger.gate().and_then(|_gate| ledger.publish_state(&state))
+        {
+            ledger
+                .stale
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            tracing::error!("publishing step cleanup reservation: {e}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn census_lost(&self, gap: &hgl_ai_cap::procs::macos::IncompleteCensus) {
+        let host = self.host.upgrade().expect("live permit");
+        // Neither the pool mutex nor the registry gate may delay KILL.
+        // The prelaunch reservation already excludes peer grants.
+        if !self.census.lost.swap(true, Ordering::SeqCst) {
+            host.census_holds.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.census.queued.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = host
+            .usage
+            .send(Usage::CensusLost(self.clone(), gap.to_string()));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn publish_loss(&self, reason: String) {
+        if let Some(host) = self.host.upgrade() {
+            self.pause(reason);
+            host.fall_back();
+        }
+        self.census.queued.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn retire_profile(&self, removed: std::io::Result<()>) -> bool {
+        if let Err(e) = removed {
+            self.pause(format!("removing launch record: {e}"));
+            return false;
+        }
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn profile_failure(&self, error: &std::io::Error) -> String {
+        let host = self.host.upgrade().expect("live permit");
+        if error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<hgl_ai_cap::procs::macos::IncompleteCensus>())
+        {
+            return format!("retrying with serial steps: {error}");
+        }
+        // A hard wait failure still leaves the record for takeover.
+        let reason = format!("builder step profile fenced: {error}");
+        tracing::error!("{reason}");
+        let mut state = host.state.lock().unwrap();
+        let _ = host.fence.set(reason.clone());
+        state.notify();
+        reason
     }
 
     #[cfg(target_os = "macos")]
@@ -755,7 +1046,9 @@ impl SliceRegistration {
 
     pub(crate) fn started(&self, slice: Option<String>) {
         if let Some(host) = self.host.upgrade() {
-            let _ = host.starts.send((self.clone(), slice, monotonic()));
+            let _ = host
+                .usage
+                .send(Usage::Start(self.clone(), slice, monotonic()));
         }
     }
 
@@ -795,7 +1088,10 @@ impl Drop for Client {
 pub(crate) struct Permit {
     host: Arc<Host>,
     id: u64,
+    #[cfg(target_os = "macos")]
+    census: Arc<CensusHold>,
     pub jobs: usize,
+    pub(super) track_profile: bool,
     #[cfg(test)]
     free: Capacity,
 }
@@ -813,20 +1109,43 @@ impl Permit {
         SliceRegistration {
             host: Arc::downgrade(&self.host),
             id: self.id,
+            #[cfg(target_os = "macos")]
+            census: self.census.clone(),
         }
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.census.lost.load(Ordering::SeqCst) {
+            // The worker may still be queued, or unavailable. The leader
+            // has been reaped, so it is safe to wait for the transition.
+            self.host.fall_back();
+            self.host.census_holds.fetch_sub(1, Ordering::SeqCst);
+        }
         let mut state = self.host.state.lock().unwrap();
-        let running = state.running.remove(&self.id).expect("live step");
-        state.reserved -= running.bytes;
+        #[cfg(target_os = "macos")]
+        if state.draining {
+            let mut cleanup = self.host.cleanup.lock().unwrap();
+            cleanup.remove(&self.id);
+            state.draining = !cleanup.is_empty();
+        }
+        state.release(self.id);
         if let Some(ledger) = &self.host.ledger {
             // A release that is not written leaves the file saying more than this pool
             // holds (or nothing a reader can parse): the other pools admit less, never
             // more, until this pool's next reservation rewrites it.
-            let written = ledger.gate().and_then(|_gate| ledger.publish_state(&state));
+            let written = ledger.gate().and_then(|_gate| {
+                // A failed waiter update stays dirty. The outgoing heartbeat
+                // may already have stopped, so always publish the release.
+                let waiter = ledger.publish_waiter(&mut state, self.host.backfill);
+                let charge = ledger.publish_state(&state);
+                if let Err(e) = waiter {
+                    tracing::warn!("step queue update: {e}");
+                }
+                charge
+            });
             if let Err(e) = written {
                 ledger
                     .stale
@@ -834,7 +1153,6 @@ impl Drop for Permit {
                 tracing::warn!("step pool ledger {}: {e}", ledger.dir.display());
             }
         }
-        state.notify();
     }
 }
 
@@ -904,6 +1222,10 @@ fn details(path: &std::path::Path) -> std::path::PathBuf {
 struct Peers {
     blocked: bool,
     #[cfg(target_os = "macos")]
+    draining: bool,
+    #[cfg(target_os = "macos")]
+    unmapped_full_hold: bool,
+    #[cfg(target_os = "macos")]
     missing_details: std::collections::BTreeSet<u32>,
 }
 
@@ -960,14 +1282,28 @@ impl Ledger {
     fn publish_state(&self, state: &State) -> std::io::Result<()> {
         // Publish under the gate. Missing or torn details fall back to the
         // full decimal charge, as with an older writer.
-        self.publish(state.reserved)?;
+        self.publish(state.charge())?;
         self.publish_details(state).inspect_err(|_| {
             self.stale.store(true, std::sync::atomic::Ordering::SeqCst);
         })
     }
 
     fn publish_details(&self, state: &State) -> std::io::Result<()> {
-        let entries: Vec<_> = state.running.values().collect();
+        let mut entries: Vec<_> = state.running.values().collect();
+        // Preserve each real profile's exact cap for takeover checks.
+        let remainder;
+        let charge = state.charge();
+        if charge > state.reserved {
+            remainder = Running {
+                client: 0,
+                bytes: charge - state.reserved,
+                jobs: 0,
+                slice: None,
+                profile: None,
+                launched: None,
+            };
+            entries.push(&remainder);
+        }
         std::fs::write(details(&self.path), serde_json::to_vec(&entries)?)
     }
 
@@ -1032,6 +1368,11 @@ impl Ledger {
                     ),
                 )
             })?;
+            #[cfg(target_os = "macos")]
+            {
+                // The decimal hold survives a torn usage update.
+                peers.draining |= bytes == u64::MAX;
+            }
             match std::fs::read(waiter(&path)) {
                 Ok(data) => {
                     let (start, deadline): (Duration, Duration) = serde_json::from_slice(&data)?;
@@ -1056,6 +1397,12 @@ impl Ledger {
                 running.extend(entries);
             } else {
                 #[cfg(target_os = "macos")]
+                {
+                    // The same live ledger must have both the full byte
+                    // reservation and the missing profile mappings.
+                    peers.unmapped_full_hold |= bytes >= MAX_POOL_BYTES;
+                }
+                #[cfg(target_os = "macos")]
                 if let Some(pid) = entry
                     .file_name()
                     .to_str()
@@ -1066,6 +1413,7 @@ impl Ledger {
                     peers.missing_details.insert(pid);
                 }
                 running.push(Running {
+                    client: 0,
                     bytes,
                     jobs: 0,
                     slice: None,
@@ -1220,6 +1568,82 @@ mod tests {
     }
 
     #[test]
+    fn fallback_preserves_backfill_age_and_order_across_clients() {
+        let host = Host::new(100, 16, false);
+        let build = host.build().client(|| {});
+        let sdk = host.build().client(|| {});
+        let small = host.build().client(|| {});
+        let busy = small.take(60, false).unwrap();
+        let ask = |client: &Client, index, bytes, seconds| {
+            client.request(
+                &mut host.state.lock().unwrap(),
+                index,
+                bytes,
+                || Duration::from_secs(seconds),
+                true,
+                |_| (1, bytes),
+            )
+        };
+        assert!(ask(&build, 4, 80, 1).is_none());
+        assert!(ask(&sdk, 0, 75, 2).is_none());
+        assert!(ask(&build, 2, 70, 3).is_none());
+        host.fall_back();
+        let queue = host
+            .state
+            .lock()
+            .unwrap()
+            .queue
+            .iter()
+            .map(|w| (w.key, w.since.as_secs()))
+            .collect::<Vec<_>>();
+        assert_eq!(queue, [((sdk.id, 0), 2), ((build.id, 2), 3)]);
+        assert!(ask(&small, 0, 5, 130).is_none());
+        drop(busy);
+        assert!(ask(&sdk, 0, 75, 131).is_some());
+        assert!(ask(&build, 2, 70, 132).is_some());
+    }
+
+    #[test]
+    fn fallback_suspends_a_sibling_until_its_clients_last_permit_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = shared_pool(dir.path());
+        let incoming = shared_pool(dir.path());
+        let build = host.build().client(|| {});
+        let other = host.build().client(|| {});
+        let sdk = host.build().client(|| {});
+        let peer = incoming.build().client(|| {});
+        let ask = |c: &Client, bytes: u64, sec| {
+            c.request(
+                &mut c.host.state.lock().unwrap(),
+                bytes as usize,
+                bytes,
+                || Duration::from_secs(sec),
+                true,
+                |_| (1, bytes),
+            )
+        };
+        let first = ask(&build, 10, 0).unwrap();
+        let last = ask(&build, 20, 0).unwrap();
+        let lost = ask(&other, 50, 0).unwrap();
+        assert!(ask(&build, 40, 1).is_none());
+        host.fall_back();
+        assert!(ask(&sdk, 10, 121).is_some());
+        drop(lost);
+        assert!(ask(&sdk, 10, 122).is_some());
+        drop(first);
+        assert!(ask(&other, 10, 130).is_some());
+        assert!(ask(&peer, 10, 130).is_some());
+        assert!(ask(&sdk, 90, 130).is_none());
+
+        drop(last);
+        assert!(ask(&peer, 10, 131).is_none());
+        assert!(ask(&sdk, 90, 131).is_none());
+        assert!(ask(&build, 40, 132).is_some());
+        assert!(ask(&sdk, 90, 133).is_some());
+        assert!(ask(&peer, 10, 134).is_some());
+    }
+
+    #[test]
     fn a_profile_grant_counts_against_the_same_idle_reading_before_launch() {
         let dir = tempfile::tempdir().unwrap();
         let pool = || {
@@ -1257,6 +1681,33 @@ mod tests {
     }
 
     #[test]
+    fn serial_fallback_rechecks_stale_dispatch_and_uses_the_session_share() {
+        let mut host = Host::new(80 << 30, 12, false);
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.profiles = true;
+        pool.session_jobs = Some(3);
+        let policy = host.build();
+        let client = policy.client(|| {});
+        let width = policy.width();
+        let step = step("memory_per_job_mib=512\njob_budget_mib=4096");
+        let running = client.admit(0, "demo", &step, 1).unwrap().unwrap();
+        host.fall_back();
+        assert!(running.track_profile);
+        assert!(
+            client
+                .admit_ready(1, "demo", &step, 1, &[], width)
+                .unwrap()
+                .is_none()
+        );
+        drop(running);
+        let serial = client.admit(1, "demo", &step, 1).unwrap().unwrap();
+        assert!(!serial.track_profile);
+        assert_eq!(serial.jobs, 3);
+        assert_eq!(policy.width(), 1);
+        assert_eq!(serial.session_limit(step.memcap_bytes()), 40 << 30);
+    }
+
+    #[test]
     fn an_estimated_session_step_can_use_a_smaller_pool_exclusively() {
         let mut step = step("memory_per_job_mib=2816\njob_budget_mib=21504");
         step.memcap_gb = Some(28);
@@ -1282,6 +1733,222 @@ mod tests {
             }
             assert!(b.take(1, false).is_none());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn census_loss_closes_admission_while_the_pool_and_ledger_are_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = shared_pool(dir.path());
+        let client = host.build().client(|| {});
+        let permit = client.take(60, false).unwrap();
+        let registration = permit.registration();
+        // Sizing runs with both locks held. Loss must return immediately
+        // and deny even the grant already being calculated.
+        let grant = client.request(
+            &mut host.state.lock().unwrap(),
+            1,
+            1,
+            || Duration::ZERO,
+            false,
+            |_| {
+                registration.census_lost(&Default::default());
+                registration.census_lost(&Default::default());
+                assert_eq!(host.census_holds.load(Ordering::SeqCst), 1);
+                assert!(host.cleanup_pending().is_some());
+                (1, 1)
+            },
+        );
+        assert!(grant.is_none());
+        host.flush_usage();
+        assert!(client.take(1, false).is_none());
+        drop(permit);
+        assert!(client.take(100, false).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn worker_drains_through_handover_and_retries_unlink_before_release() {
+        use crate::exec::record::{Container, Record, Records};
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().join("records"));
+        let mut host = shared_pool(dir.path());
+        let pool = Arc::get_mut(&mut host).unwrap();
+        pool.records = Some(records.clone());
+        pool.profiles = true;
+        let mut other = shared_pool(dir.path());
+        Arc::get_mut(&mut other).unwrap().records = Some(records.clone());
+        let peer = other.build().client(|| {});
+        let client = host.build().client(|| {});
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let permit = client.take(60, false).unwrap();
+        let registration = permit.registration();
+        registration.profile(nonce, 60).unwrap();
+        let record = records
+            .create(Record {
+                nonce: nonce.into(),
+                what: "step".into(),
+                owner: std::process::id(),
+                roots: vec![],
+                container: Container::Profile {
+                    sid: 123,
+                    leader: 456,
+                    cap_bytes: 60,
+                },
+            })
+            .unwrap();
+        let lost = hgl_ai_cap::procs::macos::IncompleteCensus::default();
+        assert!(client.take(40, false).is_some());
+        // Simulate a gate open failure for the outgoing process alone.
+        // The successor still sees the valid pre-abort ledger.
+        let gate = dir.path().join(LEDGER_GATE);
+        std::fs::remove_file(&gate).unwrap();
+        std::fs::create_dir(&gate).unwrap();
+        registration.census_lost(&lost);
+        host.flush_usage();
+        std::fs::remove_dir(&gate).unwrap();
+        let ledger = host.ledger.as_ref().unwrap();
+        assert!(ledger.stale.load(std::sync::atomic::Ordering::SeqCst));
+        other.repair().unwrap();
+        assert!(peer.take(1, false).is_none());
+
+        // No outgoing heartbeat. The same gap drives a second publication.
+        registration.census_lost(&lost);
+        host.flush_usage();
+        assert!(!ledger.stale.load(std::sync::atomic::Ordering::SeqCst));
+        other.repair().unwrap();
+        assert!(other.cleanup_pending().unwrap().contains("outgoing"));
+        assert_eq!(host.build().width(), 1);
+        assert!(host.cleanup_pending().unwrap().contains("incomplete"));
+        assert!(client.take(1, false).is_none());
+        assert!(peer.take(1, false).is_none());
+
+        // A failed unlink after the final sweep must retain the lock and
+        // the reservation. Only the incoming builder has a heartbeat.
+        let json = dir.path().join("records").join(format!("{nonce}.json"));
+        let saved = json.with_extension("saved");
+        std::fs::rename(&json, &saved).unwrap();
+        std::fs::create_dir(&json).unwrap();
+        assert!(!registration.retire_profile(record.try_remove()));
+        assert!(
+            host.cleanup_pending()
+                .unwrap()
+                .contains("removing launch record")
+        );
+        assert_eq!(records.live().unwrap(), 1);
+        assert!(
+            other
+                .repair()
+                .unwrap_err()
+                .to_string()
+                .contains("launch record")
+        );
+        assert!(peer.take(1, false).is_none());
+        std::fs::remove_dir(&json).unwrap();
+        std::fs::rename(&saved, &json).unwrap();
+        assert!(peer.take(1, false).is_none());
+        assert!(registration.retire_profile(record.try_remove()));
+        assert_eq!(records.live().unwrap(), 0);
+        assert!(peer.take(1, false).is_none());
+        let why = registration.profile_failure(&std::io::Error::other(lost));
+        assert!(why.contains("serial steps"));
+        drop(permit);
+        assert!(host.cleanup_pending().is_none());
+        assert!(host.fence.get().is_none());
+        drop((client, host));
+        other.repair().unwrap();
+        assert!(other.cleanup_pending().is_none());
+        assert!(other.fence.get().is_none());
+        assert!(peer.take(100, false).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn admission_waits_for_the_last_worker_even_after_a_sibling_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = shared_pool(dir.path());
+        let peer = shared_pool(dir.path()).build().client(|| {});
+        let client = host.build().client(|| {});
+        let a = client.take(20, false).unwrap();
+        let b = client.take(30, false).unwrap();
+        let sibling = client.take(10, false).unwrap();
+        a.registration().census_lost(&Default::default());
+        b.registration().census_lost(&Default::default());
+        host.flush_usage();
+        drop((sibling, a));
+        assert!(host.cleanup_pending().is_some());
+        assert!(client.take(1, false).is_none());
+        assert!(peer.take(1, false).is_none());
+        drop(b);
+        assert!(host.cleanup_pending().is_none());
+        assert!(peer.take(100, false).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r22_torn_usage_and_unreadable_profile_recover_without_fencing() {
+        use crate::exec::record::{Container, Record, Records};
+        let dir = tempfile::tempdir().unwrap();
+        let records = Records::new(dir.path().join("records"));
+        let outgoing = shared_pool(dir.path());
+        let mut incoming = shared_pool(dir.path());
+        Arc::get_mut(&mut incoming).unwrap().records = Some(records.clone());
+        let peer = incoming.build().client(|| {});
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let permit = outgoing.build().client(|| {}).take(60, false).unwrap();
+        let registration = permit.registration();
+        registration.profile(nonce, 60).unwrap();
+        let record = records
+            .create(Record {
+                nonce: nonce.into(),
+                what: "step".into(),
+                owner: std::process::id(),
+                roots: vec![],
+                container: Container::Profile {
+                    sid: 123,
+                    leader: 456,
+                    cap_bytes: 60,
+                },
+            })
+            .unwrap();
+        registration.census_lost(&Default::default());
+        outgoing.flush_usage();
+        let ledger = outgoing.ledger.as_ref().unwrap();
+        std::fs::write(details(&ledger.path), b"[").unwrap();
+        let json = dir.path().join("records").join(format!("{nonce}.json"));
+        let saved = std::fs::read(&json).unwrap();
+        std::fs::write(&json, b"{").unwrap();
+
+        assert!(incoming.repair().is_err());
+        assert!(incoming.fence.get().is_none());
+        assert!(incoming.cleanup_pending().unwrap().contains("InvalidData"));
+        assert!(peer.take(1, false).is_none());
+
+        // The same hold cannot excuse a readable profile owned by a
+        // different process with no ledger. Check with a fresh successor.
+        let uncovered = records
+            .create(Record {
+                nonce: "abcdef0123456789abcdef0123456789".into(),
+                owner: std::process::id() + 1,
+                ..record.record().clone()
+            })
+            .unwrap();
+        let mut verifier = shared_pool(dir.path());
+        Arc::get_mut(&mut verifier).unwrap().records = Some(records.clone());
+        assert!(verifier.repair().is_err());
+        assert!(verifier.fence.get().unwrap().contains("60 bytes"));
+        uncovered.remove().unwrap();
+
+        std::fs::write(&json, saved).unwrap();
+        incoming.repair().unwrap();
+        assert!(incoming.cleanup_pending().unwrap().contains("outgoing"));
+        assert!(peer.take(1, false).is_none());
+        record.remove().unwrap();
+        drop(permit);
+        incoming.repair().unwrap();
+        assert!(incoming.fence.get().is_none());
+        assert!(incoming.cleanup_pending().is_none());
+        assert!(peer.take(100, false).is_some());
     }
 
     #[cfg(target_os = "macos")]
@@ -1316,8 +1983,21 @@ mod tests {
                 },
             })
             .unwrap();
-        assert!(new.take(40, false).is_some());
-        assert!(new.take(41, false).is_none());
+        // The owner can use its balance. A serial successor must wait.
+        assert!(old.take(40, false).is_some());
+        assert!(new.take(1, false).is_none());
+        let json = dir.path().join("records").join(format!("{nonce}.json"));
+        let saved = std::fs::read(&json).unwrap();
+        std::fs::write(&json, b"{").unwrap();
+        let err = outgoing.repair().unwrap_err();
+        assert!(err.to_string().contains("InvalidData"));
+        assert!(outgoing.cleanup_pending().unwrap().contains("Restore"));
+        assert!(old.take(1, false).is_none());
+        assert!(outgoing.fence.get().is_none());
+        std::fs::write(&json, saved).unwrap();
+        outgoing.repair().unwrap();
+        assert!(outgoing.cleanup_pending().is_none());
+        assert!(old.take(40, false).is_some());
         // Even a telemetry-only update can tear the details. No admission
         // until repair, but the live owner need not be restarted.
         let ledger = outgoing.ledger.as_ref().unwrap();
@@ -1330,8 +2010,7 @@ mod tests {
         assert!(new.take(1, false).is_none());
         assert!(incoming.fence.get().is_none());
         outgoing.repair().unwrap();
-        assert!(new.take(40, false).is_some());
-        assert!(new.take(41, false).is_none());
+        assert!(new.take(1, false).is_none());
         drop(record);
         // Lost the pool owner before the worker, including its ledger.
         drop((held, old, outgoing));
@@ -1427,6 +2106,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_waiter_write_still_releases_the_charge_without_a_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let outgoing = shared_pool(dir.path());
+        let incoming = shared_pool(dir.path());
+        let old = outgoing.build().client(|| {});
+        let peer = incoming.build().client(|| {});
+        let ledger = outgoing.ledger.as_ref().unwrap();
+        let path = waiter(&ledger.path);
+        let last = old.take(100, false).unwrap();
+        assert!(old.take(40, true).is_none());
+        outgoing.fall_back();
+
+        // Reactivating the sibling cannot write its waiter file.
+        std::fs::create_dir(&path).unwrap();
+        drop(last);
+        std::fs::remove_dir(&path).unwrap();
+        assert!(peer.take(100, false).is_some());
+        assert!(!ledger.stale.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(outgoing.state.lock().unwrap().waiter_dirty);
+        outgoing.repair().unwrap();
+        assert!(path.is_file());
+        assert!(!outgoing.state.lock().unwrap().waiter_dirty);
+    }
+
+    #[test]
     fn an_aged_waiter_blocks_the_incoming_builder_until_admitted_or_cancelled() {
         let dir = tempfile::tempdir().unwrap();
         let a = shared_pool(dir.path());
@@ -1480,6 +2184,99 @@ mod tests {
                 .is_none()
         );
         assert_eq!(state.head(), Some(Duration::from_secs(119)));
+    }
+
+    #[test]
+    fn late_cpu_ramp_limits_local_and_handover_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let measured = Arc::new(Mutex::new(Capacity {
+            bytes: 128 << 30,
+            cores: 32,
+            since: None,
+        }));
+        let pool = || {
+            let reading = measured.clone();
+            Host::with_ledger(
+                128 << 30,
+                move || Ok(*reading.lock().unwrap()),
+                true,
+                Some(Ledger::open(dir.path()).unwrap()),
+            )
+        };
+        let (local, incoming) = (pool(), pool());
+        let client = local.build().client(|| {});
+        let step = step("memory_per_job_mib=512");
+        let first = client.admit(0, "demo", &step, 2).unwrap().unwrap();
+        let second = client.admit(1, "demo", &step, 1).unwrap().unwrap();
+        for held in [&first, &second] {
+            assert_eq!(held.jobs, 16);
+            held.registration()
+                .record_start(None, Duration::from_secs(1));
+        }
+        let check = |window: &mut CpuWindow, at, ticks, expected| {
+            let cores = window.update(32, Duration::from_secs(at), ticks).unwrap();
+            *measured.lock().unwrap() = Capacity {
+                bytes: 128 << 30,
+                cores,
+                since: window.since,
+            };
+            for pool in [&local, &incoming] {
+                let c = pool.build().client(|| {});
+                assert_eq!(
+                    c.admit(0, "demo", &step, 1).unwrap().unwrap().jobs,
+                    expected
+                );
+            }
+        };
+        // Two one-core setups from seconds 1 to 3, then all 32 cores busy.
+        // The four-second average still shows 23 idle cores.
+        let mut sparse = CpuWindow::default();
+        check(&mut sparse, 0, "cpu 0 0 0 0", 2);
+        check(&mut sparse, 4, "cpu 36 0 0 92", 2);
+        let mut delayed = CpuWindow::default();
+        check(&mut delayed, 0, "cpu 0 0 0 0", 2);
+        check(&mut delayed, 1, "cpu 0 0 0 32", 2);
+        check(&mut delayed, 4, "cpu 36 0 0 92", 2);
+        let mut sampled = CpuWindow::default();
+        check(&mut sampled, 0, "cpu 0 0 0 0", 2);
+        check(&mut sampled, 1, "cpu 0 0 0 32", 2);
+        check(&mut sampled, 2, "cpu 2 0 0 62", 30);
+        check(&mut sampled, 3, "cpu 4 0 0 92", 30);
+        check(&mut sampled, 4, "cpu 36 0 0 92", 2);
+    }
+
+    #[test]
+    fn staggered_legacy_steps_keep_the_sdk_job_budget() {
+        let mut window = CpuWindow::default();
+        let mut read = |ms, stat| {
+            let cores = window.update(128, Duration::from_millis(ms), stat).unwrap();
+            Capacity {
+                bytes: 128 << 30,
+                cores,
+                since: window.since,
+            }
+        };
+        let measured = Arc::new(Mutex::new(read(0, "cpu 0 0 0 0")));
+        let reading = measured.clone();
+        let host = Host::with_ledger(128 << 30, move || Ok(*reading.lock().unwrap()), true, None);
+        let first = host.build().client(|| {});
+        let next = host.build().client(|| {});
+        let legacy = step("");
+        let held = first.admit(0, "demo", &legacy, 1).unwrap().unwrap();
+        assert_eq!(held.jobs, 128);
+        held.registration()
+            .record_start(None, Duration::from_millis(100));
+
+        let sdk_jobs = || {
+            let permit = next.admit(0, "demo", &legacy, 1).unwrap().unwrap();
+            let mut env = vec![("CMAKE_BUILD_PARALLEL_LEVEL".into(), "16".into())];
+            super::super::capacity::bound_jobs(permit.jobs, &mut env)
+        };
+        assert_eq!(sdk_jobs(), 2); // No ticks yet, keep the whole starting grant.
+        *measured.lock().unwrap() = read(4000, "cpu 112 0 0 400");
+        assert_eq!(sdk_jobs(), 2); // The only delta straddles launch.
+        *measured.lock().unwrap() = read(5000, "cpu 140 0 0 500");
+        assert_eq!(sdk_jobs(), 16);
     }
 
     #[test]
@@ -1601,8 +2398,8 @@ mod tests {
     fn small_steps_pass_a_blocked_head_but_not_a_fundable_one() {
         let host = Host::new(100, 64, true);
         let policy = host.build();
-        assert_eq!(policy.width, 8);
-        assert_eq!(Host::new(100, 64, false).build().width, 1);
+        assert_eq!(policy.width(), 8);
+        assert_eq!(Host::new(100, 64, false).build().width(), 1);
         let first = policy.client(|| {});
         let second = policy.client(|| {});
         let third = policy.client(|| {});

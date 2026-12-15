@@ -81,6 +81,7 @@ fn shared(repo: &str) -> Shared {
             Vec::new()
         },
         owner_question_labels: vec!["needs-owner".into()],
+        receipt: true,
         hosted: Hosted::default(),
         holds: Ok(Holds::default()),
         controller_hosts: Ok(vec!["hub".into()]),
@@ -122,6 +123,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
             labels: case.labels.clone(),
         }),
         main: Ok(case.main.clone()),
+        comparison: Ok(Vec::new()),
         changes: Ok(case
             .files
             .iter()
@@ -135,6 +137,7 @@ fn facts(r: &Recorded, case: &Case) -> Facts {
         authors: Ok(case.authors.iter().map(|a| family(a)).collect()),
         evidence,
         carry: Ok(None),
+        review_chain: Ok(None),
         same_patch: Ok(None),
         bases_on_main: BTreeSet::new(),
         verdicts: Ok(if case.verdicts.is_empty() {
@@ -351,7 +354,7 @@ fn each_removed_prerequisite_is_named() {
             other: 0,
             bot_at_head: 1,
             bot_at_parent: 0,
-            bot_on_patch: 0,
+            bot_on_chain: 0,
         });
         refused(
             &f,
@@ -726,7 +729,7 @@ fn same_patch_is_review_only_and_needs_a_pass_on_the_tree_that_lands() {
             .record
             .contains("same patch (hgl-ai#1794 E)")
     );
-    f.threads.as_mut().unwrap().bot_on_patch = 1;
+    f.threads.as_mut().unwrap().bot_on_chain = 1;
     refused(&f, 4, Status::Fails, "bot thread along the chain");
     f.main = Ok(c.head.clone());
     refused(&f, 2, Status::Missing, "main moved");
@@ -1057,7 +1060,7 @@ fn review_threads_hold_the_head() {
             other: 1,
             bot_at_head: 0,
             bot_at_parent: 0,
-            bot_on_patch: 0,
+            bot_on_chain: 0,
         });
         let report = refused(&f, 4, Status::Fails, "another's unresolved thread");
         assert!(line(&report, 4).record.contains("1 from others"));
@@ -1189,7 +1192,7 @@ fn the_rest_of_the_gate() {
     };
     let crates_only = |f: &mut Facts| {
         slow(f);
-        f.changes = Ok(vec![ChangedPath {
+        f.comparison = Ok(vec![ChangedPath {
             path: "crates/gh/src/lib.rs".into(),
             previous_path: None,
             status: "modified".into(),
@@ -1198,7 +1201,7 @@ fn the_rest_of_the_gate() {
     assert_eq!(with(&crates_only, relaxed()).outcome, Outcome::Ready);
     let docs_too = |f: &mut Facts| {
         crates_only(f);
-        f.changes.as_mut().unwrap().push(ChangedPath {
+        f.comparison.as_mut().unwrap().push(ChangedPath {
             path: "docs/roles.md".into(),
             previous_path: None,
             status: "modified".into(),
@@ -1207,7 +1210,7 @@ fn the_rest_of_the_gate() {
     assert_eq!(status(&docs_too, relaxed()), Status::Missing);
     let unread = |f: &mut Facts| {
         slow(f);
-        f.changes = Err("unread".into());
+        f.comparison = Err("unread".into());
     };
     assert_eq!(status(&unread, relaxed()), Status::Missing);
 }
@@ -1357,7 +1360,7 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
         other: 1,
         bot_at_head: 0,
         bot_at_parent: 0,
-        bot_on_patch: 0,
+        bot_on_chain: 0,
     });
     assert!(counts(&f));
     let mut f = base.clone();
@@ -1371,6 +1374,9 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
     let mut required = shared.clone();
     required.hosted.advisory = false;
     assert!(crate::cap::counted(&f, &required).0);
+    let mut f = base.clone();
+    f.comparison = Err("unreadable".into());
+    assert!(counts(&f));
     base.verdicts = Err("unreadable".into());
     assert!(counts(&base));
 }
@@ -1458,5 +1464,472 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
         let (counts, reason) = crate::cap::counted(&eligible, &shared);
         assert!(!counts, "eligible receipt at H must free: {reason}");
         assert!(reason.contains(&format!("clean at {OTHER}")), "{reason}");
+    }
+}
+
+#[test]
+fn exempt_receipt_can_answer_an_older_architect_objection() {
+    let recording = recorded();
+    let c = case(&recording, "hgl-ai", 1749);
+    for bump in [false, true] {
+        let mut f = facts(&recording, c);
+        let mut context = shared(&c.repo);
+        context.receipt = bump;
+        context.owner_bar = false;
+        if bump {
+            f.rest.tier = Some(Ok(crate::tier::LandingTier::RecordedBump));
+        }
+        f.evidence.reviews.retain(|r| r.head == c.head);
+        f.evidence.reviews[0].seq = 11;
+        f.evidence.objections.push(Objection {
+            head: c.head.clone(),
+            seq: 10,
+            seat: "architect".into(),
+        });
+        let check = |f: &Facts, expected| {
+            let items = judge(f, &context);
+            assert_eq!(items[1].status, Status::Holds);
+            assert_eq!(items[3].status, expected, "{items:?}");
+        };
+        check(&f, Status::Holds);
+        f.evidence.objections.last_mut().unwrap().seq = 12;
+        check(&f, Status::Fails);
+        f.evidence.objections.last_mut().unwrap().seq = 10;
+        f.authors = Ok(vec![f.evidence.reviews[0].family]);
+        check(&f, Status::Fails);
+        f.authors = Err("unread".into());
+        check(&f, Status::Fails);
+    }
+}
+
+/// Exercise both public decisions, including the gate's on-demand read
+/// boundary. Only Land's common prerequisites are under comparison.
+#[test]
+fn gate_and_land_agree_on_the_same_evidence() {
+    use crate::gate::{self, Opts, SeenReceipt, Step};
+    use hgl_ai_config::github::HostedChecks;
+    let recording = recorded();
+    let c = case(&recording, "hgl-ai", 1749);
+    let original = c
+        .notes
+        .iter()
+        .find_map(|n| {
+            let r = gate::bound_receipt(&recording.owner, &n.note, true)?;
+            (r.head == c.head).then_some(r)
+        })
+        .unwrap();
+    let docs = Regex::new("^docs/").unwrap();
+    let optional = Regex::new("^slow$").unwrap();
+    let ci = Regex::new("^ci$").unwrap();
+    for (scenario, ready) in [
+        ("complete", true),
+        ("receipt disabled", true),
+        ("recorded bump", true),
+        ("disabled with earlier finding", true),
+        ("bump with earlier finding", true),
+        ("disabled with open thread", false),
+        ("advisory with relaxed paths", true),
+        ("intermediate objection", true),
+        ("generated pending with P1", false),
+        ("generated unread with P1", false),
+        ("required status pending after run", false),
+        ("required slow", false),
+        ("optional slow", true),
+        ("rename out of source", false),
+        ("299 docs", true),
+        ("300 docs", false),
+        ("300 complete docs", false),
+        ("298 docs and rename", false),
+        ("297 docs and rename", true),
+        ("missing receipt", false),
+        ("missing authors", false),
+        ("author review", false),
+        ("newer finding", false),
+        ("excluded clean after finding", false),
+        ("later independent clean", true),
+        ("absent platform", false),
+        ("missing build", false),
+        ("failed build", false),
+        ("not run", false),
+        ("unread checks", false),
+        ("advisory failure", true),
+        ("skip without check", false),
+        ("skip with failure", false),
+        ("skip with pass", true),
+        ("same patch", true),
+        ("moved main", false),
+    ] {
+        let mut land = facts(&recording, c);
+        land.evidence.reviews.retain(|r| r.head == c.head);
+        let mut rules = crate::testutil::settings().gate_rules(&c.repo);
+        rules.verdicts.clone_from(&c.verdicts);
+        rules.owner_bar = false;
+        rules.receipt = true;
+        rules.carry_same_patch = true;
+        rules.hosted = HostedChecks::Advisory;
+        rules.required_checks.clear();
+        rules.relax_required = vec!["ci".into()];
+        let mut context = shared(&c.repo);
+
+        let mut gate = gate::Facts {
+            pr: gate::Pr {
+                mergeable: Some(true),
+                ..gate_pr(land.pull.as_ref().unwrap())
+            },
+            tier: Some(LandingTier::Labeled(3)),
+            behind: Some(0),
+            predecessor: Some(None),
+            parents: Some(Vec::new()),
+            threads: Some(Default::default()),
+            comparison: Some(Vec::new()),
+            pr_files: Some(Vec::new()),
+            diff: Some(Ok(String::new())),
+            closing_block: Some(None),
+            ..Default::default()
+        };
+        land.rest.tier = gate.tier.map(Ok);
+        match scenario {
+            "receipt disabled"
+            | "recorded bump"
+            | "disabled with earlier finding"
+            | "bump with earlier finding"
+            | "disabled with open thread" => {
+                rules.receipt = scenario.contains("bump");
+                if rules.receipt {
+                    gate.tier = Some(LandingTier::RecordedBump);
+                    land.rest.tier = gate.tier.map(Ok);
+                }
+                land.authors = Ok(Vec::new());
+                if scenario.ends_with("earlier finding") {
+                    let mut finding = land.evidence.reviews[0].clone();
+                    finding.clean = false;
+                    finding.seq -= 1;
+                    land.evidence.reviews.insert(0, finding);
+                } else {
+                    land.evidence.reviews.clear();
+                }
+                if scenario == "disabled with open thread" {
+                    gate.threads.as_mut().unwrap().other = 1;
+                    land.threads.as_mut().unwrap().other = 1;
+                }
+            }
+            "advisory with relaxed paths" => {
+                rules.verdicts_skip_paths.clear();
+                rules.relax_paths = vec![docs.clone()];
+                rules.relax_optional = vec![optional.clone()];
+                land.rest.checks = Ok(vec![
+                    check("ci", "completed", Some("success")),
+                    check("slow", "queued", None),
+                ]);
+                gate.comparison = None;
+                assert!(!policy::needs_comparison(
+                    &rules,
+                    land.rest.checks.as_deref().ok()
+                ));
+            }
+            "intermediate objection" | "generated pending with P1" | "generated unread with P1" => {
+                let middle = "c".repeat(40);
+                let ancestors = vec![middle.clone(), OTHER.into()];
+                land.evidence.reviews[0].head = OTHER.into();
+                let generated = if scenario == "intermediate objection" {
+                    land.evidence.objections.push(Objection {
+                        head: middle.clone(),
+                        seq: 99,
+                        seat: "architect".into(),
+                    });
+                    gate.parents = Some(vec![middle, c.main.clone()]);
+                    gate.receipt_carry = Some(Ok(Some(ancestors.clone())));
+                    None
+                } else {
+                    let files = vec!["gen.txt".to_owned()];
+                    gate.declared = vec![hgl_ai_build::recipe::Generated {
+                        step: "check".into(),
+                        paths: files.clone(),
+                    }];
+                    gate.generated_carry = Some(Ok(Some(generated::GeneratedCarry {
+                        ancestors: ancestors.clone(),
+                        files: files.clone(),
+                        steps: vec!["check".into()],
+                    })));
+                    let proof = if scenario == "generated unread with P1" {
+                        land.verdicts = Err("unread".into());
+                        Err("unread".into())
+                    } else {
+                        let waiting = generated::Proof::Waiting("queued".into());
+                        gate.generated_proof = Some(waiting.clone());
+                        let Ok(Verdicts::States(states)) = &mut land.verdicts else {
+                            unreachable!()
+                        };
+                        states[0].1 = VerdictState::Building("queued".into());
+                        Ok(waiting)
+                    };
+                    let thread = crate::forge::ReviewThread {
+                        id: "1".into(),
+                        resolved: false,
+                        seen: None,
+                        first_comment: Some(crate::forge::ReviewThreadComment {
+                            author: Some("review-bot".into()),
+                            author_is_bot: true,
+                            body: "![P1 Badge](badge) finding".into(),
+                            commit: Some(OTHER.into()),
+                            discussion_url: None,
+                        }),
+                    };
+                    let threads = gate::unresolved_threads(&[thread], "review-bot");
+                    land.threads.as_mut().unwrap().bot_on_chain = threads.bot_at(OTHER);
+                    gate.threads = Some(threads);
+                    Some((files, proof))
+                };
+                land.review_chain = Ok(Some(ReviewChain {
+                    head: c.head.clone(),
+                    main: c.main.clone(),
+                    ancestors,
+                    generated,
+                }));
+            }
+            "required status pending after run" => {
+                rules.relax_paths = vec![docs.clone()];
+                rules.relax_optional = vec![ci.clone()];
+                rules.verdicts_skip_paths = vec![docs.clone()];
+                rules.verdicts_skipped = true;
+                rules.verdicts.clear();
+                let paths = vec![ChangedPath {
+                    path: "docs/guide.md".into(),
+                    previous_path: None,
+                    status: "added".into(),
+                }];
+                gate.comparison = Some(paths.clone());
+                land.comparison = Ok(paths);
+                land.verdicts = Ok(Verdicts::Skipped);
+                let mut pending = check("ci", "queued", None);
+                pending.commit_status = true;
+                land.rest.checks = Ok(vec![check("ci", "completed", Some("success")), pending]);
+            }
+            "required slow"
+            | "optional slow"
+            | "rename out of source"
+            | "299 docs"
+            | "300 docs"
+            | "300 complete docs"
+            | "298 docs and rename"
+            | "297 docs and rename" => {
+                let count = match scenario {
+                    "299 docs" => 299,
+                    "300 docs" | "300 complete docs" => 300,
+                    "298 docs and rename" => 299,
+                    "297 docs and rename" => 298,
+                    _ => 1,
+                };
+                let mut files = (0..count)
+                    .map(|i| ChangedPath {
+                        path: format!("docs/{i}.md"),
+                        status: "added".into(),
+                        previous_path: None,
+                    })
+                    .collect::<Vec<_>>();
+                if scenario.ends_with("and rename") {
+                    files[0].status = "renamed".into();
+                    files[0].previous_path = Some("docs/before.md".into());
+                }
+                if scenario == "rename out of source" {
+                    files[0] = ChangedPath {
+                        path: "docs/logic.md".into(),
+                        previous_path: Some("src/logic.rs".into()),
+                        status: "renamed".into(),
+                    };
+                }
+                // Land can see all the files in Git even when the provider
+                // returns IncompleteComparison (covered by the GitHub adapter test).
+                land.changes = Ok(files.clone());
+                let compared = if scenario == "300 docs" {
+                    Err(Error::IncompleteComparison("file limit".into()))
+                } else {
+                    Ok(files)
+                };
+                let paths = policy::comparison_paths(compared).unwrap();
+                gate.comparison = Some(paths.clone());
+                land.comparison = Ok(paths);
+                rules.hosted = HostedChecks::Required;
+                land.rest.checks = Ok(vec![check("ci", "completed", Some("success"))]);
+                if count > 1 {
+                    rules.verdicts_skip_paths = vec![docs.clone()];
+                    rules.verdicts_skipped = gate::every_path_matches(
+                        gate.comparison.as_ref().unwrap(),
+                        &rules.verdicts_skip_paths,
+                    );
+                    if rules.verdicts_skipped {
+                        rules.verdicts.clear();
+                    }
+                    land.verdicts = if gate::every_path_matches(
+                        land.comparison.as_ref().unwrap(),
+                        &rules.verdicts_skip_paths,
+                    ) {
+                        Ok(Verdicts::Skipped)
+                    } else {
+                        Ok(Verdicts::States(Vec::new()))
+                    };
+                } else {
+                    rules.relax_paths = vec![docs.clone()];
+                    rules.relax_optional = vec![optional.clone()];
+                    if scenario == "required slow" {
+                        rules.required_checks.push("slow".into());
+                    }
+                    land.rest
+                        .checks
+                        .as_mut()
+                        .unwrap()
+                        .push(check("slow", "queued", None));
+                }
+            }
+            "missing receipt" => land.evidence.reviews.clear(),
+            "missing authors" => land.authors = Err("unread".into()),
+            "author review" => land.authors = Ok(vec![original.family]),
+            "unread checks" => land.rest.checks = Err("not read".into()),
+            "newer finding" | "later independent clean" | "excluded clean after finding" => {
+                let mut review = land.evidence.reviews[0].clone();
+                review.clean = false;
+                review.seq += 1;
+                land.evidence.reviews.push(review.clone());
+                if scenario != "newer finding" {
+                    review.seq += 1;
+                    review.clean = true;
+                    if scenario == "excluded clean after finding" {
+                        review.family = land.authors.as_ref().unwrap()[0];
+                    }
+                    land.evidence.reviews.push(review);
+                }
+            }
+            "absent platform" | "missing build" | "failed build" | "not run" => {
+                let Ok(Verdicts::States(states)) = &mut land.verdicts else {
+                    unreachable!()
+                };
+                match scenario {
+                    "absent platform" => {
+                        states.pop();
+                    }
+                    "missing build" => states[0].1 = VerdictState::Missing(None),
+                    "not run" => states[0].1 = VerdictState::NotRun("refused".into()),
+                    _ => states[0].1 = VerdictState::Fail("failed".into()),
+                }
+            }
+            "skip without check" | "skip with failure" | "skip with pass" | "advisory failure" => {
+                if scenario.starts_with("skip") {
+                    land.verdicts = Ok(Verdicts::Skipped);
+                    rules.verdicts_skipped = true;
+                    rules.verdicts.clear();
+                }
+                if scenario != "skip without check" {
+                    let result = if scenario == "skip with pass" {
+                        "success"
+                    } else {
+                        "failure"
+                    };
+                    land.rest.checks = Ok(vec![check("ci", "completed", Some(result))]);
+                }
+            }
+            "same patch" | "moved main" => {
+                let tree = "a".repeat(40);
+                land.evidence.reviews[0].head = OTHER.into();
+                gate.parents = Some(vec![OTHER.into(), c.main.clone()]);
+                gate.receipt_carry = Some(Ok(None));
+                land.same_patch = Ok(Some(carry::SamePatch {
+                    head: c.head.clone(),
+                    main: c.main.clone(),
+                    ancestors: vec![OTHER.into()],
+                    shared: "rule".into(),
+                    tree: tree.clone(),
+                }));
+                let Ok(Verdicts::States(states)) = &mut land.verdicts else {
+                    unreachable!()
+                };
+                for (_, state) in states {
+                    *state = VerdictState::Pass(format!(
+                        "{} {} pass build host r1 tree={tree}",
+                        c.head, c.main
+                    ));
+                }
+                if scenario == "moved main" {
+                    land.main = Ok("b".repeat(40));
+                }
+            }
+            _ => {}
+        }
+        context.receipt = rules.receipt;
+        context.hosted = Hosted::of(&rules);
+        gate.main = land.main.clone().ok();
+        gate.authors = Some(land.authors.clone());
+        gate.same_patch = Some(land.same_patch.clone());
+        gate.checks = land.rest.checks.clone().ok();
+        gate.verdicts = land.verdicts.as_ref().ok().map(|v| match v {
+            Verdicts::States(states) => states.clone(),
+            _ => Vec::new(),
+        });
+        gate.receipts = Some(Ok(land
+            .evidence
+            .reviews
+            .iter()
+            .map(|review| {
+                let mut receipt = original.clone();
+                receipt.family = review.family;
+                receipt.head.clone_from(&review.head);
+                receipt.verdict = if review.clean {
+                    Verdict::Clean
+                } else {
+                    Verdict::Findings
+                };
+                SeenReceipt {
+                    sender: review.reviewer.clone(),
+                    receipt,
+                }
+            })
+            .collect()));
+        let step = gate::decide(&gate, &c.repo, &c.head, &rules, &Opts::default());
+        let items = judge(&land, &context);
+        let holds = items[..7].iter().all(|line| line.status == Status::Holds);
+        assert_eq!(holds, ready, "{scenario}: {items:?}");
+        if scenario == "required status pending after run" {
+            assert_ne!(items[4].status, Status::Holds);
+        }
+        if scenario.ends_with("with P1") {
+            assert_eq!(items[3].status, Status::Fails);
+            assert!(items[3].record.contains("P0/P1"));
+            assert!(matches!(&step, Step::Done(o) if o.failure == gate::GateFailure::Unresolved));
+        }
+        if scenario == "advisory with relaxed paths" {
+            assert!(!crate::cap::counted(&land, &context).0);
+        }
+        if scenario.ends_with("earlier finding") {
+            assert!(crate::cap::counted(&land, &context).0);
+            let mut current = land.clone();
+            current.authors = Ok(c.authors.iter().map(|a| family(a)).collect());
+            assert!(!crate::cap::counted(&current, &context).0);
+            let finding = &mut current.evidence.reviews[0];
+            finding.seq += 2;
+            assert!(crate::cap::counted(&current, &context).0);
+            assert!(super::ready(&current, &context));
+        }
+        if scenario == "not run" {
+            assert!(matches!(&step, Step::Done(o) if !o.retry && o.kind() == gate::Kind::Blocked));
+            assert_eq!(items[4].status, Status::Fails);
+            let (counts, why) = crate::cap::counted(&land, &context);
+            assert!(counts && why.contains("gate failed"), "{why}");
+        }
+        if matches!(scenario, "receipt disabled" | "recorded bump") {
+            assert!(crate::cap::counted(&land, &context).0);
+        }
+        if scenario == "unread checks" {
+            assert_eq!(step, Step::NeedApproved(gate::Need::Checks));
+            assert!(crate::cap::counted(&land, &context).0);
+        } else {
+            assert!(
+                matches!(step, Step::Done(_) | Step::Merge(_)),
+                "{scenario}: {step:?}"
+            );
+        }
+        assert_eq!(
+            matches!(step, Step::Merge(_)),
+            holds,
+            "{scenario}: {step:?}"
+        );
     }
 }

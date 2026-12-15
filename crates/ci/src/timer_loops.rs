@@ -18,6 +18,16 @@ const CHECK: CountCheck = CountCheck {
 const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     // Heartbeats
     (
+        "crates/build/src/service/ownership.rs",
+        "lane_loop",
+        "builder lease refresher",
+    ),
+    (
+        "crates/build/src/service/queue.rs",
+        "pull",
+        "inbox read error backoff",
+    ),
+    (
         "crates/install/src/host.rs",
         "serve",
         "host agent heartbeat and open operation readiness",
@@ -28,9 +38,24 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "bridge host heartbeat",
     ),
     (
-        "crates/build/src/service.rs",
-        "lane_loop",
-        "builder heartbeat, lease refresher, handover wait, inbox retry, and job keepalive",
+        "crates/build/src/service/ownership.rs",
+        "acquire",
+        "outgoing builder handover wait",
+    ),
+    (
+        "crates/build/src/service/heartbeat.rs",
+        "run",
+        "builder heartbeat",
+    ),
+    (
+        "crates/build/src/service/queue.rs",
+        "run",
+        "builder queue at capacity",
+    ),
+    (
+        "crates/build/src/service/queue.rs",
+        "dispatch",
+        "job keepalive",
     ),
     (
         "crates/gh/src/power.rs",
@@ -267,8 +292,8 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/bridge/src/lock.rs",
-        "turn_patiently",
-        "turn lock poll",
+        "patient_turn",
+        "bounded turn lock retry while a forked child may still hold the descriptor",
     ),
     (
         "crates/bridge/src/note_send.rs",
@@ -336,14 +361,14 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "builder lane shutdown wake poll",
     ),
     (
-        "crates/build/src/service.rs",
+        "crates/build/src/service/ownership.rs",
         "finish_handed_over",
         "outgoing builder handover drain deadline",
     ),
     (
-        "crates/build/src/service.rs",
-        "finish",
-        "builder process exit wait",
+        "crates/build/src/service/publication.rs",
+        "publish",
+        "builder publication retry",
     ),
     (
         "crates/bus/src/build.rs",

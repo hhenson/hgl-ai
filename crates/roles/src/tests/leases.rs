@@ -236,6 +236,8 @@ fn controllers_are_not_served_unless_named() {
         closed: Arc::new(|_: &str, _: u64, _: bool| None),
         pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: h.title.clone(),
+        pulls: Arc::new(hgl_ai_tree::stale::Unknown),
+        ready: Arc::new(hgl_ai_tree::stale::Unknown),
     };
     let b = Bridge::new(
         cfg,
@@ -268,6 +270,8 @@ fn controllers_are_not_served_unless_named() {
         closed: Arc::new(|_: &str, _: u64, _: bool| None),
         pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: h.title.clone(),
+        pulls: Arc::new(hgl_ai_tree::stale::Unknown),
+        ready: Arc::new(hgl_ai_tree::stale::Unknown),
     };
     let b = Bridge::new(
         cfg,

@@ -1,0 +1,284 @@
+use super::*;
+use std::process::Command;
+
+// Simulate GCC subprogram selection even when testing on a Mac. The compiler
+// would succeed if the launcher silently retried its first failure.
+#[test]
+fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let launcher = publish(&root).unwrap();
+    let tool = |name: &str, script: &str| {
+        let path = root.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let compiler = tool(
+        "g++-15",
+        r#"
+        case "$1" in
+            -print-prog-name=*) echo "$PWD/${1#*=}"; exit 0 ;;
+        esac
+        case " $* " in
+            *" -E "*)
+                [ -z "${DEPENDENCIES_OUTPUT+x}${SUNPRO_DEPENDENCIES+x}" ] || : > leaked-env
+                [ "$PROBE" != structured ] || : > unexpected-probe
+                [ "$*" = 'module.cpp -E -fpch-preprocess' ] || exit 1
+                case "$PROBE" in
+                    pch) echo '#pragma GCC pch_preprocess "header.h.gch"' ;;
+                    failed) exit 1 ;;
+                esac
+                exit 0 ;;
+        esac
+        [ "$DEPENDENCIES_OUTPUT" = env.d ] && [ "$SUNPRO_DEPENDENCIES" = sun.d ] || exit 1
+        if [ "$PROBE" = structured ]; then
+            [ "$1" = "-fdeps-file=structured.json" ] || exit 1
+        fi
+        echo compile >> calls
+        [ "$(wc -l < calls)" -gt 1 ] || exit 42
+    "#,
+    );
+    tool("cc1plus", "exit 0");
+    tool("as", "exit 0");
+    let ccache = tool(
+        "cache",
+        r#"
+        printf '%s' "$CCACHE_EXTRAFILES" > key
+        exec "$@"
+    "#,
+    );
+    for (host, key, value) in [
+        ("linux", "PROBE", "ordinary"),
+        ("linux", "PROBE", "pch"),
+        ("linux", "PROBE", "failed"),
+        ("linux", "PROBE", "structured"),
+        ("linux", "GCC_EXEC_PREFIX", "other"),
+        ("linux", "COMPILER_PATH", "other"),
+        ("macos", "PROBE", "ordinary"),
+        ("macos", "GCC_EXEC_PREFIX", "other"),
+    ] {
+        let mut run = Command::new(&launcher);
+        run.current_dir(&root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HGL_AI_CXX_HOST", host)
+            .env("CCACHE_STATSLOG", root.join(LOG))
+            .env("HGL_AI_CCACHE", &ccache)
+            .env("DEPENDENCIES_OUTPUT", "env.d")
+            .env("SUNPRO_DEPENDENCIES", "sun.d")
+            .env(key, value)
+            .arg(&compiler)
+            .args((value == "structured").then_some("-fdeps-file=structured.json"))
+            .args([
+                "-MD",
+                "-MF",
+                "module.d",
+                "-c",
+                "module.cpp",
+                "-o",
+                "module.o",
+            ]);
+        assert_eq!(run.status().unwrap().code(), Some(42));
+        assert!(!root.join("leaked-env").exists());
+        assert!(!root.join("unexpected-probe").exists());
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "compile\n");
+        fs::remove_file(root.join("calls")).unwrap();
+        let key = root.join("key");
+        if host == "linux" && value == "ordinary" {
+            assert_eq!(
+                fs::read_to_string(&key).unwrap(),
+                format!("{0}/cc1plus:{0}/as", root.display())
+            );
+            fs::remove_file(key).unwrap();
+        } else {
+            assert!(!key.exists());
+        }
+    }
+}
+
+fn replay_shell() -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    clear_inherited(&mut cmd);
+    cmd
+}
+
+// Keep the consumer and its ordinary header byte-identical throughout. Only
+// the implicit .gch changes. A missed PCH would encounter the #error.
+#[cfg(target_os = "linux")]
+fn rebuilt_implicit_pch(work: &Path, env: &[(String, String)]) {
+    fs::write(work.join("implicit.h"), "#error missing implicit PCH\n").unwrap();
+    fs::write(
+        work.join("implicit.cpp"),
+        r#"#include "implicit.h"
+extern "C" int puts(const char*);
+int main() { puts(captured); }
+"#,
+    )
+    .unwrap();
+    let out = replay_shell()
+        .current_dir(work)
+        .envs(env.iter().cloned())
+        .env("CCACHE_STATSLOG", work.join(LOG))
+        .arg("-ec")
+        .arg(
+            r#"
+            for value in first second; do
+                printf 'constexpr char captured[] = "%s";\n' "$value" > input.h
+                "$CXX" -x c++-header input.h -o implicit.h.gch
+                "$CXX" -MD -MF implicit.d -c implicit.cpp -o implicit.o
+                "$CXX" implicit.o -o actual-pch
+                "$HGL_AI_REAL_CXX" implicit.cpp -o expected-pch
+                test "$(./expected-pch)" = "$value"
+                test "$(./actual-pch)" = "$value"
+            done
+        "#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(work.join(LOG)).unwrap(),
+        "# bypass\n# bypass\n"
+    );
+}
+
+#[test]
+#[ignore = "requires the recipe's platform archive in HGL_AI_TEST_CCACHE_ARCHIVE and C++ compiler"]
+fn cross_job_objects_follow_compiler_inputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let local = Local::new(root.join("lane"), Default::default(), Default::default());
+    let recipe =
+        crate::Recipe::parse(include_str!("../../../../tests/fixtures/ccache.toml")).unwrap();
+    let (step, suffix) = if cfg!(target_os = "macos") {
+        ("macos-sdk-plain", "pch")
+    } else {
+        ("sdk-sanitize", "gch")
+    };
+    let step = recipe.steps.iter().find(|s| s.name == step).unwrap();
+    // A PATH alias would bypass the launcher's Apple driver allowlist.
+    let cxx = if cfg!(target_os = "macos") {
+        "/usr/bin/clang++"
+    } else {
+        &step.env["CXX"]
+    };
+    let mut config = step.cxx_cache.clone().unwrap();
+    let source = recipe
+        .sources
+        .iter()
+        .find(|s| s.name == config.source)
+        .unwrap();
+    let archive = std::env::var_os("HGL_AI_TEST_CCACHE_ARCHIVE").unwrap();
+    let archives = crate::exec::source::archive_dir(&local.sources_dir()).unwrap();
+    fs::copy(archive, archives.join(&source.sha256)).unwrap();
+    for (i, (mode, header, flag, hits)) in [
+        ("plain", 1, 1, 0),
+        ("plain", 1, 1, 0), // the prior checkout cannot populate this cache
+        ("plain", 1, 1, 1), // only this build's own cache can hit
+        ("sanitize", 1, 1, 0),
+        ("plain", 2, 1, 0),
+        ("plain", 1, 2, 0),
+        ("plain", 1, 1, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let job = root.join(format!("job {}", i.min(1)));
+        let work = job.join("programs");
+        fs::create_dir_all(work.join("system")).unwrap();
+        let path = job.display().to_string();
+        let ws = Workspace {
+            src: path.clone(),
+            build: path.clone(),
+            tmp: path.clone(),
+            job: Some(path.clone()),
+            clone: None,
+            base_sha: None,
+            slot: false,
+        };
+        let tools = local
+            .ccache_tools(&ws, source, &job, &Cancel::default())
+            .unwrap();
+        config.mode = mode.into();
+        let mut env = vec![("CXX".into(), cxx.into())];
+        configure(&config, Some(&tools), &ws, &recipe.repo, &path, &mut env);
+        if i > 1 {
+            fs::remove_file(job.join(LOG)).unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        if i == 1 {
+            rebuilt_implicit_pch(&work, &env);
+        }
+        let pch = job.join("fixed.h");
+        fs::write(&pch, "inline constexpr char captured[] = __FILE__;\n").unwrap();
+        fs::write(
+            work.join("system/timestamp.h"),
+            "inline constexpr char stamp[] = __TIME__;\n",
+        )
+        .unwrap();
+        fs::write(work.join("value.h"), format!("#define VALUE {header}\n")).unwrap();
+        fs::write(
+            work.join("module.cpp"),
+            r#"
+#include <timestamp.h>
+#include <stdio.h>
+int f();
+int main() { printf("%s %s %d\n", captured, stamp, f()); }
+"#,
+        )
+        .unwrap();
+        fs::write(
+            work.join("entry.cpp"),
+            "#include \"value.h\"\nint f() { return VALUE + FLAG; }",
+        )
+        .unwrap();
+        let out = replay_shell()
+            .current_dir(&work)
+            .envs(env)
+            .env("tool", "ninja")
+            .env("digest", "kept")
+            .env("PCH", &pch)
+            .env("SUFFIX", suffix)
+            .env("FLAG", flag.to_string())
+            .env("SOURCE_DATE_EPOCH", (946684800 + i).to_string())
+            .arg("-ec")
+            .arg(format!("{}{}{}", CHECK_TOOL, if cfg!(target_os = "macos") { APPLE_COMPILER } else { "" }, r#"
+                test "$tool" = ninja
+                test "$digest" = kept
+                set -- -std=c++23 -g "-DFLAG=$FLAG"
+                "$CXX" "$@" -isystem system -x c++-header "$PCH" -o "$PCH.$SUFFIX"
+                "$CXX" "$@" -isystem system -include "$PCH" -MD -MF module.d -c module.cpp -o module.o
+                "$CXX" "$@" -MD -MF entry.d -c entry.cpp -o entry.o
+                "$CXX" module.o entry.o -o demo
+                "$HGL_AI_REAL_CXX" "$@" -isystem system -include "$PCH" -c module.cpp -o reference.o
+                "$HGL_AI_REAL_CXX" "$@" -c entry.cpp -o value.o
+                "$HGL_AI_REAL_CXX" reference.o value.o -o reference
+                ./demo > actual
+                ./reference > expected
+                cmp actual expected
+            "#))
+            .output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            fs::read_to_string(work.join("actual"))
+                .unwrap()
+                .contains(pch.to_str().unwrap())
+        );
+        let counts = stats(&ws, &path).unwrap();
+        assert_eq!(
+            (counts.hits, counts.misses, counts.uncacheable),
+            (hits, 1 - hits, 1),
+            "job {i}: {}",
+            fs::read_to_string(job.join(LOG)).unwrap()
+        );
+    }
+}

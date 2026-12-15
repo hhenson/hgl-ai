@@ -10,8 +10,6 @@ use crate::parse::{Found, Outcome, Parsed};
 
 /// Errors and failing tests kept in `summary.json` and receipts.
 pub const KEEP: usize = 200;
-/// Bound on one message in the hub's copy.
-const HUB_MESSAGE: usize = 300;
 
 /// Everything the steps reported, deduplicated across steps.
 #[derive(Debug, Default)]
@@ -127,29 +125,7 @@ fn fold<'a>(items: impl Iterator<Item = &'a (String, Found)>) -> Vec<Diag> {
     out
 }
 
-/// Remove paths that only have meaning on the host that ran the build.
-pub fn portable(s: &Summary) -> Summary {
-    let mut copy = s.clone();
-    copy.log_dir.clear();
-    for step in &mut copy.steps {
-        step.log = None;
-    }
-    copy
-}
-
-/// The hub's copy: the first [`SHOWN`] errors and failures, messages shortened.
-pub fn bounded(s: &Summary) -> Summary {
-    let mut b = portable(s);
-    b.errors.truncate(SHOWN);
-    b.tests.failures.truncate(SHOWN);
-    for e in &mut b.errors {
-        e.message = cut(&e.message, HUB_MESSAGE);
-    }
-    for f in &mut b.tests.failures {
-        f.message = cut(&f.message, HUB_MESSAGE);
-    }
-    b
-}
+pub use hgl_ai_build_client::summary::{bounded, portable};
 
 /// The overall status from the steps: a failure wins, then a missing need, then a stop.
 pub fn overall(steps: &[StepSummary]) -> BuildStatus {
@@ -190,24 +166,6 @@ pub fn ms(ms: u64) -> String {
     } else {
         format!("{}h{:02}m", ms / 3_600_000, (ms / 60_000) % 60)
     }
-}
-
-/// One line of at most `width` bytes: newlines become ` | `.
-fn cut(s: &str, width: usize) -> String {
-    let flat: String = s
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" | ");
-    if flat.len() <= width {
-        return flat;
-    }
-    let mut end = width.saturating_sub(3);
-    while !flat.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &flat[..end])
 }
 
 #[cfg(test)]
@@ -316,7 +274,7 @@ pub(crate) mod tests {
         ));
         let b = bounded(&s);
         assert_eq!(b.errors.len(), SHOWN);
-        assert!(b.errors[0].message.len() <= HUB_MESSAGE);
+        assert!(b.errors[0].message.len() <= hgl_ai_build_client::summary::HUB_MESSAGE);
     }
 
     #[test]

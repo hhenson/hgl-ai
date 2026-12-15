@@ -24,6 +24,8 @@ pub struct Deps {
     pub closed: Arc<dyn IsClosed + Send + Sync>,
     pub pr: Arc<dyn hgl_ai_tree::clean::GitHubPulls + Send + Sync>,
     pub title: Arc<dyn IssueTitle + Send + Sync>,
+    pub pulls: Arc<dyn crate::TaskPulls>,
+    pub ready: Arc<dyn crate::ReadyLookup>,
 }
 
 pub struct Service {
@@ -33,7 +35,7 @@ pub struct Service {
     pub(crate) deps: Deps,
     pub(crate) disk_alert: DiskWatcher,
     review_importer: Option<Arc<dyn crate::ReviewImporter>>,
-    assignments: Option<crate::AssignmentPublisher>,
+    publishers: Option<crate::NotePublishers>,
     land_check: Option<Arc<dyn crate::LandCheck>>,
 }
 
@@ -46,7 +48,7 @@ impl Service {
         trees: Trees,
         deps: Deps,
         review_importer: Option<Arc<dyn crate::ReviewImporter>>,
-        assignments: Option<crate::AssignmentPublisher>,
+        publishers: Option<crate::NotePublishers>,
         land_check: Option<Arc<dyn crate::LandCheck>>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -55,7 +57,7 @@ impl Service {
             trees: Arc::new(trees),
             deps,
             review_importer,
-            assignments,
+            publishers,
             land_check,
             disk_alert: DiskWatcher::default(),
         })
@@ -128,18 +130,33 @@ impl<B: BusApi> RoleService<B> for Service {
         .boxed()
     }
 
-    fn remove(
-        &self,
+    fn remove<'a>(
+        &'a self,
+        host: &'a Bridge<B>,
         seat: Seat,
         task: TaskKey,
         review: bool,
-    ) -> JoinHandle<Result<Option<Removed>, String>> {
-        let trees = self.trees.clone();
-        tokio::task::spawn_blocking(move || {
-            trees
-                .remove(&seat, &task, review)
-                .map_err(|e| e.to_string())
-        })
+    ) -> BoxFuture<'a, Result<Option<Removed>, String>> {
+        async move {
+            let dir = self
+                .trees
+                .layout()
+                .task_dir(&seat, &task, review)
+                .map_err(|e| e.to_string())?;
+            let guard = crate::cleanup::removal_lock(&dir).await?;
+            if guard.is_some() {
+                crate::cleanup::stop_tree_runs(host, &seat, &dir).await?;
+            }
+            let trees = self.trees.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                trees.remove(&seat, &task, review)
+            })
+            .await
+            .map_err(|e| format!("removal panicked: {e}"))?
+            .map_err(|e| e.to_string())
+        }
+        .boxed()
     }
 
     fn salvage_generation<'a>(
@@ -171,7 +188,7 @@ impl<B: BusApi> RoleService<B> for Service {
                 trees: &self.trees,
                 deps: &self.deps,
                 review_importer: self.review_importer.as_deref(),
-                assignments: self.assignments,
+                publishers: self.publishers,
                 land_check: self.land_check.clone(),
             }
             .turn(job)

@@ -46,6 +46,7 @@ pub mod cred;
 mod decision;
 mod feed;
 mod fence;
+pub mod holder;
 mod inbox_release;
 mod inbox_wait;
 mod kv_read;
@@ -81,7 +82,7 @@ pub use tick::{
     BusTickSource, ScriptedClock, TickClock, TickDelivery, TickMessage, TickMode, TickSource,
     TickSubscriber, UtcClock,
 };
-pub use usage::UsagePut;
+pub use usage::{UsageProfile, UsagePut};
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
 use async_nats::jetstream::{self, AckKind, context::Publish, kv, stream};
@@ -454,7 +455,7 @@ mod hosts;
 pub use hosts::Registry;
 pub use hosts::TreeEntry;
 mod leases;
-pub use leases::LockSnapshot;
+pub use leases::{LeaseTiming, LockSnapshot};
 pub use state::StateWatch;
 pub mod main_node;
 mod note_auth;

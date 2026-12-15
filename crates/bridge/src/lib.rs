@@ -48,6 +48,7 @@ use tokio::time::Instant;
 pub use bus::{BusApi, DeliveryApi, InboxApi, LeaseApi};
 pub use disk::{DiskProbe, Statvfs};
 pub use hgl_ai_cap::Method as CapMethod;
+pub use seat_lease::take_seat_lease;
 use seats::usage;
 pub use seats::{adapter, proc};
 
@@ -183,7 +184,7 @@ impl Options {
             heartbeat_every: Duration::from_secs(30),
             report_every: Duration::from_secs(86400),
             disk_alert_every: cfg.disk_alert_every(),
-            usage_every: Duration::from_secs(15 * 60),
+            usage_every: Duration::from_secs(hgl_ai_proto::usage::COLLECTION_INTERVAL_SECS),
             usage_min_every: Duration::from_secs(60),
             usage_sources: usage::configured_sources(cfg),
             seat_retry: Duration::from_secs(30),
@@ -246,24 +247,7 @@ pub struct Bridge<B: BusApi> {
     beat_now: Arc<tokio::sync::Notify>,
 }
 
-/// The seat leases' refresh, from `HGL_LOCKS`' `max_age` (PROTO-6): written every `every`
-/// (the heartbeat, or a sixth of `max_age` when that is shorter), each attempt bounded by
-/// `every`. A lease not refreshed for `deadline` (half of `max_age`) stops its seat, so the
-/// seat has stopped before the lease can expire and another host take it.
-#[derive(Debug, Clone, Copy)]
-pub struct LeaseTiming {
-    pub every: Duration,
-    pub deadline: Duration,
-}
-
-impl LeaseTiming {
-    fn of(max_age: Duration, heartbeat: Duration) -> LeaseTiming {
-        LeaseTiming {
-            every: heartbeat.min(max_age / 6).max(Duration::from_millis(50)),
-            deadline: max_age / 2,
-        }
-    }
-}
+pub use hgl_ai_bus::LeaseTiming;
 
 /// Turns started by this process, for [`Bridge::next_turn_id`]: counted per process, not
 /// per bridge, so two bridges of one process (tests) never share an id and reap each other.

@@ -46,6 +46,20 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
         unreachable!()
     }
+    fn stage_ccache(
+        &self,
+        ws: &Workspace,
+        source: &crate::recipe::Source,
+        _: &Path,
+        _: &Cancel,
+    ) -> Option<crate::exec::CxxTools> {
+        let root = Path::new(&ws.tmp);
+        std::fs::create_dir(root.join(&source.name)).unwrap();
+        (source.name != "unavailable").then(|| crate::exec::CxxTools {
+            launcher: root.join("launcher"),
+            ccache: root.join("ccache"),
+        })
+    }
     fn run_step(&self, _: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         if step.name.ends_with("@verify") {
             assert!(step.script.contains(&"c".repeat(40)));
@@ -185,11 +199,12 @@ impl Build {
         mut progress: impl FnMut(&Summary),
     ) -> Driven {
         let path = self.tmp.path().display().to_string();
+        let builder_job = matches!(self.opts.sdk_authority, super::SdkAuthority::Current);
         let ws = Workspace {
             src: path.clone(),
             build: path.clone(),
+            job: builder_job.then(|| path.clone()),
             tmp: path,
-            job: None,
             clone: None,
             base_sha: None,
             slot: false,
@@ -199,7 +214,7 @@ impl Build {
             &ws,
             &self.recipe,
             &Meta {
-                builder_job: matches!(self.opts.sdk_authority, super::SdkAuthority::Current),
+                builder_job,
                 head: self.opts.gate.then(|| "a".repeat(40)),
                 ..Default::default()
             },
@@ -210,15 +225,118 @@ impl Build {
     }
 }
 
+#[test]
+fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
+    let recipe = Recipe::parse(include_str!("../../tests/fixtures/ccache.toml")).unwrap();
+    let shared = &recipe.steps[0];
+    assert!(shared.applies(Platform::Linux) && shared.applies(Platform::Windows));
+    for (trigger, cold, available) in [
+        (Trigger::Full, false, true),
+        (Trigger::Full, true, true),
+        (Trigger::Nightly, false, true),
+        (Trigger::ReleaseTag, false, true),
+        (Trigger::Full, false, false),
+    ] {
+        let mut b = Build::from_recipe(recipe.clone());
+        let root = b.tmp.path();
+        let source = if available {
+            "ccache-linux"
+        } else {
+            "unavailable"
+        };
+        // Two tool archives must still use the same writable directory.
+        let mut other = b.recipe.sources[0].clone();
+        other.name = "alternate".into();
+        b.recipe.sources.push(other);
+        b.recipe.steps[0].cxx_cache.as_mut().unwrap().source = "alternate".into();
+        b.recipe.sources[0].name = source.into();
+        b.recipe.steps[1].cxx_cache.as_mut().unwrap().source = source.into();
+        b.recipe.validate().unwrap();
+        let stage = !cold && matches!(trigger, Trigger::Full);
+        b.opts.trigger = trigger;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        for key in [
+            "CCACHE_REMOTE_STORAGE",
+            "CCACHE_NOSTATS",
+            "CCACHE_SLOPPINESS",
+        ] {
+            b.opts.env.push((key.into(), "unexpected".into()));
+        }
+        if cold {
+            b.opts.env.push(("HGL_AI_BUILD_COLD".into(), "1".into()));
+        }
+        let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            let var = |key: &str| {
+                step.env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.as_str())
+            };
+            assert_eq!(var("CCACHE_REMOTE_STORAGE"), None);
+            assert_eq!(var("CCACHE_NOSTATS"), None);
+            assert_eq!(var("CCACHE_SLOPPINESS"), None);
+            if stage && (available || step.name == "runtime-plain") {
+                assert_eq!(var("CCACHE_COMPILERCHECK"), Some("content"));
+                assert_eq!(var("CCACHE_BASEDIR"), None);
+                assert_eq!(var("CCACHE_DIR"), root.join("ccache").to_str());
+                assert_eq!(var("CCACHE_MAXSIZE"), Some("32G"));
+                let log = Path::new(var("CCACHE_STATSLOG").unwrap());
+                std::fs::create_dir(log.parent().unwrap()).unwrap();
+                if step.name == "sdk-sanitize" {
+                    assert_eq!(var("CCACHE_NAMESPACE"), Some("demo:sanitize"));
+                    assert_eq!(var("CXX"), root.join("launcher").to_str());
+                    assert_eq!(var("HGL_AI_REAL_CXX"), Some("g++-15"));
+                    std::fs::write(log, "# a\ndirect_cache_hit\n# b\npreprocessed_cache_hit\n# c\ncache_miss\ndirect_cache_miss\n# d\nunsupported_code_directive\n").unwrap();
+                } else {
+                    assert_eq!(var("CCACHE_NAMESPACE"), Some("demo:plain"));
+                    assert_eq!(
+                        var("CMAKE_CXX_COMPILER_LAUNCHER"),
+                        root.join("launcher").to_str()
+                    );
+                    std::fs::write(log, "# a\ncache_miss\n").unwrap();
+                }
+            } else {
+                assert_eq!(var("CCACHE_DISABLE"), Some("1"));
+                assert_eq!(var("CXX"), Some("g++-15"));
+                assert_eq!(var("CCACHE_DIR"), None);
+                if step.name == shared.name {
+                    assert_eq!(var("CMAKE_CXX_COMPILER_LAUNCHER"), Some(""));
+                    let body = crate::exec::ssh::Dialect::PowerShell.step_body(
+                        ".",
+                        &step.env,
+                        &step.script,
+                    );
+                    assert!(body.contains("$env:CMAKE_CXX_COMPILER_LAUNCHER = ''"));
+                }
+            }
+            pass()
+        });
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status, BuildStatus::Pass);
+        assert_eq!(root.join(source).exists(), stage);
+        assert_eq!(root.join("alternate").exists(), stage);
+        assert!(!root.join("ccache-macos").exists());
+        let text = crate::summary::render(&s);
+        assert_eq!(text.contains("ccache 0/1 (0%)"), stage);
+        assert_eq!(
+            text.contains("ccache 2/3 (66%) 1 uncacheable"),
+            stage && available
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn deps_only_steps_recheck_the_selected_sdk() {
     let b = Build::new(&[("consumer", &["sdk:hgraph-deps"])]);
     let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
     let ctx = super::StepContext {
+        cxx_tools: Default::default(),
         started: tokio::time::Instant::now().into_std(),
         build_stop: &Cancel::default(),
         tree: None,
         selected_sdk: Some(("1.2.3".into(), "a".repeat(40))),
+        builder_job: false,
         exec: &ex,
         ws: &Workspace {
             src: String::new(),
@@ -797,6 +915,33 @@ fn missing_need_interrupts_sibling_even_before_its_hook_registers() {
     );
 }
 
+/// hgl-ai#2146: the driver emits the local-run wording for a missing SDK unless it is
+/// a builder job, and `missing_sdk()` reads only the builder-job wording.
+#[test]
+fn a_missing_sdk_reason_follows_the_job() {
+    let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
+    let local = Build::new(&[("missing", &["sdk:absent"])]);
+    let summary = local.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::NotRun);
+    let reason = summary.steps[0].reason.as_deref().unwrap();
+    assert_eq!(
+        reason,
+        "needs sdk:absent: send the build to a builder (`--platform PLATFORM` or `hgl-ai build gate`)"
+    );
+    assert_eq!(crate::request::missing_sdk(reason), None);
+
+    let mut job = Build::new(&[("missing", &["sdk:absent"])]);
+    job.opts.sdk_authority = super::SdkAuthority::Current;
+    let summary = job.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    assert_eq!(summary.status, BuildStatus::NotRun);
+    let reason = summary.steps[0].reason.as_deref().unwrap();
+    assert_eq!(
+        reason,
+        "needs sdk:absent: set its prefix in [builder.sdk] of this host"
+    );
+    assert_eq!(crate::request::missing_sdk(reason), Some("absent"));
+}
+
 thread_local! {
     static STOP_IN_PROBE: std::cell::Cell<Option<Cancel>> = const { std::cell::Cell::new(None) };
 }
@@ -1154,11 +1299,11 @@ fn a_fence_before_or_during_a_step_returns_a_partial_build_for_redelivery() {
         let host = super::admission::Host::new(2 << 30, 4, false);
         let build = pooled_build(&host, &[("step", 1, None)]);
         if before {
-            host.fence.set("census failed".into()).unwrap();
+            host.fence.set("profile did not drain".into()).unwrap();
         }
         let exec = Script(|_: &StepSpec, _: &Path, _: &Cancel| {
             assert!(!before);
-            host.fence.set("census failed".into()).unwrap();
+            host.fence.set("profile did not drain".into()).unwrap();
             StepRun {
                 unreachable: true,
                 ..Default::default()
@@ -1166,7 +1311,10 @@ fn a_fence_before_or_during_a_step_returns_a_partial_build_for_redelivery() {
         });
         let result = build.run::<1>(&exec, &Cancel::default(), |_| {});
         assert!(result.unreachable);
-        assert_eq!(result.summary.reason.as_deref(), Some("census failed"));
+        assert_eq!(
+            result.summary.reason.as_deref(),
+            Some("profile did not drain")
+        );
         assert!(!result.summary.status.is_final());
         assert!(result.summary.ended_at.is_none());
         assert!(!statuses(&result.summary).contains(&StepStatus::NotRun));
@@ -1208,10 +1356,82 @@ fn a_failed_prerequisites_group_does_not_take_idle_cores() {
 }
 
 #[test]
+fn census_loss_serializes_queued_steps_without_stopping_a_peer_build() {
+    use super::admission::Host;
+    let mut host = Host::new(9 << 30, 12, false);
+    std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
+    let peer = pooled_build(
+        &host,
+        &[
+            ("first", 4, None),
+            ("second", 4, Some("sdk")),
+            ("third", 2, Some("core")),
+            ("fourth", 2, Some("tools")),
+        ],
+    );
+    let aborted = pooled_build(&host, &[("lost", 1, None)]);
+    let release = Gate::new();
+    let busy = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        if matches!(spec.name.as_str(), "first" | "second") {
+            assert!(spec.track_profile);
+            release.wait();
+        } else {
+            assert!(!spec.track_profile);
+        }
+        pass()
+    });
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            peer.run::<1>(&busy, &Cancel::default(), |s| {
+                if s.steps.len() >= 3 {
+                    assert!(
+                        statuses(s)
+                            .iter()
+                            .filter(|s| **s == StepStatus::Running)
+                            .count()
+                            <= 1
+                    );
+                }
+            })
+        });
+        host.wait_for_queued();
+        let lost = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+            assert!(spec.track_profile);
+            host.fall_back();
+            assert_eq!(host.build().width(), 1);
+            assert!(host.build().client(|| {}).take(1, false).is_none());
+            StepRun {
+                unreachable: true,
+                ..Default::default()
+            }
+        });
+        assert!(
+            aborted
+                .run::<1>(&lost, &Cancel::default(), |_| {})
+                .unreachable
+        );
+        assert!(host.fence.get().is_none());
+        release.open();
+        release.open();
+        let result = running.join().unwrap();
+        assert!(!result.unreachable);
+        assert_eq!(statuses(&result.summary), [StepStatus::Pass; 4]);
+    });
+    let retry = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        assert!(!spec.track_profile);
+        pass()
+    });
+    assert_eq!(
+        statuses(&aborted.run::<1>(&retry, &Cancel::default(), |_| {}).summary),
+        [StepStatus::Pass]
+    );
+}
+
+#[test]
 fn profiled_steps_overlap_without_slices_and_keep_their_caps() {
     use super::admission::Host;
     let mut host = Host::new(8 << 30, 12, false);
-    assert_eq!(host.build().width, 1);
+    assert_eq!(host.build().width(), 1);
     std::sync::Arc::get_mut(&mut host).unwrap().profiles = true;
     let mut build = pooled_build(
         &host,
@@ -1306,7 +1526,7 @@ fn pooled_gate_failure_stops_siblings_and_skips_pending_even_with_keep_going() {
 }
 
 #[test]
-fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
+fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
     let host = super::admission::Host::new(88 << 30, 128, true);
     let mut build = Build::from_recipe(super::compiler_recipe());
     build.opts.admission = Some(host.build());
@@ -1324,6 +1544,7 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
         "sdk-plain",
         "sdk-sanitize",
         "build-tool-test",
+        "core-doc-examples",
     ];
     let release = Gate::new();
     let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
@@ -1346,6 +1567,7 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
             "test" | "clippy" => assert!((1..=12).contains(&n)),
             "sdk-plain" | "sdk-sanitize" => assert_eq!(n, 20),
             "core-cases" => assert!((1..=9).contains(&n)),
+            "core-doc-examples" => assert_eq!(n, 4),
             _ => {}
         }
         pass()
@@ -1368,7 +1590,39 @@ fn compiler_gate_starts_seven_groups_before_any_worker_returns() {
     summary.steps.retain(|s| s.trigger_skip.is_none());
     assert_eq!(statuses(&summary), [StepStatus::Pass; 12]);
     assert!(summary.steps.iter().all(|s| s.admission_wait_ms.is_some()));
+    assert!(summary.steps.iter().all(|s| s.cmake_jobs.is_none()));
+    assert_eq!(
+        summary
+            .steps
+            .iter()
+            .find(|s| s.name == "sdk-sanitize")
+            .unwrap()
+            .jobs,
+        Some(20)
+    );
     assert!(crate::summary::render(&summary).contains(" admission "));
+}
+
+#[test]
+fn pooled_summary_distinguishes_cargo_freshness_from_the_native_budget() {
+    let host = super::admission::Host::new(64 << 30, 32, true);
+    let mut build = Build::new(&[("sdk", &[])]);
+    build.opts.admission = Some(host.build());
+    build.recipe.steps[0].parser = crate::recipe::ParserKind::Cargo;
+    build
+        .recipe
+        .env
+        .insert("CMAKE_BUILD_PARALLEL_LEVEL".into(), "16".into());
+    let exec = Script(|_: &StepSpec, log: &Path, _: &Cancel| {
+        std::fs::write(log, r#"{"reason":"compiler-artifact","fresh":true}"#).unwrap();
+        pass()
+    });
+    let summary = build.run::<1>(&exec, &Cancel::default(), |_| {}).summary;
+    let step = &summary.steps[0];
+    assert_eq!((step.jobs, step.cmake_jobs), (Some(32), Some(16)));
+    let text = crate::summary::render(&summary);
+    assert!(text.contains(" jobs 32 cmake 16"), "{text}");
+    assert!(text.contains(" Cargo cache hit"), "{text}");
 }
 
 #[test]

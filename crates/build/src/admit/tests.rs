@@ -24,10 +24,11 @@ struct World {
     /// Record reads that fail (a hub that does not answer).
     fail_reads: u32,
     writes: u32,
+    lose_result_reply: bool,
 }
 
 #[derive(Clone)]
-struct Fake {
+pub(crate) struct Fake {
     world: Rc<RefCell<World>>,
     start: DateTime<Utc>,
     t0: tokio::time::Instant,
@@ -35,7 +36,7 @@ struct Fake {
 }
 
 impl Fake {
-    fn new() -> Fake {
+    pub(crate) fn new() -> Fake {
         let world = World {
             live: ["lab1", "lab2"].map(String::from).into(),
             ..World::default()
@@ -50,7 +51,7 @@ impl Fake {
         }
     }
 
-    fn record(&self, key: &str) -> Option<Admission> {
+    pub(crate) fn record(&self, key: &str) -> Option<Admission> {
         self.world.borrow().records.get(key).map(|(a, _)| a.clone())
     }
 }
@@ -90,6 +91,9 @@ impl Hub for Fake {
             .borrow_mut()
             .results
             .insert(key.to_string(), s.clone());
+        if std::mem::take(&mut self.world.borrow_mut().lose_result_reply) {
+            return Err(StoreError::Other("lost result reply".into()));
+        }
         Ok(())
     }
 
@@ -106,7 +110,7 @@ impl Hub for Fake {
     }
 }
 
-fn job(id: &str) -> BuildJob {
+pub(crate) fn job(id: &str) -> BuildJob {
     BuildJob {
         worktree_trigger: None,
         at_ready: false,
@@ -163,7 +167,7 @@ const POLICY: Policy = Policy {
     reuse_pass: Some(Duration::from_secs(4 * 3600)),
 };
 
-fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime<Utc>) -> Summary {
+pub(crate) fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime<Utc>) -> Summary {
     Summary {
         v: 1,
         id: id.into(),
@@ -206,7 +210,7 @@ fn summary(id: &str, host: &str, status: BuildStatus, ended: DateTime<Utc>) -> S
     }
 }
 
-async fn run(hub: &mut Fake, id: &str, label: &str, j: &BuildJob) -> Outcome {
+pub(crate) async fn run(hub: &mut Fake, id: &str, label: &str, j: &BuildJob) -> Outcome {
     admit(hub, &me(id, label), &ident(j), &POLICY, None, || false)
         .await
         .unwrap()
@@ -1231,5 +1235,31 @@ async fn a_restored_leaders_pass_never_answers_once_the_record_moved_on() {
             (_, Outcome::Answer(s, ReuseKind::Attached)) if running == Some(s.id.as_str()) => {}
             _ => panic!("{after:?}: {again:?}"),
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_after_either_leader_write_concludes_one_admission() {
+    for after_record in [false, true] {
+        let mut hub = Fake::new();
+        let job = job("leader");
+        let key = ident(&job).key();
+        assert_eq!(
+            run(&mut hub, "leader", "lab1", &job).await,
+            Outcome::Run(Some(key.clone()))
+        );
+        let result = summary("leader", "lab1", BuildStatus::Pass, hub.now());
+        hub.world.borrow_mut().lose_result_reply = !after_record;
+        hub.world.borrow_mut().lose_replies = u32::from(after_record);
+        assert!(conclude(&mut hub, &key, &result).await.is_err());
+        assert_eq!(hub.world.borrow().results.len(), 1);
+        assert_eq!(hub.record(&key).unwrap().ended.is_some(), after_record);
+        conclude(&mut hub, &key, &result).await.unwrap();
+        assert_eq!(hub.world.borrow().writes, 2);
+        assert_eq!(hub.world.borrow().results.len(), 1);
+        assert_eq!(
+            hub.record(&key).unwrap().ended.as_deref(),
+            Some(&crate::summary::bounded(&result))
+        );
     }
 }

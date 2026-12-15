@@ -2,7 +2,7 @@
 //! implementor assignment is joined to its open parent and the parent's recorded owner
 //! priority: the repository's configured priority label, or a task sequence's explicit
 //! priority. A stale tree (its assignment ended), a closed parent, an old note or a word
-//! in a title never makes one. The shared evaluator (`hgl_ai_build::fleet_health`) judges
+//! in a title never makes one. The shared evaluator (`hgl_ai_build_client::fleet_health`) judges
 //! the result against the seats' heartbeats; a periodic subscriber (hgl-ai#1423) calls
 //! the same pair.
 //!
@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use hgl_ai_build::fleet_health::{EvidenceGap, PriorityAssignment};
+use hgl_ai_build_client::fleet_health::{EvidenceGap, PriorityAssignment};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::WorkLabel;
 use hgl_ai_owner::{Thread, matching_question_label};

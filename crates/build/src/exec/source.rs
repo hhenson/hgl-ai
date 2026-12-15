@@ -206,7 +206,12 @@ fn is_dir(dir: &Fd, name: &str) -> Result<bool, String> {
 }
 
 /// Open `name` in `dir` for reading: a regular file, no link, at most `limit` bytes.
-fn open_regular(dir: &Fd, name: &str, limit: u64, what: &str) -> Result<std::fs::File, String> {
+pub(super) fn open_regular(
+    dir: &Fd,
+    name: &str,
+    limit: u64,
+    what: &str,
+) -> Result<std::fs::File, String> {
     use rustix::fs::{FileType, Mode, OFlags, fstat, openat};
     let fd = openat(
         dir,

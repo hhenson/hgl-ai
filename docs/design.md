@@ -668,6 +668,14 @@ runtime = "claude"
 config_dir = "~/.config/hgl-ai/logins/claude-b"
 ```
 
+A profile may set `rotation_limit` (weekly all-models percent, 1–100), e.g.
+`rotation_limit = 85`, on a `config_dir` login profile (the only profiles
+collected for usage). Implementor pool picks and hand `assign` refuse a seat
+whose live profile is at or over its limit, measured from the latest collected
+`all`/`week` bucket for that profile; other roles are not gated. A missing or
+stale reading (older than two 15-minute collection intervals) counts as over the
+limit, and a fresh collected value below the limit returns the seat to rotation.
+
 Create the directory with mode `0700` and sign in once as the bridge user with
 `CLAUDE_CONFIG_DIR` set to that directory and native credential environment
 variables unset. `hgl-ai doctor` prints the sign-in commands when needed. Login
@@ -4000,6 +4008,8 @@ scan of non-test code, so approximate; step 0's check gives the exact lists.
     already there fails. With no merge base to read, the check fails. The pull
     request that adds the check finds no baseline at its merge base and is judged
     against the one it carries.
+  - Each directed group pair also has its own limit. Removing an edge in one
+    direction cannot fund an edge in another. An absent pair has limit zero.
   - The check prints each entry added, removed or moved to another path, for the review.
 - **CRATE-6 — A move is only a move** (*agreed* as the migration; the conditions are
   *proposed*). A pull request that moves files between crates or splits a file changes

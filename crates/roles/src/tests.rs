@@ -65,6 +65,8 @@ struct H {
     #[cfg(feature = "integration-tests")]
     asked: Arc<std::sync::Mutex<Vec<u64>>>,
     title: Arc<dyn crate::IssueTitle + Send + Sync>,
+    pulls: Arc<dyn crate::TaskPulls>,
+    ready: Arc<dyn crate::ReadyLookup>,
     /// Pull requests as GitHub would answer; one not here is unknown.
     prs: Arc<FakePulls>,
 }
@@ -314,6 +316,8 @@ fn harness() -> H {
         #[cfg(feature = "integration-tests")]
         asked,
         title,
+        pulls: Arc::new(hgl_ai_tree::stale::Unknown),
+        ready: Arc::new(hgl_ai_tree::stale::Unknown),
         prs: Arc::default(),
     };
     for rt in ["claude", "codex", "agy"] {
@@ -476,6 +480,8 @@ esac"#,
             closed: Arc::new(|_: &str, _: u64, _: bool| None),
             pr: self.prs.clone(),
             title: self.title.clone(),
+            pulls: self.pulls.clone(),
+            ready: self.ready.clone(),
         };
         let mut service = Service::new(trees, deps);
         Arc::get_mut(&mut service).unwrap().launcher = self.launcher.clone();

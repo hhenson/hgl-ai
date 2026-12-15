@@ -7,7 +7,6 @@ pub(crate) mod ahead;
 mod front;
 pub mod history;
 mod pass_cache;
-pub(crate) use front::can_land_open;
 pub use front::{Front, land_front};
 
 use hgl_ai_bus::Bus;
@@ -15,15 +14,8 @@ use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
 use crate::forge::{Forge as _, ForgeWrite as _};
+use crate::guard::hold_now;
 use crate::{Error, Result, gate::GateFailure, lock::LandLock};
-
-pub(crate) async fn hold_now(bus: &Bus) -> Result<Option<String>> {
-    Ok(bus
-        .state_get(crate::state::KEY_HOLD)
-        .await?
-        .filter(|entry| crate::table::hold_active(&entry.value, chrono::Utc::now()))
-        .map(|entry| entry.value))
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Train {
@@ -1113,14 +1105,20 @@ impl<'a> BuildPosition<'a> {
             synthetic: true,
         }
     }
+}
 
-    pub(crate) fn projected_url(self) -> Option<&'a str> {
+impl crate::gate::Position for BuildPosition<'_> {
+    fn base(&self) -> Option<&str> {
+        Some(self.base)
+    }
+
+    fn projected_url(&self) -> Option<&str> {
         self.synthetic.then_some(self.url)
     }
 
     /// Keep the projected base discoverable if dispatch takes the last slot
     /// and the process stops before recording the final gate result.
-    pub(crate) async fn record_prefix(
+    async fn record_prefix(
         self,
         bus: &Bus,
         repo: &str,
@@ -1145,7 +1143,7 @@ impl<'a> BuildPosition<'a> {
         Ok(())
     }
 
-    pub(crate) async fn still_current(
+    async fn still_current(
         self,
         forge: &impl crate::forge::Forge,
         repo: &str,
@@ -1157,7 +1155,7 @@ impl<'a> BuildPosition<'a> {
         Ok(true)
     }
 
-    pub(crate) async fn conflicts(self, git_read_token: Option<&str>, head: &str) -> Result<bool> {
+    async fn conflicts(self, git_read_token: Option<&str>, head: &str) -> Result<bool> {
         Ok(matches!(
             history::predict_with_token(self.url, head, self.base, git_read_token).await?,
             history::Prediction::Conflict(_)
@@ -5312,11 +5310,7 @@ async fn step_pass<G: crate::exec::Gh>(
             "train is not allowed for this repository".into(),
         ));
     }
-    if bus
-        .state_get(crate::state::KEY_HOLD)
-        .await?
-        .is_some_and(|entry| crate::table::hold_active(&entry.value, chrono::Utc::now()))
-    {
+    if hold_now(bus).await?.is_some() {
         return Err(Error::Locked(
             "train deferred while GitHub is on hold".into(),
         ));

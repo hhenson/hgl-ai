@@ -10,7 +10,7 @@ use hgl_ai_proto::build::{
 
 use super::{Dispatch, GateBuilds, LandingTrees, Requests, Want, store, store_err, verdict_for};
 use crate::forge::{self, Forge};
-use crate::train::history::{self, GitRead, Prediction, Projection};
+use crate::land::history::{self, GitRead, Prediction, Projection};
 use crate::{Error, Result, Settings, gate::VerdictResult, invalid, lock::LandLock};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -261,6 +261,10 @@ struct Record {
     /// has exactly the same pairs as a different request.
     #[serde(default)]
     targets: Vec<Target>,
+    /// Keep the tree at each place in the same revision as its head,
+    /// including path skips and jobs shared across exact pairs.
+    #[serde(default)]
+    position_trees: BTreeMap<u64, String>,
     pairs: BTreeSet<String>,
     /// Projected trees, including queued jobs with no checkout yet.
     #[serde(default)]
@@ -281,6 +285,8 @@ pub struct Queue {
 struct Refill<'a> {
     active: &'a active::Active,
     missing: BTreeMap<(u64, Platform), Position>,
+    /// Even identical pins need a new H1 revision to commit a return.
+    readmitting: bool,
 }
 
 #[cfg(all(test, feature = "integration-tests"))]
@@ -391,8 +397,15 @@ impl Queue {
             }
         }
         lock.confirm("replace build queue").await?;
+        let position_trees = report
+            .positions
+            .iter()
+            .map(|p| (p.pr, p.tree.clone()))
+            .collect();
         self.revision = Some(
-            if previous.targets == targets
+            if !refill.is_some_and(|r| r.readmitting)
+                && previous.targets == targets
+                && previous.position_trees == position_trees
                 && previous.pairs == pairs
                 && previous.trees == projected
                 && previous.running == running
@@ -405,6 +418,7 @@ impl Queue {
                     &serde_json::to_string(&Record {
                         coordinator: builds.at_ready,
                         targets: targets.to_vec(),
+                        position_trees,
                         pairs,
                         trees: projected,
                         running,

@@ -5,8 +5,8 @@
 use std::future::Future;
 use std::time::Duration;
 
-use hgl_ai_bridge::BusApi;
 use hgl_ai_bridge::adapter::capture::LiveProgress;
+use hgl_ai_bridge::bus::EventBus;
 use hgl_ai_bridge::proc::Stop;
 use hgl_ai_proto::turns::{TurnAction, sanitize_text};
 use hgl_ai_proto::{
@@ -37,7 +37,7 @@ pub(crate) struct Control {
 /// failed or unacknowledged attempts retry with the same event after `retry`. A valid go-on
 /// answer moves only the next soft deadline. A valid end answer requests normal process
 /// cleanup. A turn that finishes first drops every pending publication and keeps its outcome.
-pub(crate) async fn beside<B: BusApi, T>(
+pub(crate) async fn beside<B: EventBus, T>(
     turn: impl Future<Output = T>,
     bus: &B,
     after: Option<Duration>,

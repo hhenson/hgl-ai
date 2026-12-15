@@ -263,12 +263,15 @@ Each coordinator round records the operator's durable inbox progress, during a
 hold or failed PR scan too. After a successful scan, an open ask above its
 acknowledgement floor for more than 20 minutes raises one urgent owner
 notification with reason `operator silent`. A peek or delivery alone does not
-acknowledge an ask. An ask whose PR the scan omits stays open. Before paging,
-the coordinator rereads the notes and the exact PR; a withdrawn or landed ask,
-or a PR closed or moved off the head, does not page. The status identifies the
-original ask by notes stream creation ID, sequence, repo, PR and head, so
-replay recovers a published alert, also for a retained same-head duplicate
-after retention removed the original.
+acknowledge an ask. An ask whose PR the scan omits stays open. For each page
+the coordinator reads the exact PR, then refreshes the notes and ACK floor.
+A failed PR read leaves that ask for retry and other asks proceed. A withdrawn
+or landed ask, or a PR closed or moved off the head, does not page.
+
+All Land readers fold only retained notes. Status replay matches a page by
+notes stream creation ID and ask sequence. Once the first note expires,
+the next retained ask at the same head has its own sequence, age and page.
+A withdrawal naming the expired sequence no longer matches.
 
 An architect's note whose first line is `Signoff: REPO#PR` is a sign-off at a full head: the
 note's head field, or else the first full head after the reference on that line (both given
@@ -420,7 +423,10 @@ with an automatic `[github.review_pools.<repo>]` on the coordinator. When a send
 lacks the local pool, its Ready reaches the controller directly. The coordinator
 reports that delivery once, naming the sender's host when known, and routes the Ready.
 Senders with the pool redirect Readys and structured review receipts to the
-coordinator. The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
+coordinator. For a task turn the bridge checks the Ready destination once and
+uses it for both sending and verifying the handoff. Invalid automatic routing
+refuses a typed Ready. A forge `Ready:` text note still goes to the controller.
+The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
 A Ready can return to the prior reviewer after a clean receipt and a matching
 Ready comment from a configured note author when its first-parent chain reaches
@@ -977,12 +983,12 @@ standing Ready while it is retained.
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
-| `gate.ahead.<repo>` | gate requester | Coordinator ownership, ordered targets and optional head pins, dispatch pairs and superseded running build IDs. Replaced under `lock.gate.ahead.<repo>` with a revision check (BUILD-15). |
-| `coord.ahead.<repo>` | coordinator service | Clean queue, H1 revision, main, recipe, platforms, skip paths, projections and active flag. Failed heads retain the notes generation and receipt sequence, handled build IDs and pending notices across restarts. Under the same lease, checkpoint failures before notification and the queue after dispatch. With `ahead` enabled, manual gates follow this order and never replace the queue. |
+| `gate.ahead.<repo>` | gate requester | Coordinator ownership, ordered targets and optional head pins, trees by position, dispatch pairs and superseded running build IDs. Replaced under `lock.gate.ahead.<repo>` with a revision check (BUILD-15). |
+| `coord.ahead.<repo>` | coordinator service | Ordered clean queue, H1 revision, main, recipe, platforms, skip paths, projections and active flag. Failed heads retain the notes generation and receipt cutoff, handled build IDs, pending notices and readmission status. Under the same lease, checkpoint failures before notification and the queue after dispatch. Recover an interrupted replacement's order from H1. With `ahead` enabled, manual gates follow this order and never replace the queue. |
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
-| `coord.operator` | coordinator service | JSON `{stream, checked_at, ack_floor, last_ack_at, open}`. UTC timestamps. The broker may omit the last ack time. Each open ask has `seq, repo, pr, head, asked_at, acknowledged, alerted`. `resolved` lists asks an exact PR read found closed or moved. Only the coordinator writes it; an invalid value is ignored. Recheck the live inbox and PR before acting on this snapshot. |
+| `coord.operator` | coordinator service | JSON `{stream, checked_at, ack_floor, last_ack_at, open}`. UTC timestamps. The broker may omit the last ack time. Each open ask has `seq, repo, pr, head, asked_at, acknowledged, alerted`. `resolved` lists asks an exact PR read found closed or moved. Only the coordinator writes it. An invalid value is replaced. Recheck the live inbox and PR before acting on this snapshot. |
 | `coord.fleet-health` | coordinator service | JSON `{"next": N, "active": {incident key: {note_id, since, notified}}, "nightly_through": T}`. Each fault has one controller note. T is the last retired nightly slot in Unix seconds. A fault absent from a tick is removed, so its return is a new fault (hgl-ai#1423). |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and forge read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
@@ -1359,7 +1365,7 @@ selected runtime of the host's agent user without a model turn:
 
 | Runtime | Limits | Account id |
 | --- | --- | --- |
-| `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
+| `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used [· day <n> of <m>] · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `sessions/**/rollout-*.jsonl` under the Codex home whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` in the same home’s `auth.json` |
 | `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the last `applyAuthResult: email=<address>` line of its newest logs holding a whole address; a line cut short by an interleaved one names no account |
 | `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
@@ -1374,7 +1380,7 @@ selected runtime of the host's agent user without a model turn:
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
-  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
+  `HGL_USAGE/profile.<host>.<profile>` holds the runtime, account and observation time the host's profile most recently reported, independently of which observation wins the account key; a native login or another profile sharing an account never hides it, a login change replaces the previous account, and a reading older than that identity report does not count. `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
   `replaced_by` is the account fingerprint the record's host reported later as its
   current login of the runtime (a record with a `profile` is one of several the host holds
   and replaces nothing); `usage collect` and the bridge mark the host's other records

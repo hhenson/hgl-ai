@@ -289,7 +289,10 @@ impl Bus {
                     _ => nats(&format!("deleting {key}"), e),
                 })
         })
-        .await
+        .await?;
+        #[cfg(feature = "integration-tests")]
+        self.before_write(&format!("deleted:{key}")).await;
+        Ok(())
     }
 
     /// The live keys of `HGL_BUILD` that start with `prefix`, sorted.

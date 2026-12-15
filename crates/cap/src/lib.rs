@@ -187,29 +187,7 @@ pub fn parse_size(s: &str) -> Result<u64, CapError> {
     if bytes == 0 { Err(err()) } else { Ok(bytes) }
 }
 
-/// Format bytes like `numfmt --to=iec`: `16G`, `512M`, `1.5G`.
-pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["K", "M", "G", "T", "P"];
-    let mut unit = None;
-    let mut value = bytes as f64;
-    for u in UNITS {
-        if value < 1024.0 {
-            break;
-        }
-        value /= 1024.0;
-        unit = Some(u);
-    }
-    let Some(u) = unit else {
-        return bytes.to_string();
-    };
-    if value.fract() == 0.0 {
-        format!("{value:.0}{u}")
-    } else if value < 10.0 {
-        format!("{:.1}{u}", (value * 10.0).ceil() / 10.0)
-    } else {
-        format!("{:.0}{u}", value.ceil())
-    }
-}
+pub use hgl_ai_output::format_size;
 
 /// Format a duration as `90s`, `4m`, `2h`, or `1.5s`.
 pub fn format_duration(d: Duration) -> String {
@@ -1028,19 +1006,32 @@ impl CapChild {
 
     /// Reap just this step, including the children it waited for. The
     /// daemon-wide RUSAGE_CHILDREN would count concurrently reaped peers.
+    /// On lost visibility, pause admission and keep supervising until empty.
+    /// Retry retirement after reaping until the caller removes the record.
     #[cfg(target_os = "macos")]
-    pub fn wait_profile(self) -> io::Result<(CapOutcome, Duration)> {
+    pub fn wait_profile(
+        self,
+        mut pause: impl FnMut(&procs::macos::IncompleteCensus),
+        retire: impl FnMut() -> bool,
+    ) -> io::Result<(CapOutcome, Duration)> {
         let started = self.started;
         let time = self.spec.time;
-        self.supervise_profile(|now| time.is_some_and(|t| now - started >= t))
+        self.supervise_profile(
+            |now| time.is_some_and(|t| now - started >= t),
+            procs::macos::StepTree::sample,
+            Some(&mut pause),
+            retire,
+        )
     }
 
     #[cfg(target_os = "macos")]
     fn supervise_profile(
         mut self,
         mut expired: impl FnMut(Instant) -> bool,
+        mut sweep: impl FnMut(&procs::macos::StepTree, u32) -> procs::macos::Sample,
+        mut pause: Option<&mut dyn FnMut(&procs::macos::IncompleteCensus)>,
+        mut retire: impl FnMut() -> bool,
     ) -> io::Result<(CapOutcome, Duration)> {
-        let tree = self.step_tree.as_ref().expect("profiled step");
         let pid = self.id();
         // Keep the leader unreaped until the last complete census. The
         // same watchdog covers normal execution and cleanup of leftovers.
@@ -1060,43 +1051,69 @@ impl CapChild {
             forwarded: false,
         };
         let mut term = None;
-        let mut kill = None;
-        let mut incomplete = 0;
+        let mut kill = procs::macos::KillGrace::default();
+        let mut census = procs::macos::IncompleteCensus::default();
+        let mut lost = None;
         let mut next = Instant::now();
-        loop {
+        let mut reaped = None;
+        let mut delay = false;
+        let (status, cpu) = loop {
+            if delay {
+                std::thread::sleep(POLL);
+            }
+            delay = true;
+            if let Some(result) = reaped {
+                // Once wait4 frees the PID and unlink may have removed one
+                // marker, retry only the record removal.
+                if retire() {
+                    break result;
+                }
+                continue;
+            }
+            let tree = self.step_tree.as_ref().expect("profiled step");
             let exited = exited_unreaped(pid)?;
             let now = Instant::now();
             if !exited
                 && term.is_none()
-                && kill.is_none()
+                && !kill.started()
                 && now < next
                 && !self.stop.load(Ordering::SeqCst)
                 && !expired(now)
             {
-                std::thread::sleep(POLL);
                 continue;
             }
-            let mut sample = tree.sample(pid);
+            let mut sample = sweep(tree, pid);
             if !exited {
-                sample.add_rss(procs::get(pid).map(|p| p.rss));
+                sample.add_rss(procs::get(pid).map(|p| p.rss), procs::macos::Gap::LeaderRss);
             }
             if sample.rss > 0 {
                 out.peak_bytes = out.peak_bytes.max(Some(sample.rss));
             }
-            if sample.complete {
-                incomplete = 0;
+            let overdue = kill.overdue(self.started.elapsed());
+            let cleaning_up = lost.is_some();
+            if let Some(gap) = census.observe(&sample, overdue, !exited)? {
+                let Some(pause) = &mut pause else {
+                    // Startup probes have no job or reservation to retain.
+                    return Err(io::Error::other(gap));
+                };
+                if lost.is_none() || gap.sweep_error().is_some() {
+                    lost = Some(gap);
+                }
+                // Retry stale ledger publication even if the cause is unchanged
+                // and the outgoing builder no longer has a heartbeat.
+                pause(lost.as_ref().expect("observed census loss"));
+            }
+            if sample.complete() {
                 next = now + SAMPLE;
             } else {
                 // Retry a fork/exit race on the next poll. Never keep
                 // running indefinitely on a lower bound.
                 next = now;
-                incomplete += 1;
-                if incomplete >= procs::macos::MAX_INCOMPLETE {
-                    return Err(io::Error::other("incomplete step process or RSS census"));
-                }
             }
             let now = Instant::now();
-            if !out.memory_limit && !out.stopped && !out.time_limit {
+            // A cleanup delay cannot create a new timeout or erase a
+            // limit already observed while the step was running.
+            if !cleaning_up && !out.limit_reached() && !out.stopped {
                 if self.stop.load(Ordering::SeqCst) {
                     out.stopped = true;
                 } else if expired(now) {
@@ -1106,19 +1123,20 @@ impl CapChild {
                     out.oom_kills = sample.members.len() as u64 + u64::from(!exited);
                 }
             }
-            if exited && sample.complete && sample.members.is_empty() {
-                break;
+            if exited && sample.complete() && sample.members.is_empty() {
+                self.step_tree = None;
+                reaped = Some(Self::reap_profile(pid)?);
+                delay = false;
+                continue;
             }
-            if exited || out.stopped || out.time_limit || out.memory_limit {
+            if lost.is_some() || exited || out.stopped || out.time_limit || out.memory_limit {
                 let since = *term.get_or_insert(now);
-                let sig = if sample.rss > self.spec.mem_bytes
+                let sig = if lost.is_some()
+                    || sample.rss > self.spec.mem_bytes
                     || now.duration_since(since) >= self.spec.kill_after
-                    || kill.is_some()
+                    || kill.started()
                 {
-                    let start = *kill.get_or_insert(now);
-                    if now.duration_since(start) >= Duration::from_secs(5) {
-                        return Err(io::Error::other("step profile did not drain after KILL"));
-                    }
+                    kill.record(self.started.elapsed(), !exited, sample.members.len());
                     out.killed = out.stopped || out.time_limit;
                     libc::SIGKILL
                 } else {
@@ -1129,9 +1147,19 @@ impl CapChild {
                 }
                 sample.signal(sig);
             }
-            std::thread::sleep(POLL);
+        };
+        if let Some(gap) = lost
+            && !out.limit_reached()
+        {
+            return Err(io::Error::other(gap));
         }
-        self.step_tree = None;
+        out.command_status = status_code(ExitStatus::from_raw(status));
+        out.status = final_status(&out);
+        Ok((out, cpu))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn reap_profile(pid: u32) -> io::Result<(i32, Duration)> {
         let mut status = 0;
         // SAFETY: wait4 writes only to these two outputs. This unreaped
         // child belongs to us and no other waiter holds it.
@@ -1149,9 +1177,7 @@ impl CapChild {
             Duration::from_secs(t.tv_sec.max(0) as u64)
                 + Duration::from_micros(t.tv_usec.max(0) as u64)
         };
-        out.command_status = status_code(ExitStatus::from_raw(status));
-        out.status = final_status(&out);
-        Ok((out, duration(usage.ru_utime) + duration(usage.ru_stime)))
+        Ok((status, duration(usage.ru_utime) + duration(usage.ru_stime)))
     }
 
     pub fn id(&self) -> u32 {
@@ -1227,7 +1253,9 @@ impl CapChild {
     ) -> io::Result<CapOutcome> {
         #[cfg(target_os = "macos")]
         if self.step_tree.is_some() {
-            return self.supervise_profile(expired).map(|(out, _)| out);
+            return self
+                .supervise_profile(expired, procs::macos::StepTree::sample, None, || true)
+                .map(|(out, _)| out);
         }
         let me = self.child.id();
         let mut phase = Phase::Running;

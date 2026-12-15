@@ -1,10 +1,12 @@
 use super::*;
+#[cfg(feature = "integration-tests")]
+use tokio::sync::oneshot;
 
 #[cfg(feature = "integration-tests")]
 pub(super) struct WritePause {
     target: String,
     skip: usize,
-    barrier: Arc<tokio::sync::Barrier>,
+    wait: futures::future::BoxFuture<'static, ()>,
 }
 
 #[cfg(feature = "integration-tests")]
@@ -13,16 +15,39 @@ impl Bus {
     /// submitting it. The two barrier crossings signal arrival and resumption.
     pub fn pause_write_fixture(&self, target: &str, skip: usize) -> Arc<tokio::sync::Barrier> {
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let peer = barrier.clone();
         *self.pause.lock().unwrap() = Some(WritePause {
             target: target.to_owned(),
             skip,
-            barrier: barrier.clone(),
+            wait: Box::pin(async move {
+                peer.wait().await;
+                peer.wait().await;
+            }),
         });
         barrier
     }
 
+    /// Withhold one successful purge reply. A caller with a maintenance
+    /// budget may drop its wait, so releasing the reply must never block.
+    pub fn pause_delete_reply_fixture(
+        &self,
+        key: &str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, deleted) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.pause.lock().unwrap() = Some(WritePause {
+            target: format!("deleted:{key}"),
+            skip: 0,
+            wait: Box::pin(async move {
+                let _ = arrived.send(());
+                let _ = resume.await;
+            }),
+        });
+        (deleted, release)
+    }
+
     pub(super) async fn before_write(&self, target: &str) {
-        let barrier = {
+        let wait = {
             let mut pending = self.pause.lock().unwrap();
             let Some(pause) = pending.as_mut().filter(|p| p.target == target) else {
                 return;
@@ -31,10 +56,9 @@ impl Bus {
                 pause.skip -= 1;
                 return;
             }
-            pending.take().unwrap().barrier
+            pending.take().unwrap().wait
         };
-        barrier.wait().await;
-        barrier.wait().await;
+        wait.await;
     }
 }
 
@@ -60,20 +84,32 @@ impl Bus {
     /// purge marker included (0: no message at all): the revision [`Bus::state_replace`]
     /// asserts. Unlike [`Bus::state_get`], a deleted key keeps its revision.
     pub async fn state_last(&self, key: &str) -> Result<(Option<StateEntry>, u64)> {
+        let (entry, revision) = self.state_last_entry(key).await?;
+        Ok((entry.map(|e| state_entry(key, e)).transpose()?, revision))
+    }
+
+    /// Like [`Bus::state_last`], but malformed text can still be replaced
+    /// at exactly the revision read. Store errors remain fatal.
+    pub async fn state_last_bytes(&self, key: &str) -> Result<(Option<Vec<u8>>, u64)> {
+        let (entry, revision) = self.state_last_entry(key).await?;
+        if let Some(e) = &entry {
+            check_value_size(key, e.value.len())?;
+        }
+        Ok((entry.map(|e| e.value.to_vec()), revision))
+    }
+
+    async fn state_last_entry(&self, key: &str) -> Result<(Option<kv::Entry>, u64)> {
         check_state_key(key)?;
         let store = self.store(&self.state, KV_STATE).await?;
         let entry = store
             .entry(key)
             .await
             .map_err(|e| nats(&format!("reading {key}"), e))?;
-        match entry {
-            None => Ok((None, 0)),
-            Some(e) if e.operation == kv::Operation::Put => {
-                let rev = e.revision;
-                Ok((Some(state_entry(key, e)?), rev))
-            }
-            Some(e) => Ok((None, e.revision)),
-        }
+        let revision = entry.as_ref().map_or(0, |e| e.revision);
+        Ok((
+            entry.filter(|e| e.operation == kv::Operation::Put),
+            revision,
+        ))
     }
 
     /// Write `value` to `key` only if the newest message of the key is still `revision`

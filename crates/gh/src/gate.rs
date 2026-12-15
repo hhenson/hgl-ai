@@ -33,6 +33,7 @@ pub(crate) mod carry;
 pub(crate) mod clean;
 pub(crate) mod generated;
 pub(crate) mod owner_questions;
+pub(crate) mod policy;
 pub(crate) mod signoff;
 pub(crate) mod stack;
 pub(crate) mod waiver;
@@ -137,12 +138,21 @@ pub(crate) async fn skip_local_verdicts_with_forge<F: Forge>(
     if patterns.is_empty() {
         return Ok(false);
     }
-    let files = match forge.compare_changes(repo, base, head).await {
-        Ok(files) => files,
-        Err(Error::IncompleteComparison(_)) => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    Ok(every_path_matches(&files, patterns))
+    Ok(every_path_matches(
+        &comparison(forge, repo, base, head).await?,
+        patterns,
+    ))
+}
+
+/// Path exceptions use the exact pair and the forge's completeness limit.
+/// A truncated or oversized response proves neither exception.
+pub(crate) async fn comparison<F: Forge>(
+    forge: &F,
+    repo: &str,
+    base: &str,
+    head: &str,
+) -> Result<Vec<forge::ChangedPath>> {
+    policy::comparison_paths(forge.compare_changes(repo, base, head).await)
 }
 
 /// Whether every changed path, and each rename's or copy's old one, matches a pattern;
@@ -156,6 +166,11 @@ pub(crate) fn every_path_matches(
     };
     !patterns.is_empty()
         && !files.is_empty()
+        // Git with --no-renames and Forgejo report a deletion and an
+        // addition. Count both changed names when GitHub or -M pairs them.
+        && crate::land::history::below_compare_limit(
+            files.len() + files.iter().filter(|f| f.status == "renamed").count(),
+        )
         && files.iter().all(|f| {
             matches(Some(&f.path))
                 && match f.status.as_str() {
@@ -207,6 +222,8 @@ pub struct Facts {
     /// The pull request's files since the merge base, and `main`'s.
     pub mine: Option<FileList>,
     pub theirs: Option<FileList>,
+    /// Exact main...head comparison for path exceptions, independent of PR hygiene.
+    pub comparison: Option<Vec<forge::ChangedPath>>,
     pub pr_files: Option<Vec<PrFile>>,
     /// The pull request's diff, or why it could not be read.
     pub diff: Option<std::result::Result<String, String>>,
@@ -228,7 +245,7 @@ pub struct Facts {
     pub(crate) same_patch: Option<std::result::Result<Option<carry::SamePatch>, String>>,
     /// The repository's declared generated files, read with the receipts (hgl-ai#1750).
     /// Empty: no declaration, and the carry is as it was.
-    pub(crate) declared: Vec<hgl_ai_build::recipe::Generated>,
+    pub(crate) declared: Vec<hgl_ai_build_client::recipe::Generated>,
     /// A chain that carries only over declared generated files, or why it was not checked.
     pub(crate) generated_carry:
         Option<std::result::Result<Option<generated::GeneratedCarry>, String>>,
@@ -252,6 +269,7 @@ pub enum Need {
     Verdicts,
     Checks,
     CompareFiles,
+    Comparison,
     PrFiles,
     Diff,
     UpdateFiles,
@@ -693,27 +711,26 @@ macro_rules! need {
     };
 }
 
-/// A failure takes precedence over a terminal non-run, and both precede pending builds.
-fn build_failure(states: &[VerdictResult], train_conflict: bool) -> Option<(GateFailure, String)> {
-    for (name, state) in states {
-        if let VerdictState::Fail(detail) = state {
-            return Some((GateFailure::BuildFailed, format!("{name} {detail}")));
-        }
+fn snapshot<'a>(f: &'a Facts, repo: &'a str, rules: &'a GateRules) -> policy::Snapshot<'a> {
+    policy::Snapshot {
+        repo,
+        pr: f.pr.number,
+        head: &f.pr.head,
+        main: f.main.as_deref(),
+        reviews: review_evidence(f),
+        required: &rules.verdicts,
+        states: f.verdicts.as_deref(),
+        skipped: rules.verdicts_skipped,
+        comparison: f.comparison.as_deref().unwrap_or_default(),
+        checks: f.checks.as_deref(),
     }
-    if !train_conflict {
-        for (name, state) in states {
-            if let VerdictState::NotRun(detail) = state {
-                return Some((GateFailure::BuildNotRun, format!("{name} {detail}")));
-            }
-        }
-    }
-    None
 }
 
 /// The gate's decision over what is known so far.
 pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts) -> Step {
     let pr = &f.pr;
-    let head = pr.head.as_str();
+    let evidence = snapshot(f, repo, rules);
+    let head = evidence.head;
     let done =
         |kind: Kind, line: String, retry: bool| Step::Done(Outcome::new(kind, line, retry, head));
     let blocked = |failure: GateFailure, line: String, retry: bool| {
@@ -721,13 +738,12 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         outcome.failure = failure;
         Step::Done(outcome)
     };
-    let tiered =
-        repo.eq_ignore_ascii_case(tier::LANDING_REPO) || pr.branch.starts_with("release-bump/");
+    let tiered = policy::tiered(evidence.repo, &pr.branch);
     let prefix = if tiered {
-        format!("{repo} #{}", pr.number)
+        format!("{repo} #{}", evidence.pr)
     } else {
         let branch = single_line(&pr.branch, 160);
-        format!("{repo} #{} {branch}", pr.number)
+        format!("{repo} #{} {branch}", evidence.pr)
     };
     // The gate decides only on a read the landing's verdict was MERGE on ([`evaluate`]),
     // never a merged one: a merge is the verdict's to judge, not the gate's.
@@ -768,7 +784,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, line, false);
         }
     }
-    let hosted_advisory = rules.hosted_advisory_after_builds();
+    let hosted = evidence.hosted(rules.into());
     let threads = need!(f.threads, Need::Unresolved);
     let unresolved = threads.other + threads.bot_at(head);
     let mut behind = *need!(f.behind, Need::Behind);
@@ -815,8 +831,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
         }
     }
-    let needs_receipt =
-        rules.receipt && !opts.tool_made && f.tier != Some(LandingTier::RecordedBump);
+    let needs_receipt = policy::needs_receipt(rules.receipt, opts.tool_made, f.tier);
     if let Some(n) = need!(f.predecessor, Need::Predecessor) {
         return blocked(
             GateFailure::Stacked,
@@ -871,8 +886,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     if opts.train {
         if !rules.verdicts.is_empty() {
-            let verdicts = need!(f.verdicts, Need::Verdicts);
-            if let Some((failure, _)) = build_failure(verdicts, f.train_conflict) {
+            need!(f.verdicts, Need::Verdicts);
+            if let Some((failure, _)) = evidence.builds().failure(f.train_conflict) {
                 return blocked(
                     failure,
                     format!("{prefix} {} BLOCKED", failure.reason()),
@@ -881,7 +896,10 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             }
         }
         // Let an advisory repository obtain its local verdicts even if hosted CI has failed.
-        if !hosted_advisory && need!(f.checks, Need::Checks).iter().any(CheckRun::failed) {
+        if !hosted.advisory && hosted.unread {
+            return Step::Need(Need::Checks);
+        }
+        if !hosted.failed.is_empty() {
             return blocked(
                 GateFailure::ChecksFailed,
                 format!("{prefix} checks failed BLOCKED"),
@@ -895,21 +913,19 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     if needs_receipt {
         let authors = need!(f.authors, Need::Authors);
         let receipts = need!(f.receipts, Need::Receipts);
-        match receipt_check(authors, receipts, head) {
+        match explain_receipt(authors, receipts, head, evidence.at_head()) {
             Ok(r) => line.push_str(&format!(
                 " reviewed head receipt {}/{}",
                 r.receipt.reviewer, r.receipt.family
             )),
             Err((mut why, retry)) => {
-                let verdicts = carry_verdicts(f);
-                if verdicts.get(head) != Some(&Verdict::Findings)
-                    && verdicts.values().any(|v| *v == Verdict::Clean)
-                    && let [parent, merged] = need!(f.parents, Need::Parents).as_slice()
-                {
+                let can_carry = evidence.reviews.can_carry(head);
+                if can_carry && let [parent, merged] = need!(f.parents, Need::Parents).as_slice() {
                     let mut parent_review = None;
                     if repo != RECEIPT_CARRY_REPO
                         && merged == main
-                        && let Ok(r) = receipt_check(authors, receipts, parent)
+                        && let Ok(r) =
+                            explain_receipt(authors, receipts, parent, evidence.reviews.at(parent))
                     {
                         let (mine, theirs) = need!(f.update_files, Need::UpdateFiles);
                         if let Some(w) = moved_in(mine, theirs, &rules.global_paths) {
@@ -960,11 +976,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 }
                 // hgl-ai#1750: a change in declared generated files alone carries when the
                 // step that checks them passed in a build of the tree that lands.
-                if carried.is_none()
-                    && !f.declared.is_empty()
-                    && verdicts.get(head) != Some(&Verdict::Findings)
-                    && verdicts.values().any(|v| *v == Verdict::Clean)
-                {
+                if carried.is_none() && !f.declared.is_empty() && can_carry {
                     match need!(f.generated_carry, Need::GeneratedCarry) {
                         Ok(Some(g)) => {
                             if let Some(commit) =
@@ -1040,8 +1052,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                     && rules.carry_same_patch
                     && !rules.verdicts.is_empty()
                     && f.verdict_base.as_deref().is_none_or(|base| base == main)
-                    && verdicts.get(head) != Some(&Verdict::Findings)
-                    && verdicts.values().any(|v| *v == Verdict::Clean)
+                    && can_carry
                     && matches!(f.parents.as_deref(), Some([_, _]))
                 {
                     match need!(f.same_patch, Need::SamePatch) {
@@ -1058,26 +1069,16 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                                     false,
                                 );
                             }
-                            let states = need!(f.verdicts, Need::Verdicts);
-                            if let Some((failure, detail)) = build_failure(states, f.train_conflict)
-                            {
+                            need!(f.verdicts, Need::Verdicts);
+                            let builds = evidence.builds();
+                            if let Some((failure, detail)) = builds.failure(f.train_conflict) {
                                 return blocked(
                                     failure,
                                     format!("{line} {}: {detail} BLOCKED", failure.reason()),
                                     false,
                                 );
                             }
-                            if rules
-                                .verdicts
-                                .iter()
-                                .any(|name| !states.iter().any(|(n, _)| n == name))
-                                || states.iter().any(|(_, v)| {
-                                    matches!(
-                                        v,
-                                        VerdictState::Missing(_) | VerdictState::Building(_)
-                                    )
-                                })
-                            {
+                            if !builds.pending.is_empty() {
                                 let mut outcome = Outcome::new(
                                     Kind::Wait,
                                     format!(
@@ -1089,7 +1090,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                                 outcome.waiting_for_verdict = true;
                                 return Step::Done(outcome);
                             }
-                            if proof.passed(head, main, states) {
+                            if evidence.patch_passed(proof) {
                                 patch = Some(proof);
                                 carried = proof.ancestors.last();
                             } else {
@@ -1106,7 +1107,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 }
                 if carried.is_none() {
                     return blocked(
-                        if verdicts.get(head) == Some(&Verdict::Findings) {
+                        if evidence.at_head().verdict() == Some(Verdict::Findings) {
                             GateFailure::Findings
                         } else {
                             GateFailure::Review
@@ -1139,67 +1140,41 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         line.push_str(" local-verdicts-skipped:paths-only");
     }
     if !rules.verdicts.is_empty() {
-        let v = need!(f.verdicts, Need::Verdicts);
-        let failed: Vec<&str> = v
-            .iter()
-            .filter_map(|(_, r)| match r {
-                VerdictState::Fail(d) => Some(d.as_str()),
-                _ => None,
-            })
-            .collect();
-        if !failed.is_empty() {
+        need!(f.verdicts, Need::Verdicts);
+        let builds = evidence.builds();
+        if !builds.failed.is_empty() {
+            let failed = builds.failed.iter().map(|(_, d)| *d).collect::<Vec<_>>();
             return done(
                 Kind::Blocked,
                 format!("{line} local build failed: {} BLOCKED", failed.join(";")),
                 false,
             );
         }
-        let not_run: Vec<String> = v
-            .iter()
-            .filter_map(|(n, r)| match r {
-                VerdictState::NotRun(d) => Some(format!("{n} {d}")),
-                _ => None,
-            })
-            .collect();
-        if !not_run.is_empty() {
+        if !builds.not_run.is_empty() {
+            let not_run = builds
+                .not_run
+                .iter()
+                .map(|(n, d)| format!("{n} {d}"))
+                .collect::<Vec<_>>();
             return done(
                 Kind::Blocked,
                 format!("{line} local build not run: {} BLOCKED", not_run.join("; ")),
                 false,
             );
         }
-        let mut names: Vec<&str> = Vec::new();
-        let mut details: Vec<String> = Vec::new();
-        for required in &rules.verdicts {
-            if names.contains(&required.as_str()) {
-                continue;
-            }
-            let mut passed = false;
-            let mut open = false;
-            for (name, state) in v {
-                if name != required {
-                    continue;
-                }
-                match state {
-                    VerdictState::Pass(_) => passed = true,
-                    VerdictState::Building(d) => {
-                        open = true;
-                        details.push(format!("{required}: {d}"));
-                    }
-                    VerdictState::Missing(d) => {
-                        open = true;
-                        if let Some(d) = d {
-                            details.push(format!("{required}: {d}"));
-                        }
-                    }
-                    VerdictState::Fail(_) | VerdictState::NotRun(_) => {}
-                }
-            }
-            if !passed || open {
-                names.push(required.as_str());
-            }
-        }
+        let names = builds.pending;
         if !names.is_empty() {
+            let details = builds
+                .building
+                .into_iter()
+                .chain(
+                    builds
+                        .missing
+                        .into_iter()
+                        .filter_map(|(name, d)| Some((name, d?))),
+                )
+                .map(|(name, d)| format!("{name}: {d}"))
+                .collect::<Vec<_>>();
             let details = if details.is_empty() {
                 String::new()
             } else {
@@ -1242,11 +1217,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     // ROLE-20. Judge the checks before submitting the approval that GitHub requires.
     let checks = need!(f.checks, Need::Checks);
-    let failed: Vec<&str> = checks
-        .iter()
-        .filter(|c| !hosted_advisory && c.failed())
-        .map(|c| c.name.as_str())
-        .collect();
+    let failed = &hosted.failed;
     if !failed.is_empty() {
         let what = if rules.verdicts.is_empty() {
             "checks failed"
@@ -1269,14 +1240,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         };
         return done(Kind::Wait, format!("{line} mergeable {m} WAIT"), true);
     }
-    if !hosted_advisory {
-        let passed = |n: &str| checks.iter().any(|c| c.name == n && c.passed());
-        let missing: Vec<&str> = rules
-            .required_checks
-            .iter()
-            .filter(|n| !checks.iter().any(|c| &c.name == *n))
-            .map(String::as_str)
-            .collect();
+    if !hosted.advisory {
+        let missing = &hosted.absent;
         if !missing.is_empty() {
             return done(
                 Kind::Wait,
@@ -1287,23 +1252,10 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 true,
             );
         }
-        // Only relaxed paths changed (some did) and every `relax_required` check passed: the
-        // `relax_optional` checks are not waited for. Every other check still is.
-        let mut relaxed = false;
-        if rules.relax_configured() {
-            let files = need!(f.pr_files, Need::PrFiles);
-            relaxed = !files.is_empty()
-                && files
-                    .iter()
-                    .all(|f| rules.relax_paths.iter().any(|r| r.is_match(&f.name)))
-                && rules.relax_required.iter().all(|n| passed(n));
+        if hosted.needs_paths {
+            need!(f.comparison, Need::Comparison);
         }
-        let optional = |n: &str| relaxed && rules.relax_optional.iter().any(|r| r.is_match(n));
-        let open: Vec<&str> = checks
-            .iter()
-            .filter(|c| !c.passed() && !optional(&c.name))
-            .map(|c| c.name.as_str())
-            .collect();
+        let open = &hosted.open;
         if !open.is_empty() {
             return done(
                 Kind::Wait,
@@ -1314,12 +1266,12 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 true,
             );
         }
-        if relaxed {
+        if hosted.relaxed {
             line.push_str(" relaxed-paths-only:not-waiting-for-optional-checks");
         }
         line.push_str(&format!(
             " checks {}/{} passed",
-            checks.iter().filter(|c| c.passed()).count(),
+            hosted.passed,
             checks.len()
         ));
     }
@@ -1369,6 +1321,25 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     Step::Merge(line)
 }
 
+async fn update_files(
+    forge: &impl Forge,
+    repo: &str,
+    parent: &str,
+    main: &str,
+) -> Result<(FileList, FileList)> {
+    let to_list = |res: Result<Vec<String>>| match res {
+        Ok(files) => Ok(FileList { files, whole: true }),
+        Err(Error::IncompleteComparison(_)) => Ok(FileList {
+            files: Vec::new(),
+            whole: false,
+        }),
+        Err(e) => Err(e),
+    };
+    let mine = to_list(forge.compare_files(repo, main, parent).await)?;
+    let theirs = to_list(forge.compare_files(repo, parent, main).await)?;
+    Ok((mine, theirs))
+}
+
 /// What `main` gained (`theirs`) that a change (`mine`) must be revalidated for: files both
 /// touch and global paths, at most three of each; also when either list is not known whole
 /// (the API lists at most 300) or `mine` is empty. `None`: nothing, as when `theirs` is
@@ -1412,26 +1383,36 @@ pub(crate) fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
     !authors.is_empty()
         && r.receipt.reviewer.as_str() == r.sender
         && r.receipt.verdict == Verdict::Clean
-        && !authors.contains(&r.receipt.family)
+        && policy::independent(r.receipt.family, authors)
 }
 
-/// Findings and independent clean reviews, in note stream order.
-fn eligible_verdicts(f: &Facts) -> impl Iterator<Item = (&str, Verdict)> {
-    let authors = f.authors.as_ref().and_then(|result| result.as_ref().ok());
-    let receipts = f.receipts.as_ref().and_then(|r| r.as_ref().ok());
-    receipts.into_iter().flatten().filter_map(move |r| {
-        let head = r.receipt.head.as_str();
-        if r.receipt.reviewer.as_str() != r.sender || hgl_ai_proto::check_head(head).is_err() {
-            return None;
+/// Gate receipts arrive sorted by source sequence, with off-main deltas removed.
+fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
+    let authors = f
+        .authors
+        .as_ref()
+        .and_then(|r| r.as_deref().ok())
+        .unwrap_or_default();
+    let mut reviews = policy::Reviews::default();
+    if let Some(Ok(receipts)) = &f.receipts {
+        for (index, r) in receipts.iter().enumerate() {
+            let head = r.receipt.head.as_str();
+            if r.receipt.reviewer.as_str() == r.sender && hgl_ai_proto::check_head(head).is_ok() {
+                reviews.record(
+                    head,
+                    index as u64,
+                    index,
+                    r.receipt.verdict,
+                    independent_clean(r, authors),
+                );
+            }
         }
-        (r.receipt.verdict == Verdict::Findings || authors.is_some_and(|a| independent_clean(r, a)))
-            .then_some((head, r.receipt.verdict))
-    })
+    }
+    reviews
 }
 
-/// Findings and independent clean reviews, keeping the latest eligible verdict per commit.
 fn carry_verdicts(f: &Facts) -> BTreeMap<&str, Verdict> {
-    carry::latest_verdicts(eligible_verdicts(f))
+    review_evidence(f).verdicts()
 }
 
 /// How a merge-only head carries its prior independent clean receipt.
@@ -1534,7 +1515,7 @@ async fn merge_carry_status<F: Forge>(
             &[ahead],
             &verdicts,
             auth.git_read(),
-            carry::Policy::Review,
+            carry::Policy::Review(&rules.global_paths),
             &[],
         )
         .await
@@ -1608,7 +1589,7 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
     };
     let proof = async {
         let auth = forge::fetch_auth(forge.git_read_token(), s, repo).map_err(|e| e.to_string())?;
-        let dir = crate::train::history::fetch_commits_as(&url, &[head, main], auth.git_read())
+        let dir = crate::land::history::fetch_commits_as(&url, &[head, main], auth.git_read())
             .await
             .map_err(|e| e.to_string())?;
         carry::same_patch(dir.path(), head, main, &rules.global_paths, &verdicts).await
@@ -1651,8 +1632,9 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
         .await?;
         states.push((name.clone(), st));
     }
-    if build_failure(&states, false).is_some()
-        || states.len() < rules.verdicts.len()
+    let builds = policy::Builds::judge(&rules.verdicts, &states);
+    if builds.failure(false).is_some()
+        || !builds.absent.is_empty()
         || states
             .iter()
             .any(|(_, v)| matches!(v, VerdictState::Missing(Some(_))))
@@ -1668,10 +1650,7 @@ async fn same_patch_carry_status_with_forge<F: Forge>(
     {
         return Ok(carry_ask());
     }
-    if states
-        .iter()
-        .any(|(_, v)| matches!(v, VerdictState::Missing(_) | VerdictState::Building(_)))
-    {
+    if !builds.pending.is_empty() {
         return Ok(MergeCarry::SamePatchPending);
     }
     Ok(if proof.passed(head, main, &states) {
@@ -1796,7 +1775,7 @@ pub(crate) async fn review_carries_to<G: Gh>(
         bases,
         &verdicts,
         forge.git_read_token(),
-        carry::Policy::Review,
+        carry::Policy::Review(&s.gate_rules(repo).global_paths),
     )
     .await
     .map_err(Error::Invalid)?
@@ -1806,10 +1785,11 @@ pub(crate) async fn review_carries_to<G: Gh>(
 /// ROLE-11 over what was read: a clean receipt for the given head, sent by the reviewer it
 /// names, from a family none of the authors used. Else why not, and whether waiting may
 /// bring one.
-fn receipt_check<'a>(
+fn explain_receipt<'a>(
     authors: &std::result::Result<Vec<Family>, String>,
     receipts: &'a std::result::Result<Vec<SeenReceipt>, String>,
     head: &str,
+    review: policy::Review,
 ) -> std::result::Result<&'a SeenReceipt, (String, bool)> {
     let authors = match authors {
         Ok(a) if a.is_empty() => {
@@ -1839,18 +1819,10 @@ fn receipt_check<'a>(
         .filter(|r| r.receipt.head == head && r.receipt.reviewer.as_str() == r.sender)
         .collect();
     let names = |fs: &[Family]| fs.iter().map(|f| f.as_str()).collect::<Vec<_>>().join(",");
-    let latest_eligible = at_head
-        .iter()
-        .rev()
-        .copied()
-        .find(|r| r.receipt.verdict == Verdict::Findings || independent_clean(r, authors));
-    if let Some(r) = latest_eligible.filter(|r| independent_clean(r, authors)) {
-        return Ok(r);
+    if review.verdict() == Some(Verdict::Clean) {
+        return Ok(&receipts[review.clean().expect("clean review")]);
     }
-    let why = if at_head
-        .iter()
-        .any(|r| r.receipt.verdict == Verdict::Findings)
-    {
+    let why = if review.verdict() == Some(Verdict::Findings) {
         "ROLE-11: the receipts at the head have findings".to_string()
     } else if !at_head.is_empty() {
         format!(
@@ -2105,10 +2077,7 @@ async fn read_receipts_for_owner(
 ) -> Result<Vec<SeenReceipt>> {
     let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
     let mut from = 1;
-    let mut seats = vec![s.controller.clone()];
-    if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
-        seats.push(s.coord_seat.clone());
-    }
+    let seats = s.review_inboxes();
     loop {
         let (got, last) = bus.read_page(&seats, from, RECEIPT_WINDOW).await?;
         // Page by delivery sequence, but judge reviews by source sequence.
@@ -2154,7 +2123,7 @@ async fn fill<F: Forge>(
     need: Need,
     closes: Option<u64>,
     requests: Requests<'_>,
-    position: Option<crate::train::BuildPosition<'_>>,
+    projected_url: Option<&str>,
 ) -> Result<()> {
     let n = f.pr.number;
     let head = f.pr.head.clone();
@@ -2185,9 +2154,14 @@ async fn fill<F: Forge>(
             // what this car contributes to the base its builder would use.
             let base = f.verdict_base.as_deref().unwrap_or(main);
             if f.verdicts.is_none()
-                && if let Some(url) = position.and_then(|p| p.projected_url()) {
-                    crate::train::history::skips_paths(url, base, &head, &rules.verdicts_skip_paths)
+                && if let Some(url) = projected_url {
+                    crate::land::history::skips_paths(url, base, &head, &rules.verdicts_skip_paths)
                         .await?
+                } else if base == main && !rules.verdicts_skip_paths.is_empty() {
+                    let paths = Box::pin(comparison(forge, repo, main, &head)).await?;
+                    let skip = every_path_matches(&paths, &rules.verdicts_skip_paths);
+                    f.comparison = Some(paths);
+                    skip
                 } else {
                     Box::pin(skip_local_verdicts_with_forge(
                         forge,
@@ -2201,18 +2175,13 @@ async fn fill<F: Forge>(
             {
                 rules.verdicts_skipped = true;
                 rules.verdicts.clear();
-                for name in &rules.relax_required {
-                    if !rules.required_checks.contains(name) {
-                        rules.required_checks.push(name.clone());
-                    }
-                }
             }
             let mut out = Vec::new();
             let trees = crate::builds::LandingTrees::for_repo_or_local(
                 s,
                 repo,
                 forge.git_read_token(),
-                position.and_then(|p| p.projected_url()),
+                projected_url,
             );
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
@@ -2235,16 +2204,12 @@ async fn fill<F: Forge>(
             f.checks = Some(forge.commit_checks(repo, &head).await?);
         }
         Need::CompareFiles => {
-            let to_list = |res: Result<Vec<String>>| match res {
-                Ok(files) => Ok(FileList { files, whole: true }),
-                Err(Error::IncompleteComparison(_)) => Ok(FileList {
-                    files: Vec::new(),
-                    whole: false,
-                }),
-                Err(e) => Err(e),
-            };
-            f.mine = Some(to_list(forge.compare_files(repo, main, &head).await)?);
-            f.theirs = Some(to_list(forge.compare_files(repo, &head, main).await)?);
+            let (mine, theirs) = update_files(forge, repo, &head, main).await?;
+            f.mine = Some(mine);
+            f.theirs = Some(theirs);
+        }
+        Need::Comparison => {
+            f.comparison = Some(Box::pin(comparison(forge, repo, main, &head)).await?);
         }
         Need::PrFiles => {
             f.pr_files = Some(forge.pr_files(repo, n).await?);
@@ -2265,17 +2230,7 @@ async fn fill<F: Forge>(
                 .and_then(|p| p.first())
                 .cloned()
                 .ok_or_else(|| resp("git/commits", "no parent"))?;
-            let to_list = |res: Result<Vec<String>>| match res {
-                Ok(files) => Ok(FileList { files, whole: true }),
-                Err(Error::IncompleteComparison(_)) => Ok(FileList {
-                    files: Vec::new(),
-                    whole: false,
-                }),
-                Err(e) => Err(e),
-            };
-            let mine = to_list(forge.compare_files(repo, main, &parent).await)?;
-            let theirs = to_list(forge.compare_files(repo, &parent, main).await)?;
-            f.update_files = Some((mine, theirs));
+            f.update_files = Some(update_files(forge, repo, &parent, main).await?);
         }
         Need::Receipts => {
             f.declared = generated::declared(bus, repo).await;
@@ -2351,7 +2306,7 @@ async fn fill<F: Forge>(
                     &[main],
                     &carry_verdicts(f),
                     forge.git_read_token(),
-                    carry::Policy::Review,
+                    carry::Policy::Review(&rules.global_paths),
                 )
                 .await
             } else {
@@ -2378,7 +2333,7 @@ async fn fill<F: Forge>(
                 let auth = forge::fetch_auth(forge.git_read_token(), s, repo)
                     .map_err(|e| e.to_string())?;
                 let dir =
-                    crate::train::history::fetch_commits_as(&url, &[&head, main], auth.git_read())
+                    crate::land::history::fetch_commits_as(&url, &[&head, main], auth.git_read())
                         .await
                         .map_err(|e| e.to_string())?;
                 carry::same_patch(
@@ -2386,7 +2341,7 @@ async fn fill<F: Forge>(
                     &head,
                     main,
                     &rules.global_paths,
-                    &carry::latest_verdicts(eligible_verdicts(f)),
+                    &carry_verdicts(f),
                 )
                 .await
             };
@@ -2397,11 +2352,7 @@ async fn fill<F: Forge>(
                 .main
                 .as_deref()
                 .ok_or_else(|| resp("receipt carry", "no main"))?;
-            let paths: Vec<String> = f
-                .declared
-                .iter()
-                .flat_map(|g| g.paths.iter().cloned())
-                .collect();
+            let paths = generated::paths(&f.declared);
             let url = if repo == RECEIPT_CARRY_REPO {
                 s.receipt_carry_url.clone()
             } else {
@@ -2415,16 +2366,11 @@ async fn fill<F: Forge>(
                         &[main],
                         &carry_verdicts(f),
                         auth.git_read(),
-                        carry::Policy::Review,
+                        carry::Policy::Review(&rules.global_paths),
                         &paths,
                     )
                     .await
-                    .map(|chain| {
-                        // A chain that relies on no declared file carries, or not, by the other rules.
-                        chain.filter(|c| !c.generated.is_empty()).map(|c| {
-                            generated::GeneratedCarry::new(&f.declared, c.ancestors, &c.generated)
-                        })
-                    }),
+                    .map(|chain| chain.and_then(|c| c.generated(&f.declared))),
                     Err(e) => Err(e.to_string()),
                 };
             f.generated_carry = Some(chain);
@@ -2438,12 +2384,20 @@ async fn fill<F: Forge>(
                 s,
                 repo,
                 forge.git_read_token(),
-                position.and_then(|p| p.projected_url()),
+                projected_url,
             );
-            let landing = trees.of(&head, base).await;
-            let seen =
-                generated::evidence(bus, repo, f.verdicts.as_deref().unwrap_or_default()).await?;
-            f.generated_proof = Some(generated::judge(g, landing.as_deref(), &seen));
+            f.generated_proof = Some(
+                Box::pin(generated::verify(
+                    g,
+                    &trees,
+                    bus,
+                    repo,
+                    &head,
+                    base,
+                    f.verdicts.as_deref().unwrap_or_default(),
+                ))
+                .await?,
+            );
         }
         Need::ClosingKeywords => {
             let (declared, block) = Box::pin(closing_block_for_pr(
@@ -2631,7 +2585,18 @@ pub async fn evaluate_with_forge<F: Forge>(
             }
         }
         Box::pin(evaluate_with(
-            forge, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
+            forge,
+            s,
+            bus,
+            repo,
+            number,
+            asked,
+            pr,
+            opts,
+            act,
+            lock,
+            builds,
+            (),
         ))
         .await
     }
@@ -2695,6 +2660,45 @@ pub(crate) async fn alert_unsupported_once(
     }
 }
 
+/// Train-specific rechecks and recording stay with the train. An ordinary
+/// landing uses actual main and has no projected prefix to validate.
+pub(crate) trait Position: Copy + Send + Sync {
+    fn base(&self) -> Option<&str> {
+        None
+    }
+    fn projected_url(&self) -> Option<&str> {
+        None
+    }
+    fn conflicts(
+        self,
+        _token: Option<&str>,
+        _head: &str,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(false) }
+    }
+    fn still_current(
+        self,
+        _forge: &impl Forge,
+        _repo: &str,
+        _main: &str,
+    ) -> impl Future<Output = Result<bool>> + Send {
+        async { Ok(true) }
+    }
+    fn record_prefix(
+        self,
+        _bus: &Bus,
+        _repo: &str,
+        _lock: &LandLock,
+        _pr: u64,
+        _outcome: &Outcome,
+        _branch: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+}
+
+impl Position for () {}
+
 /// Evaluate a train car or candidate without changing the forge. Reviews and checks
 /// use the pull request and the forge's main. Local builds use the proposed main.
 #[allow(clippy::too_many_arguments)]
@@ -2706,10 +2710,14 @@ pub(crate) async fn evaluate_train<G: Gh>(
     number: u64,
     asked: &str,
     pr: Pr,
-    position: crate::train::BuildPosition<'_>,
+    position: impl Position,
     builds: Option<(&GateBuilds, &LandLock)>,
 ) -> Result<Outcome> {
-    hgl_ai_proto::check_head(position.base)?;
+    hgl_ai_proto::check_head(
+        position
+            .base()
+            .ok_or_else(|| crate::invalid("missing proposed base"))?,
+    )?;
     let forge = forge::for_repo(gh, s, repo)?.with_hub(Some(bus));
     let opts = Opts {
         train: true,
@@ -2727,7 +2735,7 @@ pub(crate) async fn evaluate_train<G: Gh>(
         false,
         builds.map(|(_, lock)| lock),
         builds.map(|(builds, _)| builds),
-        Some(position),
+        position,
     ))
     .await
 }
@@ -2754,7 +2762,7 @@ async fn matches_branch_update<F: Forge>(
         asked,
         main,
         observed,
-        crate::train::history::predict_with_token(
+        crate::land::history::predict_with_token(
             &s.clone_url_for(repo),
             asked,
             main,
@@ -2771,7 +2779,7 @@ async fn matches_update(
     asked: &str,
     main: &str,
     observed: &str,
-    prediction: impl Future<Output = Result<crate::train::history::Prediction>>,
+    prediction: impl Future<Output = Result<crate::land::history::Prediction>>,
 ) -> Result<bool> {
     if commit.sha != observed
         || commit.parents.len() != 2
@@ -2786,7 +2794,7 @@ async fn matches_update(
     }
     let expected = prediction.await?;
     Ok(
-        matches!(expected, crate::train::history::Prediction::Clean(tree) if commit.tree.as_deref() == Some(tree.as_str())),
+        matches!(expected, crate::land::history::Prediction::Clean(tree) if commit.tree.as_deref() == Some(tree.as_str())),
     )
 }
 
@@ -2803,14 +2811,14 @@ async fn evaluate_with<F: Forge>(
     act: bool,
     lock: Option<&LandLock>,
     builds: Option<&GateBuilds>,
-    position: Option<crate::train::BuildPosition<'_>>,
+    position: impl Position,
 ) -> Result<Outcome> {
     hgl_ai_proto::check_head(asked)?;
     // Each front handoff starts a fresh landing helper. Share the train's durable
     // build request so retries wait for the same job even before the builder starts.
     let mut train_builds = builds
         .zip(lock)
-        .filter(|_| position.is_some() || (act && opts.by == Lander::Coordinator));
+        .filter(|_| position.base().is_some() || (act && opts.by == Lander::Coordinator));
     let requests = if opts.train || train_builds.is_some() {
         Requests::Train(None)
     } else {
@@ -2819,7 +2827,7 @@ async fn evaluate_with<F: Forge>(
     let mut rules = s.gate_rules(repo);
     let mut f = Facts {
         pr,
-        verdict_base: position.map(|p| p.base.to_owned()),
+        verdict_base: position.base().map(str::to_owned),
         ..Facts::default()
     };
     let repo = tier::landing_repo(repo)?;
@@ -2849,7 +2857,7 @@ async fn evaluate_with<F: Forge>(
                     n,
                     opts.closes,
                     requests,
-                    position,
+                    position.projected_url(),
                 ));
                 match crate::land::report_wait(read, opts.pinned_main.is_some(), n).await {
                     Err(Error::Held { until, .. }) if matches!(step, Step::NeedApproved(_)) => {
@@ -2858,7 +2866,7 @@ async fn evaluate_with<F: Forge>(
                     other => other?,
                 }
                 if n == Need::Verdicts
-                    && let Some(position) = position
+                    && position.base().is_some()
                     && f.verdicts
                         .iter()
                         .flatten()
@@ -2874,21 +2882,16 @@ async fn evaluate_with<F: Forge>(
             Step::Done(ref o) if o.waiting_for_verdict && train_builds.is_some() => {
                 // A train requests builds only after review approval. Its initial
                 // read still catches failed builds even while review is pending.
-                if let Some(position) = position
-                    && position
-                        .conflicts(forge.git_read_token(), &f.pr.head)
-                        .await?
+                if position
+                    .conflicts(forge.git_read_token(), &f.pr.head)
+                    .await?
                 {
                     f.train_conflict = true;
                     continue;
                 }
-                let prefix_current = match position {
-                    Some(pos) => {
-                        pos.still_current(forge, repo, f.main.as_deref().unwrap_or_default())
-                            .await?
-                    }
-                    None => true,
-                };
+                let prefix_current = position
+                    .still_current(forge, repo, f.main.as_deref().unwrap_or_default())
+                    .await?;
                 let latest = forge.fetch_pr(repo, number).await?;
                 if latest.head != f.pr.head
                     || latest.state != "open"
@@ -2907,16 +2910,15 @@ async fn evaluate_with<F: Forge>(
                     ));
                 }
                 if let (Some(bus), Some(lock)) = (bus, lock) {
-                    if crate::train::hold_now(bus).await?.is_some() {
+                    if crate::guard::hold_now(bus).await?.is_some() {
                         return Err(Error::Locked(
                             "train deferred while GitHub is on hold".into(),
                         ));
                     }
                     lock.confirm("train build request").await?;
-                    if let Some(pos) = position {
-                        pos.record_prefix(bus, repo, lock, number, o, &latest.branch)
-                            .await?;
-                    }
+                    position
+                        .record_prefix(bus, repo, lock, number, o, &latest.branch)
+                        .await?;
                 }
                 fill(
                     forge,
@@ -2928,7 +2930,7 @@ async fn evaluate_with<F: Forge>(
                     Need::Verdicts,
                     opts.closes,
                     Requests::Train(train_builds.take()),
-                    position,
+                    position.projected_url(),
                 )
                 .await?;
             }
@@ -3631,6 +3633,7 @@ mod tests {
             checks: Some(vec![]),
             mine: None,
             theirs: None,
+            comparison: Some(Vec::new()),
             pr_files: Some(pr_files(json("pr-files.json").as_array().unwrap())),
             diff: Some(Ok(fixture("pr.diff"))),
             update_files: None,
@@ -3660,6 +3663,19 @@ mod tests {
             sender: sender.into(),
             receipt,
         }
+    }
+
+    fn receipt_check<'a>(
+        authors: &std::result::Result<Vec<Family>, String>,
+        receipts: &'a std::result::Result<Vec<SeenReceipt>, String>,
+        head: &str,
+    ) -> std::result::Result<&'a SeenReceipt, (String, bool)> {
+        let facts = Facts {
+            authors: Some(authors.clone()),
+            receipts: Some(receipts.clone()),
+            ..Facts::default()
+        };
+        explain_receipt(authors, receipts, head, review_evidence(&facts).at(head))
     }
 
     fn rules() -> GateRules {
@@ -4306,7 +4322,7 @@ mod tests {
         let head = "a".repeat(40);
         let mut f = allowed();
         f.pr.head.clone_from(&head);
-        f.declared = vec![hgl_ai_build::recipe::Generated {
+        f.declared = vec![hgl_ai_build_client::recipe::Generated {
             step: "check".into(),
             paths: vec!["map.json".into()],
         }];
@@ -5559,11 +5575,12 @@ mod tests {
             ..r
         };
         f.pr.mergeable_state = "BLOCKED".into();
-        let inside = vec![PrFile {
-            name: "runtime/cpp/x.cpp".into(),
+        let inside = vec![forge::ChangedPath {
+            previous_path: None,
+            path: "runtime/cpp/x.cpp".into(),
             status: "modified".into(),
         }];
-        f.pr_files = Some(inside.clone());
+        f.comparison = Some(inside.clone());
         // Required and `relax_required` checks passed; the optional macOS and Windows runs
         // still going.
         let mut checks = compiler_green();
@@ -5621,15 +5638,16 @@ mod tests {
         );
         // A file outside, or no files at all (r1, major 3): no relaxation.
         f.checks = Some(checks.clone());
-        f.pr_files = Some(vec![PrFile {
-            name: "crates/hgl_types/src/lib.rs".into(),
+        f.comparison = Some(vec![forge::ChangedPath {
+            previous_path: None,
+            path: "crates/hgl_types/src/lib.rs".into(),
             status: "modified".into(),
         }]);
         wait(&f, "checks-not-done: test (macos-latest)");
-        f.pr_files = Some(vec![]);
+        f.comparison = Some(vec![]);
         wait(&f, "checks-not-done: test (macos-latest)");
         // Relaxed, but not `mergeable`: wait.
-        f.pr_files = Some(inside);
+        f.comparison = Some(inside);
         f.pr.mergeable = Some(false);
         wait(&f, "mergeable false");
     }
@@ -5731,7 +5749,7 @@ mod tests {
         evaluate(gh, s, bus, repo, number, asked, pr, opts, act, lock, builds).await
     }
 
-    fn fake() -> FakeGh {
+    pub(super) fn fake() -> FakeGh {
         FakeGh::default()
             .approved_landing("hhenson/alpha", HEAD, "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a", &fixture("pr-open.json"))
             .on("pulls/7/merge-async", MERGED_ASYNC)

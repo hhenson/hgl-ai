@@ -257,7 +257,7 @@ async fn quiet_labels(
             || host
                 .bridge
                 .as_ref()
-                .is_some_and(|b| b.pid != 0 && hgl_ai_bridge::holder::process_alive(b.pid))
+                .is_some_and(|b| b.pid != 0 && hgl_ai_bus::holder::process_alive(b.pid))
         {
             return Err(NotReady(format!("stop the bridge on {old} before relabelling")).into());
         }

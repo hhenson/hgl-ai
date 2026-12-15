@@ -242,6 +242,7 @@ fn seat_add_rejects_invalid_profiles_without_writing_config() {
             env_file: Some("/missing.env".into()),
             config_dir: None,
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     cfg.save(&path).unwrap();
@@ -820,7 +821,29 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
     // A fake `codex`: records its working directory, prints a real capture.
     let bin = d.0.join("bin");
     let calls = codex_home(&d.0).join("calls");
-    fake_codex(&d.0, "");
+    let build: hgl_ai_proto::build::Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": "20991207-180003-cccccc", "repo": "demo", "host": cfg.host,
+        "platform": hgl_ai_proto::build::Platform::current().unwrap(),
+        "executor": "local", "requester": "w1", "status": "running",
+        "started_at": "20991207T180003Z", "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let bus = runtime.block_on(hgl_ai_bus::Bus::connect(&cfg)).unwrap();
+    runtime
+        .block_on(hgl_ai_build::store::run_put(&bus, &build))
+        .unwrap();
+    fake_codex(
+        &d.0,
+        &format!(
+            r#"logs="$HGL_AI_TASK_DIR/build-logs/{}"
+mkdir -p "$logs"
+printf '%s\n' '{}' > "$logs/status.json"
+printf '%s\n' "$$" > "$logs/pid""#,
+            build.id,
+            serde_json::to_string(&build).unwrap()
+        ),
+    );
     fake_gh(&bin);
     let path = format!(
         "{}:{}",
@@ -859,6 +882,13 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
     };
     send("assign", "[claude] Assign: demo#7 Seven");
     let src = d.0.join("work/w1/demo-7/src");
+    let stopped = runtime
+        .block_on(bus.wait_run(&build.id, |run| {
+            run.status == hgl_ai_proto::build::BuildStatus::Stopped
+        }))
+        .unwrap();
+    assert!(hgl_ai_build::orphan::is_orphan_stop(&stopped));
+    assert!(src.exists(), "turn-end reconciliation keeps the tree");
     until("the turn ran in the tree", 30, &bridge_log, || {
         std::fs::read_to_string(&calls).is_ok_and(|c| c.trim() == src.display().to_string())
     });

@@ -623,24 +623,18 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         .find(|s| s.name == "macos-core-cases-sanitize")
         .unwrap();
     let cases_run = cases.run_for(Platform::Macos).unwrap();
-    assert!(cases_run.contains("cargo build --locked"), "{cases_run}");
-    assert!(cases_run.contains("--bin hgl"), "{cases_run}");
+    assert!(
+        cases_run.contains(
+            r#"cargo build --locked --config "profile.dev.package.'*'.opt-level=3" --bin hgl"#
+        ),
+        "{cases_run}"
+    );
     assert!(
         cases_run.contains(r#"check-core "${CARGO_TARGET_DIR:-target}/debug/hgl" spec/hgl_core"#),
         "{cases_run}"
     );
     assert_eq!(cases.env.get("HGL_CPP_FLAGS"), Some(&"".to_string()));
-    assert!(
-        cases_san
-            .needs()
-            .contains(&Need::Step("macos-core-cases".into())),
-        "the sanitized core cases reuse the hgl binary macos-core-cases built"
-    );
-    let san_run = cases_san.run_for(Platform::Macos).unwrap();
-    assert!(
-        !san_run.contains("cargo build"),
-        "the job does not rebuild hgl: {san_run}"
-    );
+    assert_eq!(cases_san.run_for(Platform::Macos).unwrap(), cases_run);
     assert_eq!(
         cases_san.env.get("HGL_CPP_FLAGS"),
         Some(&sanitize_flags.to_string())
@@ -1386,7 +1380,7 @@ fn hgl_core_recipe_pins_compiler_and_filters_doc_changes() {
             (
                 "compiler",
                 "hgl-compiler",
-                "480102a3367ea6571e01cf2f44638ab769ae3036",
+                "f8bd3281cfa6e2bfc71ce6a030d3091132708e5f",
                 true
             ),
             (
@@ -2609,11 +2603,9 @@ fn release_toolchain() -> String {
 }
 
 /// hgl-ai#1555: hgl-compiler and hgl_core steps can overlap on native lanes.
-/// The compiler workspace test keeps the default group. A step
-/// that names another's build-directory path needs the first step naming
-/// it, a step that runs another's `debug/hgl` needs exactly that producer in
-/// its group, and the plain and sanitized SDK runs keep separate native
-/// caches.
+/// The compiler workspace test keeps the default group. A step that names
+/// another's build-directory path needs its producer. Each Core check builds
+/// its own hgl so it can start independently (#2191).
 #[test]
 fn hgl_compiler_and_core_steps_can_overlap() {
     use hgl_ai_build::recipe::Need;
@@ -2632,7 +2624,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("sdk-sanitize", Some("sdk-sanitize")),
         ("build-tool-test", Some("core")),
         ("core-cases", Some("core")),
-        ("core-doc-examples", Some("core")),
+        ("core-doc-examples", Some("core-docs")),
         ("macos-runtime-plain", Some("cpp-plain")),
         ("macos-runtime-plain-test", Some("cpp-plain")),
         ("macos-runtime-sanitize", Some("cpp-sanitize")),
@@ -2641,7 +2633,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("macos-sdk-full", Some("sdk")),
         ("macos-core-cases", Some("core")),
         ("macos-sdk-sanitize", Some("sdk-sanitize")),
-        ("macos-core-cases-sanitize", Some("core")),
+        ("macos-core-cases-sanitize", Some("core-sanitize")),
     ];
     let core_groups = [
         "rule-heads",
@@ -2655,18 +2647,9 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         "core-run-output",
     ]
     .map(|n| (n, Some(n)));
-    // (reader, the step whose `${CARGO_TARGET_DIR:-target}/debug/hgl` it runs)
-    let compiler_producers = [
-        ("core-doc-examples", "core-cases"),
-        ("macos-core-cases-sanitize", "macos-core-cases"),
-    ];
-    for (file, groups, producers) in [
-        (
-            "hgl-compiler.toml",
-            &compiler_groups[..],
-            &compiler_producers[..],
-        ),
-        ("hgl_core.toml", &core_groups[..], &[][..]),
+    for (file, groups) in [
+        ("hgl-compiler.toml", &compiler_groups[..]),
+        ("hgl_core.toml", &core_groups[..]),
     ] {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../recipes")
@@ -2689,41 +2672,19 @@ fn hgl_compiler_and_core_steps_can_overlap() {
                 })
                 .collect()
         };
-        for &(reader, producer) in producers {
-            let (reader, producer) = (step_of(&r, reader), step_of(&r, producer));
-            assert!(
-                step_needs(reader).contains(&producer.name),
-                "{file} {}: needs {}",
-                reader.name,
-                producer.name
-            );
-            assert_eq!(
-                reader.cargo_group, producer.cargo_group,
-                "{file} {}: shares {}'s Cargo target",
-                reader.name, producer.name
-            );
+        for s in &r.steps {
+            for platform in [Platform::Linux, Platform::Macos] {
+                if let Some(run) = s.run_for(platform)
+                    && let Some((before, _)) = run.split_once("/debug/hgl\"")
+                {
+                    assert!(
+                        before.contains("cargo build --locked") && before.contains("--bin hgl"),
+                        "{file} {} must build its own hgl before running it",
+                        s.name
+                    );
+                }
+            }
         }
-        // Every step that runs a debug/hgl it does not build is a recorded reader.
-        let readers: Vec<&str> = r
-            .steps
-            .iter()
-            .filter(|s| {
-                [Platform::Linux, Platform::Macos].iter().any(|&p| {
-                    s.run_for(p).is_some_and(|run| {
-                        run.contains("/debug/hgl\"") && !run.contains("cargo build")
-                    })
-                })
-            })
-            .map(|s| s.name.as_str())
-            .collect();
-        assert_eq!(
-            readers,
-            producers
-                .iter()
-                .map(|(reader, _)| *reader)
-                .collect::<Vec<_>>(),
-            "{file}: debug/hgl readers"
-        );
         let linux = r.plan(Platform::Linux, None).unwrap();
         let paths = |s: &hgl_ai_build::Step| {
             let run = s.run_for(Platform::Linux).unwrap();
@@ -2766,6 +2727,26 @@ fn hgl_compiler_and_core_steps_can_overlap() {
             .cloned()
     };
     assert_ne!(cache("sdk-plain"), cache("sdk-sanitize"));
+    assert_ne!(cache("core-doc-examples"), cache("core-cases"));
+    let docs = step_of(&r, "core-doc-examples");
+    assert!(docs.needs().contains(&Need::Tool("g++-15".into())));
+    assert!(
+        docs.run_for(Platform::Linux)
+            .unwrap()
+            .contains(r#""${CARGO_TARGET_DIR:-target}/debug/hgl" test spec/hgl_core/hgl --target"#)
+    );
+    for name in [
+        "core-doc-examples",
+        "macos-core-cases",
+        "macos-sdk-sanitize",
+        "macos-core-cases-sanitize",
+    ] {
+        let step = step_of(&r, name);
+        assert!(
+            !step.needs().iter().any(|n| matches!(n, Need::Step(_))),
+            "{name} must be ready for admission at gate start"
+        );
+    }
     let mac = r.plan(Platform::Macos, None).unwrap();
     for s in mac {
         assert!(s.parallel_safe, "{}", s.name);
