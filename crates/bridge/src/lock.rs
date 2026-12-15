@@ -554,6 +554,8 @@ mod tests {
         let lock = start(root, &dir).await;
         let owner = lock.path().with_extension("owner");
         let _stray = lock.share().unwrap();
+        // A parallel fork may retain the companion through every virtual retry.
+        lock.owner.as_ref().unwrap().unlock().unwrap();
         drop(lock);
         let reap = Purpose::Reap(Duration::ZERO);
         assert!(matches!(

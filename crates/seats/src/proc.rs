@@ -1238,6 +1238,41 @@ fn only_an_exclusive_flock_on_the_expected_file_counts() {
     );
 }
 
+#[cfg(any(test, all(target_os = "linux", feature = "test-util")))]
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum ChildProof {
+    Direct,
+    Pinned,
+    MissingPin,
+}
+
+/// Btrfs can report a different device in the flock record than in stat.
+#[cfg(any(test, all(target_os = "linux", feature = "test-util")))]
+fn child_proof(direct: Option<&str>, info: &str, pin: impl FnOnce() -> bool) -> ChildProof {
+    let record = exclusive_flock(info).expect("child's inherited exclusive flock");
+    if direct == Some(record) {
+        ChildProof::Direct
+    } else if pin() {
+        ChildProof::Pinned
+    } else {
+        ChildProof::MissingPin
+    }
+}
+
+#[test]
+fn a_subvolume_device_mismatch_requires_a_pin() {
+    let info = "lock:\t1: FLOCK  ADVISORY  WRITE 123 00:ab:42 0 EOF\n";
+    assert_eq!(
+        child_proof(Some("00:ab:42"), info, || panic!("direct match")),
+        ChildProof::Direct
+    );
+    for direct in [Some("00:07:42"), None] {
+        assert_eq!(child_proof(direct, info, || false), ChildProof::MissingPin);
+        assert_eq!(child_proof(direct, info, || true), ChildProof::Pinned);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{FlockProof, Listing, MARKER, TreeId, cgroup_procs, signal_group};
@@ -1366,9 +1401,11 @@ mod imp {
     }
 
     #[cfg(feature = "test-util")]
-    pub fn missing_pin(file: &std::fs::File, pid: i32, fd: i32) -> bool {
+    pub fn child_flock_proof(file: &std::fs::File, pid: i32, fd: i32) -> super::ChildProof {
         let meta = file.metadata().unwrap();
-        direct_flock_id(file, meta.dev(), meta.ino()).is_none() && pinned_flock(pid, fd).is_none()
+        let direct = direct_flock_id(file, meta.dev(), meta.ino());
+        let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).unwrap();
+        super::child_proof(direct.as_deref(), &info, || pinned_flock(pid, fd).is_some())
     }
 
     fn holds(pid: i32, lock: (u64, u64), direct_id: Option<&str>) -> FlockProof {
@@ -1575,7 +1612,7 @@ pub mod testing;
 
 #[cfg(all(target_os = "linux", feature = "test-util"))]
 #[doc(hidden)]
-pub use imp::missing_pin;
+pub use imp::child_flock_proof;
 
 #[cfg(test)]
 mod tests {

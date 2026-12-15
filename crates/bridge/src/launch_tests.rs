@@ -131,6 +131,7 @@ async fn a_waiting_inspector_is_not_a_holder_at_turn_end() {
 /// child holds only the file named by a legacy link.
 #[tokio::test]
 async fn replacing_the_checkout_does_not_replace_its_lock_or_its_holder() {
+    use std::io::Write as _;
     use std::process::{Command, Stdio};
     let d = tempfile::tempdir().unwrap();
     let dir = d.path().join("w1/demo-1");
@@ -148,10 +149,18 @@ async fn replacing_the_checkout_does_not_replace_its_lock_or_its_holder() {
     let id = lock.id();
     let mut stray = child(lock.share().unwrap());
     #[cfg(target_os = "linux")]
-    let missing_proof =
-        crate::proc::missing_pin(&lock.listing_file().unwrap(), stray.id() as i32, 1);
+    let missing_proof = {
+        let proof =
+            crate::proc::child_flock_proof(&lock.listing_file().unwrap(), stray.id() as i32, 1);
+        // Keep the exercised branch visible in successful gate logs.
+        writeln!(std::io::stderr(), "turn lock child proof = {proof:?}").unwrap();
+        proof == crate::proc::ChildProof::MissingPin
+    };
     #[cfg(not(target_os = "linux"))]
-    let missing_proof = false;
+    let missing_proof = {
+        writeln!(std::io::stderr(), "turn lock child proof = lsof").unwrap();
+        false
+    };
     if missing_proof {
         let tree = crate::proc::TreeId {
             lock: lock.listing_file(),
