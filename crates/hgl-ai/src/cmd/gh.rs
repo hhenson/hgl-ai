@@ -2420,6 +2420,7 @@ wrapper = "beta"
         let error = hgl_ai_gh::Error::Command {
             args: "branch-secret".into(),
             msg: "log-secret\nother-secret".into(),
+            http_status: None,
         };
         let shown = train_error(error).to_string();
         assert!(!shown.contains("secret"));
