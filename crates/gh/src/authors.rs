@@ -142,7 +142,20 @@ async fn union_if_current(
     owner: Option<(&crate::Settings, &crate::land::owner::Authority)>,
 ) -> Result<bool> {
     let key = key(repo, pr);
+    // The console's owner-land.REPO.PR and both authors.REPO.NUMBER
+    // ledgers share this filter. Take its token before *either* read. A
+    // replacement or withdrawal wins even against a delayed KV publish.
+    let filter = Bus::state_filter(&format!("*.{repo}."));
+    if owner.is_some() {
+        bus.fence_check(&filter, &format!("authors.{repo}.probe"))
+            .await?;
+    }
     for _ in 0..RECORD_ATTEMPTS {
+        let token = if owner.is_some() {
+            Some(bus.state_filter_revision(&filter).await?)
+        } else {
+            None
+        };
         let (mut ledger, revision) = match bus.state_get(&key).await? {
             Some(entry) => (
                 Ledger::parse(&entry.value)
@@ -168,9 +181,16 @@ async fn union_if_current(
         {
             return Ok(false);
         }
-        match bus.state_update(&key, &ledger.render(), revision).await {
+        let result = match token {
+            Some(token) => {
+                bus.fenced_write(&key, Some(&ledger.render()), &filter, token)
+                    .await
+            }
+            None => bus.state_update(&key, &ledger.render(), revision).await,
+        };
+        match result {
             Ok(_) => return Ok(true),
-            Err(BusError::Conflict { .. }) => continue,
+            Err(BusError::Conflict { .. } | BusError::Fenced { .. }) => continue,
             Err(error) => return Err(error.into()),
         }
     }

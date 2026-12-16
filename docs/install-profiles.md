@@ -606,7 +606,9 @@ credential or grant.
 lander-only. The owner alone requests these merges. The commands below
 require the console NKey on the role-restricted hub and the same served
 repository route and gates as the lander. Keep the switch off pending
-#2153. Exercise this procedure in isolation before cutover.
+#2153. Exercise this procedure in isolation before cutover. Verify the
+updated hub grants first. Only the console may write `owner-land.REPO.PR`
+in hub state. Only the coordinator may write the author ledgers.
 
 1. Identify the actual task issue in the repository, the contributor seat
    and family, the current PR head and main, and the tree from merging
@@ -629,6 +631,10 @@ repository route and gates as the lander. Keep the switch off pending
    before pushing. Verify both mains, hub main, ledger and notifications.
 4. Use `withdraw` in place of `request` with identical arguments to cancel
    outstanding authority. A new registration supersedes the old one.
+   Both commands change the registration generation before publishing
+   their Notes message. This stops pending attribution writes and leaves
+   committed history intact. If publication fails, check the generation
+   and register again before requesting a landing.
    Register again after a refusal or changed target. These requests are
    outside the operator's `land pending` queue. The stopped-runner check
    covers them and the normal recovery journal, including after withdrawal.

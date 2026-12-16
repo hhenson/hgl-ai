@@ -5,7 +5,10 @@ use crate::{gate::policy, invalid};
 use hgl_ai_build_client::store;
 use hgl_ai_proto::{
     Family,
-    build::{Platform, VerdictWord, check_build_id, verdict_key, verdict_platform},
+    build::{
+        Platform, VerdictValue, VerdictWord, check_build_id, move_key, run_key, verdict_key,
+        verdict_platform,
+    },
     check_head,
 };
 use serde::{Deserialize, Serialize};
@@ -36,6 +39,11 @@ pub(crate) struct Registration {
     route: String,
     by: String,
     stream: String,
+    generation: String,
+}
+
+fn generation_key(t: &Target) -> String {
+    format!("owner-land.{}.{}", t.repo, t.pr)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +71,7 @@ impl Registration {
     fn valid(&self, s: &Settings, stream: &str) -> bool {
         let t = &self.target;
         self.stream == stream
+            && !self.generation.is_empty()
             && s.repos.contains(&t.repo)
             && !s.github_serves(&t.repo)
             && self.route == s.resolved_repo(&t.repo).landing_route()
@@ -119,6 +128,7 @@ struct Entry {
 /// invalidates the pair. Repeating a request cannot acquire a new identity.
 async fn entries(bus: &Bus, s: &Settings, stream: &str, through: u64) -> Result<Vec<Entry>> {
     let mut entries = BTreeMap::<_, Entry>::new();
+    let mut generations = BTreeMap::new();
     let subject = recipient().owner_subject();
     let mut from = 1;
     while from <= through {
@@ -154,6 +164,19 @@ async fn entries(bus: &Bus, s: &Settings, stream: &str, through: u64) -> Result<
             let key = (t.repo.clone(), t.pr);
             match action {
                 Action::Register => {
+                    // Only the first publication for the current generation
+                    // opens it. A delayed publish cannot restore a prior one.
+                    let generation = match generations.entry(key.clone()) {
+                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(e) => e.insert(
+                            bus.state_get(&generation_key(t))
+                                .await?
+                                .map(|row| row.value),
+                        ),
+                    };
+                    if generation.as_ref() != Some(&work.generation) || entries.contains_key(&key) {
+                        continue;
+                    }
                     entries.insert(
                         key,
                         Entry {
@@ -165,16 +188,16 @@ async fn entries(bus: &Bus, s: &Settings, stream: &str, through: u64) -> Result<
                         },
                     );
                 }
-                Action::Request(seq) | Action::Withdraw(seq) => {
+                // Withdrawal clears the generation before publishing its audit note.
+                Action::Withdraw(_) => {}
+                Action::Request(seq) => {
                     let Some(entry) = entries
                         .get_mut(&key)
                         .filter(|e| e.authority.registration == seq && e.authority.work == work)
                     else {
                         continue;
                     };
-                    if action == Action::Withdraw(seq) {
-                        entries.remove(&key);
-                    } else if entry.request.is_none() {
+                    if entry.request.is_none() {
                         entry.request = Some(LandAsk {
                             stream: stream.into(),
                             seq: item.seq,
@@ -210,11 +233,17 @@ pub async fn publish(
         return Err(invalid("owner landing requires the console hub credential"));
     }
     let (stream, through) = bus.notes_tail().await?;
+    let key = generation_key(&target);
+    let (current, revision) = bus.state_last(&key).await?;
     let registration = Registration {
         route: s.resolved_repo(&target.repo).landing_route(),
         target,
         by,
         stream: stream.clone(),
+        generation: match action {
+            Action::Register => hgl_ai_bus::holder::random_id(),
+            _ => current.map(|row| row.value).unwrap_or_default(),
+        },
     };
     if !registration.valid(s, &stream)
         || (!matches!(action, Action::Withdraw(_))
@@ -232,6 +261,18 @@ pub async fn publish(
         })
     {
         return Err(invalid("no matching open owner registration"));
+    }
+    // Serialize with the coordinator's fenced ledger writes in HGL_STATE.
+    // Losing the subsequent Notes publish can only leave work unauthorized.
+    match action {
+        Action::Register => {
+            bus.state_replace(&key, &registration.generation, revision)
+                .await?;
+        }
+        Action::Withdraw(_) => {
+            bus.state_replace(&key, "-", revision).await?;
+        }
+        Action::Request(_) => {}
     }
     let cmd = Command {
         registration,
@@ -289,6 +330,13 @@ pub(crate) async fn registrations(s: &Settings, bus: &Bus, through: u64) -> Resu
 }
 
 impl Authority {
+    pub(super) async fn current_generation(&self, bus: &Bus) -> Result<bool> {
+        Ok(bus
+            .state_get(&generation_key(&self.work.target))
+            .await?
+            .is_some_and(|row| row.value == self.work.generation))
+    }
+
     /// The coordinator's cutoff is only for discovery. A replacement can
     /// name identical work, so compare the sequence and stream as well.
     pub(crate) async fn active(&self, s: &Settings, bus: &Bus) -> Result<bool> {
@@ -331,24 +379,70 @@ impl Registration {
     }
 }
 
+struct Pass {
+    key: String,
+    revision: u64,
+    id: String,
+    run: u64,
+    movement: u64,
+}
+
+/// Bracket the decision with the same recipe, verdicts and both sources
+/// of handoff evidence. A delete or a rewrite to identical bytes counts.
+pub(super) struct Protection {
+    streams: [i128; 3],
+    recipe: String,
+    revision: u64,
+    passes: Vec<Pass>,
+}
+
+impl Protection {
+    pub(super) async fn unchanged(&self, bus: &Bus) -> Result<bool> {
+        if bus.build_revision(&self.recipe).await? != self.revision {
+            return Ok(false);
+        }
+        for p in &self.passes {
+            if bus
+                .verdict_get(&p.key)
+                .await?
+                .is_none_or(|v| v.revision != p.revision)
+                || bus.build_revision(&run_key(&p.id)).await? != p.run
+                || bus.state_last_bytes(&move_key(&p.id)).await?.1 != p.movement
+            {
+                return Ok(false);
+            }
+        }
+        Ok(bus.build_evidence_identities().await? == self.streams)
+    }
+}
+
 impl Target {
+    pub(super) async fn protected(&self, bus: &Bus, s: &Settings) -> Result<bool> {
+        let Some(proof) = Box::pin(self.protection(bus, s)).await? else {
+            return Ok(false);
+        };
+        proof.unchanged(bus).await
+    }
+
     /// Require the protected builder bucket on both platforms, even for
     /// path skips and equivalent projected trees.
-    pub(super) async fn protected(&self, bus: &Bus, s: &Settings) -> Result<bool> {
+    pub(super) async fn protection(&self, bus: &Bus, s: &Settings) -> Result<Option<Protection>> {
+        let streams = bus.build_evidence_identities().await?;
         let rules = s.gate_rules(&self.repo);
         let Some(recipe) = store::recipe_get(bus, &self.repo, None)
             .await
             .map_err(crate::store_err)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
+        let mut passes = Vec::new();
         for platform in [Platform::Linux, Platform::Macos] {
             let Some(name) = rules
                 .verdicts
                 .iter()
                 .find(|n| verdict_platform(n) == Some(platform))
             else {
-                return Ok(false);
+                return Ok(None);
             };
             let key = verdict_key(
                 &self.repo,
@@ -359,8 +453,22 @@ impl Target {
                 recipe.revision,
             );
             let Some(row) = bus.verdict_get(&key).await? else {
-                return Ok(false);
+                return Ok(None);
             };
+            let Some(id) = VerdictValue::parse(&row.value)
+                .and_then(|v| v.id)
+                .filter(|id| check_build_id(id).is_ok())
+            else {
+                return Ok(None);
+            };
+            // Sample both revisions before effective_verdict reads either.
+            passes.push(Pass {
+                key,
+                revision: row.revision,
+                run: bus.build_revision(&run_key(&id)).await?,
+                movement: bus.state_last_bytes(&move_key(&id)).await?.1,
+                id,
+            });
             let pass = store::effective_verdict(bus, &row.value)
                 .await
                 .map_err(crate::store_err)?;
@@ -369,16 +477,17 @@ impl Target {
                     && v.word == VerdictWord::Pass
                     && v.recipe == Some(recipe.revision)
                     && v.tree.as_ref() == Some(&self.tree)
-                    && v.id.as_deref().is_some_and(|id| check_build_id(id).is_ok())
                     && v.builder.is_some()
             }) {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(store::recipe_get(bus, &self.repo, None)
-            .await
-            .map_err(crate::store_err)?
-            .is_some_and(|r| r.revision == recipe.revision))
+        Ok(Some(Protection {
+            streams,
+            recipe: recipe.key,
+            revision: recipe.revision,
+            passes,
+        }))
     }
 }
 

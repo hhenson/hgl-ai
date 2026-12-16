@@ -2402,6 +2402,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
+        pub(crate) static OWNER_GUARD_COMPLETE: Arc<Barrier>;
     }
 
     pub(crate) async fn pause(point: &'static tokio::task::LocalKey<Arc<Barrier>>) {
@@ -2506,39 +2507,47 @@ pub(crate) async fn before_dispatch<F: Forge>(
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
     guard.check("dispatching the checked Land ask").await?;
-    if let Some(a) = &owner {
-        let fresh = Box::pin(forge.land_pull(repo, target.number)).await?;
-        hosts = bus.hosts().await?;
-        let branch = fresh.branch.clone();
-        let authors = || crate::authors::bound(bus, repo, target.number, &branch, None);
-        let bound = Box::pin(authors()).await?;
-        let review = Box::pin(current_review(
-            &forge, s, bus, &a.work, &fresh, &hosts, &bound,
-        ))
+    let protection = if let Some(a) = &owner {
+        // Keep the additional owner reads off the ordinary dispatch stack.
+        let proof = Box::pin(async {
+            let fresh = Box::pin(forge.land_pull(repo, target.number)).await?;
+            hosts = bus.hosts().await?;
+            let branch = fresh.branch.clone();
+            let authors = || crate::authors::bound(bus, repo, target.number, &branch, None);
+            let bound = Box::pin(authors()).await?;
+            let review = Box::pin(current_review(
+                &forge, s, bus, &a.work, &fresh, &hosts, &bound,
+            ))
+            .await?;
+            if review.is_none()
+                || review != ask.owner_review
+                || Box::pin(forge.land_pull(repo, target.number)).await? != fresh
+            {
+                return Err(Error::LandingStopped(
+                    "owner landing protection changed".into(),
+                ));
+            }
+            pull = Ok(fresh);
+            question = Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await;
+            // Neither a changed recipe nor a demoted verdict advances Notes.
+            // Check both platforms after the last Forge read.
+            let Some(proof) = Box::pin(a.work.target.protection(bus, s)).await? else {
+                return Err(Error::LandingStopped(
+                    "owner build protection changed".into(),
+                ));
+            };
+            // A coordinator round can add a reviewer to a task ledger without
+            // advancing Notes or changing the set of author families.
+            if Box::pin(authors()).await? != bound {
+                return Err(Error::LandingStopped("owner authorship changed".into()));
+            }
+            Ok(proof)
+        })
         .await?;
-        if review.is_none()
-            || review != ask.owner_review
-            || Box::pin(forge.land_pull(repo, target.number)).await? != fresh
-        {
-            return Err(Error::LandingStopped(
-                "owner landing protection changed".into(),
-            ));
-        }
-        pull = Ok(fresh);
-        question = Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await;
-        // Neither a changed recipe nor a demoted verdict advances Notes.
-        // Check both platforms after the last Forge read.
-        if !Box::pin(a.work.target.protected(bus, s)).await? {
-            return Err(Error::LandingStopped(
-                "owner build protection changed".into(),
-            ));
-        }
-        // A coordinator round can add a reviewer to a task ledger without
-        // advancing Notes or changing the set of author families.
-        if Box::pin(authors()).await? != bound {
-            return Err(Error::LandingStopped("owner authorship changed".into()));
-        }
-    }
+        Some((a, proof))
+    } else {
+        None
+    };
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     let (stream, first, last) = bus.notes_window().await?;
     if (stream, last) != confirmed
@@ -2560,8 +2569,21 @@ pub(crate) async fn before_dispatch<F: Forge>(
         }
     }
     let step = "dispatching the checked Land ask";
-    if owner.is_some() {
-        guard.check(step).await
+    if let Some((a, proof)) = protection {
+        // Close the snapshot after the scoped holds, Notes and global
+        // guard. All protected inputs must have overlapped that decision.
+        Box::pin(async {
+            guard.check(step).await?;
+            #[cfg(all(test, feature = "integration-tests"))]
+            dispatch_fixture::pause(&dispatch_fixture::OWNER_GUARD_COMPLETE).await;
+            if !proof.unchanged(bus).await? || !a.current_generation(bus).await? {
+                return Err(Error::LandingStopped(
+                    "owner landing protection changed".into(),
+                ));
+            }
+            guard.check(step).await
+        })
+        .await
     } else {
         guard.confirm_lock(step).await
     }
@@ -2861,7 +2883,7 @@ async fn scan(
                 Err("owner attribution or task missing".into())
             } else if !exact_tree {
                 Err("owner request base or tree changed".into())
-            } else if !t.protected(bus, s).await? {
+            } else if !Box::pin(t.protected(bus, s)).await? {
                 Err("owner request requires exact protected Linux and macOS passes".into())
             } else {
                 Ok(())

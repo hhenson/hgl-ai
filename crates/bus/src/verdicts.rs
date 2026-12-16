@@ -1,6 +1,19 @@
 use super::*;
 
 impl Bus {
+    /// Revision numbers in a protected build proof are local to these three streams.
+    pub async fn build_evidence_identities(&self) -> Result<[i128; 3]> {
+        let build = self
+            .store(&self.build, hgl_ai_proto::build::KV_BUILD)
+            .await?;
+        let verdicts = self.store(&self.verdicts, KV_VERDICTS).await?;
+        Ok([
+            leases::stream_identity(build, &self.url).await?,
+            leases::stream_identity(verdicts, &self.url).await?,
+            self.state_identity().await?,
+        ])
+    }
+
     pub async fn verdict_get(&self, key: &str) -> Result<Option<StateEntry>> {
         check_state_key(key)?;
         let store = self.store(&self.verdicts, KV_VERDICTS).await?;
