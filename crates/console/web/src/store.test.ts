@@ -661,6 +661,33 @@ describe("builders and seat waiting telemetry", () => {
 
   const reservation = (revision: number, effective_at = 1000): PowerObservation => ({ source: "power", revision, effective_at });
 
+  it.each([
+    ["hosts", "active", "active", "draining"],
+    ["hosts", "retired", "retired", "active"],
+    ["hosts", "active", "draining", "active"],
+    ["power", "active", "retired", "active"],
+  ] as const)("keeps the %s watch in state %s advertised as %s over an older %s row", (source, state, advertised, older) => {
+    const { s, capture, key, member, check } = powerFixture("builder");
+    const request = s.beginBuildersRequest();
+    const updated_at = "20261128T095002Z";
+    const live = { ...member("awake"), state, updated_at, reachable: true, busy: 1, slots: 2 };
+    if (source === "hosts") s.put("HGL_HOSTS", key, JSON.stringify(live), NOW, true, 12);
+    else s.put("HGL_STATE", "power", JSON.stringify([{ builder: { ...live, power_observation: reservation(12) } }]), NOW, true, 13);
+    const { buildersSnapshot } = capture("awake", source === "hosts" ? { source, revision: 12 } : reservation(12));
+    const matching = buildersSnapshot.builders[0];
+    matching.updated_at = updated_at;
+    matching.state = matching.advertised_state = advertised;
+    buildersSnapshot.builders.push({
+      ...matching, updated_at: "20261128T095001Z",
+      power_observation: source === "hosts" ? reservation(7) : { source: "hosts", revision: 7 },
+      state: older, advertised_state: older, running: [],
+      restart_window: older === "draining" ? { starts_at: "2026-11-28T09:58:00Z", ends_at: "2026-11-28T10:28:00Z" } : undefined,
+    });
+    s.setContext({ buildersSnapshot }, request);
+    check("awake");
+    expect(s.rows("builders")[0]).toMatchObject({ state: advertised, updated: updated_at, busy_slots: "1/2" });
+  });
+
   it.each(["hosts", "power"] as const)("keeps the other HTTP bridge source after removing %s", primary => {
     const { s, capture, hosts, durable, key } = powerFixture("bridge");
     const direct = { source: "hosts", revision: 12 } as const;

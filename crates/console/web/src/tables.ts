@@ -812,22 +812,27 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   }
 
   // Select one heartbeat per lane for the row and every view of its jobs.
-  const snapBuildersByLabel = new Map<string, BuilderTelemetry>();
+  const directSnapshots = new Map<string, BuilderTelemetry>();
+  const reservationSnapshots = new Map<string, BuilderTelemetry>();
   for (const b of ctx.buildersSnapshot?.builders ?? []) {
     builderLabels.add(b.label);
-    snapBuildersByLabel.set(b.label, b);
+    keepHeartbeat(b.power_observation?.source === "power" ? reservationSnapshots : directSnapshots, b.label, b);
     if (currentPower(history, `builder.${b.label}`, b.power_observation)) {
       observeHttp(`builder.${b.label}`, b);
     }
   }
   const builderRows = [...builderLabels].sort().map(label => {
-    const sample = winner(`builder.${label}`);
+    const key = `builder.${label}`;
+    const sample = winner(key);
     const preferLive = sample?.watched ?? false;
     const live = preferLive ? sample?.row : undefined;
     const heartbeat: BuilderTelemetry | undefined = preferLive ? undefined : sample?.row;
-    // A removed lane can still have run detail in the response. Retire only
-    // its power evidence, keeping activity available at the run's revision.
-    const snap = heartbeat ?? snapBuildersByLabel.get(label);
+    // Only HTTP carries the server's drain and retire decisions. When the
+    // watch wins, keep the advertisement from that same source for state.
+    const fromHosts = directSnapshots.get(label);
+    const fromPower = reservationSnapshots.get(label);
+    const directWatch = preferLive && sample === direct.get(key);
+    const snap = heartbeat ?? (directWatch ? fromHosts ?? fromPower : fromPower ?? fromHosts);
     const power = preferLive ? live.power?.state ?? "awake" : heartbeat?.power ?? "awake";
     if (power !== "awake") sleepingBuilders.add(label);
     return { label, live, snap, preferLive, power };
