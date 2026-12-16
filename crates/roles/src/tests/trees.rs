@@ -1453,6 +1453,7 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
     }
     for at_end in [false, true] {
         let mut h = harness();
+        h.cfg.turns.seats.push(seat("w1"));
         h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 231, "Old"));
@@ -1507,8 +1508,23 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
         } else {
             before.branch.clone()
         };
-        assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().branch, want);
-        assert_eq!(h.bus.trees()["build-1.w1.demo-231"].branch, want);
+        let local = hgl_ai_tree::read_task(&dir).unwrap();
+        let registry = h.bus.trees();
+        let registered = &registry["build-1.w1.demo-231"].branch;
+        assert_eq!(
+            (&local.branch, registered, h.bus.failed_events()),
+            (&want, &want, vec![]),
+            "checkout={:?}, pushed={:?}, events={:?}, turns={:?}",
+            h.git.run(&src, ["branch", "--show-current"]),
+            h.git
+                .run(&src, ["ls-remote", "origin", "refs/heads/codex/q231-new"]),
+            h.bus.events(n),
+            h.bus
+                .turns()
+                .iter()
+                .map(|r| (&r.outcome, &r.error))
+                .collect::<Vec<_>>()
+        );
         stop(tx, j).await;
     }
 }
