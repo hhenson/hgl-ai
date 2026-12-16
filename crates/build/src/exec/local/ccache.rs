@@ -241,6 +241,7 @@ fn parse(bytes: &[u8]) -> CxxStats {
     let mut breakdown = CxxUncacheable::default();
     let mut calls = 0_u32;
     let mut complete = bytes.ends_with(b"\n");
+    let mut possible_legacy_bypass = false;
     // Keep computing legacy totals even after attribution becomes unknown.
     let mut record = None;
     for line in bytes
@@ -248,10 +249,18 @@ fn parse(bytes: &[u8]) -> CxxStats {
         .unwrap_or(bytes)
         .split(|&b| b == b'\n')
     {
-        // ccache writes filenames verbatim, including embedded newlines.
-        // Only a launcher can write a NUL. A standalone legacy "# bypass"
-        // lacks an outcome, but a file called "bypass" has one.
+        // The launcher saw a possible record boundary in an argument.
+        // Keep the legacy counters without counting this warning as a call.
+        if line == b"#\0:amb" {
+            complete = false;
+            continue;
+        }
         if line.starts_with(b"# ") || line.starts_with(b"#\0:") {
+            // In an unmarked log "# bypass" plus an error before another
+            // filename can be one multiline input. Require a hit or miss
+            // to disambiguate the legacy marker at that boundary.
+            complete &= !(possible_legacy_bypass && line.starts_with(b"# "));
+            possible_legacy_bypass = line == b"# bypass";
             complete &= record.take().is_none_or(CcacheRecord::complete);
             calls += 1;
             match line {
@@ -265,8 +274,14 @@ fn parse(bytes: &[u8]) -> CxxStats {
         }
         complete &= record.is_some();
         match line {
-            b"direct_cache_hit" | b"preprocessed_cache_hit" => stats.hits += 1,
-            b"cache_miss" => stats.misses += 1,
+            b"direct_cache_hit" | b"preprocessed_cache_hit" => {
+                possible_legacy_bypass = false;
+                stats.hits += 1;
+            }
+            b"cache_miss" => {
+                possible_legacy_bypass = false;
+                stats.misses += 1;
+            }
             _ if uncacheable_outcome(line) => {}
             _ => continue,
         }
@@ -308,7 +323,23 @@ mod attribution {
         let stats = parse(b"# bypass\ncache_miss\ndirect_cache_miss\nlocal_storage_miss\n");
         assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 0));
         assert_eq!(stats.breakdown, Some(CxxUncacheable::default()));
+        let adjacent =
+            parse(b"# bypass\ncache_miss\ninternal_error\n# next.cpp\ndirect_cache_hit\n");
+        assert_eq!(adjacent.breakdown, Some(CxxUncacheable::default()));
         assert_eq!(parse(b"# bypass\n# a\ncache_miss\n").breakdown, None);
+    }
+
+    #[test]
+    fn embedded_outcome_and_header_cannot_confirm_a_bypass() {
+        // One cold ccache 4.14.4 compile. The directory name contains
+        // both newlines before "suffix/input.cpp".
+        let stats = parse(
+            b"# bypass\ninternal_error\n# suffix/input.cpp\ncache_miss\n\
+              direct_cache_miss\nlocal_storage_miss\nlocal_storage_read_miss\n\
+              local_storage_read_miss\nlocal_storage_write\npreprocessed_cache_miss\n",
+        );
+        assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 1));
+        assert_eq!(stats.breakdown, None);
     }
 
     #[test]

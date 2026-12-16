@@ -89,6 +89,7 @@ explicit_pch() {
     done
     [[ $warn_pch == true && $forced_include == true ]]
 }
+ambiguous=false
 for arg in "$@"; do
     case "$arg" in
         -fdeps-*|-include*|-imacros*|-Xclang|-Xpreprocessor|-Wp,*|@*|*.pch|*.gch|-B*|-specs*|--specs*|-wrapper)
@@ -98,6 +99,7 @@ for arg in "$@"; do
                 bypass unk "$@"
             fi
             bypass oth "$@" ;;
+        *$'\n# '*) ambiguous=true ;;
     esac
 done
 
@@ -169,6 +171,12 @@ elif [[ $HGL_AI_CXX_HOST == macos ]]; then
     esac
 else
     bypass oth "$@"
+fi
+
+# ccache writes filenames verbatim. Flag a possible embedded record header
+# before it becomes indistinguishable from two complete calls in the log.
+if [[ $ambiguous == true ]]; then
+    printf '#\0:amb\n' >> "$CCACHE_STATSLOG" || :
 fi
 
 # Ninja requests full dependencies. Map debug paths only. Keep semantic

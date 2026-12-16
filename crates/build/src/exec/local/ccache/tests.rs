@@ -397,6 +397,29 @@ fn cross_job_objects_follow_compiler_inputs() {
         if i > 1 {
             fs::remove_file(job.join(LOG)).unwrap();
         }
+        if i == 0 {
+            // With any prefix the filename can mimic two complete records.
+            // The launcher still runs ccache and flags the ambiguity once.
+            let dir = "fixture\ninternal_error\n# suffix";
+            fs::create_dir(work.join(dir)).unwrap();
+            fs::write(work.join(dir).join("input.cpp"), "int extra;\n").unwrap();
+            let out = replay_shell()
+                .current_dir(&work)
+                .envs(env.iter().cloned())
+                .env("CCACHE_STATSLOG", work.join(LOG))
+                .env("INPUT", format!("{dir}/input.cpp"))
+                .args(["-ec", r#""$CXX" -c "$INPUT" -o extra.o"#])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stats = parse(&fs::read(work.join(LOG)).unwrap());
+            assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 1));
+            assert_eq!(stats.breakdown, None);
+        }
         #[cfg(target_os = "linux")]
         if i == 1 {
             rebuilt_implicit_pch(&work, &env);
