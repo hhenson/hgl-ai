@@ -130,6 +130,23 @@ impl NeonFirst {
     }
 }
 
+// The question may also mention a superseded receipt, main and projected
+// tree. Require a single head declaration attached to the exact PR.
+fn scoped_head<'a>(context: &'a str, repo: &str, pr: u64) -> Option<&'a str> {
+    let (scope, rest) = context.split_once(" head is ")?;
+    let before = scope
+        .strip_suffix(&format!("#{pr}"))?
+        .trim_end()
+        .strip_suffix(repo)?;
+    if (!before.is_empty() && !before.ends_with(char::is_whitespace)) || rest.contains(" head is ")
+    {
+        return None;
+    }
+    rest.split_whitespace()
+        .next()
+        .map(|head| head.trim_end_matches(['.', ',']))
+}
+
 fn confirmed(grant: &Grant, thread: &Thread, repo: &str, controller: &str) -> bool {
     let Some(answer) = &thread.answer else {
         return false;
@@ -141,25 +158,28 @@ fn confirmed(grant: &Grant, thread: &Thread, repo: &str, controller: &str) -> bo
     let Some(option) = options.next() else {
         return false;
     };
-    // The context can include several full hashes (main and projected tree).
-    // Require the one explicitly identified as this PR's head.
-    let scope = format!("{repo}#{} head is ", grant.pr);
-    let Some((before, after)) = thread.context.split_once(&scope) else {
-        return false;
-    };
-    let head = after.split(|c: char| !c.is_ascii_alphanumeric()).next();
-    let authorization = format!(
-        "Authorize AGY Neon {} receipt {} for {repo} #{} at this exact head",
-        grant.reviewer, grant.receipt_seq, grant.pr
-    );
+    // Both console forms name the exact seat and receipt. Pin the entire
+    // accepted line and owner note below, including any qualifications.
+    let reviewer = &grant.reviewer;
+    let seq = grant.receipt_seq;
+    let action = option
+        .line
+        .split_once(", ")
+        .map_or(option.line.as_str(), |(action, _)| action);
+    let action = action.strip_suffix('.').unwrap_or(action);
+    let authorized = action
+        == format!("Authorize authenticated {reviewer} Neon receipt {seq} for this exact head")
+        || action
+            == format!(
+                "Authorize AGY Neon {reviewer} receipt {seq} for {repo} #{} at this exact head",
+                grant.pr
+            );
     thread.id == grant.thread
         && thread.kind == ThreadKind::Question
         && thread.state == ThreadState::Answered
         && thread.seat == controller
         && !thread.cut
-        && head == Some(grant.head.as_str())
-        && (before.is_empty() || before.ends_with(char::is_whitespace))
-        && !after.contains(&scope)
+        && scoped_head(&thread.context, repo, grant.pr) == Some(grant.head.as_str())
         && thread
             .issue
             .as_deref()
@@ -170,10 +190,7 @@ fn confirmed(grant: &Grant, thread: &Thread, repo: &str, controller: &str) -> bo
         && answer.text.is_empty()
         && thread.suggested.as_deref() == Some(label)
         && options.next().is_none()
-        && option
-            .line
-            .strip_prefix(&authorization)
-            .is_some_and(|rest| rest.is_empty() || rest == "." || rest.starts_with(", "))
+        && authorized
         && thread.answer_content(answer) == grant.owner_answer
 }
 
@@ -250,6 +267,53 @@ mod tests {
             let mut altered = thread.clone();
             change(&mut altered);
             assert!(!valid(&altered));
+        }
+    }
+
+    #[test]
+    fn neon_authenticated_option_is_scoped_to_one_receipt_and_one_explicit_head() {
+        let option = "Authorize authenticated r1 Neon receipt 18 for this exact head, retaining high-effort Astra and all three exact platform gates.";
+        let grant = Grant {
+            pr: 7,
+            head: HEAD.into(),
+            model: NEON.into(),
+            reviewer: "r1".into(),
+            receipt_seq: 18,
+            thread: "q-1234abcd".into(),
+            owner_answer: format!(
+                "accept a: {option} (note: repeat this process for other reviews)"
+            ),
+        };
+        let thread: Thread = serde_json::from_value(serde_json::json!({
+            "id":grant.thread, "kind":"question", "state":"answered", "title":"Review",
+            "seat":"controller", "issue":"alpha#7", "seq":2,
+            "context":format!("The corrected alpha #7 head is {HEAD} on live main {}. Earlier receipt 17 is superseded.", "a".repeat(40)),
+            "suggested":"a", "options":[{"label":"a","line":option}],
+            "created_at":"20261201T000000Z", "updated_at":"20261201T000100Z",
+            "answer":{"choice":"accept","option":"a","user":"console:test","note":"repeat this process for other reviews ","at":"20261201T000100Z"}
+        })).unwrap();
+        let valid = |g: &Grant, t: &Thread| confirmed(g, t, "alpha", "controller");
+        assert!(valid(&grant, &thread));
+        for change in [
+            |g: &mut Grant| g.receipt_seq = 17,
+            |g: &mut Grant| g.reviewer = "r2".into(),
+            |g: &mut Grant| g.head = "a".repeat(40),
+            |g: &mut Grant| g.thread = "q-00000000".into(),
+        ] {
+            let mut other = grant.clone();
+            change(&mut other);
+            assert!(!valid(&other, &thread));
+        }
+        for context in [
+            format!("another-alpha #7 head is {HEAD}."),
+            format!("alpha #70 head is {HEAD}."),
+            format!("alpha#7 head is {HEAD}. The alpha #7 head is {HEAD}."),
+        ] {
+            let altered = Thread {
+                context,
+                ..thread.clone()
+            };
+            assert!(!valid(&grant, &altered));
         }
     }
 

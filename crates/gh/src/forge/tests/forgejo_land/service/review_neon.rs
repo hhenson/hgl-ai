@@ -9,7 +9,7 @@ const MODEL: &str = "gemini-4-neon";
 
 fn option(seq: u64) -> String {
     format!(
-        "Authorize AGY Neon r3 receipt {seq} for alpha #7 at this exact head, with high-effort Astra and all three exact platform gates still required."
+        "Authorize authenticated r3 Neon receipt {seq} for this exact head, retaining high-effort Astra and all three exact platform gates."
     )
 }
 
@@ -21,7 +21,10 @@ fn grant(r: &Rig, seq: u64) -> NeonFirst {
         reviewer: "r3".into(),
         receipt_seq: seq,
         thread: THREAD.into(),
-        owner_answer: format!("accept a: {} (note: independent review)", option(seq)),
+        owner_answer: format!(
+            "accept a: {} (note: repeat this process for other reviews)",
+            option(seq)
+        ),
     }
 }
 
@@ -29,10 +32,10 @@ async fn owner_record(r: &Rig, seq: u64) {
     let thread = json!({
         "id": THREAD, "kind": "question", "state": "answered", "issue": "alpha#7",
         "title": "First review", "seat": r.s.controller, "seq": 2,
-        "context": format!("The corrected alpha#7 head is {} on live main {}.", r.head, r.fx.repos.base),
+        "context": format!("The corrected alpha #7 head is {} on live main {}. An earlier ruling names a superseded receipt.", r.head, r.fx.repos.base),
         "suggested": "a", "options": [{"label":"a","line":option(seq)},{"label":"b","line":"Keep Sol"}],
         "created_at": "20261201T000000Z", "updated_at": "20261201T000100Z",
-        "answer": {"choice":"accept","option":"a","user":"console:test","note":"independent review\n","at":"20261201T000100Z"}
+        "answer": {"choice":"accept","option":"a","user":"console:test","note":"repeat this process for other reviews ","at":"20261201T000100Z"}
     });
     r.b.thread_put(THREAD, &thread, 0).await.unwrap();
 }

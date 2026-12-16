@@ -474,9 +474,11 @@ In practice:
     the same order. No Gemini review is required.
   - One reviewed `[github.gate.<repo>.neon_first]` entry can substitute a single
     Gemini Neon receipt for Sol on GPT work (#2324). The controller question
-    must name the PR and include `<repo>#<pr> head is <full head>` in context.
-    The owner must accept the suggested option beginning
-    `Authorize AGY Neon <reviewer> receipt <seq> for <repo> #<pr> at this exact head`.
+    must name the PR and include one `<repo> #<pr> head is <full head>` in
+    context (space before `#` optional). The owner must accept the suggested
+    option beginning `Authorize authenticated <reviewer> Neon receipt <seq> for
+    this exact head` or `Authorize AGY Neon <reviewer> receipt <seq> for <repo>
+    #<pr> at this exact head`. A comma can introduce further conditions.
     After reviewing the ruling, pin `pr`, `head`, exact Neon `model`, `reviewer`,
     original `receipt_seq`, question `thread` and `owner_answer` (the console's
     accepted option including its label and any note, without the signature).
