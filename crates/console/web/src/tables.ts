@@ -461,6 +461,13 @@ function jobRun(b: PipelineBuild, p: Scheduled, runs: Map<string, string>): Json
     run.head === p.head && run.base === p.base ? run : null;
 }
 
+function preferHeartbeat(live: Json, snapshot: Json): boolean {
+  if (!live || !snapshot) return !!live;
+  const written = stampMs(live.updated_at);
+  const observed = stampMs(snapshot.updated_at);
+  return written !== null && observed !== null && written >= observed;
+}
+
 function runStatus(run: Json, sleepingBuilders: Set<string>, sleepingHosts: Set<string>): string {
   const sleeping = sleepingBuilders.has(run.host) || (!run.builder_job && sleepingHosts.has(run.host));
   return sleeping && ["running", "queued", "stale"].includes(run.status) ? "paused" : run.status;
@@ -654,6 +661,11 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     if (v) records.set(key, v);
   }
   const durable = json(state("power"));
+  const overlayPower = (key: string, member: Json) => {
+    const prior = records.get(key);
+    if (prior && (stampMs(prior.updated_at) ?? 0) > (stampMs(member.updated_at) ?? 0)) return;
+    records.set(key, member);
+  };
   if (Array.isArray(durable)) {
     for (const member of durable) {
       const h = member?.bridge;
@@ -662,21 +674,35 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         if (peers.length) {
           for (const [key, other] of peers) records.set(key, { ...other, main_node: true, portable: other.portable || h.portable });
         } else {
-          records.set(h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
+          overlayPower(h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
         }
       }
-      if (member?.builder) records.set(`builder.${member.builder.label}`, member.builder);
+      if (member?.builder) overlayPower(`builder.${member.builder.label}`, member.builder);
+    }
+  }
+  const bridges = new Map(Object.entries(ctx.buildersSnapshot?.bridge_power ?? {}));
+  // Older responses express bridge sleep only as a paused foreground run
+  // on an awake builder. An explicit watch wake can supersede that hint.
+  if (!ctx.buildersSnapshot?.bridge_power) {
+    for (const b of ctx.buildersSnapshot?.builders ?? []) {
+      if (b.power !== "awake") continue;
+      for (const r of b.running) {
+        if (r.builder_job || r.status !== "paused" || (r.revision ?? 0) < (ctx.runRevisions?.get(`run.${r.id}`) ?? 0)) continue;
+        const awake = [...records.values()].some(v => v.host === r.host && (v.power?.state ?? "awake") === "awake" &&
+          (!stampMs(v.updated_at) || preferHeartbeat(v, b)));
+        if (!awake) sleepingHosts.add(r.host);
+      }
     }
   }
   for (const [key, v] of records) {
     const at = ctx.hostsAt?.get(key);
-    const power = v.power?.state ?? "awake";
     if (key.startsWith("builder.")) {
-      if (power !== "awake") sleepingBuilders.add(v.label);
       rawBuilders.set(v.label, v);
       continue;
     }
-    if (power !== "awake") sleepingHosts.add(v.host);
+    const snap = bridges.get(key);
+    const power = snap && !preferHeartbeat(v, snap) ? snap.power : v.power?.state ?? "awake";
+    bridges.set(key, { host: v.host, power, updated_at: v.updated_at });
     const seats = (v.seats ?? []) as Json[];
     const bridge = v.bridge as Json | undefined;
     const host = {
@@ -696,11 +722,21 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       });
     }
   }
-  if (ctx.buildersSnapshot) {
-    for (const b of ctx.buildersSnapshot.builders) {
-      if (b.power !== "awake") sleepingBuilders.add(b.label);
-    }
+  for (const bridge of bridges.values()) {
+    if (bridge.power !== "awake") sleepingHosts.add(bridge.host);
   }
+
+  // Select one heartbeat per lane for the row and every view of its jobs.
+  const snapBuildersByLabel = new Map((ctx.buildersSnapshot?.builders ?? []).map((b) => [b.label, b]));
+  const builderLabels = new Set([...rawBuilders.keys(), ...snapBuildersByLabel.keys()]);
+  const builderRows = [...builderLabels].sort().map(label => {
+    const live = rawBuilders.get(label);
+    const snap = snapBuildersByLabel.get(label);
+    const preferLive = preferHeartbeat(live, snap);
+    const power = preferLive ? live.power?.state ?? "awake" : snap?.power ?? "awake";
+    if (power !== "awake") sleepingBuilders.add(label);
+    return { label, live, snap, preferLive, power };
+  });
 
   // Merge active builds from live `HGL_BUILD/run.*` watches and server `buildersSnapshot`.
   const snapRunsById = new Map<string, RunningBuildInfo>();
@@ -813,18 +849,9 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     list.sort((a, b) => (a.started_at < b.started_at ? -1 : a.started_at > b.started_at ? 1 : a.id.localeCompare(b.id)));
   }
 
-  const builderLabels = new Set<string>(rawBuilders.keys());
-  const snapBuildersByLabel = new Map((ctx.buildersSnapshot?.builders ?? []).map((b) => [b.label, b]));
-  for (const label of snapBuildersByLabel.keys()) builderLabels.add(label);
-  for (const label of [...builderLabels].sort()) {
-    const live = rawBuilders.get(label);
-    const snap = snapBuildersByLabel.get(label);
-    const liveStamp = live?.updated_at ? stampMs(String(live.updated_at)) : null;
-    const snapStamp = snap?.updated_at ? stampMs(snap.updated_at) : null;
-    const preferLive = !!live && (!snap || (liveStamp !== null && snapStamp !== null && liveStamp >= snapStamp));
+  for (const { label, live, snap, preferLive, power } of builderRows) {
     const reachable = preferLive ? Boolean(live.reachable) : (snap ? snap.reachable : Boolean(live?.reachable));
     const reason = preferLive ? opt(live.reason) : (snap ? snap.reason : opt(live?.reason));
-    const power = preferLive ? (live.power?.state ?? "awake") : (snap ? snap.power : (live?.power?.state ?? "awake"));
     const busy = preferLive ? Number(live.busy ?? 0) : (snap ? snap.busy : Number(live?.busy ?? 0));
     const slots = preferLive ? Number(live.slots ?? 0) : (snap ? snap.slots : Number(live?.slots ?? 0));
     const restart = preferLive ? live.restart_window : snap?.restart_window;

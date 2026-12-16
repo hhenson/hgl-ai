@@ -78,8 +78,17 @@ pub struct BuilderOut {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BridgePower {
+    pub host: String,
+    pub power: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuildersResponse {
     pub builders: Vec<BuilderOut>,
+    /// Bridge heartbeats for foreground work, independent of builder and run writes.
+    pub bridge_power: BTreeMap<String, BridgePower>,
     pub queued: Vec<RunningBuildOut>,
     /// Carry the exact job identity even before the browser's run watch catches up.
     pub stale_runs: Vec<RunningBuildOut>,
@@ -395,9 +404,27 @@ async fn snapshot_at(
     }
 
     // A foreground command runs on the bridge host, which may have no builder.
+    let foreground_hosts: BTreeSet<_> = activity
+        .runs
+        .iter()
+        .filter(|r| !r.summary.builder_job)
+        .map(|r| &r.summary.host)
+        .collect();
     let mut sleeping_hosts = BTreeSet::new();
-    if activity.runs.iter().any(|r| !r.summary.builder_job) {
+    let mut bridge_power = BTreeMap::new();
+    if !foreground_hosts.is_empty() {
         for host in bus.hosts().await? {
+            if !foreground_hosts.contains(&host.host) {
+                continue;
+            }
+            bridge_power.insert(
+                single_line(&host.key(), 160),
+                BridgePower {
+                    host: single_line(&host.host, 80),
+                    power: power_label(&host.power).into(),
+                    updated_at: single_line(&host.updated_at, 40),
+                },
+            );
             if !host.power.awake() {
                 sleeping_hosts.insert(host.host);
             }
@@ -511,6 +538,7 @@ async fn snapshot_at(
 
     Ok(BuildersResponse {
         builders: out_builders,
+        bridge_power,
         queued,
         stale_runs,
     })
@@ -574,6 +602,22 @@ mod tests {
             warnings_total: 0,
             warnings: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn retry_progress_restarts_only_the_current_attempt_budget() {
+        let mut run = ActiveRun {
+            summary: base_summary("example"),
+            revision: 11,
+            updated_at: 10_000,
+        };
+        run.summary.steps[1].time_limit_secs = Some(60);
+        assert!(stale_step(&run, None, false, 10_061));
+        run.revision += 1;
+        run.updated_at += 50;
+        assert!(!stale_step(&run, None, false, 10_061));
+        assert!(!stale_step(&run, None, false, 10_110));
+        assert!(stale_step(&run, None, false, 10_111));
     }
 
     #[test]
@@ -678,6 +722,8 @@ time = "1s"
         let sleeping = snapshot_at(&bus, &app, deadline + 1).await.unwrap();
         assert!(sleeping.builders.is_empty());
         assert!(sleeping.stale_runs.is_empty());
+        assert_eq!(sleeping.bridge_power["lab"].power, "sleeping");
+        assert_eq!(sleeping.bridge_power["lab"].updated_at, s.started_at);
         assert_eq!(bus.build_revision(&key).await.unwrap(), file.revision);
     }
 

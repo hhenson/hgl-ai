@@ -90,10 +90,10 @@ export class Store {
       const key = `run.${run.id}`;
       seen.add(key);
       if (!run.revision || !this.acceptRun(key, run.revision)) continue;
-      // Sleep and wake can change the projection at the same revision.
-      // Only actual progress can supersede expiry.
+      // Pause is a power projection. Recompute it from heartbeats on every
+      // render so wake can reveal the running or expired state at this revision.
       if (this.observedRuns.get(key)?.status === "stale") continue;
-      this.observedRuns.set(key, run);
+      this.observedRuns.set(key, run.status === "paused" ? { ...run, status: "running" } : run);
     }
     // A cleared or empty snapshot retires active projections. Neither
     // supplies a newer revision to clear an expiry.

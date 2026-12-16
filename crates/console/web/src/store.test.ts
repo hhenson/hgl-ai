@@ -605,6 +605,107 @@ describe("builders and seat waiting telemetry", () => {
     }],
   });
 
+  function withTrain() {
+    const { s } = store();
+    s.put("HGL_STATE", "prs", `# car\t${JSON.stringify({
+      repo: "alpha", pr: 42, position: 1, car: true, head: "abcd", base: "main", state: "waiting for build", since: job.started_at,
+      builds: [{ platform: "linux", state: "building", builder: "lab1", job: "job" }],
+    })}\n`);
+    return s;
+  }
+
+  function expectJob(s: Store, status: "stale" | "running" | "paused") {
+    s.flush();
+    const state = { stale: "build stale", running: "building", paused: "build paused" }[status];
+    expect(s.rows("builders")[0].running).toMatchObject(status === "stale" ? [] : [{ id: job.id, status }]);
+    expect(s.rows("runs")[0].status).toBe(status);
+    expect(s.rows("scheduled")[0].state).toBe(`${state} on linux`);
+  }
+
+  it("uses the builder row's newest power evidence for expiry in every view", () => {
+    const s = withTrain();
+    const sleep = (updated_at: string) => s.put("HGL_STATE", "power", JSON.stringify([
+      { builder: { label: job.host, updated_at, power: { state: "sleeping" } } },
+    ]));
+    const builder = progressSnapshot(12, "test").builders[0];
+    const stale = {
+      builders: [{ ...builder, updated_at: "20261128T095501Z", running: [] }],
+      queued: [], stale_runs: [{ ...expired, revision: 12 }],
+    };
+    sleep("20261128T095450Z");
+    s.setContext({ buildersSnapshot: stale });
+    expectJob(s, "stale");
+    expect(s.rows("builders")[0].power).toBe("awake");
+    sleep("20261128T095502Z");
+    s.setContext({ buildersSnapshot: stale });
+    expectJob(s, "paused");
+    expect(s.rows("builders")[0].power).toBe("sleeping");
+    s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ label: job.host, updated_at: "20261128T095503Z" }));
+    expectJob(s, "stale");
+  });
+
+  it("lets a foreground bridge wake supersede an HTTP pause at the same run revision", () => {
+    const s = withTrain();
+    const live = { ...job, builder_job: false, status: "running" };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(live), NOW, false, 12);
+    const bridge = (state: string, updated_at: string) => s.put("HGL_STATE", "power", JSON.stringify([
+      { bridge: { host: job.host, updated_at, power: { state } } },
+    ]));
+    const asleep = progressSnapshot(12, "test");
+    const builder = asleep.builders[0];
+    builder.updated_at = "20261128T095501Z";
+    builder.running[0].builder_job = false;
+    builder.running[0].status = "paused";
+    bridge("sleeping", "20261128T095500Z");
+    s.setContext({ buildersSnapshot: asleep });
+    expectJob(s, "paused");
+    bridge("awake", "20261128T095502Z");
+    expectJob(s, "running");
+  });
+
+  it("keeps foreground expiry underneath a temporary HTTP sleep while the bridge watch lags", () => {
+    const s = withTrain();
+    const builder = progressSnapshot(12, "test").builders[0];
+    const run = { ...builder.running[0], builder_job: false };
+    const stale = { queued: [], builders: [{ ...builder, running: [] }], stale_runs: [{ ...run, status: "stale" }] };
+    s.setContext({ buildersSnapshot: stale });
+    expectJob(s, "stale");
+    s.setContext({ buildersSnapshot: { queued: [], builders: [{ ...builder, running: [{ ...run, status: "paused" }] }] } });
+    expectJob(s, "paused");
+    s.setContext({ buildersSnapshot: stale });
+    expectJob(s, "stale");
+  });
+
+  it("orders bridge power independently of the lane heartbeat and the run revision", () => {
+    const s = withTrain();
+    const builder = progressSnapshot(12, "test").builders[0];
+    builder.updated_at = "20261128T095510Z";
+    const run = { ...builder.running[0], builder_job: false };
+    const watch = (state: string, updated_at: string) => s.put("HGL_STATE", "power", JSON.stringify([
+      { bridge: { host: job.host, bridge: { id: "a" }, updated_at, power: { state } } },
+    ]));
+    const project = (power: string, updated_at: string, stale: boolean) => {
+      const running = stale ? [] : [{ ...run, status: power === "awake" ? "running" : "paused" }];
+      s.setContext({ buildersSnapshot: {
+        queued: [], builders: [{ ...builder, running }],
+        stale_runs: stale ? [{ ...run, status: "stale" }] : [],
+        bridge_power: { "bridge.lab1.a": { host: job.host, power, updated_at } },
+      } });
+    };
+    watch("awake", "20261128T095500Z");
+    project("sleeping", "20261128T095501Z", false);
+    expectJob(s, "paused");
+    watch("awake", "20261128T095502Z");
+    expectJob(s, "running");
+    watch("sleeping", "20261128T095503Z");
+    project("awake", "20261128T095504Z", true);
+    expectJob(s, "stale");
+    project("sleeping", "20261128T095505Z", false);
+    expectJob(s, "paused");
+    watch("awake", "20261128T095506Z");
+    expectJob(s, "stale");
+  });
+
   it("accepts newer HTTP progress after watch catch-up and ignores an older HTTP replay", () => {
     const { s } = store();
     s.setContext({ buildersSnapshot: snapshot });

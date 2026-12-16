@@ -900,6 +900,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Console telemetry shows a running build as stale only when the last hub
     write is older than every running step's per-attempt timeout. Progress
     records carry the dispatched `time_limit_secs`, including for `--recipe FILE`.
+    A retry publishes progress when its budget starts, before checkout verification.
     For older records the console looks up the pinned recipe. With no pin it
     uses the current hub recipe's matching step on that platform as an estimate.
     An unknown limit or sleeping host prevents expiry. This display rule leaves

@@ -397,6 +397,11 @@ enum Idle {
     Done,
 }
 
+enum WorkerEvent {
+    Retrying,
+    Finished(usize, std::thread::Result<Box<Completion>>, Option<Permit>),
+}
+
 // A panicking progress callback or worker must also release siblings waiting on cancellation
 // before the enclosing scope joins them.
 struct CancelOnUnwind<'a>(&'a Cancel);
@@ -429,9 +434,8 @@ pub(super) fn run(
     std::thread::scope(|scope| {
         let _on_unwind = CancelOnUnwind(&child);
         let child = &child;
-        // None wakes a capacity/cancellation waiter, Some carries a reaped worker.
-        let (tx, rx) =
-            mpsc::channel::<Option<(usize, std::thread::Result<Completion>, Option<Permit>)>>();
+        // None wakes a capacity/cancellation waiter.
+        let (tx, rx) = mpsc::channel::<Option<WorkerEvent>>();
         let wake = || {
             let tx = tx.clone();
             move || {
@@ -475,11 +479,14 @@ pub(super) fn run(
                     ),
                 },
             };
-            if let Some((index, result, permit)) = event {
-                running -= 1;
-                let done = result.unwrap_or_else(|panic| resume_unwind(panic));
-                state.finished(index, done, ctx, child);
-                drop(permit);
+            if let Some(event) = event {
+                // A retry publishes progress while retaining its slot and permit.
+                if let WorkerEvent::Finished(index, result, permit) = event {
+                    running -= 1;
+                    let done = result.unwrap_or_else(|panic| resume_unwind(panic));
+                    state.finished(index, *done, ctx, child);
+                    drop(permit);
+                }
                 if !state.unreachable {
                     state.publish(progress);
                 }
@@ -519,7 +526,7 @@ pub(super) fn run(
             // wakes while its one worker runs. Width still limits dispatch.
             if width == 1 && !shared {
                 drop(guard);
-                let done = ctx.execute(step, spec, st, child);
+                let done = ctx.execute(step, spec, st, child, || state.publish(progress));
                 state.finished(index, done, ctx, child);
                 drop(permit);
                 if !state.unreachable {
@@ -528,8 +535,11 @@ pub(super) fn run(
             } else {
                 let tx = tx.clone();
                 scope.spawn(move || {
-                    let done =
-                        catch_unwind(AssertUnwindSafe(|| ctx.execute(step, spec, st, child)));
+                    let done = catch_unwind(AssertUnwindSafe(|| {
+                        ctx.execute(step, spec, st, child, || {
+                            let _ = tx.send(Some(WorkerEvent::Retrying));
+                        })
+                    }));
                     // Only reuse this worker's capacity after the coordinator
                     // has observed its verdict, including any fail-fast stop.
                     let stop = done
@@ -539,7 +549,11 @@ pub(super) fn run(
                         let mut guard = closing.lock().unwrap();
                         *guard |= stop;
                         let hooks = stop.then(|| child.begin_cancel());
-                        let _ = tx.send(Some((index, done, permit)));
+                        let _ = tx.send(Some(WorkerEvent::Finished(
+                            index,
+                            done.map(Box::new),
+                            permit,
+                        )));
                         hooks
                     };
                     if let Some(run) = hooks {
