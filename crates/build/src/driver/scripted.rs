@@ -367,7 +367,11 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
             std::fs::write(cache.join("object"), "data").unwrap();
             let scratch = step.scratch.as_deref().unwrap();
             std::fs::create_dir_all(scratch).unwrap();
-            std::fs::write(Path::new(scratch).join("ccache.stats"), "# bypassed\n").unwrap();
+            std::fs::write(
+                Path::new(scratch).join("ccache.stats"),
+                "# bypass\n#hgl-explicit-pch\n",
+            )
+            .unwrap();
             if fails && step.name == "sdk-sanitize" {
                 return StepRun {
                     exit: Some(2),
@@ -381,7 +385,7 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
         assert_eq!(cache.exists(), !active || fails);
         assert_eq!(
             crate::summary::render(&s).contains(&format!(
-                "ccache 0/0 1 uncacheable selected seed {}",
+                "ccache 0/0 1 uncacheable (explicit PCH 1, implicit PCH 0, other bypass 0, ccache 0) selected seed {}",
                 "b".repeat(40)
             )),
             seeded

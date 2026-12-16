@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub use store::CxxStore;
 pub(crate) use store::Seed;
 
-use hgl_ai_proto::build::{CxxStats, Platform};
+use hgl_ai_proto::build::{CxxStats, CxxUncacheable, Platform};
 use sha2::{Digest as _, Sha256};
 
 use super::{Cancel, Local, MacStepMode, Workspace, artifact_directory};
@@ -185,16 +185,95 @@ pub(crate) fn stats(ws: &Workspace, scratch: &str) -> Option<CxxStats> {
 
 fn parse(bytes: &[u8]) -> CxxStats {
     let mut stats = CxxStats::default();
-    for line in bytes.split(|&b| b == b'\n') {
+    let mut breakdown = CxxUncacheable::default();
+    let mut calls = 0_u32;
+    let mut complete = bytes.ends_with(b"\n");
+    let mut lines = bytes.split(|&b| b == b'\n').peekable();
+    while let Some(line) = lines.next() {
         match line {
             b"direct_cache_hit" | b"preprocessed_cache_hit" => stats.hits += 1,
             b"cache_miss" => stats.misses += 1,
-            _ if line.starts_with(b"# ") => stats.uncacheable += 1,
+            b"# bypass" => {
+                calls += 1;
+                // A legacy or incomplete bypass still counts towards the
+                // total. Never charge an unknown reason to ccache.
+                match lines.peek().copied() {
+                    Some(b"#hgl-explicit-pch") => breakdown.explicit_pch += 1,
+                    Some(b"#hgl-implicit-pch") => breakdown.implicit_pch += 1,
+                    Some(b"#hgl-other") => breakdown.other_bypass += 1,
+                    _ => {
+                        complete = false;
+                        continue;
+                    }
+                }
+                lines.next();
+            }
+            _ if line.starts_with(b"# ") => {
+                calls += 1;
+                complete &= lines
+                    .peek()
+                    .is_some_and(|l| !l.is_empty() && !l.starts_with(b"#"));
+            }
+            _ if line.starts_with(b"#hgl-") => complete = false,
             _ => {}
         }
     }
-    stats.uncacheable = stats.uncacheable.saturating_sub(stats.hits + stats.misses);
+    let cacheable = stats.hits + stats.misses;
+    stats.uncacheable = calls.saturating_sub(cacheable);
+    let bypasses = breakdown.explicit_pch + breakdown.implicit_pch + breakdown.other_bypass;
+    if complete && let Some(remainder) = calls.checked_sub(cacheable + bypasses) {
+        breakdown.ccache = remainder;
+        stats.breakdown = Some(breakdown);
+    }
     stats
+}
+
+#[cfg(test)]
+mod attribution {
+    use super::*;
+
+    #[test]
+    fn breakdown_counts_calls_once_and_keeps_only_counts() {
+        let stats = parse(
+            b"# private.cpp\ndirect_cache_hit\n# b\npreprocessed_cache_hit\n\
+            # bypass\n#hgl-explicit-pch\n# c\ncache_miss\ndirect_cache_miss\n\
+            # bypass\n#hgl-other\n# d\nunsupported_code_directive\n\
+            # bypass\n#hgl-implicit-pch\n# bypass\n#hgl-other\n",
+        );
+        assert_eq!((stats.hits, stats.misses, stats.uncacheable), (2, 1, 5));
+        assert_eq!(
+            stats.breakdown,
+            Some(CxxUncacheable {
+                explicit_pch: 1,
+                implicit_pch: 1,
+                other_bypass: 2,
+                ccache: 1,
+            })
+        );
+        let json = serde_json::to_string(&stats).unwrap();
+        assert!(!json.contains("private.cpp"));
+        assert_eq!(serde_json::from_str::<CxxStats>(&json).unwrap(), stats);
+    }
+
+    #[test]
+    fn missing_or_inconsistent_reasons_are_unknown() {
+        let legacy = r#"{"hits":0,"misses":0,"uncacheable":1}"#;
+        let stats: CxxStats = serde_json::from_str(legacy).unwrap();
+        assert_eq!(stats.breakdown, None);
+        assert_eq!(serde_json::to_string(&stats).unwrap(), legacy);
+        assert_eq!(parse(b"# bypass\n"), stats);
+        for log in [
+            "",
+            "# bypass\n#hgl-other\n# bypass\n",
+            "# bypass\n#hgl-unknown\n",
+            "# bypass\n#hgl-explicit-pch",
+            "# bypass\n#hgl-other\ncache_miss\n",
+            "# bypass\n#hgl-implicit-pch\n#hgl-other\n",
+            "# truncated.cpp\n",
+        ] {
+            assert_eq!(parse(log.as_bytes()).breakdown, None, "{log}");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "integration-tests"))]

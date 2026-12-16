@@ -1736,6 +1736,7 @@ cxx_cache = {{ source = "{source}", mode = "plain", direct = true }}
         assert_eq!(summary.status, BuildStatus::Pass, "{summary:?}");
         let stats = summary.steps[0].cxx_cache.as_ref().expect("ccache stats");
         assert_eq!((stats.hits, stats.misses), (hits, 1 - hits));
+        assert_eq!(stats.breakdown, Some(Default::default()));
         assert_eq!(stats.seed.as_ref(), (hits == 1).then_some(&main));
     }
     r.halt().await;

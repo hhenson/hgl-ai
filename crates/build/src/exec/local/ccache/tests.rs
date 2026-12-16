@@ -86,6 +86,7 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
         fs::remove_file(root.join("calls")).unwrap();
         let key = root.join("key");
         if host == "linux" && value == "ordinary" {
+            assert!(!root.join(LOG).exists());
             assert_eq!(
                 fs::read_to_string(&key).unwrap(),
                 format!("{0}/cc1plus:{0}/as", root.display())
@@ -93,6 +94,64 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
             fs::remove_file(key).unwrap();
         } else {
             assert!(!key.exists());
+            let marker = if value == "pch" {
+                "implicit-pch"
+            } else {
+                "other"
+            };
+            assert_eq!(
+                fs::read_to_string(root.join(LOG)).unwrap(),
+                format!("# bypass\n#hgl-{marker}\n")
+            );
+            fs::remove_file(root.join(LOG)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let launcher = publish(&root).unwrap();
+    let log = root.join(LOG);
+    for host in ["linux", "macos"] {
+        for (flags, reason) in [
+            (&["-include", "ordinary.h"][..], "other"),
+            (&["-includeordinary.h"], "other"),
+            (&["-imacros", "ordinary.h", "-Winvalid-pch"], "other"),
+            (&["-include-pch", "private.pch"], "explicit-pch"),
+            (
+                &["-Xclang", "-include-pch", "-Xclang", "private.pch"],
+                "explicit-pch",
+            ),
+            (&["-include", "private.gch"], "explicit-pch"),
+            (
+                &["-Btools", "-Winvalid-pch", "-include", "private.h"],
+                "explicit-pch",
+            ),
+            (&["-include", "private.h", "-Winvalid-pch"], "explicit-pch"),
+        ] {
+            // echo proves the compiler receives its original argument list.
+            let out = Command::new(&launcher)
+                .env_clear()
+                .env("HGL_AI_CXX_HOST", host)
+                .env("HGL_AI_CCACHE", "/usr/bin/false")
+                .env("CCACHE_STATSLOG", &log)
+                .arg("/bin/echo")
+                .args(["-c", "unit.cpp"])
+                .args(flags)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                format!("-c unit.cpp {}\n", flags.join(" "))
+            );
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                format!("# bypass\n#hgl-{reason}\n")
+            );
+            fs::remove_file(&log).unwrap();
         }
     }
 }
@@ -143,7 +202,7 @@ int main() { puts(captured); }
     );
     assert_eq!(
         fs::read_to_string(work.join(LOG)).unwrap(),
-        "# bypass\n# bypass\n"
+        "# bypass\n#hgl-implicit-pch\n# bypass\n#hgl-implicit-pch\n"
     );
 }
 
@@ -261,10 +320,10 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
                 test "$digest" = kept
                 set -- -std=c++23 -g "-DFLAG=$FLAG"
                 "$CXX" "$@" -isystem system -x c++-header "$PCH" -o "$PCH.$SUFFIX"
-                "$CXX" "$@" -isystem system -include "$PCH" -MD -MF module.d -c module.cpp -o module.o
+                "$CXX" "$@" -isystem system -Winvalid-pch -include "$PCH" -MD -MF module.d -c module.cpp -o module.o
                 "$CXX" "$@" -MD -MF entry.d -c entry.cpp -o entry.o
                 "$CXX" module.o entry.o -o demo
-                "$HGL_AI_REAL_CXX" "$@" -isystem system -include "$PCH" -c module.cpp -o reference.o
+                "$HGL_AI_REAL_CXX" "$@" -isystem system -Winvalid-pch -include "$PCH" -c module.cpp -o reference.o
                 "$HGL_AI_REAL_CXX" "$@" -c entry.cpp -o value.o
                 "$HGL_AI_REAL_CXX" reference.o value.o -o reference
                 ./demo > actual
@@ -283,6 +342,13 @@ int main() { printf("%s %s %d\n", captured, stamp, f()); }
                 .contains(pch.to_str().unwrap())
         );
         let counts = stats(&ws, &path).unwrap();
+        assert_eq!(
+            counts.breakdown,
+            Some(CxxUncacheable {
+                explicit_pch: 1,
+                ..Default::default()
+            })
+        );
         assert_eq!(
             (counts.hits, counts.misses, counts.uncacheable),
             (hits, 1 - hits, 1),
@@ -361,6 +427,7 @@ fn three_builds(local: &Local, root: &Path, source: &Source, config: &CxxCache, 
             String::from_utf8_lossy(&out.stderr)
         );
         let counts = stats(&ws, &path).unwrap();
+        assert_eq!(counts.breakdown, Some(CxxUncacheable::default()));
         let log = fs::read_to_string(job.join(LOG)).unwrap();
         let hits = if i == 1 { 0 } else { 3 };
         assert_eq!(
