@@ -86,11 +86,21 @@ pub struct BridgePower {
     pub updated_at: String,
 }
 
+/// Keep the selected heartbeat at the original wire location. The other
+/// bucket can still supersede an older replay of its own advertisement.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PowerChoice<T> {
+    #[serde(flatten)]
+    current: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alternate: Option<T>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuildersResponse {
     pub builders: Vec<BuilderOut>,
     /// Bridge heartbeats for foreground work, independent of builder and run writes.
-    pub bridge_power: BTreeMap<String, BridgePower>,
+    pub bridge_power: BTreeMap<String, PowerChoice<BridgePower>>,
     pub queued: Vec<RunningBuildOut>,
     /// Carry the exact job identity even before the browser's run watch catches up.
     pub stale_runs: Vec<RunningBuildOut>,
@@ -369,15 +379,21 @@ fn power_label(p: &hgl_ai_proto::Power) -> &'static str {
     }
 }
 
+type Observed<T> = (T, Option<PowerObservation>);
+
 /// Resolve each source by revision before comparing heartbeat stamps across
 /// buckets. A reservation wins a tied stamp, as in the initial watch.
 fn current_power<T>(
-    rows: impl IntoIterator<Item = (T, Option<PowerObservation>)>,
+    rows: impl IntoIterator<Item = Observed<T>>,
     key: impl Fn(&T) -> String,
     updated: impl Fn(&T) -> &str,
-) -> BTreeMap<String, (T, Option<PowerObservation>)> {
-    let mut direct = BTreeMap::new();
+) -> BTreeMap<String, PowerChoice<Observed<T>>> {
+    let mut choices = BTreeMap::new();
     let mut reservations = BTreeMap::new();
+    let single = |current| PowerChoice {
+        current,
+        alternate: None,
+    };
     for (record, observation) in rows {
         let id = key(&record);
         if let Some(PowerObservation::Power {
@@ -391,18 +407,20 @@ fn current_power<T>(
             }
         } else {
             // HGL_HOSTS has one key per advertisement.
-            direct.insert(id, (record, observation));
+            choices.insert(id, single((record, observation)));
         }
     }
-    for (id, (_, row)) in reservations {
-        if direct
-            .get(&id)
-            .is_none_or(|(prior, _)| updated(&row.0) >= updated(prior))
-        {
-            direct.insert(id, row);
+    for (id, (_, mut row)) in reservations {
+        if let Some(choice) = choices.get_mut(&id) {
+            if updated(&row.0) >= updated(&choice.current.0) {
+                std::mem::swap(&mut choice.current, &mut row);
+            }
+            choice.alternate = Some(row);
+        } else {
+            choices.insert(id, single(row));
         }
     }
-    direct
+    choices
 }
 
 async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
@@ -420,7 +438,7 @@ async fn snapshot_at(
         |b| b.label.clone(),
         |b| &b.updated_at,
     );
-    let inboxes: Vec<_> = lanes.values().map(|(b, _)| *b).collect();
+    let inboxes: Vec<_> = lanes.values().map(|lane| lane.current.0).collect();
     let activity = bus.build_activity(inboxes).await?;
 
     let prs_text = bus
@@ -455,22 +473,27 @@ async fn snapshot_at(
             |h| h.key(),
             |h| &h.updated_at,
         );
-        for (key, (host, power_observation)) in hosts {
+        let project = |(host, power_observation): Observed<hgl_ai_proto::HostRecord>| BridgePower {
+            host: single_line(&host.host, 80),
+            power: power_label(&host.power).into(),
+            power_observation,
+            updated_at: single_line(&host.updated_at, 40),
+        };
+        for (key, PowerChoice { current, alternate }) in hosts {
+            let host = &current.0;
             if !foreground_hosts.contains(&host.host) {
                 continue;
             }
+            if !host.power.awake() {
+                sleeping_hosts.insert(host.host.clone());
+            }
             bridge_power.insert(
                 single_line(&key, 160),
-                BridgePower {
-                    host: single_line(&host.host, 80),
-                    power: power_label(&host.power).into(),
-                    power_observation,
-                    updated_at: single_line(&host.updated_at, 40),
+                PowerChoice {
+                    current: project(current),
+                    alternate: alternate.map(project),
                 },
             );
-            if !host.power.awake() {
-                sleeping_hosts.insert(host.host);
-            }
         }
     }
 
@@ -481,7 +504,9 @@ async fn snapshot_at(
     let mut stale_runs = Vec::new();
     for run in &activity.runs {
         let s = &run.summary;
-        let sleeping = lanes.get(&s.host).is_some_and(|(b, _)| !b.power.awake())
+        let sleeping = lanes
+            .get(&s.host)
+            .is_some_and(|lane| !lane.current.0.power.awake())
             || (!s.builder_job && sleeping_hosts.contains(&s.host));
         let needs_limit = s
             .steps
@@ -518,7 +543,7 @@ async fn snapshot_at(
     for (b, observation) in &builders {
         // Retain all advertisements, but attach each job to the same
         // observation that determined whether the lane was asleep.
-        let selected = lanes[&b.label].1 == Some(*observation);
+        let selected = lanes[&b.label].current.1 == Some(*observation);
         let mut running = Vec::new();
         let mut queue_depth = 0;
         if selected {
@@ -624,11 +649,21 @@ mod tests {
         let older = ("20261128T000003Z", reservation(10, 1));
         let newer = ("20261128T000001Z", reservation(11, 2));
         let presumed = (newer.0, reservation(11, 122));
-        let winner = |rows| current_power(rows, |_| "lane".into(), |stamp: &&str| *stamp)["lane"];
+        let choice = |rows| {
+            current_power(rows, |_| "lane".into(), |stamp: &&str| *stamp)
+                .remove("lane")
+                .unwrap()
+        };
         for rows in [[older, newer, direct], [direct, newer, older]] {
-            assert_eq!(winner(rows), direct);
+            let lane = choice(rows);
+            assert_eq!(lane.current, direct);
+            assert_eq!(lane.alternate, Some(newer));
         }
-        assert_eq!(winner([presumed, older, newer]), presumed);
+        let tied = (newer.0, direct.1);
+        let lane = choice([presumed, tied, newer]);
+        assert_eq!(lane.current, presumed);
+        assert_eq!(lane.alternate, Some(tied));
+        assert_eq!(choice([presumed, older, newer]).current, presumed);
     }
 
     fn base_summary(id: &str) -> Summary {
@@ -795,12 +830,14 @@ time = "1s"
         let sleeping = snapshot_at(&bus, &app, deadline + 1).await.unwrap();
         assert!(sleeping.builders.is_empty());
         assert!(sleeping.stale_runs.is_empty());
-        assert_eq!(sleeping.bridge_power["lab"].power, "sleeping");
+        let bridge = &sleeping.bridge_power["lab"];
+        assert!(bridge.alternate.is_none());
+        assert_eq!(bridge.current.power, "sleeping");
         assert!(matches!(
-            sleeping.bridge_power["lab"].power_observation,
+            bridge.current.power_observation,
             Some(PowerObservation::Hosts { revision: 1.. })
         ));
-        assert_eq!(sleeping.bridge_power["lab"].updated_at, s.started_at);
+        assert_eq!(bridge.current.updated_at, s.started_at);
         assert_eq!(bus.build_revision(&key).await.unwrap(), file.revision);
     }
 

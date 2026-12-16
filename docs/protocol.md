@@ -1417,6 +1417,9 @@ Compare revisions within one source (`hosts` for a direct heartbeat or `power`
 for a reservation). At the same reservation revision, `effective_at` advances
 from the hub write time to the heartbeat expiry in Unix seconds when the
 service becomes presumed asleep. An unrelated member update leaves it unchanged.
+When both buckets advertise one bridge, `bridge_power` includes the other
+bucket’s latest observation as `alternate`. The page resolves revisions across
+HTTP and watch within each bucket before comparing heartbeat stamps.
 
 A sleep notification records `sleeping`. A heartbeat gap of two minutes on
 a capable service yields `presumed-asleep` from the last hub write. Both carry

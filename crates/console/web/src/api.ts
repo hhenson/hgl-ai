@@ -362,9 +362,16 @@ export interface BuilderTelemetry {
   running: RunningBuildInfo[];
 }
 
+interface BridgePower {
+  host: string;
+  power: string;
+  updated_at: string;
+  power_observation?: PowerObservation | null;
+}
+
 export interface BuildersSnapshot {
   builders: BuilderTelemetry[];
-  bridge_power?: Record<string, { host: string; power: string; updated_at: string; power_observation?: PowerObservation | null }>;
+  bridge_power?: Record<string, BridgePower & { alternate?: BridgePower }>;
   queued: RunningBuildInfo[];
   /** Expired run revisions with the job identity needed before watch catch-up. */
   stale_runs?: RunningBuildInfo[];

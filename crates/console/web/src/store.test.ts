@@ -661,6 +661,29 @@ describe("builders and seat waiting telemetry", () => {
 
   const reservation = (revision: number, effective_at = 1000): PowerObservation => ({ source: "power", revision, effective_at });
 
+  it.each(["hosts", "power"] as const)("keeps the other HTTP bridge source after removing %s", primary => {
+    const { s, capture, hosts, durable, key } = powerFixture("bridge");
+    const direct = { source: "hosts", revision: 12 } as const;
+    const { buildersSnapshot } = capture("awake", primary === "hosts" ? direct : reservation(12));
+    const bridge = buildersSnapshot.bridge_power![key];
+    bridge.alternate = {
+      ...bridge, power: "sleeping", updated_at: "20261128T085811Z",
+      power_observation: primary === "hosts" ? reservation(12) : direct,
+    };
+    s.setContext({ buildersSnapshot });
+    expectJob(s, "running");
+    hosts("awake", 10, false);
+    durable("awake", 21, reservation(10), "awake", false);
+    expectJob(s, "running");
+    // Each removal fences only its own source, even with no watched row left.
+    if (primary === "hosts") hosts(null, 13);
+    else durable(null, 22);
+    expectJob(s, "paused");
+    if (primary === "hosts") durable(null, 22);
+    else hosts(null, 13);
+    expectJob(s, "running");
+  });
+
   it.each(["power", "hosts"] as const)("resolves %s revisions across feeds before comparing lane heartbeats", source => {
     const { s, capture, member, key, check } = powerFixture("builder");
     const observed = (revision: number): PowerObservation => source === "power" ? reservation(revision) : { source, revision };

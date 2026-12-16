@@ -762,9 +762,15 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     }
     watch(reservations, key, member, history?.members.get(key)?.order ?? 0);
   }
-  const bridges = new Map(Object.entries(ctx.buildersSnapshot?.bridge_power ?? {})
-    .filter(([key, snap]) => currentPower(history, key, snap.power_observation)));
-  for (const [key, snap] of bridges) observeHttp(key, snap);
+  const bridgeKeys = new Set(records.keys());
+  for (const [key, bridge] of Object.entries(ctx.buildersSnapshot?.bridge_power ?? {})) {
+    // A purge in one bucket cannot retire the other bucket's observation.
+    for (const sample of [bridge, bridge.alternate]) {
+      if (!sample || !currentPower(history, key, sample.power_observation)) continue;
+      observeHttp(key, sample);
+      bridgeKeys.add(key);
+    }
+  }
   // Older responses express bridge sleep only as a paused foreground run
   // on an awake builder. An explicit watch wake can supersede that hint.
   if (!ctx.buildersSnapshot?.bridge_power) {
@@ -778,12 +784,13 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       }
     }
   }
-  for (const [key, record] of records) {
-    const at = ctx.hostsAt?.get(key);
+  for (const key of bridgeKeys) {
     const sample = winner(key)!;
-    const v = sample.watched ? sample.row : record.row;
-    const power = sample.watched ? v.power?.state ?? "awake" : sample.row.power;
-    bridges.set(key, { host: v.host, power, updated_at: v.updated_at });
+    const power = sample.watched ? sample.row.power?.state ?? "awake" : sample.row.power;
+    if (power !== "awake") sleepingHosts.add(sample.row.host);
+    const v = sample.watched ? sample.row : records.get(key)?.row;
+    if (!v) continue;
+    const at = ctx.hostsAt?.get(key);
     const seats = (v.seats ?? []) as Json[];
     const bridge = v.bridge as Json | undefined;
     const host = {
@@ -802,9 +809,6 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         written: at ?? stampMs(v.updated_at) ?? 0,
       });
     }
-  }
-  for (const bridge of bridges.values()) {
-    if (bridge.power !== "awake") sleepingHosts.add(bridge.host);
   }
 
   // Select one heartbeat per lane for the row and every view of its jobs.
