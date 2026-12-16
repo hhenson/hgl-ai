@@ -26,7 +26,7 @@ pub mod write;
 
 pub use types::{
     Asked, Checks, Comment, FAILED, FileList, Merge, RateLimit, Review, Stop, Submission,
-    hold_active, label_tier, landing_read_error, parse_land_pull, parse_time,
+    hold_active, label_tier, landing_read_error, parse_land_pull, parse_time, same_account,
 };
 pub use write::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Fence, ForgeWrite, Gitlink,
@@ -45,6 +45,7 @@ use hgl_ai_bus::Bus;
 use crate::exec::Gh;
 use crate::guard::Guard;
 use crate::{Error, Result, Settings};
+use types::issue_comment_batch;
 
 /// Supported forge providers behind the functional [`Forge`] port (FORGE-2).
 pub use hgl_ai_config::ForgeProvider;
@@ -1918,6 +1919,108 @@ impl<'a, G> Adapter<'a, G> {
             Self::Forgejo(f) => Self::Forgejo(f.with_branch_prefix(prefix)),
         }
     }
+}
+
+/// Read and post issue comments for durable report reconciliation.
+pub trait IssueComments: Sync {
+    fn comment_writer(&self) -> impl Future<Output = Result<String>> + Send;
+
+    fn issue_comment_batch(
+        &self,
+        repo: &str,
+        number: u64,
+        since: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
+        position: Option<CommentPosition>,
+        read: CommentRead,
+    ) -> impl Future<Output = Result<IssueCommentBatch>> + Send;
+
+    fn post_issue_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> impl Future<Output = Result<CommentOutcome>> + Send;
+}
+
+impl<G: Gh> IssueComments for Adapter<'_, G> {
+    /// The authenticated account that ordinary issue comments use on this adapter.
+    async fn comment_writer(&self) -> Result<String> {
+        let user = match self {
+            Self::Github(f) => f.comment_user().await?,
+            Self::Forgejo(f) => f.comment_user().await?,
+        };
+        user["login"]
+            .as_str()
+            .filter(|login| {
+                !login.is_empty() && login.len() <= 100 && !login.chars().any(char::is_control)
+            })
+            .map(str::to_owned)
+            .ok_or_else(|| crate::invalid("forge did not identify the comment writer"))
+    }
+
+    /// One bounded read in the outstanding write's reconciliation range.
+    async fn issue_comment_batch(
+        &self,
+        repo: &str,
+        number: u64,
+        since: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
+        position: Option<CommentPosition>,
+        read: CommentRead,
+    ) -> Result<IssueCommentBatch> {
+        match self {
+            Self::Github(f) => {
+                f.comment_page_since(repo, number, since, position, read)
+                    .await
+            }
+            Self::Forgejo(f) => {
+                let from = match position {
+                    Some(CommentPosition::Since(from)) => from.max(since),
+                    _ => since,
+                };
+                f.comment_window(repo, number, from, observed_at).await
+            }
+        }
+    }
+    async fn post_issue_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<CommentOutcome> {
+        self.post_comment_unless_declined(repo, number, body).await
+    }
+}
+
+const COMMENT_SCAN_PAGE_SIZE: usize = 20;
+
+#[derive(Clone, Copy)]
+pub enum CommentRead {
+    Reconcile,
+    VerifyResend,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
+pub enum CommentPosition {
+    Since(DateTime<Utc>),
+    Offset {
+        page: std::num::NonZeroU32,
+        after_id: u64,
+        #[serde(default)]
+        min_count: u64,
+    },
+}
+
+pub enum CommentProgress {
+    More(CommentPosition),
+    End,
+    Incomplete,
+}
+
+pub struct IssueCommentBatch {
+    pub comments: Vec<Comment>,
+    pub progress: CommentProgress,
 }
 
 /// The credential a Git push of `repo`'s branch to `url` is made with: the repository
