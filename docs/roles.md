@@ -482,9 +482,12 @@ In practice:
     After reviewing the ruling, pin `pr`, `head`, exact Neon `model`, `reviewer`,
     original `receipt_seq`, question `thread` and `owner_answer` (the console's
     accepted option including its label and any note, without the signature).
-    A new head or replacement receipt needs fresh authorization. A distinct,
-    later Astra final with a high or xhigh live binding is mandatory even for
-    small changes. Routing stays manual for this exception.
+    Pin each permitted reviewer's trusted public signing NKey by seat in
+    `reviewer_keys`. Verify both original notes against these keys. A new
+    head or replacement first receipt needs fresh authorization. Even small
+    changes require a distinct, later Astra final with high or xhigh effort
+    on the signed envelope and the live binding. A receipt without effort
+    needs a new final. Routing stays manual for this exception.
   - Code written by Claude or Kimi (in-flight tasks): Terra for first rounds, Sol
     for interim rounds; on the compiler repository Astra is the final reviewer,
     reading from round 1 alongside the first, not after it (Review rounds); never a

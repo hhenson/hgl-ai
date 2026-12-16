@@ -71,8 +71,15 @@ impl<'a> Reviews<'a> {
             .await?;
         let rule = super::policy::Rule::for_authors(&authors.families, simple);
         let neon = if super::policy::gpt(&authors.families) {
-            super::policy::NeonFirst::read(self.bus, self.settings, self.repo, pr.number, &pr.head)
-                .await?
+            super::policy::NeonFirst::read(
+                self.bus,
+                self.settings,
+                self.repo,
+                pr.number,
+                &pr.head,
+                ev.clean_at_head(&pr.head),
+            )
+            .await?
         } else {
             None
         };

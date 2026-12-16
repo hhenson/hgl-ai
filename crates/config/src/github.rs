@@ -192,6 +192,8 @@ pub struct NeonFirst {
     pub model: String,
     pub reviewer: String,
     pub receipt_seq: u64,
+    /// Trusted reviewer seat to public signing NKey for the two review rounds.
+    pub reviewer_keys: BTreeMap<String, String>,
     pub thread: String,
     pub owner_answer: String,
 }

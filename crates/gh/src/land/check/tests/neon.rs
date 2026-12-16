@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn neon_clean_needs_a_verified_reviewer_identity() {
+fn ordinary_neon_keeps_legacy_independent_review_compatibility() {
     let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
     r.family = Family::Gemini;
     r.model = "gemini-4-neon".into();
@@ -9,10 +9,26 @@ fn neon_clean_needs_a_verified_reviewer_identity() {
         r.reviewer.clone(),
         Seat::new("controller").unwrap(),
         Kind::Receipt,
-        "",
+        serde_json::to_string(&r).unwrap(),
     );
+    note.head = Some(r.head.clone());
     let mut live = Seats::default();
-    assert!(!live.review_identity(&note, &r, false));
+    let history = evidence(
+        [StreamNote::new(1, note.clone())],
+        "org",
+        &note.recipient,
+        &live,
+    );
+    let authors = [Family::Claude];
+    let clean = clean_at(
+        &history[&(r.repo.clone(), r.pr)],
+        &r.head,
+        &policy::exclusions(&authors),
+        &BTreeSet::new(),
+        policy::Rule::for_authors(&authors, false),
+        None,
+    );
+    assert_eq!(clean.unwrap().reviewer, r.reviewer.as_str());
     note.receipt_identity = Some((Role::Reviewer, "gemini".into(), r.model.clone()));
     assert!(!live.review_identity(&note, &r, false));
     assert!(live.review_identity(&note, &r, true));

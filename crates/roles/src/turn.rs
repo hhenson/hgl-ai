@@ -1280,6 +1280,7 @@ impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
             family: r.family.to_string(),
             model: r.model.clone(),
             runtime: r.runtime.as_str().to_string(),
+            effort: r.effort.clone(),
             controller: controller_seat,
             coord,
             ready_destination,

@@ -205,6 +205,15 @@ pub struct SeenReceipt {
     pub receipt: ReviewReceipt,
 }
 
+fn clean_at_head<'a>(
+    seen: &'a [SeenReceipt],
+    head: &'a str,
+) -> impl Iterator<Item = (u64, &'a str)> {
+    seen.iter()
+        .filter(move |r| r.receipt.verdict == Verdict::Clean && r.receipt.head == head)
+        .map(|r| (r.source_seq, r.sender.as_str()))
+}
+
 /// Everything the gate may read. `None` is not fetched yet.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
@@ -1906,6 +1915,10 @@ pub struct BlockingThreads {
 }
 
 impl BlockingThreads {
+    pub(crate) fn at_landing(&self, head: &str, carried: &[String]) -> u64 {
+        self.other + self.bot_at(head) + carried.iter().map(|sha| self.bot_at(sha)).sum::<u64>()
+    }
+
     pub(crate) fn bot_at(&self, head: &str) -> u64 {
         self.bot
             .get(&head.to_ascii_lowercase())
@@ -2304,10 +2317,21 @@ async fn fill<F: Forge>(
             f.declared = generated::declared(bus, repo).await;
             f.receipts = Some(match bus {
                 Some(b) => {
-                    Ok(
+                    let eligible =
                         stack::eligible_receipts(forge, repo, main, receipts(b, s, repo, n).await?)
-                            .await?,
-                    )
+                            .await?;
+                    if matches!(&f.authors, Some(Ok(authors)) if policy::gpt(authors)) {
+                        f.neon = Box::pin(policy::NeonFirst::read(
+                            b,
+                            s,
+                            repo,
+                            n,
+                            &head,
+                            clean_at_head(&eligible, &head),
+                        ))
+                        .await?;
+                    }
+                    Ok(eligible)
                 }
                 None => Err(NO_HUB.into()),
             });
@@ -2348,10 +2372,6 @@ async fn fill<F: Forge>(
                     match crate::authors::bound(b, repo, f.pr.number, &f.pr.branch, closes).await {
                         Ok(bound) => {
                             f.author_seats = bound.seats;
-                            if policy::gpt(&bound.families) {
-                                f.neon =
-                                    Box::pin(policy::NeonFirst::read(b, s, repo, n, &head)).await?;
-                            }
                             f.simple = policy::gpt(&bound.families)
                                 && Box::pin(policy::simple(
                                     forge,
@@ -3249,6 +3269,54 @@ pub(crate) struct DispatchReview<'a> {
 }
 
 impl DispatchReview<'_> {
+    /// Reuse the gate's read-only verdict evaluation for this exact pair.
+    /// This includes path skips, builder handoffs and same-tree proof.
+    pub async fn neon_protected(
+        &self,
+        forge: &impl Forge,
+        bus: &Bus,
+        repo: &str,
+        main: &str,
+    ) -> Result<bool> {
+        let pr = &self.facts.pr;
+        let rules = self.settings.gate_rules(repo);
+        let skip = Box::pin(skip_local_verdicts_with_forge(
+            forge,
+            repo,
+            main,
+            &pr.head,
+            &rules.verdicts_skip_paths,
+        ))
+        .await?;
+        let list = Box::pin(forge.review_threads(repo, pr.number)).await?;
+        let threads = unresolved_threads(&list, &self.settings.review_bot);
+        if threads.at_landing(&pr.head, selected_carried_ancestors(self.facts)) != 0 {
+            return Ok(false);
+        }
+        if skip {
+            return Ok(true);
+        }
+        let trees =
+            crate::builds::LandingTrees::for_repo(self.settings, repo, forge.git_read_token());
+        for name in &rules.verdicts {
+            let state = Box::pin(crate::builds::verdict_state_with(
+                Some(bus),
+                Requests::Landing(None),
+                Some(&trees),
+                repo,
+                pr.number,
+                name,
+                &pr.head,
+                main,
+            ))
+            .await?;
+            if !matches!(state, VerdictState::Pass(_)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Check mutable hub inputs once more after the last Forge read. The
     /// caller fences the already verified receipt set with the Notes window.
     pub async fn neon_current(&self, bus: &Bus, repo: &str) -> Result<bool> {
@@ -3266,8 +3334,15 @@ impl DispatchReview<'_> {
         if bound.families != *authors || bound.seats != f.author_seats {
             return Ok(false);
         }
-        let now =
-            policy::NeonFirst::read(bus, self.settings, repo, f.pr.number, &f.pr.head).await?;
+        let now = Box::pin(policy::NeonFirst::read(
+            bus,
+            self.settings,
+            repo,
+            f.pr.number,
+            &f.pr.head,
+            clean_at_head(receipts, &f.pr.head),
+        ))
+        .await?;
         Ok(now.is_some_and(|now| now.still_covers(prior, receipts, None)))
     }
 
@@ -3302,7 +3377,15 @@ impl DispatchReview<'_> {
             .await?;
             let seen = receipts(bus, self.settings, repo, pr).await?;
             let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
-            let neon = policy::NeonFirst::read(bus, self.settings, repo, pr, head).await?;
+            let neon = Box::pin(policy::NeonFirst::read(
+                bus,
+                self.settings,
+                repo,
+                pr,
+                head,
+                clean_at_head(&eligible, head),
+            ))
+            .await?;
             let unchanged = match (&f.neon, &neon) {
                 (None, None) => true,
                 (Some(prior), Some(now)) => f.receipts.as_ref().is_some_and(|read| {

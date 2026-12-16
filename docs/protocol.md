@@ -924,6 +924,9 @@ standing Ready while it is retained.
   a fenced block) for the pull request, whose `reviewer` is the seat that sent
   the note. The bridge stamps the sender's role, family and model in the
   envelope's `receipt_identity` field. The stamp must match the receipt.
+  For a reviewer the bridge also stamps the resolved turn's effort, when
+  configured, in `receipt_effort`. The note signature and deduplication ID
+  cover this field. Its absence supplies no historical effort evidence.
   Only a signature verified against the configured sender key, directly or
   through a verified coordinator attestation, lets a clean stamp override the
   live seat records. Otherwise a stamped clean or legacy Sol or Astra clean

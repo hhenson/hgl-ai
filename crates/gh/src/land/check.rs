@@ -197,6 +197,18 @@ pub struct Evidence {
     pub objections: Vec<Objection>,
 }
 
+impl Evidence {
+    pub(crate) fn clean_at_head<'a>(
+        &'a self,
+        head: &'a str,
+    ) -> impl Iterator<Item = (u64, &'a str)> {
+        self.reviews
+            .iter()
+            .filter(move |r| r.clean && r.head == head)
+            .map(|r| (r.seq, r.reviewer.as_str()))
+    }
+}
+
 /// The seats the live hosts serve: each seat's role and family records.
 #[derive(Debug, Clone, Default)]
 pub struct Seats {
@@ -266,7 +278,7 @@ impl Seats {
         if r.verdict == Verdict::Findings {
             return true;
         }
-        if note.receipt_identity.is_none() && policy::Model::receipt(r.family, &r.model).is_none() {
+        if note.receipt_identity.is_none() && policy::Model::parse(r.family, &r.model).is_none() {
             return live != Some(false);
         }
         live == Some(true)
@@ -1808,9 +1820,15 @@ impl<F: Forge> Gather<'_, F> {
                         if policy::gpt(&bound.families)
                             && let (Ok(main), Some(head)) = (&self.main, head.as_deref())
                         {
-                            neon =
-                                Box::pin(policy::NeonFirst::read(self.bus, self.s, repo, pr, head))
-                                    .await?;
+                            neon = Box::pin(policy::NeonFirst::read(
+                                self.bus,
+                                self.s,
+                                repo,
+                                pr,
+                                head,
+                                evidence.clean_at_head(head),
+                            ))
+                            .await?;
                             simple = Box::pin(policy::simple(
                                 self.forge,
                                 self.s,
@@ -2436,14 +2454,26 @@ pub(crate) async fn before_dispatch<F: Forge>(
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
-    if let Some(review) = review.filter(|r| r.facts.neon.is_some()) {
-        if !Box::pin(review.neon_current(bus, repo)).await? {
+    // Forge holds, threads and builder verdicts do not advance Notes. Finish
+    // the Forge reads before checking the author ledger and console again.
+    let shared = if let Some(review) = review.filter(|r| r.facts.neon.is_some()) {
+        if Ok(Box::pin(forge.land_pull(repo, target.number)).await?) != pull
+            || Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await != question
+            || !Box::pin(review.neon_protected(&forge, bus, repo, main)).await?
+            || !Box::pin(review.neon_current(bus, repo)).await?
+        {
             return Err(Error::LandingStopped(
-                "Neon authorization changed at dispatch".into(),
+                "Neon authorization or protection changed at dispatch".into(),
             ));
         }
         guard.check("dispatching the checked Land ask").await?;
-    }
+        // Refresh controller hosts, mode and scoped dispatch holds after
+        // all asynchronous review validation.
+        let live = bus.hosts().await?;
+        Box::pin(shared_facts(bus, s, repo, &rules, &live, Vec::new())).await?
+    } else {
+        shared
+    };
     let (stream, first, last) = bus.notes_window().await?;
     if (stream, last) != confirmed || !(first..=last).contains(&ask.seq) {
         return Err(Error::LandingStopped(

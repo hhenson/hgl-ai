@@ -8,6 +8,7 @@ use hgl_ai_owner::{Choice, Thread, ThreadKind, ThreadState};
 use hgl_ai_proto::{Family, HostRecord, Role, Verdict, check_head, repo_key};
 
 use super::Model;
+use crate::land::check::Seats;
 use crate::{Result, Settings};
 
 #[derive(Debug, Clone)]
@@ -18,16 +19,17 @@ pub(crate) struct NeonFirst {
     receipt_seq: u64,
     pub thread: String,
     revision: u64,
-    finals: BTreeMap<String, String>,
+    finals: BTreeMap<u64, (String, String)>,
 }
 
 impl NeonFirst {
-    pub async fn read(
+    pub async fn read<'a>(
         bus: &Bus,
         s: &Settings,
         repo: &str,
         pr: u64,
         head: &str,
+        candidates: impl Iterator<Item = (u64, &'a str)> + Send,
     ) -> Result<Option<Self>> {
         let Some(grant) = s
             .gates
@@ -54,32 +56,41 @@ impl NeonFirst {
             return Ok(None);
         }
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
-        // A routing header can preserve order but cannot prove which note
-        // the owner approved. Check the original broker sequence itself.
-        let (notes, _) = bus
-            .read_page(&s.review_inboxes(), grant.receipt_seq, 1)
-            .await?;
-        let Some(item) = notes.first().filter(|n| n.seq == grant.receipt_seq) else {
+        let seats = Seats::from_hosts(&hosts);
+        let Some((first, _)) = Box::pin(signed_review(
+            bus,
+            s,
+            repo,
+            grant,
+            grant.receipt_seq,
+            &grant.reviewer,
+            &seats,
+        ))
+        .await?
+        else {
             return Ok(None);
         };
-        let Some(first) = crate::state::bound_receipt(
-            s.owner_for(repo),
-            &item.note,
-            item.note.recipient == s.controller,
-        ) else {
+        if first.family != Family::Gemini || first.model != grant.model {
             return Ok(None);
-        };
-        if first.repo != repo
-            || first.pr != pr
-            || first.head != head
-            || first.reviewer.as_str() != grant.reviewer
-            || first.family != Family::Gemini
-            || first.model != grant.model
-            || first.verdict != Verdict::Clean
-            || item.note.receipt_identity.is_none()
-            || !crate::land::check::Seats::from_hosts(&hosts).accepts_review(item, &first)
-        {
-            return Ok(None);
+        }
+
+        let live = high_astra(&hosts);
+        let mut finals = BTreeMap::new();
+        for (seq, reviewer) in candidates {
+            if seq <= grant.receipt_seq || finals.contains_key(&seq) {
+                continue;
+            }
+            let Some(model) = live.get(reviewer) else {
+                continue;
+            };
+            if let Some((r, effort)) =
+                Box::pin(signed_review(bus, s, repo, grant, seq, reviewer, &seats)).await?
+                && r.family == Family::Gpt
+                && r.model == *model
+                && matches!(effort.as_deref(), Some("high" | "xhigh"))
+            {
+                finals.insert(seq, (reviewer.to_owned(), r.model));
+            }
         }
         Ok(Some(Self {
             head: head.into(),
@@ -88,7 +99,7 @@ impl NeonFirst {
             receipt_seq: grant.receipt_seq,
             thread: grant.thread.clone(),
             revision,
-            finals: high_astra(&hosts),
+            finals,
         }))
     }
 
@@ -124,10 +135,57 @@ impl NeonFirst {
                 Some(Model::Neon) => {
                     self.model == model && self.reviewer == reviewer && self.receipt_seq == seq
                 }
-                Some(Model::Astra) => self.finals.get(reviewer).is_some_and(|m| m == model),
+                Some(Model::Astra) => self
+                    .finals
+                    .get(&seq)
+                    .is_some_and(|(seat, m)| seat == reviewer && m == model),
                 _ => false,
             }
     }
+}
+
+/// Reopen the original sequence. A live advertisement, a signer hint on
+/// the wire or a coordinator copy cannot vouch for the stored receipt.
+async fn signed_review(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    grant: &Grant,
+    seq: u64,
+    reviewer: &str,
+    seats: &Seats,
+) -> Result<Option<(hgl_ai_proto::ReviewReceipt, Option<String>)>> {
+    let Some(key) = grant.reviewer_keys.get(reviewer) else {
+        return Ok(None);
+    };
+    // Preserve the normal inbox, identity and live-seat checks. Shared
+    // intake does not authenticate senders, so verify the pinned key too.
+    let (notes, _) = bus.read_page(&s.review_inboxes(), seq, 1).await?;
+    let Some(item) = notes.first().filter(|item| item.seq == seq) else {
+        return Ok(None);
+    };
+    let note = &item.note;
+    let Some(r) =
+        crate::state::bound_receipt(s.owner_for(repo), note, note.recipient == s.controller)
+    else {
+        return Ok(None);
+    };
+    if r.repo != repo
+        || r.pr != grant.pr
+        || r.head != grant.head
+        || r.reviewer.as_str() != reviewer
+        || r.verdict != Verdict::Clean
+        || note.receipt_identity.is_none()
+        || !seats.accepts_review(item, &r)
+        || bus
+            .signed_note(seq, std::slice::from_ref(key))
+            .await?
+            .as_ref()
+            != Some(note)
+    {
+        return Ok(None);
+    }
+    Ok(Some((r, note.receipt_effort.clone())))
 }
 
 // The question may also mention a superseded receipt, main and projected
@@ -194,8 +252,7 @@ fn confirmed(grant: &Grant, thread: &Thread, repo: &str, controller: &str) -> bo
         && thread.answer_content(answer) == grant.owner_answer
 }
 
-// PROTO-19 stamps model but not effort. Require an unambiguous current
-// high-effort binding for the final, in addition to normal receipt intake.
+// The live seat must still agree with the signed high-effort final.
 fn high_astra(hosts: &[HostRecord]) -> BTreeMap<String, String> {
     let seats = hosts.iter().flat_map(|h| &h.seats);
     seats
@@ -230,6 +287,7 @@ mod tests {
             head: HEAD.into(),
             model: NEON.into(),
             reviewer: "r1".into(),
+            reviewer_keys: BTreeMap::new(),
             receipt_seq: 1,
             thread: "q-1234abcd".into(),
             owner_answer: format!("accept a: {option} (note: independent review)"),
@@ -278,6 +336,7 @@ mod tests {
             head: HEAD.into(),
             model: NEON.into(),
             reviewer: "r1".into(),
+            reviewer_keys: BTreeMap::new(),
             receipt_seq: 18,
             thread: "q-1234abcd".into(),
             owner_answer: format!(
@@ -326,7 +385,7 @@ mod tests {
             receipt_seq: 1,
             thread: "q-1234abcd".into(),
             revision: 1,
-            finals: BTreeMap::from([("r2".into(), ASTRA.into())]),
+            finals: BTreeMap::from([(2, ("r2".into(), ASTRA.into()))]),
         };
         let judge = |seq, family, model, reviewer, eligible| {
             let mut rounds = Reviews::for_pull(Rule::Sol, Some(&approval));
