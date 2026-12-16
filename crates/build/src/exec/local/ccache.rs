@@ -248,14 +248,16 @@ fn parse(bytes: &[u8]) -> CxxStats {
         .unwrap_or(bytes)
         .split(|&b| b == b'\n')
     {
-        if line.starts_with(b"# ") || line.starts_with(b"#hgl:") {
+        // ccache writes filenames verbatim, including embedded newlines.
+        // Only a launcher can write a NUL. A standalone legacy "# bypass"
+        // lacks an outcome, but a file called "bypass" has one.
+        if line.starts_with(b"# ") || line.starts_with(b"#\0:") {
             complete &= record.take().is_none_or(CcacheRecord::complete);
             calls += 1;
             match line {
-                b"#hgl:exp" => breakdown.explicit_pch += 1,
-                b"#hgl:imp" => breakdown.implicit_pch += 1,
-                b"#hgl:oth" => breakdown.other_bypass += 1,
-                b"# bypass" => complete = false, // legacy launcher
+                b"#\0:exp" => breakdown.explicit_pch += 1,
+                b"#\0:imp" => breakdown.implicit_pch += 1,
+                b"#\0:oth" => breakdown.other_bypass += 1,
                 _ if line.starts_with(b"# ") => record = Some(CcacheRecord::default()),
                 _ => complete = false,
             }
@@ -290,12 +292,32 @@ mod attribution {
     use super::*;
 
     #[test]
+    fn filename_continuations_are_not_launcher_calls() {
+        for name in [
+            "fixture\n#hgl:notes/input.cpp",
+            "fixture\ninternal_error\n#hgl:exp\nnotes/input.cpp",
+        ] {
+            let stats = parse(format!("# {name}\ncache_miss\ndirect_cache_miss\n").as_bytes());
+            assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 0));
+            assert_eq!(stats.breakdown, Some(CxxUncacheable::default()));
+        }
+    }
+
+    #[test]
+    fn extensionless_bypass_is_a_filename_when_followed_by_an_outcome() {
+        let stats = parse(b"# bypass\ncache_miss\ndirect_cache_miss\nlocal_storage_miss\n");
+        assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 0));
+        assert_eq!(stats.breakdown, Some(CxxUncacheable::default()));
+        assert_eq!(parse(b"# bypass\n# a\ncache_miss\n").breakdown, None);
+    }
+
+    #[test]
     fn breakdown_counts_calls_once_and_keeps_only_counts() {
         let stats = parse(
             b"# private.cpp\ndirect_cache_hit\n# b\npreprocessed_cache_hit\n\
-            #hgl:exp\n# c\ncache_miss\ndirect_cache_miss\n\
-            #hgl:oth\n# d\nremote_storage_miss\nunsupported_code_directive\n\
-            #hgl:imp\n#hgl:oth\n",
+            #\0:exp\n# c\ncache_miss\ndirect_cache_miss\n\
+            #\0:oth\n# d\nremote_storage_miss\nunsupported_code_directive\n\
+            #\0:imp\n#\0:oth\n",
         );
         assert_eq!((stats.hits, stats.misses, stats.uncacheable), (2, 1, 5));
         assert_eq!(
@@ -321,11 +343,11 @@ mod attribution {
         assert_eq!(parse(b"# bypass\n"), stats);
         for log in [
             "",
-            "#hgl:oth\n# bypass\n",
-            "#hgl:unknown\n",
-            "#hgl:exp",
-            "#hgl:oth\ncache_miss\n",
-            "#hgl:imp\nremote_storage_miss\n",
+            "#\0:oth\n# bypass\n",
+            "#\0:unknown\n",
+            "#\0:exp",
+            "#\0:oth\ncache_miss\n",
+            "#\0:imp\nremote_storage_miss\n",
             "# truncated.cpp\n",
         ] {
             assert_eq!(parse(log.as_bytes()).breakdown, None, "{log}");
@@ -339,7 +361,7 @@ mod attribution {
             "internal_error\nlocal_storage_miss\ncache_miss",
         ] {
             let log =
-                format!("#hgl:exp\n# unit.cpp\n{record}\n# failed.cpp\ninternal_error\n#hgl:oth\n");
+                format!("#\0:exp\n# unit.cpp\n{record}\n# failed.cpp\ninternal_error\n#\0:oth\n");
             let stats = parse(log.as_bytes());
             assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 3));
             assert_eq!(
@@ -376,7 +398,7 @@ mod attribution {
                 (1, 1, 0),
             ),
             (
-                "# a\ncache_miss\n# b\npreprocessed_cache_miss\n#hgl:exp\n",
+                "# a\ncache_miss\n# b\npreprocessed_cache_miss\n#\0:exp\n",
                 (0, 1, 2),
             ),
         ] {

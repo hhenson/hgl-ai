@@ -18,10 +18,10 @@ esac
 
 # PCH consumers can observe absolute header paths and time macros even
 # in system headers. Do not normalize a PCH or suppress ccache's checks.
-# Each marker fits the original nine-byte "# bypass\n" budget. Unlike a
-# ccache input header it has no space after '#', so filenames cannot collide.
+# Keep within the original nine-byte "# bypass\n" budget. ccache logs
+# filenames verbatim, so use a byte that cannot occur even after a newline.
 bypass() {
-    printf '#hgl:%s\n' "$1" >> "$CCACHE_STATSLOG" || :
+    printf '#\0:%s\n' "$1" >> "$CCACHE_STATSLOG" || :
     shift
     plain "$@"
 }
@@ -29,27 +29,50 @@ bypass() {
 # first. The generated Ninja rule pairs -Winvalid-pch with -include.
 # A forced include alone does not establish a PCH request.
 explicit_pch() {
-    local arg warn_pch=false forced_include=false
-    local -a forwarded=() parts
-    # Collect forwarded arguments in order. In particular the operand of
-    # -Xclang -dependency-file can arrive behind a second -Xclang.
-    while (( $# || ${#forwarded[@]} )); do
+    local arg part warn_pch=false forced_include=false forwarded=false
+    local -a cpp=() clang=() parts
+    # The driver expands response files even in operand positions. Never
+    # guess their contents or read a compiler input a second time.
+    for arg in "$@"; do
+        [[ $arg != @* ]] || return 2
+    done
+    # Clang passes -Wp and -Xpreprocessor before the -Xclang group.
+    # Driver-generated options separate the groups.
+    while (( $# || ${#cpp[@]} || ${#clang[@]} )); do
         if (( ! $# )); then
-            set -- "${forwarded[@]}"
-            forwarded=()
+            if (( ${#cpp[@]} )); then
+                set -- "${cpp[@]}"
+                cpp=()
+            else
+                set -- "${clang[@]}"
+                clang=()
+            fi
+            forwarded=true
         fi
         arg=$1
         shift
         case "$arg" in
             --) set -- ;;
             -o|-MF|-MT|-MQ|-MJ|-D|-U|-I|-F|-B|-x|-isystem|-iquote|-idirafter|-imacros|-isysroot|--sysroot|-target|-arch|-Xassembler|-Xlinker|-stdlib++-isystem|-serialize-diagnostics|\
-            -dependency-file|-dependency-dot|-header-include-file|-serialize-diagnostic-file|-main-file-name|-triple|-target-cpu|-target-feature|-resource-dir)
-                shift || return 1 ;;
+            -dependency-file|-dependency-dot|-header-include-file|-serialize-diagnostic-file|-main-file-name|-triple|-target-cpu|-target-feature|-resource-dir|\
+            -fdebug-compilation-dir|-fcoverage-compilation-dir|-fmodule-name|-fmodule-map-file|-ferror-limit|-mllvm)
+                shift || return 2 ;;
             -Wp,*)
+                [[ $forwarded == false && $arg != *$'\n'* ]] || return 2
                 IFS=, read -r -a parts <<< "${arg#-Wp,}"
-                forwarded+=("${parts[@]}") ;;
-            -Xclang|-Xpreprocessor)
-                forwarded+=("$1")
+                # Clang translates -Wp,-[M]MD,file to dependency output
+                # and skips empty fields in comma-separated arguments.
+                case ${parts[0]} in -MD|-MMD) continue ;; esac
+                for part in "${parts[@]}"; do
+                    [[ -z $part ]] || cpp+=("$part")
+                done ;;
+            -Xclang)
+                [[ $forwarded == false ]] || return 2
+                clang+=("$1")
+                shift || return 1 ;;
+            -Xpreprocessor)
+                [[ $forwarded == false ]] || return 2
+                cpp+=("$1")
                 shift || return 1 ;;
             -include-pch|-include-pch=*|-include*.pch|-include*.gch) return 0 ;;
             -Winvalid-pch) warn_pch=true ;;
@@ -58,6 +81,9 @@ explicit_pch() {
                 shift || return 1
                 forced_include=true ;;
             -include*) forced_include=true ;;
+            -MP|-MG|-MD|-MMD|-P|-H|-E|-v|-w|-D?*|-U?*|-I?*|-W*|-*=*) ;;
+            -*) # An unfamiliar cc1 option may consume the following flag.
+                [[ $forwarded == false || $# == 0 ]] || return 2 ;;
         esac
     done
     [[ $warn_pch == true && $forced_include == true ]]
@@ -65,7 +91,11 @@ explicit_pch() {
 for arg in "$@"; do
     case "$arg" in
         -fdeps-*|-include*|-imacros*|-Xclang|-Xpreprocessor|-Wp,*|@*|*.pch|*.gch|-B*|-specs*|--specs*|-wrapper)
-            if explicit_pch "$@"; then bypass exp "$@"; fi
+            if explicit_pch "$@"; then
+                bypass exp "$@"
+            elif [[ $? == 2 ]]; then
+                bypass unk "$@"
+            fi
             bypass oth "$@" ;;
     esac
 done
@@ -80,7 +110,6 @@ if [[ $HGL_AI_CXX_HOST == linux ]]; then
     # object and depfile. Only a successful, marker-free probe permits reuse.
     no_implicit_pch() {
         local -a args=() result
-        local pattern='^#pragma GCC pch_preprocess[[:blank:]]+"([^"\\]|\\.)+"[[:blank:]]*$'
         while (( $# )); do
             case "$1" in
                 -o|-MF|-MT|-MQ) shift || return 1 ;;
@@ -92,17 +121,28 @@ if [[ $HGL_AI_CXX_HOST == linux ]]; then
         done
         # Without -MD, GCC can append dependency rules to files named in
         # the environment. Only the real compilation may use those settings.
-        # Stream every prefix match to the strict check. A lookalike can
-        # precede the real marker. Only a clean probe with no prefix may hit.
+        # GCC can only use a PCH before the first C++ token. After that,
+        # even an exact marker can be text inside a raw string. Keep scanning
+        # past lookalike directives. GCC quotes the path without escaping it.
         (
             unset DEPENDENCIES_OUTPUT SUNPRO_DEPENDENCIES || exit 1
             exec "$compiler" "${args[@]}" -E -fpch-preprocess
         ) 2>/dev/null |
-            LC_ALL=C grep '^#pragma GCC pch_preprocess' |
-            LC_ALL=C grep -Eq "$pattern"
+            LC_ALL=C awk '
+                !source && /^#pragma GCC pch_preprocess[[:blank:]]+".+"[[:blank:]]*$/ {
+                    marker = 1
+                    exit
+                }
+                /^#pragma GCC pch_preprocess/ { prefix = 1 }
+                !source && /^[[:blank:]]*[^#[:blank:]]/ { source = 1 }
+                END {
+                    if (marker) exit 42
+                    if (prefix) exit 1
+                }
+            '
         result=("${PIPESTATUS[@]}")
-        [[ ${result[2]} == 0 ]] && return 2
-        [[ ${result[0]} == 0 && ${result[1]} == 1 && ${result[2]} == 1 ]]
+        [[ ${result[1]} == 42 ]] && return 2
+        [[ ${result[0]} == 0 && ${result[1]} == 0 ]]
     }
     no_implicit_pch "$@" || {
         [[ $? != 2 ]] || bypass imp "$@"

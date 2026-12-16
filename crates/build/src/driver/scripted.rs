@@ -376,7 +376,7 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
             };
             std::fs::write(
                 Path::new(scratch).join("ccache.stats"),
-                "#hgl:exp\n".repeat(calls),
+                "#\0:exp\n".repeat(calls),
             )
             .unwrap();
             if fails && step.name == "sdk-sanitize" {

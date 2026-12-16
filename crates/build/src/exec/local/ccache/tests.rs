@@ -27,6 +27,11 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
                 [ "$*" = 'module.cpp -E -fpch-preprocess' ] || exit 1
                 case "$PROBE" in
                     pch) echo '#pragma GCC pch_preprocess "header.h.gch"' ;;
+                    quoted) echo '#pragma GCC pch_preprocess "our"header.h.gch"' ;;
+                    raw)
+                        echo 'auto s = R"('
+                        echo '#pragma GCC pch_preprocess "raw.gch"'
+                        echo ')";' ;;
                     prefix) echo '#pragma GCC pch_preprocess_extra "ordinary"' ;;
                     prefix_then_pch)
                         echo '#pragma GCC pch_preprocess_extra "ordinary"'
@@ -56,6 +61,8 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
     for (host, key, value) in [
         ("linux", "PROBE", "ordinary"),
         ("linux", "PROBE", "pch"),
+        ("linux", "PROBE", "quoted"),
+        ("linux", "PROBE", "raw"),
         ("linux", "PROBE", "prefix"),
         ("linux", "PROBE", "prefix_then_pch"),
         ("linux", "PROBE", "unquoted"),
@@ -102,14 +109,14 @@ fn gcc_tools_are_keyed_and_compiler_failure_is_final() {
             fs::remove_file(key).unwrap();
         } else {
             assert!(!key.exists());
-            let marker = if matches!(value, "pch" | "prefix_then_pch") {
+            let marker = if matches!(value, "pch" | "quoted" | "prefix_then_pch") {
                 "imp"
             } else {
                 "oth"
             };
             assert_eq!(
                 fs::read_to_string(root.join(LOG)).unwrap(),
-                format!("#hgl:{marker}\n")
+                format!("#\0:{marker}\n")
             );
             fs::remove_file(root.join(LOG)).unwrap();
         }
@@ -133,6 +140,39 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
             (&["-o", "-Wp,-include-pch,force.pch"], "oth"),
             (&["-Wp,-include,ordinary.h"], "oth"),
             (&["-Wp,-dependency-file,-include-pch,-MT,ordinary.o"], "oth"),
+            (
+                &[
+                    "-Xclang",
+                    "-fdebug-compilation-dir",
+                    "-Xclang",
+                    "-include-pch",
+                ],
+                "oth",
+            ),
+            (&["-Wp,-dependency-file,,-include-pch,force.pch"], "oth"),
+            (&["-Wp,-MD,-include-pch"], "oth"),
+            (&["@flags.rsp"], "unk"),
+            (&["-Xclang", "-unknown", "-Xclang", "-include-pch"], "unk"),
+            (
+                &[
+                    "-Xclang",
+                    "-dependency-file",
+                    "-Wp,-include-pch,force.pch",
+                    "-Xclang",
+                    "deps.d",
+                ],
+                "exp",
+            ),
+            (
+                &[
+                    "-Xclang",
+                    "-dependency-file",
+                    "-Wp,-D,DUMMY",
+                    "-Xclang",
+                    "-include-pch",
+                ],
+                "oth",
+            ),
             (
                 &["-Xclang", "-dependency-file", "-Xclang", "-include-pch"],
                 "oth",
@@ -178,10 +218,55 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
             );
             let record = fs::read_to_string(&log).unwrap();
             assert!(record.len() <= "# bypass\n".len());
-            assert_eq!(record, format!("#hgl:{reason}\n"), "{flags:?}");
+            assert_eq!(record, format!("#\0:{reason}\n"), "{flags:?}");
             fs::remove_file(&log).unwrap();
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Apple Clang"]
+fn apple_forwarding_and_response_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let launcher = publish(&root).unwrap();
+    let output = replay_shell()
+        .current_dir(&root)
+        .env("CXX", launcher)
+        .env("HGL_AI_REAL_CXX", "/usr/bin/clang++")
+        .env("HGL_AI_CXX_HOST", "macos")
+        .env("HGL_AI_CCACHE", "/usr/bin/false")
+        .env("CCACHE_STATSLOG", root.join(LOG))
+        .arg("-ec")
+        .arg(r#"
+            echo '#define PCH_VALUE 17' > force.h
+            echo 'static_assert(PCH_VALUE == 17, "missing PCH");' > unit.cpp
+            echo 'int f() { return 3; }' > ordinary.cpp
+            "$CXX" -x c++-header force.h -o force.pch
+            if "$HGL_AI_REAL_CXX" -c unit.cpp 2>/dev/null; then exit 1; fi
+            "$CXX" -c unit.cpp -o output.o -Xclang -dependency-file -Wp,-include-pch,force.pch -Xclang deps.d -Xclang -MT -Xclang output.o
+            grep -q '^output.o:' deps.d
+            "$CXX" -c ordinary.cpp -Xclang -dependency-file -Wp,-D,DUMMY -Xclang -include-pch -Xclang -MT -Xclang ordinary.o
+            grep -q '^ordinary.o:' ./-include-pch
+            "$CXX" -c ordinary.cpp -Xclang -fdebug-compilation-dir -Xclang -include-pch
+            echo '-include-pch force.pch' > flags.rsp
+            "$CXX" -c unit.cpp @flags.rsp
+        "#)
+        .output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = fs::read(root.join(LOG)).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&log),
+        "#\0:exp\n#\0:oth\n#\0:oth\n#\0:unk\n"
+    );
+    let stats = parse(&log);
+    assert_eq!(stats.uncacheable, 4);
+    assert_eq!(stats.breakdown, None);
 }
 
 fn replay_shell() -> Command {
@@ -230,7 +315,7 @@ int main() { puts(captured); }
     );
     assert_eq!(
         fs::read_to_string(work.join(LOG)).unwrap(),
-        "#hgl:imp\n#hgl:imp\n"
+        "#\0:imp\n#\0:imp\n"
     );
 }
 

@@ -344,9 +344,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   Explicit requests include `-include-pch`, a forced PCH file or the compiler
   recipe's `-Winvalid-pch` with `-include`. They do not prove a PCH loaded.
   Only a positive GCC preprocessing marker counts as implicit. A plain forced
-  include or inconclusive probe counts as another bypass. Missing breakdowns
-  are unknown, including on older summaries. No compiler arguments or paths
-  are reported in these counts.
+  include or inconclusive probe counts as another bypass. Opaque arguments
+  such as response files leave the breakdown unknown and keep the aggregate
+  counts. Missing breakdowns are unknown, including on older summaries.
+  No compiler arguments or paths are reported in these counts.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
   `CARGO_TARGET_DIR` and `TMPDIR`. Local task runs reuse one Cargo target and intermediate
   directory per checkout path and selected toolchain, across commits and dirty edits.
