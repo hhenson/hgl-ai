@@ -305,17 +305,28 @@ repository per day.
   The console viewer needs read access to `HGL_STATE/dispatch.idle`.
 - `caps` holds the coordinator observation time, cadence, note cursor, pending assignments
   and per-repository limits, counts, tasks without PRs and PR heads with reasons.
-  Clean PRs waiting for a gate or landing free capacity (ROLE-26). The controller
-  policy and idle report show totals at observation time. After two intervals the
-  row expires. Only the coordinator writes it. Reload the hub grants on upgrade.
-  `pick-worker` and `assign` include subsequent assignments and recheck the
-  capped repository's open PRs and mutable Land evidence. The publishing CLI,
-  bridge or sequence responder holds `lock.dispatch.assign` through broker
-  acknowledgement. A caller timeout can leave a publish in flight.
-  Each implementor holds one task until clean by default. Set `max_active` and
-  `free_when` (`ready`, `clean` or `closed`) in `[github.implementor_pool]`.
-  `--second-task REASON` overrides the seat limit independently of `--over-cap`.
-  The decision log records both reasons together as an attempt before publication.
+  The current implementation excludes clean and exempt PRs from its capacity
+  total. Its published count and idle report can therefore show room despite a
+  full policy cap; they are not full-lifecycle admission authority. Enforcement
+  and corrected reporting remain pending #2268. Until verified deployed, the
+  controller reconciles all unlanded work and concrete exceptions itself.
+  ROLE-26 requires each feature to retain capacity through landing, including
+  clean review and gate waits. Balance intake against actual landings and
+  downstream capacity. Stack on Ready to expose conflicts early; withdraw items
+  requiring fundamental rework, record why, retain their slots, restack successors
+  and block dependents. Re-entry needs a new canonical Ready at the corrected head.
+  After two intervals the row expires. Only the coordinator writes it. Reload hub
+  grants on upgrade. `pick-worker` and `assign` include subsequent assignments and
+  recheck open PRs and mutable Land evidence under the current implementation.
+  The publishing CLI, bridge or sequence responder holds `lock.dispatch.assign`
+  through broker acknowledgement. A timeout can leave a publish in flight.
+  Configure `max_active` and explicit `free_when = "closed"` in
+  `[github.implementor_pool]` to retain tasks through landing. The current code
+  default remains `clean`; #2268 tracks the default, legacy settings and deployment.
+  Early seat release does not authorize admission against occupied repository
+  slots. `--second-task REASON` overrides the seat limit independently of
+  `--over-cap`; both require the concrete current landing-blocker justification
+  under ROLE-26. The decision log records both reasons before publication.
 - On each complete PR observation the coordinator checks each repository in
   `[fleet.open_prs]`. Below cap, a free implementor in the configured pool starts
   a repository incident. Optional `[fleet.intake_seats]` entries narrow the pool

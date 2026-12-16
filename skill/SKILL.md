@@ -139,6 +139,16 @@ Use the JSON body below for `receipt`.
 
 ## Rules
 
+- Owner rule 2026-12-15 (#2268): a feature holds its work slot until landing,
+  including review-clean and build/gate/landing waits. The controller balances new
+  implementation against landings and downstream capacity. Only recorded fixes
+  for a current general or specific landing blocker may exceed caps. On Ready,
+  stack PRs in delivery order and resolve conflicts early; preserve exact-head
+  review and exact-tree gate requirements. This supersedes early slot release.
+  If integration requires fundamental rework, remove the item from the landing
+  stack and return it for correction while retaining its work slot. Restack affected
+  successors, block dependent items and refresh affected evidence. Re-enter on Ready
+  at the corrected exact head with the required reviews and gates.
 - Standing principles (all roles; hgl-ai `docs/roles.md`). HPH, 2026-11-30 (hgl-ai#466):
   "we should always work on improving consistency and tooling to reduce errrors". Flag a
   recurring error or manual step; its fix is a gate, check or automation, not a note or
@@ -268,8 +278,10 @@ the exact head on current forge `main`:
    (`hgl-ai state get mode`) and dispatch holds (`hgl-ai hold list`); applicable BUILD-15
    verdicts, tier label and stack order; `hgl-ai land pending`; and prerequisite 9 (batch
    policy: read the repository's open PRs on the forge and, when `batch_landing = true`,
-   confirm no other open PR also passes prerequisites 1–7, else batch per `docs/roles.md`,
-   Batch landing; when `batch_landing = false`, land singly in clean-receipt order).
+   exclude withdrawn and dependency-blocked PRs and verify that no other eligible PR
+   passes prerequisites 1–7, else batch per `docs/roles.md`,
+   Batch landing; when `batch_landing = false`, land singly in Ready stack order
+   for stacked PRs, using clean-receipt order only for independent PRs outside a stack).
    Record each blocker or manual verification with `hgl-ai decision add`. Never send a
    Land ask from receipts and build evidence alone while any other prerequisite is
    unverified or failing.
