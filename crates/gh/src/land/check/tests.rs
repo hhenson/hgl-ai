@@ -7,6 +7,8 @@ use crate::forge::ChangedPath;
 use hgl_ai_proto::Kind;
 use serde::Deserialize;
 
+mod neon;
+
 const FIXTURE: &str = include_str!("fixtures/recorded.json");
 const OTHER: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -2006,30 +2008,6 @@ fn an_absent_reviewer_needs_a_matching_send_time_identity() {
     assert!(seats.review_identity(&note, &r, true));
     r.model = "gpt-6.2-sol".into();
     assert!(!seats.review_identity(&note, &r, true));
-}
-
-#[test]
-fn neon_clean_needs_a_verified_reviewer_identity() {
-    let mut r = crate::state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
-    r.family = Family::Gemini;
-    r.model = "gemini-4-neon".into();
-    let mut note = Note::new(
-        r.reviewer.clone(),
-        Seat::new("controller").unwrap(),
-        Kind::Receipt,
-        "",
-    );
-    let mut live = Seats::default();
-    assert!(!live.review_identity(&note, &r, false));
-    note.receipt_identity = Some((Role::Reviewer, "gemini".into(), r.model.clone()));
-    assert!(!live.review_identity(&note, &r, false));
-    assert!(live.review_identity(&note, &r, true));
-    live.insert("r1", Role::Reviewer, Family::Gemini);
-    live.models
-        .insert("r1".into(), vec!["gemini-4-carbon".into()]);
-    assert!(!live.review_identity(&note, &r, false));
-    note.receipt_identity = Some((Role::Implementor, "gemini".into(), r.model.clone()));
-    assert!(!live.review_identity(&note, &r, true));
 }
 
 #[test]

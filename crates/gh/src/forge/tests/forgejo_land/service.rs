@@ -14,8 +14,8 @@ use hgl_ai_install::{
 use hgl_ai_proto::{Kind as NoteKind, Note, Seat, build::verdict_key};
 use std::collections::BTreeMap;
 
-mod neon;
 mod reconciliation;
+mod review_neon;
 
 const SOL: (&str, &str) = ("r1", "gpt-6.2-sol");
 const ASTRA: (&str, &str) = ("r2", "gpt-6.3-astra");
