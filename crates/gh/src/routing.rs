@@ -1120,11 +1120,23 @@ impl Facts<'_> {
                 }) {
                     return Ok(Action::AlreadyRouted);
                 }
-                if gpt
-                    && let action @ Action::Review { .. } =
-                        pick_for_tier(requirement, Some(Model::Neon), None).await?
-                {
-                    return Ok(attach_blocking_threads(action, blocking_threads));
+                if gpt {
+                    let neon = pick_for_tier(requirement, Some(Model::Neon), None).await?;
+                    // A full prior reviewer requires a controller decision even
+                    // when another model has room for a new first review.
+                    if matches!(
+                        neon,
+                        Action::Review { .. }
+                            | Action::Forward {
+                                ready: Some(ReadyHandoff {
+                                    reason: ReadyReason::PriorReviewerFull,
+                                    ..
+                                }),
+                                ..
+                            }
+                    ) {
+                        return Ok(attach_blocking_threads(neon, blocking_threads));
+                    }
                 }
                 let action = pick_for_tier(requirement, gpt.then_some(Model::Sol), None).await?;
                 attach_blocking_threads(action, blocking_threads)
@@ -6035,6 +6047,55 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn full_prior_neon_escalates_even_with_sol_free() {
+        let fx = Fixture::new(&["alpha"]);
+        let (old, head) = ("a".repeat(40), "b".repeat(40));
+        let (mut s, mut infos) = (fx.s.clone(), Vec::new());
+        crate::testutil::pin_reviewer(&mut s, "alpha", "r2");
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[
+                (7, &head, "codex/q980-fix"),
+                (8, &head, "other"),
+                (9, &head, "next"),
+            ],
+            &[(980, "codex/q980-fix")],
+        );
+        f.trees[0].families = vec![Family::Gpt];
+        let seats = &mut f.hosts[0].seats;
+        seats[0].family = Family::Gpt;
+        seats[0].model = "gpt-6.2-sol".into();
+        seats[1].runtime = hgl_ai_proto::Runtime::Agy;
+        seats[1].model = "gemini-4-neon".into();
+        let neon = seats[1].seat.clone();
+        let key = |issue| TaskKey {
+            repo: "alpha".into(),
+            issue,
+        };
+        for (issue, sha) in [(7, old), (8, head.clone()), (9, head.clone())] {
+            f.history
+                .pulls
+                .entry(key(issue))
+                .or_default()
+                .reviews
+                .insert((sha, neon.clone()), issue);
+        }
+        f.history.keep_current(&f.pulls);
+        let n = ready(980, &head);
+        let action = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
+        assert!(
+            matches!(&action, Action::Forward {
+            ready: Some(ReadyHandoff { reason: ReadyReason::PriorReviewerFull, prior: Some(prior), .. }), ..
+        } if prior == &neon),
+            "{action:?}"
+        );
+        f.history.pulls.remove(&key(7));
+        let fallback = fx.run(f.plan(&fx.gh, &n)).await.unwrap();
+        assert!(matches!(fallback, Action::Review {to,..} if to.as_str()=="r1"));
     }
 
     #[tokio::test]

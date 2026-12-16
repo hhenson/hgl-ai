@@ -301,6 +301,10 @@ impl Want<'_> {
     fn matches(&self, a: &Asked) -> bool {
         a.head == self.head && a.main == self.main && a.recipe == self.recipe
     }
+    fn current_dispatch(&self, d: &Dispatch, created: i64) -> bool {
+        let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+        self.matches(&d.asked) && (d.exhausted || created > cutoff)
+    }
     fn key(&self) -> String {
         verdict_key(
             self.repo,
@@ -838,11 +842,10 @@ pub(crate) async fn observe(
         recipe,
     };
     // The dispatch intent as `resolve` takes it: of this pair, and not aged out.
-    let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
     let dispatch = bus.state_get(&w.pair(platform)).await?.and_then(|e| {
         serde_json::from_str::<Dispatch>(&e.value)
             .ok()
-            .filter(|d| w.matches(&d.asked) && (d.exhausted || e.created > cutoff))
+            .filter(|d| w.current_dispatch(d, e.created))
     });
     // Another pull request's request for the same pair: its key holds the verdict.
     let origin = Want {
@@ -1076,11 +1079,38 @@ pub(crate) async fn verdict_state_checked(
 #[derive(PartialEq, Eq)]
 pub(crate) struct DispatchPass {
     pub raw: String,
+    key: String,
+    dispatch: Option<(String, u64)>,
     current: Option<u64>,
     legacy: Option<u64>,
     rerun: Option<u64>,
     run: Option<u64>,
     movement: Option<u64>,
+}
+
+/// Follow resolve's read path without taking ownership or scheduling a build.
+/// A legacy queued job has no dispatch row, so retain its ID with revision zero.
+async fn shared_dispatch(
+    bus: &Bus,
+    w: &Want<'_>,
+    value: Option<VerdictValue>,
+) -> Result<Option<(Dispatch, u64)>> {
+    let Some(platform) = verdict_platform(w.name) else {
+        return Ok(None);
+    };
+    let (entry, revision) = Box::pin(dispatch_for(bus, w, &w.pair(platform))).await?;
+    if let Some((d, e)) = entry
+        && w.current_dispatch(&d, e.created)
+    {
+        return Ok(Some((d, e.revision)));
+    }
+    if revision != 0 || value.is_some_and(|v| v.is_for(w.head, w.main)) {
+        return Ok(None);
+    }
+    let builders = Box::pin(live_builders(bus)).await?;
+    Ok(Box::pin(pending_legacy(bus, w, &builders))
+        .await?
+        .map(|d| (d, 0)))
 }
 
 /// An authorized push needs a recorded pass under its pinned recipe.
@@ -1105,17 +1135,38 @@ pub(crate) async fn dispatch_pass(
         main,
         recipe,
     };
-    let (decision, _) = Box::pin(recorded_decision(bus, Some(trees), &w)).await?;
+    let (decision, value) = Box::pin(recorded_decision(bus, Some(trees), &w)).await?;
     let stopped = || Error::LandingStopped(format!("{name} protection changed at review dispatch"));
-    let Some(VerdictState::Pass(raw)) = decision else {
-        return Err(stopped());
+    // As in resolve, local exact and same-tree judgments take precedence.
+    // Only an exact verdict can be shared via another PR or platform alias.
+    let shared;
+    let (source, raw, dispatch) = match decision {
+        Some(VerdictState::Pass(raw)) => (w, raw, None),
+        Some(_) => return Err(stopped()),
+        None => {
+            let rev;
+            (shared, rev) = Box::pin(shared_dispatch(bus, &w, value))
+                .await?
+                .ok_or_else(stopped)?;
+            let origin = dispatch_origin(&w, Some(&shared))?;
+            if (origin.pr == pr && origin.name == name)
+                || shared.repo.as_deref().is_some_and(|r| r != repo)
+            {
+                return Err(stopped());
+            }
+            let (raw, value) = Box::pin(read(bus, &origin.key(), &origin)).await?;
+            if !matches!(judged(&raw, &value, &origin), Some(VerdictState::Pass(_))) {
+                return Err(stopped());
+            }
+            (origin, raw, Some((shared.asked.id.clone(), rev)))
+        }
     };
     let pass = VerdictValue::parse(&raw)
         .filter(|v| v.recipe.is_none_or(|rev| rev == recipe))
         .ok_or_else(stopped)?;
     // Same-tree reuse may select a different head/main pair. Bind its
     // actual verdict key, keeping the ordinary mirror and rerun rules.
-    let key = verdict_key(repo, pr, name, &pass.head, &pass.main, recipe);
+    let key = verdict_key(repo, source.pr, source.name, &pass.head, &pass.main, recipe);
     let current = Box::pin(bus.verdict_get(&key)).await?;
     let legacy = if current.as_ref().is_some_and(|e| e.value.trim() == raw) {
         None
@@ -1129,14 +1180,14 @@ pub(crate) async fn dispatch_pass(
         .any(|e| e.value.trim() == raw)
     {
         // A verified rerun replaces a failure without modifying its row.
-        let (_, Some(failure)) = Box::pin(read_recorded(bus, &key, &w)).await? else {
+        let (_, Some(failure)) = Box::pin(read_recorded(bus, &key, &source)).await? else {
             return Err(stopped());
         };
         let failed = failure
             .id
             .filter(|_| failure.word == VerdictWord::Fail)
             .ok_or_else(stopped)?;
-        let hint = store::rerun::key(repo, pr, &failed);
+        let hint = store::rerun::key(repo, source.pr, &failed);
         rerun = Some(
             Box::pin(bus.verdict_get(&hint))
                 .await?
@@ -1146,6 +1197,8 @@ pub(crate) async fn dispatch_pass(
     }
     let mut proof = DispatchPass {
         raw,
+        key,
+        dispatch,
         current: current.map(|e| e.revision),
         legacy: legacy.map(|e| e.revision),
         rerun,
@@ -1495,36 +1548,34 @@ async fn resolve(
     let refill = inspect || matches!(requests, Requests::Ahead(b, _) if b.spare_only);
     let (source, mut revision) = dispatch_for(bus, w, pair).await?;
     let mut dispatch = None;
-    if let Some((mut d, e)) = source {
-        let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
-        if w.matches(&d.asked) && (d.exhausted || e.created > cutoff) {
-            // The pair is shared. Before any publisher can archive a retiring
-            // attempt, recheck its originating PR at this dispatch revision.
-            if d.retiring
-                && builds.is_some()
-                && d.repo.as_deref() == Some(w.repo)
-                && let Some(origin_pr) = d.pr
-            {
-                let Some(forge) = w.forge else {
-                    return Ok(VerdictState::Missing(Some(format!(
-                        "waiting for PR #{origin_pr} before restoring {}",
-                        d.asked.id
-                    ))));
-                };
-                if forge.open_head(w.repo, origin_pr).await?.as_deref() == Some(w.head) {
-                    revision =
-                        at_ready::release_retirement(bus, pair, &mut d, revision, lock).await?;
-                } else if origin_pr == w.pr {
-                    // A stale request for the origin must defer. A different
-                    // PR can still replace a genuinely superseded attempt.
-                    return Ok(VerdictState::Missing(Some(format!(
-                        "waiting for a current PR head before restoring {}",
-                        d.asked.id
-                    ))));
-                }
+    if let Some((mut d, e)) = source
+        && w.current_dispatch(&d, e.created)
+    {
+        // The pair is shared. Before any publisher can archive a retiring
+        // attempt, recheck its originating PR at this dispatch revision.
+        if d.retiring
+            && builds.is_some()
+            && d.repo.as_deref() == Some(w.repo)
+            && let Some(origin_pr) = d.pr
+        {
+            let Some(forge) = w.forge else {
+                return Ok(VerdictState::Missing(Some(format!(
+                    "waiting for PR #{origin_pr} before restoring {}",
+                    d.asked.id
+                ))));
+            };
+            if forge.open_head(w.repo, origin_pr).await?.as_deref() == Some(w.head) {
+                revision = at_ready::release_retirement(bus, pair, &mut d, revision, lock).await?;
+            } else if origin_pr == w.pr {
+                // A stale request for the origin must defer. A different
+                // PR can still replace a genuinely superseded attempt.
+                return Ok(VerdictState::Missing(Some(format!(
+                    "waiting for a current PR head before restoring {}",
+                    d.asked.id
+                ))));
             }
-            dispatch = Some(d);
         }
+        dispatch = Some(d);
     }
     let builders = live_builders(bus).await?;
     if value.is_none() && dispatch.is_none() && revision == 0 {

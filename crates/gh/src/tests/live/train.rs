@@ -8628,6 +8628,17 @@ async fn moved_gpt_car_recovers_delivered_and_replaces_unsent_legacy_requests() 
     moved_gpt_review("unsent").await;
 }
 
+#[tokio::test]
+async fn moved_gpt_car_refreshes_only_unsent_legacy_handoffs() {
+    moved_gpt_review("handoff delivered").await;
+    moved_gpt_review("handoff unsent").await;
+}
+
+#[tokio::test]
+async fn moved_gpt_car_drops_pending_handoff_after_coordinator_delivery() {
+    moved_gpt_review("handoff concurrent").await;
+}
+
 async fn moved_gpt_review(case: &str) {
     use hgl_ai_proto::Family;
     let Some(h) = hub() else { return };
@@ -8727,9 +8738,27 @@ async fn moved_gpt_review(case: &str) {
     if matches!(case, "delivered" | "unsent") {
         snapshot.train.pending = Some(pending_review(HEAD.into(), &head, direct.clone()));
     }
+    if case.starts_with("handoff") {
+        let mut handoff = direct.clone();
+        handoff.recipient = s.controller.clone();
+        handoff.kind = Kind::Note;
+        handoff.body = format!(
+            "Review handoff: alpha#7 at {head}\n\nFull Sol review at the new head. Follow ROLE-11 for the Astra final unless simple or small."
+        );
+        snapshot.train.pending = Some(pending_review(HEAD.into(), &head, handoff.clone()));
+        if case == "handoff concurrent" {
+            direct.sender = s.coord_seat.clone();
+            direct.recipient = neon.clone();
+        } else {
+            direct = handoff;
+        }
+    }
     train::write(&b, "alpha", &lock, &mut snapshot)
         .await
         .unwrap();
+    if matches!(case, "handoff delivered" | "handoff concurrent") {
+        b.send(&direct).await.unwrap();
+    }
     for _ in 0..2 {
         snapshot = train::read(&b, "alpha").await.unwrap();
         fx.run(train::request_review(
@@ -8764,12 +8793,16 @@ async fn moved_gpt_review(case: &str) {
         },
         "{case}"
     );
-    if case == "delivered" {
+    if matches!(
+        case,
+        "delivered" | "handoff delivered" | "handoff concurrent"
+    ) {
         assert_eq!(at_head[0].note, direct);
         lock.release().await;
         return;
     }
     let handoff = &at_head.last().unwrap().note;
+    assert!(!handoff.body.contains("Full Sol review"));
     assert_eq!(handoff.kind, Kind::Note);
     assert_eq!(handoff.recipient, s.controller);
     assert!(

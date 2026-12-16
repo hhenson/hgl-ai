@@ -3065,15 +3065,11 @@ pub async fn request_review<G: crate::exec::Gh>(
         {
             return Err(Error::Invalid("another train operation is pending".into()));
         }
-        // An older binary could persist a direct GPT merge-only request.
-        // Reconcile it against retained deliveries below, just like a
-        // concurrent coordinator request. Never replay an unsent one.
-        if p.notes[0].kind == Kind::Review {
-            let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
-            policy::gpt(&authors.families).then_some(authors)
-        } else {
-            None
-        }
+        // Older binaries persisted both direct requests and controller
+        // handoffs under the former GPT policy. Reconcile either against
+        // retained deliveries below before refreshing an unsent envelope.
+        let authors = policy::review_authors(bus, repo, car.pr, &pr.branch).await?;
+        policy::gpt(&authors.families).then_some(authors)
     } else {
         if car.review_asked.as_deref() == Some(car.head.as_str()) {
             return Ok(());

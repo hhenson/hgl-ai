@@ -334,6 +334,19 @@ async fn final_dispatch_rejudges_hosted_checks_and_path_relaxation() {
     }
 }
 
+#[tokio::test]
+async fn final_dispatch_pins_the_shared_mac_origin_and_verdict() {
+    use crate::land::check::dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH;
+    for change in [
+        "shared pass",
+        "shared rewrite",
+        "shared handoff",
+        "shared origin",
+    ] {
+        Box::pin(review_change(&BEFORE_REVIEW_LEASE_REFRESH, change)).await;
+    }
+}
+
 async fn review_change(
     point: &'static tokio::task::LocalKey<std::sync::Arc<tokio::sync::Barrier>>,
     change: &str,
@@ -354,11 +367,36 @@ async fn review_change(
         approved_first(&mut r).await;
     }
     const BUILD: &str = "20261215-101010-abc123";
-    let mac = verdict_key("alpha", 7, "macos", &r.head, &r.fx.repos.base, r.rev);
-    if matches!(
-        change,
-        "unchanged" | "unchanged final" | "macos" | "handoff" | "run handoff"
-    ) {
+    let shared = change.starts_with("shared ");
+    let (origin, platform) = if shared { (8, "mac") } else { (7, "macos") };
+    let mac = verdict_key("alpha", origin, platform, &r.head, &r.fx.repos.base, r.rev);
+    let shared_dispatch = async |pr: u64| {
+        use sha2::{Digest, Sha256};
+        let pair = Sha256::digest(format!(
+            "alpha {} {} r{} macos",
+            r.head, r.fx.repos.base, r.rev
+        ));
+        let intent = json!({
+            "asked": {"head": r.head, "main": r.fx.repos.base, "recipe": r.rev,
+                      "id": BUILD, "builder": "builder", "asks": 1},
+            "sent": true, "repo": "alpha", "pr": pr, "name": "mac"
+        });
+        r.b.state_put(
+            &format!("gate.build.{}", hex::encode(&pair[..16])),
+            &intent.to_string(),
+        )
+        .await
+        .unwrap();
+    };
+    if shared {
+        Box::pin(shared_dispatch(origin)).await;
+    }
+    if shared
+        || matches!(
+            change,
+            "unchanged" | "unchanged final" | "macos" | "handoff" | "run handoff"
+        )
+    {
         r.s.gates
             .get_mut("alpha")
             .unwrap()
@@ -432,9 +470,18 @@ async fn review_change(
         });
     } else if matches!(
         change,
-        "unchanged" | "unchanged final" | "unchanged standard"
+        "unchanged" | "unchanged final" | "unchanged standard" | "shared pass"
     ) {
         // Control with the same dispatch pause.
+    } else if matches!(change, "shared rewrite" | "shared origin") {
+        let old = r.b.verdict_get(&mac).await.unwrap().unwrap().value;
+        if change == "shared origin" {
+            let other = verdict_key("alpha", 9, platform, &r.head, &r.fx.repos.base, r.rev);
+            r.b.verdict_put(&other, &old).await.unwrap();
+            Box::pin(shared_dispatch(9)).await;
+        } else {
+            r.b.verdict_put(&mac, &old).await.unwrap();
+        }
     } else if change == "reclassified" {
         r.fx.fake.set(|s| s.set_labels(42, &["complexity:complex"]));
     } else if change == "head" {
@@ -443,13 +490,13 @@ async fn review_change(
         r.b.verdict_put(&mac, &format!("{} {} fail", r.head, r.fx.repos.base))
             .await
             .unwrap();
-    } else if matches!(change, "handoff" | "run handoff") {
+    } else if matches!(change, "handoff" | "run handoff" | "shared handoff") {
         use hgl_ai_proto::build::{BUILD_VERSION, move_key, reply_seat, run_key};
         let movement = json!({
             "through": 1, "from": "builder", "to": "replacement",
             "job": {
-                "v": BUILD_VERSION, "id": BUILD, "repo": "alpha", "issue": 7,
-                "head": r.head, "base": r.fx.repos.base, "recipe_rev": r.rev, "verdict": "macos",
+                "v": BUILD_VERSION, "id": BUILD, "repo": "alpha", "issue": origin,
+                "head": r.head, "base": r.fx.repos.base, "recipe_rev": r.rev, "verdict": platform,
                 "reply_to": reply_seat(BUILD).unwrap(), "requester": "controller"
             }
         });
@@ -539,9 +586,10 @@ async fn review_change(
             | "hosted pass"
             | "hosted optional"
             | "hosted advisory"
+            | "shared pass"
     ) {
-        r.round().await;
-        r.assert_once().await;
+        Box::pin(r.round()).await;
+        Box::pin(r.assert_once()).await;
         return;
     }
     assert_eq!(r.fx.repos.main(), r.fx.repos.base, "{change}");
