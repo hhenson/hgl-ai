@@ -204,7 +204,7 @@ async fn neon_routed_copy_cannot_claim_an_unrelated_approved_sequence() {
 }
 
 #[tokio::test]
-async fn neon_dispatch_rechecks_the_ruling_and_astra_binding_after_recording_the_push() {
+async fn neon_dispatch_rechecks_the_ruling_reviewer_bindings_and_contributors() {
     use crate::land::check::dispatch_fixture::{AFTER_DISPATCH_READS, AFTER_START_PUSH};
     use std::sync::Arc;
     use tokio::sync::Barrier;
@@ -214,6 +214,8 @@ async fn neon_dispatch_rechecks_the_ruling_and_astra_binding_after_recording_the
         (&AFTER_START_PUSH, "effort"),
         (&AFTER_DISPATCH_READS, "answer"),
         (&AFTER_DISPATCH_READS, "effort"),
+        (&AFTER_DISPATCH_READS, ASTRA.0),
+        (&AFTER_DISPATCH_READS, "r3"),
     ] {
         let mut r = Box::pin(Rig::new()).await;
         approved_first(&mut r).await;
@@ -229,8 +231,23 @@ async fn neon_dispatch_rechecks_the_ruling_and_astra_binding_after_recording_the
             let (mut thread, rev) = r.b.thread_get::<Value>(THREAD).await.unwrap().unwrap();
             thread["answer"]["note"] = "Do not use Neon".into();
             r.b.thread_put(THREAD, &thread, rev).await.unwrap();
-        } else {
+        } else if change == "effort" {
             reviewers(&r, "low").await;
+        } else {
+            // A coordinator round can add a reviewer to the task ledger
+            // without a new note or any change to the author families.
+            let tree = serde_json::from_value(json!({
+                "host":"lab1", "seat":change, "task":{"repo":"alpha","issue":7},
+                "path":"fixture", "families":["gpt"], "created_at":"20261201T000000Z"
+            }))
+            .unwrap();
+            let coord =
+                Bus::connect_with(r.b.url(), hgl_ai_bus::parse_credential(&r.coord).unwrap())
+                    .await
+                    .unwrap();
+            crate::authors::record_round(&coord, &[], &[tree])
+                .await
+                .unwrap();
         }
         tokio::join!(barrier.wait(), pass);
         assert_eq!(r.fx.repos.main(), r.fx.repos.base, "{change}");

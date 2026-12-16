@@ -3256,9 +3256,16 @@ impl DispatchReview<'_> {
         let Some(prior) = &f.neon else {
             return Ok(true);
         };
-        let Some(Ok(receipts)) = &f.receipts else {
+        let (Some(Ok(receipts)), Some(Ok(authors))) = (&f.receipts, &f.authors) else {
             return Ok(false);
         };
+        // A coordinator ledger update can make either reviewer a contributor
+        // without changing the author families or advancing the Notes stream.
+        let bound =
+            crate::authors::bound(bus, repo, f.pr.number, &f.pr.branch, self.closes).await?;
+        if bound.families != *authors || bound.seats != f.author_seats {
+            return Ok(false);
+        }
         let now =
             policy::NeonFirst::read(bus, self.settings, repo, f.pr.number, &f.pr.head).await?;
         Ok(now.is_some_and(|now| now.still_covers(prior, receipts, None)))
