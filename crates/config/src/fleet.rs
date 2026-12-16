@@ -134,7 +134,7 @@ pub fn default_owner_only() -> Vec<String> {
     [
         "specification and language rulings",
         "release tags",
-        "force-merges of owner-authored pull requests (prepare the exact command)",
+        "registering and requesting owner-authored merges through the sole lander",
         "installs and credentials",
         "budget and mode changes",
         "deploys that need host sudo (the operator session's)",

@@ -1264,7 +1264,7 @@ note = "console phases"
             "Worker pool: none",
             "Reviewer pools: none; route every review by hand",
             "specification and language rulings",
-            "force-merges of owner-authored pull requests (prepare the exact command)",
+            "registering and requesting owner-authored merges through the sole lander",
         ] {
             assert!(p.contains(needle), "missing {needle:?} in\n{p}");
         }
@@ -1448,7 +1448,12 @@ note = "console phases"
             "require a later clean Astra final",
             "one Astra wide review per five Sol-only landings per repo",
             "Other authors require an independent family",
-            "prepare the owner's exact force-merge command",
+            "Check every Ready and final review request, including automatic routes",
+            "approved predecessor heads in order and resulting tree",
+            "Repeat on predecessor changes. Supplement or replace incomplete or stale requests",
+            "Only the owner registers and requests through the verified sole lander",
+            "record the blocker and stop cutover",
+            "Each replacement needs separate owner approval",
             "for the interval each tick line below names",
             "exactly one canonical Ready comment at the full current head",
             "not `train status`",

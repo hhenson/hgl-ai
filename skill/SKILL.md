@@ -241,13 +241,16 @@ notes; never run `note wait`. Each turn starts from `hgl-ai decision tail`,
 turn's transcript. On a `tick` when the runbook's status cadence says a
 report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
-blocked, backlog changes. Judge each receipt at its exact head on the
-current `main`. Follow ROLE-11. GPT-only work needs clean Sol at this head,
-then clean Astra unless the task is simple or the diff small. Other work
-needs an independent family. The forge's `main` is
-protected and only the operator, as the lander, merges. Ask for one landing at a time
-only after every Land prerequisite in `skill/controller-runbook.md` tick step 9 holds at
-the exact head on current forge `main`:
+blocked, backlog changes. Check every Ready and final review route against
+the selected projection per tick step 1, including after restacks. Judge
+receipts on that projection. Follow ROLE-11. GPT-only work needs clean Sol
+at the exact head, then clean Astra unless the task is simple or the diff small. Other work
+needs an independent family. Only the lander merges to protected `main`.
+For owner-authored PRs follow the protected procedure in
+`skill/hgl-landing/SKILL.md`. Never send an ordinary Land ask for them.
+For ordinary PRs ask for one landing at a time. First verify every Land
+prerequisite in `skill/controller-runbook.md` tick step 9 at the exact
+head on current forge `main`.
 1. Follow the receipt procedure in `skill/controller-runbook.md` for BUILD-15.
    With `ahead` enabled, wait for an ordinary clean successor's projection.
    An out-of-queue request can start a standalone build. For a successor,
@@ -385,9 +388,12 @@ prompt, use these items:
 changes together. Report to the controller by `note` and file follow-up issues,
 P1 immediately at top priority. No PR receipt is due for this audit.
 
-Fresh context per review; the bridge has merged `head` onto
-`main` in `$HGL_AI_TASK_DIR/src`. Write adversarial programs, accepting and
-rejecting, with native runtime checks; check the status label of every rule
+The bridge starts a fresh review on `main` plus `head` in
+`$HGL_AI_TASK_DIR/src`. For stacked work reproduce the approved ordered
+predecessors and PR on the specified main. Review that tree and record
+the exact inputs and tree in `evidence`. Report missing context or a
+mismatch to the controller before proceeding. Write accepting and rejecting
+adversarial programs with native runtime checks. Check the status label of every rule
 the change relies on. Copy the PROTO-19 JSON object below into `receipt.json`
 in your task directory. Use the bare repository name, full PR head and reviewed
 main, your seat, and the family and exact model from the turn header. Set the

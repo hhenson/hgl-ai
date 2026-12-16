@@ -37,10 +37,20 @@ repair if only the active copy exists. Verify both copies after writing.
   useful. Withdraw stale or out-of-order asks before asking for the new
   front. Apply stack order on both manual and automated paths. Use clean
   receipt order only for independent work outside a stack.
-- Record the exact reviewed head, main, approved predecessor and projected
-  tree. On predecessor or head changes reproject successors and refresh
-  affected reviews unless ROLE-11 carry is proven. Route hand resolutions
-  for review. Allow eligible protected `at_ready` builds alongside review
+- At routing, each tick and before counting a receipt, the controller checks
+  every Ready and final review request, including automatic Astra finals and
+  replacement reviewers. Recompute the approved projection from live Forge
+  main, the ordered predecessor heads and the PR head. Check the request
+  against those exact commits and the resulting tree. A routing decision
+  alone gives no proof of the checkout.
+- Send the verified projection to the assigned reviewer if context is
+  missing. Replace a wrong request using `--kind review --issue PR` at
+  the full head. Require the reviewer to reproduce and review that tree
+  and record the inputs and tree in the receipt evidence. Stop on conflicts
+  or mismatches. Repeat for affected successors whenever a head or
+  predecessor changes, lands or moves. Refresh affected reviews unless
+  ROLE-11 carry is proven. Route hand resolutions for review.
+- Allow eligible protected `at_ready` builds alongside review
   under ROLE-10 and BUILD-15 (default unless disabled). Require clean
   review and applicable exact-tree protection before handoff. While
   #2274 is pending, compare the coordinator projection with the approved
@@ -56,6 +66,28 @@ repair if only the active copy exists. Verify both copies after writing.
   withdrawal holds. Require refreshed review and gates, including a rebuilt
   batch head and its own evidence for affected batches.
 
+## Owner-authored PRs
+
+Ordinary Land refuses owner authorship even after registration. Never
+send an ordinary ask or prepare a direct force-merge. Before L2 cutover,
+verify the protected path in isolation under #2153 comment 77140 and
+#2322. Both Forge main push and merge allowlists must name only the lander.
+If the route is unavailable or unverified, record the blocker, stop the
+handoff and keep cutover disabled. Each assigned replacement needs its own
+owner authorization and genuine task attribution. It cannot prove this path.
+
+After verification and authorized activation, the owner registers the real
+task and PR. Verify attribution before counting reviews. The controller
+checks all applicable prerequisites in tick step 9 and hands the evidence
+to the owner. Only the owner issues the distinct protected request. Bind
+the owner decision and request to the repository, PR, exact head, live main
+and resulting tree. The sole lander holds the repository lease and rechecks
+that binding, attribution, ROLE-11 review, required sign-off, current
+Linux and macOS protection for that tree, holds and all other applicable
+prerequisites immediately before merging. Stop on stale or missing evidence.
+Reconcile the request and merge before retrying. Verify step 5 below.
+Runbook publication remains a separate owner action.
+
 ## Land and reconcile
 
 1. At the approved position, verify the exact head, live Forge main, and
@@ -64,11 +96,9 @@ repair if only the active copy exists. Verify both copies after writing.
    only when it verifies against the live landing tree. Reuse valid evidence
    and request only missing gates. A different projection calls for
    reconciliation before another dispatch.
-2. Run `hgl-ai land check REPO PR HEAD`. For owner-authored PRs the
-   controller verifies every applicable prerequisite under tick step 9.
-   Prerequisite 7 refuses these authors by design. Give the owner the exact
-   force-merge command with verified evidence and stop without a Land ask.
-   For ordinary PRs require all nine prerequisites before proceeding.
+2. Run `hgl-ai land check REPO PR HEAD`. For owner-authored PRs stop
+   here and follow the protected procedure above. For ordinary PRs
+   require all nine prerequisites in tick step 9 before proceeding.
 3. The controller sends an authenticated note to `operator` beginning
    `Land: REPO#PR head SHA` with `Builds: PLATFORM ID, ...` or
    `Builds: none` only where the protocol permits. Verify the exact retained
@@ -104,8 +134,10 @@ Verify these transitions without a status prompt.
   recipe, reuse matching verdicts and request only missing gates.
   Test both a completed Ready gate and one still running without
   duplicating work.
-- A newer head or a changed predecessor triggers a new projection.
-  Identical-tree evidence can carry. A changed tree needs matching evidence.
+- A routed Ready and an automatic final review both omit the prefix.
+  Verify that the controller supplies it and rejects a main-only receipt
+  for a different tree. Change a predecessor under the same PR head and
+  repeat. Require fresh evidence unless ROLE-11 and BUILD-15 permit reuse.
 - A withdrawn item keeps its slot and its true dependents wait while eligible
   independent work advances. Its corrected Ready head can rejoin.
 - A green exact position becomes an actionable landing once. A retry
@@ -115,7 +147,8 @@ Verify these transitions without a status prompt.
 Track canonical Ready to stack admission, clean review to dispatch
 for gates still missing at review,
 and actionable handoff to merge. Report the actual blocker for a waiting
-PR. Follow #2153 per repository. Stop retained script execution before
+PR. Follow #2153 per repository. Block cutover until the owner-authored
+path above is proven. Stop retained script execution before
 enabling the service. Confirm service stop and lease release before manual
 rollback. Record a refused ask without landing writes and one protected
 merge with matching Forge, hub and mirror SHA, one ledger entry and one

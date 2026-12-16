@@ -489,9 +489,11 @@ since the epoch; the tick itself without one), and the periodic report for it st
 `Periodic status for <interval>`, so a landing report never counts as periodic.
 
 **Owner-only.** The controller escalates `[fleet] owner_only` and never does it.
-Default: specification and language rulings, release tags, force-merges of
-owner-authored PRs (prepare the exact command), installs and credentials, budget and
-mode changes, and manual deploys that need host sudo (the operator session's).
+Defaults include specification and language rulings, release tags, registration
+and requests for owner-authored merges through the sole lander, installs and
+credentials, budget and mode changes, and manual deploys that need host sudo
+(the operator session's). Follow [the protected owner procedure](../skill/hgl-landing/SKILL.md#owner-authored-prs).
+Stop publication if an explicit policy still directs a force-merge.
 After [hub deployment setup](install-profiles.md#hub-deployment) the dedicated
 account handles routine landed updates. The controller can trigger a check
 and receives failure notices. A failed rollback or unverified restoration
