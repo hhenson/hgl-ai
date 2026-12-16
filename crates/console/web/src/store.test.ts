@@ -231,6 +231,7 @@ describe("Store", () => {
   it("shows a paused turn after its heartbeat expires, and flags a main laptop", () => {
     const { s } = store();
     s.put("HGL_STATE", "tasks", tree("w1", 7));
+    s.put("HGL_HOSTS", "bridge.primary.a", JSON.stringify({ host: "primary", bridge: { id: "a" }, seats: [] }), NOW, false, 1);
     s.put("HGL_STATE", "power", JSON.stringify([
       { bridge: { host: "lab1", seats: [{ seat: "w1", turn: { task: { repo: "alpha", issue: 7 } } }], power: { state: "presumed-asleep" } } },
       { bridge: { host: "primary", main_node: true, portable: true, seats: [] } }
@@ -660,6 +661,36 @@ describe("builders and seat waiting telemetry", () => {
 
   const reservation = (revision: number, effective_at = 1000): PowerObservation => ({ source: "power", revision, effective_at });
 
+  it.each(["power", "hosts"] as const)("resolves %s revisions across feeds before comparing lane heartbeats", source => {
+    const { s, capture, member, key, check } = powerFixture("builder");
+    const observed = (revision: number): PowerObservation => source === "power" ? reservation(revision) : { source, revision };
+    const { buildersSnapshot } = capture("awake", observed(12));
+    const other = capture("awake", source === "power" ? { source: "hosts", revision: 7 } : reservation(7)).buildersSnapshot.builders[0];
+    buildersSnapshot.builders[0].updated_at = "20261128T095001Z";
+    other.updated_at = "20261128T095002Z";
+    other.running = buildersSnapshot.builders[0].running.splice(0);
+    buildersSnapshot.builders.push(other);
+    s.setContext({ buildersSnapshot });
+    check("awake");
+
+    const watch = (revision: number, live: boolean) => {
+      const sleep = { ...member("sleeping"), updated_at: "20261128T095003Z" };
+      if (source === "power") {
+        s.put("HGL_STATE", "power", JSON.stringify([{ builder: { ...sleep, power_observation: observed(revision) } }]), NOW, live, revision + 10);
+      } else s.put("HGL_HOSTS", key, JSON.stringify(sleep), NOW, live, revision);
+    };
+    watch(10, false);
+    check("awake");
+    expect(s.rows("builders")[0].updated).toBe(other.updated_at);
+    watch(13, true);
+    check("sleeping");
+    s.setContext({ buildersSnapshot: {
+      ...buildersSnapshot, builders: [{ ...buildersSnapshot.builders[0], power_observation: observed(14) }, other],
+    } });
+    check("awake");
+    expect(s.rows("builders")[0].updated).toBe(other.updated_at);
+  });
+
   it.each([true, false])("keeps both HTTP sources eligible until fenced (direct first: %s)", directFirst => {
     const { s, hosts, capture, durable, check } = powerFixture("builder");
     const { buildersSnapshot } = capture("awake", { source: "hosts", revision: 12 });
@@ -704,6 +735,17 @@ describe("builders and seat waiting telemetry", () => {
   });
 
   describe.each(["bridge", "builder"])("%s source ordering", kind => {
+    it("keeps the direct watch eligible when HTTP supersedes a replayed reservation", () => {
+      const { s, member, key, capture, check } = powerFixture(kind);
+      s.setContext(capture("awake", reservation(12)));
+      s.put("HGL_HOSTS", key, JSON.stringify({ ...member("sleeping"), updated_at: "20261128T085813Z" }), NOW, false, 7);
+      check("sleeping");
+      s.put("HGL_STATE", "power", JSON.stringify([{ [kind]: {
+        ...member("awake"), updated_at: "20261128T085814Z", power_observation: reservation(10),
+      } }]), NOW, false, 20);
+      check("sleeping");
+    });
+
     it.each([true, false])("selects repeated members before applying power (newest first: %s)", newestFirst => {
       const { s, member, check, capture } = powerFixture(kind);
       if (kind === "bridge") s.setContext(capture("awake"));
