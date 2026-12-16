@@ -1058,17 +1058,18 @@ pub(crate) mod ps {
         matches().then_some(pids)
     }
 
-    pub(super) fn turn_listing(
+    pub(super) fn checked_listing(
         t: &TreeId,
-        table: &[(i32, i32, bool)],
-        list: impl FnOnce(&Path) -> std::io::Result<Vec<i32>>,
+        mut snapshot: impl FnMut() -> Vec<(i32, i32, bool)>,
+        mut list: impl FnMut(&Path) -> std::io::Result<Vec<i32>>,
     ) -> Listing {
+        let table = snapshot();
         let me = std::process::id() as i32;
         let mut out = BTreeSet::new();
         // A failed holder check cannot authorize a signal or prove the
         // turn has ended. Independently verified group members still count.
         let holders = if t.lock_path.is_some() || t.lock.is_some() {
-            verified_holders(t, list)
+            verified_holders(t, &mut list)
         } else {
             Some(Vec::new())
         };
@@ -1078,7 +1079,7 @@ pub(crate) mod ps {
             .into_iter()
             .filter(|p| *p != me && *p > 1)
             .collect();
-        for &(pid, pgid, zombie) in table {
+        for &(pid, pgid, zombie) in &table {
             // lsof runs after this snapshot. A zombie's PID may have been
             // reused by a new holder, so leave that holder pending.
             if zombie {
@@ -1089,6 +1090,25 @@ pub(crate) mod ps {
                 out.insert(pid);
             }
         }
+        // A concurrent fork after the table sample can briefly inherit the
+        // bridge's lock until exec (#2298). Only a fresh, verified absence
+        // may clear that ambiguity. Never add signal targets on this pass.
+        let has_bridge = |&(pid, _, zombie): &(i32, i32, bool)| pid == me && !zombie;
+        if out.is_empty()
+            && !pending.is_empty()
+            && table.iter().any(has_bridge)
+            && !table.iter().any(|(pid, _, _)| pending.contains(pid))
+        {
+            let fresh = snapshot();
+            if fresh.iter().any(has_bridge)
+                && !fresh
+                    .iter()
+                    .any(|&(pid, pgid, zombie)| pid != me && !zombie && t.pgid == Some(pgid))
+                && verified_holders(t, list).is_some_and(|holders| holders == [me])
+            {
+                pending.clear();
+            }
+        }
         Listing {
             pids: out.into_iter().collect(),
             inconclusive: failed || !pending.is_empty(),
@@ -1096,7 +1116,54 @@ pub(crate) mod ps {
     }
 
     #[test]
+    fn a_fork_between_the_snapshot_and_lsof_needs_fresh_proof_of_absence() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("lock");
+        let tree = TreeId {
+            lock: Some(std::sync::Arc::new(std::fs::File::create(&path).unwrap())),
+            lock_path: Some(path),
+            pgid: Some(42),
+            ..TreeId::default()
+        };
+        let me = std::process::id() as i32;
+        let child = me + 1;
+        let bridge = (me, me, false);
+        let sample = |first, second, holders| {
+            let mut tables = [first, second].into_iter();
+            let mut samples = [Ok(vec![me, child]), holders].into_iter();
+            checked_listing(
+                &tree,
+                || tables.next().unwrap(),
+                |_| samples.next().unwrap(),
+            )
+        };
+        let check = |second, holders| sample(vec![bridge], second, holders);
+        assert!(check(vec![bridge], Ok(vec![me])).gone());
+        for listing in [
+            sample(vec![], vec![bridge], Ok(vec![me])),
+            sample(vec![bridge, (child, 43, true)], vec![bridge], Ok(vec![me])),
+            check(vec![bridge], Ok(vec![])),
+            check(vec![bridge], Ok(vec![me, child])),
+            check(vec![bridge, (child, 42, false)], Ok(vec![me])),
+            check(vec![bridge, (child, 43, false)], Ok(vec![me, child])),
+            check(vec![bridge], Err(std::io::Error::other("listing failed"))),
+            check(Vec::new(), Ok(vec![me])),
+        ] {
+            assert!(!listing.gone());
+            assert!(listing.pids.is_empty());
+        }
+    }
+
+    #[test]
     fn only_verified_absence_allows_turn_completion() {
+        fn turn_listing(
+            tree: &TreeId,
+            table: &[(i32, i32, bool)],
+            list: impl FnMut(&Path) -> std::io::Result<Vec<i32>>,
+        ) -> Listing {
+            checked_listing(tree, || table.to_vec(), list)
+        }
+
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("lock");
         let file = std::fs::File::create(&path).unwrap();
@@ -1546,12 +1613,10 @@ mod imp {
     use super::{Listing, TreeId, ps, signal_group};
 
     pub(super) fn listing(t: &TreeId) -> Listing {
-        let table = if t.pgid.is_some() || t.lock_path.is_some() {
-            ps::table()
-        } else {
-            Vec::new()
-        };
-        ps::turn_listing(t, &table, ps::holders)
+        if t.pgid.is_none() && t.lock_path.is_none() {
+            return ps::checked_listing(t, Vec::new, ps::holders);
+        }
+        ps::checked_listing(t, ps::table, ps::holders)
     }
 
     pub fn signal(t: &TreeId, sig: libc::c_int) {

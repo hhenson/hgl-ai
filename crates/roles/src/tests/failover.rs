@@ -401,6 +401,7 @@ async fn a_quota_refusal_with_no_fallback_holds_the_notes() {
 #[tokio::test(start_paused = true)]
 async fn a_failed_over_seat_returns_to_its_primary_after_the_cool_down() {
     let mut h = harness();
+    h.cfg.turns.seats.push(seat("w1"));
     h.opts.failover_cooldown = Duration::from_millis(300);
     let flag = h.calls.join("ok");
     h.script(
@@ -419,6 +420,21 @@ async fn a_failed_over_seat_returns_to_its_primary_after_the_cool_down() {
         note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
     );
     paused_until("run on the fallback", || h.bus.events(a) == [Ev::Ack]).await;
+    // A failed turn can also settle the assignment (#2298).
+    let turns = h.bus.turns();
+    let outcomes: Vec<_> = turns
+        .iter()
+        .filter(|r| r.outcome != "prep-failed")
+        .map(|r| (r.runtime, r.outcome.as_str()))
+        .collect();
+    assert_eq!(
+        outcomes,
+        [(Runtime::Codex, "quota"), (Runtime::Agy, "clean")],
+        "failed={:?}, codex={}, agy={}",
+        h.bus.failed_events(),
+        h.calls("codex").len(),
+        h.calls("agy").len()
+    );
     assert_eq!(h.calls("agy").len(), 1);
     std::fs::write(&flag, "").unwrap();
     settle(Duration::from_millis(400)).await;
@@ -427,6 +443,8 @@ async fn a_failed_over_seat_returns_to_its_primary_after_the_cool_down() {
         note(Kind::Question, "w1", 7, "[claude] Question: done?"),
     );
     paused_until("run on the primary again", || h.bus.events(q) == [Ev::Ack]).await;
+    let failed = h.bus.failed_events();
+    assert!(failed.is_empty(), "{failed:?}");
     assert_eq!(h.calls("agy").len(), 1);
     assert_eq!(h.calls("codex").len(), 2);
     assert_eq!(
