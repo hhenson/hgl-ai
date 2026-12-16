@@ -1146,14 +1146,24 @@ pub(crate) mod ps {
         forks: &[i32],
         deadline: Instant,
         gone: impl Fn(i32) -> bool,
-        snapshot: impl FnOnce() -> Vec<(i32, i32, bool)>,
+        snapshot: impl FnOnce() -> Vec<(i32, i32, bool)> + Send + 'static,
         scan: impl Future<Output = bool>,
     ) -> bool {
         if forks.is_empty() || Instant::now() >= deadline {
             return false;
         }
         let me = std::process::id() as i32;
-        let fresh = snapshot();
+        // A running libproc scan cannot be interrupted. Leave only the
+        // read-only snapshot on the blocking pool and discard late results.
+        let mut refresh =
+            tokio::task::spawn_blocking(move || (Instant::now() < deadline).then(snapshot));
+        let Ok(Ok(Some(fresh))) = tokio::time::timeout_at(deadline, &mut refresh).await else {
+            refresh.abort(); // Cancel if still queued.
+            return false;
+        };
+        if Instant::now() >= deadline {
+            return false;
+        }
         if !fresh.iter().any(|&(pid, _, zombie)| pid == me && !zombie)
             || fresh.iter().any(|&(pid, pgid, zombie)| {
                 forks.contains(&pid) || (pid != me && !zombie && t.pgid == Some(pgid))
@@ -1285,11 +1295,46 @@ pub(crate) mod ps {
         let deadline = Instant::now() + std::time::Duration::from_secs(1);
         // Even if the original holder has since exited, its child may write.
         assert!(
-            !confirm(&tree, &forks, deadline, |_| true, || vec![bridge], async {
-                true
-            })
+            !confirm(
+                &tree,
+                &forks,
+                deadline,
+                |_| true,
+                move || vec![bridge],
+                async { true }
+            )
             .await
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmation_expires_while_the_process_table_is_still_refreshing() {
+        use tokio::sync::oneshot;
+        let d = tempfile::tempdir().unwrap();
+        let tree = locked_tree(d.path());
+        let me = std::process::id() as i32;
+        let forks = [me + 1];
+        let (started, refreshing) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let budget = std::time::Duration::from_millis(50);
+        let confirmation = confirm(
+            &tree,
+            &forks,
+            Instant::now() + budget,
+            |_| panic!("late exit probe"),
+            move || {
+                started.send(()).unwrap();
+                let _ = blocked.blocking_recv();
+                vec![(me, me, false)]
+            },
+            async { panic!("late holder scan") },
+        );
+        let (confirmed, ()) = tokio::join!(confirmation, async {
+            refreshing.await.unwrap();
+            tokio::time::advance(budget * 2).await;
+        });
+        assert!(!confirmed);
+        release.send(()).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1298,7 +1343,7 @@ pub(crate) mod ps {
         let d = tempfile::tempdir().unwrap();
         let tree = locked_tree(d.path());
         let me = std::process::id() as i32;
-        let snapshot = || vec![(me, me, false)];
+        let snapshot = move || vec![(me, me, false)];
         let budget = Duration::from_millis(50);
         let deadline = Instant::now() + budget;
         let mut scans = 0;
@@ -1325,15 +1370,15 @@ pub(crate) mod ps {
         assert_eq!(scans, 1);
 
         let deadline = Instant::now() + budget;
-        let slow = confirm(
-            &tree,
-            &forks,
-            deadline,
-            |_| true,
-            snapshot,
-            std::future::pending(),
-        );
-        let (result, ()) = tokio::join!(biased; slow, tokio::time::advance(budget));
+        let (started, scanning) = tokio::sync::oneshot::channel();
+        let slow = confirm(&tree, &forks, deadline, |_| true, snapshot, async {
+            started.send(()).unwrap();
+            std::future::pending().await
+        });
+        let (result, ()) = tokio::join!(slow, async {
+            scanning.await.unwrap();
+            tokio::time::advance(budget).await;
+        });
         assert!(!result);
     }
 
