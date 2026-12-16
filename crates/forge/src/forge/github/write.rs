@@ -21,6 +21,14 @@ const RESOLVE_THREAD: &str = "mutation ResolveThread($threadId: ID!) {
   resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } }
 }";
 
+fn throttled_comment(out: &exec::Output) -> bool {
+    let reply = crate::forge::http::Reply::from_included(&out.stdout);
+    reply.header("x-ratelimit-remaining") == Some("0")
+        || reply.header("retry-after").is_some()
+        || exec::is_rate_limit_text(&reply.body)
+        || exec::is_rate_limit_text(&out.stderr)
+}
+
 /// The first twelve characters of a commit ID, for a temporary branch name.
 fn short12(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
@@ -543,22 +551,44 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         number: u64,
         body: &str,
     ) -> Result<CommentOutcome> {
-        let path = format!("repos/{}/issues/{number}/comments", self.full(repo));
-        match self.write_json("POST", &path, &json!({"body": body})).await {
-            Ok(posted) => Ok(CommentOutcome::Posted(PostedComment {
-                created_at: posted["created_at"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-            })),
-            Err(Error::Command { msg, .. })
-                if msg.contains("HTTP 403") || msg.contains("HTTP 404") =>
-            {
-                tracing::warn!("{repo}#{number}: the forge declined the comment ({msg})");
-                Ok(CommentOutcome::Declined)
+        let path = self.endpoint(&format!(
+            "repos/{}/issues/{number}/comments",
+            self.full(repo)
+        ));
+        let mut args = exec::json_args("POST", &path);
+        args.push("--include".into());
+        let input = json!({"body": body}).to_string().into_bytes();
+        let out = self.scoped_gh().exec(args, Some(input)).await?;
+        let (headers, body) = crate::forge::http::split_included(&out.stdout);
+        let status = headers
+            .filter(|head| head.len() < out.stdout.len())
+            .and_then(|head| head.lines().next())
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok());
+        // Only the response status can establish a refusal. gh's error text includes
+        // the response body, which may describe another request with another status.
+        match status {
+            Some(200 | 201) => {}
+            None if out.ok && headers.is_none() => {}
+            Some(403) if throttled_comment(&out) => {
+                return Err(Error::RateLimited("comment (HTTP 403)".into()));
             }
-            Err(e) => Err(e),
+            Some(status @ (401 | 403 | 404)) => {
+                tracing::warn!("{repo}#{number}: the forge declined the comment (HTTP {status})");
+                return Ok(CommentOutcome::Declined);
+            }
+            Some(429) => return Err(Error::RateLimited("comment (HTTP 429)".into())),
+            Some(status) => return Err(resp("comment", &format!("HTTP {status}"))),
+            None => return Err(resp("comment", "no HTTP response status")),
         }
+        let posted: Value =
+            serde_json::from_str(body).map_err(|_| resp("comment", "invalid response"))?;
+        Ok(CommentOutcome::Posted(PostedComment {
+            created_at: posted["created_at"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }))
     }
 
     async fn add_label(&self, repo: &str, number: u64, label: &str) -> Result<()> {

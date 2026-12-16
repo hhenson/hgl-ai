@@ -32,6 +32,8 @@ pub const SCHEDULE_BRIDGE_CLEAN: &str = "bridge-clean";
 pub const SCHEDULE_FLEET_HEALTH: &str = "fleet-health";
 /// Full platform builds of the testing plan's repository.
 pub const SCHEDULE_NIGHTLY: &str = "nightly-build";
+/// Hourly gate wall-time report and freeze-lift page (hgl-ai#2243).
+pub const SCHEDULE_GATE_SPEED: &str = "gate-speed";
 
 /// Every canonical S4 job schedule name, in migration slice order.
 pub const S4_SCHEDULES: [&str; 9] = [
