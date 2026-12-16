@@ -77,6 +77,10 @@ impl Seat {
     pub fn build_recovery_subject(&self) -> String {
         format!("{BUILD_RECOVERY_NOTES_PREFIX}.{}", self.0)
     }
+    /// Deployment failure alerts addressed to this controller.
+    pub fn deploy_subject(&self) -> String {
+        format!("{SUBJECT_PREFIX}.deploy.{}", self.0)
+    }
     /// Durable consumer name `inbox-<seat>`.
     pub fn consumer(&self) -> String {
         format!("inbox-{}", self.0)

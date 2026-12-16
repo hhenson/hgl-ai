@@ -9,6 +9,7 @@ use crate::{Result, io_at, other, run_ok};
 
 mod ab_units;
 pub mod daemon_pair;
+pub mod standby;
 pub use ab_units::Slot;
 pub(crate) use ab_units::slot_environments;
 
@@ -909,12 +910,18 @@ pub fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct BridgeInstallGuard(std::fs::File);
+pub(crate) struct BridgeInstallGuard {
+    exclusive: std::fs::File,
+    generation: Option<std::fs::File>,
+}
 
 impl Drop for BridgeInstallGuard {
     fn drop(&mut self) {
         // A child forked by a parallel thread may still have the descriptor.
-        let _ = self.0.unlock();
+        let _ = self.exclusive.unlock();
+        if let Some(binary) = &self.generation {
+            let _ = binary.unlock();
+        }
     }
 }
 
@@ -928,7 +935,25 @@ pub(crate) fn lock_file(path: &Path) -> Result<BridgeInstallGuard> {
         .open(path)
         .map_err(io_at(path))?;
     file.try_lock().map_err(|e| io_at(path)(e.into()))?;
-    Ok(BridgeInstallGuard(file))
+    Ok(BridgeInstallGuard {
+        exclusive: file,
+        generation: None,
+    })
+}
+
+/// Reserve the current generation of both A/B services across accounts.
+/// D2 replaces the executable by rename. The automatic handovers then open
+/// the new inode, even while D2 is still verifying the installed set.
+/// Ownership moves into sudo stdin. Never explicitly unlock this open file
+/// description. Its last close, including any privileged copies, releases it.
+pub(crate) fn reserve_handover(sys: &dyn System) -> Result<Option<std::fs::File>> {
+    let path = &sys.env().exe;
+    let file = std::fs::File::open(path).map_err(io_at(path))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(io_at(path)(e)),
+    }
 }
 
 /// Lock the units of `s` (the bridge's or the builder's) and finish or refuse an

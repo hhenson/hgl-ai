@@ -237,6 +237,23 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         )
                         .await;
                     }
+                    Target::LastForSubject { stream, subject } => {
+                        let subject = sample(subject, "seed");
+                        admin
+                            .publish(subject.clone(), "seed".into())
+                            .await
+                            .unwrap()
+                            .await
+                            .unwrap();
+                        let entry = js
+                            .get_stream_no_info(stream)
+                            .await
+                            .expect(&what)
+                            .direct_get_last_for_subject(&subject)
+                            .await
+                            .expect(&what);
+                        assert_eq!(entry.payload, "seed", "{what}");
+                    }
                     Target::Canary(bucket) => {
                         // Keys by direct get, a lookup by subject; no consumer of any form,
                         // no listing.

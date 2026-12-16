@@ -41,6 +41,7 @@ impl Bus {
                 discard: stream::DiscardPolicy::Old,
                 storage: stream::StorageType::File,
                 max_age: NOTES_MAX_AGE,
+                allow_direct: true,
                 duplicate_window: NOTES_DUPLICATE_WINDOW,
                 // Room for the headers on top of the largest payload.
                 max_message_size: (MAX_NOTE_BYTES + (64 << 10)) as i32,
@@ -93,6 +94,7 @@ impl Bus {
             let serial_ticks = matches!(
                 responder,
                 hgl_ai_proto::timer::SCHEDULE_RELEASE_BACK
+                    | hgl_ai_proto::host::DEPLOY_SCHEDULE
                     | hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH
                     | hgl_ai_proto::timer::SCHEDULE_NIGHTLY
                     | hgl_ai_proto::timer::SCHEDULE_GATE_SPEED

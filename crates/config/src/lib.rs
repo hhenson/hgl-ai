@@ -124,6 +124,30 @@ impl Power {
     }
 }
 
+/// The hub host pins the credentials that sign its local daemon heartbeats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubDeploy {
+    pub bridge_key: String,
+    pub builder_key: String,
+    pub slack: bool,
+    pub lander: bool,
+}
+
+impl HubDeploy {
+    pub fn valid_pins(&self) -> bool {
+        [
+            (&self.builder_key, nkeys::KeyPairType::User),
+            (&self.bridge_key, nkeys::KeyPairType::Service),
+        ]
+        .into_iter()
+        .all(|(public, kind)| {
+            nkeys::KeyPair::from_public_key(public)
+                .is_ok_and(|key| key.key_pair_type() == kind && key.public_key() == *public)
+        })
+    }
+}
+
 /// The whole file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,6 +157,8 @@ pub struct Config {
     /// Host agent trust roots, installed locally at bootstrap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_keys: Option<hgl_ai_proto::host::HostKeys>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_deploy: Option<HubDeploy>,
     /// Opt in to the attended macOS client and its restricted note intake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_user: Option<SingleUser>,
@@ -1322,6 +1348,7 @@ impl Config {
         Config {
             host: host.into(),
             host_keys: None,
+            hub_deploy: None,
             single_user: None,
             hub: Hub::default(),
             egress: Default::default(),
@@ -1451,6 +1478,14 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.controller.validate()?;
+        if let Some(deploy) = &self.hub_deploy
+            && !deploy.valid_pins()
+        {
+            return Err(ConfigError::Invalid(
+                "hub_deploy requires a builder user NKey and a dedicated bridge service NKey"
+                    .into(),
+            ));
+        }
         if let Some(keys) = &self.host_keys {
             for public in keys.install.iter().chain(&keys.restart) {
                 if !public.starts_with('U')
@@ -2134,6 +2169,34 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deploy_requires_two_distinct_public_daemon_keys() {
+        let mut cfg = Config::new("lab");
+        let builder = nkeys::KeyPair::new_user();
+        cfg.hub_deploy = Some(HubDeploy {
+            builder_key: builder.public_key(),
+            bridge_key: nkeys::KeyPair::new_service().public_key(),
+            lander: false,
+            slack: false,
+        });
+        cfg.validate().unwrap();
+        for bad in [
+            nkeys::KeyPair::new_user().public_key(),
+            builder.public_key(),
+            builder.seed().unwrap(),
+            nkeys::KeyPair::new_account().public_key(),
+            String::new(),
+        ] {
+            cfg.hub_deploy.as_mut().unwrap().bridge_key = bad;
+            assert!(
+                cfg.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("hub_deploy")
+            );
+        }
+    }
 
     #[test]
     fn host_keys_must_be_public_user_keys_on_only_one_list() {

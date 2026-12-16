@@ -1,3 +1,4 @@
+mod deploy_wire;
 use super::*;
 
 const BRIDGE_SEEN_PREFIX: &str = "bridge-seen.";
@@ -62,8 +63,7 @@ impl Bus {
                 "main node cannot declare sleep capability or park work".into(),
             ));
         }
-        let store = self.store(&self.hosts, KV_HOSTS).await?;
-        put_json(store, &rec.key(), rec).await
+        self.put_heartbeat(&rec.key(), rec).await
     }
 
     /// Remove a host record before it expires (a bridge shutting down).
@@ -378,5 +378,395 @@ impl Registry for crate::Bus {
     }
     async fn trees(&self) -> crate::Result<Vec<TreeRecord>> {
         crate::Bus::trees(self).await
+    }
+}
+
+const HEARTBEAT_SIGNATURE: &str = "Hgl-Heartbeat-Signature";
+
+fn heartbeat_bytes(key: &str, issued: i64, payload: &[u8]) -> Vec<u8> {
+    [
+        b"hgl-ai heartbeat v1\0".as_slice(),
+        key.as_bytes(),
+        b"\0",
+        &issued.to_be_bytes(),
+        payload,
+    ]
+    .concat()
+}
+
+// The bucket has other writers. Neither its last-write timestamp nor the
+// record's label authenticates the writer. Bind the exact key and the time
+// of signing so an old record copied back after a switch is insufficient.
+fn authentic(
+    message: &jetstream::message::StreamMessage,
+    key: &str,
+    public: &str,
+    since_us: i64,
+    now: i64,
+) -> bool {
+    signed_at(message, key, public, now).is_some_and(|issued| issued >= since_us)
+}
+
+fn signed_at(
+    message: &jetstream::message::StreamMessage,
+    key: &str,
+    public: &str,
+    now: i64,
+) -> Option<i64> {
+    let (stamp, signature) = message
+        .headers
+        .get(HEARTBEAT_SIGNATURE)?
+        .as_str()
+        .split_once('.')?;
+    let issued = stamp.parse::<i64>().ok()?;
+    if issued > now
+        || now.abs_diff(issued) >= HOSTS_TTL.as_micros() as u64
+        || signature.len() != 128
+    {
+        return None;
+    }
+    let (Ok(signer), Ok(sig)) = (
+        nkeys::KeyPair::from_public_key(public),
+        hex::decode(signature),
+    ) else {
+        return None;
+    };
+    signer
+        .verify(&heartbeat_bytes(key, issued, &message.payload), &sig)
+        .ok()
+        .map(|_| issued)
+}
+
+#[derive(Clone, Copy)]
+pub enum DeployCheck<'a> {
+    /// Require local standby evidence for the signed builder and bridge PIDs.
+    Baseline(&'a dyn Fn(u32, u32) -> bool),
+    /// A serving successor can verify while its predecessor drains.
+    Verify,
+}
+
+// One pinned builder process serves the native lane and its container and
+// proxy lanes. Each reports its own outgoing jobs, including a lane whose
+// last signed heartbeat predates the change of the serving slot.
+async fn sibling_draining(
+    kv: &screen::ScopedKv<'_>,
+    local: &str,
+    public: &str,
+    pid: Option<u32>,
+) -> Result<bool> {
+    use hgl_ai_proto::build::{BuilderRecord, builder_key};
+    for label in kv.keys("builder.").await? {
+        if label == local || label.contains('.') {
+            continue;
+        }
+        let key = builder_key(&label);
+        let Some(msg) = kv.get(&key).await?.filter(screen::is_put) else {
+            continue;
+        };
+        if signed_at(&msg, &key, public, chrono::Utc::now().timestamp_micros()).is_none() {
+            continue;
+        }
+        let lane: BuilderRecord =
+            serde_json::from_slice(&msg.payload).map_err(|e| nats("sibling heartbeat", e))?;
+        if lane.label != label
+            || lane.pid != pid
+            || lane.outgoing.is_some()
+            || lane.takeover_pending
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn healthy_lander(
+    msg: &jetstream::message::StreamMessage,
+    sha: &str,
+    since_us: i64,
+    now_us: i64,
+) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Heartbeat {
+        running_commit: String,
+        last_round: chrono::DateTime<chrono::Utc>,
+        errors: Vec<String>,
+    }
+    // HGL_STATE does not expire. Both the broker publication and the
+    // lander's own round must still be current, including after rollback.
+    let current = |at: i64| at >= since_us && at <= now_us && now_us.abs_diff(at) <= 120_000_000;
+    screen::is_put(msg)
+        && i64::try_from(msg.time.unix_timestamp_nanos() / 1000).is_ok_and(current)
+        && serde_json::from_slice::<Heartbeat>(&msg.payload).is_ok_and(|beat| {
+            beat.running_commit == sha
+                && beat.errors.is_empty()
+                && current(beat.last_round.timestamp_micros())
+        })
+}
+
+impl Bus {
+    /// The shared seat credential is never a bridge readiness authority.
+    pub fn with_bridge_signer(mut self, seed: &str) -> Result<Self> {
+        let key = nkeys::KeyPair::from_seed(seed)
+            .ok()
+            .filter(|k| {
+                self.note_signer.is_some() && k.key_pair_type() == nkeys::KeyPairType::Service
+            })
+            .ok_or_else(|| {
+                BusError::Nats(
+                    "expected a private bridge service NKey on an NKey connection".into(),
+                )
+            })?;
+        self.bridge_signer = Some(Box::new(key));
+        Ok(self)
+    }
+
+    /// Preserve the ordinary KV payload and the legacy shared-token path.
+    /// Only the deployer requires the signed header from an NKey publisher.
+    pub(super) async fn put_heartbeat<T: Serialize>(&self, key: &str, rec: &T) -> Result<()> {
+        let store = self.store(&self.hosts, KV_HOSTS).await?;
+        let signer = if key.starts_with("bridge.") {
+            &self.bridge_signer
+        } else {
+            &self.note_signer
+        };
+        let Some(signer) = signer else {
+            return put_json(store, key, rec).await;
+        };
+        check_kv_key(key)?;
+        let payload = serde_json::to_vec(rec).map_err(|e| nats("encoding heartbeat", e))?;
+        let issued = chrono::Utc::now().timestamp_micros();
+        let sig = signer
+            .sign(&heartbeat_bytes(key, issued, &payload))
+            .map_err(|_| BusError::Nats("cannot sign heartbeat".into()))?;
+        let publish = Publish::build()
+            .header(
+                HEARTBEAT_SIGNATURE,
+                format!("{issued}.{}", hex::encode(sig)),
+            )
+            .payload(payload.into());
+        self.js
+            .send_publish(self.kv_subject(KV_HOSTS, key), publish)
+            .await
+            .map_err(|e| nats("writing heartbeat", e))?
+            .await
+            .map_err(|e| nats("confirming heartbeat", e))?;
+        Ok(())
+    }
+
+    /// The deployer has one management key and no bucket-wide read grant.
+    pub async fn deploy_record(&self) -> Result<(Option<hgl_ai_proto::host::DeployRecord>, u64)> {
+        use hgl_ai_proto::host::{BUCKET, DEPLOY_KEY};
+        let kv = self.scoped_kv(BUCKET, DEPLOY_KEY).await?;
+        match kv.get(DEPLOY_KEY).await? {
+            Some(m) if screen::is_put(&m) => {
+                let value =
+                    deploy_wire::decode(&m.payload).ok_or_else(|| BusError::Undecodable {
+                        key: DEPLOY_KEY.into(),
+                    })?;
+                Ok((Some(value), m.sequence))
+            }
+            Some(m) => Ok((None, m.sequence)),
+            None => Ok((None, 0)),
+        }
+    }
+
+    pub async fn deploy_replace(
+        &self,
+        value: &hgl_ai_proto::host::DeployRecord,
+        revision: u64,
+    ) -> Result<u64> {
+        use hgl_ai_proto::host::{BUCKET, DEPLOY_KEY};
+        let bytes = deploy_wire::encode(value)?;
+        check_value_size(DEPLOY_KEY, bytes.len())?;
+        self.scoped_kv(BUCKET, DEPLOY_KEY)
+            .await?
+            .update(DEPLOY_KEY, Publish::build().payload(bytes.into()), revision)
+            .await
+    }
+
+    /// Read live heartbeats directly. Only verification allows outgoing work.
+    /// Do not consult projected power, gate or routing state here.
+    pub async fn deploy_daemons(
+        &self,
+        host: &str,
+        sha: &str,
+        since_us: i64,
+        services: &hgl_ai_config::HubDeploy,
+        check: DeployCheck<'_>,
+    ) -> Result<bool> {
+        use hgl_ai_proto::{
+            LANDER_HEARTBEAT,
+            build::{BuilderRecord, builder_key},
+        };
+        Seat::new(host)?;
+        let fresh = |m: &jetstream::message::StreamMessage| {
+            screen::is_put(m) && m.time.unix_timestamp_nanos() / 1000 >= i128::from(since_us)
+        };
+        let key = builder_key(host);
+        let kv = self.scoped_kv(KV_HOSTS, &key).await?;
+        let Some(msg) = kv.get(&key).await?.filter(&fresh) else {
+            return Ok(false);
+        };
+        if !services.valid_pins()
+            || !authentic(
+                &msg,
+                &key,
+                &services.builder_key,
+                since_us,
+                chrono::Utc::now().timestamp_micros(),
+            )
+        {
+            return Ok(false);
+        }
+        let rec: BuilderRecord =
+            serde_json::from_slice(&msg.payload).map_err(|e| nats("builder heartbeat", e))?;
+        if rec.label != host
+            || rec.running_commit.as_deref() != Some(sha)
+            || !rec.reachable
+            || rec.state != "active"
+            || (matches!(check, DeployCheck::Baseline(_))
+                && (rec.outgoing.is_some()
+                    || rec.takeover_pending
+                    || sibling_draining(&kv, host, &services.builder_key, rec.pid).await?))
+        {
+            return Ok(false);
+        }
+        let prefix = format!("$KV.{KV_HOSTS}.");
+        let stream = self.scoped_kv(KV_HOSTS, &key).await?.stream().await?;
+        let mut subjects = stream
+            .info_with_subjects(format!("{prefix}bridge.{host}.>"))
+            .await
+            .map_err(|e| nats("listing bridges", e))?;
+        let mut serving = None;
+        while let Some(entry) = subjects.next().await {
+            let (subject, _) = entry.map_err(|e| nats("listing bridges", e))?;
+            let Some(key) = subject.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some(msg) = self
+                .scoped_kv(KV_HOSTS, key)
+                .await?
+                .get(key)
+                .await?
+                .filter(screen::is_put)
+            else {
+                continue;
+            };
+            // A still-live outgoing slot may predate the last switch.
+            let now = chrono::Utc::now().timestamp_micros();
+            let Some(issued) = signed_at(&msg, key, &services.bridge_key, now) else {
+                continue;
+            };
+            let rec: HostRecord =
+                serde_json::from_slice(&msg.payload).map_err(|e| nats("bridge heartbeat", e))?;
+            if rec.host != host || rec.key() != key || rec.bridge.is_none() {
+                continue;
+            }
+            if matches!(check, DeployCheck::Baseline(_)) && serving.is_some() {
+                return Ok(false);
+            }
+            let bridge = rec.bridge.expect("checked bridge record");
+            if !bridge.upgrading
+                && bridge.draining_since.is_none()
+                && bridge.running_commit.as_deref() == Some(sha)
+                && fresh(&msg)
+                && issued >= since_us
+            {
+                serving = Some(bridge.pid);
+            } else if matches!(check, DeployCheck::Baseline(_)) {
+                return Ok(false);
+            }
+        }
+        let Some(bridge) = serving else {
+            return Ok(false);
+        };
+        if services.lander {
+            let Some(msg) = kv.with_bucket(KV_STATE).get(LANDER_HEARTBEAT).await? else {
+                return Ok(false);
+            };
+            if !healthy_lander(&msg, sha, since_us, chrono::Utc::now().timestamp_micros()) {
+                return Ok(false);
+            }
+        }
+        Ok(match check {
+            DeployCheck::Verify => true,
+            DeployCheck::Baseline(free) => rec
+                .pid
+                .is_some_and(|pid| pid != 0 && bridge != 0 && free(pid, bridge)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    #[test]
+    fn lander_requires_a_recent_successful_round_and_publication_after_the_switch() {
+        let now = 200_000_000;
+        let since = 70_000_000;
+        let check = |published: i64, round: i64, errors: &[&str]| {
+            let beat = serde_json::json!({
+                "running_commit": "cut",
+                "errors": errors,
+                "last_round": chrono::DateTime::from_timestamp_micros(round).unwrap(),
+            });
+            let message = jetstream::message::StreamMessage {
+                headers: async_nats::HeaderMap::new(),
+                subject: hgl_ai_proto::LANDER_HEARTBEAT.into(),
+                sequence: 1,
+                payload: beat.to_string().into(),
+                time: time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(published) * 1000)
+                    .unwrap(),
+            };
+            assert!(!healthy_lander(&message, "other", since, now));
+            assert!(!healthy_lander(&message, "cut", now + 1, now));
+            healthy_lander(&message, "cut", since, now)
+        };
+        assert!(check(now, now, &[]));
+        assert!(check(now - 120_000_000, now - 120_000_000, &[]));
+        assert!(!check(now, now, &["hub"]));
+        for bad in [now - 120_000_001, now + 1] {
+            assert!(!check(bad, now, &[]));
+            assert!(!check(now, bad, &[]));
+        }
+    }
+
+    #[test]
+    fn heartbeat_proof_binds_the_slot_the_bytes_and_the_switch() {
+        let key = "builder.lab";
+        let user = nkeys::KeyPair::new_user();
+        let public = user.public_key();
+        let issued = 500;
+        let bytes = b"active";
+        let signature = user.sign(&heartbeat_bytes(key, issued, bytes)).unwrap();
+        let mut message = jetstream::message::StreamMessage {
+            headers: async_nats::HeaderMap::new(),
+            subject: key.into(),
+            sequence: 1,
+            payload: bytes::Bytes::from_static(bytes),
+            time: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        message.headers.insert(
+            HEARTBEAT_SIGNATURE,
+            format!("{issued}.{}", hex::encode(signature)),
+        );
+        assert!(authentic(&message, key, &public, 490, 510));
+        assert!(!authentic(&message, "builder.other", &public, 490, 510));
+        let bridge = "bridge.lab.instance";
+        let pin = nkeys::KeyPair::new_service().public_key();
+        let seat_sig = user.sign(&heartbeat_bytes(bridge, issued, bytes)).unwrap();
+        let mut shared = message.clone();
+        shared.headers.insert(
+            HEARTBEAT_SIGNATURE,
+            format!("{issued}.{}", hex::encode(seat_sig)),
+        );
+        assert!(authentic(&shared, bridge, &public, 490, 510));
+        assert!(!authentic(&shared, bridge, &pin, 490, 510));
+        assert!(!authentic(&message, key, &public, 501, 510));
+        assert!(!authentic(&message, key, &public, 490, 499));
+        assert!(!authentic(&message, key, &public, 490, 200_000_000));
+        message.payload = "changed".into();
+        assert!(!authentic(&message, key, &public, 490, 510));
     }
 }

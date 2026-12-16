@@ -164,6 +164,10 @@ Other permitted files are `/usr/local/bin/hgl-buildwatch` and
 `/usr/local/bin/hgl-builder-step` where installed. Never list the root
 helper itself. The separate profile keeps older `install.toml` readers working.
 
+Use a stamped bootstrap with `host verify-deploy` before verification. This
+cut needs the matching D2 helper and sudoers update as a host step. Keep the
+unit disabled during setup and rehearse on an isolated installation first.
+
 ```sh
 sudo packaging/hub-deploy/install.sh install "$PROFILE"
 sudo packaging/hub-deploy/install.sh configure
@@ -176,13 +180,41 @@ sudo packaging/hub-deploy/install.sh verify
    the operator gets scheduler start, stop and restart. Retire the old stage.
 2. Verify checks the protected paths, negative write tests, unit, policy
    and deploy login's noninteractive status. Inspect the printed sudo list
-   for exactly the four helper verbs. Compare the installed stamp with the
+   for exactly the four helper verbs. Only `status` and `check` also accept
+   the literal `--supervised` prefix. Only `install` also accepts
+   `--reserved`. Compare the installed stamp with the
    known live commit. On failure keep deployment off, correct the bootstrap
    or restore the saved files as root and recheck with `visudo -c`.
-3. Before enabling the unit, deploy D3, provision its private Rust toolchain,
+3. Before enabling the unit, provision D3's private Rust toolchain,
    read-only Forge access and host-role configuration in the new home, and
    complete the authorized grants reload after L1 and D3. Verify a private
    fetch of main. No credential is copied from an operator, seat or builder.
+
+Timed recovery runs `sudo -n /usr/local/sbin/hgl-ai-deploy --supervised status`
+or `--supervised check`. This requires Bash, Linux PID namespaces and sudo
+that passes the deployer's Unix socket through stdin. The helper refuses
+missing supervision before locking. The supervisor runs the same fixed verb
+with null input. Closing the socket stops the namespace and releases the lock.
+
+`install.sh verify` holds the lock and sends pipe input through sudo for
+both supervised forms. Each must refuse the missing socket before reporting
+busy. Under that same lock, `--reserved install` must refuse null input
+and reach busy with the locked executable on stdin. After releasing the
+lock it checks ordinary status and runs the installed
+`hgl-ai host verify-deploy` as the deploy login. That read-only probe requires
+the supervision marker and clean status through the daemon's native runner.
+It needs no hub credential and never repairs debt. If sudo intercepts stdin
+(for example, for input logging), keep deployment off. Rehearse expiry,
+pipe closure and lock reacquisition on the isolated host before enabling.
+
+D3 passes its exclusively locked executable through sudo stdin to
+`--reserved install`. The helper checks the inode and lock, then keeps
+the descriptor open even if the caller expires. In the isolated installed
+policy rehearsal, pause the helper before rename and let the caller time
+out. Check that both handovers remain blocked and the record remains
+`installing`. Resume the helper. Check that a shared lock succeeds after
+helper exit or on the new inode after rename, then verify journal recovery.
+Leave deployment off if the descriptor is replaced or lost.
 
 D3 alone selects Forge main. Run `sudo -n /usr/local/sbin/hgl-ai-deploy VERB`.
 `status` reports `installed SHORT`, `previous SHORT` (initially `none`),
@@ -210,6 +242,108 @@ failed install. Grant changes still require
 an authorized `server user apply` and verification as that account.
 D3 verifies daemon commits and handles failed health checks. No routine
 deploy edits units or sudoers or restarts the hub.
+
+### Hub deployment
+
+Use the disabled unit and private account above. Install a stamped D3 build
+first. In that account's private configuration set `host` to the shared
+bridge and local builder label. Configure the hub URL, credential path,
+controller and Forge inventory for this repository. Give Git read-only
+access to the final clone URL. Deployment rejects Git URL rewrites and
+HTTP redirects. Install Rust, Cargo, chrt, ionice and busctl.
+
+Keep deployment disabled until both slots and the rollback build pass
+these checks. In `[hub_deploy]`, pin `builder_key` to the local builder's
+public user NKey. Use that key for every lane served by the unit and
+keep its seed private to this builder. Generate an
+independent service NKey for the bridge and pin its public V key as
+`bridge_key`. Never reuse the seat seed. Rotate the corresponding pin
+when replacing either key.
+
+* For both systemd bridge slots set `HGL_AI_BRIDGE_SIGNER_FILE` to the
+  absolute path of the service seed in a root-controlled directory.
+  Use a root-owned regular file with mode 0440. The variable contains
+  only the path. Ordinary turns share the bridge login. File mode and
+  a user unit alone cannot isolate this key.
+* Require a kernel-enforced service domain that only the managed bridge
+  can enter. For example, use mandatory access control with a transition
+  to an unprivileged domain on child exec. Deny turns access to the seed,
+  bridge process memory, service configuration and the privileged launch
+  path. The bridge refuses signing if a child read-access probe succeeds.
+  From a real ordinary turn verify that opening the file fails and the
+  shared seat key cannot establish readiness. Without this boundary leave
+  the signer unconfigured and deployment off.
+* Run the deployer, both A/B pairs and any manual handovers from the same
+  installed executable. Check the bootstrap and rollback versions implement
+  the handover lock. Rehearse a busy sibling lane and a simultaneous manual
+  handover. A busy pair must defer deployment. The deployer exclusively locks
+  the current executable through the switch. Unit managers share that lock
+  and reopen the path after D2 replaces the file by rename. Direct systemd
+  changes and other copies of the executable bypass this coordination.
+  Stop deployment before using them.
+* Keep each pair in one systemd user slice on cgroup v2. From the deploy
+  login verify read access to the signed PIDs' `/proc/PID/cgroup` and both
+  slots' `cgroup.events` under `/sys/fs/cgroup`. Check the old PID before
+  the successor's first heartbeat. If both groups are populated, even
+  after the manual handover command returns, the next deploy must defer.
+* For both slots of each pair, set `HGL_AI_DEPLOY_UID` to the numeric
+  deploy UID in the service environment. Require the same Linux network
+  namespace and a user manager supporting `ListUnitsByNames`. Each signed
+  service checks its own selection file and both units via
+  `busctl --user --json=short`. The deployer needs no user bus access.
+  Rehearse a queued start with an empty standby after the manager caller
+  exits. Check both services defer until the journal selects the running
+  slot, the other is inactive and both job IDs are zero. Verify this on
+  bootstrap and rollback builds before enabling deployment.
+* Bootstrap stamped signing builds on the builder and bridge. In scratch,
+  verify fresh signed readiness for the installed commit, the successor
+  and the restored commit after rollback. Repeat after key or policy
+  changes. The deployer requires baseline proof before it builds.
+
+Set both flags in `[hub_deploy]` explicitly. Use `slack = true` for the
+Slack adapter and `lander = true` when the lander is serving. Coordinator,
+console and scheduler are always checked. Allow read-only access to their
+system bus start timestamps and running states.
+
+1. Register `deploy_CONTROLLER` (replace CONTROLLER with the controller seat)
+   with role `host`. Keep its NKey private to this account. Apply the reviewed
+   L1 and D3 grants together as the server user. Run `hgl-ai init` as admin
+   to provision the tick durable. Verify the grants and a private main fetch.
+   Provision direct reads on `HGL_NOTES` and refresh the controller inbox
+   filter before the first alert. Verify delivery and lookup on
+   `hgl.notes.deploy.CONTROLLER` and denial of ordinary notes, other
+   controllers, generic direct reads and stream sequence reads.
+2. The controller registers `hgl-ai schedule add hub-deploy --every 5m`.
+   Enable the unit only after the helper verification and a scratch refusal
+   and rollback rehearsal. Check `hgl-ai --version` against landed main.
+3. Check `HGL_MANAGEMENT/deploy` after each of the first three landings.
+   Record landing and ready times, the version and heartbeat commits, unit
+   starts, and completion of a concurrent turn and gate. Compare five
+   overlapping and five separate Linux gates on one recipe and one Mac
+   before and after. A five-minute readiness failure starts rollback.
+4. On restart a pending alert is checked against the last stored alert
+   for this controller. Missing proof leaves its ID in `unconfirmed`.
+   This is the failed commit for an attempted deployment. A baseline or
+   capacity fault has a separate ID and records its cause in `reason`.
+   Check the controller's inbox and the recorded failure reason, then
+   reconcile manually. The daemon never repeats an ambiguous send.
+5. On `broken`, stop the deploy unit, inspect helper status, complete the
+   recovery above and verify every daemon. Preserve the failure history.
+   As admin, after checking the installed full commit, update the record
+   at its observed revision to idle with that commit and no pending work
+   before re-enabling the unit.
+6. The deployer reserves 8 KiB of the 1 MiB record before new work for
+   transaction state, alerts and broker headers. At capacity it saves
+   `broken` and alerts the controller. Keep the unit off while reconciling
+   unconfirmed alerts. Archive the record before clearing reconciled IDs
+   or shortening failure descriptions. Preserve every failed commit and
+   its cause. Use the typed reader for capacity stops. A legacy write can
+   fill the entire 1 MiB without leaving room for a revision header.
+   When the stop and its header would exceed that limit, the writer
+   prefixes the record with `J` and packs the first 32 KiB of compact
+   JSON into 512 blocks of 63 bytes. Each block represents 64 JSON
+   bytes as base-224 digits offset by 32. The remaining JSON is unchanged.
+   The reader also accepts earlier `P`, `C`, `U` and `broken_full` stops.
 
 ### Auto-land: owner setup
 
@@ -840,7 +974,7 @@ hgl-ai server user ...`).
 | `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*`. Reads `HGL_TURNS` and reads `HGL_MANAGEMENT` by key on the role-account layout. Cannot publish host orders. |
 | `host-restart` | Publishes `hgl.host.*.restart` and reads `HGL_MANAGEMENT` by key on the role-account layout. No seat rights. |
-| `host` | One provisioned consumer `HGL_ORDERS/host-LABEL`, writes to `HGL_MANAGEMENT/host.LABEL` and `host.LABEL.result.ID`, its inbox and two canary reads |
+| `host` | LABEL-host has `HGL_ORDERS/host-LABEL` and writes `HGL_MANAGEMENT/host.LABEL` and `host.LABEL.result.ID`. The separate deploy_CONTROLLER has only the hub-deploy tick feed, deploy record, heartbeat reads and notes to CONTROLLER. Both have private inboxes and canary reads. |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `HGL_BUILD/run.*` (build cancellation), `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`, and `HGL_SCREEN/rule.>` by key (no log or intake record, no stream info, no consumer; writes none). |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |

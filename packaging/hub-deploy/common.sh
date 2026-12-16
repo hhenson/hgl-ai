@@ -163,7 +163,7 @@ run_probe() (
     # namespace teardown. Close it only in the supervised command, before
     # the UID change, so a service cannot release or retain the lock.
     exec /usr/bin/unshare --pid --fork --kill-child \
-        /usr/bin/timeout --signal=KILL 120 /bin/sh -ec 'exec "$@" 9<&-' sh "$@" </dev/null 2>/dev/null
+        /usr/bin/timeout --signal=KILL 120 /bin/sh -ec 'exec "$@" 8<&- 9<&-' sh "$@" </dev/null 2>/dev/null
 )
 
 check_trains() {

@@ -59,12 +59,47 @@ bootstrap() {
 sudoers() {
     printf 'Defaults:%s env_reset, !setenv\n' "$deploy_user"
     for verb in check install rollback status; do
-        printf '%s ALL=(root) NOPASSWD: NOSETENV: %s %s\n' "$deploy_user" "$helper" "$verb"
+        printf '%s ALL=(root) NOPASSWD: NOSETENV: %s %s' "$deploy_user" "$helper" "$verb"
+        case $verb in
+            status|check) printf ', %s --supervised %s' "$helper" "$verb" ;;
+            install) printf ', %s --reserved install' "$helper" ;;
+        esac
+        printf '\n'
     done
     for verb in start stop restart; do
         printf '%s ALL=(root) NOPASSWD: NOSETENV: /usr/bin/systemctl %s hgl-ai-scheduler.service\n' "$operator" "$verb"
     done
 }
+
+as_deploy() {
+    /usr/bin/timeout --signal=KILL 30 /usr/bin/setpriv \
+        --reuid="$deploy_user" --regid="$(/usr/bin/id -g "$deploy_user")" --init-groups \
+        /usr/bin/env -i HOME="$home" USER="$deploy_user" LOGNAME="$deploy_user" \
+        PATH=/usr/local/bin:/usr/bin:/bin "$@" 9<&-
+}
+
+verify_supervision() (
+    # Keep even a regressed check from modifying state. A missing socket
+    # must fail before flock, with the exact helper diagnostic, never busy.
+    lock_state
+    for verb in status check; do
+        rc=0
+        reply=$(printf '' | as_deploy /usr/bin/sudo -n "$helper" --supervised "$verb" 2>&1) || rc=$?
+        [ "$rc" = 1 ] && [ "$reply" = 'deploy: cancellation socket required' ] ||
+            die "supervised $verb did not refuse pipe input before locking"
+    done
+    rc=0
+    reply=$(as_deploy /usr/bin/sudo -n "$helper" --reserved install </dev/null 2>&1) || rc=$?
+    [ "$rc" = 1 ] && [ "$reply" = 'deploy: executable reservation required' ] ||
+        die 'reserved install did not refuse missing executable before locking'
+    # A real reservation must pass sudo intact, then fail at our D2 lock.
+    exec 8< "$binary"
+    /usr/bin/flock -xn 8 || die 'handover in progress'
+    rc=0
+    reply=$(as_deploy /usr/bin/sudo -n "$helper" --reserved install <&8 8<&- 2>&1) || rc=$?
+    [ "$rc" = 1 ] && [ "$reply" = 'deploy: busy' ] ||
+        die 'sudo did not preserve the executable reservation'
+)
 
 service_unit() {
     cat <<EOF
@@ -147,8 +182,10 @@ verify)
         done
         echo "${entry%%:*}: no deploy writes"
     done
-    /usr/bin/setpriv --reuid="$deploy_user" --regid="$(/usr/bin/id -g "$deploy_user")" --init-groups \
-        /usr/bin/sudo -n "$helper" status
+    verify_supervision
+    as_deploy /usr/bin/sudo -n "$helper" status </dev/null
+    as_deploy "$binary" host verify-deploy </dev/null
+    echo 'verified supervised deployment status'
     ;;
 *) die 'install PROFILE | configure | verify' ;;
 esac

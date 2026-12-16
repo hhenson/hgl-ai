@@ -1,6 +1,7 @@
 //! Host management. The local journal is the replay authority. Hub reports
 //! are outputs only, including when a daemon has to resume after a reboot.
 mod agent;
+pub mod deploy;
 
 use std::path::Path;
 use std::time::Duration;

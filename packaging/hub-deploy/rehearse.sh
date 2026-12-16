@@ -29,7 +29,7 @@ sed '/ln .*new\/hgl-ai.*probe\/hgl-ai/a\
     kill -KILL "$$"
 ' ./deploy > ./after-link
 chmod 0755 ./deploy ./interrupt ./before-journal ./after-journal ./before-grants ./after-link
-sed -n '/^bootstrap() {/,/^}/p; /^sudoers() {/,/^}/p; /^service_unit() {/,/^}/p' "$src/install.sh" > ./setup
+sed -n '/^bootstrap() {/,/^}/p; /^sudoers() {/,/^}/p; /^service_unit() {/,/^}/p; /^verify_supervision() (/,/^)/p' "$src/install.sh" > ./setup
 . ./common.sh
 . ./setup
 
@@ -69,6 +69,18 @@ sudoers > policy
 service_unit > unit
 grep -F "User=$deploy_user" unit
 [ "$(grep -c "^$deploy_user ALL=" policy)" = 4 ]
+[ "$(grep -c -- '--supervised' policy)" = 2 ]
+grep -Fx "$deploy_user ALL=(root) NOPASSWD: NOSETENV: $helper install, $helper --reserved install" policy
+for verb in status check; do
+    grep -Fx "$deploy_user ALL=(root) NOPASSWD: NOSETENV: $helper $verb, $helper --supervised $verb" policy
+done
+# Exercise the installer's refusal check with the mapped root helper. The
+# installed verification also tests the real login, policy and sudo transport.
+as_deploy() {
+    [ "$1" = /usr/bin/sudo ] && [ "$2" = -n ] && [ "$3" = "$helper" ] || exit 2
+    shift 3
+    ./deploy "$@" 9<&-
+}
 chown 1 stage
 other=./usr/local/libexec/hgl-approve-and-merge
 cat > ./sudo <<'EOF'
@@ -133,6 +145,7 @@ for name in hgl-buildwatch hgl-builder-step; do
     cp "$src/../$name" "stage/$name"
     chown 1 "stage/$name"
 done
+verify_supervision
 sha256sum $files > original
 (lock_state; bootstrap)
 export POISON=1
@@ -299,7 +312,11 @@ grep 'digest mismatch' out
 sha256sum -c original
 ./deploy check
 echo unchecked > stage/hgl-ai
-./deploy install
+(
+    exec 8< "$binary"
+    flock -xn 8
+    ./deploy --reserved install <&8 8<&-
+)
 cmp good "$binary"
 cmp wrapper "$other"
 (cd ./usr/local/bin && sha256sum -c -) < updated
