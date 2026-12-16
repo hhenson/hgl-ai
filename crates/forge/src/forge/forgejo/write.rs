@@ -197,7 +197,7 @@ impl ForgejoForge<'_> {
                 Ok(CommentOutcome::Posted(PostedComment { created_at }))
             }
             // No right to comment, the item is gone, or the conversation is locked.
-            403 | 404 | 423 => {
+            401 | 403 | 404 | 423 => {
                 tracing::warn!(
                     "{repo}#{number}: the forge declined the comment (HTTP {})",
                     reply.status

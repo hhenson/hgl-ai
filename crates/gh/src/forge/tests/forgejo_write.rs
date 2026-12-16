@@ -1496,6 +1496,35 @@ async fn an_unreadable_comment_answer_is_posted_and_a_lost_one_is_read_back_on_r
 }
 
 #[tokio::test]
+async fn gate_speed_http_401_and_429_are_definite_refusals() {
+    let fx = Fx::new();
+    let forge = fx.forge(None);
+    fx.fake.set(|f| f.comment_status = 401);
+    assert!(matches!(
+        forge
+            .post_comment_unless_declined("alpha", 7, "gate speed")
+            .await
+            .unwrap(),
+        CommentOutcome::Declined
+    ));
+    fx.fake.set(|f| f.comment_status = 429);
+    let result = forge
+        .post_comment_unless_declined("alpha", 7, "gate speed")
+        .await;
+    assert!(matches!(result, Err(Error::RateLimited(_))));
+    assert!(fx.fake.state.lock().unwrap().issue_comments.is_empty());
+    fx.fake.set(|f| f.comment_status = 201);
+    assert!(matches!(
+        forge
+            .post_comment_unless_declined("alpha", 7, "gate speed")
+            .await
+            .unwrap(),
+        CommentOutcome::Posted(_)
+    ));
+    assert_eq!(fx.fake.state.lock().unwrap().issue_comments.len(), 1);
+}
+
+#[tokio::test]
 async fn a_label_is_renamed_by_its_name_ignoring_case_and_keeps_its_id() {
     let fx = Fx::new();
     fx.fake

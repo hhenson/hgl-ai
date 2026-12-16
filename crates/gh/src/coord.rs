@@ -28,8 +28,10 @@ use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
 use crate::{Error, Result, Settings, intake, state, store};
 
 mod alerts;
+pub mod build_speed;
 mod conflicts;
 pub(crate) mod fleet_health;
+mod gate_speed;
 mod harvest;
 mod idle;
 pub(crate) mod nightly;
@@ -40,6 +42,7 @@ mod tiers;
 mod unread_ready;
 
 pub use fleet_health::watch as watch_fleet_health;
+pub use gate_speed::retry_confirmed_unsent as retry_gate_speed_report;
 pub use harvest::watch as watch_harvest;
 
 /// The shortest interval between rounds (docs/protocol.md §8).

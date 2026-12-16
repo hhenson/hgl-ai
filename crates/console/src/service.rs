@@ -9,7 +9,9 @@ use chrono::{DateTime, TimeZone, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_notify::{Notification, Priority as NPriority};
 use hgl_ai_owner::{self as owner, Applied, Priority, Thread};
-use hgl_ai_proto::{CONSOLE_PREFIX, Kind, Note, OWNER_PREFIX, Seat};
+use hgl_ai_proto::{
+    CONSOLE_PREFIX, GATE_SPEED_CONSOLE, GATE_SPEED_PAGE, Kind, Note, OWNER_PREFIX, Seat,
+};
 
 use crate::{App, Error};
 
@@ -69,19 +71,29 @@ pub fn on_new_question(app: &App, t: &Thread) -> Option<Notification> {
     }
 }
 
-/// Send the coordinator's marked disk and operator alerts to the owner at once.
+/// Send the coordinator's marked status alerts to the owner at once.
 pub fn on_status(app: &App, payload: &[u8]) -> Option<Notification> {
+    on_status_from(app, &owner::event::status_subject(), payload)
+}
+
+fn on_status_from(app: &App, subject: &str, payload: &[u8]) -> Option<Notification> {
     let s: owner::Status = serde_json::from_slice(payload).ok()?;
     if s.v != owner::EVENT_VERSION || s.sender.as_str() != app.cfg.github.coord_seat {
         return None;
     }
-    let priority = match owner::disk_alert(payload) {
-        Some(owner::DiskAlert::Critical) => NPriority::Urgent,
-        Some(owner::DiskAlert::Low) => NPriority::High,
-        Some(owner::DiskAlert::Clear) => return None,
-        None => {
-            serde_json::from_slice::<owner::event::OperatorAlert>(payload).ok()?;
-            NPriority::Urgent
+    let priority = if subject == GATE_SPEED_PAGE {
+        let alert = serde_json::from_slice::<owner::event::GateSpeedAlert>(payload).ok()?;
+        hgl_ai_proto::parse_stamp(&alert.gate_speed_lift)?;
+        NPriority::Urgent
+    } else {
+        match owner::disk_alert(payload) {
+            Some(owner::DiskAlert::Critical) => NPriority::Urgent,
+            Some(owner::DiskAlert::Low) => NPriority::High,
+            Some(owner::DiskAlert::Clear) => return None,
+            None => {
+                serde_json::from_slice::<owner::event::OperatorAlert>(payload).ok()?;
+                NPriority::Urgent
+            }
         }
     };
     // The title stops at the first sentence: bounded, one line.
@@ -110,7 +122,16 @@ pub async fn tell_status<S: DiskStore>(
     payload: &[u8],
     store: &S,
 ) -> Result<(), String> {
-    let Some(n) = on_status(app, payload) else {
+    record_notification(app, seq, on_status(app, payload), store).await
+}
+
+async fn record_notification<S: DiskStore>(
+    app: &App,
+    seq: u64,
+    notification: Option<Notification>,
+    store: &S,
+) -> Result<(), String> {
+    let Some(n) = notification else {
         return Ok(());
     };
     // One writer of the record at a time (PC-11): snapshot, write and memory together.
@@ -437,20 +458,103 @@ pub async fn fold_batch(
     Ok(msgs.len())
 }
 
-async fn fold_loop(app: Arc<App>, bus: Arc<Bus>) {
+/// The protected feed holds an undelivered page across a rollback. Its receipt key is
+/// separate from the ordinary status checkpoint, whose sequence may advance independently.
+async fn fold_gate_speed_page(
+    app: &App,
+    bus: &Bus,
+    feed: &mut hgl_ai_bus::Feed,
+    accepted: &mut Option<u64>,
+) -> hgl_ai_bus::Result<()> {
+    let Some(message) = feed.next(Duration::from_secs(5)).await? else {
+        return Ok(());
+    };
+    deliver_gate_speed_page(app, bus, &message, accepted).await
+}
+
+const GATE_SPEED_ACK_KEY: &str = "gate-speed.page.delivered";
+
+async fn deliver_gate_speed_page(
+    app: &App,
+    bus: &Bus,
+    message: &hgl_ai_bus::StreamMsg,
+    accepted: &mut Option<u64>,
+) -> hgl_ai_bus::Result<()> {
+    let Some(notice) = on_status_from(app, GATE_SPEED_PAGE, &message.payload)
+        .filter(|_| message.subject == GATE_SPEED_PAGE)
+    else {
+        tracing::warn!(seq = message.seq, "invalid protected gate-speed page");
+        return message.ack().await;
+    };
+    if bus.console_get::<u64>(GATE_SPEED_ACK_KEY).await? != Some(message.seq) {
+        if *accepted != Some(message.seq) {
+            if app.notifier.is_none() {
+                tracing::warn!(
+                    seq = message.seq,
+                    "gate-speed page awaits a configured console notification channel"
+                );
+                return message.nak(Duration::from_secs(60)).await;
+            }
+            if !notify(app, notice).await {
+                return message.nak(Duration::from_secs(60)).await;
+            }
+            *accepted = Some(message.seq);
+        }
+        #[cfg(test)]
+        if app.fold_probe.fails(message.seq) {
+            return Err(hgl_ai_bus::BusError::Nats(
+                "injected page checkpoint failure".into(),
+            ));
+        }
+        bus.console_put(GATE_SPEED_ACK_KEY, &message.seq).await?;
+    }
+    message.ack().await
+}
+
+async fn fold_loop(app: Arc<App>, bus: Arc<Bus>, gate_speed: bool) {
+    let mut accepted_page = None;
     loop {
-        let filters = vec![format!("{CONSOLE_PREFIX}.>"), format!("{OWNER_PREFIX}.>")];
-        let mut feed = match bus.owner_feed(owner::FEED, filters).await {
+        let opened = if gate_speed {
+            bus.gate_speed_feed().await
+        } else {
+            bus.owner_feed(
+                owner::FEED,
+                vec![format!("{CONSOLE_PREFIX}.>"), format!("{OWNER_PREFIX}.>")],
+            )
+            .await
+        };
+        let mut feed = match opened {
             Ok(f) => f,
             Err(e) => {
-                tracing::warn!("opening the owner feed: {e}");
+                tracing::warn!(gate_speed, "opening the owner feed: {e}");
                 tokio::time::sleep(RECONNECT).await;
                 continue;
             }
         };
+        let mut heartbeat = tokio::time::Instant::now();
         loop {
-            if let Err(e) = fold_batch(&app, &bus, &mut feed, Duration::from_secs(5)).await {
-                tracing::warn!("owner feed: {e}");
+            if gate_speed && tokio::time::Instant::now() >= heartbeat {
+                let state = if app.notifier.is_some() {
+                    "ready"
+                } else {
+                    hgl_ai_proto::GATE_SPEED_NO_CHANNEL
+                };
+                if let Err(e) = bus.state_put(GATE_SPEED_CONSOLE, state).await {
+                    tracing::warn!("gate-speed console heartbeat: {e}");
+                }
+                heartbeat = tokio::time::Instant::now() + Duration::from_secs(60);
+            }
+            let result = if gate_speed {
+                fold_gate_speed_page(&app, &bus, &mut feed, &mut accepted_page)
+                    .await
+                    .map_err(hgl_ai_owner::Error::from)
+            } else {
+                fold_batch(&app, &bus, &mut feed, Duration::from_secs(5))
+                    .await
+                    .map(|_| ())
+            };
+            if let Err(e) = result {
+                tracing::warn!(gate_speed, "owner feed: {e}");
                 tokio::time::sleep(RECONNECT).await;
                 break;
             }
@@ -755,8 +859,9 @@ pub async fn start_background(app: Arc<App>) {
     let fold_bus = bus.clone();
     tokio::spawn(async move {
         restore_disk(&fold_app, fold_bus.as_ref()).await;
-        fold_loop(fold_app, fold_bus).await;
+        fold_loop(fold_app, fold_bus, false).await;
     });
+    tokio::spawn(fold_loop(app.clone(), bus.clone(), true));
     tokio::spawn(tick_loop(app.clone(), bus.clone()));
     tokio::spawn(batch_loop(app.clone(), bus.clone()));
     tokio::spawn(p1_loop(app, bus));
@@ -1574,6 +1679,102 @@ pub(crate) mod tests {
         assert!(matches!(n.priority, NPriority::Urgent));
         report["sender"] = serde_json::json!(a.controller);
         assert!(notice(&report).is_none());
+    }
+
+    #[test]
+    fn the_freeze_lift_status_pages_the_owner() {
+        let d = tempfile::tempdir().unwrap();
+        let a = app(d.path());
+        let mut report = serde_json::json!({
+            "v": 1, "sender": a.cfg.github.coord_seat, "at": "20261215T080000Z",
+            "body": "Compiler freeze-lift test passed on Linux and macOS.",
+            "gate_speed_lift": "20261215T080000Z"
+        });
+        let notice = |r: &serde_json::Value| {
+            on_status_from(&a, GATE_SPEED_PAGE, &serde_json::to_vec(r).unwrap())
+        };
+        assert!(on_status(&a, &serde_json::to_vec(&report).unwrap()).is_none());
+        assert!(matches!(
+            notice(&report).unwrap().priority,
+            NPriority::Urgent
+        ));
+        report["sender"] = serde_json::json!(a.controller);
+        assert!(notice(&report).is_none());
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn a_gate_speed_page_waits_for_a_channel_and_checkpoints_without_resending() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let Some((_srv, url, token)) = hub() else {
+            return;
+        };
+        let bus = Bus::connect_url(&url, Some(token)).await.unwrap();
+        bus.provision().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "v": 1, "sender": app.cfg.github.coord_seat, "at": "20261215T080000Z",
+            "body": "Gate speed passed.", "gate_speed_lift": "20261215T080000Z"
+        }))
+        .unwrap();
+        bus.publish_event_after_with_id(GATE_SPEED_PAGE, &payload, 0, Some("gate-speed-test"))
+            .await
+            .unwrap();
+        let mut feed = bus.gate_speed_feed().await.unwrap();
+        let message = feed.next(Duration::from_secs(30)).await.unwrap().unwrap();
+        let mut accepted = None;
+        deliver_gate_speed_page(&app, &bus, &message, &mut accepted)
+            .await
+            .unwrap();
+        assert_eq!(accepted, None);
+        assert_eq!(
+            bus.console_get::<u64>(GATE_SPEED_ACK_KEY).await.unwrap(),
+            None
+        );
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let topic = axum::Router::new().route(
+            "/t",
+            axum::routing::post({
+                let hits = hits.clone();
+                move || async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, topic).await });
+        app.notifier = Some(
+            hgl_ai_notify::Notifier::new(vec![hgl_ai_config::Notify::Ntfy {
+                url: format!("http://{addr}/t"),
+                token_file: None,
+            }])
+            .unwrap(),
+        );
+        app.fold_probe.fail_once(message.seq);
+        assert!(
+            deliver_gate_speed_page(&app, &bus, &message, &mut accepted)
+                .await
+                .is_err()
+        );
+        assert_eq!(accepted, Some(message.seq));
+        assert_eq!(
+            bus.console_get::<u64>(GATE_SPEED_ACK_KEY).await.unwrap(),
+            None
+        );
+        deliver_gate_speed_page(&app, &bus, &message, &mut accepted)
+            .await
+            .unwrap();
+        assert_eq!(
+            bus.console_get::<u64>(GATE_SPEED_ACK_KEY).await.unwrap(),
+            Some(message.seq)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[test]

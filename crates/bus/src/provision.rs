@@ -96,6 +96,7 @@ impl Bus {
                     | hgl_ai_proto::host::DEPLOY_SCHEDULE
                     | hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH
                     | hgl_ai_proto::timer::SCHEDULE_NIGHTLY
+                    | hgl_ai_proto::timer::SCHEDULE_GATE_SPEED
             );
             let forge_doctor = responder == hgl_ai_proto::timer::SCHEDULE_FORGE_DOCTOR;
             let filter =
@@ -111,7 +112,9 @@ impl Bus {
                     description: Some(format!("events for the {responder} responder")),
                     deliver_policy: DeliverPolicy::All,
                     ack_policy: AckPolicy::Explicit,
-                    ack_wait: if serial_ticks {
+                    ack_wait: if responder == hgl_ai_proto::timer::SCHEDULE_GATE_SPEED {
+                        Duration::from_secs(300)
+                    } else if serial_ticks {
                         Duration::from_secs(30)
                     } else {
                         INBOX_ACK_WAIT
@@ -134,7 +137,11 @@ impl Bus {
             .create_or_update_stream(stream::Config {
                 name: STREAM_OWNER.to_string(),
                 description: Some("hgl-ai owner channel".to_string()),
-                subjects: vec![format!("{OWNER_PREFIX}.>"), format!("{CONSOLE_PREFIX}.>")],
+                subjects: vec![
+                    format!("{OWNER_PREFIX}.>"),
+                    format!("{CONSOLE_PREFIX}.>"),
+                    hgl_ai_proto::GATE_SPEED_PAGE.into(),
+                ],
                 retention: stream::RetentionPolicy::Limits,
                 discard: stream::DiscardPolicy::Old,
                 storage: stream::StorageType::File,
@@ -144,6 +151,21 @@ impl Bus {
             })
             .await
             .map_err(|e| nats(&format!("provisioning stream {STREAM_OWNER}"), e))?;
+        self.js
+            .get_stream(STREAM_OWNER)
+            .await
+            .map_err(|e| nats("opening the owner stream for gate-speed provisioning", e))?
+            .create_consumer(pull::Config {
+                durable_name: Some(hgl_ai_proto::GATE_SPEED_FEED.into()),
+                filter_subject: hgl_ai_proto::GATE_SPEED_PAGE.into(),
+                deliver_policy: DeliverPolicy::All,
+                ack_policy: AckPolicy::Explicit,
+                max_ack_pending: 1,
+                ack_wait: Duration::from_secs(60),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats("provisioning the protected gate-speed page feed", e))?;
         self.js
             .create_or_update_stream(stream::Config {
                 name: STREAM_USAGE.to_string(),
