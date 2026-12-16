@@ -425,7 +425,7 @@ async fn exercise_responder(scenario: Scenario) {
             covered.families = vec![hgl_ai_proto::Family::Gpt];
             let snap = json!({
                 "observed":chrono::Utc::now().timestamp(),"cadence_secs":300,"through":end,"pending":[],
-                "repos":{"alpha":{"main":MERGE,"count":0,"cap":cap,"pulls":[{
+                "repos":{"alpha":{"main":MERGE,"count":1,"cap":cap,"pulls":[{
                     "number":pr,"head":head,"branch":branch,"draft":false,"ready":true,
                     "clean":true,"exempt":false,"reason":"clean",
                     "release":{"authors":["gpt"],"simple":false,"skipped_verdicts":false}
@@ -434,16 +434,11 @@ async fn exercise_responder(scenario: Scenario) {
             (covered, snap)
         };
 
-        // 1) Repo cap = 1: PR #77 is clean in caps; a findings receipt arrives during
-        // releases.confirm's final /branches/main read with PR #77 and main unchanged.
+        // 1) A clean PR alone fills the cap even without a finding.
         let (covered, snap) = add_clean_pr(77, REVIEWED, "covered", "w3", 1);
         bus.tree_put(&covered).await.unwrap();
         bus.state_put("caps", &snap.to_string()).await.unwrap();
-        let cap_refused = responder
-            .during_nth(&fixture, "/branches/main", 1, async {
-                bus.send(&post_findings(77, REVIEWED)).await.unwrap();
-            })
-            .await;
+        let cap_refused = responder.pass(false).await;
         assert!(
             matches!(&cap_refused, Outcome::Blocked { codes, .. } if codes == &["dispatch_capacity"]),
             "{cap_refused:?}"
@@ -453,7 +448,7 @@ async fn exercise_responder(scenario: Scenario) {
             .unwrap()
             .to_string();
         assert!(detail.contains("cap reached: alpha 1 of 1"), "{detail}");
-        assert!(detail.contains("review changed"), "{detail}");
+        assert!(detail.contains("#77 clean"), "{detail}");
         assert!(
             inbox(&bus, "w1")
                 .await
@@ -461,7 +456,7 @@ async fn exercise_responder(scenario: Scenario) {
                 .all(|n| n.note.kind != Kind::Assign)
         );
 
-        // 2) Seat free_when = "clean": repo cap = 2 is open, w1 holds clean PR #78;
+        // 2) Seat held through landing: repo cap = 2 is open, w1 holds clean PR #78;
         // a findings receipt arrives during releases.confirm's final /branches/main read.
         bus.tree_del_of(&covered).await.unwrap();
         fixture.pulls.lock().unwrap().remove(&77);
@@ -546,17 +541,16 @@ async fn exercise_responder(scenario: Scenario) {
         fixture.pulls.lock().unwrap().remove(&80);
 
         // 4) Closed for another seat during final forge reads keeps a prior reservation
-        // from row.tasks (count = 2 == cap 2 once #79 gets findings), while a broadcast
+        // from row.tasks (count = 2 == cap 2 with clean #79), while a broadcast
         // Closed withdraws it so #79 alone (count = 1 < 2) admits item B.
         let (covered_79, mut snap_79) = add_clean_pr(79, REVIEWED, "covered-79", "w3", 2);
         snap_79["through"] = json!(w2_end);
         snap_79["repos"]["alpha"]["tasks"] = json!([99]);
-        snap_79["repos"]["alpha"]["count"] = json!(1);
+        snap_79["repos"]["alpha"]["count"] = json!(2);
         bus.tree_put(&covered_79).await.unwrap();
         bus.state_put("caps", &snap_79.to_string()).await.unwrap();
         let kept_refused = responder
-            .during_nth(&fixture, "/branches/main", 1, async {
-                bus.send(&post_findings(79, REVIEWED)).await.unwrap();
+            .during(&fixture, "/branches/main", async {
                 let mut closed_other = Note::new(
                     controller_seat.clone(),
                     Seat::new("w2").unwrap(),
@@ -739,8 +733,7 @@ async fn exercise_responder(scenario: Scenario) {
                 .all(|n| n.note.kind != Kind::Assign)
         );
         fixture.parent.lock().unwrap()["state"] = json!("open");
-        // The capacity callback reads the parent. Move main while it is
-        // paused and require the clean release to be rejected on resume.
+        // Even a clean PR holds the final slot until landing.
         *fixture.main.lock().unwrap() = Some(MERGE.into());
         fixture.pulls.lock().unwrap().insert(
             77,
@@ -757,17 +750,14 @@ async fn exercise_responder(scenario: Scenario) {
         covered.families = vec![hgl_ai_proto::Family::Gpt];
         bus.tree_put(&covered).await.unwrap();
         let mut snapshot = snapshot;
+        snapshot["repos"]["alpha"]["count"] = json!(1);
         snapshot["repos"]["alpha"]["pulls"] = json!([{
             "number":77,"head":REVIEWED,"branch":"covered","draft":false,"ready":true,
             "clean":true,"exempt":false,"reason":"clean",
             "release":{"authors":["gpt"],"simple":false,"skipped_verdicts":false}
         }]);
         bus.state_put("caps", &snapshot.to_string()).await.unwrap();
-        let moved = responder
-            .during(&fixture, "/issues/7", async {
-                *fixture.main.lock().unwrap() = Some(NEXT_MERGE.into());
-            })
-            .await;
+        let moved = responder.pass(false).await;
         assert!(
             matches!(&moved, Outcome::Blocked { codes, .. } if codes == &["dispatch_capacity"]),
             "{moved:?}"
@@ -777,10 +767,11 @@ async fn exercise_responder(scenario: Scenario) {
             blocked["recorded"]["reasons"][0]["detail"]
                 .as_str()
                 .unwrap()
-                .contains("main moved"),
+                .contains("cap reached: alpha 1 of 1"),
             "{blocked}"
         );
-        *fixture.main.lock().unwrap() = Some(MERGE.into());
+        fixture.pulls.lock().unwrap().remove(&77);
+        bus.tree_del_of(&covered).await.unwrap();
 
         let assign = cli(args(&[
             "note",

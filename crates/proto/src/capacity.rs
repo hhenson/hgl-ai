@@ -41,6 +41,8 @@ pub struct Assignment {
     pub seat: Seat,
     pub seq: u64,
     pub class: Option<TaskClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Only unadmitted inbox notes expire on settlement. Older snapshots
     /// did not distinguish these from admitted work, so retain those until
     /// the next coordinator round or a matching end.
@@ -70,7 +72,9 @@ pub struct Pull {
     pub release: Option<Release>,
     pub ready: bool,
     pub clean: bool,
-    pub exempt: bool,
+    /// Only confirmed owner-authored PRs are reported separately.
+    #[serde(default)]
+    pub owner: bool,
     pub reason: String,
 }
 
@@ -86,7 +90,7 @@ pub struct Release {
 
 impl Row {
     pub fn total(&self) -> usize {
-        self.tasks.len() + self.pulls.iter().filter(|p| !p.clean && !p.exempt).count()
+        self.tasks.len() + self.pulls.iter().filter(|p| !p.owner).count()
     }
 
     pub fn available(&self) -> bool {

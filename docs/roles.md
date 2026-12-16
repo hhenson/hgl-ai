@@ -111,10 +111,11 @@ In practice:
   list that cannot be read counts as needing it. Owner ruling 2026-12-11, relayed by the
   operator (note 66308, quoted on hgl-ai#1751).
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
-  worktree its bridge made. Under the designer-slowness trial (owner 2026-12-11
-  ~23:05 GST, hgl-ai#1794, item B) a seat holds one task until its pull request
-  is clean (`[github.implementor_pool] free_when = "clean"`). A sendback is taken
-  before new work, and long builds run detached.
+  worktree its bridge made. A task holds its work slot until landing, including
+  review-clean and build, gate or landing waits (owner 2026-12-15, #2268).
+  Configure `[github.implementor_pool] free_when = "closed"`; early seat release
+  must not admit another feature against occupied repository capacity. A sendback
+  is taken before new work, and long builds run detached.
   Runs formatting, lints and tests under the memory cap before `ready` with the
   exact head. Answers a `sendback` with new commits. Never force-pushes reviewed
   history unless told.
@@ -562,10 +563,13 @@ implementation assignment. Configure `[github.implementor_pool]` with an allowli
 exclusions and optional `prefer_balanced`. Excluded seats are neither recommended nor
 idle-alerted by the coordinator. A free seat has one live implementor
 heartbeat, no running turn and fewer than `max_active` active tasks (default 1).
-Each assignment counts once. `free_when` releases a slot at a trusted Ready
-(`ready`), a clean current head under ROLE-26 (`clean`, default), or task end
-(`closed`). An unreadable PR counts. For one release `count_in_review` maps
-false to `ready` and true to `closed`. `--second-task REASON` records a seat
+Each assignment counts once through landing. Ready, clean review, sign-off,
+build and landing waits retain repository capacity (ROLE-26). Configure
+`free_when = "closed"` for task retention; legacy `ready` and `clean` seat
+settings do not authorize early feature admission. Replace any legacy
+`count_in_review` key when setting `free_when`. That alias maps `true` to
+`closed` and `false` to `ready`. An unreadable PR counts.
+The implementation and legacy-configuration audit are tracked in #2268. `--second-task REASON` records a seat
 exception in `decisions.log`. `--json` lists every pool seat in order, with `excluded_by` naming its
 first exclusion rule or `null` if eligible, and the live record's `family` and
 `model` when it has one (for the controller's `[[fleet.prefer]]` rows). With tier preference enabled, routine
@@ -638,17 +642,27 @@ owner's 2026-12-01 preference in hgl-ai#641 within ROLE-11's eligibility rules.
     fabric until HGL real-time plugins are designed; extension issues stay parked. Removing the Fabric extension continues, because it saves effort. A flaky
     extension test gets only the cheapest fix that makes the gates deterministic, e.g.
     a path-gated integration tier.
-- **ROLE-26 — Priority, not caps (owner 2026-12-11).** Open-pull-request caps are not
-  raised; raise priority instead. Order: P1 faults seen in the last 7 days, with the
-  evidence on the issue (keep 1-2 hgl-ai slots for them); then delivery speed-up work;
-  then the rest. Under the designer-slowness trial (owner 2026-12-11 ~23:05 GST,
-  hgl-ai#1794, item A) the caps stay at 8 for hgl-ai, 6 for hgl-compiler and 2 for hgraph.
-  `hgl-ai gh pick-worker REPO ISSUE` and `note send --kind assign` count drafts,
-  open PRs needing an implementor or reviewer and assigned tasks without an open PR.
-  A clean review at the current head frees the slot if findings are clear, the gate
-  has not failed and the head merges with main. A pending gate, sign-off or hold can wait.
-  Missing or stale capacity stops new work. `--over-cap REASON` records an exception
-  in `decisions.log`. Follow-ups and same-seat retries keep their slot.
+- **ROLE-26 — Hold work slots until landing (owner 2026-12-15, #2268).**
+  "The controller should manage the work to balance the implementation load to
+  the landing load." "Until we have landed a feature the work slot is held."
+  This supersedes the Dec 11 designer-slowness option A in #1794. Keep configured
+  caps; count each assigned feature once through implementation, Ready, review,
+  clean receipt, build/gate waits, sign-off, holds and landing waits. A review-clean
+  PR does not free a slot. Count tasks without PRs and drafts; deduplicate the task
+  and its PR. Explicit withdrawal/closure must reconcile the reservation.
+  The controller admits new implementation against actual landings and available
+  review, build and landing capacity. An idle seat alone is not available capacity.
+  Missing or stale capacity stops new work. While over cap, finish the current set.
+  Preserve the separate in-cap priority order: evidenced P1 faults seen in the last
+  seven days (reserve 1-2 hgl-ai slots), then delivery speed-ups, then other work;
+  see the controller runbook. Priority does not expand the cap.
+  The only exceptions are narrowly scoped fixes to faults currently affecting
+  landing generally or blocking landing of the specific item already in progress. Record the concrete
+  blocker, fix and reason with `--over-cap REASON` in `decisions.log`. Priority,
+  generic repair labels and unrelated features do not confer exemptions. Follow-ups
+  and same-task retries retain their slot. Report held work and justified exceptions.
+  Code, configuration and deployment enforcement are tracked in #2268; policy text
+  alone does not establish that the live dispatcher enforces this rule.
 - **ROLE-15 — Escalate once.** A task whose work is sent back twice for the same
   finding moves up a class (simple to standard, standard to complex). The controller
   judges "the same finding" and sends that second sendback with the next class and a

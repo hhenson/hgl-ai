@@ -1317,18 +1317,18 @@ fn controller_hosts_from_live_records() {
 }
 
 #[test]
-fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
+fn capacity_reports_clean_current_heads_even_while_builds_wait() {
     let r = recorded();
     let mut base = facts(&r, case(&r, "hgl-ai", 1714));
     let shared = shared(&base.repo);
-    let counts = |f: &Facts| crate::cap::counted(f, &shared).0;
+    let attention = |f: &Facts| crate::cap::needs_attention(f, &shared).0;
     base.verdicts = Ok(Verdicts::States(vec![(
         "test".into(),
         VerdictState::Missing(None),
     )]));
-    assert!(!counts(&base));
+    assert!(!attention(&base));
     assert!(
-        crate::cap::counted(&base, &shared)
+        crate::cap::needs_attention(&base, &shared)
             .1
             .contains("waits for: gate")
     );
@@ -1337,23 +1337,23 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
         "test".into(),
         VerdictState::Fail("failed".into()),
     )]));
-    assert!(counts(&f));
+    assert!(attention(&f));
     let mut f = base.clone();
     f.pull.as_mut().unwrap().draft = true;
-    assert!(counts(&f));
+    assert!(attention(&f));
     let mut f = base.clone();
     f.merges = Ok(Merge::Conflict(vec![]));
-    assert!(counts(&f));
+    assert!(attention(&f));
     let mut f = base.clone();
     f.asked = Some(OTHER.into());
     f.pull.as_mut().unwrap().head = OTHER.into();
-    assert!(counts(&f));
+    assert!(attention(&f));
     let mut f = base.clone();
     f.evidence.unread.push(base.asked.clone());
-    assert!(counts(&f));
+    assert!(attention(&f));
     let mut f = base.clone();
     f.evidence.reviews.clear();
-    assert!(counts(&f));
+    assert!(attention(&f));
     let mut f = base.clone();
     f.evidence.reviews.push(Review {
         seq: u64::MAX,
@@ -1365,14 +1365,14 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
         waiver_reason: None,
         review_base: None,
     });
-    assert!(counts(&f));
+    assert!(attention(&f));
     let mut f = base.clone();
     f.threads = Err("unreadable".into());
-    assert!(counts(&f));
+    assert!(attention(&f));
     // Each invalidates the earlier release without a push or note.
     let mut f = base.clone();
     f.pull.as_mut().unwrap().base = "other".into();
-    assert!(counts(&f));
+    assert!(attention(&f));
     let mut f = base.clone();
     f.threads = Ok(Threads {
         other: 1,
@@ -1380,7 +1380,7 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
         bot_at_parent: 0,
         bot_on_chain: 0,
     });
-    assert!(counts(&f));
+    assert!(attention(&f));
     let mut f = base.clone();
     f.rest.checks = Ok(vec![CheckRun {
         id: 1,
@@ -1391,16 +1391,16 @@ fn capacity_releases_only_clean_current_heads_even_while_builds_wait() {
     }]);
     let mut required = shared.clone();
     required.hosted.advisory = false;
-    assert!(crate::cap::counted(&f, &required).0);
+    assert!(crate::cap::needs_attention(&f, &required).0);
     let mut f = base.clone();
     f.comparison = Err("unreadable".into());
-    assert!(counts(&f));
+    assert!(attention(&f));
     base.verdicts = Err("unreadable".into());
-    assert!(counts(&base));
+    assert!(attention(&base));
 }
 
 #[test]
-fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
+fn capacity_does_not_mark_carried_or_ineligible_receipts_clean() {
     let r = merge_cases();
     for c in &r.cases {
         let f = merge_only(&r, c);
@@ -1409,13 +1409,13 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
         assert_eq!(line(&carried, 2).status, Status::Holds);
         assert!(line(&carried, 2).record.contains("carried from"));
 
-        let (counts, reason) = crate::cap::counted(&f, &shared);
-        assert!(counts, "carried receipt alone must count: {reason}");
+        let (attention, reason) = crate::cap::needs_attention(&f, &shared);
+        assert!(attention, "carried receipt alone needs attention: {reason}");
         assert!(reason.contains("no eligible clean review"), "{reason}");
 
         let parent_review = f.evidence.reviews.iter().find(|n| n.clean).unwrap().clone();
 
-        // An ineligible clean delta receipt at H (base not on main) still counts for capacity,
+        // An ineligible clean delta receipt at H (base not on main) needs attention,
         // while land check still carries the eligible parent receipt.
         let mut ineligible_delta = f.clone();
         ineligible_delta.evidence.reviews.push(Review {
@@ -1428,14 +1428,14 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
             waiver_reason: None,
             review_base: Some(c.head.clone()),
         });
-        let (counts, reason) = crate::cap::counted(&ineligible_delta, &shared);
-        assert!(counts, "ineligible delta at H must count: {reason}");
+        let (attention, reason) = crate::cap::needs_attention(&ineligible_delta, &shared);
+        assert!(attention, "ineligible delta at H needs attention: {reason}");
         assert!(reason.contains("no eligible clean review"), "{reason}");
         let carried_too = alone(&ineligible_delta);
         assert_eq!(line(&carried_too, 2).status, Status::Holds);
         assert!(line(&carried_too, 2).record.contains("carried from"));
 
-        // An ineligible clean receipt from an author family at H also counts.
+        // An ineligible clean receipt from an author family at H also needs attention.
         let mut ineligible_family = f.clone();
         ineligible_family.evidence.reviews.push(Review {
             seq: u64::MAX,
@@ -1447,9 +1447,9 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
             waiver_reason: None,
             review_base: None,
         });
-        assert!(crate::cap::counted(&ineligible_family, &shared).0);
+        assert!(crate::cap::needs_attention(&ineligible_family, &shared).0);
 
-        // Same-patch carry alone also counts for capacity while land check holds.
+        // Same-patch carry alone also needs attention while land check holds.
         let mut patch_only = f.clone();
         let m = patch_only.carry.as_mut().unwrap().take().unwrap();
         let tree = "a".repeat(40);
@@ -1468,9 +1468,9 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
             )),
         )]));
         assert_eq!(line(&alone(&patch_only), 2).status, Status::Holds);
-        assert!(crate::cap::counted(&patch_only, &shared).0);
+        assert!(crate::cap::needs_attention(&patch_only, &shared).0);
 
-        // An eligible clean receipt at H frees the slot.
+        // An eligible clean receipt at H changes the diagnostic only.
         let mut eligible = f.clone();
         eligible.evidence.reviews.push(Review {
             seq: u64::MAX,
@@ -1482,8 +1482,8 @@ fn capacity_counts_carried_receipts_and_ineligible_current_head_receipts() {
             waiver_reason: None,
             review_base: None,
         });
-        let (counts, reason) = crate::cap::counted(&eligible, &shared);
-        assert!(!counts, "eligible receipt at H must free: {reason}");
+        let (attention, reason) = crate::cap::needs_attention(&eligible, &shared);
+        assert!(!attention, "eligible receipt at H is clean: {reason}");
         assert!(reason.contains(&format!("clean at {OTHER}")), "{reason}");
     }
 }
@@ -1917,30 +1917,30 @@ fn gate_and_land_agree_on_the_same_evidence() {
             assert!(matches!(&step, Step::Done(o) if o.failure == gate::GateFailure::Unresolved));
         }
         if scenario == "advisory with relaxed paths" {
-            assert!(!crate::cap::counted(&land, &context).0);
+            assert!(!crate::cap::needs_attention(&land, &context).0);
         }
         if scenario.ends_with("earlier finding") {
-            assert!(crate::cap::counted(&land, &context).0);
+            assert!(crate::cap::needs_attention(&land, &context).0);
             let mut current = land.clone();
             current.authors = Ok(c.authors.iter().map(|a| family(a)).collect());
-            assert!(!crate::cap::counted(&current, &context).0);
+            assert!(!crate::cap::needs_attention(&current, &context).0);
             let finding = &mut current.evidence.reviews[0];
             finding.seq += 2;
-            assert!(crate::cap::counted(&current, &context).0);
+            assert!(crate::cap::needs_attention(&current, &context).0);
             assert!(super::ready(&current, &context));
         }
         if scenario == "not run" {
             assert!(matches!(&step, Step::Done(o) if !o.retry && o.kind() == gate::Kind::Blocked));
             assert_eq!(items[4].status, Status::Fails);
-            let (counts, why) = crate::cap::counted(&land, &context);
-            assert!(counts && why.contains("gate failed"), "{why}");
+            let (attention, why) = crate::cap::needs_attention(&land, &context);
+            assert!(attention && why.contains("gate failed"), "{why}");
         }
         if matches!(scenario, "receipt disabled" | "recorded bump") {
-            assert!(crate::cap::counted(&land, &context).0);
+            assert!(crate::cap::needs_attention(&land, &context).0);
         }
         if scenario == "unread checks" {
             assert_eq!(step, Step::NeedApproved(gate::Need::Checks));
-            assert!(crate::cap::counted(&land, &context).0);
+            assert!(crate::cap::needs_attention(&land, &context).0);
         } else {
             assert!(
                 matches!(step, Step::Done(_) | Step::Merge(_)),

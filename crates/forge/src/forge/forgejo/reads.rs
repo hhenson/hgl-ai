@@ -199,6 +199,7 @@ impl ForgejoForge<'_> {
                     return Err(bad());
                 }
                 Ok(OpenPull {
+                    author: pr["user"]["login"].as_str().map(str::to_owned),
                     number: pr["number"].as_u64().filter(|n| *n != 0).ok_or_else(bad)?,
                     head: head.to_owned(),
                     branch: pr["head"]["ref"]
@@ -378,6 +379,7 @@ impl ForgejoForge<'_> {
             let head_commit = self.read_head_commit(repo, &head).await?;
             let checks = check_summary(&self.commit_checks(repo, &head).await?);
             out.push(OpenPullEvidence {
+                author: pr["user"]["login"].as_str().map(str::to_owned),
                 number,
                 draft: pr["draft"].as_bool().ok_or_else(bad)?,
                 head,

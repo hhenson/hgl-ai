@@ -726,7 +726,7 @@ async fn forgejo_gate_precheck_and_land_check_read_landing_tree_with_profile_hea
             release: None,
             ready: true,
             clean: true,
-            exempt: false,
+            owner: false,
             reason: String::new(),
         };
         let (_shared, facts) = Box::pin(crate::land::check::current_facts(

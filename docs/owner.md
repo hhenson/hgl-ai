@@ -305,17 +305,37 @@ repository per day.
   The console viewer needs read access to `HGL_STATE/dispatch.idle`.
 - `caps` holds the coordinator observation time, cadence, note cursor, pending assignments
   and per-repository limits, counts, tasks without PRs and PR heads with reasons.
-  Clean PRs waiting for a gate or landing free capacity (ROLE-26). The controller
-  policy and idle report show totals at observation time. After two intervals the
-  row expires. Only the coordinator writes it. Reload the hub grants on upgrade.
-  `pick-worker` and `assign` include subsequent assignments and recheck the
-  capped repository's open PRs and mutable Land evidence. The publishing CLI,
-  bridge or sequence responder holds `lock.dispatch.assign` through broker
-  acknowledgement. A caller timeout can leave a publish in flight.
-  Each implementor holds one task until clean by default. Set `max_active` and
-  `free_when` (`ready`, `clean` or `closed`) in `[github.implementor_pool]`.
-  `--second-task REASON` overrides the seat limit independently of `--over-cap`.
-  The decision log records both reasons together as an attempt before publication.
+  A worker slot runs from assignment to landing or explicit task closure
+  (ROLE-26, #2268). Count a task and its local PR once. Draft, Ready, clean,
+  gate, sign-off, hold, landing and stack withdrawal for rework all retain it.
+  Owner-authored PRs (`owner = true`) appear separately. Unknown authors count.
+  The coordinator alone writes this row. It expires after two intervals.
+  `pick-worker` and `assign` include subsequent assignments and check the forge
+  for open PRs and closed unpaired tasks. Missing or stale capacity stops intake.
+  The bridge owns cleanup. The CLI, bridge or sequence responder holds
+  `lock.dispatch.assign` through acknowledgement. A timeout can leave a publish in flight.
+  Set `max_active` (default 1) in `[github.implementor_pool]`. The default
+  `free_when = "closed"` also applies to legacy `ready`, `clean` and both
+  `count_in_review` values. Audit early settings and obsolete preference
+  exemptions with `hgl-ai config check FILE`.
+- Only fixes to a current landing fault qualify for `--over-cap` (repository)
+  or `--second-task` (seat). Supply each reason on one line, up to 300 bytes
+  after escaping. Identify the scope, describe the failure and state its fix,
+  for example `landing general | gate loses verdicts | restore verdict lookup`
+  or `landing #42 | predecessor blocks merge | repair dependency order`.
+  Use a current PR or unpaired task number in this repository. The dispatcher
+  attests to the fault and remedy. Priority and preferences grant no exception.
+  Both reasons enter `decisions.log` before publication. Count admitted fixes.
+- Keep the feature intake pause through owner-controlled activation. After
+  deploying the coordinator and dispatchers and publishing the runbook, compare
+  `hgl-ai state get caps` and `hgl-ai gh pick-worker --json REPO ISSUE` on a
+  matching profile against open forge PRs by author and live assignments.
+  Match by PR number or local branch. Verify unpaired issue states directly.
+  In hgl-ai, closed #1762 and #2248 must be absent even with trees registered.
+  Check a clean wait at cap, withdrawal, corrected Ready and one landing.
+  Require fresh review and gate evidence on affected trees. Report worker
+  totals, owner PRs, landed work over the interval and concrete exceptions.
+  Keep reconciling manually until the owner verifies deployment.
 - On each complete PR observation the coordinator checks each repository in
   `[fleet.open_prs]`. Below cap, a free implementor in the configured pool starts
   a repository incident. Optional `[fleet.intake_seats]` entries narrow the pool
@@ -458,7 +478,7 @@ hours = "22:00-06:00"         # optional, [owner] timezone; may wrap midnight
 seats = ["w1"]                # seats and/or models, in order
 models = ["model-a"]
 note = "metered: off-peak"    # optional
-outside_cap = false           # true exempts the named seats or models for this class
+# outside_cap is obsolete. Preferences never exempt work from the cap.
 ```
 
 **Cutover.** Publish the runbook; add the seat with `headless = true`; the operator

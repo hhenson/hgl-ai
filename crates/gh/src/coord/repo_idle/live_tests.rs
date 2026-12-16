@@ -196,6 +196,10 @@ async fn fresh_capacity_ignores_settled_history_without_end_markers() {
     let mut s = crate::testutil::settings();
     s.open_pr_caps.insert("demo".into(), 2);
     let fx = Fixture::with_settings(s, &["demo"]);
+    fx.api.set(|r| {
+        r.issue(900);
+        r.issue(901);
+    });
     let forge = crate::forge::by_repo(&fx.gh, &fx.s, &bus);
     let round = Round {
         repos: vec![RepoRound {
@@ -306,6 +310,9 @@ async fn capacity_round_includes_pending_assignments_recovers_and_drops_incomple
     settings.implementor_pool.seats.clear();
     settings.open_pr_caps.insert("demo".into(), 1);
     let fx = Fixture::with_settings(settings, &["demo"]);
+    fx.api.set(|r| {
+        r.issue(99);
+    });
     let settings = &fx.s;
     let forge = crate::forge::by_repo(&fx.gh, settings, &bus);
     let cadence = Duration::from_secs(60);
@@ -385,7 +392,7 @@ async fn a_new_tree_binds_a_pending_snapshot_task_to_an_existing_pull_once() {
 }
 
 #[tokio::test]
-async fn clean_capacity_requires_stable_main_and_pull_through_the_land_reads() {
+async fn clean_waits_at_cap_even_with_stable_main_and_pull() {
     let Some(hub) = hub() else { return };
     let bus = bus(&hub).await;
     let mut s = crate::testutil::settings();
@@ -405,7 +412,7 @@ async fn clean_capacity_requires_stable_main_and_pull_through_the_land_reads() {
     .unwrap();
     let mut snap = json!({
         "observed":chrono::Utc::now().timestamp(),"cadence_secs":300,"through":1,"pending":[],
-        "repos":{"demo":{"main":main,"cap":1,"count":0,"tasks":[],"pulls":[{
+        "repos":{"demo":{"main":main,"cap":1,"count":1,"tasks":[],"pulls":[{
             "number":7,"head":head,"branch":"work","draft":false,"ready":true,"clean":true,
             "exempt":false,"reason":"clean","release":{"authors":["kimi"],"skipped_verdicts":false}
         }]}}
@@ -417,7 +424,7 @@ async fn clean_capacity_requires_stable_main_and_pull_through_the_land_reads() {
     other.task.repo = "other".into();
     bus.tree_put(&other).await.unwrap();
     bus.state_put("caps", &snap.to_string()).await.unwrap();
-    for (last_main, last_head, free) in [
+    for (last_main, last_head, clean) in [
         (&main, &head, true),
         (&moved, &head, false),
         (&main, &moved, false),
@@ -437,8 +444,8 @@ async fn clean_capacity_requires_stable_main_and_pull_through_the_land_reads() {
         });
         let (read, _) = refresh(&fx, &bus, &[]).await.unwrap();
         let row = &read.repos["demo"];
-        assert_eq!(row.available(), free, "{}", row.pulls[0].reason);
-        assert_eq!(row.pulls[0].clean, free);
+        assert!(!row.available(), "{}", row.pulls[0].reason);
+        assert_eq!(row.pulls[0].clean, clean);
         let calls = fx.api.calls();
         let reads = |path: &str| {
             calls
@@ -479,15 +486,18 @@ async fn assign_holds_the_lease_until_publish_returns_and_logs_attempts() {
     note.issue = 99;
     let dispatch = crate::cap::Dispatch::new(&s, &bus, crate::exec::GhLaunch::Unattended);
     let key = "lock.dispatch.assign";
-    let result = Box::pin(
-        dispatch.send(&note, Some("extra slot"), Some("extra task"), async {
+    let result = Box::pin(dispatch.send(
+        &note,
+        Some("landing general | verdict lookup fails | restore lookup"),
+        Some("landing general | gate drops receipts | preserve receipt key"),
+        async {
             assert!(matches!(
                 bus.lock_acquire(key, "other").await,
                 Err(hgl_ai_bus::BusError::Held { .. })
             ));
             Err(hgl_ai_bus::BusError::Nats("no acknowledgement".into()))
-        }),
-    )
+        },
+    ))
     .await;
     assert!(matches!(result,Err(e) if e.to_string().contains("no acknowledgement")));
     bus.lock_acquire(key, "other")
@@ -500,7 +510,7 @@ async fn assign_holds_the_lease_until_publish_returns_and_logs_attempts() {
     assert_eq!(log.lines().count(), 1);
     assert!(
         log.contains(
-            "attempted assign demo#99 to worker --over-cap extra slot --second-task extra task"
+            "attempted assign demo#99 to worker --over-cap landing general | verdict lookup fails | restore lookup --second-task landing general | gate drops receipts | preserve receipt key"
         ),
         "{log}"
     );

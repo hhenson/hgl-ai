@@ -23,7 +23,7 @@ pub struct Fleet {
     /// Additional watched repositories to build on the nightly tick.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub nightly_repos: BTreeSet<String>,
-    /// Most tasks and pull requests needing work per repository; a repository not listed has no cap.
+    /// Worker slots through landing per repository. Unlisted repositories have no cap.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub open_prs: BTreeMap<String, u32>,
     /// Minutes of continuous spare intake capacity before each alert.
@@ -76,7 +76,7 @@ impl Default for Fleet {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preference {
-    /// A dedicated seat or model whose work is outside repository caps.
+    /// Obsolete preference retained for config check. Never authorizes an exception.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outside_cap: bool,
     /// The task class the row is for; absent: every class.
@@ -322,6 +322,13 @@ pub fn render(cfg: &crate::Config) -> String {
             caps.join(", ")
         );
     }
+    s.push_str(
+        "- ROLE-26 (#2268) holds each worker slot through landing or explicit closure, \
+         including clean and withdrawn work. Respect intake pauses. Report held work and caps, \
+         owner PRs separately, actual landings this interval and justified exceptions. \
+         Only current landing fixes may use --over-cap or --second-task, each with \
+         'landing general | current fault | concrete fix' or 'landing #N | current blocker | concrete fix'.\n",
+    );
     let pool = &cfg.github.implementor_pool;
     if pool.seats.is_empty() {
         s.push_str("- Worker pool: none; `pick-worker` names no seat.\n");
@@ -412,10 +419,9 @@ pub fn render(cfg: &crate::Config) -> String {
                 let _ = write!(s, " models {};", models.join(", "));
             }
             s.pop();
-            if p.outside_cap {
-                s.push_str(" (outside the cap)");
-            }
-            if let Some(n) = &p.note {
+            if let Some(n) = &p.note
+                && !n.trim().eq_ignore_ascii_case("outside the cap")
+            {
                 let _ = write!(s, " ({})", text(n));
             }
             s.push('\n');

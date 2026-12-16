@@ -4363,7 +4363,10 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
         err(&refused)
     );
     let mut bypass = next.to_vec();
-    bypass.extend(["--second-task", "paired follow-up"]);
+    bypass.extend([
+        "--second-task",
+        "landing general | gate loses receipts | restore receipt lookup",
+    ]);
     ok(&hub.run(&bypass));
     assert!(
         bus.state_get("decisions.log")
@@ -4371,7 +4374,9 @@ async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end
             .unwrap()
             .unwrap()
             .value
-            .contains("--second-task paired follow-up")
+            .contains(
+                "--second-task landing general | gate loses receipts | restore receipt lookup"
+            )
     );
 }
 
@@ -4751,6 +4756,11 @@ async fn assign_ninth_in_flight_refused_before_any_bridge_creates_a_tree() {
     cfg.save(&hub.config).unwrap();
     let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
     hub.install_configured_gh(r#"#!/bin/sh
+for arg do
+  case "$arg" in
+    */issues/[1-9]) printf '{"number":%s,"state":"open"}\n' "${arg##*/}"; exit 0 ;;
+  esac
+done
 case "$*" in
   *pulls?state=open*) echo '[{"number":101,"state":"open","head":{"ref":"work","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"owner/demo"}},"draft":true}]' ;;
   *) exit 2 ;;
@@ -4885,14 +4895,25 @@ esac
             .success()
     );
     assert!(bus.state_get("decisions.log").await.unwrap().is_none());
-    ok(&assign(8, &["--over-cap", "owner exception"]));
+    assert!(
+        !assign(8, &["--over-cap", "priority repair"])
+            .status
+            .success()
+    );
+    ok(&assign(
+        8,
+        &[
+            "--over-cap",
+            "landing #101 | merge queue stalls | fix queue wakeup",
+        ],
+    ));
     assert!(
         bus.state_get("decisions.log")
             .await
             .unwrap()
             .unwrap()
             .value
-            .contains("--over-cap owner exception")
+            .contains("--over-cap landing #101 | merge queue stalls | fix queue wakeup")
     );
     ok(&hub.run(&[
         "note",

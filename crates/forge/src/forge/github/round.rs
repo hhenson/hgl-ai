@@ -42,7 +42,7 @@ fragment R on Repository {{
     totalCount
     pageInfo {{ hasNextPage endCursor }}
     nodes {{
-      number isDraft headRefOid headRefName isCrossRepository baseRefName updatedAt url additions deletions
+      number author {{ login }} isDraft headRefOid headRefName isCrossRepository baseRefName updatedAt url additions deletions
       labels(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }}
       reviewThreads(first: 100) {{ totalCount nodes {{ isResolved }} }}
       early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
@@ -218,6 +218,7 @@ pub fn evidence(p: &Value) -> Option<OpenPullEvidence> {
             .to_string()
     };
     Some(OpenPullEvidence {
+        author: p["author"]["login"].as_str().map(str::to_owned),
         number,
         draft: p.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
         branch: text("headRefName"),
