@@ -110,9 +110,6 @@ impl Hub for BusHub<'_> {
     }
 
     async fn findings(&self, now: DateTime<Utc>) -> Result<(Vec<Finding>, BTreeSet<String>)> {
-        if self.fleet.bridge_hosts.is_empty() {
-            return Ok(Default::default());
-        }
         let snapshot = fleet_health::read(self.bus, now)
             .await
             .map_err(|e| invalid(format!("reading fleet health: {e}")))?;
@@ -264,7 +261,7 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
 /// Serve `fleet-health` ticks beside the coordinator's other watches.
 pub async fn watch(b: &Bus, s: &Settings, fleet: &Fleet, turn_timeout: Duration) {
     if fleet.bridge_hosts.is_empty() {
-        tracing::warn!("fleet-health delivery needs the expected hosts in [fleet.bridge_hosts]");
+        tracing::warn!("missing-bridge detection needs the expected hosts in [fleet.bridge_hosts]");
     }
     let hub = BusHub {
         bus: b,

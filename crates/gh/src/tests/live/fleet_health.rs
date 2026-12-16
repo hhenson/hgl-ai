@@ -12,7 +12,7 @@ use hgl_ai_proto::timer::{
 };
 
 use super::*;
-use crate::coord::fleet_health::{BusHub, KEY_FLEET_HEALTH, handle_tick};
+use crate::coord::fleet_health::{BusHub, KEY_FLEET_HEALTH, check_now, handle_tick};
 
 fn policy(hosts: &[&str]) -> Fleet {
     Fleet {
@@ -32,6 +32,75 @@ async fn controller_notes(b: &Bus, s: &crate::Settings) -> Vec<Note> {
         .into_iter()
         .map(|n| n.note)
         .collect()
+}
+
+#[tokio::test]
+async fn overdue_local_builds_are_reported_once_with_their_host_without_inventory() {
+    use hgl_ai_build_client::store;
+    use hgl_ai_proto::build::Summary;
+    use hgl_ai_proto::timer::secs_to_stamp;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let fleet = Fleet::default();
+    let hub = || BusHub {
+        bus: &b,
+        settings: &s,
+        fleet: &fleet,
+        turn_timeout: Duration::from_secs(3600),
+    };
+    let recipe = r#"
+repo = "demo"
+[[step]]
+name = "quick"
+run = "true"
+time = "10s"
+[[step]]
+name = "long"
+run = "true"
+time = "40s"
+[[step]]
+name = "linux-only"
+platforms = ["linux"]
+run = "true"
+time = "5m"
+"#;
+    let (_, revision) = store::recipe_put(&b, recipe, None).await.unwrap();
+    store::recipe_put(&b, &recipe.replace("40s", "5m"), None)
+        .await
+        .unwrap();
+
+    let start = 1000;
+    let builds = [
+        ("20990101-000001-aaaaaa", "mac-a"),
+        ("20990101-000001-bbbbbb", "mac-b"),
+    ];
+    for (id, host) in builds {
+        let run: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": id, "repo": "demo", "host": host,
+            "platform": "macos", "executor": "local", "requester": "w1",
+            "status": "running", "recipe_rev": revision,
+            "started_at": secs_to_stamp(start), "log_dir": "", "steps": []
+        }))
+        .unwrap();
+        store::run_put(&b, &run).await.unwrap();
+    }
+    check_now(&hub(), start + 80).await.unwrap();
+    assert!(controller_notes(&b, &s).await.is_empty());
+
+    for now in [start + 81, start + 81, start + 100] {
+        check_now(&hub(), now).await.unwrap();
+    }
+    let notes = controller_notes(&b, &s).await;
+    assert_eq!(notes.len(), builds.len());
+    for (id, host) in builds {
+        let expected = format!("build {id} on {host} has been running for 81s (threshold 80s)");
+        assert_eq!(
+            notes.iter().filter(|n| n.body.contains(&expected)).count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]

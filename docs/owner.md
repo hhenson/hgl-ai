@@ -540,16 +540,18 @@ build-host = "operator maintenance"
 A builder reports repeated restarts when its managed slot reports at least two
 systemd automatic restarts or at least three launchd launches. The latter count
 includes manually started launches. Bridge drain duration and builder counters
-become available when their services publish the new heartbeat fields. Overdue
-builds use `[limits] turn_timeout` from the command's configuration. A bridge
-whose heartbeat has expired appears as missing.
+become available when their services publish the new heartbeat fields. A local
+foreground build with a retained recipe revision is overdue after twice the
+longest step time limit for its platform. Other builds use `[limits] turn_timeout`.
+A bridge whose heartbeat has expired appears as missing.
 
 The coordinator also runs this check on each `fleet-health` tick (five minutes) and
 sends the controller one `[coord] Priority:` note per new fault, naming the host,
 builder or build and its evidence. It stays silent for that fault until a tick no
 longer finds it; a return is a new fault. Faults seen so far are in `coord.fleet-health`,
 so a redelivered tick or a restart repeats nothing. A failed send retries the tick.
-The coordinator needs the same `[fleet.bridge_hosts]` and `[limits] turn_timeout`.
+The coordinator uses `[fleet.bridge_hosts]` for bridge coverage and
+`[limits] turn_timeout` as its fallback build threshold.
 Registering the five-minute schedule is a separate deployment step (hgl-ai#1424); the
 controller's r10 checks stay until scheduled delivery is verified end to end.
 
