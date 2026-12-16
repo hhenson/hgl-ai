@@ -68,6 +68,9 @@ struct Fault {
     since: String,
     /// The controller has the note.
     notified: bool,
+    /// Evidence for retrying an overdue alert if its recipe disappears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_overdue_body: Option<String>,
 }
 
 /// What a round needs of the hub, so scripted ticks and fixtures run without one.
@@ -84,7 +87,7 @@ trait Hub {
     async fn save(&self, ledger: &Ledger, revision: u64) -> Result<u64>;
     /// The controller already holds the note with this id.
     async fn sent(&self, note_id: &str) -> Result<bool>;
-    async fn send(&self, note_id: &str, finding: &Finding, since: &str) -> Result<()>;
+    async fn send(&self, note_id: &str, text: String) -> Result<()>;
 }
 
 pub(crate) struct BusHub<'a> {
@@ -92,17 +95,6 @@ pub(crate) struct BusHub<'a> {
     pub(crate) settings: &'a Settings,
     pub(crate) fleet: &'a Fleet,
     pub(crate) turn_timeout: Duration,
-}
-
-impl BusHub<'_> {
-    fn note(&self, finding: &Finding, since: &str) -> Note {
-        Note::new(
-            self.settings.coord_seat.clone(),
-            self.settings.controller.clone(),
-            Kind::Note,
-            body(finding, since),
-        )
-    }
 }
 
 impl Hub for BusHub<'_> {
@@ -166,10 +158,14 @@ impl Hub for BusHub<'_> {
             .is_some())
     }
 
-    async fn send(&self, note_id: &str, finding: &Finding, since: &str) -> Result<()> {
-        self.bus
-            .send_with_id(&self.note(finding, since), note_id)
-            .await?;
+    async fn send(&self, note_id: &str, text: String) -> Result<()> {
+        let note = Note::new(
+            self.settings.coord_seat.clone(),
+            self.settings.controller.clone(),
+            Kind::Note,
+            text,
+        );
+        self.bus.send_with_id(&note, note_id).await?;
         Ok(())
     }
 }
@@ -206,7 +202,7 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
         .active
         .retain(|key, _| current.contains_key(key) || keep_active.contains(key));
     let mut changed = migrated || ledger.active.len() != before;
-    for key in current.keys() {
+    for (key, finding) in &current {
         if !ledger.active.contains_key(key) {
             let note_id = format!("fleet-health-{since}-{}", ledger.next);
             ledger.next += 1;
@@ -216,6 +212,8 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
                     note_id,
                     since: since.clone(),
                     notified: false,
+                    pending_overdue_body: matches!(finding, Finding::OverdueBuild { .. })
+                        .then(|| body(finding, &since)),
                 },
             );
             changed = true;
@@ -231,13 +229,17 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
         if fault.notified {
             continue;
         }
-        let Some(&finding) = current.get(key) else {
+        let Some(text) = fault
+            .pending_overdue_body
+            .clone()
+            .or_else(|| current.get(key).map(|finding| body(finding, &fault.since)))
+        else {
             // A retained incident can have no current finding to send.
             continue;
         };
         let result = async {
             if !hub.sent(&fault.note_id).await? {
-                hub.send(&fault.note_id, finding, &fault.since).await?;
+                hub.send(&fault.note_id, text).await?;
             }
             Ok::<_, Error>(())
         }
@@ -245,6 +247,7 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
         match result {
             Ok(()) => {
                 fault.notified = true;
+                fault.pending_overdue_body = None;
                 delivered = true;
             }
             Err(e) => {

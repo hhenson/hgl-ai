@@ -547,9 +547,14 @@ A bridge whose heartbeat has expired appears as missing.
 
 The coordinator also runs this check on each `fleet-health` tick (five minutes) and
 sends the controller one `[coord] Priority:` note per new fault, naming the host,
-builder or build and its evidence. It stays silent for that fault until a tick no
-longer finds it; a return is a new fault. Faults seen so far are in `coord.fleet-health`,
-so a redelivered tick or a restart repeats nothing. A failed send retries the tick.
+builder or build and its evidence. An overdue build incident stays open while the
+same build ID is running on the original host. This includes ticks after its
+recipe revision ages out and its age is below the fallback threshold. A tick
+clears the incident when the run settles. Faults seen so far are in
+`coord.fleet-health`, so a redelivered tick or a restart suppresses repeat notes.
+A returning fault gets a new note once its earlier incident has cleared.
+A failed send retries the tick. A pending overdue alert keeps its original
+evidence and note ID for retry.
 The coordinator uses `[fleet.bridge_hosts]` for bridge coverage and
 `[limits] turn_timeout` as its fallback build threshold.
 Registering the five-minute schedule is a separate deployment step (hgl-ai#1424); the

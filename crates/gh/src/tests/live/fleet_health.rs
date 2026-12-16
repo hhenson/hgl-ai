@@ -144,6 +144,110 @@ time = "5m"
 }
 
 #[tokio::test]
+async fn a_pending_overdue_alert_survives_recipe_eviction_and_a_failed_final_save() {
+    use hgl_ai_build_client::store;
+    use hgl_ai_proto::build::{BuildStatus, Summary};
+    use hgl_ai_proto::timer::secs_to_stamp;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let fleet = Fleet::default();
+    let hub = BusHub {
+        bus: &b,
+        settings: &s,
+        fleet: &fleet,
+        turn_timeout: Duration::from_secs(3600),
+    };
+    let recipe = "repo = 'demo'\n[[step]]\nname = 'test'\nrun = 'true'\ntime = '40s'";
+    let (_, revision) = store::recipe_put(&b, recipe, None).await.unwrap();
+    let start = 1000;
+    let id = "20990101-000001-aaaaaa";
+    let mut run: Summary = serde_json::from_value(serde_json::json!({
+        "v": 1, "id": id, "repo": "demo", "host": "mac-a",
+        "platform": "macos", "executor": "local", "requester": "w1",
+        "status": "running", "recipe_rev": revision,
+        "started_at": secs_to_stamp(start), "log_dir": "", "steps": []
+    }))
+    .unwrap();
+    store::run_put(&b, &run).await.unwrap();
+
+    // Stop the first coordinator after the initial ledger save, before note submission.
+    let subject = s.controller.subject();
+    let publish = b.pause_write_fixture(&subject, 0);
+    tokio::select! {
+        _ = publish.wait() => {}
+        result = check_now(&hub, start + 81) => panic!("expected a pending send, got {result:?}"),
+    }
+    assert!(controller_notes(&b, &s).await.is_empty());
+    let key = format!("overdue-build:mac-a:{id}");
+    let load_fault = async |b: &Bus| {
+        let state = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+        let ledger: serde_json::Value = serde_json::from_str(&state.value).unwrap();
+        ledger["active"][&key].clone()
+    };
+    let pending = load_fault(&b).await;
+    let note_id = pending["note_id"].as_str().unwrap();
+    assert_eq!(pending["notified"], false);
+    for _ in 0..hgl_ai_bus::BUILD_HISTORY {
+        store::recipe_put(&b, recipe, None).await.unwrap();
+    }
+    assert!(
+        store::recipe_get(&b, "demo", Some(revision))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Let the restarted coordinator publish using the original ID, then lose the final CAS.
+    let peer = bus(&h).await;
+    let restarted = BusHub { bus: &peer, ..hub };
+    let save = peer.pause_write_fixture(KEY_FLEET_HEALTH, 0);
+    let retry = check_now(&restarted, start + 600);
+    tokio::pin!(retry);
+    tokio::select! {
+        _ = save.wait() => {}
+        result = &mut retry => panic!("expected a final save, got {result:?}"),
+    }
+    let notes = controller_notes(&b, &s).await;
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].body.contains(&format!(
+        "build {id} on mac-a has been running for 81s (threshold 80s)"
+    )));
+    assert!(
+        b.retained_note(Some(&s.controller), 1, note_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let state = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+    b.state_replace(KEY_FLEET_HEALTH, &state.value, state.revision)
+        .await
+        .unwrap();
+    let (result, _) = tokio::join!(retry, save.wait());
+    assert!(result.is_err());
+    assert_eq!(load_fault(&b).await, pending);
+
+    // The next restart finds the retained note and marks the original incident delivered.
+    let peer = bus(&h).await;
+    let restarted = BusHub { bus: &peer, ..hub };
+    let publish = peer.pause_write_fixture(&subject, 0);
+    tokio::select! {
+        result = check_now(&restarted, start + 601) => result.unwrap(),
+        _ = publish.wait() => panic!("attempted to republish a retained note"),
+    }
+    let delivered = load_fault(&b).await;
+    assert_eq!(delivered["note_id"], note_id);
+    assert_eq!(delivered["notified"], true);
+
+    run.status = BuildStatus::Pass;
+    store::run_put(&b, &run).await.unwrap();
+    check_now(&restarted, start + 900).await.unwrap();
+    assert!(load_fault(&b).await.is_null());
+    assert_eq!(controller_notes(&b, &s).await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_scheduled_tick_delivers_a_fixture_fault_to_the_controller_once() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
