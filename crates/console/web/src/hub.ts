@@ -36,9 +36,11 @@ export interface Entry {
 /** How long a watch's catch-up may be quiet before it counts as caught up. */
 export const QUIET_MS = 1500;
 
+const watchesPower = ({ bucket, key }: Source) => bucket === "HGL_HOSTS" || (bucket === "HGL_STATE" && key === "power");
+
 /**
- * Feed a watch's entries to the store until it ends or throws. Caught up once an entry is
- * live, or after `QUIET_MS` without one; the timer for that never outlives the watch, so a
+ * Feed a watch's entries to the store until it ends or throws. Caught up at the client's
+ * first update marker or after `QUIET_MS` without one. The timer never outlives the watch, so a
  * watch that fails mid-replay drops nothing it had not delivered, and never ends the next
  * watch's catch-up early.
  */
@@ -48,12 +50,20 @@ export async function follow(
   source: Source,
   stopped: () => boolean,
   stop: () => void,
+  replayThrough?: number,
 ): Promise<void> {
+  // @nats-io/kv 3.5 marks the last initial entry isUpdate, even on a
+  // one-key watch. The stream position also distinguishes the first write
+  // on an initially empty watch. A quiet timer says nothing about its age.
+  let pastInitial = !watchesPower(source);
   // Nothing to catch up on: nothing there, or its values have all come.
   let quiet: ReturnType<typeof setTimeout> | undefined = setTimeout(() => store.synced(source), QUIET_MS);
   try {
     for await (const e of iter) {
-      store.put(source.bucket, e.key, e.operation === "PUT" ? e.string() : null, e.created.getTime(), e.isUpdate, e.revision);
+      const live = replayThrough !== undefined && e.revision !== undefined
+        ? e.revision > replayThrough : pastInitial && e.isUpdate;
+      store.put(source.bucket, e.key, e.operation === "PUT" ? e.string() : null, e.created.getTime(), live, e.revision);
+      if (e.isUpdate) pastInitial = true;
       clearTimeout(quiet);
       quiet = undefined;
       if (e.isUpdate) store.synced(source);
@@ -71,10 +81,11 @@ export async function watch(nc: NatsConnection, store: Store, source: Source, st
     try {
       const kv = await new Kvm(nc).open(bucket);
       store.resync(source);
+      const replayThrough = watchesPower(source) ? (await kv.status()).streamInfo.state.last_seq : undefined;
       // One key or the whole bucket: either way one filter, so the client asks for the
       // consumer in the filtered form, the only one the viewer may use.
       const iter = await kv.watch(key === undefined ? {} : { key });
-      await follow(iter, store, source, stopped, () => iter.stop());
+      await follow(iter, store, source, stopped, () => iter.stop(), replayThrough);
     } catch (err) {
       console.warn(`watching ${key === undefined ? bucket : `${bucket}/${key}`}:`, err);
     }

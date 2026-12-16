@@ -109,7 +109,7 @@ mod build;
 #[path = "../../proto/tests/support/build.rs"]
 mod build_fixture;
 pub use build::{
-    BUILD_HISTORY, BuildActivity, BuildDelivery, BuildEntry, current_legacy_receipt,
+    ActiveRun, BUILD_HISTORY, BuildActivity, BuildDelivery, BuildEntry, current_legacy_receipt,
     validate_build_recovery_completion_ref, validate_build_recovery_expired,
     validate_legacy_ordinary_receipt, validate_protected_builder_receipt_delivery,
 };
@@ -1627,7 +1627,7 @@ async fn put_json<T: Serialize>(store: &kv::Store, key: &str, rec: &T) -> Result
 /// Every live value of a JSON bucket, ordered by key. A value that does not
 /// parse is logged and skipped.
 async fn list_json<T: DeserializeOwned>(bus: &Bus, store: &kv::Store) -> Result<Vec<T>> {
-    list_json_where(bus, store, |_| true).await
+    list_json_where(bus, store, |_| true, |record, _| record).await
 }
 
 /// Every live value, failing the read if any record is unreadable.
@@ -1654,11 +1654,12 @@ async fn list_json_strict_where<T: DeserializeOwned>(
 }
 
 /// [`list_json`] of the keys `keep` accepts.
-async fn list_json_where<T: DeserializeOwned>(
+async fn list_json_where<T: DeserializeOwned, U>(
     bus: &Bus,
     store: &kv::Store,
     keep: impl Fn(&str) -> bool,
-) -> Result<Vec<T>> {
+    project: impl Fn(T, u64) -> U,
+) -> Result<Vec<U>> {
     let names = keys(bus, store, keep).await?;
     let mut out = Vec::with_capacity(names.len());
     for key in names {
@@ -1666,7 +1667,7 @@ async fn list_json_where<T: DeserializeOwned>(
             continue;
         };
         match serde_json::from_slice(&e.value) {
-            Ok(v) => out.push(v),
+            Ok(v) => out.push(project(v, e.revision)),
             Err(err) => tracing::warn!(key, "skipping an unreadable record: {err}"),
         }
     }

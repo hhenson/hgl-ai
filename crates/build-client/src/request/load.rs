@@ -136,8 +136,8 @@ pub async fn queue_depth(
         }
     }
     for run in activity.runs {
-        if run.status == BuildStatus::Queued {
-            *depth.entry(run.platform).or_default() += 1;
+        if run.summary.status == BuildStatus::Queued {
+            *depth.entry(run.summary.platform).or_default() += 1;
         }
     }
     Ok(depth)
