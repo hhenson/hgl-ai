@@ -203,6 +203,8 @@ pub enum Target {
     Feed { stream: String, consumer: String },
     /// Pull from and acknowledge a pre-provisioned consumer with fixed filters.
     ProvisionedFeed { stream: String, consumer: String },
+    /// Direct lookup of the last message on a scoped stream subject.
+    LastForSubject { stream: String, subject: String },
     /// A stream read by sequence only, through no consumer.
     BySequence(String),
     /// Publishing on `subject` (with wildcards), into whichever stream holds it.
@@ -2498,13 +2500,22 @@ mod tests {
                     | Role::Builder
                     | Role::Console
             );
-            // HOST imports ordinary notes. Only deploy_CONTROLLER gets
-            // one recipient in its user allow list (access_host).
-            assert_eq!(
-                allows_hub(probe_ordinary_note),
-                notes_writer || role == Role::Host,
-                "{role}"
-            );
+            assert_eq!(allows_hub(probe_ordinary_note), notes_writer, "{role}");
+            for subject in [
+                "hgl.notes.deploy.w1",
+                "$JS.API.DIRECT.GET.HGL_NOTES.hgl.notes.deploy.w1",
+            ] {
+                assert_eq!(
+                    allows_hub(subject),
+                    role == Role::Host,
+                    "{role} hub {subject}"
+                );
+                assert_eq!(
+                    allows_local(subject),
+                    role == Role::Host,
+                    "{role} local {subject}"
+                );
+            }
             let run_writer = matches!(
                 role,
                 Role::Seat

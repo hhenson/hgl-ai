@@ -38,11 +38,11 @@ fn deploy_rows(controller: &str) -> Vec<Row> {
         ),
         // No sequence lookup, generic direct get or ordinary inbox access.
         own(
-            subj(format!(
-                "$JS.API.DIRECT.GET.{}.{alert}",
-                hgl_ai_proto::STREAM_NOTES
-            )),
-            W,
+            Target::LastForSubject {
+                stream: hgl_ai_proto::STREAM_NOTES.into(),
+                subject: alert.clone(),
+            },
+            R,
         ),
         own(subj(alert), W),
     ]
