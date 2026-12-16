@@ -26,7 +26,7 @@ pub mod write;
 
 pub use types::{
     Asked, Checks, Comment, FAILED, FileList, Merge, RateLimit, Review, Stop, Submission,
-    hold_active, label_tier, landing_read_error, parse_land_pull, parse_time,
+    hold_active, label_tier, landing_read_error, parse_land_pull, parse_time, same_account,
 };
 pub use write::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Fence, ForgeWrite, Gitlink,
@@ -45,6 +45,7 @@ use hgl_ai_bus::Bus;
 use crate::exec::Gh;
 use crate::guard::Guard;
 use crate::{Error, Result, Settings};
+use types::issue_comment_batch;
 
 /// Supported forge providers behind the functional [`Forge`] port (FORGE-2).
 pub use hgl_ai_config::ForgeProvider;
@@ -68,6 +69,18 @@ pub struct ResolvedRepo {
 }
 
 impl ResolvedRepo {
+    /// Compare the protected API repository and the actual Git push route
+    /// across service and doctor configurations without publishing URLs.
+    pub fn landing_route(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for field in [&self.api_base, &self.owner, &self.repo, &self.clone_url] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        hex::encode(hash.finalize())
+    }
+
     /// Construct a normalized resolved repository profile.
     pub fn new(
         repo: impl Into<String>,
@@ -559,6 +572,50 @@ pub struct PullReview {
     pub body: String,
 }
 
+/// The PR read after both hosts confirmed the staged merge.
+pub enum LandingCheckpoint {
+    /// The forge acknowledged the exact merge at the original head.
+    Marked(Box<PullRequest>),
+    /// The original ask ended without acknowledgement. A base change
+    /// closes the ask while leaving the retargeted PR untouched.
+    Closed { retargeted: bool },
+    /// The PR acquired a new head that needs its own review.
+    HeadMoved(String),
+}
+
+/// Record a post-push result before the provider drops the staged ref.
+pub trait LandingJournal: Sync {
+    /// Original base and merge, only for the ask that dispatched this push.
+    fn recovery_stage(&self) -> Option<(&str, &str)>;
+
+    /// Durable proof the worker stopped before pushing or Git rejected
+    /// this exact attempt. The main histories must still be checked.
+    fn submission_excluded(&self) -> bool;
+
+    /// Retain the exact primary push before attempting replication.
+    fn primary_confirmed<'a>(
+        &'a self,
+        target: &'a LandingTarget,
+        merge: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+    /// Bind a prior direct push to the service ask after verifying its
+    /// parents and primary history, before any mirror repair or forge mark.
+    fn adopt<'a>(
+        &'a self,
+        target: &'a LandingTarget,
+        base: &'a str,
+        merge: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+    fn record<'a>(
+        &'a self,
+        target: &'a LandingTarget,
+        merge: &'a str,
+        outcome: &'a LandingCheckpoint,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+}
+
 /// Domain checks invoked by [`Forge::merge_at_head`] before submitting the merge write.
 ///
 /// Providers run any provider-specific preparation (such as GitHub's landing gate approval)
@@ -585,10 +642,23 @@ pub trait LandingChecks: Sync {
         async { Ok(None) }
     }
 
+    /// Refresh the review requirement and receipts before the final
+    /// confirmation of a target whose head the write itself cannot fence.
+    fn check_review(&self) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Persist the start of a potentially successful submission. Call after
     /// preflight, immediately before the merge request or push to main.
+    /// Supply the staged commit when pushing an already constructed merge.
     /// An error here must prevent that write.
-    fn before_dispatch(&self) -> impl Future<Output = Result<()>> + Send {
+    fn before_dispatch(&self, _staged: Option<&str>) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Only for a pre-submission stop or a definite primary rejection.
+    /// A transport failure or missing status must leave submission pending.
+    fn push_stopped(&self) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
 
@@ -1808,6 +1878,14 @@ pub fn for_repo<'a, G: Gh>(
 }
 
 impl<'a, G> Adapter<'a, G> {
+    /// Cover both the initial push and completion of an earlier staged landing.
+    pub fn with_landing_journal(mut self, journal: &'a dyn LandingJournal) -> Self {
+        if let Self::Forgejo(f) = &mut self {
+            f.landing_journal = Some(journal);
+        }
+        self
+    }
+
     /// Give the provider the hub for its own records (FORGE-5's finding records). A
     /// provider that keeps none ignores it; no caller reads them.
     pub fn with_hub(self, hub: Option<&'a Bus>) -> Self {
@@ -1841,6 +1919,108 @@ impl<'a, G> Adapter<'a, G> {
             Self::Forgejo(f) => Self::Forgejo(f.with_branch_prefix(prefix)),
         }
     }
+}
+
+/// Read and post issue comments for durable report reconciliation.
+pub trait IssueComments: Sync {
+    fn comment_writer(&self) -> impl Future<Output = Result<String>> + Send;
+
+    fn issue_comment_batch(
+        &self,
+        repo: &str,
+        number: u64,
+        since: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
+        position: Option<CommentPosition>,
+        read: CommentRead,
+    ) -> impl Future<Output = Result<IssueCommentBatch>> + Send;
+
+    fn post_issue_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> impl Future<Output = Result<CommentOutcome>> + Send;
+}
+
+impl<G: Gh> IssueComments for Adapter<'_, G> {
+    /// The authenticated account that ordinary issue comments use on this adapter.
+    async fn comment_writer(&self) -> Result<String> {
+        let user = match self {
+            Self::Github(f) => f.comment_user().await?,
+            Self::Forgejo(f) => f.comment_user().await?,
+        };
+        user["login"]
+            .as_str()
+            .filter(|login| {
+                !login.is_empty() && login.len() <= 100 && !login.chars().any(char::is_control)
+            })
+            .map(str::to_owned)
+            .ok_or_else(|| crate::invalid("forge did not identify the comment writer"))
+    }
+
+    /// One bounded read in the outstanding write's reconciliation range.
+    async fn issue_comment_batch(
+        &self,
+        repo: &str,
+        number: u64,
+        since: DateTime<Utc>,
+        observed_at: DateTime<Utc>,
+        position: Option<CommentPosition>,
+        read: CommentRead,
+    ) -> Result<IssueCommentBatch> {
+        match self {
+            Self::Github(f) => {
+                f.comment_page_since(repo, number, since, position, read)
+                    .await
+            }
+            Self::Forgejo(f) => {
+                let from = match position {
+                    Some(CommentPosition::Since(from)) => from.max(since),
+                    _ => since,
+                };
+                f.comment_window(repo, number, from, observed_at).await
+            }
+        }
+    }
+    async fn post_issue_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<CommentOutcome> {
+        self.post_comment_unless_declined(repo, number, body).await
+    }
+}
+
+const COMMENT_SCAN_PAGE_SIZE: usize = 20;
+
+#[derive(Clone, Copy)]
+pub enum CommentRead {
+    Reconcile,
+    VerifyResend,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
+pub enum CommentPosition {
+    Since(DateTime<Utc>),
+    Offset {
+        page: std::num::NonZeroU32,
+        after_id: u64,
+        #[serde(default)]
+        min_count: u64,
+    },
+}
+
+pub enum CommentProgress {
+    More(CommentPosition),
+    End,
+    Incomplete,
+}
+
+pub struct IssueCommentBatch {
+    pub comments: Vec<Comment>,
+    pub progress: CommentProgress,
 }
 
 /// The credential a Git push of `repo`'s branch to `url` is made with: the repository
@@ -2370,7 +2550,7 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     async fn resume_landing(&self, target: &LandingTarget, guard: Guard<'_>) -> Result<bool> {
         match self {
             Self::Github(f) => f.resume_landing(target, guard).await,
-            Self::Forgejo(f) => f.resume_landing(target, guard).await,
+            Self::Forgejo(f) => Box::pin(f.resume_landing(target, guard)).await,
         }
     }
 

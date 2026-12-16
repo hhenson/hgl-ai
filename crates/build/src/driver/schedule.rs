@@ -25,7 +25,14 @@ struct Slot<'a> {
     deps: Vec<usize>,
     summary: Option<StepSummary>,
     prepared: Option<(StepSpec, StepSummary)>,
-    waiting: Option<Instant>,
+    // A sibling stopped the build after this grant was shown in progress.
+    unlaunched_wait_ms: Option<u64>,
+}
+
+impl<'a> Slot<'a> {
+    fn group(&self) -> &'a str {
+        self.step.cargo_group.as_deref().unwrap_or("default")
+    }
 }
 
 struct Schedule<'a> {
@@ -62,7 +69,7 @@ impl<'a> Schedule<'a> {
                     deps,
                     summary: None,
                     prepared: None,
-                    waiting: None,
+                    unlaunched_wait_ms: None,
                 }
             })
             .collect();
@@ -101,6 +108,7 @@ impl<'a> Schedule<'a> {
         let slot = &self.slots[index];
         let step = slot.step;
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
+        st.admission_wait_ms = slot.unlaunched_wait_ms;
         st.index = u32::try_from(index + 1).ok();
         st.selection = slot.plan.selection;
         st.trigger_skip = slot.plan.trigger_skip;
@@ -162,9 +170,6 @@ impl<'a> Schedule<'a> {
                 },
             }
         }
-        st.admission_wait_ms = self.slots[index]
-            .waiting
-            .map(|start| start.elapsed().as_millis() as u64);
         self.slots[index].summary = Some(st);
         false
     }
@@ -173,7 +178,7 @@ impl<'a> Schedule<'a> {
         let slot = &mut self.slots[index];
         let (mut spec, mut st) = slot.prepared.take().expect("prepared step");
         if let Some(permit) = &permit {
-            st.admission_wait_ms = slot.waiting.map(|start| start.elapsed().as_millis() as u64);
+            st.admission_wait_ms = Some(permit.waited.as_millis() as u64);
             let cmake = super::capacity::bound_jobs(permit.jobs, &mut spec.env);
             st.jobs = Some(permit.jobs);
             st.cmake_jobs = (cmake < permit.jobs).then_some(cmake);
@@ -189,6 +194,14 @@ impl<'a> Schedule<'a> {
             st,
             permit,
         }
+    }
+
+    // A request can outlive its eligibility when a sibling backfills.
+    // Keeping it in the pool would block every later build as soon as it
+    // fits (or ages out), even though choose cannot dispatch it.
+    fn withdraw_blocked(&self, client: &Client, index: usize, full: bool) {
+        let group = self.slots[index].group();
+        client.withdraw(|i| full || self.slots[i].group() == group);
     }
 
     fn choose(
@@ -213,7 +226,7 @@ impl<'a> Schedule<'a> {
             if admission.is_some() && !slot.step.parallel_safe {
                 return Err(Idle::Wait);
             }
-            groups.push(slot.step.cargo_group.as_deref().unwrap_or("default"));
+            groups.push(slot.group());
         }
         // Share this look's idle cores among distinct ready groups. Recompute
         // after each dispatch with the preceding grant already charged.
@@ -231,8 +244,8 @@ impl<'a> Schedule<'a> {
                         .is_some_and(|st| st.status == StepStatus::Pass)
                 })
             })
+            .filter(|(_, s)| !groups.contains(&s.group()))
             .map(|(_, s)| s.step)
-            .filter(|s| !groups.contains(&s.cargo_group.as_deref().unwrap_or("default")))
             .collect::<Vec<_>>();
         let initial = ready
             .iter()
@@ -255,7 +268,7 @@ impl<'a> Schedule<'a> {
                     break;
                 }
                 earlier_pending = true;
-                if groups.contains(&step.cargo_group.as_deref().unwrap_or("default")) {
+                if groups.contains(&slot.group()) {
                     continue;
                 }
             }
@@ -263,12 +276,17 @@ impl<'a> Schedule<'a> {
                 continue;
             }
             if !self.prepare(i, ctx, external, child) {
+                if let Some((_, client)) = admission
+                    && self.slots[i].prepared.is_some()
+                    && let Some(st) = self.slots[i].summary.as_mut()
+                {
+                    st.admission_wait_ms = client.end_wait(i);
+                }
                 return Err(Idle::Retry);
             }
             let Some((policy, client)) = admission else {
                 return Ok(self.dispatch(i, None));
             };
-            self.slots[i].waiting.get_or_insert_with(Instant::now);
             match client.admit_ready(i, &ctx.recipe.repo, step, starting, &ready, width) {
                 Ok(Some(permit)) => return Ok(self.dispatch(i, Some(permit))),
                 Ok(None) if policy.width() != width => return Err(Idle::Retry),
@@ -281,6 +299,7 @@ impl<'a> Schedule<'a> {
                 }
                 Err(HostError::Failed(reason)) => {
                     let (_, mut st) = self.slots[i].prepared.take().unwrap();
+                    st.admission_wait_ms = client.end_wait(i);
                     st.log = None;
                     st.status = StepStatus::NotRun;
                     st.reason = Some(reason);
@@ -436,10 +455,11 @@ pub(super) fn run(
                     Err(Idle::Wait) if shared => match rx.recv_timeout(LEDGER_POLL) {
                         Ok(event) => (None, event),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if running > 0
-                                && let Some((policy, _)) = admission
-                            {
-                                policy.host.refresh_capacity();
+                            if let Some((policy, _)) = admission {
+                                policy.host.retry_waiter();
+                                if running > 0 {
+                                    policy.host.refresh_capacity();
+                                }
                             }
                             (None, None)
                         }
@@ -472,12 +492,17 @@ pub(super) fn run(
             else {
                 continue;
             };
+            if let Some((_, client)) = admission {
+                state.withdraw_blocked(client, index, running + 1 == width);
+            }
             if !*closing.lock().unwrap() {
                 state.publish(progress);
             }
             let guard = closing.lock().unwrap();
             if *guard {
-                // Let the queued completion choose the skip reason.
+                // Let the queued completion choose the skip reason. The
+                // grant already consumed the pool's record of this wait.
+                state.slots[index].unlaunched_wait_ms = st.admission_wait_ms;
                 state.slots[index].summary = None;
                 continue;
             }

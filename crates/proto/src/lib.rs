@@ -104,6 +104,12 @@ impl NotePriority {
 /// Build recipes, jobs, summaries and builder records (docs/build.md).
 pub mod build;
 
+#[cfg(test)]
+extern crate self as hgl_ai_proto;
+#[cfg(test)]
+#[path = "../tests/support/build.rs"]
+mod build_fixture;
+
 /// Capability rows on the hub (hgl-ai#1069).
 pub mod capacity;
 pub mod caps;
@@ -128,6 +134,32 @@ mod tests {
             r#"{{"host":"{host}","seats":{seats},"memcap_gb":1,"work_root_free_gb":1,"updated_at":"{at}"{builds}}}"#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn heartbeats_round_trip_with_and_without_running_commit() {
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        for commit in [None, Some(sha)] {
+            let mut bridge = serde_json::json!({"id":"a", "pid":1, "upgrading":false});
+            let mut builder = serde_json::json!({
+                "label":"alpha", "inbox":"builder-alpha", "platform":"macos", "executor":"local",
+                "reachable":true, "state":"active", "slots":1, "busy":0, "updated_at":"now"
+            });
+            if let Some(sha) = commit {
+                bridge["running_commit"] = sha.into();
+                builder["running_commit"] = sha.into();
+            }
+            let instance: BridgeInstance = serde_json::from_value(bridge).unwrap();
+            let lane: build::BuilderRecord = serde_json::from_value(builder).unwrap();
+            assert_eq!(instance.running_commit.as_deref(), commit);
+            assert_eq!(lane.running_commit.as_deref(), commit);
+            for wire in [serde_json::json!(instance), serde_json::json!(lane)] {
+                assert_eq!(
+                    wire.get("running_commit"),
+                    commit.map(serde_json::Value::from).as_ref()
+                );
+            }
+        }
     }
 
     /// hgl-ai#1797: the controller's policy line from scripted host records.

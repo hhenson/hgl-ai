@@ -20,6 +20,8 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
+    /// Serve open Land asks for the repositories enabled in the lander configuration.
+    Serve,
     /// List open Land asks, oldest first, with their age at the current head.
     Pending,
     /// Check every cited build against the live landing tree before a hand landing.
@@ -50,6 +52,7 @@ enum Cmd {
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
+        Cmd::Serve => Box::pin(super::gh::serve_landings(ctx)).await,
         Cmd::Check { repo, pr, head } => {
             if let Some(head) = &head {
                 hgl_ai_proto::check_head(head)
@@ -204,12 +207,21 @@ pub(super) async fn check_note(
         hgl_ai_gh::forge::for_repo(&gh, &settings, &parsed.ask.repo).map_err(super::gh::lift)?;
     let forge =
         hgl_ai_gh::forge::Guarded::new(&forge, hgl_ai_gh::guard::Guard::new(Some(bus), None));
-    if let Some(report) = Box::pin(citations::verify_ask(&forge, &settings, bus, &parsed))
+    let verified = Box::pin(citations::verify_ask(&forge, &settings, bus, &parsed))
         .await
-        .map_err(super::gh::lift)?
-    {
+        .map_err(super::gh::lift)?;
+    if let Some(report) = &verified {
         tracing::info!("{}", report.text());
     }
+    Box::pin(land_check::record_ask_review(
+        &forge,
+        &settings,
+        bus,
+        &parsed.ask,
+        verified.as_ref().map(|v| v.main.as_str()),
+    ))
+    .await
+    .map_err(super::gh::lift)?;
     Ok(())
 }
 

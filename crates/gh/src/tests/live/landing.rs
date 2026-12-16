@@ -152,6 +152,7 @@ async fn landing_imports_merged_configuration_once_across_restart() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     authored_and_reviewed(&b).await;
+    b.builder_put(&old_builder()).await.unwrap();
     let mut s = settings();
     s.repos = vec!["alpha".into()];
     s.pins.clear();
@@ -249,7 +250,7 @@ async fn landing_imports_merged_configuration_once_across_restart() {
 }
 
 #[tokio::test]
-async fn landing_retry_finishes_after_explicit_missing_tool_override() {
+async fn landing_defers_missing_tools_and_allows_later_explicit_activation() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     authored_and_reviewed(&b).await;
@@ -277,32 +278,19 @@ async fn landing_retry_finishes_after_explicit_missing_tool_override() {
             &config_file('b', recipe),
         )
     });
-    let builder: hgl_ai_proto::build::BuilderRecord = serde_json::from_value(serde_json::json!({
-        "label": "linux-a",
-        "inbox": "builder-linux-a",
-        "platform": "linux",
-        "executor": "local",
-        "reachable": true,
-        "state": "active",
-        "slots": 1,
-        "busy": 0,
-        "toolchains": {"git": "fixture version"},
-        "missing_toolchains": ["nats-server"],
-        "updated_at": hgl_ai_proto::utc_now_stamp()
-    }))
-    .unwrap();
-    b.builder_put(&builder).await.unwrap();
-    let opts = land::LandOpts {
-        notify: false,
-        comment: false,
-        ..Default::default()
-    };
-
-    let stopped = land::land(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+    b.builder_put(&old_builder()).await.unwrap();
+    let landed = land::land(&gh, &s, &b, "alpha", 7, HEAD, &Default::default())
         .await
         .unwrap();
-    assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
-    assert!(stopped.outcome.line.contains("missing builder tools"));
+    assert!(landed.outcome.is_landed(), "{}", landed.outcome.line);
+    let line = "Recipe recipe.alpha not activated: builder linux-a lacks tool:nats-server.";
+    assert!(landed.after.iter().any(|s| s == line));
+    assert!(
+        gh.sent_bodies("issues/7/comments")
+            .iter()
+            .any(|body| body.contains(line))
+    );
+    assert!(!landed_notes(&b).await.is_empty());
     assert!(b.build_get("recipe.alpha").await.unwrap().is_none());
 
     let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
@@ -313,14 +301,187 @@ async fn landing_retry_finishes_after_explicit_missing_tool_override() {
     assert_eq!(active.value, recipe.as_bytes());
     assert_eq!(active.revision, activated.imported[0].revision);
 
-    let resumed = land::land(&gh, &s, &b, "alpha", 7, HEAD, &opts)
-        .await
-        .unwrap();
-    assert_eq!(resumed.outcome.kind(), crate::gate::Kind::Resumed);
-    let line = format!("Imported recipe.alpha revision {}.", active.revision);
-    assert!(resumed.after.contains(&line), "{:?}", resumed.after);
     assert_eq!(b.build_history("recipe.alpha").await.unwrap().len(), 1);
     assert_eq!(posts(&gh, "pulls/7/merge-async"), 1);
+}
+
+#[tokio::test]
+async fn landing_defers_unreadable_recipe_and_sends_the_same_notes_on_retry() {
+    for retry in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        authored_and_reviewed(&b).await;
+        let mut s = settings();
+        s.repos = vec!["alpha".into()];
+        s.pins.clear();
+        let previous = b
+            .build_put("recipe.alpha", LAND_RECIPE.as_bytes())
+            .await
+            .unwrap();
+        let mut builder = old_builder();
+        b.builder_put(&builder).await.unwrap();
+        let recipe = format!("{LAND_RECIPE}parallel_safe = false\n");
+        let gh = landing_gh(|g| {
+            g.on(
+                &format!("git/commits/{MERGE}"),
+                &serde_json::json!({"parents": [{"sha": "a".repeat(40)}]}).to_string(),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+                &config_file('b', &recipe),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={LAND_MAIN}"),
+                &config_file('b', &recipe),
+            )
+            .on(
+                &format!("contents/release.toml?ref={MERGE}"),
+                &config_file('c', LAND_RELEASE),
+            )
+            .on(
+                &format!("contents/release.toml?ref={LAND_MAIN}"),
+                &config_file('c', LAND_RELEASE),
+            )
+        });
+        let line = "Recipe recipe.alpha not activated: builder linux-a (version 2026.12.8) cannot read fields step.parallel_safe.";
+        let opts = land::LandOpts::default();
+        if retry {
+            b.state_put("test.fault.notes-done", "stop").await.unwrap();
+            let stopped = land::land(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+                .await
+                .unwrap();
+            assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
+            let record = crate::progress::read(&b, "alpha", 7)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(record.has(crate::progress::CONFIG));
+            assert!(record.deferred_recipes.is_empty());
+            assert!(record.landed_body.unwrap().lines().any(|s| s == line));
+            assert!(!landed_notes(&b).await.is_empty());
+            assert_eq!(posts(&gh, "issues/7/comments"), 0);
+            builder.running_version = "2026.12.9".into();
+            b.builder_put(&builder).await.unwrap();
+            b.state_del("test.fault.notes-done").await.unwrap();
+        }
+        let landed = land::land(&gh, &s, &b, "alpha", 7, HEAD, &opts)
+            .await
+            .unwrap();
+        assert!(landed.outcome.is_landed(), "{}", landed.outcome.line);
+        assert!(landed.after.iter().any(|s| s == line));
+        assert_eq!(
+            b.build_get("recipe.alpha").await.unwrap().unwrap().revision,
+            previous
+        );
+        assert_eq!(
+            b.build_get("release.alpha").await.unwrap().unwrap().value,
+            LAND_RELEASE.as_bytes()
+        );
+        let notes = b
+            .read_notes(
+                &[Seat::new("w1").unwrap(), Seat::broadcast()],
+                1,
+                100,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        let notes: Vec<_> = notes
+            .iter()
+            .filter(|n| n.note.kind == Kind::Landed)
+            .collect();
+        assert_eq!(notes.len(), 3, "author, task and review cleanup");
+        for note in notes {
+            assert_eq!(note.note.body.lines().filter(|s| *s == line).count(), 1);
+        }
+        assert_eq!(posts(&gh, "issues/7/comments"), 1);
+        assert!(
+            gh.sent_bodies("issues/7/comments")
+                .iter()
+                .any(|body| body.contains(line))
+        );
+        assert_eq!(posts(&gh, "pulls/7/merge-async"), 1);
+    }
+}
+
+#[tokio::test]
+async fn landing_retries_forge_failure_after_refusal_then_defers_the_whole_recipe_set() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
+    s.pins.clear();
+    let alpha = b.build_put("recipe.alpha", b"old-alpha").await.unwrap();
+    let beta = b.build_put("recipe.beta", b"old-beta").await.unwrap();
+    b.builder_put(&old_builder()).await.unwrap();
+    let unreadable = format!(
+        "{}parallel_safe = true\n",
+        LAND_RECIPE.replace("alpha", "beta")
+    );
+    let gh = entry_reads_gh(0, |g| {
+        g.on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": "a".repeat(40)}]}).to_string(),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+            &config_file('b', LAND_RECIPE),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={LAND_MAIN}"),
+            &config_file('b', LAND_RECIPE),
+        )
+        .on(
+            &format!("contents/recipes/beta.toml?ref={MERGE}"),
+            &config_file('c', &unreadable),
+        )
+        .on(
+            &format!("contents/recipes/beta.toml?ref={LAND_MAIN}"),
+            &config_file('c', &unreadable),
+        )
+        .push_fail_once(
+            &format!("contents/release.toml?ref={MERGE}"),
+            "gh: read failed (HTTP 500)",
+        )
+    });
+    let opts = land::LandOpts {
+        closes: Some(7),
+        seats: vec![Seat::new("w1").unwrap()],
+        ..Default::default()
+    };
+    let stopped = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
+    assert!(
+        stopped.outcome.line.contains("repository configuration"),
+        "{}",
+        stopped.outcome.line
+    );
+    assert!(landed_notes(&b).await.is_empty());
+    let resumed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed.outcome.kind(),
+        crate::gate::Kind::Resumed,
+        "{}",
+        resumed.outcome.line
+    );
+    for (key, revision) in [("recipe.alpha", alpha), ("recipe.beta", beta)] {
+        assert_eq!(b.build_get(key).await.unwrap().unwrap().revision, revision);
+        let prefix = format!("Recipe {key} not activated:");
+        assert_eq!(
+            resumed
+                .after
+                .iter()
+                .filter(|line| line.starts_with(&prefix))
+                .count(),
+            1
+        );
+    }
+    assert!(!landed_notes(&b).await.is_empty());
+    assert_eq!(posts(&gh, "issues/7/comments"), 1);
 }
 
 #[tokio::test]
@@ -492,26 +653,31 @@ async fn landing_waits_if_github_still_shows_main_before_the_merge() {
     );
 }
 
+struct ConcurrentImport<'a> {
+    gh: FakeGh,
+    other: &'a Bus,
+    during: &'a str,
+    key: &'a str,
+}
+
+impl crate::exec::Gh for ConcurrentImport<'_> {
+    async fn exec(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+    ) -> crate::Result<crate::exec::Output> {
+        if args.join(" ").contains(self.during) {
+            self.other
+                .build_put(self.key, b"concurrent import")
+                .await
+                .unwrap();
+        }
+        self.gh.exec(args, stdin).await
+    }
+}
+
 #[tokio::test]
 async fn landing_refuses_a_recipe_written_during_its_main_read() {
-    use crate::exec::{Gh, Output};
-
-    struct ConcurrentImport<'a> {
-        gh: FakeGh,
-        other: &'a Bus,
-    }
-    impl Gh for ConcurrentImport<'_> {
-        async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> crate::Result<Output> {
-            if args.join(" ").contains(CONFIG_MAIN_REQUEST) {
-                self.other
-                    .build_put("recipe.alpha", b"concurrent import")
-                    .await
-                    .unwrap();
-            }
-            self.gh.exec(args, stdin).await
-        }
-    }
-
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     b.build_put("recipe.alpha", b"original").await.unwrap();
@@ -535,7 +701,12 @@ async fn landing_refuses_a_recipe_written_during_its_main_read() {
             &format!("contents/recipes/alpha.toml?ref={MERGE}"),
             &config_file('b', LAND_RECIPE),
         );
-    let gh = ConcurrentImport { gh, other: &other };
+    let gh = ConcurrentImport {
+        gh,
+        other: &other,
+        during: CONFIG_MAIN_REQUEST,
+        key: "recipe.alpha",
+    };
     let result = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &Default::default())
         .await
         .unwrap();
@@ -546,6 +717,243 @@ async fn landing_refuses_a_recipe_written_during_its_main_read() {
         b"concurrent import"
     );
     assert!(landed_notes(&b).await.is_empty());
+}
+
+#[tokio::test]
+async fn landing_cannot_defer_a_partially_written_recipe_set_after_restart() {
+    Box::pin(check_recipe_restart(RecipeRestart::Cas)).await;
+    Box::pin(check_recipe_restart(RecipeRestart::Recheck)).await;
+}
+
+#[tokio::test]
+async fn landing_cannot_defer_a_recipe_discovered_after_the_first_write() {
+    Box::pin(check_recipe_restart(RecipeRestart::NewTarget)).await;
+}
+
+#[tokio::test]
+async fn landing_cannot_defer_a_partial_write_from_a_legacy_record() {
+    Box::pin(check_recipe_restart(RecipeRestart::Legacy)).await;
+}
+
+enum RecipeRestart {
+    Cas,
+    Recheck,
+    NewTarget,
+    Legacy,
+}
+
+async fn check_recipe_restart(case: RecipeRestart) {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["hgl-ai".into(), "alpha".into()];
+    s.pins.clear();
+    let old_beta = LAND_RECIPE.replace("alpha", "beta");
+    let beta = format!("{old_beta}parallel_safe = true\n");
+    let gh = entry_reads_gh(0, |g| {
+        let mut g = g.on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": "a".repeat(40)}]}).to_string(),
+        );
+        for sha in [MERGE, LAND_MAIN] {
+            g = g
+                .on(
+                    &format!("contents/recipes/alpha.toml?ref={sha}"),
+                    &config_file('b', LAND_RECIPE),
+                )
+                .on(
+                    &format!("contents/recipes/beta.toml?ref={sha}"),
+                    &config_file('c', &beta),
+                );
+        }
+        g
+    });
+    let opts = land::LandOpts {
+        seats: vec![Seat::new("w1").unwrap()],
+        ..Default::default()
+    };
+    let (first, gh) = if matches!(case, RecipeRestart::NewTarget) {
+        b.state_put("test.fault.config-imported", "stop")
+            .await
+            .unwrap();
+        let first = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+            .await
+            .unwrap();
+        b.state_del("test.fault.config-imported").await.unwrap();
+        assert!(b.build_get("recipe.beta").await.unwrap().is_none());
+        // Only the retry discovers beta through the active recipe keys.
+        b.build_put("recipe.beta", old_beta.as_bytes())
+            .await
+            .unwrap();
+        (first, gh)
+    } else {
+        s.repos.push("beta".into());
+        let initial = if matches!(case, RecipeRestart::Recheck) {
+            &beta
+        } else {
+            &old_beta
+        };
+        b.build_put("recipe.beta", initial.as_bytes())
+            .await
+            .unwrap();
+        // The last configuration read runs after both recipe revisions were sampled.
+        let other = bus(&h).await;
+        let race = ConcurrentImport {
+            gh,
+            other: &other,
+            during: "contents/release.toml?",
+            key: "recipe.beta",
+        };
+        let first = land::land(&race, &s, &b, "hgl-ai", 7, HEAD, &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            b.build_get("recipe.beta").await.unwrap().unwrap().value,
+            b"concurrent import"
+        );
+        (first, race.gh)
+    };
+    assert_eq!(
+        first.outcome.kind(),
+        crate::gate::Kind::Partial,
+        "{}",
+        first.outcome.line
+    );
+    let alpha = b.build_get("recipe.alpha").await.unwrap().unwrap();
+    assert_eq!(alpha.value, LAND_RECIPE.as_bytes());
+    let before_retry = b.build_get("recipe.beta").await.unwrap().unwrap();
+    let pending = crate::progress::read(&b, "hgl-ai", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.has(crate::progress::MAIN));
+    assert!(!pending.has(crate::progress::CONFIG));
+    assert_eq!(pending.recipe_writes_started, Some(true));
+    if matches!(case, RecipeRestart::Legacy) {
+        // Recreate the previous binary's record without a write checkpoint.
+        let mut legacy = pending;
+        legacy.recipe_writes_started = None;
+        crate::progress::put_for_test(&b, "hgl-ai", 7, &legacy)
+            .await
+            .unwrap();
+    }
+
+    let b = bus(&h).await;
+    let mut builder = old_builder();
+    b.builder_put(&builder).await.unwrap();
+    let blocked = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked.outcome.kind(),
+        crate::gate::Kind::Partial,
+        "{}",
+        blocked.outcome.line
+    );
+    assert!(blocked.outcome.line.contains("cannot defer recipe.beta"));
+    let record = crate::progress::read(&b, "hgl-ai", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!record.has(crate::progress::CONFIG));
+    assert_eq!(
+        b.build_get("recipe.beta").await.unwrap().unwrap().revision,
+        before_retry.revision
+    );
+    assert!(landed_notes(&b).await.is_empty());
+    assert_eq!(posts(&gh, "issues/7/comments"), 0);
+
+    builder.running_version = "2026.12.9".into();
+    b.builder_put(&builder).await.unwrap();
+    let resumed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert!(resumed.outcome.is_landed(), "{}", resumed.outcome.line);
+    assert_eq!(
+        b.build_get("recipe.alpha").await.unwrap().unwrap().revision,
+        alpha.revision
+    );
+    let active = b.build_get("recipe.beta").await.unwrap().unwrap();
+    assert_eq!(active.value, beta.as_bytes());
+    for (name, rev) in [("alpha", alpha.revision), ("beta", active.revision)] {
+        assert!(
+            resumed
+                .after
+                .contains(&format!("Imported recipe.{name} revision {rev}."))
+        );
+    }
+    assert_eq!(posts(&gh, "issues/7/comments"), 1);
+}
+
+#[tokio::test]
+async fn landing_bounds_the_entire_deferral_report_before_saving_notifications() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = (0..260).map(|i| format!("target-{i}")).collect();
+    s.pins.clear();
+    // Enough refusals to reach the individual 2 KiB limit for every recipe.
+    for i in 0..32 {
+        let mut builder = old_builder();
+        builder.label = format!("builder-{i}");
+        b.builder_put(&builder).await.unwrap();
+    }
+    let gh = entry_reads_gh(0, |g| {
+        let mut g = g.on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": "a".repeat(40)}]}).to_string(),
+        );
+        for repo in &s.repos {
+            let text = format!(
+                "{}parallel_safe = true\n",
+                LAND_RECIPE.replace("alpha", repo)
+            );
+            for sha in [MERGE, LAND_MAIN] {
+                g = g.on(
+                    &format!("contents/recipes/{repo}.toml?ref={sha}"),
+                    &config_file('b', &text),
+                );
+            }
+        }
+        g
+    });
+    let opts = land::LandOpts {
+        seats: vec![Seat::new("w1").unwrap()],
+        ..Default::default()
+    };
+    b.state_put("test.fault.notes-done", "stop").await.unwrap();
+    let stopped = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
+    let record = crate::progress::read(&b, "hgl-ai", 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.deferred_recipes.is_empty());
+    let body = record.landed_body.unwrap();
+    assert!(body.len() < 64 * 1024);
+    assert_eq!(
+        body.lines()
+            .filter(|l| l.starts_with("Recipe recipe."))
+            .count(),
+        260
+    );
+    assert!(body.contains("cannot read fields step.parallel_safe"));
+    let notes = landed_notes(&b).await;
+    assert!(!notes.is_empty());
+    b.state_del("test.fault.notes-done").await.unwrap();
+    let resumed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert!(resumed.outcome.is_landed(), "{}", resumed.outcome.line);
+    assert_eq!(landed_notes(&b).await, notes);
+    assert_eq!(posts(&gh, "issues/7/comments"), 1);
+    assert!(
+        gh.sent_bodies("issues/7/comments")
+            .iter()
+            .any(|text| text.contains("Recipe recipe.target-259 not activated"))
+    );
 }
 
 #[tokio::test]
@@ -645,10 +1053,10 @@ pub(super) async fn clean_gate_receipt(
     main: &str,
 ) {
     register_pr_author(bus, repo).await;
-    crate::authors::record(bus, repo, 980, [980], [hgl_ai_proto::Family::Gpt])
+    crate::authors::record(bus, repo, 980, [980], [hgl_ai_proto::Family::Kimi])
         .await
         .unwrap();
-    crate::authors::record(bus, repo, 7, [980], [hgl_ai_proto::Family::Gpt])
+    crate::authors::record(bus, repo, 7, [980], [hgl_ai_proto::Family::Kimi])
         .await
         .unwrap();
     let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
@@ -1417,10 +1825,10 @@ async fn split_pr_gate_and_landing_use_the_registered_task() {
             author.handoff_seq = Some(100);
             b.tree_put(&author).await.unwrap();
         }
-        crate::authors::record(&b, "alpha", task, [task], [Family::Gpt])
+        crate::authors::record(&b, "alpha", task, [task], [Family::Kimi])
             .await
             .unwrap();
-        crate::authors::record(&b, "alpha", pr, [task], [Family::Gpt])
+        crate::authors::record(&b, "alpha", pr, [task], [Family::Kimi])
             .await
             .unwrap();
 
@@ -1927,10 +2335,10 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     let b = bus(&h).await;
     let repo = "hgl-ai";
     register_pr_author(&b, repo).await;
-    crate::authors::record(&b, repo, 980, [980], [Family::Gpt])
+    crate::authors::record(&b, repo, 980, [980], [Family::Kimi])
         .await
         .unwrap();
-    crate::authors::record(&b, repo, 7, [980], [Family::Gpt])
+    crate::authors::record(&b, repo, 7, [980], [Family::Kimi])
         .await
         .unwrap();
 
@@ -2051,10 +2459,10 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         let hub = hub().unwrap();
         let bus = bus(&hub).await;
         register_pr_author(&bus, repo).await;
-        crate::authors::record(&bus, repo, 980, [980], [Family::Gpt])
+        crate::authors::record(&bus, repo, 980, [980], [Family::Kimi])
             .await
             .unwrap();
-        crate::authors::record(&bus, repo, 7, [980], [Family::Gpt])
+        crate::authors::record(&bus, repo, 7, [980], [Family::Kimi])
             .await
             .unwrap();
         let mut carried = receipt.clone();
@@ -2227,7 +2635,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     }
 
     send(&middle, Family::Claude, Verdict::Findings).await;
-    send(&middle, Family::Gpt, Verdict::Clean).await;
+    send(&middle, Family::Kimi, Verdict::Clean).await;
     let checked = report(&[]).await;
     assert_eq!(
         checked.lines[1].status,
@@ -2251,7 +2659,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     send(&middle, Family::Claude, Verdict::Findings).await;
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
-    send(&middle, Family::Gpt, Verdict::Clean).await;
+    send(&middle, Family::Kimi, Verdict::Clean).await;
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
     send(&middle, Family::Gemini, Verdict::Clean).await;
@@ -2268,7 +2676,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     assert_eq!(o.kind(), GateKind::WouldMerge, "{}", o.line);
 
     send(&head, Family::Claude, Verdict::Findings).await;
-    send(&head, Family::Gpt, Verdict::Clean).await;
+    send(&head, Family::Kimi, Verdict::Clean).await;
     let o = run(&gh).await;
     assert_eq!(o.kind(), GateKind::Blocked, "{}", o.line);
     assert!(
@@ -2291,7 +2699,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         "{}",
         o.line
     );
-    send(&head, Family::Gpt, Verdict::Clean).await;
+    send(&head, Family::Kimi, Verdict::Clean).await;
     assert_eq!(run(&gh).await.kind(), GateKind::Blocked);
     send(&head, Family::Gemini, Verdict::Clean).await;
     let o = run(&gh).await;
@@ -2422,10 +2830,10 @@ async fn generated_carry_follows_receipt_chronology() {
     .await
     .unwrap();
     register_pr_author(&b, "alpha").await;
-    crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+    crate::authors::record(&b, "alpha", 980, [980], [Family::Kimi])
         .await
         .unwrap();
-    crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+    crate::authors::record(&b, "alpha", 7, [980], [Family::Kimi])
         .await
         .unwrap();
     let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
@@ -2476,7 +2884,7 @@ async fn generated_carry_follows_receipt_chronology() {
     assert_eq!(eval().await.kind(), GateKind::WouldMerge);
     send(Family::Claude, Verdict::Findings).await;
     assert_eq!(eval().await.kind(), GateKind::Blocked);
-    send(Family::Gpt, Verdict::Clean).await;
+    send(Family::Kimi, Verdict::Clean).await;
     assert_eq!(eval().await.kind(), GateKind::Blocked);
     send(Family::Gemini, Verdict::Clean).await;
     assert_eq!(eval().await.kind(), GateKind::WouldMerge);
@@ -4846,28 +5254,31 @@ async fn activate_recipes_refuses_missing_builder_tools_before_writing_unless_ov
     assert_eq!(active.revision, report.imported[0].revision);
 }
 
+fn old_builder() -> hgl_ai_proto::build::BuilderRecord {
+    serde_json::from_value(serde_json::json!({
+        "label": "linux-a",
+        "running_version": "2026.12.8",
+        "inbox": "builder-linux-a",
+        "platform": "linux",
+        "executor": "local",
+        "reachable": true,
+        "state": "active",
+        "slots": 1,
+        "busy": 0,
+        "toolchains": {"git": "fixture version"},
+        "missing_toolchains": ["nats-server"],
+        "updated_at": hgl_ai_proto::utc_now_stamp()
+    }))
+    .unwrap()
+}
+
 #[tokio::test]
 async fn activate_recipes_preflights_every_pending_recipe_and_retries_after_reader_upgrade() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let alpha_before = b.build_put("recipe.alpha", b"old-alpha").await.unwrap();
     let beta_before = b.build_put("recipe.beta", b"old-beta").await.unwrap();
-    let mut builder: hgl_ai_proto::build::BuilderRecord =
-        serde_json::from_value(serde_json::json!({
-            "label": "linux-a",
-            "running_version": "2026.12.8",
-            "inbox": "builder-linux-a",
-            "platform": "linux",
-            "executor": "local",
-            "reachable": true,
-            "state": "active",
-            "slots": 1,
-            "busy": 0,
-            "toolchains": {"git": "fixture version"},
-            "missing_toolchains": ["nats-server"],
-            "updated_at": hgl_ai_proto::utc_now_stamp()
-        }))
-        .unwrap();
+    let mut builder = old_builder();
     b.builder_put(&builder).await.unwrap();
 
     let alpha = "repo = 'alpha'\n[[step]]\nname = 'test'\nrun = 'true'\nneeds = ['tool:git']\n";
@@ -5219,10 +5630,10 @@ async fn forgejo_landing_rechecks_ordinary_and_generated_carry_ancestors_before_
         });
 
         register_pr_author(&b, "hgl-ai").await;
-        crate::authors::record(&b, "hgl-ai", 980, [980], [Family::Gpt])
+        crate::authors::record(&b, "hgl-ai", 980, [980], [Family::Kimi])
             .await
             .unwrap();
-        crate::authors::record(&b, "hgl-ai", 7, [980], [Family::Gpt])
+        crate::authors::record(&b, "hgl-ai", 7, [980], [Family::Kimi])
             .await
             .unwrap();
         let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
@@ -5358,10 +5769,10 @@ async fn forgejo_landing_rechecks_ordinary_and_generated_carry_ancestors_before_
         .unwrap();
 
         register_pr_author(&b, "alpha").await;
-        crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+        crate::authors::record(&b, "alpha", 980, [980], [Family::Kimi])
             .await
             .unwrap();
-        crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+        crate::authors::record(&b, "alpha", 7, [980], [Family::Kimi])
             .await
             .unwrap();
         let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();

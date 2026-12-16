@@ -501,7 +501,7 @@ async fn register(bus: &Bus, repo: &Repo) {
             branch: Some(format!("pr-{}", member.pr)),
             created_at: hgl_ai_proto::utc_now_stamp(),
             size_bytes: 0,
-            families: vec![Family::Gpt],
+            families: vec![Family::Kimi],
             class: None,
             class_seq: None,
             seq: None,
@@ -973,7 +973,12 @@ async fn clean_member_needs_a_known_author_family() {
         .await
         .unwrap();
     let err = reviews
-        .clean(repo.dir.path(), &repo.main, &pr)
+        .clean(
+            &crate::forge::for_repo(&gh, &s, REPO).unwrap(),
+            repo.dir.path(),
+            &repo.main,
+            &pr,
+        )
         .await
         .unwrap_err();
     assert!(

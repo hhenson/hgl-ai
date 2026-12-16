@@ -423,7 +423,10 @@ with an automatic `[github.review_pools.<repo>]` on the coordinator. When a send
 lacks the local pool, its Ready reaches the controller directly. The coordinator
 reports that delivery once, naming the sender's host when known, and routes the Ready.
 Senders with the pool redirect Readys and structured review receipts to the
-coordinator. The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
+coordinator. For a task turn the bridge checks the Ready destination once and
+uses it for both sending and verifying the handoff. Invalid automatic routing
+refuses a typed Ready. A forge `Ready:` text note still goes to the controller.
+The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
 A Ready can return to the prior reviewer after a clean receipt and a matching
 Ready comment from a configured note author when its first-parent chain reaches
@@ -566,7 +569,24 @@ standing Ready while it is retained.
   asks for the inbox drain first, and retires without touching the tree once a
   delivered note newer than the end targets it, or the tree's record names a
   newer handoff or completed assign (hgl-ai#872): a later note of the task
-  takes the tree over instead. A tree whose removal
+  takes the tree over instead. For a cumulative review the bridge retains the
+  exact generation registered before launch, so it can finish even if the
+  task file becomes unreadable. After a clean turn it first marks that
+  registration with the Review sequence
+  in `assign_done_seq`. It journals that generation and records the sequence
+  in `HGL_ENDED` for the synthetic task before local removal. If the journal
+  write fails, only a verified registration permits the end write. On handover
+  the new host can finish the end write and acknowledge without running the
+  reviewer again. On restart the original host checks its local audit keys
+  for marked registrations and recovers any missing journal entries.
+  While a successor holds the seat lease, the original host can retire
+  journaled audit generations under its local seat lock once it reads the
+  corresponding end in `HGL_ENDED`. Only the lease holder acts on deliveries.
+  If both task markers are missing while the checkout remains, cleanup waits
+  for a verifiable generation. If partial removal already removed the checkout,
+  the journal still identifies the generation to deregister. A retry checks
+  the hub revision and leaves any replacement generation intact.
+  A tree whose removal
   stopped part way (`task.removing.json` left) is no tree: the next create finishes the
   removal first, its local branch included unless a live tree has it now; refused, the
   note is held. Every create makes the tree at the task head fetched from origin in that
@@ -608,12 +628,11 @@ standing Ready while it is retained.
 - **PROTO-25 — A merged, clean tree is removed by its own bridge (hgl-ai#538).** Pull-based
   and local: no end note, no recorded pull request, no salvage, because nothing that needs
   salvage is removed. A report whose hold read fails removes nothing. In its daily report
-  each bridge judges its served seats' trees, each under its turn lock taken as it is (never
-  created, never followed, never written, opened nonblocking) and held by the removal
-  itself until it ends. It removes a tree only when all of these hold, in this order:
+  each bridge judges its served seats' trees under their [stable turn locks](design.md#5-worktree-layout).
+  Removal holds the lock through completion. It requires all of the following in order.
   1. The locked directory is the tree's own path and its `task.json` the listed one (seat,
      task, `seq`, `created_at`). Beside `src`, only the bridge's own entries, each of its
-     type: files `task.json`, `turn.lock`, `work.json`, `work.lock` (PROTO-28); directories
+     type: files `task.json`, optional legacy `turn.lock`, `work.json`, `work.lock` (PROTO-28); directories
      `tmp/`, `build/`, `log/`, `prompts/`, `build-logs/`.
   2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
      An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
@@ -639,8 +658,8 @@ standing Ready while it is retained.
      local branch, by one compare-and-delete at that `HEAD`, unless another live tree names
      it; the bridge's entries; the registry record, only while it is this tree's (`seq`,
      `created_at`); last, under the turn lock and only while it holds nothing but the record
-     and the lock, the directory leaves the task's path by one rename to a hidden
-     `.retired.` sibling, whose two files then go. Every file it writes goes through a
+     and any legacy `turn.lock`, the directory leaves the task's path by one rename to a hidden
+     `.retired.` sibling, whose files then go. Every file it writes goes through a
      fresh temporary file of its own.
 
   A removal stopped at any point is resumed by the next report or create under the turn
@@ -648,8 +667,8 @@ standing Ready while it is retained.
   live and the record stale, but only with a readable record of this tree there; anything
   else keeps it. With the checkout still there, the tree is live again
   (`task.json` back), reused by a create or judged anew by the report. With it gone, the
-  rest finishes; an entry not the bridge's keeps the directory. With the turn lock already
-  gone, nothing is finished. The record, and every `task.json` a listing reads, is read
+  rest finishes. An entry not the bridge's keeps the directory. The record and
+  every `task.json` a listing reads are read
   only as a regular file, nonblocking.
 
   Any replacement or removal of a tree (a new review's fresh tree, `landed`, `tree
@@ -690,11 +709,9 @@ standing Ready while it is retained.
   1. Candidate: a task directory whose `task.json` reads and names that directory, idle
      by its turn lock (not held) and by its turns' traces (`log/`, `prompts/`,
      `build-logs/` and their entries, `task.json`: none for a day), never by its build
-     output's times; judged under the turn lock, taken first. A directory without one is
-     never selected: it is listed as `unowned`. The seat and task directories are real
-     directories (no symlink) two levels below `work_root`, by canonical path too. The
-     turn lock is taken as it is: never created, never followed through a symlink, never
-     written; a missing or replaced one is a refusal. Under the lock, `task.json` (a
+     output's times. Take the stable turn lock before measuring and leave its contents
+     unchanged. The seat and task directories are real directories (no symlink) two levels
+     below `work_root`, by canonical path too. Under the lock, `task.json` (a
      regular file) and every path check are read again; any change or doubt is no action.
   2. Deletable: only its `build` directory (the turn's `CARGO_TARGET_DIR` and
      `hgl-ai build run`'s outputs, `build/target` and `build/intermediates`), over
@@ -905,7 +922,16 @@ standing Ready while it is retained.
   The merge gate reads receipts from the controller's and coordinator's notes in `HGL_NOTES`
   (14 days): `receipt` notes whose body holds this JSON (alone, or inside text or
   a fenced block) for the pull request, whose `reviewer` is the seat that sent
-  the note. The authors' families are those the bridges record in the task's
+  the note. The bridge stamps the sender's role, family and model in the
+  envelope's `receipt_identity` field. The stamp must match the receipt.
+  Only a signature verified against the configured sender key, directly or
+  through a verified coordinator attestation, lets a clean stamp override the
+  live seat records. Otherwise a stamped clean or legacy Sol or Astra clean
+  needs a live reviewer with the same family and model. A bound finding with
+  a matching stamp or a legacy finding without one remains an objection
+  after reassignment even on ordinary intake.
+  A later eligible clean at the head must answer it.
+  The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
 
   Architect sign-off uses the same JSON with `"kind":"signoff"` and
@@ -957,17 +983,17 @@ standing Ready while it is retained.
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
 | `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). `# taskpr REPO ISSUE PR` associates a task with the same-repository open PR on its implementor tree's current branch. With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
-| `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
+| `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number. Sorted `task ISSUE` and `family FAMILY SEAT MODEL` lines retain every known contributor. Use `-` for an unknown model, `family FAMILY` for a family without a known seat and `seat SEAT` for a contributor without a known family. CAS union only, with no head, narrowing or deletion. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `train.<repo>` | acting train passes | Console mirror (and legacy migration source) of `landing.<repo>.t`, written under the same landing fence so the `viewer` user's `train.*` watch stays current without letting a superseded holder overwrite it. `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
-| `coord.atready` | coordinator service | Note cursor, and per pull request (`<repo>#<pr>`) the head whose gate builds a Ready asked, its `main`, verdict names and the names settled. Optional `reused` maps each joined verdict name to its original `head` and `base` SHAs. A look finds obsolete builds from dispatch intents and the forge. It reads and drops an older release's `stopping` list. The coordinator claims by compare-and-set before the ask, retries an unfinished ask after 60 s and drops the claim when every verdict is settled or 48 h after the ask (BUILD-15). |
+| `coord.atready` | coordinator service | Note cursor, and per pull request (`<repo>#<pr>`) the head whose gate builds a Ready asked, its `main`, verdict names and the names settled. Optional `reused` maps each joined verdict name to its original `head` and `base` SHAs. A look finds obsolete builds from dispatch intents and the forge. It reads and drops an older release's `stopping` list. The coordinator claims by compare-and-set before the ask, retries an unfinished ask after 60 s and drops the claim when every verdict is settled or 48 h after the ask (BUILD-15). A claim with a recorded `main` and no requested verdicts stays unasked while the projection owns the head and can retry when released. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
 | `dispatch.hold` | `hgl-ai hold` (operator, controller) | JSON `{"next","holds":[{"id","host","seats","reason","by","at"}]}`, written by compare-and-set (hgl-ai#1154). A hold covers a seat when its `host` (if any) serves it and it names the seat or, naming none, any seat but the controller. A covered seat's bridge delivers no notes and starts no turns: queued notes stay unacked, kept alive and in order, and are looked at once it clears; a turn killed under it is held, not naked. A value that does not parse, or cannot be read, holds every seat but the controller. Each bridge reads it again every 15 s while held, and before each turn. |
 | `backlog` | coordinator service | Open issues by label, the claimable queue, and `# unassigned REPO NUMBER` for open ready-labelled issues without a forge assignee (docs/owner.md §3). Every 15 min. |
-| `dispatch.idle` | coordinator service | JSON observation time and idle start per seat, with delivery flags for the controller and owner alerts. |
+| `dispatch.idle` | coordinator service | JSON observation time, idle start and delivery flags per seat, and the controller alert's seat set, generation and delivery flag. An in-flight controller note records its reserved stream position for recovery. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `sequence.<digest>` | controller, console, coordinator | Revisioned plan for one parent task, with its seat, ordered items, priority source, current PR/head binding, proofs for predecessors, generation, responder switch and the current item's start intent. |
 | `sequence.<digest>.blocks` | coordinator | The responder's recorded blockers for the due item and its pending controller report (hgl-ai#1466). |
@@ -975,18 +1001,22 @@ standing Ready while it is retained.
 | `forge.fixes.log` | forge doctor (the `forge-backup` role) | One JSON line per actual provisioning change: stable ID, UTC time, manual or scheduled trigger, the failed checks found and the change put back. Retrying the same line is idempotent; scheduled clean passes append nothing (FORGE-4, I1d). |
 | `controller.runbook`, `controller.runbook.r<N>` | `hgl-ai runbook publish`, as the lander only | The controller's runbook and fleet policy, one versioned JSON document (docs/owner.md §5); `.r<N>` keeps each revision. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","hosted_advisory","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. An optional `hosted_advisory` keeps the gate's report for the landed note. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
+| `landing.<repo>.closed-<pr>` | landing gate | Map of earlier closed heads to the merge SHA verified on both mains. The landing lock fences writes. |
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
 | `landing.<repo>.t` | acting train passes | JSON `{"cars","pending","left","view"}`: the durable train (cars in landing order, the pending merge/reset/sendback operation, departures with their reason) and `view.rows`, the console's rows as the last pass published them (the same JSON as a `# car` line). Written under the landing lock and fenced by the landing epoch (hgl-ai#765), then mirrored under the same fence to `train.<repo>`. Readers fall back to `train.<repo>` only while `landing.<repo>.t` has never been written. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
 | `gate.ahead.<repo>` | gate requester | Coordinator ownership, ordered targets and optional head pins, trees by position, dispatch pairs and superseded running build IDs. Replaced under `lock.gate.ahead.<repo>` with a revision check (BUILD-15). |
-| `coord.ahead.<repo>` | coordinator service | Ordered clean queue, H1 revision, main, recipe, platforms, skip paths, projections and active flag. Failed heads retain the notes generation and receipt cutoff, handled build IDs, pending notices and readmission status. Under the same lease, checkpoint failures before notification and the queue after dispatch. Recover an interrupted replacement's order from H1. With `ahead` enabled, manual gates follow this order and never replace the queue. |
+| `landing.<repo>.q` | train writer and lease successors | Pending train or preference write under the landing fence. Replacing or clearing this intent fences a delayed train write. For a paired reorder, recovery saves the original intent revision before comparing it with `landing.<repo>.t`. A later train revision commits the edit, so recovery completes the preference CAS before admitting either successor. For a preference-only edit, recovery invalidates an outstanding CAS by advancing the unchanged value. |
+| `coord.ahead.<repo>` | coordinator service | Ordered clean queue, `train.order.<repo>` and enabled train state revisions, H1 revision, main, recipe, platforms, skip paths, projections and active flag. Failed heads retain the notes generation and receipt cutoff, handled build IDs, pending notices and readmission status. Under the same lease, checkpoint failures before notification and the queue after dispatch. Recover unlisted places from H1 after interruption. With `ahead` enabled, manual gates wait for the current order revision and never replace the queue. |
 | `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
 | `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.disk` | coordinator service | JSON `{"hosts": {host: {level, last_alert}}, "pending": [...]}`: each low host's level and the disk reports (PROTO-26) not yet published, each anchored to the status subject's last sequence. |
+| `coord.task-heads` | coordinator service | Only the coordinator writes this JSON map from build ID to `repo, pr, branch, head, sender, issue, seq`. Observations survive a missing builder heartbeat or a reoffer gap. The sequence bounds retention of never-claimed deliveries. Apply the hub permissions before enabling task stops. |
 | `coord.operator` | coordinator service | JSON `{stream, checked_at, ack_floor, last_ack_at, open}`. UTC timestamps. The broker may omit the last ack time. Each open ask has `seq, repo, pr, head, asked_at, acknowledged, alerted`. `resolved` lists asks an exact PR read found closed or moved. Only the coordinator writes it. An invalid value is replaced. Recheck the live inbox and PR before acting on this snapshot. |
-| `coord.fleet-health` | coordinator service | JSON `{"next": N, "active": {incident key: {note_id, since, notified}}, "nightly_through": T}`. Each fault has one controller note. T is the last retired nightly slot in Unix seconds. A fault absent from a tick is removed, so its return is a new fault (hgl-ai#1423). |
+| `coord.fleet-health` | coordinator service | Shared JSON `{"next": N, "active": {incident key: {note_id, since, notified}}, "nightly_through": T}`. T is the last retired nightly slot in Unix seconds. Each active incident reserves one controller note ID. A pending alert resumes under the shared reservation even when the current threshold would hide it. Running overdue builds retain the incident until settlement or a host change, including after recipe evidence ages out. Outstanding queue claims can also retain a queue entry without a current finding (hgl-ai#1423). |
+| `coord.fleet-health-overdue` | coordinator service | JSON `{"next": N, "active": {incident key: {fault, elapsed_secs, timeout_secs, delivery_id?}}}`. The recovery entry stores the original overdue observation and fault before projection to the shared ledger or publication. If handoff finds a different pending shared reservation, `delivery_id` preserves that broker ID for both publishers. A shared delivery flag or retained note is delivery evidence. Settlement removes the recovery entry. Deploy retention support with scheduled recipe thresholds disabled first. Once enabled, the rollback target must also have retention support (hgl-ai#2172). |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and forge read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [scope=full] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree, and `scope=full` marks a full verdict: every step ran, none left out by path, in the key whose `<pair>` is over `<head> <main> r<rev> full` (hgl-ai#1073). A cold comparison verdict uses `<head> <main> r<rev> cold`, or `cold full` for a cold full build, so it sits beside and never displaces the warm verdict (hgl-ai#1066). The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once the forge reports the pull request merged or closed; swept 15 days after the hub wrote it. |
@@ -994,18 +1024,41 @@ standing Ready while it is retained.
 The coordinator records every stamped Ready directly into its addressed number and stamped
 task ledger before routing filters or cursor advancement, without a head or PR lookup. Each
 round fills every live tree's task ledger, binds PRs only from PR-addressed stamps or trees
-on their branches, and adds trusted Ready-comment families without binding tasks. Manual
+on their branches, and adds trusted Ready-comment families without binding tasks.
+Each ledger retains every known seat from stamped senders, implementor trees and
+signed Ready comments, including multiple seats in the same family. Manual
 routing (the coordinator is the controller's seat or a reserved address) records the same
 and routes nothing. From the inbox, an implementor can retry Ready for an open PR
 without a task tree. This uses the existing authorship ledger and Ready comment.
 A comment declares a family only in a whole field: `family gpt`, `GPT
 family`, or a family beside its `<family>-` model; a model alone declares none, and an
-invalid declared value records nothing from the comment. The gate
-requires the PR ledger's own task line, then reads PR and task ledger families plus live
+invalid declared value supplies no family. The trusted signer remains excluded
+from review even when the family is missing or invalid. The gate
+requires the PR ledger's own task line, then reads PR and task ledger families and seats plus live
 implementor trees of those tasks, `closes`, and the current PR branch. A missing task line,
 empty author set or malformed ledger blocks; neither merge nor close deletes ledgers.
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
+
+For a failed gate, `HGL_VERDICTS/verdict.<repo>.<pr>.rerun.<failed-id>` lists
+up to eight space-separated candidate build IDs (BUILD-15). On every attempt
+the publisher reads its run revision, reserves its ID by index CAS even if
+already listed, then commits the run at the observed revision. At capacity
+the builder keeps the verified winner and evicts the oldest other candidate.
+If that candidate could become the winner, the builder first advances its
+run revision by copying the exact row or marking an absent key deleted.
+A racing publication either retries its reservation or invalidates the
+eviction. The builder and readers require a protected
+`completion.<seq>` matching the failed verdict and its exact key, even if the
+verdict came through the legacy mirror. Without it the failure stands.
+Readers verify the winning run against its own protected completion and
+check inputs and coverage. Its delivery must exceed the failed gate's. Re-offers
+use their new delivery. A path skip needs the same exclusion in the gate
+completion.
+Each passing run links back to the failures it retried. Retention keeps these
+runs until PR cleanup removes the index. Land verifies an older citation against
+its own protected completion even after its ID leaves the index. A verified replacement can
+account for a cited failed ID even if the failed row was already trimmed.
 
 `# car <JSON>` is one pull request scheduled to land, for the console's page; the same
 rows are in `train.<repo>`'s `view` (hgl-ai#735): per
@@ -1142,7 +1195,52 @@ held lock, or a pin merge recorded since the first scan, is `WAIT`, the source `
 read point and the merge request cannot be excluded; the third read point then blocks with
 everything kept.
 
-The record's states (crates/gh/src/intent.rs, the table on hgl-ai#123): none; an
+The service records the staged SHA and `before_push` under the landing lease.
+Under that fence it writes `pending` to
+`controller.runbook.lander.submission.<store>.<repo>` when that key fits
+HGL_STATE. For longer keys, keep the same prefix and replace `<store>.<repo>`
+with the first 20 bytes of the full key's SHA-256 digest encoded as unpadded
+base64url. The resulting key is 64 characters. Each fenced state write
+uses a fresh JetStream message ID so that overlapping account imports
+deliver one revision and a later call checks the fence again.
+
+The store is the creation time of the HGL_STATE stream in Unix nanoseconds,
+read before and after the write. A change stops dispatch. Clearing `before_push` saves
+both the store and revision with the staged SHA as `submission_id`.
+Only then does it make the final hold, Notes and lease checks. If a check
+stops dispatch or Git explicitly rejects the exact ref update, the worker
+can replace that revision with `stopped <revision>` even after lease loss.
+The compare-and-set targets the original store's key even if a replacement
+stream reuses the revision. Recovery accepts a stop only in the issuing
+store. Revision-only journals lack that proof. Each repository uses one
+slot per store because a pending dispatch fences fresh submissions.
+
+The original flag or a matching stop record rules out acceptance of that
+attempt. A lost reply, absent status or missing checkpoint leaves the
+outcome unknown. In that case seeing the original base again cannot exclude
+a successful push. This also applies to older records without proof of a
+stop. Recovery waits for the merge or a competing advance from the same
+base that rules out the conditional push.
+
+Before replication the service records primary confirmation on the exact
+dispatch. The ask also saves the merge SHA with its partial result. Either
+checkpoint keeps recovery active across withdrawal or a stale primary read.
+Retiring unpushed work requires evidence that submission stopped or lost
+the base, both readable main histories excluding the SHA and no forge
+acknowledgement. A missing temporary ref alone decides nothing. Repair and
+acknowledgement require the original base and head as ordered parents.
+
+If both hosts hold the staged merge and the original head closes or changes
+base without acknowledgement, the service keeps `closed_stage` in the PR's
+landing record. This closed state preserves the ask and merge SHA after the
+ask expires. Only an acknowledgement of that SHA at that head into `main`
+allows the landing steps for that push to run. A retarget never authorizes
+mirror repair. A reopened PR at a new head into `main` goes through the
+normal gate. Once the old ask is inactive, the gate saves its head and SHA
+under `closed-<pr>` before replacing the intent. The archive guards against
+conflicting acknowledgements even if the new attempt fails or retires.
+
+The other record states (crates/gh/src/intent.rs, the table on hgl-ai#123): none; an
 intent, new (written by this attempt, no request of it may be in); an intent, sent (a
 request got no answer or was accepted; never cleared), with `uuid` only when its first
 request was accepted, recorded before it is polled; merged. `by` is its owner,
@@ -1362,7 +1460,7 @@ selected runtime of the host's agent user without a model turn:
 
 | Runtime | Limits | Account id |
 | --- | --- | --- |
-| `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
+| `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used [· day <n> of <m>] · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `sessions/**/rollout-*.jsonl` under the Codex home whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` in the same home’s `auth.json` |
 | `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started, and `disabled` without a reset means 100% used until that pool's weekly reset | the last `applyAuthResult: email=<address>` line of its newest logs holding a whole address; a line cut short by an interleaved one names no account |
 | `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
@@ -1377,7 +1475,7 @@ selected runtime of the host's agent user without a model turn:
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
-  `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
+  `HGL_USAGE/profile.<host>.<profile>` holds the runtime, account and observation time the host's profile most recently reported, independently of which observation wins the account key; a native login or another profile sharing an account never hides it, a login change replaces the previous account, and a reading older than that identity report does not count. `HGL_USAGE/label.<account>` holds the owner's human label (`hgl-ai usage label ACCOUNT "Claude, hub"`). Choose a label without an email or token; shared logins use the same label across hosts. Unlabelled accounts appear under their runtime name in the console, and agy's rows also name their model pool.
   `replaced_by` is the account fingerprint the record's host reported later as its
   current login of the runtime (a record with a `profile` is one of several the host holds
   and replaces nothing); `usage collect` and the bridge mark the host's other records

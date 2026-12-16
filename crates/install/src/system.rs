@@ -18,6 +18,65 @@ use crate::service::{self, Service, Spec};
 use crate::sys::{Cmd, System, shell_quote};
 use crate::{Result, io_at, load_config, other, save_config};
 
+pub(crate) const LANDER_UNIT: &str = "hgl-ai-lander.service";
+pub(crate) const LANDER_CONFIG: &str = "/etc/hgl-ai/landing.toml";
+
+fn lander_unit_path() -> String {
+    format!("/etc/systemd/system/{LANDER_UNIT}")
+}
+
+// The account or landing configuration may already have been removed.
+// Teardown follows the installed unit, independently of startup opt-in.
+fn lander_installed(sys: &dyn System) -> bool {
+    sys.env().os == Os::Linux && sys.exists(Path::new(&lander_unit_path()))
+}
+
+// Separate from specs(): the hub account must neither read landing.toml nor
+// start the lander on install. Like the helper, use [hub] token_file there.
+fn install_lander(root: &mut Root<'_>) -> Result<()> {
+    let user = &root.sys.env().install.lander_user;
+    if root.sys.env().os != Os::Linux || user.is_empty() {
+        return Ok(());
+    }
+    let unit = format!(
+        "[Unit]\n\
+         Description=hgl-ai Land ask service\n\
+         After=network-online.target hgl-ai-hub.service\n\
+         ConditionPathExists={LANDER_CONFIG}\n\n\
+         [Service]\n\
+         User={user}\n\
+         UMask=0077\n\
+         Environment=PATH=/usr/local/bin:/usr/bin:/bin\n\
+         UnsetEnvironment=HGL_AI_HUB_CREDENTIAL\n\
+         ExecStartPre=/usr/local/bin/hgl-ai --config {LANDER_CONFIG} doctor --landing preflight\n\
+         ExecStart=/usr/local/bin/hgl-ai --config {LANDER_CONFIG} land serve\n\
+         Restart=on-failure\n\
+         RestartSec=10\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n"
+    );
+    // The root step checks for the restricted config at application time.
+    // Link a complete file without replacing even a concurrently added unit.
+    let publish = r#"test -f "$1" || exit 0
+if test -e "$2" || test -L "$2"; then exit 0; fi
+t=$(mktemp "$2.XXXXXX")
+trap 'rm -f "$t"' EXIT
+printf '%s' "$3" > "$t"
+chmod 0644 "$t"
+ln -T "$t" "$2""#;
+    root.step(
+        "install the disabled lander only with landing.toml, keeping any existing unit",
+        Cmd::new("sh").args([
+            "-ec",
+            publish,
+            "sh",
+            LANDER_CONFIG,
+            &lander_unit_path(),
+            &unit,
+        ]),
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct SystemOpts {
     pub user: String,
@@ -158,6 +217,17 @@ impl Root<'_> {
     /// is quoted for a POSIX shell: the script runs as it reads.
     fn step(&mut self, why: &str, cmd: Cmd) -> Result<()> {
         self.attempt(why, cmd)?.map(drop)
+    }
+
+    /// Stop a saved teardown script on failure, just as an interactive
+    /// failure stops the caller before the next unit or a purge.
+    fn teardown_step(&mut self, why: &str, cmd: Cmd) -> Result<()> {
+        if self.print_only {
+            self.script.push(format!("# {why}\nsudo {cmd} || exit 1"));
+            Ok(())
+        } else {
+            self.step(why, cmd)
+        }
     }
 
     /// [`Self::step`] for a caller that goes on after a failed command: that failure
@@ -838,6 +908,7 @@ mv -f "$t" "$1""#;
         )?;
         names.push(spec.service);
     }
+    install_lander(&mut root)?;
     let start = |root: &mut Root, s: Service| -> Result<()> {
         match os {
             Os::Linux => {
@@ -1174,6 +1245,12 @@ pub fn control(sys: &dyn System, verb: &str, print_only: bool) -> Result<Option<
         Service::Slack,
     ];
     if verb == "stop" {
+        if lander_installed(sys) {
+            root.teardown_step(
+                "stop the lander before the hub",
+                Cmd::new("systemctl").args(["stop", LANDER_UNIT]),
+            )?;
+        }
         svcs.reverse();
     }
     for s in svcs {
@@ -1228,6 +1305,14 @@ fn daemon_loaded(sys: &dyn System, s: Service) -> bool {
 const RELEASE_LOOKS: u32 = 50;
 const RELEASE_PAUSE: Duration = Duration::from_millis(100);
 
+fn remove_systemd_unit(root: &mut Root<'_>, unit: &str, path: &str) -> Result<()> {
+    root.teardown_step(
+        &format!("stop {unit}"),
+        Cmd::new("systemctl").args(["disable", "--now", unit]),
+    )?;
+    root.teardown_step(&format!("remove {path}"), Cmd::new("rm").args(["-f", path]))
+}
+
 /// Remove the server side's services; with `purge`, its user and home too. On macOS
 /// only a loaded daemon is booted out, and every installed plist is removed even if
 /// that fails; a daemon loaded after that is an error, and nothing is purged.
@@ -1251,6 +1336,9 @@ pub fn uninstall(
         Service::Hub,
     ];
     let mut failed = Vec::new();
+    if lander_installed(sys) {
+        remove_systemd_unit(&mut root, LANDER_UNIT, &lander_unit_path())?;
+    }
     for s in services {
         if os == Os::MacOs {
             service::checked_launchd_label(sys, s, true)?;
@@ -1261,14 +1349,7 @@ pub fn uninstall(
                 if s == Service::Slack && !sys.exists(Path::new(&path)) {
                     continue;
                 }
-                root.step(
-                    &format!("stop {}", s.unit()),
-                    Cmd::new("systemctl").args(["disable", "--now", &s.unit()]),
-                )?;
-                root.step(
-                    &format!("remove {path}"),
-                    Cmd::new("rm").args(["-f", &path]),
-                )?;
+                remove_systemd_unit(&mut root, &s.unit(), &path)?;
             }
             Os::MacOs => {
                 let state = service::system_state(sys, s);
@@ -1360,6 +1441,8 @@ mod tests {
     use crate::Output;
     use crate::sys::fake::Fake;
 
+    mod lander;
+
     fn fake(d: &Path, os: Os, user_exists: bool) -> Fake {
         let f = Fake::new(d, os);
         f.tool("nats-server");
@@ -1387,6 +1470,38 @@ mod tests {
         // Enter at the token prompt: keep the current one.
         f.secrets.borrow_mut().push_back(String::new());
         f
+    }
+
+    #[test]
+    fn lander_unit_is_conditional_separate_and_never_started_by_install() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = fake(d.path(), Os::Linux, true);
+        f.env.install.lander_user = "fixture-landing".into();
+        let script = install(&f, &opts(true)).unwrap().unwrap();
+        for expected in [
+            "test -f \"$1\" || exit 0",
+            "test -e \"$2\" || test -L \"$2\"",
+            "ln -T \"$t\" \"$2\"",
+            "/etc/systemd/system/hgl-ai-lander.service",
+            "User=fixture-landing\nUMask=0077",
+            "UnsetEnvironment=HGL_AI_HUB_CREDENTIAL",
+            "ExecStartPre=/usr/local/bin/hgl-ai --config /etc/hgl-ai/landing.toml doctor --landing preflight",
+            "ExecStart=/usr/local/bin/hgl-ai --config /etc/hgl-ai/landing.toml land serve\nRestart=on-failure",
+        ] {
+            assert!(script.contains(expected), "{expected}");
+        }
+        assert!(
+            !script
+                .lines()
+                .any(|l| l.contains("systemctl") && l.contains(LANDER_UNIT))
+        );
+        let mac = fake(d.path(), Os::MacOs, true);
+        assert!(
+            !install(&mac, &opts(true))
+                .unwrap()
+                .unwrap()
+                .contains(LANDER_UNIT)
+        );
     }
 
     fn opts(print: bool) -> SystemOpts {

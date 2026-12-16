@@ -1150,7 +1150,7 @@ async fn f13_r2_a_merge_the_read_back_shows_survives_a_lost_lease() {
     let mut gh = NthCall::new(
         scripted(answer(false, "", EOF), None, &fixture("pr-merged.json")),
         Bus::connect_url(&h.url, None).await.unwrap(),
-        "api repos/hhenson/alpha/pulls/7",
+        "api --include -- repos/hhenson/alpha/pulls/7",
         2,
     );
     gh.lock = Some("alpha");

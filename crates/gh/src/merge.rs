@@ -82,7 +82,11 @@ struct GateLandingChecks<'a, F> {
     main: &'a str,
     guard: Guard<'a>,
     dispatch: Option<(&'a crate::lock::LandLock, &'a crate::progress::Progress)>,
+    review: Option<crate::gate::DispatchReview<'a>>,
+    approval: std::sync::OnceLock<Option<crate::gate::policy::SolApproval>>,
+    submission: std::sync::OnceLock<crate::progress::SubmissionId>,
     automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
+    checked_ask: Option<(&'a Settings, crate::land::service::CheckedAsk)>,
     /// The review bot's login, for the gate's rule on which threads block.
     review_bot: &'a str,
     carried: &'a [String],
@@ -92,6 +96,19 @@ struct GateLandingChecks<'a, F> {
 impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
     async fn check_stack(&self) -> Result<Option<String>> {
         let checked = Guarded::new(self.forge, self.guard);
+        let preference = match self.guard.bus() {
+            Some(bus) => {
+                let train = self
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| r.settings.train_allowed(&self.target.repo));
+                crate::gate::order::Preference::for_gate(bus, &self.target.repo, train).await?
+            }
+            None => Default::default(),
+        };
+        if preference.dropped(self.target.number, &self.target.head) {
+            return Ok(Some("dropped from the train at this head".into()));
+        }
         if let Some(pr) = Box::pin(crate::gate::stack::predecessor(
             &checked,
             &self.target.repo,
@@ -99,6 +116,7 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
             &self.target.head,
             self.main,
             None,
+            &preference,
         ))
         .await?
         {
@@ -158,15 +176,103 @@ impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
         Ok((open != 0).then(|| format!("{open} unresolved review finding(s) at landing")))
     }
 
-    async fn before_dispatch(&self) -> Result<()> {
+    async fn check_review(&self) -> Result<()> {
+        if let (Some(bus), Some(review)) = (self.guard.bus(), &self.review) {
+            let checked = Guarded::new(self.forge, self.guard);
+            let approval =
+                Box::pin(review.confirm(&checked, bus, &self.target.repo, self.main)).await?;
+            self.approval
+                .set(approval)
+                .map_err(|_| crate::invalid("review already checked"))?;
+            self.guard.check("confirming review at dispatch").await?;
+        }
+        Ok(())
+    }
+
+    async fn before_dispatch(&self, staged: Option<&str>) -> Result<()> {
         if let (Some(bus), Some((lock, record))) = (self.guard.bus(), self.dispatch) {
-            crate::intent::change(
+            let service = if let Some((_, ask)) = self.checked_ask {
+                let merge = staged.ok_or_else(|| crate::invalid("missing staged service merge"))?;
+                hgl_ai_proto::check_head(merge)?;
+                if record.sent || record.service_ask.is_some() {
+                    return Err(crate::invalid("unresolved landing dispatch"));
+                }
+                Some((
+                    ask.key(),
+                    crate::progress::Staged {
+                        base: self.main.into(),
+                        merge: merge.into(),
+                        before_push: true,
+                        submission_id: None,
+                        primary_confirmed: false,
+                        adopted_on: None,
+                    },
+                ))
+            } else {
+                None
+            };
+            if self.review.is_some() {
+                let approval = self
+                    .approval
+                    .get()
+                    .ok_or_else(|| crate::invalid("missing dispatch review"))?;
+                crate::gate::policy::SolApproval::dispatch(
+                    bus,
+                    lock,
+                    &self.target.repo,
+                    self.target.number,
+                    approval,
+                )
+                .await?;
+            }
+            let mut change = crate::intent::dispatch(record, service);
+            let (repo, pr) = (&self.target.repo, self.target.number);
+            crate::intent::change(bus, lock, repo, pr, &change).await?;
+            if let Some((s, ask)) = self.checked_ask {
+                let start_push = Box::pin(async {
+                    let crate::intent::Change::Write(p) = &mut change else {
+                        return Err(crate::invalid("missing service dispatch"));
+                    };
+                    let stage = p
+                        .staged
+                        .as_mut()
+                        .ok_or_else(|| crate::invalid("missing service stage"))?;
+                    let id = crate::land::service::arm_submission(bus, lock, repo).await?;
+                    self.submission
+                        .set(id)
+                        .map_err(|_| crate::invalid("duplicate service dispatch"))?;
+                    stage.submission_id = Some(id);
+                    stage.before_push = false;
+                    crate::intent::change(bus, lock, repo, pr, &change).await
+                });
+                let result = Box::pin(crate::land::check::before_dispatch(
+                    self.forge,
+                    s,
+                    self.guard,
+                    self.target,
+                    ask,
+                    self.main,
+                    start_push,
+                ))
+                .await;
+                if result.is_err() {
+                    self.push_stopped().await?;
+                }
+                result?;
+            }
+        } else if self.checked_ask.is_some() {
+            return Err(crate::invalid("missing service dispatch lock"));
+        }
+        Ok(())
+    }
+
+    async fn push_stopped(&self) -> Result<()> {
+        if let (Some(bus), Some(&id)) = (self.guard.bus(), self.submission.get()) {
+            Box::pin(crate::land::service::stopped_submission(
                 bus,
-                lock,
                 &self.target.repo,
-                self.target.number,
-                &crate::intent::dispatch(record),
-            )
+                id,
+            ))
             .await?;
         }
         Ok(())
@@ -195,7 +301,9 @@ pub(crate) async fn approved_request<F: Forge>(
         bus,
         lock,
         None,
+        None,
         automatic,
+        None,
         review_bot,
         &[],
         &[],
@@ -211,7 +319,9 @@ pub(crate) async fn approved_request_with<F: Forge>(
     bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
     record: Option<&crate::progress::Progress>,
+    review: Option<crate::gate::DispatchReview<'_>>,
     automatic: Option<(&Settings, &str, Option<u64>)>,
+    checked_ask: Option<(&Settings, crate::land::service::CheckedAsk)>,
     review_bot: &str,
     carried: &[String],
     declared_closing: &[IssueRef],
@@ -219,6 +329,11 @@ pub(crate) async fn approved_request_with<F: Forge>(
     let guard = Guard::new(bus, lock.map(|l| l as _));
     let dispatch = match (bus, lock, record) {
         (Some(_), Some(lock), Some(record)) => Some((lock, record)),
+        _ if checked_ask.is_some() => {
+            return Err(crate::invalid(
+                "service dispatch requires a locked landing intent",
+            ));
+        }
         (Some(_), None, Some(_)) => {
             return Err(crate::invalid("dispatch requires the landing lock"));
         }
@@ -230,7 +345,11 @@ pub(crate) async fn approved_request_with<F: Forge>(
         main,
         guard,
         dispatch,
+        review,
+        approval: Default::default(),
+        submission: Default::default(),
         automatic,
+        checked_ask,
         review_bot,
         carried,
         declared_closing,
@@ -770,7 +889,11 @@ mod tests {
             main: OTHER,
             guard: Guard::new(None, None),
             dispatch: None,
+            review: None,
+            approval: Default::default(),
+            submission: Default::default(),
             automatic: None,
+            checked_ask: None,
             review_bot: "reviewer",
             carried: &[],
             declared_closing: &[],

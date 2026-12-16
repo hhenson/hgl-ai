@@ -1963,7 +1963,14 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
         );
     };
     build(&recipe, Current, "skip", "lint", "");
-    assert!(ex.probe(&[]).unwrap().hgraph_sdk_tags.unwrap().is_empty());
+    assert!(
+        ex.probe(&[])
+            .unwrap()
+            .hgraph_sdks
+            .unwrap()
+            .commits
+            .is_empty()
+    );
     build(&recipe, ReadOnly, "review", "sdk", "reject:active recipe");
     assert!(!sdk.exists());
     fs::write(checkout.join("HGRAPH_TAG"), "../x\n").unwrap();
@@ -2019,7 +2026,13 @@ needs = ["sdk:hgraph-sdks", "sdk:hgraph-deps"]
     assert!(!inventory.contains_key("1.2.4"));
     build(&recipe, Current, "pinned", "sdk", "1.2.4");
     assert_eq!(
-        ex.probe(&[]).unwrap().hgraph_sdk_tags.unwrap(),
+        ex.probe(&[])
+            .unwrap()
+            .hgraph_sdks
+            .unwrap()
+            .commits
+            .into_keys()
+            .collect::<std::collections::BTreeSet<_>>(),
         ["1.2.3".into(), "1.2.4".into(), "1.2.5".into()].into()
     );
     recipe.steps[1].needs.pop();

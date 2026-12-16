@@ -1,6 +1,7 @@
 //! Host management. The local journal is the replay authority. Hub reports
 //! are outputs only, including when a daemon has to resume after a reboot.
 mod agent;
+pub mod deploy;
 
 use std::path::Path;
 use std::time::Duration;
@@ -126,20 +127,38 @@ async fn report(
     journal: &Journal,
     blocked: Option<&str>,
 ) -> Result<()> {
+    let body = report_body(
+        status,
+        journal,
+        blocked,
+        upgrade::BUILD_COMMIT,
+        upgrade::started_at(),
+        &hgl_ai_proto::utc_now_stamp(),
+    );
+    put(c, &record(label), &body).await
+}
+
+fn report_body(
+    status: Option<&Status>,
+    journal: &Journal,
+    blocked: Option<&str>,
+    commit: Option<&str>,
+    started_at: &str,
+    updated_at: &str,
+) -> serde_json::Value {
     let active: std::collections::BTreeMap<_, _> = journal
         .active()
         .map(|id| (id, &journal.results[id].state))
         .collect();
-    put(
-        c,
-        &record(label),
-        &json!({
-            "running_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
-            "started_at": upgrade::started_at(), "updated_at": hgl_ai_proto::utc_now_stamp(),
-            "status": status, "active": active, "blocked": blocked
-        }),
-    )
-    .await
+    let mut body = json!({
+        "running_version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
+        "started_at": started_at, "updated_at": updated_at,
+        "status": status, "active": active, "blocked": blocked
+    });
+    if let Some(sha) = commit {
+        body["running_commit"] = sha.into();
+    }
+    body
 }
 
 async fn boundary(c: &Plain) -> Result<()> {

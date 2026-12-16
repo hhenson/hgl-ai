@@ -81,6 +81,7 @@ impl Hub {
             ("operator", Role::HostRestart),
             ("alpha-host", Role::Host),
             ("beta-host", Role::Host),
+            ("deploy_chief", Role::Host),
             ("build-1", Role::Seat),
             ("hub-lander", Role::Lander),
             ("hub-controller", Role::Controller),
@@ -421,6 +422,13 @@ async fn author_ledger_writes_require_the_coord() {
             seat.state_get(operator).await.unwrap().unwrap().value,
             "observed"
         );
+        let heads = hgl_ai_proto::KEY_COORD_TASK_HEADS;
+        let rev = coord.state_create(heads, "{}").await.unwrap();
+        assert!(seat.state_put(heads, "forged").await.is_err());
+        assert!(seat.state_update(heads, "forged", rev).await.is_err());
+        assert!(seat.state_del(heads).await.is_err());
+        assert_eq!(seat.state_get(heads).await.unwrap().unwrap().value, "{}");
+        coord.state_update(heads, "observed", rev).await.unwrap();
         let key = "authors.alpha.7";
         let first = coord.state_create(key, "family gpt\n").await.unwrap();
         let mut others = vec!["build-1", "lab2", "lab1-builder", "hub-lander"];
@@ -1517,6 +1525,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "authors.seed",
                 hgl_ai_proto::capacity::KEY,
                 hgl_ai_proto::KEY_COORD_OPERATOR,
+                hgl_ai_proto::KEY_COORD_TASK_HEADS,
                 "idle-intake.seed",
                 "idle-intake-ack.seed",
                 "controller.runbook",

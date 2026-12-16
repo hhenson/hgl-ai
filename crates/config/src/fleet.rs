@@ -46,6 +46,10 @@ pub struct Fleet {
     /// Expected bridge hosts and their seats for the fleet health check.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub bridge_hosts: BTreeMap<String, BTreeSet<Seat>>,
+    /// Use pinned recipe thresholds for scheduled foreground-build alerts
+    /// after a retention-capable coordinator is available for rollback.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub foreground_recipe_alerts: bool,
     /// Documented operational reasons for currently planned builder drains.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub builder_drains: BTreeMap<String, String>,
@@ -66,6 +70,7 @@ impl Default for Fleet {
             owner_only: default_owner_only(),
             status_post_every: None,
             bridge_hosts: BTreeMap::new(),
+            foreground_recipe_alerts: false,
             builder_drains: BTreeMap::new(),
             priority_idle_minutes: std::num::NonZeroU32::new(30).unwrap(),
         }
@@ -455,7 +460,8 @@ pub fn render_head(cfg: &crate::Config) -> String {
     }
     head.pop();
     head.push_str(
-        ".\n- Family rules: a merge needs a clean receipt from a family other than the author's (ROLE-11)",
+        ".\n- ROLE-11 requires clean Sol at the current head for GPT-only work, then clean Astra \
+         unless simple or small. Other work needs an independent family",
     );
     let names = |pick: &dyn Fn(&crate::RepoGate) -> bool| {
         capped(

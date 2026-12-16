@@ -8,7 +8,7 @@ use hgl_ai_gh::forge::tree_state::{self, PullState};
 use std::sync::Arc;
 
 use anyhow::{Context, bail, ensure};
-use hgl_ai_bridge::lock::{FileLock, TURN_LOCK};
+use hgl_ai_bridge::lock::{FileLock, Purpose, TurnLock};
 use hgl_ai_bus::{Bus, read_credential};
 use hgl_ai_config::Config;
 use hgl_ai_proto::{Seat, TaskKey, TreeRecord};
@@ -158,6 +158,16 @@ async fn list(ctx: &Ctx, a: ListArgs) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
+async fn inspect_lock(root: &std::path::Path, dir: &std::path::Path) -> anyhow::Result<FileLock> {
+    match FileLock::turn(root, dir, Purpose::Inspect).await? {
+        TurnLock::Taken(lock) => Ok(lock),
+        TurnLock::Busy(why) => bail!(
+            "a turn is running in {} (its turn lock is held: {why}); stop the bridge or wait",
+            dir.display()
+        ),
+    }
+}
+
 async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
     let _config = super::client::relabel::guard_client(ctx)?;
     let cfg = ctx.load_config()?;
@@ -167,15 +177,8 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
         issue: a.issue,
     };
     let dir = trees.layout().task_dir(&a.seat, &task, a.review)?;
-    let lock = dir.join(TURN_LOCK);
     let held = match std::fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() => match FileLock::turn_patiently(&lock).await? {
-            Some(l) => Some(l),
-            None => bail!(
-                "a turn is running in {} (its turn lock is held); stop the bridge or wait",
-                dir.display()
-            ),
-        },
+        Ok(meta) if meta.is_dir() => Some(inspect_lock(trees.layout().root(), &dir).await?),
         Ok(_) => bail!("{} is not a task directory", dir.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
@@ -185,7 +188,6 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
     // Local salvage is available even when the hub cannot be reached.
     let hub = Bus::connect(&cfg).await;
     let removed = if let Some(held) = held {
-        let lock_id = held.id().context("reading the held turn lock identity")?;
         let defer = match &hub {
             Ok(bus) => match hgl_ai_build::orphan::stop_tree_runs(bus, &cfg, &a.seat, &dir).await {
                 Ok(()) => false,
@@ -203,8 +205,8 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
         }
         let (seat, review, task) = (a.seat.clone(), a.review, task.clone());
         tokio::task::spawn_blocking(move || {
-            let _held = held;
-            trees.remove_guarded(&seat, &task, review, lock_id)
+            held.clear()?;
+            Ok::<_, anyhow::Error>(trees.remove(&seat, &task, review)?)
         })
         .await??
     } else {
@@ -339,14 +341,8 @@ async fn set_branch(ctx: &Ctx, a: SetBranchArgs) -> anyhow::Result<i32> {
     }
     let trees = Arc::new(Trees::new(&cfg, Git::default())?);
     let dir = trees.layout().task_dir(&rec.seat, &rec.task, rec.review)?;
-    let lock = dir.join(TURN_LOCK);
     ensure!(dir.is_dir(), "tree directory is missing");
-    let _held = FileLock::turn_patiently(&lock).await?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "a turn is running in {} (its turn lock is held); stop the bridge or wait",
-            dir.display()
-        )
-    })?;
+    let _held = inspect_lock(trees.layout().root(), &dir).await?;
     let _registry = FileLock::registry(trees.layout().root(), &a.tree).await?;
     let expected = a.tree.clone();
     let (t2, d2, branch) = (trees.clone(), dir.clone(), a.branch.clone());
@@ -390,7 +386,7 @@ impl GhClosed {
     pub fn new(cfg: &Config, launch: GhLaunch) -> Self {
         GhClosed {
             cfg: cfg.clone(),
-            settings: Settings::from_config(cfg).ok(),
+            settings: Settings::for_task_reads(cfg).ok(),
             launch,
             rt: tokio::runtime::Handle::current(),
         }

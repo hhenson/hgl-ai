@@ -56,6 +56,7 @@ impl Transport for LandingTransport {
 #[cfg(feature = "integration-tests")]
 struct Fx {
     repos: Arc<Repos>,
+    repo: &'static str,
     fake: Arc<Fake>,
     owner: String,
     _dir: tempfile::TempDir,
@@ -70,12 +71,17 @@ impl Fx {
     }
 
     fn owned(owner: &str) -> Self {
+        Self::for_repo(owner, "alpha")
+    }
+
+    fn for_repo(owner: &str, repo: &'static str) -> Self {
         let repos = Arc::new(Repos::new());
         let dir = tempfile::tempdir().unwrap();
         let tok = write_secret_file(dir.path(), "lander.tok", TOKEN);
         let profile = write_secret_file(dir.path(), "profile.tok", PROFILE);
         Self {
-            fake: Fake::landing(repos.clone(), owner, API),
+            fake: Fake::landing(repos.clone(), owner, repo, API),
+            repo,
             repos,
             owner: owner.into(),
             _dir: dir,
@@ -93,7 +99,7 @@ impl Fx {
         let f = ForgejoForge::with_transport(
             Arc::new(LandingTransport(self.fake.clone())),
             ResolvedRepo::new(
-                "alpha",
+                self.repo,
                 ForgeProvider::Forgejo,
                 self.owner.clone(),
                 WEB,
@@ -116,7 +122,12 @@ impl Fx {
     }
 
     fn target(&self, n: u64) -> LandingTarget {
-        LandingTarget::from_full(&format!("{}/alpha", self.owner), n, &self.repos.head(n)).unwrap()
+        LandingTarget::from_full(
+            &format!("{}/{}", self.owner, self.repo),
+            n,
+            &self.repos.head(n),
+        )
+        .unwrap()
     }
 }
 
@@ -306,6 +317,37 @@ async fn a_head_pushed_after_staging_refuses_before_main_moves() {
     assert_eq!(fx.fake.merged(7), None);
 }
 
+/// A head change during ROLE-11 must be seen by the last confirmation.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn a_push_during_review_revalidation_stops_before_main_moves() {
+    struct MoveHead(Arc<Repos>);
+    impl LandingChecks for MoveHead {
+        async fn check_review(&self) -> Result<()> {
+            self.0.push_to_pull(7);
+            Ok(())
+        }
+        async fn before_dispatch(&self, _: Option<&str>) -> Result<()> {
+            panic!("a changed head must not reach dispatch")
+        }
+    }
+    let fx = Fx::new();
+    let err = fx
+        .forge()
+        .merge_at_head(
+            &fx.target(7),
+            &fx.repos.base,
+            Guard::new(None, None),
+            &MoveHead(fx.repos.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(land_changed()), "{err}");
+    assert!(fx.repos.staged(7).is_some());
+    assert_eq!(fx.repos.main(), fx.repos.base);
+    assert_eq!(fx.fake.merged(7), None);
+}
+
 /// PC-1 and PC-11 at the move: `main` moved by another lander between the last check and
 /// the push is never overwritten; the lease refuses.
 #[cfg(feature = "integration-tests")]
@@ -399,7 +441,7 @@ async fn two_landers_race_one_tip_and_one_lands() {
 async fn failed_dispatch_record_stops_the_forgejo_push_to_main() {
     struct Stop;
     impl LandingChecks for Stop {
-        async fn before_dispatch(&self) -> Result<()> {
+        async fn before_dispatch(&self, _: Option<&str>) -> Result<()> {
             Err(crate::invalid("could not record dispatch"))
         }
     }
@@ -1187,10 +1229,15 @@ fn land_opts() -> LandOpts {
 /// `landed.log`'s lines for `alpha #n`.
 #[cfg(feature = "integration-tests")]
 async fn logged(bus: &Bus, n: u64) -> Vec<String> {
+    logged_for(bus, "alpha", n).await
+}
+
+#[cfg(feature = "integration-tests")]
+async fn logged_for(bus: &Bus, repo: &str, n: u64) -> Vec<String> {
     bus.state_get(crate::state::KEY_LANDED)
         .await
         .unwrap()
-        .map(|e| progress::log_merges_of(&e.value, "alpha", n))
+        .map(|e| progress::log_merges_of(&e.value, repo, n))
         .unwrap_or_default()
 }
 
@@ -1927,3 +1974,6 @@ async fn empty_branch_prefix_consistently_refuses_across_warning_gate_and_landin
     assert_eq!(fx.repos.staged(7), None);
     assert_eq!(fx.fake.merged(7), None);
 }
+
+#[cfg(feature = "integration-tests")]
+mod service;

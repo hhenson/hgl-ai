@@ -242,6 +242,7 @@ fn seat_add_rejects_invalid_profiles_without_writing_config() {
             env_file: Some("/missing.env".into()),
             config_dir: None,
             oauth_token_file: None,
+            rotation_limit: None,
         },
     );
     cfg.save(&path).unwrap();
@@ -478,7 +479,7 @@ fn trees_are_listed_and_removed_on_this_host() {
     assert_eq!(again.output().unwrap().status.code(), Some(1));
 
     // A tree whose turn lock is held (a running turn) is not removed.
-    let lock = hgl_ai_bridge::lock::FileLock::turn(&c4.dir.join("turn.lock"))
+    let lock = hgl_ai_bridge::lock::FileLock::try_turn(trees.layout().root(), &c4.dir)
         .unwrap()
         .unwrap();
     let mut busy = hgl(&p, &["tree", "remove", "w1", "demo", "4"]);
@@ -605,12 +606,19 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
     assert_eq!(before.len(), 1);
 
     // A turn holds the tree's lock: refused, and the record kept.
-    let lock = hgl_ai_bridge::lock::FileLock::turn(&tree.dir.join(hgl_ai_bridge::lock::TURN_LOCK))
+    let lock = hgl_ai_bridge::lock::FileLock::try_turn(trees.layout().root(), &tree.dir)
         .unwrap()
         .unwrap();
+    let prompt = lock.path().to_owned();
+    std::fs::write(&prompt, "previous prompt").unwrap();
     let o = refused(&[key.as_str(), moved]);
     assert!(err(&o).contains("a turn is running"), "{}", err(&o));
     drop(lock);
+    let legacy = std::fs::File::create(tree.dir.join("turn.lock")).unwrap();
+    legacy.try_lock().unwrap();
+    let o = refused(&[key.as_str(), moved]);
+    assert!(err(&o).contains("before the lock moved"), "{}", err(&o));
+    drop(legacy);
     assert_eq!(registered(), before);
 
     // The stale tree: the checkout moves to its own pushed branch (record B, checkout C),
@@ -642,6 +650,7 @@ fn tree_set_branch_refuses_until_it_names_the_checked_out_branch() {
         r.branch = Some(moved.into());
     }
     assert_eq!(registered(), expected);
+    assert_eq!(std::fs::read_to_string(prompt).unwrap(), "previous prompt");
 
     // A detached checkout may only restore its registered branch. Exercise the
     // operator command against the same durable record and its real turn lock.
@@ -678,6 +687,13 @@ struct Hub {
 
 #[cfg(feature = "integration-tests")]
 impl Hub {
+    /// Use the private hub even when the parent seat has a credential override.
+    async fn bus(&self) -> hgl_ai_bus::Bus {
+        hgl_ai_bus::Bus::connect_url(&self.url, Some(self.token.clone()))
+            .await
+            .unwrap()
+    }
+
     fn start(dir: &Path) -> Option<Hub> {
         let token = format!("br{}", std::process::id());
         let inner = hgl_ai_test_hub::HubOptions::flags()
@@ -1301,9 +1317,7 @@ fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
     // `HGL_ENDED` at the closed note's sequence, so the assignment is before it.
     let rt = tokio::runtime::Runtime::new().unwrap();
     let bus = rt.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
-            .await
-            .unwrap();
+        let bus = hub.bus().await;
         bus.provision().await.unwrap();
         bus
     });
@@ -1368,11 +1382,7 @@ fn a_bridge_does_not_serve_a_seat_note_wait_holds() {
         .unwrap();
     let holder = format!("host-a pid {} (note wait) id ", waiting.id());
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let bus = rt.block_on(async {
-        hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
-            .await
-            .unwrap()
-    });
+    let bus = rt.block_on(hub.bus());
     until("the wait holds the seat lease", 20, &log, || {
         rt.block_on(bus.lock_get("seat.w1"))
             .unwrap()
@@ -1512,9 +1522,7 @@ if [ ! -e "$p" ]; then echo $$ > "$p.new" && mv "$p.new" "$p"; exec sleep 120; f
     let max_age = Duration::from_secs(10);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
-            .await
-            .unwrap();
+        let bus = hub.bus().await;
         bus.provision_with(hgl_ai_bus::ProvisionOptions {
             locks_max_age: max_age,
         })
@@ -1605,9 +1613,7 @@ date > "{marker}""#,
     let task = hgl_ai_tree::read_task(&tree).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let notes = rt.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
-            .await
-            .unwrap();
+        let bus = hub.bus().await;
         bus.read_notes(&[Seat::new("claude").unwrap()], 0, 20, Duration::ZERO)
             .await
             .unwrap()
@@ -1722,9 +1728,7 @@ fn a_taskless_routed_receipt_carries_its_normalized_target() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let notes = rt.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
-            .await
-            .unwrap();
+        let bus = hub.bus().await;
         bus.read_notes(&[Seat::new("coord").unwrap()], 0, 20, Duration::ZERO)
             .await
             .unwrap()
@@ -1819,9 +1823,7 @@ fn a_taskless_batch_receipt_runs_the_documented_command() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (notes, receipt_events) = rt.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
-            .await
-            .unwrap();
+        let bus = hub.bus().await;
         let notes = bus
             .read_notes(&[Seat::new("claude").unwrap()], 0, 20, Duration::ZERO)
             .await
@@ -2053,9 +2055,7 @@ fn startup_drains_live_backlog_before_dispatch() {
     // Exceed JetStream's default max_ack_pending as well as the bridge channel.
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
-            .await
-            .unwrap();
+        let bus = hub.bus().await;
         let mut old = bus
             .inbox_with(
                 &Seat::new("r1").unwrap(),
@@ -2445,9 +2445,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
     let Some(hub) = Hub::start(root) else {
         panic!("the integration tier needs nats-server on PATH");
     };
-    let shared_bus = Bus::connect_url(&hub.url, Some(hub.token.clone()))
-        .await
-        .unwrap();
+    let shared_bus = hub.bus().await;
     shared_bus.provision().await.unwrap();
 
     let dir = root.join("host");

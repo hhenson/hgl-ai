@@ -42,6 +42,7 @@ fn info(number: u64, head: &str, ready: bool) -> PrInfo {
         base: "main".into(),
         note: ready.then_some(NoteState::Ready),
         ready_families: Vec::new(),
+        ready_signers: Vec::new(),
         ready_at: ready.then(|| "2026-12-01T00:00:00Z".into()),
         ready_cleared: None,
         carried_ready_at: None,
@@ -677,9 +678,11 @@ async fn a_build_reads_as_the_gate_would_take_it() {
     let rev = 1;
     let builder = BuilderRecord {
         running_version: String::new(),
+        running_commit: None,
         started_at: String::new(),
         pid: None,
         projected_bases: true,
+        measurement_jobs: true,
         recipe_schema: None,
         power: Default::default(),
         label: "linux-1".into(),
@@ -741,6 +744,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         }
         if let Some(status) = run {
             let job = BuildJob {
+                measurement: false,
                 worktree_trigger: None,
                 at_ready: false,
                 train_base: Vec::new(),

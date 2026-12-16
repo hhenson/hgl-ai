@@ -164,7 +164,7 @@ async fn command_accepts_a_handed_off_architect_author_and_refuses_non_architect
         .await
     };
     let architect = Seat::new("architect").unwrap();
-    register_pr_author(&b, "alpha").await;
+    register_author(&b, "alpha", Family::Gpt).await;
     let mut author = b.trees().await.unwrap().pop().unwrap();
     author.seat = Seat::new("r2").unwrap();
     author.families = vec![Family::Claude];
@@ -251,7 +251,7 @@ async fn owner_bar_accepts_an_architect_author_and_requires_review_outside_every
     .await;
     assert!(run().await.line.contains("needs architect sign-off"));
 
-    register_pr_author(&b, "alpha").await;
+    register_author(&b, "alpha", Family::Gpt).await;
     let mut author = b.trees().await.unwrap().pop().unwrap();
     author.seat = Seat::new("architect").unwrap();
     author.branch = None;
@@ -333,7 +333,7 @@ async fn exact_signoff_and_review_need_an_implementation_family_on_the_bound_tas
         "{}",
         result.line
     );
-    crate::authors::record(&b, "alpha", 980, [980], [Family::Gpt])
+    crate::authors::record(&b, "alpha", 980, [980], [Family::Kimi])
         .await
         .unwrap();
     assert_eq!(evaluate(&fx, &b, HEAD).await.kind(), gate::Kind::WouldMerge);
@@ -396,7 +396,7 @@ async fn disjoint_train_merge_carries_signoff_and_preserves_reviewer_independenc
     assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
     assert!(result.line.contains("architect sign-off"));
     assert!(
-        result.line.contains("authors' family (claude,gpt)"),
+        result.line.contains("authors' family (claude,kimi)"),
         "{}",
         result.line
     );
@@ -563,6 +563,7 @@ async fn same_patch_carries_a_review_across_two_merges_only_after_a_fresh_signof
             &reviewed,
             &Default::default(),
             &Default::default(),
+            Default::default(),
         )
         .unwrap()
         .seq

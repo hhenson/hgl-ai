@@ -8,7 +8,7 @@ use hgl_ai_tree::clean::Clean;
 use hgl_ai_tree::stale::human_bytes;
 use tokio::sync::watch;
 
-use hgl_ai_bridge::lock::FileLock;
+use hgl_ai_bridge::lock::{FileLock, Purpose, TurnLock};
 use hgl_ai_bridge::{Bridge, BusApi};
 use hgl_ai_proto::Seat;
 
@@ -28,14 +28,14 @@ pub(crate) async fn stop_tree_runs<B: BusApi>(
 }
 
 /// Keep this guard through the removal and any preceding reconciliation.
-pub(crate) async fn removal_lock(dir: &Path) -> Result<Option<FileLock>, String> {
-    if !dir.exists() {
-        return Ok(None);
-    }
-    let path = dir.join(hgl_ai_bridge::lock::TURN_LOCK);
-    match FileLock::turn_patiently(&path).await {
-        Ok(Some(guard)) => Ok(Some(guard)),
-        Ok(None) => Err("a process still holds the turn lock".into()),
+pub(crate) async fn removal_lock(
+    root: &Path,
+    dir: &Path,
+    grace: std::time::Duration,
+) -> Result<FileLock, String> {
+    match FileLock::turn(root, dir, Purpose::Reap(grace)).await {
+        Ok(TurnLock::Taken(guard)) => Ok(guard),
+        Ok(TurnLock::Busy(why)) => Err(format!("turn lock: {why}")),
         Err(e) => Err(format!("checking the turn lock: {e}")),
     }
 }
@@ -56,8 +56,8 @@ pub(crate) fn issue_closed(
 
 impl Service {
     /// The clean-only removal (hgl-ai#538, PROTO-25): each listed tree of a seat this bridge
-    /// serves, judged and removed under its turn lock, taken as it is
-    /// ([`FileLock::existing_turn`]) and held by the blocking jobs themselves until the
+    /// serves, judged and removed under its turn lock, taken by
+    /// [`FileLock::try_turn`] and held by the blocking jobs themselves until the
     /// directory is gone; [`hgl_ai_tree::Trees::remove_if_clean`] decides. A directory whose
     /// clean removal stopped (its record in place of `task.json`) is resumed through the same
     /// gates ([`hgl_ai_tree::Trees::resume_clean`]). Only once the checkout is gone is the
@@ -79,7 +79,7 @@ impl Service {
             {
                 continue;
             }
-            let guard = match FileLock::existing_turn(&t.dir.join(hgl_ai_bridge::lock::TURN_LOCK)) {
+            let guard = match FileLock::try_turn(self.trees.layout().root(), &t.dir) {
                 Ok(Some(g)) => g,
                 Ok(None) => continue,
                 Err(e) => {
@@ -128,6 +128,12 @@ impl Service {
                 kept.push(format!("- {key}: removed; its record names {}", rec.key()));
                 continue;
             }
+            // The clean removal record is still present, so a failure here
+            // can resume before deregistration and the final directory rename.
+            if let Err(e) = guard.clear() {
+                kept.push(format!("- {key}: clearing the turn prompt: {e}"));
+                continue;
+            }
             // Deregistered only while the registry holds this tree's record: a tree made
             // anew at the key keeps its own. A failure leaves the record and the directory
             // for the next pass.
@@ -148,9 +154,10 @@ impl Service {
             }
             let (trees, dir) = (self.trees.clone(), t.dir.clone());
             let res = tokio::task::spawn_blocking(move || {
-                let r = trees.finish_removal(&dir, &record);
-                drop(guard);
-                r
+                let _guard = guard;
+                trees
+                    .finish_removal(&dir, &record)
+                    .map_err(|e| e.to_string())
             })
             .await;
             match res {

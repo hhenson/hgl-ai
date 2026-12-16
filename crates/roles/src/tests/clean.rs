@@ -106,9 +106,7 @@ async fn a_held_turn_lock_keeps_the_tree_unjudged() {
     stop(tx, j).await;
     let dir = h.work().join("w1/demo-63");
     pushed_and_merged(&h, &dir, 14);
-    let held = FileLock::try_exclusive(&dir.join(hgl_ai_bridge::lock::TURN_LOCK))
-        .unwrap()
-        .unwrap();
+    let held = FileLock::try_turn(&h.work(), &dir).unwrap().unwrap();
     let report = report_serving(&h, &["w1"]).await;
     assert!(!report.contains("Removed"), "{report}");
     drop(held);
@@ -203,9 +201,14 @@ async fn a_stopped_removal_keeps_its_registration_until_the_checkout_goes() {
         std::fs::remove_file(dir.join("task.json")).unwrap();
     }
     std::fs::write(late.join("src/late.txt"), "late").unwrap();
-    std::fs::remove_file(odd.join(hgl_ai_bridge::lock::TURN_LOCK)).unwrap();
-    std::fs::create_dir(odd.join(hgl_ai_bridge::lock::TURN_LOCK)).unwrap();
-    // Round 5: the record alone, no turn lock at all: finishing never runs without one.
+    let path = FileLock::try_turn(&h.work(), &odd)
+        .unwrap()
+        .unwrap()
+        .path()
+        .to_owned();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    // The record alone can resume under the stable lock, even without a legacy file.
     for e in std::fs::read_dir(&lockless).unwrap().flatten() {
         if e.file_name() != hgl_ai_tree::clean::CLEANING_FILE {
             let p = e.path();
@@ -223,8 +226,8 @@ async fn a_stopped_removal_keeps_its_registration_until_the_checkout_goes() {
         "{r}"
     );
     assert!(r.contains("- build-1.w1.demo-67: turn lock"), "{r}");
-    assert!(r.contains("- build-1.w1.demo-68: turn lock"), "{r}");
-    assert!(lockless.join(hgl_ai_tree::clean::CLEANING_FILE).is_file());
+    assert!(!lockless.exists(), "{r}");
+    assert!(!h.bus.trees().contains_key("build-1.w1.demo-68"));
     assert!(late.join("task.json").is_file() && late.join("src/late.txt").exists());
     assert!(
         h.bus.trees().contains_key("build-1.w1.demo-66"),

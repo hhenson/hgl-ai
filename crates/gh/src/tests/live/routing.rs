@@ -90,7 +90,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         seats: [
             (&r1, Family::Claude),
             (&r2, Family::Gemini),
-            (&r3, Family::Gpt),
+            (&r3, Family::Kimi),
         ]
         .into_iter()
         .map(|(reviewer, family)| SeatRecord {
@@ -129,7 +129,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         branch: Some("codex/q980-fix".into()),
         created_at: utc_now_stamp(),
         size_bytes: 0,
-        families: vec![Family::Gpt],
+        families: vec![Family::Kimi],
         class: None,
         class_seq: None,
         seq: Some(handoff),
@@ -636,7 +636,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         branch: Some("codex/q980-fix".into()),
         created_at: utc_now_stamp(),
         size_bytes: 0,
-        families: vec![Family::Gpt],
+        families: vec![Family::Kimi],
         class: None,
         class_seq: None,
         seq: Some(1),
@@ -789,7 +789,7 @@ impl Parked {
             branch: Some("codex/980-format-patterns".into()),
             created_at: utc_now_stamp(),
             size_bytes: 0,
-            families: vec![Family::Gpt],
+            families: vec![Family::Kimi],
             class: None,
             class_seq: None,
             seq: Some(1),
@@ -1311,7 +1311,7 @@ async fn a_reviewers_ready_on_its_reviewed_pr_is_review_done_not_an_escalation()
         branch: Some("codex/q980-fix".into()),
         created_at: utc_now_stamp(),
         size_bytes: 0,
-        families: vec![Family::Gpt],
+        families: vec![Family::Kimi],
         class: None,
         class_seq: None,
         seq: Some(1),

@@ -7,7 +7,7 @@ use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Family, Kind, Note, Role, Runtime, Seat, TaskClass};
 use hgl_ai_tree::TaskFile;
 
-use hgl_ai_bridge::BusApi;
+use hgl_ai_bridge::bus::PromptBus;
 
 /// A builder's receipt or coordinator build-recovery expiry reaches a task as the same
 /// bounded summary the CLI prints. Completion references are resolved into `resolved_receipts`
@@ -183,7 +183,7 @@ fn tick_lines(notes: &[Item], cadence: Option<u64>) -> String {
 /// Read the hub's runbook for a controller turn; a missing, unreadable or invalid one
 /// falls back to the built-in runbook (revision 0) with a warning.
 pub(crate) async fn load_controller_runbook(
-    bus: &impl BusApi,
+    bus: &impl PromptBus,
     seat: &Seat,
     cfg: &hgl_ai_config::Config,
 ) -> ControllerRunbook {
@@ -309,7 +309,7 @@ const FALLBACK_CHECKLIST: &str = "\
     - PC-22 Proof: name a test that fails without the fix; report validation scope (unit tests or live NATS JetStream).\n";
 
 pub(crate) async fn load_author_checklist(
-    bus: &impl BusApi,
+    bus: &impl PromptBus,
     seat: &Seat,
     owner: &str,
     repo: Option<&str>,
@@ -601,6 +601,15 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                 s.push_str(CHECKLIST_INTRO);
                 s.push_str(FALLBACK_CHECKLIST);
             }
+        }
+        Role::Reviewer
+            if notes.iter().any(|(_, _, n)| n.is_wide_review()) =>
+        {
+            s.push_str(
+                "This is a post-landing audit. Review the five listed changes together and \
+                 report to the controller with `--kind note`. No PR receipt or review comment \
+                 is due. File follow-up issues for findings, with P1 fixes at top priority.\n",
+            );
         }
         Role::Reviewer => {
             s.push_str(
@@ -1226,7 +1235,7 @@ note = "console phases"
             "  - class simple, work docs, 22:00-06:00 Asia/Dubai: seats w2; models m-light (off-peak metered)",
             "- Worker pool: w1, w2; free below 1 active task; excluded w3.",
             "  - demo: tier1 r1; fallback r2",
-            "family other than the author's (ROLE-11)",
+            "then clean Astra unless simple or small. Other work needs an independent family",
             "owner bar, also excluding the signing architect's family: spec",
             "no receipt required: notes",
             "routed by hand: spec",
@@ -1278,7 +1287,7 @@ note = "console phases"
         );
         for needle in [
             "rotate the custom vault",
-            "- Family rules: a merge needs a clean receipt",
+            "- ROLE-11 requires clean Sol at the current head for GPT-only work",
             "owner bar, also excluding the signing architect's family: spec",
             "- Open-PR caps: demo 4",
             "- Reviewer pools:",
@@ -1429,7 +1438,10 @@ note = "console phases"
             "one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator",
             "a hand-written Ready comment",
             "Read the forge only for a fact the hub lacks, at most once per fact per turn",
-            "Never the author's family, except the owner's exceptions",
+            "get Sol (r22, r23) first at each head",
+            "require a later clean Astra final",
+            "one Astra wide review per five Sol-only landings per repo",
+            "Other authors require an independent family",
             "prepare the owner's exact force-merge command",
             "for the interval each tick line below names",
             "exactly one canonical Ready comment at the full current head",
@@ -1471,6 +1483,24 @@ note = "console phases"
         }
         // The unscoped seat rule would override the #756 deferral.
         assert!(!p.contains("If it posts a P0/P1 thread"), "{p}");
+    }
+
+    #[test]
+    fn wide_review_reports_to_the_controller_without_a_receipt() {
+        let s = seat("r1");
+        let t = task(true);
+        let mut n = Note::new(
+            seat("coord"),
+            s.clone(),
+            Kind::Review,
+            "[coord] Wide Astra review of five Sol-only landings in demo",
+        );
+        n.issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+        let mut c = ctx(Some(&t), &s);
+        c.role = Role::Reviewer;
+        let p = build(&c, &[(1, 1, &n)]);
+        assert!(p.contains("report to the controller with `--kind note`"));
+        assert!(!p.contains("send the receipt note"));
     }
 
     #[test]

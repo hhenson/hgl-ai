@@ -52,10 +52,21 @@ fn closed_writer_probe() -> i32 {
     }
 }
 
+fn version(commit: Option<&str>) -> String {
+    let package = env!("CARGO_PKG_VERSION");
+    match commit {
+        Some(sha) => format!("{package} ({})", &sha[..12]),
+        None => package.into(),
+    }
+}
+
+static VERSION: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| version(hgl_ai_bus::upgrade::BUILD_COMMIT));
+
 #[derive(Parser)]
 #[command(
     name = "hgl-ai",
-    version,
+    version = VERSION.as_str(),
     about = "Coordination tooling for a mixed fleet of coding agents"
 )]
 struct Cli {
@@ -83,6 +94,12 @@ enum Command {
     Init,
     /// Check configuration, hub, agent CLIs, skills, services and disk.
     Doctor {
+        /// Read-only landing service checks, isolated from the general probes and fixes.
+        #[arg(long, value_parser = hgl_ai_install::doctor::lander::modes(), conflicts_with_all = ["local", "builder_runtime", "fix", "landing_released"])]
+        landing: Option<String>,
+        /// Check for a landing lease or recovery work before switching runners.
+        #[arg(long, value_name = "REPO", value_parser = cmd::repo_arg, conflicts_with_all = ["local", "builder_runtime", "fix"])]
+        landing_released: Option<String>,
         /// Check readiness here, omitting remote builders and release preflight.
         #[arg(long, conflicts_with_all = ["builder_runtime", "fix"])]
         local: bool,
@@ -465,6 +482,8 @@ fn dispatch(
             Ok(0)
         }),
         Command::Doctor {
+            landing,
+            landing_released,
             local,
             builder_runtime,
             fix,
@@ -475,6 +494,8 @@ fn dispatch(
             fix,
             watch,
             local,
+            landing,
+            landing_released,
         )),
         Command::Event(a) => Box::pin(cmd::event::run(ctx, a)),
         Command::Scheduler(a) => Box::pin(cmd::scheduler::run(ctx, a)),
@@ -517,6 +538,38 @@ mod tests {
     use super::Cli;
     use clap::{CommandFactory, Parser, error::ErrorKind};
     use hgl_ai_proto::Role;
+
+    #[test]
+    fn lander_doctor_modes_exclude_general_probes_and_repairs() {
+        for args in [
+            ["--landing", "lander"],
+            ["--landing", "coord"],
+            ["--landing", "preflight"],
+            ["--landing", "protection"],
+            ["--landing-released", "one"],
+        ] {
+            let parse = |extra| {
+                Cli::try_parse_from(["hgl-ai", "doctor"].into_iter().chain(args).chain(extra))
+            };
+            assert!(parse(None).is_ok());
+            assert!(parse(Some("--fix")).is_err());
+            assert!(parse(Some("--local")).is_err());
+        }
+    }
+
+    #[test]
+    fn version_only_abbreviates_a_stamped_build() {
+        let package = env!("CARGO_PKG_VERSION");
+        assert_eq!(super::version(None), package);
+        assert_eq!(
+            super::version(Some("0123456789abcdef0123456789abcdef01234567")),
+            format!("{package} (0123456789ab)")
+        );
+        assert_eq!(
+            Cli::command().render_version(),
+            format!("hgl-ai {}\n", *super::VERSION)
+        );
+    }
 
     fn help(group: &str, command: &str) -> String {
         let mut cli = Cli::command();

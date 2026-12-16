@@ -263,6 +263,7 @@ impl Bus {
             seat.screen_subject(),
             seat.builder_subject(),
             seat.build_recovery_subject(),
+            seat.deploy_subject(),
         ]
         .into_iter()
         .map(|s| (s, None))
@@ -611,9 +612,10 @@ impl Bus {
         publish: Publish,
         previous: Option<u64>,
     ) -> Result<SendReceipt> {
-        let ok = [OWNER_PREFIX, CONSOLE_PREFIX]
-            .iter()
-            .any(|p| subject.strip_prefix(p).is_some_and(|r| r.starts_with('.')));
+        let ok = subject == hgl_ai_proto::GATE_SPEED_PAGE
+            || [OWNER_PREFIX, CONSOLE_PREFIX]
+                .iter()
+                .any(|p| subject.strip_prefix(p).is_some_and(|r| r.starts_with('.')));
         if !ok {
             return Err(BusError::Nats(format!(
                 "{subject} is not an owner-channel subject"
@@ -675,6 +677,16 @@ impl Bus {
             })
             .await
             .map_err(|e| nats(&format!("opening the owner feed {name}"), e))?;
+        Ok(Feed { consumer })
+    }
+
+    /// Open the separately provisioned page feed without changing the ordinary owner durable.
+    pub async fn gate_speed_feed(&self) -> Result<Feed> {
+        let consumer = self
+            .js
+            .get_consumer_from_stream(hgl_ai_proto::GATE_SPEED_FEED, STREAM_OWNER)
+            .await
+            .map_err(|e| nats("opening the protected gate-speed page feed", e))?;
         Ok(Feed { consumer })
     }
 

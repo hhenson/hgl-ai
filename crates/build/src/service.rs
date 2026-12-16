@@ -679,17 +679,17 @@ impl Lane {
         let mut sdks: BTreeSet<_> = self.exec.sdk_names().into_iter().collect();
         // Admission also considers configured keys. Suppress a broken local
         // cache here as well as in the on-demand capabilities.
-        if self.exec.kind() == "local"
-            && probe.hgraph_sdk_tags.is_none()
-            && sdks.remove("hgraph-sdks")
+        if self.exec.kind() == "local" && probe.hgraph_sdks.is_none() && sdks.remove("hgraph-sdks")
         {
             sdks.remove("hgraph-deps");
         }
         BuilderRecord {
             running_version: env!("CARGO_PKG_VERSION").into(),
+            running_commit: hgl_ai_bus::upgrade::BUILD_COMMIT.map(String::from),
             started_at: hgl_ai_bus::upgrade::started_at().into(),
             pid: Some(std::process::id()),
             projected_bases: true,
+            measurement_jobs: true,
             recipe_schema: Some(crate::preflight::RECIPE_SCHEMA),
             power: Default::default(),
             label: self.label.clone(),
@@ -736,12 +736,18 @@ impl Lane {
             toolchains: probe.toolchains,
             missing_toolchains: probe.missing_toolchains,
             sdks: Some(sdks),
-            provisions: if probe.hgraph_sdk_tags.is_some() {
+            provisions: if probe
+                .hgraph_sdks
+                .as_ref()
+                .is_some_and(|sdk| sdk.can_provision)
+            {
                 ["hgraph-sdks".to_owned(), "hgraph-deps".to_owned()].into()
             } else {
                 BTreeSet::new()
             },
-            hgraph_sdk_tags: probe.hgraph_sdk_tags,
+            hgraph_sdk_tags: probe
+                .hgraph_sdks
+                .map(|sdk| sdk.commits.into_keys().collect()),
             updated_at: utc_now_stamp(),
             restarts: self.restarts.get().cloned(),
             outgoing: self
@@ -1588,7 +1594,7 @@ async fn run_job(
         slot: None,
         worktree: job.worktree,
         reoffered_from: None,
-        queued_ms: queued_ms(enqueued, chrono::Utc::now()),
+        queued_ms: None,
     };
     if !budget.holds(lane.await_wake(bus, cancel)).await {
         return JobOutcome::Retry;
@@ -1603,6 +1609,17 @@ async fn run_job(
     };
     match store::run_revision(bus, &job.id).await {
         Ok(entry) => {
+            // The metric must not block recovery if history is unavailable.
+            let history = if entry
+                .as_ref()
+                .is_some_and(|(s, _)| s.status == BuildStatus::Queued)
+            {
+                bus.build_history(&key).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            meta.queued_ms = attempt_wait(enqueued, entry.as_ref(), &history, chrono::Utc::now());
+            s0.queued_ms = meta.queued_ms;
             let publisher = publication::Hub {
                 bus,
                 lane,
@@ -1710,7 +1727,14 @@ async fn run_job(
                     };
                     queued.recipe_rev = queued.recipe_rev.or(s0.recipe_rev);
                     queued.reoffered_from.clone_from(&s0.reoffered_from);
-                    if let Err(e) = store::run_update_revision(bus, &queued, claimed).await {
+                    let restored = if claimed == revision {
+                        store::run_update_revision(bus, &queued, revision)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        store::rollback_claim(bus, &queued, claimed, seq).await
+                    };
+                    if let Err(e) = restored {
                         tracing::warn!("returning build {} to the queue: {e}", job.id);
                     }
                     Err(JobOutcome::Retry)
@@ -1857,6 +1881,29 @@ async fn execute_job(
             };
         }
     }
+    let platform = lane.exec.platform();
+    let retry = Box::pin(store::rerun::failures(
+        bus,
+        job,
+        platform,
+        stored.revision,
+        Some(seq),
+    ))
+    .await;
+    let (gate_rerun, projection) = match retry {
+        Ok(failed) => (
+            !failed.is_empty(),
+            store::rerun::projection(&failed).to_vec(),
+        ),
+        Err(e) => {
+            tracing::warn!("checking for a failed gate for {}: {e}", job.id);
+            return if retryable_read(&e) {
+                None
+            } else {
+                Some(driver::not_run(s0, "could not read gate failure"))
+            };
+        }
+    };
     // BUILD-26: an identical job running or recently passed answers this one.
     if let Some(Share::Starting(rx)) = &mut submission.share {
         // The claim either names the leader it follows or drops its sender.
@@ -1868,10 +1915,20 @@ async fn execute_job(
             return None;
         }
     }
-    let decision = admit(
-        bus, lane, settings, job, &stored, &s0, cancel, seq, submission,
-    )
-    .await;
+    // A requeued leader may now be a gate rerun under a different toolchain.
+    // Clear the previous attempt's binding even when bypassing admission.
+    let decision = if let Err(e) = crate::admit::begin_attempt(&log_dir) {
+        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
+        Admitted::Retry
+    } else if gate_rerun {
+        // A cached iteration pass cannot supply a new execution.
+        Admitted::Run
+    } else {
+        admit(
+            bus, lane, settings, job, &stored, &s0, cancel, seq, submission,
+        )
+        .await
+    };
     submission.starting.take();
     match decision {
         // A changed plan, expired pass or missing leader needs a fresh queue
@@ -1887,7 +1944,11 @@ async fn execute_job(
     };
     let checkout = Checkout {
         author: settings.author.clone(),
-        train_base: job.train_base.clone(),
+        train_base: if gate_rerun {
+            projection
+        } else {
+            job.train_base.clone()
+        },
         id: job.id.clone(),
         repo: job.repo.clone(),
         url: (settings.clone_url)(&job.repo),
@@ -2061,13 +2122,26 @@ async fn execute_job(
             }
         };
         let opts = Options {
+            gate_rerun,
             sdk_authority,
+            // Only the unpinned lookup above selects the active recipe.
+            cxx_origin: Some(driver::CxxOrigin {
+                url: checkout.url.clone(),
+                active: job.recipe_rev.is_none(),
+            }),
             admission: lane.step_pool.as_ref().map(|pool| pool.build()),
             only: job.steps.clone(),
             keep_going: job.keep_going,
             // A full PR verdict still skips main/release-only steps while running every
             // PR-applicable step regardless of changed paths (hgl-ai#1385).
-            trigger: crate::selection::job_trigger(job, ws.base_sha.clone()),
+            trigger: if gate_rerun {
+                crate::selection::Trigger::PullRequest {
+                    base: ws.base_sha.clone(),
+                    full: true,
+                }
+            } else {
+                crate::selection::job_trigger(job, ws.base_sha.clone())
+            },
             gate: job.verdict.is_some(),
             env,
             git_urls,
@@ -2205,6 +2279,8 @@ async fn execute_job(
             // job runs again, so what waiters see is that it is queued.
             let mut s = driven.summary;
             s.status = BuildStatus::Queued;
+            s.started_at = utc_now_stamp();
+            s.queued_ms = None;
             s.ended_at = None;
             s.reason = Some(store::SHUTDOWN_REQUEUE.into());
             // The retry intent first, before any wait on the hub: until the delivery is
@@ -2391,11 +2467,6 @@ async fn admit(
 ) -> Admitted {
     use crate::admit::{self, Outcome};
     let dir = lane.logs.join(&job.id);
-    // Whatever an earlier attempt led does not describe this one (hgl-ai#1710 r6).
-    if let Err(e) = admit::begin_attempt(&dir) {
-        tracing::warn!(builder = %lane.label, "{}: clearing its admission: {e}; retrying", job.id);
-        return Admitted::Retry;
-    }
     let Some((identity, mut me)) = identity(lane, settings, job, stored) else {
         return Admitted::Run;
     };
@@ -2461,7 +2532,24 @@ async fn admit(
     }
 }
 
-/// How long a job waited, from its note's stamp (whole seconds) to `now`, in milliseconds:
+/// Redelivery keeps the original note, even after hours of execution.
+/// Count only the current wait. A lost requeue write leaves no start for it.
+fn attempt_wait(
+    enqueued: &str,
+    previous: Option<&(Summary, u64)>,
+    history: &[hgl_ai_bus::BuildEntry],
+    now: DateTime<chrono::Utc>,
+) -> Option<u64> {
+    match previous {
+        None => queued_ms(enqueued, now),
+        Some((s, rev)) if s.status == BuildStatus::Queued => {
+            queued_ms(store::queue_origin(*rev, history)?.stamp(enqueued), now)
+        }
+        Some(_) => None,
+    }
+}
+
+/// How long a job waited, from its queue stamp (whole seconds) to `now`, in milliseconds:
 /// zero when the clocks disagree, `None` for a stamp that is none (hgl-ai#1321).
 fn queued_ms(created_at: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
     let at = hgl_ai_proto::parse_stamp(created_at)?;
@@ -2655,17 +2743,11 @@ const RETURN_DELAY: Duration = Duration::from_secs(1);
 /// unacknowledged: those handed back at the limit, and older ones held elsewhere.
 pub const RECOVERY_ALLOWANCE: usize = 4;
 
-/// The order the lane starts the jobs it holds: those asked for a landing or by hand first,
-/// then those the coordinator asked at a Ready (hgl-ai#1741), each by stream sequence. A
-/// landing's build is never behind one asked at Ready. Among the jobs this lane holds only:
-/// one still in the inbox, past its held limit, is not ranked.
-fn start_order(jobs: impl Iterator<Item = (u64, bool)>) -> Vec<u64> {
-    let (ready, first): (Vec<_>, Vec<_>) = jobs.partition(|(_, at_ready)| *at_ready);
-    first.into_iter().chain(ready).map(|(seq, _)| seq).collect()
-}
-
+/// Only deliveries within the held limit are available for ranking.
 fn held_order(held: &std::collections::BTreeMap<u64, Held>) -> Vec<u64> {
-    start_order(held.iter().map(|(seq, h)| (*seq, h.job.at_ready)))
+    let mut order: Vec<_> = held.keys().copied().collect();
+    order.sort_unstable_by_key(|seq| held[seq].job.queue_order(*seq));
+    order
 }
 
 type Starting = std::collections::BTreeMap<String, watch::Receiver<String>>;
@@ -2755,6 +2837,7 @@ async fn submit(
     settings: &Settings,
     job: &BuildJob,
     starting: &Starting,
+    seq: u64,
     retries_left: u8,
 ) -> Submission {
     use crate::admit;
@@ -2773,6 +2856,19 @@ async fn submit(
         }
         Err(_) => return Submission::default(),
     };
+    if !matches!(
+        Box::pin(store::rerun::failures(
+            bus,
+            job,
+            lane.exec.platform(),
+            stored.revision,
+            Some(seq)
+        ))
+        .await,
+        Ok(failed) if failed.is_empty()
+    ) {
+        return Submission::default();
+    }
     let Some((identity, me)) = identity(lane, settings, job, &stored) else {
         return Submission::default();
     };
@@ -2966,7 +3062,7 @@ async fn replay_only(bus: &Bus, lane: &Lane, job: &BuildJob, d: &Delivery) -> Op
                 let mut queued = crate::request::queued(job, &lane.record());
                 queued.recipe_rev = s.recipe_rev;
                 queued.reoffered_from = s.reoffered_from;
-                store::run_update_revision(bus, &queued, rev).await.ok()?;
+                store::rollback_claim(bus, &queued, rev, d.seq).await.ok()?;
             }
             Some(false)
         }
@@ -3154,6 +3250,9 @@ async fn record_queued(
         }
         let b = builder.get_or_insert_with(|| lane.record());
         let mut s = crate::request::queued(&h.job, b);
+        // First publication may be well after dispatch. run_put_queued
+        // preserves an existing queue timestamp, including after a retry.
+        s.started_at.clone_from(&h.d.note.created_at);
         s.recipe_rev = h.submission.revision;
         s.queue_position = Some(place.0);
         s.reason = Some(place.1.clone());
@@ -3238,6 +3337,7 @@ fn transient(e: &store::StoreError) -> bool {
             hgl_ai_bus::BusError::Unreachable { .. }
                 | hgl_ai_bus::BusError::Nats(_)
                 | hgl_ai_bus::BusError::Conflict { .. }
+                | hgl_ai_bus::BusError::InvalidBuildMovement { .. }
         )
     )
 }
@@ -3369,6 +3469,7 @@ where
                     hgl_ai_tree::Git::default(),
                 )
                 .proxy_port(cfg.egress.proxy_port)
+                .cxx_cache_gib(cfg.builder.cxx_cache_gib)
                 .require_seatbelt(require_seatbelt)
                 .rust_default(cfg.builder.rust_default.clone())
                 .rust(cfg.builder.rust)
@@ -3794,15 +3895,123 @@ time = "2m"
         assert!(lease.lock().await.is_none());
     }
 
-    /// hgl-ai#1741: a landing's build starts before every build asked at Ready, whatever
-    /// their order in the inbox; each kind keeps its own order.
     #[test]
-    fn a_landings_build_starts_before_the_builds_asked_at_ready() {
-        let held = [(3, true), (4, false), (5, true), (9, false)];
-        assert_eq!(start_order(held.into_iter()), [4, 9, 3, 5]);
-        assert_eq!(start_order([(1, true), (2, true)].into_iter()), [1, 2]);
-        assert_eq!(start_order([(2, false), (1, false)].into_iter()), [2, 1]);
-        assert!(start_order(std::iter::empty()).is_empty());
+    fn redelivery_does_not_count_previous_execution_as_queue_time() {
+        let note = "20261207T101500Z";
+        let now = hgl_ai_proto::parse_stamp("20261207T111530Z").unwrap();
+        let entry = |s: &Summary, revision, ago| hgl_ai_bus::BuildEntry {
+            revision,
+            created: now.timestamp() - ago,
+            value: serde_json::to_vec(s).unwrap(),
+        };
+        let mut run = summary(vec![]);
+        run.status = BuildStatus::Running;
+        run.started_at = note.into();
+        let running = entry(&run, 1, 3600);
+        assert_eq!(attempt_wait(note, Some(&(run.clone(), 1)), &[], now), None);
+        run.status = BuildStatus::Queued;
+        // Old shutdown writers retained the execution's started_at.
+        run.reason = Some(store::SHUTDOWN_REQUEUE.into());
+        let history = [running, entry(&run, 2, 30), entry(&run, 3, 5)];
+        let previous = (run, 3);
+        assert_eq!(
+            attempt_wait(note, Some(&previous), &history, now),
+            Some(30_000)
+        );
+        assert_eq!(attempt_wait(note, Some(&previous), &[], now), None);
+        assert_eq!(attempt_wait(note, None, &[], now), Some(3_630_000));
+    }
+
+    #[test]
+    fn a_rolled_back_claim_keeps_the_wait_until_the_actual_start() {
+        let note = "20261207T101500Z";
+        let dispatch = hgl_ai_proto::parse_stamp(note).unwrap();
+        let now = dispatch + chrono::Duration::seconds(960);
+        let entry = |revision, elapsed: i64, value| hgl_ai_bus::BuildEntry {
+            revision,
+            created: dispatch.timestamp() + elapsed,
+            value: serde_json::to_vec(&value).unwrap(),
+        };
+        let mut run = summary(vec![]);
+        run.status = BuildStatus::Queued;
+        let previous = (run, 13);
+        let queued = serde_json::json!({"status":"queued"});
+        let claimed = serde_json::json!({"status":"running"});
+        let restored = serde_json::json!({"status":"queued","rolled_back_claim":7});
+        let mut history = [
+            entry(2, 0, queued.clone()),
+            entry(7, 870, claimed),
+            entry(9, 871, restored),
+            entry(13, 900, queued),
+        ];
+        assert_eq!(
+            attempt_wait(note, Some(&previous), &history, now),
+            Some(960_000)
+        );
+        // Only the exact revision may be skipped. A new claim is a real boundary.
+        history[1].revision = 8;
+        assert_eq!(
+            attempt_wait(note, Some(&previous), &history, now),
+            Some(89_000)
+        );
+    }
+
+    #[test]
+    fn retirement_copies_do_not_split_a_claim_or_hide_an_intervening_start() {
+        let note = "20261207T101500Z";
+        let dispatch = hgl_ai_proto::parse_stamp(note).unwrap();
+        let now = dispatch + chrono::Duration::seconds(960);
+        let entry = |revision, elapsed: i64, value| hgl_ai_bus::BuildEntry {
+            revision,
+            created: dispatch.timestamp() + elapsed,
+            value: serde_json::to_vec(&value).unwrap(),
+        };
+        let mut run = summary(vec![]);
+        run.status = BuildStatus::Queued;
+        let previous = (run, 10);
+        let claim = |base: u64| {
+            serde_json::json!({
+                "status": "running", "stop_delivery": 42, "claim_base": base
+            })
+        };
+        let mut history = [
+            entry(2, 0, serde_json::json!({"status":"queued"})),
+            entry(7, 910, claim(2)),
+            entry(8, 920, claim(2)),
+            entry(9, 925, claim(2)),
+            entry(
+                10,
+                930,
+                serde_json::json!({
+                    "status":"queued", "stop_delivery":42, "rolled_back_claim":9
+                }),
+            ),
+        ];
+        let wait = |rows: &[_]| attempt_wait(note, Some(&previous), rows, now);
+        assert_eq!(wait(&history), Some(960_000));
+
+        // The same delivery actually started at r7. Only the later claim
+        // against r7 and its copy were provisional, even with identical summaries.
+        history[2] = entry(8, 920, claim(7));
+        history[3] = entry(9, 925, claim(7));
+        assert_eq!(wait(&history), Some(30_000));
+    }
+
+    #[test]
+    fn late_first_intake_keeps_the_dispatch_wait() {
+        let now = hgl_ai_proto::parse_stamp("20261207T111530Z").unwrap();
+        let mut run = summary(vec![]);
+        run.status = BuildStatus::Queued;
+        run.started_at = "20261207T111500Z".into();
+        let history = [hgl_ai_bus::BuildEntry {
+            revision: 5,
+            created: now.timestamp() - 30,
+            value: serde_json::to_vec(&run).unwrap(),
+        }];
+        assert_eq!(
+            attempt_wait("20261207T101500Z", Some(&(run, 5)), &history, now),
+            Some(3_630_000)
+        );
     }
 
     /// A scripted hub for admission: its answers (`None`: no answer), a hook run while it
@@ -4397,10 +4606,49 @@ time = "2m"
     }
 
     #[test]
-    fn broken_sdk_prefixes_do_not_route_jobs_by_configured_keys() {
+    fn read_only_sdk_serves_installed_tags_without_offering_provisioning() {
+        use std::fs;
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("sdk");
-        let deps = dir.path().join("external");
+        let root = dir.path().canonicalize().unwrap().join("sdk");
+        let deps = root.join("deps");
+        let sdk = root.join("hgraph-sdk-1.2.3");
+        fs::create_dir_all(deps.join("bin")).unwrap();
+        for tool in ["bin/cmake", "bin/ninja"] {
+            fs::write(deps.join(tool), "").unwrap();
+        }
+        fs::create_dir(&sdk).unwrap();
+        let sha = "a".repeat(40);
+        fs::write(
+            sdk.join("hgl-sdk.txt"),
+            format!(
+                "tag=1.2.3\ncommit={sha}\narrow=off\ndependencies={}\n",
+                deps.display()
+            ),
+        )
+        .unwrap();
+        fs::write(deps.join(".hgl-ai-complete"), deps.to_str().unwrap()).unwrap();
+        fs::write(sdk.join(".hgl-ai-complete"), sha).unwrap();
+        let lane = sdk_lane(&dir, &root, &deps);
+        let keys = ["hgraph-sdks".to_string(), "hgraph-deps".to_string()].into();
+        let original = root.metadata().unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&root, readonly).unwrap();
+        *lane.probe.lock().unwrap() = lane.exec.probe(&[]).unwrap();
+        let installed = lane.record();
+        fs::remove_file(sdk.join(".hgl-ai-complete")).unwrap();
+        lane.probe.lock().unwrap().hgraph_sdks = lane.exec.hgraph_sdks();
+        let damaged = lane.record();
+        fs::set_permissions(&root, original).unwrap();
+        assert_eq!(crate::request::serves(&installed, &keys), Some(true));
+        assert_eq!(installed.hgraph_sdk_tags, Some(["1.2.3".into()].into()));
+        assert!(installed.provisions.is_empty());
+        assert_eq!(crate::request::serves(&damaged, &keys), Some(false));
+        lane.probe.lock().unwrap().hgraph_sdks = lane.exec.hgraph_sdks();
+        assert_eq!(lane.record().provisions, keys);
+    }
+
+    fn sdk_lane(dir: &tempfile::TempDir, root: &std::path::Path, deps: &std::path::Path) -> Lane {
         let ex = crate::exec::local::Local::new(
             dir.path().join("builder"),
             [
@@ -4410,13 +4658,21 @@ time = "2m"
             .into(),
             Default::default(),
         );
-        let lane = Lane::new(
+        Lane::new(
             "lab1".into(),
             hgl_ai_proto::build::builder_inbox("lab1").unwrap(),
             Arc::new(ex),
             1,
             dir.path().join("logs"),
-        );
+        )
+    }
+
+    #[test]
+    fn broken_sdk_prefixes_do_not_route_jobs_by_configured_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdk");
+        let deps = dir.path().join("external");
+        let lane = sdk_lane(&dir, &root, &deps);
         let record = || {
             *lane.probe.lock().unwrap() = lane.exec.probe(&[]).unwrap();
             lane.record()

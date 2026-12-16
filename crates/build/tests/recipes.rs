@@ -378,6 +378,71 @@ fn hgraph_windows_wheel_enters_the_msvc_environment() {
     assert!(wheel.needs().contains(&Need::Tool("msvc-cmake".into())));
 }
 
+/// Libtest exits successfully even when an exact filter matches no test.
+#[cfg(feature = "integration-tests")]
+#[test]
+fn every_configured_sdk_sanitizer_sample_checks_the_passing_names() {
+    use hgl_ai_proto::build::Platform;
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let recipe = Recipe::parse(include_str!("../../../recipes/hgl-compiler.toml")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let tests = root.join("crates/hgl_cli/tests");
+    fs::create_dir_all(tests.join("hgraph")).unwrap();
+    fs::write(tests.join("hgraph.rs"), "").unwrap();
+    fs::create_dir(root.join("hgraph-sdk-stub")).unwrap();
+    fs::write(root.join("hgraph-sdk-stub/hgl-sdk.txt"), "").unwrap();
+    fs::create_dir(root.join("bin")).unwrap();
+    let cargo = root.join("bin/cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\nprintf '%s' \"$OUTPUT\"\nexit \"$STATUS\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for (platform, step) in [
+        (Platform::Linux, "sdk-sanitize"),
+        (Platform::Macos, "macos-sdk-sanitize"),
+    ] {
+        let run = step_of(&recipe, step).run_for(platform).unwrap();
+        let check = |output: &str, status: i32, expected: bool| {
+            let result = Command::new("sh")
+                .args(["-c", run])
+                .current_dir(root)
+                .env("HGL_SDK_HGRAPH_SDKS", root)
+                .env("HGL_AI_HGRAPH_TAG", "stub")
+                .env("HGL_SDK_HGRAPH_DEPS", root)
+                .env("CMAKE_BUILD_PARALLEL_LEVEL", "8")
+                .env("TMPDIR", root)
+                .env("OUTPUT", output)
+                .env("STATUS", status.to_string())
+                .output()
+                .unwrap();
+            assert_eq!(result.status.success(), expected, "{step}: {result:?}");
+            if status != 0 {
+                assert_eq!(result.status.code(), Some(status), "{step}: {result:?}");
+                assert_eq!(result.stdout, output.as_bytes(), "{step}: {result:?}");
+            }
+        };
+        let gate = tests.join("hgraph/gate.txt");
+        let passed = "test nested::two ... ok\ntest one ... ok\n";
+        fs::write(&gate, "one\nnested::two").unwrap();
+        check(passed, 0, true);
+        check(passed, 1, false);
+        check("test one ... ok\n", 137, false);
+        check("test one ... ok\n", 0, false);
+        check("test one ... ok\ntest other ... ok\n", 0, false);
+        check("running 0 tests\n", 0, false);
+        fs::write(&gate, "").unwrap();
+        check(passed, 0, false);
+        fs::remove_file(&gate).unwrap();
+        check("running 0 tests\n", 0, false);
+        check(passed, 0, true);
+    }
+}
+
 /// hgl-ai#1104: the macOS C++ suite of hgl-compiler's release (`cpp-macos`), one
 /// recipe step per step of the job, split like the Linux `cpp` section so that
 /// each step keeps one parser. Linux and Windows keep ci.yml's steps.
@@ -406,6 +471,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             "sdk-plain",
             "sdk-full",
             "sdk-sanitize",
+            "sdk-sanitize-full",
             "build-tool-test",
             "core-cases",
             "core-doc-examples"
@@ -438,6 +504,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
             "macos-sdk-full",
             "macos-core-cases",
             "macos-sdk-sanitize",
+            "macos-sdk-sanitize-full",
             "macos-core-cases-sanitize"
         ]
     );
@@ -463,6 +530,7 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
         "macos-sdk-full",
         "macos-core-cases",
         "macos-sdk-sanitize",
+        "macos-sdk-sanitize-full",
         "macos-core-cases-sanitize",
     ];
     for s in &mac[4..] {
@@ -569,27 +637,24 @@ fn hgl_compiler_macos_steps_run_the_cpp_macos_suite() {
     assert!(doctest.url.contains("/refs/tags/v2.5.3"), "{}", doctest.url);
     assert!(plain.needs().contains(&Need::Source("doctest".into())));
 
-    // The gate and full plain runs share the SDK script. Sanitizers use
-    // the full ignored list and their own native cache.
+    // Only the sanitized PR sample must bypass the script's full selection.
     let sdk_plain = step_of(&r, "macos-sdk-plain");
     let sdk_san = step_of(&r, "macos-sdk-sanitize");
     let sdk_full = step_of(&r, "macos-sdk-full");
-    for (s, sanitized) in [(sdk_plain, false), (sdk_full, false), (sdk_san, true)] {
+    let sdk_san_full = step_of(&r, "macos-sdk-sanitize-full");
+    for (s, sanitized) in [
+        (sdk_plain, false),
+        (sdk_full, false),
+        (sdk_san, true),
+        (sdk_san_full, true),
+    ] {
         let run = s.run_for(Platform::Macos).unwrap();
         assert!(
             run.contains("jobs=${CMAKE_BUILD_PARALLEL_LEVEL:-1}"),
             "{run}"
         );
         assert!(run.contains("cases=$((jobs < 8 ? jobs : 8))"), "{run}");
-        if sanitized {
-            assert!(
-                run.contains(
-                    "--test $([ -f crates/hgl_cli/tests/hgraph.rs ] && echo hgraph || echo cpp) \
-                     --message-format=json -- --ignored --test-threads=\"$cases\""
-                ),
-                "{run}"
-            );
-        } else {
+        if s.name != sdk_san.name {
             assert!(run.contains("scripts/check-hgraph-sdk.sh"), "{run}");
             assert!(run.contains(r#""$script" "$jobs" "$cases""#), "{run}");
         }
@@ -1320,7 +1385,7 @@ fn hgl_compiler_cpp_steps_choose_the_sdk_of_hgraph_tag() {
             }
         }
     }
-    assert_eq!(seen, 14, "the seven Linux and seven macOS SDK steps");
+    assert_eq!(seen, 16, "the eight Linux and eight macOS SDK steps");
 }
 
 /// hgl-ai#1213: hgl_core runs the rule-head check, body check, both
@@ -1829,7 +1894,48 @@ fn hgl_ai_recipe_reuses_compatible_outputs_and_keeps_fixture_layouts() {
             .as_deref()
             .unwrap_or("default")
     };
+    // Reuse the workspace step's Git comparison for both fixture filters.
+    let workspace = step_of(&recipe, "test");
+    for name in ["git-fixtures-integration", "process-fixtures-integration"] {
+        let fixture = step_of(&recipe, name);
+        assert_eq!(fixture.paths, workspace.paths, "{name}");
+        assert_eq!(
+            fixture.env.get("HGL_AI_TEST_SELECT").map(String::as_str),
+            Some("changed-paths")
+        );
+    }
     for platform in [Platform::Linux, Platform::Macos] {
+        // Every build_cli case can observe the enclosing checkout via CARGO_TARGET_TMPDIR.
+        for (name, targets) in [
+            ("build_cli", "--test build_cli"),
+            (
+                "hgl-ai-cli-integration",
+                "--test bridge_cli --test build_cli --test bus_cli",
+            ),
+        ] {
+            let run = step_of(&recipe, name).run_for(platform).unwrap();
+            assert_eq!(
+                run.split_once("cargo test ").unwrap().1.trim(),
+                format!("-p hgl-ai --locked --features integration-tests {targets}"),
+                "keep {name} unfiltered on {platform:?}"
+            );
+        }
+        let live = step_of(&recipe, "gh-live-integration");
+        let gate = step_of(&recipe, "gh-gate-integration");
+        assert_eq!(live.paths, gate.paths);
+        for filter in gate
+            .run_for(platform)
+            .unwrap()
+            .split_whitespace()
+            .filter(|f| f.starts_with("live_tests::"))
+        {
+            assert!(
+                live.run_for(platform)
+                    .unwrap()
+                    .contains(&format!("--skip {filter} ")),
+                "repeated live case {filter}"
+            );
+        }
         assert_ne!(group("test-schedule"), group("test"));
         assert_eq!(group("test-schedule"), group("git-fixtures-integration"));
         assert_eq!(group("release-profile-override-integration"), "checks");
@@ -2398,6 +2504,23 @@ fn only_the_linux_two_uid_check_needs_podman_for_hub_users() {
     let podman = Need::Tool("podman".into());
     assert_eq!(isolation.platforms.as_deref(), Some(&[Platform::Linux][..]));
     assert!(isolation.needs().contains(&podman));
+    for tool in [
+        "jq", "flock", "unshare", "setpriv", "prlimit", "mount", "setsid",
+    ] {
+        assert!(isolation.needs().contains(&Need::Tool(tool.into())));
+    }
+    for changed in [
+        "packaging/hub-deploy/common.sh",
+        "packaging/hub-deploy/hgl-ai-deploy",
+        "packaging/hgl-approve-and-merge",
+        "packaging/hgl-buildwatch",
+        "packaging/hgl-builder-step",
+    ] {
+        assert!(
+            selected(&r, Platform::Linux, &[changed])
+                .contains(&"credential-isolation-integration".to_string())
+        );
+    }
     assert!(
         isolation
             .run_for(Platform::Linux)
@@ -2581,6 +2704,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("sdk-plain", Some("sdk")),
         ("sdk-full", Some("sdk")),
         ("sdk-sanitize", Some("sdk-sanitize")),
+        ("sdk-sanitize-full", Some("sdk-sanitize")),
         ("build-tool-test", Some("core")),
         ("core-cases", Some("core")),
         ("core-doc-examples", Some("core-docs")),
@@ -2592,6 +2716,7 @@ fn hgl_compiler_and_core_steps_can_overlap() {
         ("macos-sdk-full", Some("sdk")),
         ("macos-core-cases", Some("core")),
         ("macos-sdk-sanitize", Some("sdk-sanitize")),
+        ("macos-sdk-sanitize-full", Some("sdk-sanitize")),
         ("macos-core-cases-sanitize", Some("core-sanitize")),
     ];
     let core_groups = [

@@ -97,6 +97,9 @@ impl Target {
                 Target::ProvisionedFeed { stream, consumer } => {
                     out.extend(feed_pull(stream, consumer));
                 }
+                Target::LastForSubject { stream, subject } => {
+                    out.push(api_stream(&format!("DIRECT.GET.{stream}.{subject}")));
+                }
                 Target::BySequence(s) => {
                     out.push(api(&format!("STREAM.INFO.{s}")));
                     out.push(api(&format!("STREAM.MSG.GET.{s}")));
@@ -164,10 +167,14 @@ pub const WRITE_NARROWED: &[&str] = &[
     "authors.>",
     hgl_ai_proto::capacity::KEY,
     hgl_ai_proto::KEY_COORD_OPERATOR,
+    hgl_ai_proto::KEY_COORD_TASK_HEADS,
+    hgl_ai_proto::GATE_SPEED_KEYS,
+    hgl_ai_proto::GATE_SPEED_CONSOLE,
     "idle-intake.>",
     "idle-intake-ack.>",
     "controller.runbook",
     "controller.runbook.>",
+    hgl_ai_proto::LANDER_KEYS,
     "forge.findings.>",
     hgl_ai_proto::KEY_FORGE_FIXES,
     hgl_ai_proto::INBOX_RELEASE_KEYS,

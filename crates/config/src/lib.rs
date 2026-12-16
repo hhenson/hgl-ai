@@ -24,6 +24,7 @@ pub mod release;
 pub mod scheduler;
 pub mod turns;
 mod work_labels;
+pub mod work_locks;
 pub use work_labels::{WorkLabel, WorkLabels};
 mod owner;
 pub mod provider;
@@ -123,6 +124,30 @@ impl Power {
     }
 }
 
+/// The hub host pins the credentials that sign its local daemon heartbeats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubDeploy {
+    pub bridge_key: String,
+    pub builder_key: String,
+    pub slack: bool,
+    pub lander: bool,
+}
+
+impl HubDeploy {
+    pub fn valid_pins(&self) -> bool {
+        [
+            (&self.builder_key, nkeys::KeyPairType::User),
+            (&self.bridge_key, nkeys::KeyPairType::Service),
+        ]
+        .into_iter()
+        .all(|(public, kind)| {
+            nkeys::KeyPair::from_public_key(public)
+                .is_ok_and(|key| key.key_pair_type() == kind && key.public_key() == *public)
+        })
+    }
+}
+
 /// The whole file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +157,8 @@ pub struct Config {
     /// Host agent trust roots, installed locally at bootstrap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_keys: Option<hgl_ai_proto::host::HostKeys>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_deploy: Option<HubDeploy>,
     /// Opt in to the attended macOS client and its restricted note intake.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub single_user: Option<SingleUser>,
@@ -803,13 +830,50 @@ impl Github {
         Ok(())
     }
 
+    /// A manual deployment can share a seat. Automatic routing needs its own inbox.
+    pub fn coordinator(&self, required: bool) -> Result<Seat> {
+        let seat = Seat::new(&self.coord_seat)
+            .map_err(|_| ConfigError::Invalid("invalid github.coord_seat".into()))?;
+        if required && (seat.is_reserved() || seat.as_str() == self.controller) {
+            return Err(ConfigError::Invalid(
+                "github.coord_seat must be a separate seat for review routing".into(),
+            ));
+        }
+        Ok(seat)
+    }
+
+    /// Coordinator startup and automatic sends must accept the same reviewer seats.
+    pub fn routing_coordinator(&self) -> Result<Seat> {
+        let coord = self.coordinator(self.repos.iter().any(|repo| self.routes_notes(repo)))?;
+        for (repo, pool) in &self.review_pools {
+            if pool.all_seats().any(|seat| {
+                seat.is_reserved() || seat.as_str() == self.controller || *seat == coord
+            }) {
+                return Err(ConfigError::Invalid(format!(
+                    "github.review_pools.{repo}: give reviewer seats"
+                )));
+            }
+        }
+        Ok(coord)
+    }
+
+    /// Destination of a typed Ready or ordinary review receipt addressed to the controller.
+    pub fn review_destination(&self, repo: &str, controller: &Seat) -> Result<Seat> {
+        if self.routes_notes(repo) {
+            self.routing_coordinator()
+        } else {
+            Ok(controller.clone())
+        }
+    }
+
     /// Repositories whose ordinary ready and receipt notes go to the coordinator.
     pub fn routes_notes(&self, repo: &str) -> bool {
-        self.repos.iter().any(|r| r == repo)
+        let repo = hgl_ai_proto::repo_key(repo);
+        self.repos.iter().any(|r| r == &repo)
             && self
                 .review_pools
-                .get(repo)
-                .is_some_and(|pool| pool.automatic(repo, &self.spec_repos))
+                .get(&repo)
+                .is_some_and(|pool| pool.automatic(&repo, &self.spec_repos))
     }
 
     /// The clone URL of `repo` (`clone_url` with `{owner}` and `{repo}` filled in).
@@ -904,6 +968,10 @@ pub struct Profile {
     /// whose host has no login keychain (a macOS daemon, hgl-ai#1260).
     #[serde(default)]
     pub oauth_token_file: Option<String>,
+    /// Weekly all-models usage percentage at which implementor rotation stops
+    /// (hgl-ai#2188). Absent: the profile has no rotation limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_limit: Option<u8>,
 }
 
 /// A runtime and model choice: either a pinned `model` or a `family` + `tier`.
@@ -1280,6 +1348,7 @@ impl Config {
         Config {
             host: host.into(),
             host_keys: None,
+            hub_deploy: None,
             single_user: None,
             hub: Hub::default(),
             egress: Default::default(),
@@ -1409,6 +1478,14 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.controller.validate()?;
+        if let Some(deploy) = &self.hub_deploy
+            && !deploy.valid_pins()
+        {
+            return Err(ConfigError::Invalid(
+                "hub_deploy requires a builder user NKey and a dedicated bridge service NKey"
+                    .into(),
+            ));
+        }
         if let Some(keys) = &self.host_keys {
             for public in keys.install.iter().chain(&keys.restart) {
                 if !public.starts_with('U')
@@ -1490,6 +1567,19 @@ impl Config {
                 (Some(path), None, None) if !path.trim().is_empty() && profile.family.is_some() => {},
                 (None, Some(path), None) | (None, None, Some(path)) if !path.trim().is_empty() && profile.family.is_none_or(|f| f == Family::Claude) => {},
                 _ => return Err(ConfigError::Invalid("profile requires exactly one valid env_file, config_dir or oauth_token_file and a matching family".into())),
+            }
+            if profile.rotation_limit.is_some() && profile.config_dir.is_none() {
+                return Err(ConfigError::Invalid(format!(
+                    "profile {name}.rotation_limit requires a config_dir login profile; use config_dir or remove rotation_limit (env_file and oauth_token_file profiles are not collected for usage)"
+                )));
+            }
+            if profile
+                .rotation_limit
+                .is_some_and(|p| !(1..=100).contains(&p))
+            {
+                return Err(ConfigError::Invalid(
+                    "profile.rotation_limit must be between 1 and 100".into(),
+                ));
             }
         }
         self.fleet.validate().map_err(ConfigError::Invalid)?;
@@ -2081,6 +2171,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deploy_requires_two_distinct_public_daemon_keys() {
+        let mut cfg = Config::new("lab");
+        let builder = nkeys::KeyPair::new_user();
+        cfg.hub_deploy = Some(HubDeploy {
+            builder_key: builder.public_key(),
+            bridge_key: nkeys::KeyPair::new_service().public_key(),
+            lander: false,
+            slack: false,
+        });
+        cfg.validate().unwrap();
+        for bad in [
+            nkeys::KeyPair::new_user().public_key(),
+            builder.public_key(),
+            builder.seed().unwrap(),
+            nkeys::KeyPair::new_account().public_key(),
+            String::new(),
+        ] {
+            cfg.hub_deploy.as_mut().unwrap().bridge_key = bad;
+            assert!(
+                cfg.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("hub_deploy")
+            );
+        }
+    }
+
+    #[test]
     fn host_keys_must_be_public_user_keys_on_only_one_list() {
         let mut cfg = Config::new("alpha");
         let user = nkeys::KeyPair::new_user();
@@ -2318,6 +2436,54 @@ model = "deepseek-flash[1m]"
                     .unwrap();
             assert!(cfg.validate().is_err());
         }
+    }
+
+    #[test]
+    fn profile_rotation_limit_is_optional_validated_and_round_trips() {
+        let cfg: Config = toml::from_str(
+            "host = \"test\"\n[profile.claude-e-hn]\nruntime = \"claude\"\nconfig_dir = \"/state\"\nrotation_limit = 85\n",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.profile["claude-e-hn"].rotation_limit, Some(85));
+        assert!(cfg.to_toml().unwrap().contains("rotation_limit = 85"));
+        for bad in [0, 101] {
+            let cfg: Config = toml::from_str(&format!(
+                "host = \"test\"\n[profile.example]\nruntime = \"claude\"\nconfig_dir = \"/state\"\nrotation_limit = {bad}\n"
+            ))
+            .unwrap();
+            assert!(cfg.validate().is_err(), "{bad}");
+        }
+        let none: Config = toml::from_str(
+            "host = \"test\"\n[profile.example]\nruntime = \"claude\"\nconfig_dir = \"/state\"\n",
+        )
+        .unwrap();
+        none.validate().unwrap();
+        assert_eq!(none.profile["example"].rotation_limit, None);
+        assert!(!none.to_toml().unwrap().contains("rotation_limit"));
+    }
+
+    #[test]
+    fn rotation_limit_requires_a_collected_config_dir_login() {
+        for (kind, fields) in [
+            ("oauth", "oauth_token_file = \"/state/token\"\n"),
+            ("env", "family = \"vendor\"\nenv_file = \"/state/env\"\n"),
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                "host = \"test\"\n[profile.example]\nruntime = \"claude\"\n{fields}rotation_limit = 85\n"
+            ))
+            .unwrap();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("rotation_limit") && err.contains("config_dir"),
+                "{kind}: {err}"
+            );
+        }
+        let cfg: Config = toml::from_str(
+            "host = \"test\"\n[profile.example]\nruntime = \"claude\"\nconfig_dir = \"/state\"\nrotation_limit = 85\n",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
     }
 
     #[test]

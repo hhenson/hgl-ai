@@ -513,7 +513,13 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
             let mut replaced = hgl_ai_bus::upgrade::watch_binary();
             let (drain_tx, drain) = watch::channel(false);
             let successor = if systemd_notify {
-                Some(super::server::real_system(ctx)?)
+                let sys = super::server::real_system(ctx)?;
+                #[cfg(target_os = "linux")]
+                hgl_ai_install::service::standby::serve(
+                    &sys,
+                    hgl_ai_install::service::Service::Builder,
+                );
+                Some(sys)
             } else {
                 None
             };
@@ -716,6 +722,9 @@ fn sdk_text(b: &hgl_ai_proto::build::BuilderRecord) -> Option<String> {
         text.push_str(&format!("; provisions: {}", list(&b.provisions)));
     }
     if let Some(tags) = &b.hgraph_sdk_tags {
+        if !tags.is_empty() && !b.provisions.contains("hgraph-sdks") {
+            text.push_str("; read-only SDK cache, provisioning disabled");
+        }
         text.push_str(&format!("; hgraph-sdks tags: {}", list(tags)));
     }
     Some(text)
@@ -818,6 +827,13 @@ mod tests {
         b.hgraph_sdk_tags = Some(Default::default());
         assert!(sdk_text(&b).unwrap().ends_with("hgraph-sdks tags: none"));
         b.hgraph_sdk_tags = Some(["0.9.35".into(), "0.9.34".into()].into());
+        assert!(
+            sdk_text(&b)
+                .unwrap()
+                .contains("read-only SDK cache, provisioning disabled")
+        );
+        b.provisions.insert("hgraph-sdks".into());
+        assert!(!sdk_text(&b).unwrap().contains("read-only"));
         assert!(
             sdk_text(&b)
                 .unwrap()

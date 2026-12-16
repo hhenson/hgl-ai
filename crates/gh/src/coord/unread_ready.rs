@@ -144,6 +144,7 @@ mod tests {
             base: "main".into(),
             note: None,
             ready_families: Vec::new(),
+            ready_signers: Vec::new(),
             ready_at: None,
             ready_cleared: None,
             carried_ready_at: None,

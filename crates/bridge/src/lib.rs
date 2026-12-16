@@ -48,6 +48,7 @@ use tokio::time::Instant;
 pub use bus::{BusApi, DeliveryApi, InboxApi, LeaseApi};
 pub use disk::{DiskProbe, Statvfs};
 pub use hgl_ai_cap::Method as CapMethod;
+pub use seat_lease::take_seat_lease;
 use seats::usage;
 pub use seats::{adapter, proc};
 
@@ -183,7 +184,7 @@ impl Options {
             heartbeat_every: Duration::from_secs(30),
             report_every: Duration::from_secs(86400),
             disk_alert_every: cfg.disk_alert_every(),
-            usage_every: Duration::from_secs(15 * 60),
+            usage_every: Duration::from_secs(hgl_ai_proto::usage::COLLECTION_INTERVAL_SECS),
             usage_min_every: Duration::from_secs(60),
             usage_sources: usage::configured_sources(cfg),
             seat_retry: Duration::from_secs(30),
@@ -378,9 +379,15 @@ impl SeatRt {
         let file = format!("{}.json", self.name());
         *lock(&self.ended) = EndedTasks::load(bridge.join("ended").join(&file));
         *lock(&self.assign_drops) = AssignDrops::load(bridge.join("assign-drops").join(&file));
-        *lock(&self.cleanup) = Cleanup::load(bridge.join("cleanup").join(&file));
+        self.load_cleanup(data);
         *lock(&self.activity) =
             activity::Activity::load(bridge.join("activity").join(&file), chrono::Utc::now());
+    }
+    fn load_cleanup(&self, data: &std::path::Path) {
+        let path = data
+            .join("bridge/cleanup")
+            .join(format!("{}.json", self.name()));
+        *lock(&self.cleanup) = Cleanup::load(path);
     }
     pub fn name(&self) -> &Seat {
         &self.cfg.name
@@ -666,6 +673,8 @@ impl<B: BusApi> Bridge<B> {
         config_id: Option<hgl_ai_bus::upgrade::BinaryId>,
         seat_updates: Option<watch::Sender<Vec<SeatConfig>>>,
     ) -> Result<()> {
+        hgl_ai_config::work_locks::ensure(self.roles.work_root())
+            .map_err(|e| BridgeError::Invalid(format!("checking bridge lock directory: {e}")))?;
         let seats = self.select(only)?;
         if seats.is_empty() && !self.cfg.node_policy().main_node {
             return Err(BridgeError::Invalid(
@@ -835,7 +844,7 @@ impl<B: BusApi> Bridge<B> {
             Err(e) => return tracing::error!(seat = %seat.name(), "seat lock path: {e}"),
         };
         loop {
-            let Some(held) = self.take_seat(&seat, &path, &mut control).await else {
+            let Some(held) = self.take_seat(&seat, &path, &data, &mut control).await else {
                 return;
             };
             // Advertise the seat before taking notes, so `note wait` refuses it (PROTO-6).
@@ -952,6 +961,7 @@ impl<B: BusApi> Bridge<B> {
         // handed over its notes (hgl-ai#872): a reassignment still in the stream proves
         // the tree is the task's again, and it must not be removed first.
         let mut cleanup_at = Instant::now();
+        let mut retry_audit_scan = !self.recover_audits(seat).await;
         let every = self.opts.in_progress_every;
         let mut tick = tokio::time::interval_at(Instant::now() + every, every);
         loop {
@@ -1047,7 +1057,7 @@ impl<B: BusApi> Bridge<B> {
             } else {
                 None
             };
-            let owed = !lock(&seat.cleanup).is_empty();
+            let owed = retry_audit_scan || !lock(&seat.cleanup).is_empty();
             tokio::select! {
                 _ = control.changed(), if control_open => {}
                 _ = down(&mut lost), if !forced => {}
@@ -1115,6 +1125,9 @@ impl<B: BusApi> Bridge<B> {
                         let _ = sync_tx.send(());
                         cleanup_at = Instant::now() + self.opts.fetch_wait;
                         continue;
+                    }
+                    if retry_audit_scan {
+                        retry_audit_scan = !self.recover_audits(seat).await;
                     }
                     self.retry_cleanup(seat, &mut st).await;
                     cleanup_at = Instant::now() + self.opts.cleanup_retry;

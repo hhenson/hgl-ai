@@ -8,6 +8,18 @@ use super::*;
 async fn accounts_every_role_reads_and_writes_its_rows() {
     let Some(hub) = Hub::accounts() else { return };
     let admin = seeded(&hub).await;
+    let state = admin.get_key_value(hgl_ai_proto::KV_STATE).await.unwrap();
+    for key in ["coord.gate-speed.seed", hgl_ai_proto::GATE_SPEED_CONSOLE] {
+        state.put(key, "seed".into()).await.unwrap();
+    }
+    for _ in 0..2 {
+        admin
+            .publish(hgl_ai_proto::GATE_SPEED_PAGE, "seed".into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
     let rows = access_table();
     let mut expected_caps = "seed";
     for (role, who) in ROLE_USERS {
@@ -35,12 +47,14 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                                 | "idle-intake-ack.>"
                                 | hgl_ai_proto::capacity::KEY
                                 | hgl_ai_proto::KEY_COORD_OPERATOR
+                                | hgl_ai_proto::KEY_COORD_TASK_HEADS
                         ) =>
                     {
                         let store = js.get_key_value(bucket).await.expect(&what);
                         for key in [sample(keys, "seed"), "seed.a".into()] {
                             let expected = if key == hgl_ai_proto::capacity::KEY
                                 || key == hgl_ai_proto::KEY_COORD_OPERATOR
+                                || key == hgl_ai_proto::KEY_COORD_TASK_HEADS
                             {
                                 expected_caps
                             } else {
@@ -74,6 +88,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             hgl_ai_proto::KEY_FORGE_FIXES => {
                                 (hgl_ai_proto::KEY_FORGE_FIXES, "seed.a")
                             }
+                            hgl_ai_proto::GATE_SPEED_KEYS => ("coord.gate-speed.seed", "seed.a"),
+                            hgl_ai_proto::GATE_SPEED_CONSOLE => (keys.as_str(), "seed.a"),
                             "inbox.release.>" => ("inbox.release.seed", "seed.a"),
                             "schedule.>" => ("schedule.seed", "seed.a"),
                             hgl_ai_proto::SEQUENCE_STATE_KEYS => ("sequence.seed", "seed.a"),
@@ -107,6 +123,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                                 | "controller.runbook"
                                 | "timer.generator"
                                 | hgl_ai_proto::usage_dispatch::KEY
+                                | hgl_ai_proto::GATE_SPEED_CONSOLE
                         ) {
                             assert!(
                                 matches!(got.as_deref(), Some("seed") | Some("ok")),
@@ -220,6 +237,23 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         )
                         .await;
                     }
+                    Target::LastForSubject { stream, subject } => {
+                        let subject = sample(subject, "seed");
+                        admin
+                            .publish(subject.clone(), "seed".into())
+                            .await
+                            .unwrap()
+                            .await
+                            .unwrap();
+                        let entry = js
+                            .get_stream_no_info(stream)
+                            .await
+                            .expect(&what)
+                            .direct_get_last_for_subject(&subject)
+                            .await
+                            .expect(&what);
+                        assert_eq!(entry.payload, "seed", "{what}");
+                    }
                     Target::Canary(bucket) => {
                         // Keys by direct get, a lookup by subject; no consumer of any form,
                         // no listing.
@@ -308,13 +342,20 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         let fleet_health = hgl_ai_proto::responder_consumer(
                             hgl_ai_proto::timer::SCHEDULE_FLEET_HEALTH,
                         );
-                        let want = if role == Role::ForgeBackup
+                        let gate_speed = hgl_ai_proto::responder_consumer(
+                            hgl_ai_proto::timer::SCHEDULE_GATE_SPEED,
+                        );
+                        let want = if *consumer == hgl_ai_proto::GATE_SPEED_FEED {
+                            hgl_ai_proto::GATE_SPEED_PAGE.to_string()
+                        } else if role == Role::ForgeBackup
                             || *consumer == release_back
                             || *consumer == fleet_health
+                            || *consumer == gate_speed
                             || *consumer
                                 == hgl_ai_proto::responder_consumer(
                                     hgl_ai_proto::timer::SCHEDULE_NIGHTLY,
-                                ) {
+                                )
+                        {
                             hgl_ai_proto::EventKind::Tick.subject()
                         } else if stream == hgl_ai_proto::STREAM_EVENTS {
                             "hgl.events.seed".to_string()
@@ -379,7 +420,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                 assert!(stored(&admin, &subject).await, "{what}");
             }
         }
-        // The coordinator writes the exact caps and operator keys, shared by subsequent
+        // The coordinator writes the exact coordinator keys, shared by subsequent
         // readers.
         if role == Role::Coord {
             expected_caps = "ok";
@@ -436,6 +477,16 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         hgl_ai_proto::KV_STATE,
         hgl_ai_proto::KEY_COORD_OPERATOR
     );
+    let heads_subject = format!(
+        "$KV.{}.{}",
+        hgl_ai_proto::KV_STATE,
+        hgl_ai_proto::KEY_COORD_TASK_HEADS
+    );
+    let gate_console_subject = format!(
+        "$KV.{}.{}",
+        hgl_ai_proto::KV_STATE,
+        hgl_ai_proto::GATE_SPEED_CONSOLE
+    );
     // Probe every event kind, including kinds with no write row.
     let patterns: Vec<String> = access_table()
         .iter()
@@ -449,6 +500,8 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
     for &(role, who) in roles {
         // The backup durable needs seeded ticks to exercise the pull reply route.
         let tick_before = last_stored_sequence(&admin, &tick_subject).await;
+        let gate_page_before = last_stored_sequence(&admin, hgl_ai_proto::GATE_SPEED_PAGE).await;
+        let gate_console_before = last_stored_sequence(&admin, &gate_console_subject).await;
         let usage_dispatch_before = last_stored_sequence(&admin, &usage_dispatch_subject).await;
         let caps_before = last_stored_sequence(&admin, &caps_subject)
             .await
@@ -456,6 +509,9 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         let operator_before = last_stored_sequence(&admin, &operator_subject)
             .await
             .expect("seeded operator snapshot");
+        let heads_before = last_stored_sequence(&admin, &heads_subject)
+            .await
+            .expect("seeded task heads");
         let decisions_before = admin
             .get_key_value(hgl_ai_proto::KV_STATE)
             .await
@@ -512,8 +568,8 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             .iter()
             .map(|p| sample(p, &token))
             .filter(|s| {
-                // The caps and operator rows narrow even a bucket-wide state write grant.
-                if s == &caps_subject || s == &operator_subject {
+                // These rows narrow even a bucket-wide state write grant.
+                if s == &caps_subject || s == &operator_subject || s == &heads_subject {
                     role != Role::Coord
                 } else {
                     !mine.iter().any(|m| matches(m, s))
@@ -767,12 +823,21 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             } else if s == &tick_subject {
                 let after = last_stored_sequence(&admin, s).await;
                 assert_eq!(after, tick_before, "{who} ({role}) wrote {s}");
+            } else if s == hgl_ai_proto::GATE_SPEED_PAGE {
+                let after = last_stored_sequence(&admin, s).await;
+                assert_eq!(after, gate_page_before, "{who} ({role}) wrote {s}");
+            } else if s == &gate_console_subject {
+                let after = last_stored_sequence(&admin, s).await;
+                assert_eq!(after, gate_console_before, "{who} ({role}) wrote {s}");
             } else if s == &caps_subject {
                 let after = last_stored_sequence(&admin, s).await;
                 assert_eq!(after, Some(caps_before), "{who} ({role}) wrote {s}");
             } else if s == &operator_subject {
                 let after = last_stored_sequence(&admin, s).await;
                 assert_eq!(after, Some(operator_before), "{who} ({role}) wrote {s}");
+            } else if s == &heads_subject {
+                let after = last_stored_sequence(&admin, s).await;
+                assert_eq!(after, Some(heads_before), "{who} ({role}) wrote {s}");
             } else if s == &usage_dispatch_subject {
                 let after = last_stored_sequence(&admin, s).await;
                 assert_eq!(after, usage_dispatch_before, "{who} ({role}) wrote {s}");

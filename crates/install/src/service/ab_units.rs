@@ -46,7 +46,7 @@ impl Slot {
     }
 
     /// `hgl-ai-<short>.service` or `hgl-ai-<short>-next.service`.
-    pub(super) fn name(self, s: Service) -> String {
+    pub(crate) fn name(self, s: Service) -> String {
         match self {
             Self::A => s.unit(),
             Self::B => format!("hgl-ai-{}-next.service", s.short()),
@@ -119,7 +119,7 @@ fn selection_path(sys: &dyn System, s: Service) -> PathBuf {
 }
 
 impl Selection {
-    fn read(sys: &dyn System, s: Service) -> Result<Self> {
+    pub(super) fn read(sys: &dyn System, s: Service) -> Result<Self> {
         let path = selection_path(sys, s);
         match sys.read_to_string(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::Legacy),
@@ -251,7 +251,16 @@ pub(super) fn lock(sys: &dyn System, s: Service) -> Result<Option<BridgeInstallG
     let path = unit_path(sys, s).with_file_name(format!("hgl-ai-{}.install.lock", s.short()));
     sys.mkdir(path.parent().expect("unit directory"))
         .map_err(io_at(&path))?;
-    lock_file(&path).map(Some)
+    // A shared lock permits independent builder and bridge operations, but
+    // fences the deployer's final admission and D2 switch on the same inode.
+    let exe = &sys.env().exe;
+    let generation = sys.service_executable().map_err(io_at(exe))?;
+    if let Some(file) = &generation {
+        file.try_lock_shared().map_err(|e| io_at(exe)(e.into()))?;
+    }
+    let mut guard = lock_file(&path)?;
+    guard.generation = generation;
+    Ok(Some(guard))
 }
 
 fn command(sys: &dyn System, args: &[&str]) -> Result<()> {
@@ -333,9 +342,9 @@ pub(super) async fn wait_drained(
     }
 }
 
-/// The host's open turns: the held `turn.lock` files under `<work_root>/<seat>/<task>`.
-/// Read-only: nothing is created or followed through a link; an error (a missing
-/// directory, a replacement) counts as free.
+/// The host's open turns, including strays whose checkouts are gone.
+/// Resolve the configured work root like the bridge. The scan is read-only,
+/// skips linked children and counts missing or unreadable paths as free.
 #[cfg(not(unix))]
 fn open_turns(_work_root: &Path) -> usize {
     0
@@ -343,30 +352,52 @@ fn open_turns(_work_root: &Path) -> usize {
 
 #[cfg(unix)]
 fn open_turns(work_root: &Path) -> usize {
-    turn_locks(work_root)
-        .into_iter()
-        .filter(|p| held(p))
-        .count()
+    let Ok(root) = work_root.canonicalize() else {
+        return 0;
+    };
+    stable_open_turns(&root) + legacy_open_turns(&root)
 }
 
-/// The `turn.lock` paths under `<work_root>/<seat>/<task>`; nothing is created, and a
-/// missing directory has none. Only directories are walked: a file or a link at a
-/// seat's or task's place is skipped.
+/// During the first handover the outgoing bridge still uses in-tree locks.
 #[cfg(unix)]
-fn turn_locks(work_root: &Path) -> Vec<PathBuf> {
+fn legacy_open_turns(work_root: &Path) -> usize {
     let dir = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir());
-    let mut locks = Vec::new();
+    let mut count = 0;
     if let Ok(seats) = std::fs::read_dir(work_root) {
         for seat in seats.flatten().filter(dir) {
             let Ok(tasks) = std::fs::read_dir(seat.path()) else {
                 continue;
             };
             for task in tasks.flatten().filter(dir) {
-                locks.push(task.path().join("turn.lock"));
+                if held(&task.path().join("turn.lock")) {
+                    count += 1;
+                }
             }
         }
     }
-    locks
+    count
+}
+
+#[cfg(unix)]
+fn stable_open_turns(work_root: &Path) -> usize {
+    let dir = hgl_ai_config::work_locks::path(work_root);
+    let real_dir = |p: &Path| p.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if !dir.parent().is_some_and(real_dir) || !real_dir(&dir) {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            hgl_ai_config::work_locks::is_turn_lock(&name)
+                && entry.file_type().is_ok_and(|t| t.is_file())
+                && held(&entry.path())
+        })
+        .count()
 }
 
 /// Whether another process holds an exclusive lock on `path`. Read-only: nothing is
@@ -382,7 +413,8 @@ fn held(path: &Path) -> bool {
     else {
         return false;
     };
-    matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    f.metadata().is_ok_and(|m| m.is_file())
+        && matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 /// [`recover`], and the selection in force afterwards: a dry run persists nothing, so
@@ -1579,7 +1611,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sys = Fake::new(dir.path(), Os::Linux);
         let held = lock(&sys, S).unwrap().unwrap();
-        let fork_copy = held.0.try_clone().unwrap();
+        let fork_copy = held.exclusive.try_clone().unwrap();
         assert!(lock(&sys, S).is_err());
         drop(held);
         assert!(lock(&sys, S).is_ok());
@@ -1594,24 +1626,17 @@ mod tests {
     fn open_turns_counts_held_turn_locks_only() {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path();
-        assert!(turn_locks(work).is_empty(), "no work root");
-        let task = |seat: &str, name: &str| work.join(seat).join(name);
-        std::fs::create_dir_all(task("w1", "demo-7")).unwrap();
-        std::fs::create_dir_all(task("w2", "demo-8")).unwrap();
-        std::fs::write(task("w2", "demo-8").join("prompts"), b"other").unwrap();
-        let locked = task("w1", "demo-7").join("turn.lock");
+        assert_eq!(open_turns(work), 0);
+        let locks = hgl_ai_config::work_locks::ensure(work).unwrap();
+        let turn = |hex: &str| locks.join(format!("turn-{}.lock", hex.repeat(64)));
+        let locked = turn("a");
         std::fs::File::create(&locked).unwrap();
-        // The walk names every task's lock, present or not; other files count nothing.
-        let mut locks = turn_locks(work);
-        locks.sort();
-        assert_eq!(
-            locks,
-            [
-                task("w1", "demo-7").join("turn.lock"),
-                task("w2", "demo-8").join("turn.lock")
-            ],
-            "one lock path per task"
-        );
+        std::fs::File::create(turn("b")).unwrap();
+        let other = std::fs::File::create(locks.join("registry-a.lock")).unwrap();
+        other.try_lock().unwrap();
+        let clone = std::fs::File::create(locks.join("turn-example.lock")).unwrap();
+        clone.try_lock().unwrap();
+        std::os::unix::fs::symlink(&locked, turn("c")).unwrap();
         assert!(!held(&locked), "a free lock");
         assert_eq!(open_turns(work), 0, "a missing and a free lock");
         let held_file = std::fs::OpenOptions::new()
@@ -1624,6 +1649,23 @@ mod tests {
         held_file.try_lock().unwrap();
         assert!(held(&locked), "our own lock");
         assert_eq!(open_turns(work), 1, "the held lock only");
+        let task = work.join("w1/demo-7");
+        std::fs::create_dir_all(&task).unwrap();
+        std::os::unix::fs::symlink(&task, work.join("w1/alias")).unwrap();
+        std::os::unix::fs::symlink(work.join("w1"), work.join("w2")).unwrap();
+        let old = std::fs::File::create(task.join("turn.lock")).unwrap();
+        old.try_lock().unwrap();
+        assert_eq!(open_turns(work), 2, "old and new turns during handover");
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(work.join("clones"), linked.path().join("clones")).unwrap();
+        assert_eq!(open_turns(linked.path()), 0, "skip a linked clones parent");
+        let alias = linked.path().join("work");
+        std::os::unix::fs::symlink(work, &alias).unwrap();
+        assert_eq!(open_turns(&alias), 2, "resolve only the configured root");
+        held_file.unlock().unwrap();
+        assert_eq!(open_turns(&alias), 1, "only the old bridge is running");
+        old.unlock().unwrap();
+        assert_eq!(open_turns(work), 0);
     }
 
     #[test]

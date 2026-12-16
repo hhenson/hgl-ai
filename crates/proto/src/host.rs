@@ -4,6 +4,16 @@ use serde::{Deserialize, Serialize};
 
 pub const BUCKET: &str = "HGL_MANAGEMENT";
 pub const ORDERS: &str = "HGL_ORDERS";
+pub const DEPLOY_KEY: &str = "deploy";
+pub const DEPLOY_HISTORY_FULL: &str = "deploy history full, operator required";
+pub const DEPLOY_SCHEDULE: &str = "hub-deploy";
+
+/// A capacity stop can reconstruct its alert ID from the durable timestamp.
+pub fn deploy_stop_id(since_us: i64, why: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("deploy-stop/{since_us}/{why}"));
+    hex::encode(&digest[..20])
+}
 
 pub fn record(label: &str) -> String {
     format!("host.{label}")
@@ -125,5 +135,54 @@ impl SignedOrder {
             return Err("bad signature");
         }
         Ok(authority)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployState {
+    #[default]
+    Idle,
+    Building,
+    Checking,
+    Installing,
+    Verifying,
+    RollingBack,
+    Restoring,
+    Broken,
+}
+
+/// HGL_MANAGEMENT/deploy. The last round is a protocol UTC stamp. The
+/// current stage's start is in Unix microseconds for systemd comparison.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeployRecord {
+    pub installed: Option<String>,
+    pub last_round: String,
+    pub state: DeployState,
+    pub work: Option<String>,
+    pub prior: Option<String>,
+    pub failed: std::collections::BTreeMap<String, String>,
+    pub seconds: std::collections::BTreeMap<String, u64>,
+    pub since_us: i64,
+    /// Alert ID. An attempted change uses its commit. A stop before work
+    /// uses a separate digest and records the cause in reason.
+    pub pending: Option<String>,
+    /// Alert attempts without retained proof. Never automatically resend.
+    #[serde(default)]
+    pub unconfirmed: std::collections::BTreeSet<String>,
+    pub reason: Option<String>,
+}
+
+impl DeployState {
+    pub fn stage(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Idle | Self::Broken => return None,
+            Self::Building => "build",
+            Self::Checking => "check",
+            Self::Installing => "install",
+            Self::Verifying => "verify",
+            Self::RollingBack => "rollback",
+            Self::Restoring => "verify_previous",
+        })
     }
 }

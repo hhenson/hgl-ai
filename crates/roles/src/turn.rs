@@ -5,24 +5,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use hgl_ai_config::RetryCause;
 #[cfg(test)]
 use hgl_ai_proto::Runtime;
 use hgl_ai_proto::redact::single_line;
 use hgl_ai_proto::{Kind, Note, Role, Seat, TaskClass, TaskKey, TreeRecord};
-use hgl_ai_tree::{Create, Refresh, TASK_FILE};
+use hgl_ai_tree::{Create, Refresh, TASK_FILE, TaskFile};
 
 use crate::record::{self, Draft};
-use hgl_ai_bridge::BusApi;
 use hgl_ai_bridge::adapter::TurnInput;
 use hgl_ai_bridge::adapter::capture::LiveCapture;
 #[cfg(test)]
 use hgl_ai_bridge::adapter::{self, Parser};
-use hgl_ai_bridge::lock::{self, FileLock};
+use hgl_ai_bridge::bus::{CheckoutBus, CompletionBus, NoteBus, PromptBus};
+use hgl_ai_bridge::lock::{FileLock, Purpose, TurnLock};
 use hgl_ai_bridge::proc::{self, Ended, Limits, Stop};
 use hgl_ai_bridge::turn::{Ending, Failure, Job, Outcome, Plan, Target, TurnOut};
-use hgl_ai_bridge::{Bridge, Options};
-use hgl_ai_config::{Config, SeatConfig};
+use hgl_ai_bridge::{Bridge, BusApi, Options, TurnMark};
+use hgl_ai_config::{Config, Resolved, RetryCause, SeatConfig};
 use hgl_ai_seats::{self as seats, Turn, TurnAuth, TurnOutput, TurnRun};
 use tokio::sync::watch;
 
@@ -61,7 +60,7 @@ fn task_pr_error(why: &str) -> String {
 }
 
 fn candidate_head(
-    lookup: &dyn IssueTitle,
+    lookup: &dyn crate::TaskPulls,
     repo: &str,
     issue: u64,
     branch: &str,
@@ -93,7 +92,7 @@ enum Adoption {
 /// `candidate`'s proof: an open task PR, else the merged PR, and no open one, of the
 /// recorded `registered` branch. A failed lookup is no proof.
 fn adoption_proof(
-    lookup: &dyn IssueTitle,
+    lookup: &dyn crate::TaskPulls,
     repo: &str,
     issue: u64,
     candidate: &str,
@@ -338,109 +337,98 @@ impl Service {
     }
 }
 
-/// Remove a seat's review tree of `task` and its record, so a new request starts fresh.
-async fn clear_review<B: BusApi>(
-    host: &Bridge<B>,
-    trees: &Arc<hgl_ai_tree::Trees>,
-    seat: &Seat,
-    task: &TaskKey,
-    dir: &Path,
-) -> Result<(), String> {
-    crate::cleanup::stop_tree_runs(host, seat, dir).await?;
-    let (trees, s, t) = (trees.clone(), seat.clone(), task.clone());
-    match tokio::task::spawn_blocking(move || trees.remove(&s, &t, true)).await {
-        Ok(Ok(Some(rm))) => {
-            let _reg = host.registry_lock(&rm.key).await;
-            let _ = host.bus().tree_del(&rm.key).await;
-            Ok(())
-        }
-        Ok(Ok(None)) => Ok(()),
-        Ok(Err(e)) => Err(format!("removing the previous review tree: {e}")),
-        Err(e) => Err(e.to_string()),
+/// Checkout owns every tree lock. Launch borrows it, completion consumes it.
+struct Checkout {
+    dir: PathBuf,
+    held: FileLock,
+    _set_locks: Vec<FileLock>,
+    file: Option<TaskFile>,
+    set_trees: Vec<(PathBuf, TaskFile)>,
+    pushed_pr_head: Option<String>,
+    r: Resolved,
+    auth: TurnAuth,
+    cwd: PathBuf,
+    writable: Vec<PathBuf>,
+    added_author: bool,
+    session_key: String,
+    work: Option<hgl_ai_tree::work::WorkRecord>,
+}
+
+struct Launched {
+    output: TurnOutput,
+    turn_send: crate::note_send::TurnContext,
+    before: Option<Vec<u8>>,
+    note: Option<(u64, Kind, Seat)>,
+    mem_gb: u64,
+    sandboxed: bool,
+    // Keep the heartbeat mark until completion has recorded the result.
+    _running: TurnMark,
+}
+
+pub(crate) trait TreeLocks: Sync {
+    async fn registry_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()>;
+    async fn stop_tree_runs(&self, seat: &Seat, dir: &Path) -> Result<(), String>;
+}
+
+impl<B: BusApi> TreeLocks for Bridge<B> {
+    async fn registry_lock(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        Bridge::registry_lock(self, key).await
+    }
+
+    async fn stop_tree_runs(&self, seat: &Seat, dir: &Path) -> Result<(), String> {
+        crate::cleanup::stop_tree_runs(self, seat, dir).await
     }
 }
 
-pub(crate) struct Execution<'a, B: BusApi> {
-    pub host: &'a Bridge<B>,
+type Events = Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>;
+
+pub(crate) trait LaunchHost: Sync {
+    async fn controller_batch(&self, seat: &Seat) -> (Events, Events);
+    async fn start_turn(&self, job: &Job, draft: &Draft) -> Result<TurnMark, Outcome>;
+}
+
+impl<B: BusApi> LaunchHost for Bridge<B> {
+    async fn controller_batch(&self, seat: &Seat) -> (Events, Events) {
+        (
+            self.controller_failed_events(seat).await,
+            self.controller_soft_limit_events(seat).await,
+        )
+    }
+
+    async fn start_turn(&self, job: &Job, draft: &Draft) -> Result<TurnMark, Outcome> {
+        let running = self.mark_turn(
+            &job.seat,
+            &job.target,
+            job.notes.iter().map(|n| n.0).max(),
+            draft.runbook.clone(),
+        );
+        if self.config().power.can_sleep
+            && !self
+                .power_event(hgl_ai_bus::power::PowerEvent::Heartbeat)
+                .await
+                .is_ok_and(|p| p.awake())
+        {
+            return Err(Outcome::Busy("waiting for an awake claim".into()));
+        }
+        Ok(running)
+    }
+}
+
+pub(crate) struct Execution<'a, B, H> {
+    #[cfg(test)]
+    pub launcher: Option<&'a crate::tests::Launcher>,
+    pub host: &'a H,
     pub cfg: &'a Config,
     pub opts: &'a Options,
     pub bus: &'a B,
     pub trees: &'a Arc<hgl_ai_tree::Trees>,
     pub deps: &'a Deps,
     pub review_importer: Option<&'a dyn crate::ReviewImporter>,
-    pub assignments: Option<crate::AssignmentPublisher>,
+    pub publishers: Option<crate::NotePublishers>,
     pub land_check: Option<std::sync::Arc<dyn crate::LandCheck>>,
 }
 
-impl<B: BusApi> Execution<'_, B> {
-    /// The `HGL_TREES` records, for the task's class (a task moves with its seat, or to
-    /// another seat); none when the hub cannot be read.
-    async fn tree_records(&self, task: &TaskKey) -> Vec<TreeRecord> {
-        self.bus.trees().await.unwrap_or_else(|e| {
-            tracing::warn!(%task, "reading HGL_TREES for the task's class: {e}");
-            Vec::new()
-        })
-    }
-
-    /// The other review trees of a review set (hgl-ai#1769): each made fresh, as a
-    /// review's own tree is, and registered, with its turn lock held for the turn. A tree
-    /// another process still holds is left as it is and the set's turn is `Busy`, so the
-    /// whole set waits and runs again.
-    async fn set_trees(
-        &self,
-        seat: &Seat,
-        job: &Job,
-    ) -> Result<(Vec<(PathBuf, hgl_ai_tree::TaskFile)>, Vec<FileLock>), Outcome> {
-        let mut dirs = Vec::with_capacity(job.set_trees.len());
-        let mut locks = Vec::with_capacity(job.set_trees.len());
-        // Every existing tree's lock first: a busy one stops the set before any is touched.
-        for (_, task, _) in &job.set_trees {
-            let dir = self
-                .trees
-                .layout()
-                .task_dir(seat, task, true)
-                .map_err(|e| Outcome::PrepFailed(e.to_string()))?;
-            if dir.exists() {
-                locks.push(take_lock(&dir).await?);
-            }
-            dirs.push(dir);
-        }
-        let mut made = Vec::with_capacity(job.set_trees.len());
-        for ((seq, task, create), dir) in job.set_trees.iter().zip(&dirs) {
-            if dir.join(TASK_FILE).exists() {
-                clear_review(self.host, self.trees, seat, task, dir)
-                    .await
-                    .map_err(Outcome::PrepFailed)?;
-            } else if dir.exists() {
-                crate::cleanup::stop_tree_runs(self.host, seat, dir)
-                    .await
-                    .map_err(Outcome::PrepFailed)?;
-            }
-            let trees = self.trees.clone();
-            let (s, t, c, seq) = (seat.clone(), task.clone(), create.clone(), *seq);
-            let created = tokio::task::spawn_blocking(move || {
-                trees.create_for_checked(&s, &t, &c, seq, &|| None, &|_| Ok(true))
-            })
-            .await
-            .map_err(|e| Outcome::PrepFailed(e.to_string()))?
-            .map_err(|e| Outcome::PrepFailed(format!("the review tree of {task}: {e}")))?;
-            if !created.reused
-                && let Err(e) = self.bus.tree_put(&created.record).await
-            {
-                tracing::warn!(key = %created.record.key(), "registering: {e}");
-            }
-            // The new tree's own lock file; the old one went with the old tree.
-            if !locks
-                .iter()
-                .any(|l| same_file(l, &created.dir.join(lock::TURN_LOCK)))
-            {
-                locks.push(take_lock(&created.dir).await?);
-            }
-            made.push((created.dir, created.file));
-        }
-        Ok((made, locks))
-    }
-
+impl<B: BusApi> Execution<'_, B, Bridge<B>> {
     pub(crate) async fn turn(&self, mut job: Job) -> TurnOut {
         let binding_idx = job.binding_idx;
         let turn_id = job.turn_id.clone();
@@ -451,7 +439,7 @@ impl<B: BusApi> Execution<'_, B> {
             &job.notes,
             turn_id.clone(),
         );
-        let outcome = self.turn_inner(&mut job, &turn_id, &mut draft).await;
+        let outcome = self.execute(&mut job, &mut draft).await;
         // A busy attempt ran no turn: the bridge retries it, and it is not a record.
         if draft.capture && !matches!(outcome, Outcome::Busy(_)) {
             draft.finish(&outcome);
@@ -476,55 +464,191 @@ impl<B: BusApi> Execution<'_, B> {
         TurnOut {
             outcome,
             binding_idx,
+            audit_tree: draft.audit_tree,
         }
     }
 
-    async fn turn_inner(&self, job: &mut Job, turn_id: &str, draft: &mut Draft) -> Outcome {
+    async fn execute(&self, job: &mut Job, draft: &mut Draft) -> Outcome {
+        let checkout = match Box::pin(self.checkout(job, draft)).await {
+            Ok(checkout) => checkout,
+            Err(outcome) => return outcome,
+        };
+        let launched = match Box::pin(self.launch(job, draft, &checkout)).await {
+            Ok(launched) => launched,
+            Err(outcome) => return outcome,
+        };
+        Box::pin(self.complete(job, draft, checkout, launched)).await
+    }
+}
+
+impl<B, H> Execution<'_, B, H> {
+    /// Both sides of a turn require fresh evidence for the candidate branch.
+    /// Only completion can also register the task's own push without a forge lookup.
+    async fn prove_branch(
+        &self,
+        job: &Job,
+        task: &TaskKey,
+        file: &TaskFile,
+        branch: &str,
+    ) -> Option<Adoption> {
+        if job.hold.is_some() {
+            return None;
+        }
+        let lookup = self.deps.pulls.clone();
+        let task = task.clone();
+        let branch = branch.to_owned();
+        let prs = named_prs(&job.notes, &task.repo);
+        let registered = file.branch.clone();
+        tokio::task::spawn_blocking(move || {
+            adoption_proof(
+                lookup.as_ref(),
+                &task.repo,
+                task.issue,
+                &branch,
+                &prs,
+                registered.as_deref(),
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
+
+struct Primary {
+    dir: PathBuf,
+    held: FileLock,
+    file: Option<TaskFile>,
+    start: Option<(Classed, Option<u64>)>,
+    pushed_pr_head: Option<String>,
+}
+
+/// Remove a seat's review tree of `task` and its record, so a new request starts fresh.
+async fn clear_review<B: hgl_ai_bus::Registry>(
+    host: &impl TreeLocks,
+    bus: &B,
+    trees: &Arc<hgl_ai_tree::Trees>,
+    seat: &Seat,
+    task: &TaskKey,
+    dir: &Path,
+) -> Result<(), String> {
+    host.stop_tree_runs(seat, dir).await?;
+    let (trees, s, t) = (trees.clone(), seat.clone(), task.clone());
+    match tokio::task::spawn_blocking(move || trees.remove(&s, &t, true)).await {
+        Ok(Ok(Some(rm))) => {
+            let _reg = host.registry_lock(&rm.key).await;
+            let _ = bus.tree_del(&rm.key).await;
+            Ok(())
+        }
+        Ok(Ok(None)) => Ok(()),
+        Ok(Err(e)) => Err(format!("removing the previous review tree: {e}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+impl<B: CheckoutBus, H: TreeLocks> Execution<'_, B, H> {
+    /// The `HGL_TREES` records, for the task's class (a task moves with its seat, or to
+    /// another seat); none when the hub cannot be read.
+    async fn tree_records(&self, task: &TaskKey) -> Vec<TreeRecord> {
+        self.bus.trees().await.unwrap_or_else(|e| {
+            tracing::warn!(%task, "reading HGL_TREES for the task's class: {e}");
+            Vec::new()
+        })
+    }
+
+    /// The other review trees of a review set (hgl-ai#1769): each made fresh, as a
+    /// review's own tree is, and registered, with its turn lock held for the turn. A tree
+    /// another process still holds is left as it is and the set's turn is `Busy`, so the
+    /// whole set waits and runs again.
+    async fn set_trees(
+        &self,
+        seat: &Seat,
+        job: &Job,
+    ) -> Result<(Vec<(PathBuf, hgl_ai_tree::TaskFile)>, Vec<FileLock>), Outcome> {
+        let mut dirs = Vec::with_capacity(job.set_trees.len());
+        let mut locks = Vec::with_capacity(job.set_trees.len());
+        // Every tree's lock first: a busy one stops the set before any is touched.
+        for (_, task, _) in &job.set_trees {
+            let dir = self
+                .trees
+                .layout()
+                .task_dir(seat, task, true)
+                .map_err(|e| Outcome::PrepFailed(e.to_string()))?;
+            locks.push(take_lock(self.trees.layout().root(), &dir).await?);
+            dirs.push(dir);
+        }
+        let mut made = Vec::with_capacity(job.set_trees.len());
+        for ((seq, task, create), dir) in job.set_trees.iter().zip(&dirs) {
+            if dir.join(TASK_FILE).exists() {
+                clear_review(self.host, self.bus, self.trees, seat, task, dir)
+                    .await
+                    .map_err(Outcome::PrepFailed)?;
+            } else if dir.exists() {
+                self.host
+                    .stop_tree_runs(seat, dir)
+                    .await
+                    .map_err(Outcome::PrepFailed)?;
+            }
+            let trees = self.trees.clone();
+            let (s, t, c, seq) = (seat.clone(), task.clone(), create.clone(), *seq);
+            let created = tokio::task::spawn_blocking(move || {
+                trees.create_for_checked(&s, &t, &c, seq, &|| None, &|_| Ok(true))
+            })
+            .await
+            .map_err(|e| Outcome::PrepFailed(e.to_string()))?
+            .map_err(|e| Outcome::PrepFailed(format!("the review tree of {task}: {e}")))?;
+            if !created.reused
+                && let Err(e) = self.bus.tree_put(&created.record).await
+            {
+                tracing::warn!(key = %created.record.key(), "registering: {e}");
+            }
+            made.push((created.dir, created.file));
+        }
+        Ok((made, locks))
+    }
+
+    async fn lock_primary(&self, job: &Job, pr_verdict: bool) -> Result<Primary, Outcome> {
         let seat = &job.seat;
         let name = seat.name().clone();
-        let pr_verdict = matches!(job.create, Some((_, Create::PullRequest { .. })));
         let mut pushed_pr_head = None;
         // The directory, its tree, and its turn lock.
         let (dir, held, file, start) = match &job.target {
             Target::Inbox => {
+                // Reject linked seats and inboxes before creating tmp/ or build/.
+                let inbox = self
+                    .trees
+                    .layout()
+                    .inbox_dir(&name)
+                    .map_err(|e| Outcome::PrepFailed(e.to_string()))?;
+                let held = take_lock(self.trees.layout().root(), &inbox).await?;
                 let trees = self.trees.clone();
                 let n = name.clone();
                 let dir = match tokio::task::spawn_blocking(move || trees.ensure_inbox(&n)).await {
                     Ok(Ok(d)) => d,
-                    Ok(Err(e)) => return Outcome::PrepFailed(e.to_string()),
-                    Err(e) => return Outcome::PrepFailed(e.to_string()),
+                    Ok(Err(e)) => return Err(Outcome::PrepFailed(e.to_string())),
+                    Err(e) => return Err(Outcome::PrepFailed(e.to_string())),
                 };
-                match take_lock(&dir).await {
-                    Ok(l) => (dir, l, None, None),
-                    Err(o) => return o,
-                }
+                (dir, held, None, None)
             }
             Target::Tree { task, review } => {
                 let dir = match self.trees.layout().task_dir(&name, task, *review) {
                     Ok(d) => d,
-                    Err(e) => return Outcome::PrepFailed(e.to_string()),
+                    Err(e) => return Err(Outcome::PrepFailed(e.to_string())),
                 };
-                let mut held = None;
-                if dir.exists() {
-                    match take_lock(&dir).await {
-                        Ok(l) => held = Some(l),
-                        Err(o) => return o,
-                    }
-                }
+                let held = take_lock(self.trees.layout().root(), &dir).await?;
                 if *review
                     && matches!(job.create, Some((_, Create::Review { .. })))
                     && dir.join(TASK_FILE).exists()
                 {
                     // Each review starts from a fresh tree and session.
-                    if let Err(why) = clear_review(self.host, self.trees, &name, task, &dir).await {
-                        return Outcome::PrepFailed(why);
-                    }
-                } else if held.is_some()
-                    && job.create.is_some()
-                    && !dir.join(TASK_FILE).exists()
-                    && let Err(why) = crate::cleanup::stop_tree_runs(self.host, &name, &dir).await
-                {
-                    return Outcome::PrepFailed(why);
+                    clear_review(self.host, self.bus, self.trees, &name, task, &dir)
+                        .await
+                        .map_err(Outcome::PrepFailed)?;
+                } else if dir.exists() && job.create.is_some() && !dir.join(TASK_FILE).exists() {
+                    self.host
+                        .stop_tree_runs(&name, &dir)
+                        .await
+                        .map_err(Outcome::PrepFailed)?;
                 }
                 // A tree made anew may continue a task begun on another host or seat: its
                 // class is in that tree's record (PROTO-21). With the note that made it.
@@ -535,7 +659,8 @@ impl<B: BusApi> Execution<'_, B> {
                         let trees = self.trees.clone();
                         let (s, t, c, seq) = (name.clone(), task.clone(), c.clone(), *seq);
                         // No GitHub call during a hold (ROLE-19).
-                        let lookup = job.hold.is_none().then(|| self.deps.title.clone());
+                        let title = job.hold.is_none().then(|| self.deps.title.clone());
+                        let lookup = job.hold.is_none().then(|| self.deps.pulls.clone());
                         match tokio::task::spawn_blocking(move || {
                             let c = if let (Create::Implement { base, .. }, Some(lookup)) = (&c, lookup.as_ref()) {
                                 match lookup.task_pr(&t.repo, t.issue).map_err(|e| hgl_ai_tree::TreeError::Invalid(task_pr_error(&e)))? {
@@ -543,7 +668,7 @@ impl<B: BusApi> Execution<'_, B> {
                                     None => c,
                                 }
                             } else { c };
-                            trees.create_for_checked(&s, &t, &c, seq, &|| new_title(lookup.as_deref(), &t), &|branch| {
+                            trees.create_for_checked(&s, &t, &c, seq, &|| new_title(title.as_deref(), &t), &|branch| {
                                 let lookup = lookup.as_ref().ok_or_else(|| hgl_ai_tree::TreeError::Invalid("cannot check merged branches during a hold".into()))?;
                                 lookup.branch_merged(&t.repo, branch)
                                     .map(|merged| !merged)
@@ -568,23 +693,15 @@ impl<B: BusApi> Execution<'_, B> {
                                 created.file
                             }
                             Ok(Err(hgl_ai_tree::TreeError::BranchBlocked(why))) => {
-                                return Outcome::Blocked(why);
+                                return Err(Outcome::Blocked(why));
                             }
-                            Ok(Err(e)) => return Outcome::PrepFailed(e.to_string()),
-                            Err(e) => return Outcome::PrepFailed(e.to_string()),
+                            Ok(Err(e)) => return Err(Outcome::PrepFailed(e.to_string())),
+                            Err(e) => return Err(Outcome::PrepFailed(e.to_string())),
                         }
                     }
                     None => match hgl_ai_tree::read_task(&dir) {
                         Ok(f) => f,
-                        Err(e) => return Outcome::PrepFailed(e.to_string()),
-                    },
-                };
-                // The tree may be new (or recreated): hold the lock of the file now there.
-                let held = match held.filter(|l| same_file(l, &dir.join(lock::TURN_LOCK))) {
-                    Some(l) => l,
-                    None => match take_lock(&dir).await {
-                        Ok(l) => l,
-                        Err(o) => return o,
+                        Err(e) => return Err(Outcome::PrepFailed(e.to_string())),
                     },
                 };
                 // A kept implementor tree a newer handoff reaches (hgl-ai#55): the task may
@@ -610,9 +727,9 @@ impl<B: BusApi> Execution<'_, B> {
                     let registered = match self.bus.tree_record(&key).await {
                         Ok(rec) => rec,
                         Err(e) => {
-                            return Outcome::PrepFailed(format!(
+                            return Err(Outcome::PrepFailed(format!(
                                 "checking assignment completion: {e}"
-                            ));
+                            )));
                         }
                     };
                     if let Some(rec) = registered
@@ -623,9 +740,9 @@ impl<B: BusApi> Execution<'_, B> {
                     {
                         file.assign_done_seq = rec.assign_done_seq;
                         if let Err(e) = hgl_ai_tree::write_task(&dir, &file) {
-                            return Outcome::PrepFailed(format!(
+                            return Err(Outcome::PrepFailed(format!(
                                 "repairing assignment completion: {e}"
-                            ));
+                            )));
                         }
                     }
                 }
@@ -649,68 +766,49 @@ impl<B: BusApi> Execution<'_, B> {
                     // A different checkout needs an open task PR and an exact origin head.
                     if job.hold.is_none()
                         && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, &file)
+                        && let Some(proof) = self.prove_branch(job, task, &file, &branch).await
                     {
-                        let lookup = self.deps.title.clone();
-                        let repo = task.repo.clone();
-                        let candidate = branch.clone();
-                        let task_issue = task.issue;
-                        let prs = named_prs(&job.notes, &repo);
-                        let registered = file.branch.clone();
-                        let proof = tokio::task::spawn_blocking(move || {
-                            adoption_proof(
-                                lookup.as_ref(),
-                                &repo,
-                                task_issue,
-                                &candidate,
-                                &prs,
-                                registered.as_deref(),
-                            )
+                        let key = self.trees.record(&dir, &file, 0).key();
+                        let size_dir = dir.clone();
+                        let size =
+                            tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
+                                .await
+                                .unwrap_or(0);
+                        let _local = self.host.registry_lock(&key).await;
+                        let _shared =
+                            match FileLock::registry(self.trees.layout().root(), &key).await {
+                                Ok(lock) => lock,
+                                Err(_) => {
+                                    return Err(Outcome::PrepFailed(
+                                        "locking the tree record failed".into(),
+                                    ));
+                                }
+                            };
+                        let (trees, d, mut f, b) =
+                            (self.trees.clone(), dir.clone(), file.clone(), branch);
+                        match tokio::task::spawn_blocking(move || {
+                            match proof {
+                                Adoption::Pr(head) => trees.adopt_branch(&d, &mut f, &b, &head),
+                                Adoption::Merged => trees.follow_branch(&d, &mut f, &b),
+                            }
+                            .map(|adopted| (adopted, f))
                         })
-                        .await;
-                        if let Ok(Some(proof)) = proof {
-                            let key = self.trees.record(&dir, &file, 0).key();
-                            let size_dir = dir.clone();
-                            let size = tokio::task::spawn_blocking(move || {
-                                hgl_ai_tree::dir_size(&size_dir)
-                            })
-                            .await
-                            .unwrap_or(0);
-                            let _local = self.host.registry_lock(&key).await;
-                            let _shared =
-                                match FileLock::registry(self.trees.layout().root(), &key).await {
-                                    Ok(lock) => lock,
-                                    Err(_) => {
-                                        return Outcome::PrepFailed(
-                                            "locking the tree record failed".into(),
-                                        );
-                                    }
-                                };
-                            let (trees, d, mut f, b) =
-                                (self.trees.clone(), dir.clone(), file.clone(), branch);
-                            match tokio::task::spawn_blocking(move || {
-                                match proof {
-                                    Adoption::Pr(head) => trees.adopt_branch(&d, &mut f, &b, &head),
-                                    Adoption::Merged => trees.follow_branch(&d, &mut f, &b),
+                        .await
+                        {
+                            Ok(Ok((true, updated))) => {
+                                file = updated;
+                                let rec = self.trees.record(&dir, &file, size);
+                                if self.bus.tree_put(&rec).await.is_err() {
+                                    return Err(Outcome::PrepFailed(
+                                        "registering the adopted branch failed".into(),
+                                    ));
                                 }
-                                .map(|adopted| (adopted, f))
-                            })
-                            .await
-                            {
-                                Ok(Ok((true, updated))) => {
-                                    file = updated;
-                                    let rec = self.trees.record(&dir, &file, size);
-                                    if self.bus.tree_put(&rec).await.is_err() {
-                                        return Outcome::PrepFailed(
-                                            "registering the adopted branch failed".into(),
-                                        );
-                                    }
-                                }
-                                Ok(Ok((false, _))) => {}
-                                _ => {
-                                    return Outcome::PrepFailed(
-                                        "could not verify the pushed PR branch".into(),
-                                    );
-                                }
+                            }
+                            Ok(Ok((false, _))) => {}
+                            _ => {
+                                return Err(Outcome::PrepFailed(
+                                    "could not verify the pushed PR branch".into(),
+                                ));
                             }
                         }
                     }
@@ -736,26 +834,49 @@ impl<B: BusApi> Execution<'_, B> {
                             if !paths.is_empty() {
                                 message.push_str(&format!(" ({paths})"));
                             }
-                            return Outcome::Blocked(message);
+                            return Err(Outcome::Blocked(message));
                         }
                         Ok(Err(e)) => {
-                            return Outcome::PrepFailed(format!(
+                            return Err(Outcome::PrepFailed(format!(
                                 "refreshing the branch: {}",
                                 single_line(&e.to_string(), 512)
-                            ));
+                            )));
                         }
-                        Err(e) => return Outcome::PrepFailed(single_line(&e.to_string(), 512)),
+                        Err(e) => {
+                            return Err(Outcome::PrepFailed(single_line(&e.to_string(), 512)));
+                        }
                     }
                 }
                 (dir, held, Some(file), start)
             }
         };
+        Ok(Primary {
+            dir,
+            held,
+            file,
+            start,
+            pushed_pr_head,
+        })
+    }
+
+    async fn checkout(&self, job: &mut Job, draft: &mut Draft) -> Result<Checkout, Outcome> {
+        let seat = &job.seat;
+        let name = seat.name().clone();
+        let turn_id = job.turn_id.as_str();
+        let pr_verdict = matches!(job.create, Some((_, Create::PullRequest { .. })));
+        let Primary {
+            dir,
+            held,
+            file,
+            start,
+            pushed_pr_head,
+        } = self.lock_primary(job, pr_verdict).await?;
         // The turn's directory, for the audit file and the record's `$TASK` redaction.
         draft.set_task_dir(&dir);
         match job.stop.borrow().clone() {
-            Stop::Now => return Outcome::Stopped,
+            Stop::Now => return Err(Outcome::Stopped),
             Stop::SoftLimitEnd(reason) => {
-                return Outcome::Failed(Box::new(Failure {
+                return Err(Outcome::Failed(Box::new(Failure {
                     why: format!("controller ended: {reason}"),
                     ending: Ending::ControllerEnded { reason },
                     cause: None,
@@ -763,19 +884,16 @@ impl<B: BusApi> Execution<'_, B> {
                     note: None,
                     task: job.target.task().cloned(),
                     turn_id: turn_id.into(),
-                }));
+                })));
             }
-            Stop::Graceful(_) => return Outcome::Shutdown,
+            Stop::Graceful(_) => return Err(Outcome::Shutdown),
             Stop::None => {}
         }
         // The task's class (docs/roles.md §3), recorded in its tree; an inbox turn has none.
         let mut file = file;
         // A review set's other trees, each made fresh beside this one (hgl-ai#1769).
         // `_set_locks` lives to the end of the turn, as the turn's own lock does.
-        let (set_trees, _set_locks) = match self.set_trees(&name, job).await {
-            Ok(trees) => trees,
-            Err(outcome) => return outcome,
-        };
+        let (set_trees, _set_locks) = self.set_trees(&name, job).await?;
         if let Some(f) = file.as_mut().filter(|_| !set_trees.is_empty()) {
             f.set = set_trees
                 .iter()
@@ -785,7 +903,9 @@ impl<B: BusApi> Execution<'_, B> {
                 })
                 .collect();
             if let Err(e) = hgl_ai_tree::write_task(&dir, f) {
-                return Outcome::PrepFailed(format!("recording the review set: {e}"));
+                return Err(Outcome::PrepFailed(format!(
+                    "recording the review set: {e}"
+                )));
             }
         }
         let (class, class_seq) = match (file.as_ref(), start) {
@@ -797,7 +917,7 @@ impl<B: BusApi> Execution<'_, B> {
         let binding = seat.binding_at(job.binding_idx);
         let r = match self.cfg.resolve(&binding) {
             Ok(r) => r,
-            Err(e) => return Outcome::PrepFailed(format!("seat binding: {e}")),
+            Err(e) => return Err(Outcome::PrepFailed(format!("seat binding: {e}"))),
         };
         draft.set_binding(&r);
         let (cwd, mut writable) = match &job.target {
@@ -821,15 +941,15 @@ impl<B: BusApi> Execution<'_, B> {
                 }) {
                 Ok(root) => writable.push(root),
                 Err(e) => {
-                    return Outcome::PrepFailed(format!(
+                    return Err(Outcome::PrepFailed(format!(
                         "provisioning the worktree snapshot root: {e}"
-                    ));
+                    )));
                 }
             }
         }
         let auth = match TurnAuth::resolve(self.cfg, &r, &writable) {
             Ok(auth) => auth,
-            Err(e) => return Outcome::PrepFailed(e),
+            Err(e) => return Err(Outcome::PrepFailed(e)),
         };
         let mut added_author = false;
         if let Some(f) = file.as_mut() {
@@ -866,7 +986,9 @@ impl<B: BusApi> Execution<'_, B> {
                 // higher sequence. Order admissions by the tree's own writes.
                 let previous = f.sequence_start.as_ref().map_or(0, |s| s.ordinal);
                 let Some(next) = previous.checked_add(1) else {
-                    return Outcome::PrepFailed("sequence admission counter exhausted".into());
+                    return Err(Outcome::PrepFailed(
+                        "sequence admission counter exhausted".into(),
+                    ));
                 };
                 start.ordinal = next;
                 f.sequence_start = Some(start);
@@ -880,7 +1002,9 @@ impl<B: BusApi> Execution<'_, B> {
             if (added_author || reclassed || handoff.is_some() || assign.is_some() || admitted)
                 && let Err(e) = hgl_ai_tree::write_task(&dir, f)
             {
-                return Outcome::PrepFailed(format!("recording the family and class: {e}"));
+                return Err(Outcome::PrepFailed(format!(
+                    "recording the family and class: {e}"
+                )));
             }
             // Publish on every attempt: a previous attempt may have saved task.json but
             // failed to publish it, and the gate must see the author before the turn.
@@ -897,26 +1021,27 @@ impl<B: BusApi> Execution<'_, B> {
                 match FileLock::registry(self.trees.layout().root(), &key).await {
                     Ok(shared) => Some((local, shared)),
                     Err(e) => {
-                        return Outcome::PrepFailed(format!("locking the PR tree record: {e}"));
+                        return Err(Outcome::PrepFailed(format!(
+                            "locking the PR tree record: {e}"
+                        )));
                     }
                 }
             } else {
                 None
             };
             if let Err(e) = self.bus.tree_put(&rec).await {
-                return Outcome::PrepFailed(format!(
+                return Err(Outcome::PrepFailed(format!(
                     "registering the task's families and class: {e}"
-                ));
+                )));
+            }
+            if rec.review && rec.task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0 {
+                draft.audit_tree = Some((&rec).into());
             }
         }
         let session_key = r
             .profile
             .as_ref()
             .map_or_else(|| r.runtime.to_string(), |p| format!("{}@{p}", r.runtime));
-        let resume = file
-            .as_ref()
-            .and_then(|f| f.sessions.get(&session_key))
-            .cloned();
         // An implementor tree whose branch the bridge commits (PROTO-28): the turn stamp is
         // recorded first, and what the last step held opens the prompt.
         let work = match (&job.target, file.as_ref()) {
@@ -932,19 +1057,68 @@ impl<B: BusApi> Execution<'_, B> {
                 match tokio::task::spawn_blocking(move || trees.work_begin(&d, stamp)).await {
                     Ok(Ok(rec)) => Some(rec),
                     Ok(Err(e)) => {
-                        return Outcome::PrepFailed(format!(
+                        return Err(Outcome::PrepFailed(format!(
                             "recording the turn stamp: {}",
                             single_line(&e.to_string(), 512)
-                        ));
+                        )));
                     }
-                    Err(e) => return Outcome::PrepFailed(single_line(&e.to_string(), 512)),
+                    Err(e) => return Err(Outcome::PrepFailed(single_line(&e.to_string(), 512))),
                 }
             }
             _ => None,
         };
+
+        Ok(Checkout {
+            dir,
+            held,
+            _set_locks,
+            file,
+            set_trees,
+            pushed_pr_head,
+            r,
+            auth,
+            cwd,
+            writable,
+            added_author,
+            session_key,
+            work,
+        })
+    }
+}
+
+impl<B: PromptBus + NoteBus, H: LaunchHost> Execution<'_, B, H> {
+    async fn launch(
+        &self,
+        job: &mut Job,
+        draft: &mut Draft,
+        checkout: &Checkout,
+    ) -> Result<Launched, Outcome> {
+        let Checkout {
+            dir,
+            held,
+            file,
+            set_trees,
+            pushed_pr_head,
+            r,
+            auth,
+            cwd,
+            writable,
+            added_author,
+            session_key,
+            work,
+            ..
+        } = checkout;
+        let turn_id = job.turn_id.as_str();
+        let seat = &job.seat;
+        let name = seat.name().clone();
+        let resume = file.as_ref().and_then(|f| f.sessions.get(session_key));
+        let class = file.as_ref().and_then(|f| f.class);
         let tick_items: Vec<_> = job.tick_notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
         let items: Vec<prompt::Item> = job.notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
-        let controller = self.cfg.controller().ok();
+        let controller_seat = self
+            .cfg
+            .controller()
+            .map_err(|e| Outcome::PrepFailed(e.to_string()))?;
         let author_checklist = if seat.config().role == Role::Implementor {
             prompt::load_author_checklist(
                 self.bus,
@@ -980,19 +1154,14 @@ impl<B: BusApi> Execution<'_, B> {
         }
         // A controller's batch carries the failed runs since its last clean turn
         // (hgl-ai#1023); the cursor moves only once this turn completes cleanly.
-        let failed_events = if seat.config().role == Role::Controller {
-            self.host.controller_failed_events(&name).await
+        let (failed_events, soft_limit_events) = if seat.config().role == Role::Controller {
+            self.host.controller_batch(&name).await
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         if let Some((seq, at, _)) = failed_events.last() {
             draft.failed_cursor = Some((*seq, *at));
         }
-        let soft_limit_events = if seat.config().role == Role::Controller {
-            self.host.controller_soft_limit_events(&name).await
-        } else {
-            Vec::new()
-        };
         if let Some((seq, at, _)) = soft_limit_events.last() {
             draft.soft_limit_cursor = Some((*seq, *at));
         }
@@ -1001,7 +1170,7 @@ impl<B: BusApi> Execution<'_, B> {
                 deferred: &tick_items,
                 host: &self.cfg.host,
                 seat: &name,
-                controller: controller.as_ref(),
+                controller: Some(&controller_seat),
                 role: seat.config().role,
                 runtime: r.runtime,
                 family: r.family,
@@ -1023,7 +1192,7 @@ impl<B: BusApi> Execution<'_, B> {
                 resolved_receipts: &job.resolved_receipts,
                 builder_worktree: self.cfg.builder.worktree,
                 seat_builds: seat_builds.as_deref(),
-                set: &set_trees,
+                set: set_trees,
             },
             &items,
         );
@@ -1035,13 +1204,13 @@ impl<B: BusApi> Execution<'_, B> {
             .unwrap_or_else(|| PathBuf::from(r.runtime.as_str()));
         let input = TurnInput {
             prompt: &text,
-            resolved: &r,
-            resume: resume.as_deref(),
-            cwd: &cwd,
-            writable: &writable,
+            resolved: r,
+            resume: resume.map(String::as_str),
+            cwd,
+            writable,
             capture: draft.capture,
         };
-        let mut turn = Turn::new(&auth, &program, &input);
+        let mut turn = Turn::new(auth, &program, &input);
         let spec = &mut turn.spec;
         let env: [(&str, OsString); 5] = [
             ("TMPDIR", dir.join("tmp").into()),
@@ -1068,15 +1237,15 @@ impl<B: BusApi> Execution<'_, B> {
         // turn submits a draft here, and the bridge stamps the headers it knows.
         let endpoint = match hgl_ai_bridge::note_send::Endpoint::bind().await {
             Ok(endpoint) => endpoint,
-            Err(e) => return Outcome::PrepFailed(format!("the note send endpoint: {e}")),
+            Err(e) => return Err(Outcome::PrepFailed(format!("the note send endpoint: {e}"))),
         };
-        let controller_seat = match self.cfg.controller() {
-            Ok(controller) => controller,
-            Err(e) => return Outcome::PrepFailed(format!("github.controller: {e}")),
-        };
-        let coord = Seat::new(&self.cfg.github.coord_seat)
-            .ok()
-            .filter(|coord| !coord.is_reserved() && *coord != controller_seat);
+        let ready_destination = file.as_ref().map(|task| {
+            self.cfg
+                .github
+                .review_destination(&task.repo, &controller_seat)
+                .map_err(|e| e.to_string())
+        });
+        let coord = self.cfg.github.coordinator(false).ok();
         let mut repo_owners = std::collections::BTreeMap::new();
         for repo in &self.cfg.github.repos {
             repo_owners.insert(
@@ -1090,7 +1259,7 @@ impl<B: BusApi> Execution<'_, B> {
                 resolved_repo_owner(self.cfg, &f.repo),
             );
         }
-        for (_, t) in &set_trees {
+        for (_, t) in set_trees {
             repo_owners.insert(
                 hgl_ai_proto::repo_key(&t.repo),
                 resolved_repo_owner(self.cfg, &t.repo),
@@ -1113,8 +1282,9 @@ impl<B: BusApi> Execution<'_, B> {
             runtime: r.runtime.as_str().to_string(),
             controller: controller_seat,
             coord,
+            ready_destination,
             land_check: self.land_check.clone(),
-            triage: seat.config().role == Role::Triage,
+            role: seat.config().role,
             handed_on: Default::default(),
             ready_sent: Default::default(),
         };
@@ -1126,6 +1296,12 @@ impl<B: BusApi> Execution<'_, B> {
             hgl_ai_bridge::note_send::TOKEN_ENV.into(),
             endpoint.token().into(),
         ));
+        if turn_send.ready_destination.is_some() {
+            spec.env.push((
+                hgl_ai_bridge::note_send::ROUTES_READY_ENV.into(),
+                "1".into(),
+            ));
+        }
         let mem_gb = seat.config().memcap_gb.unwrap_or(self.cfg.limits.memcap_gb);
         let stem = format!("{}-{}", hgl_ai_proto::utc_now_stamp(), session_key);
         let (out_log, err_log) = open_logs(&dir.join("log"), &stem, self.opts.keep_logs);
@@ -1137,24 +1313,10 @@ impl<B: BusApi> Execution<'_, B> {
         // its record; the CLI audit uses the marker's presence.
         let marker = turn_id.to_string();
         // A previous turn's audit lines must never be read as this turn's actions.
-        record::reset_audit(&dir);
-        let before = if added_author { clean_head(&cwd) } else { None };
+        record::reset_audit(dir);
+        let before = if *added_author { clean_head(cwd) } else { None };
         // Running from here: the task is valid, its tree ready and its lock ours (hgl-ai#173).
-        let _running = self.host.mark_turn(
-            &job.seat,
-            &job.target,
-            job.notes.iter().map(|n| n.0).max(),
-            draft.runbook.clone(),
-        );
-        if self.cfg.power.can_sleep
-            && !self
-                .host
-                .power_event(hgl_ai_bus::power::PowerEvent::Heartbeat)
-                .await
-                .is_ok_and(|p| p.awake())
-        {
-            return Outcome::Busy("waiting for an awake claim".into());
-        }
+        let _running = self.host.start_turn(job, draft).await?;
         let launch = seats::seatbelt::LaunchOptions::new(
             self.opts.require_seatbelt,
             &program,
@@ -1165,15 +1327,15 @@ impl<B: BusApi> Execution<'_, B> {
             self.opts.scripted_cli_root.as_deref(),
             crate::tests::scripted_seat,
         );
-        let sandbox = match turn.sandbox(self.cfg, &launch, &dir, &writable) {
+        let sandbox = match turn.sandbox(self.cfg, &launch, dir, writable) {
             Ok(sandbox) => sandbox,
             Err(e) => {
                 // A missing agent cannot acquire a program grant. Keep the same
                 // terminal outcome as a direct spawn instead of retrying setup.
-                return match proc::missing_program(&turn.spec) {
+                return Err(match proc::missing_program(&turn.spec) {
                     Some(why) => Outcome::CannotStart(why),
                     None => Outcome::PrepFailed(format!("Seatbelt seat: {e}")),
-                };
+                });
             }
         };
         // The note that started the turn and its task, as its events name them.
@@ -1188,11 +1350,7 @@ impl<B: BusApi> Execution<'_, B> {
         };
         // The agent and its note send endpoint run together. Both finish before
         // the bridge records the result and releases the checkout lock.
-        let TurnOutput {
-            run,
-            parsed,
-            captured,
-        } = {
+        let output = {
             #[cfg(not(test))]
             let live = LiveCapture::default();
             #[cfg(test)]
@@ -1211,7 +1369,7 @@ impl<B: BusApi> Execution<'_, B> {
                 TurnRun {
                     limits,
                     stop: job.stop.clone(),
-                    lock: &held,
+                    lock: held,
                     marker: &marker,
                     slot: &job.slot,
                     out_log,
@@ -1219,6 +1377,13 @@ impl<B: BusApi> Execution<'_, B> {
                     live: &live,
                 },
             );
+            #[cfg(test)]
+            let run = async {
+                match self.launcher {
+                    Some(launch) => launch(&turn.spec, r.runtime, draft.capture),
+                    None => run.await,
+                }
+            };
             // The soft limit counts from the same start as the hard one (hgl-ai#1572).
             let soft = self.opts.turn_soft_timeout;
             let control = soft_limit::Control {
@@ -1243,7 +1408,7 @@ impl<B: BusApi> Execution<'_, B> {
                         self.opts.turn_timeout,
                         file.as_ref(),
                         &live.so_far(),
-                        &record::read_audit(&dir),
+                        &record::read_audit(dir),
                         Some(&dir.to_string_lossy()),
                     );
                     soft_limit::event(
@@ -1260,7 +1425,7 @@ impl<B: BusApi> Execution<'_, B> {
             let (send_stop, send_stopped) = watch::channel(false);
             let handler = crate::note_send::TurnHandler {
                 context: &turn_send,
-                assignments: self.assignments.map(|publish| (self.cfg, publish)),
+                publishers: self.publishers.map(|publish| (self.cfg, publish)),
                 bus: self.bus,
                 review: self.review_importer.zip(file.as_ref().filter(|file| {
                     sandbox.is_some()
@@ -1291,6 +1456,57 @@ impl<B: BusApi> Execution<'_, B> {
             run
         };
         drop(endpoint);
+        Ok(Launched {
+            output,
+            turn_send,
+            before,
+            note,
+            mem_gb,
+            sandboxed: sandbox.is_some(),
+            _running,
+        })
+    }
+}
+
+impl<B: CompletionBus, H: TreeLocks> Execution<'_, B, H> {
+    async fn complete(
+        &self,
+        job: &Job,
+        draft: &mut Draft,
+        checkout: Checkout,
+        launched: Launched,
+    ) -> Outcome {
+        let Checkout {
+            dir,
+            held,
+            _set_locks,
+            mut file,
+            r,
+            auth,
+            cwd,
+            added_author,
+            session_key,
+            work,
+            ..
+        } = checkout;
+        let Launched {
+            output:
+                TurnOutput {
+                    run,
+                    parsed,
+                    captured,
+                },
+            turn_send,
+            before,
+            note,
+            mem_gb,
+            sandboxed,
+            _running,
+        } = launched;
+        let seat = &job.seat;
+        let name = seat.name().clone();
+        let task = job.target.task().cloned();
+        let turn_id = job.turn_id.as_str();
         draft.set_captured(captured);
         draft.add_audit(record::read_audit(&dir));
         // Tracked beside the audit, which is bounded for display (hgl-ai#1864).
@@ -1361,29 +1577,7 @@ impl<B: BusApi> Execution<'_, B> {
             && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, f)
         {
             // The dispatch hold defers forge lookups; the pushed branch needs none.
-            let proof = if job.hold.is_none() {
-                let lookup = self.deps.title.clone();
-                let repo = task.repo.clone();
-                let candidate = branch.clone();
-                let task_issue = task.issue;
-                let prs = named_prs(&job.notes, &repo);
-                let registered = f.branch.clone();
-                tokio::task::spawn_blocking(move || {
-                    adoption_proof(
-                        lookup.as_ref(),
-                        &repo,
-                        task_issue,
-                        &candidate,
-                        &prs,
-                        registered.as_deref(),
-                    )
-                })
-                .await
-                .ok()
-                .flatten()
-            } else {
-                None
-            };
+            let proof = self.prove_branch(job, task, f, &branch).await;
             let key = self.trees.record(&dir, f, 0).key();
             let size_dir = dir.clone();
             let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
@@ -1462,11 +1656,11 @@ impl<B: BusApi> Execution<'_, B> {
             None
         };
         if run.reaped {
-            if let Err(error) = crate::cleanup::stop_tree_runs(self.host, &name, &dir).await {
+            if let Err(error) = self.host.stop_tree_runs(&name, &dir).await {
                 tracing::warn!(seat = %name, %error, "reconciling turn builds");
             }
         } else {
-            tracing::error!(seat = %name, "a process of the turn survived; the turn lock stays held by it");
+            tracing::error!(seat = %name, "turn cleanup unverified, skipping commit and push");
         }
         drop(held);
         let ready_check_error = if let (Some(push_state), Some(f)) = (push_check, file.as_ref()) {
@@ -1487,7 +1681,7 @@ impl<B: BusApi> Execution<'_, B> {
                 family: r.family,
                 model: r.model.clone(),
                 at: hgl_ai_proto::utc_now_stamp(),
-                id: marker.clone(),
+                id: turn_id.into(),
             });
             if !matches!(auth, TurnAuth::Provider(_))
                 && (matches!(auth, TurnAuth::Native) || refusal.is_some())
@@ -1517,7 +1711,7 @@ impl<B: BusApi> Execution<'_, B> {
                 input_tokens: parsed.input_tokens,
                 output_tokens: parsed.output_tokens,
             };
-            if let Err(e) = self.bus.provider_turn(&event, &marker).await {
+            if let Err(e) = self.bus.provider_turn(&event, turn_id).await {
                 tracing::warn!(seat = %name, "publishing provider usage: {e}");
             }
         }
@@ -1601,13 +1795,8 @@ impl<B: BusApi> Execution<'_, B> {
                 }
             }
             Ended::Exited(code) => {
-                let why = seats::exit_diagnostic(
-                    r.runtime,
-                    code,
-                    &err,
-                    &run.stderr_tail,
-                    sandbox.is_some(),
-                );
+                let why =
+                    seats::exit_diagnostic(r.runtime, code, &err, &run.stderr_tail, sandboxed);
                 fail(
                     why,
                     Ending::Crashed {
@@ -1617,19 +1806,6 @@ impl<B: BusApi> Execution<'_, B> {
                 )
             }
         }
-    }
-
-    /// The recipient for a turn-end Ready note: the coordinator when `repo` routes
-    /// notes automatically, otherwise the controller (matching `routing::redirect`).
-    fn ready_recipient(&self, repo: &str, controller: &Seat) -> Seat {
-        if self.cfg.github.routes_notes(repo)
-            && let Ok(coord) = Seat::new(&self.cfg.github.coord_seat)
-            && !coord.is_reserved()
-            && coord != *controller
-        {
-            return coord;
-        }
-        controller.clone()
     }
 
     /// At an otherwise successful implementor task turn end, check whether a standing fleet
@@ -1647,8 +1823,15 @@ impl<B: BusApi> Execution<'_, B> {
         notes: &[(u64, u64, Note)],
         push_state: Result<crate::note_checks::PushState, String>,
     ) -> Option<String> {
-        let recipient = self.ready_recipient(&f.repo, &turn_send.controller);
-        let repo_owner = resolved_repo_owner(self.cfg, &f.repo);
+        let destination = turn_send
+            .ready_destination
+            .as_ref()
+            .expect("implementor task");
+        let recipient = match destination {
+            Ok(seat) => seat.as_str(),
+            Err(why) => why.as_str(),
+        };
+        let repo_owner = turn_send.owner_for(&f.repo);
         let branch_label = f
             .branch
             .as_deref()
@@ -1658,7 +1841,7 @@ impl<B: BusApi> Execution<'_, B> {
             Ok(crate::note_checks::PushState::Pushed(head)) => head,
             Ok(crate::note_checks::PushState::NotPushed) => return None,
             Err(why) => {
-                let hints = collect_pr_hints(&f.repo, f.issue, &repo_owner, notes, &[]);
+                let hints = collect_pr_hints(&f.repo, f.issue, repo_owner, notes, &[]);
                 return Some(format!(
                     "Ready send unverified for {}#{} (branch {branch_label}, recipient {recipient}{}): {}",
                     f.repo,
@@ -1670,7 +1853,7 @@ impl<B: BusApi> Execution<'_, B> {
         };
         let branch = f.branch.clone().filter(|b| !b.is_empty())?;
         let confirmed_prs = turn_send.confirmed_ready_prs_for(&f.repo, &head);
-        let hints = collect_pr_hints(&f.repo, f.issue, &repo_owner, notes, &confirmed_prs);
+        let hints = collect_pr_hints(&f.repo, f.issue, repo_owner, notes, &confirmed_prs);
         let hints_text = format_pr_hints(&f.repo, f.issue, &hints);
         // Recheck the current hold right before any forge call; skip forge under hold.
         match self.bus.state_get("hold").await {
@@ -1695,7 +1878,7 @@ impl<B: BusApi> Execution<'_, B> {
             }
             Ok(None) => {}
         }
-        let lookup = self.deps.title.clone();
+        let lookup = self.deps.ready.clone();
         let repo = f.repo.clone();
         let branch_for_lookup = branch.clone();
         let head_for_lookup = head.clone();
@@ -1736,17 +1919,7 @@ impl<B: BusApi> Execution<'_, B> {
                 ));
             }
         };
-        if turn_send.has_confirmed_ready_for(&f.repo, posted.pr, &posted.head, &recipient) {
-            return None;
-        }
-        let confirmed = match turn_send.confirmed_ready_summary() {
-            Some(summary) => format!("this turn confirmed {summary}"),
-            None => "this turn confirmed no matching Ready".to_string(),
-        };
-        Some(format!(
-            "standing Ready on {}#{} at {}: missing or unconfirmed Ready note send to {recipient} ({confirmed})",
-            f.repo, posted.pr, posted.head,
-        ))
+        turn_send.unconfirmed_ready(&f.repo, &posted)
     }
 
     /// The rule a passing cause is retried by, if the configuration writes one
@@ -1796,7 +1969,6 @@ fn collect_pr_hints(
 }
 
 fn extract_repo_pr_refs(body: &str, expected_owner: &str, expected_repo: &str) -> Vec<u64> {
-    let want_repo = hgl_ai_proto::repo_key(expected_repo);
     let mut out = Vec::new();
     for raw in body.split_whitespace() {
         let token = raw.trim_matches(|c: char| {
@@ -1805,33 +1977,9 @@ fn extract_repo_pr_refs(body: &str, expected_owner: &str, expected_repo: &str) -
                 '(' | ')' | '[' | ']' | ',' | ';' | '.' | ':' | '\'' | '"'
             )
         });
-        let Some((repo_part, num_part)) = token.split_once('#') else {
-            continue;
-        };
-        let Ok(n) = num_part.parse::<u64>() else {
-            continue;
-        };
-        if n == 0 {
-            continue;
-        }
-        if !repo_part.is_empty() {
-            let bare = match repo_part.split_once('/') {
-                Some((owner_part, repo_only)) => {
-                    if owner_part.is_empty()
-                        || repo_only.contains('/')
-                        || !owner_part.eq_ignore_ascii_case(expected_owner)
-                    {
-                        continue;
-                    }
-                    repo_only
-                }
-                None => repo_part,
-            };
-            if hgl_ai_proto::repo_key(bare) != want_repo {
-                continue;
-            }
-        }
-        if !out.contains(&n) {
+        if let Some(n) = crate::note_send::ready_pr_number(token, expected_owner, expected_repo)
+            && !out.contains(&n)
+        {
             out.push(n);
         }
     }
@@ -1914,7 +2062,7 @@ fn failure_progress(
     hgl_ai_proto::turns::sanitize_text(&text, None, 2048)
 }
 
-impl<B: BusApi> Execution<'_, B> {
+impl<B, H> Execution<'_, B, H> {
     /// Commit and push what a turn left; the outcome goes to `work.json` and the log.
     async fn work_turn_end(&self, seat: &Seat, dir: &Path, file: &hgl_ai_tree::TaskFile) {
         let rules = match hgl_ai_tree::work::Rules::new(self.cfg) {
@@ -1965,26 +2113,12 @@ fn clean_head(cwd: &Path) -> Option<Vec<u8>> {
     git(&["rev-parse", "HEAD"])
 }
 
-/// Take `<dir>/turn.lock`, or the `Busy` outcome when another process holds it.
-async fn take_lock(dir: &Path) -> Result<FileLock, Outcome> {
-    let p = dir.join(lock::TURN_LOCK);
-    match FileLock::turn_patiently(&p).await {
-        Ok(Some(l)) => Ok(l),
-        Ok(None) => Err(Outcome::Busy(lock::holders(&p))),
-        Err(e) => Err(Outcome::PrepFailed(format!("{}: {e}", p.display()))),
-    }
-}
-
-fn same_file(l: &FileLock, p: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(p).is_ok_and(|m| l.id() == Some((m.dev(), m.ino())))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (l, p);
-        true
+/// Take the name's lock before creating or replacing the checkout.
+async fn take_lock(root: &Path, dir: &Path) -> Result<FileLock, Outcome> {
+    match FileLock::turn(root, dir, Purpose::Start).await {
+        Ok(TurnLock::Taken(l)) => Ok(l),
+        Ok(TurnLock::Busy(why)) => Err(Outcome::Busy(why)),
+        Err(e) => Err(Outcome::PrepFailed(format!("{}: {e}", dir.display()))),
     }
 }
 
@@ -2467,6 +2601,8 @@ mod tests {
                 closed: Arc::new(|_: &str, _: u64, _: bool| Some(false)),
                 pr: Arc::new(NoPulls),
                 title: Arc::new(|_: &str, _: u64| Ok("t".into())),
+                pulls: Arc::new(hgl_ai_tree::stale::Unknown),
+                ready: Arc::new(hgl_ai_tree::stale::Unknown),
             },
         );
         for kind in [

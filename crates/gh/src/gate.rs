@@ -5,8 +5,8 @@
 //!   that bringing it up to date made;
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
-//! - unless exempt, it has a clean review receipt (PROTO-19) from a model family none of the
-//!   task's authors used (ROLE-11), read from the hub. The PR ledger must name its task;
+//! - unless exempt, it has the ROLE-11 reviews (Sol then, unless simple, Astra for
+//!   GPT work, an independent family otherwise). The PR ledger must name its task;
 //!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
 //!   PR's current branch. It can keep its parent's receipt if updating from main only brings
 //!   in unrelated paths. For hgl-ai, Git verifies receipt carry through merges from main,
@@ -32,13 +32,14 @@ pub(crate) use crate::land::check as land_check;
 pub(crate) mod carry;
 pub(crate) mod clean;
 pub(crate) mod generated;
+pub(crate) mod order;
 pub(crate) mod owner_questions;
 pub(crate) mod policy;
 pub(crate) mod signoff;
 pub(crate) mod stack;
 pub(crate) mod waiver;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::redact::single_line;
@@ -237,8 +238,10 @@ pub struct Facts {
     /// `signoff_paths` ([`signoff::needed`]); `Err`: why they were not read.
     pub signoff_files: Option<std::result::Result<Vec<forge::ChangedPath>, String>>,
     pub(crate) owner_question: Option<Option<owner_questions::OwnerQuestion>>,
+    pub author_seats: BTreeSet<String>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
+    pub simple: bool,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
     pub receipt_carry: Option<std::result::Result<Option<Vec<String>>, String>>,
     /// Only requested after the other carry rules have failed.
@@ -294,6 +297,8 @@ pub(crate) use hgl_ai_forge::RECEIPT_CARRY_REPO;
 pub struct Opts {
     /// Main pinned by the fixed-command helper. Its requested head can advance by a verified update.
     pub pinned_main: Option<[u8; 40]>,
+    /// The service's checked trigger and local Git result (#2120).
+    pub checked_ask: Option<crate::land::service::CheckedAsk>,
     /// Evaluate explicit failures even while review or receipt carry is pending.
     pub train: bool,
     pub hygiene_read: bool,
@@ -911,7 +916,11 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let mut generated_line = None;
     let mut patch = None;
     if needs_receipt {
-        let authors = need!(f.authors, Need::Authors);
+        let mut excluded = need!(f.authors, Need::Authors).clone();
+        if let (Ok(families), Some(signoff)) = (&mut excluded, &f.signoff) {
+            signoff.add_families(families);
+        }
+        let authors = &excluded;
         let receipts = need!(f.receipts, Need::Receipts);
         match explain_receipt(authors, receipts, head, evidence.at_head()) {
             Ok(r) => line.push_str(&format!(
@@ -1133,7 +1142,10 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             }
         };
     }
-    if ms == "DIRTY" || f.train_conflict {
+    let git_clean = opts
+        .checked_ask
+        .is_some_and(|proof| proof.git_clean(head, main));
+    if (ms == "DIRTY" && !git_clean) || f.train_conflict {
         return done(Kind::Conflict, format!("{line} conflicts CONFLICT"), false);
     }
     if rules.verdicts_skipped {
@@ -1233,7 +1245,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             false,
         );
     }
-    if pr.mergeable != Some(true) {
+    if pr.mergeable != Some(true) && !git_clean {
         let m = match pr.mergeable {
             None => "not computed yet",
             _ => "false",
@@ -1393,19 +1405,48 @@ fn review_evidence(f: &Facts) -> policy::Reviews<'_> {
         .as_ref()
         .and_then(|r| r.as_deref().ok())
         .unwrap_or_default();
-    let mut reviews = policy::Reviews::default();
-    if let Some(Ok(receipts)) = &f.receipts {
-        for (index, r) in receipts.iter().enumerate() {
-            let head = r.receipt.head.as_str();
-            if r.receipt.reviewer.as_str() == r.sender && hgl_ai_proto::check_head(head).is_ok() {
-                reviews.record(
-                    head,
-                    index as u64,
-                    index,
-                    r.receipt.verdict,
-                    independent_clean(r, authors),
-                );
-            }
+    let receipts = f
+        .receipts
+        .as_ref()
+        .and_then(|r| r.as_deref().ok())
+        .unwrap_or_default();
+    judge_reviews(
+        authors,
+        &f.author_seats,
+        f.simple,
+        f.signoff.as_ref(),
+        receipts,
+    )
+}
+
+fn judge_reviews<'a>(
+    authors: &[Family],
+    author_seats: &BTreeSet<String>,
+    simple: bool,
+    signoff: Option<&signoff::Signoff>,
+    receipts: &'a [SeenReceipt],
+) -> policy::Reviews<'a> {
+    let mut reviews = policy::Reviews::new(policy::Rule::for_authors(authors, simple));
+    let mut excluded = policy::exclusions(authors);
+    if let Some(signoff::Signoff::Architect(signers)) = signoff {
+        excluded.extend(signers);
+    }
+    for (index, r) in receipts.iter().enumerate() {
+        let head = r.receipt.head.as_str();
+        if r.receipt.reviewer.as_str() == r.sender && hgl_ai_proto::check_head(head).is_ok() {
+            reviews.record(
+                head,
+                index as u64,
+                index,
+                r.receipt.verdict,
+                !authors.is_empty()
+                    && !author_seats.contains(&r.sender)
+                    && policy::independent(r.receipt.family, &excluded),
+                (
+                    policy::Model::parse(r.receipt.family, &r.receipt.model),
+                    &r.sender,
+                ),
+            );
         }
     }
     reviews
@@ -1782,9 +1823,7 @@ pub(crate) async fn review_carries_to<G: Gh>(
     .is_some())
 }
 
-/// ROLE-11 over what was read: a clean receipt for the given head, sent by the reviewer it
-/// names, from a family none of the authors used. Else why not, and whether waiting may
-/// bring one.
+/// Explain the ROLE-11 decision and whether waiting may bring the missing review.
 fn explain_receipt<'a>(
     authors: &std::result::Result<Vec<Family>, String>,
     receipts: &'a std::result::Result<Vec<SeenReceipt>, String>,
@@ -1824,6 +1863,8 @@ fn explain_receipt<'a>(
     }
     let why = if review.verdict() == Some(Verdict::Findings) {
         "ROLE-11: the receipts at the head have findings".to_string()
+    } else if let Some(missing) = review.missing() {
+        return Err((format!("ROLE-11: {missing}"), true));
     } else if !at_head.is_empty() {
         format!(
             "ROLE-11: the clean receipts at the head are from the authors' family ({}); another family must review",
@@ -2016,12 +2057,9 @@ const RECEIPT_WINDOW: usize = 1000;
 /// The review receipts for `repo` #`pr` among the controller's notes on the hub (HGL_NOTES
 /// keeps 14 days): `receipt` notes whose body holds PROTO-19 JSON for this pull request.
 pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Vec<SeenReceipt>> {
-    let hosts = bus.hosts().await?;
+    let seats = land_check::Seats::from_hosts(&bus.hosts().await?);
     let owner = s.owner_for(repo);
-    let mut out = read_receipts_for_owner(bus, s, owner, |r| {
-        r.kind == ReceiptKind::Review && state::reviewer_family_matches(&hosts, r) != Some(false)
-    })
-    .await?;
+    let mut out = read_receipts_for_owner(bus, s, owner, |n, r| seats.accepts_review(n, r)).await?;
     out.retain(|r| r.receipt.repo == repo && r.receipt.pr == pr);
     Ok(out)
 }
@@ -2054,17 +2092,14 @@ async fn receipts_on_main_with_forge<F: Forge>(
 
 /// The review receipts of every pull request, as [`receipts`] reads them.
 pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenReceipt>> {
-    let hosts = bus.hosts().await?;
-    read_receipts(bus, s, |r| {
-        r.kind == ReceiptKind::Review && state::reviewer_family_matches(&hosts, r) != Some(false)
-    })
-    .await
+    let seats = land_check::Seats::from_hosts(&bus.hosts().await?);
+    read_receipts(bus, s, |n, r| seats.accepts_review(n, r)).await
 }
 
 async fn read_receipts(
     bus: &Bus,
     s: &Settings,
-    eligible: impl Fn(&ReviewReceipt) -> bool + Send,
+    eligible: impl Fn(&hgl_ai_bus::StreamNote, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
     read_receipts_for_owner(bus, s, &s.owner, eligible).await
 }
@@ -2073,14 +2108,12 @@ async fn read_receipts_for_owner(
     bus: &Bus,
     s: &Settings,
     owner: &str,
-    eligible: impl Fn(&ReviewReceipt) -> bool + Send,
+    eligible: impl Fn(&hgl_ai_bus::StreamNote, &ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
     let mut out: Vec<(u64, SeenReceipt)> = Vec::new();
+    let mut sources = BTreeSet::new();
     let mut from = 1;
-    let mut seats = vec![s.controller.clone()];
-    if s.coord_seat != s.controller && !s.coord_seat.is_reserved() {
-        seats.push(s.coord_seat.clone());
-    }
+    let seats = s.review_inboxes();
     loop {
         let (got, last) = bus.read_page(&seats, from, RECEIPT_WINDOW).await?;
         // Page by delivery sequence, but judge reviews by source sequence.
@@ -2091,7 +2124,7 @@ async fn read_receipts_for_owner(
         from = last + 1;
         for sn in got {
             let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
-            if let Some(r) = receipt.filter(&eligible) {
+            if let Some(r) = receipt.filter(|r| eligible(&sn, r)) {
                 let seq = if r.kind == ReceiptKind::Review {
                     state::review_sequence(sn.seq, sn.msg_id.as_deref())
                 } else {
@@ -2103,7 +2136,11 @@ async fn read_receipts_for_owner(
                 };
                 // A genuine reissue can supersede a finding. A delayed copy
                 // must neither supersede it nor roll back a newer reissue.
-                if let Some((latest, _)) = out.iter_mut().find(|(_, prior)| *prior == seen) {
+                if seen.receipt.kind == ReceiptKind::Review {
+                    if sources.insert(seq) {
+                        out.push((seq, seen));
+                    }
+                } else if let Some((latest, _)) = out.iter_mut().find(|(_, prior)| *prior == seen) {
                     *latest = (*latest).max(seq);
                 } else {
                     out.push((seq, seen));
@@ -2145,8 +2182,21 @@ async fn fill<F: Forge>(
             f.behind = Some(forge.commits_behind(repo, &head, main).await?);
         }
         Need::Predecessor => {
+            let preference = match bus {
+                Some(bus) => order::Preference::for_gate(bus, repo, s.train_allowed(repo)).await?,
+                None => order::Preference::default(),
+            };
             f.predecessor = Some(
-                stack::predecessor(forge, repo, n, &head, main, f.verdict_base.as_deref()).await?,
+                stack::predecessor(
+                    forge,
+                    repo,
+                    n,
+                    &head,
+                    main,
+                    f.verdict_base.as_deref(),
+                    &preference,
+                )
+                .await?,
             );
         }
         Need::Parents => {
@@ -2188,10 +2238,11 @@ async fn fill<F: Forge>(
             );
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
-                let st = Box::pin(crate::builds::verdict_state_with(
+                let st = Box::pin(crate::builds::verdict_state_checked(
                     bus,
                     requests,
                     Some(&trees),
+                    Some(forge),
                     repo,
                     n,
                     name,
@@ -2280,13 +2331,21 @@ async fn fill<F: Forge>(
         Need::Authors => {
             f.authors = Some(match bus {
                 Some(b) => {
-                    match crate::authors::authors(b, repo, f.pr.number, &f.pr.branch, closes).await
-                    {
-                        Ok(mut families) => {
-                            if let Some(signoff) = &f.signoff {
-                                signoff.add_families(&mut families);
-                            }
-                            Ok(families)
+                    match crate::authors::bound(b, repo, f.pr.number, &f.pr.branch, closes).await {
+                        Ok(bound) => {
+                            f.author_seats = bound.seats;
+                            f.simple = policy::gpt(&bound.families)
+                                && Box::pin(policy::simple(
+                                    forge,
+                                    s,
+                                    repo,
+                                    f.pr.number,
+                                    &bound.tasks,
+                                    f.main.as_deref(),
+                                    &head,
+                                ))
+                                .await?;
+                            Ok(bound.families)
                         }
                         Err(Error::Invalid(error)) if error == crate::authors::TASK_UNKNOWN => {
                             Err(error)
@@ -3080,6 +3139,11 @@ async fn evaluate_with<F: Forge>(
                     opts,
                     lock,
                     f.declared_closing.as_deref().unwrap_or(&[]),
+                    DispatchReview {
+                        settings: s,
+                        facts: &f,
+                        closes: opts.closes,
+                    },
                 ));
                 let r = crate::land::report_wait(
                     merging,
@@ -3159,6 +3223,67 @@ pub async fn interruptible<T, S>(
         .await
 }
 
+/// Bind the fresh ROLE-11 decision to the last forge dispatch check.
+pub(crate) struct DispatchReview<'a> {
+    pub settings: &'a Settings,
+    pub facts: &'a Facts,
+    pub closes: Option<u64>,
+}
+
+impl DispatchReview<'_> {
+    pub async fn confirm(
+        &self,
+        forge: &impl Forge,
+        bus: &Bus,
+        repo: &str,
+        main: &str,
+    ) -> Result<Option<policy::SolApproval>> {
+        let f = self.facts;
+        let Some(Ok(authors)) = &f.authors else {
+            return Ok(None);
+        };
+        let pr = f.pr.number;
+        let bound = crate::authors::bound(bus, repo, pr, &f.pr.branch, self.closes).await?;
+        if bound.families != *authors {
+            return Err(crate::invalid("ROLE-11 authors changed before dispatch"));
+        }
+        let mut approval = None;
+        if policy::gpt(authors) {
+            let head = &f.pr.head;
+            let simple = policy::simple(
+                forge,
+                self.settings,
+                repo,
+                pr,
+                &bound.tasks,
+                Some(main),
+                head,
+            )
+            .await?;
+            let seen = receipts(bus, self.settings, repo, pr).await?;
+            let eligible = stack::eligible_receipts(forge, repo, main, seen).await?;
+            let review =
+                judge_reviews(authors, &bound.seats, simple, f.signoff.as_ref(), &eligible)
+                    .at(head);
+            if review.verdict() != Some(Verdict::Clean) {
+                return Err(crate::invalid(
+                    "ROLE-11 review requirement or receipts changed before dispatch",
+                ));
+            }
+            if let Some(i) = review.sol_only() {
+                let clean = &eligible[i];
+                approval = Some(policy::SolApproval {
+                    main: main.to_owned(),
+                    head: head.clone(),
+                    reviewer: clean.sender.clone(),
+                    model: clean.receipt.model.clone(),
+                });
+            }
+        }
+        Ok(approval)
+    }
+}
+
 /// The gate's merge, from read point 2 to the record of what it came to (hgl-ai#123, the
 /// fencing design). Every record change is fenced by the landing lock: once another holder
 /// has written its epoch, it fails ([`Error::LeaseLost`]) and nothing more is written. The
@@ -3181,6 +3306,7 @@ async fn merge_step<F: Forge>(
     opts: &Opts,
     lock: Option<&LandLock>,
     declared_closing: &[IssueRef],
+    review: DispatchReview<'_>,
 ) -> Result<Outcome> {
     let head = pr.head.as_str();
     let g = Guard::new(bus, lock.map(|l| l as _));
@@ -3246,10 +3372,6 @@ async fn merge_step<F: Forge>(
     {
         p.hosted_advisory = advisory.map(str::to_owned);
     }
-    let mut rec = match &begun.change {
-        Change::Write(p) => Some(p.as_ref().clone()),
-        _ => record,
-    };
     // The lease's max age, read before the request.
     let lease = match (lock, bus) {
         (Some(_), Some(b)) => Some(b.locks_max_age().await?),
@@ -3265,8 +3387,19 @@ async fn merge_step<F: Forge>(
         Err(Error::Held { until, .. }) => return held(&until),
         Err(e) => return Err(e),
     }
+    if let (Some(previous), Some(bus), Some(lock)) = (&record, bus, lock)
+        && previous.closed_stage.is_some()
+        && !Box::pin(intent::archive_closure(bus, lock, repo, number, previous)).await?
+    {
+        return Landing::Blocked("previous Land ask still active".into())
+            .outcome(repo, number, head);
+    }
     // The intent first, fenced: no request when it cannot be written.
     change(&begun.change).await?;
+    let mut rec = match &begun.change {
+        Change::Write(p) => Some(p.as_ref().clone()),
+        _ => record,
+    };
     if opts.by == Lander::Coordinator {
         let checked = Guarded::new(forge, g);
         let safe = async {
@@ -3325,7 +3458,9 @@ async fn merge_step<F: Forge>(
         bus,
         lock,
         rec.as_ref(),
+        Some(review),
         (opts.by == Lander::Coordinator).then_some((s, repo, opts.closes)),
+        opts.checked_ask.map(|ask| (s, ask)),
         &s.review_bot,
         carried,
         declared_closing,
@@ -3333,6 +3468,12 @@ async fn merge_step<F: Forge>(
     .await
     {
         Ok(a) => a,
+        Err(e @ Error::LandingStopped(_)) if opts.checked_ask.is_some() => {
+            if begun.fresh {
+                change(&Change::Delete).await?;
+            }
+            return Err(e);
+        }
         // Stopped before it was sent: a fresh intent has no request in, and goes; one found
         // there is kept as it was.
         Err(Error::Held { until, .. }) => {
@@ -3356,7 +3497,12 @@ async fn merge_step<F: Forge>(
     // anything else (the poll included), so no later refusal deletes it. Not held: it
     // records what the forge answered. A failure to write it after the forge reported the merge is
     // PARTIAL (rule 0a): the merge is evidenced.
-    if let Some(p) = rec.as_mut() {
+    // A checked Land ask on Forgejo already journaled the exact merge under
+    // this lease before deleting its stage. Do not overwrite it with the
+    // pre-dispatch snapshot, which knows only the head.
+    if let Some(p) = rec.as_mut()
+        && !(opts.checked_ask.is_some() && matches!(first, Merge::Merged { .. }))
+    {
         let c = intent::sent(p, &first, first_request, failure.as_mut());
         if c != Change::Keep {
             // A synchronous success is already evidence. Its fenced sent write
@@ -3644,7 +3790,9 @@ mod tests {
             signoff: None,
             signoff_files: None,
             owner_question: None,
-            authors: Some(Ok(vec![Family::Gpt])),
+            author_seats: Default::default(),
+            authors: Some(Ok(vec![Family::Kimi])),
+            simple: false,
             receipt_carry: None,
             same_patch: None,
             declared: Vec::new(),
@@ -4095,6 +4243,87 @@ mod tests {
         );
     }
 
+    #[test]
+    fn simple_exception_requires_the_same_repository_and_task_number() {
+        let issue = forge::IssueRef::new("owner/demo", 7);
+        let mut task = forge::TierIssue {
+            full_repo: "Owner/Demo".into(),
+            number: 7,
+            is_pull_request: false,
+            labels: vec!["complexity:simple".into()],
+        };
+        assert!(policy::bound_task(&issue, &task));
+        task.number = 8;
+        assert!(!policy::bound_task(&issue, &task));
+        task.number = 7;
+        task.full_repo = "other/demo".into();
+        assert!(!policy::bound_task(&issue, &task));
+    }
+
+    #[test]
+    fn gpt_gate_requires_ordered_clean_rounds_at_the_exact_head() {
+        let mut f = allowed();
+        f.authors = Some(Ok(vec![Family::Gpt]));
+        let mut sol = receipt();
+        sol.family = Family::Gpt;
+        sol.model = "gpt-6.2-sol".into();
+        let mut astra = sol.clone();
+        astra.model = "gpt-6.3-astra".into();
+        astra.reviewer = hgl_ai_proto::Seat::new("r2").unwrap();
+        let mut stale = astra.clone();
+        stale.head = MAIN.into();
+        let mut findings = astra.clone();
+        findings.verdict = Verdict::Findings;
+        let sol = seen("r1", sol);
+        let astra = seen("r2", astra);
+        let rules = settings().gate_rules(REPO);
+        let mut passes = |simple, receipts| {
+            f.simple = simple;
+            f.receipts = Some(Ok(receipts));
+            matches!(
+                decide(&f, REPO, HEAD, &rules, &Opts::default()),
+                Step::Merge(_)
+            )
+        };
+        assert!(passes(true, vec![sol.clone()]));
+        assert!(!passes(true, vec![seen("r1", receipt())]));
+        assert!(!passes(false, vec![sol.clone()]));
+        assert!(!passes(false, vec![astra.clone(), sol.clone()]));
+        assert!(!passes(false, vec![sol.clone(), seen("r2", stale)]));
+        let mut sol_finding = sol.clone();
+        sol_finding.receipt.verdict = Verdict::Findings;
+        assert!(!passes(
+            false,
+            vec![sol.clone(), sol_finding.clone(), astra.clone()]
+        ));
+        assert!(passes(
+            false,
+            vec![sol.clone(), sol_finding, sol.clone(), astra.clone()]
+        ));
+        let mut switched = sol.clone();
+        switched.receipt.model = astra.receipt.model.clone();
+        assert!(!passes(false, vec![sol.clone(), switched.clone()]));
+        // A later Astra from the Sol seat cannot erase the other seat's final.
+        assert!(passes(
+            false,
+            vec![sol.clone(), astra.clone(), switched.clone()]
+        ));
+        let mut sol_b = astra.clone();
+        sol_b.receipt.model = sol.receipt.model.clone();
+        assert!(passes(false, vec![sol.clone(), sol_b, astra.clone()]));
+        assert!(!passes(
+            false,
+            vec![
+                sol.clone(),
+                astra.clone(),
+                seen("r2", findings.clone()),
+                switched
+            ]
+        ));
+        assert!(passes(false, vec![sol.clone(), astra.clone()]));
+        assert!(!passes(false, vec![sol, astra, seen("r2", findings)]));
+    }
+
     /// ROLE-11: a clean receipt for the head asked, from a family none of the authors used.
     #[test]
     fn a_merge_needs_a_clean_receipt_from_another_family() {
@@ -4107,7 +4336,7 @@ mod tests {
             decide(&f, REPO, HEAD, &r, &Opts::default()),
             Step::Need(Need::Authors)
         );
-        f.authors = Some(Ok(vec![Family::Gpt]));
+        f.authors = Some(Ok(vec![Family::Kimi]));
         assert_eq!(
             decide(&f, REPO, HEAD, &r, &Opts::default()),
             Step::Need(Need::Receipts)
@@ -4119,18 +4348,18 @@ mod tests {
         assert!(o.kind == Kind::Blocked && o.retry, "{}", o.line);
         assert!(
             o.line.contains(
-                "no clean review receipt at the head from a family other than the authors' (gpt)"
+                "no clean review receipt at the head from a family other than the authors' (kimi)"
             ),
             "{}",
             o.line
         );
         // From the authors' family: never enough.
-        let mut gpt = receipt();
-        gpt.family = Family::Gpt;
-        f.receipts = Some(Ok(vec![seen("r1", gpt)]));
+        let mut kimi = receipt();
+        kimi.family = Family::Kimi;
+        f.receipts = Some(Ok(vec![seen("r1", kimi)]));
         let o = refused(&f);
         assert!(
-            !o.retry && o.line.contains("from the authors' family (gpt)"),
+            !o.retry && o.line.contains("from the authors' family (kimi)"),
             "{}",
             o.line
         );
@@ -4138,7 +4367,7 @@ mod tests {
         f.receipts = Some(Ok(vec![seen("r1", receipt())]));
         f.authors = Some(Ok(vec![Family::Claude, Family::Gpt]));
         assert!(refused(&f).line.contains("authors' family (claude,gpt)"));
-        f.authors = Some(Ok(vec![Family::Gpt]));
+        f.authors = Some(Ok(vec![Family::Kimi]));
         // Findings, another head, or a receipt naming a reviewer other than its sender.
         let mut bad = receipt();
         bad.verdict = Verdict::Findings;
@@ -4167,7 +4396,7 @@ mod tests {
                 .line
                 .contains("families not read (no hub connection)")
         );
-        f.authors = Some(Ok(vec![Family::Gpt]));
+        f.authors = Some(Ok(vec![Family::Kimi]));
         f.receipts = Some(Err(NO_HUB.into()));
         assert!(
             refused(&f)
@@ -4196,12 +4425,12 @@ mod tests {
         let mut findings = clean_ind.clone();
         findings.verdict = Verdict::Findings;
         let mut clean_author = clean_ind.clone();
-        clean_author.family = Family::Gpt;
+        clean_author.family = Family::Kimi;
         let mut clean_ind_2 = clean_ind.clone();
         clean_ind_2.reviewer = hgl_ai_proto::Seat::new("r2").unwrap();
         clean_ind_2.family = Family::Gemini;
 
-        let authors = Ok(vec![Family::Gpt]);
+        let authors = Ok(vec![Family::Kimi]);
         let r_cf = Ok(vec![
             seen("r1", clean_ind.clone()),
             seen("r1", findings.clone()),
@@ -4312,9 +4541,9 @@ mod tests {
             let receipt = state::bound_receipt("owner", &note, false).unwrap();
             assert_eq!(receipt.repo, "alpha");
             let receipts = Ok(vec![seen("r1", receipt)]);
-            assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, HEAD).is_ok());
+            assert!(receipt_check(&Ok(vec![Family::Gemini]), &receipts, HEAD).is_ok());
             assert!(receipt_check(&Ok(vec![family]), &receipts, HEAD).is_err());
-            assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, MAIN).is_err());
+            assert!(receipt_check(&Ok(vec![Family::Gemini]), &receipts, MAIN).is_err());
         }
     }
 
@@ -4611,7 +4840,7 @@ mod tests {
             step(&f, &head, &normal),
             Step::Done(o) if o.kind == Kind::Blocked && o.line.contains("no clean review receipt")
         ));
-        f.authors = Some(Ok(vec![Family::Gpt]));
+        f.authors = Some(Ok(vec![Family::Kimi]));
 
         f.parents = Some(vec![HEAD.into()]);
         assert!(matches!(

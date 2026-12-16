@@ -14,7 +14,7 @@
 //!   again by whichever coordinator looks next, whatever the Ready cursor says. A Ready at
 //!   a head the pull request no longer has asks for nothing (PC-1).
 //! - **A build the pull request has left is cancelled by a look, not by a record.** Each
-//!   look reads the dispatch intents marked `at_ready` whose run is queued or running and reads
+//!   look reads Ready and ahead dispatches whose run is queued or running and reads
 //!   the pull request of each: a build of a head it has left (closed, or at another head) is
 //!   cancelled, though a claim may still name that head. The intent is written before the
 //!   build is sent, so a build is found whoever sent it and whenever its sender stopped. A
@@ -38,7 +38,9 @@ use hgl_ai_proto::build::{BuildStatus, VerdictValue};
 use hgl_ai_proto::{Kind, Note, Seat, parse_stamp, utc_stamp};
 use serde::{Deserialize, Serialize};
 
-use super::{Dispatch, GateBuilds, VerdictSource, VerdictState, save_dispatch, verdict_state};
+use super::{
+    Attempt, Dispatch, GateBuilds, VerdictSource, VerdictState, save_dispatch, verdict_state,
+};
 use crate::{Error, Result, Settings, invalid, short};
 
 /// `HGL_STATE` key of the cursor and of what each pull request was asked at.
@@ -130,7 +132,9 @@ struct Entry {
     /// The ask was made; until then a look after [`RESUME`] makes it.
     #[serde(default)]
     asked: bool,
-    /// `main` the verdicts were asked on.
+    /// An unasked claim with a main and no verdict names was deferred to
+    /// the projection. Keep the strict ledger schema readable by older
+    /// coordinators, which resume all unasked claims after RESUME.
     #[serde(default)]
     main: String,
     /// Joined builds write verdicts under their original head and base.
@@ -173,6 +177,28 @@ fn conflict(e: &Error) -> bool {
     matches!(e, Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
 }
 
+/// A decision based on a pull read applies only to the observed revision.
+/// Even an identical claim can be a replacement. Reload without replaying it.
+async fn replace_if_current(
+    bus: &Bus,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+    next: Ledger,
+) -> Result<bool> {
+    match save(bus, &next, *revision).await {
+        Ok(r) => {
+            *ledger = next;
+            *revision = r;
+            Ok(true)
+        }
+        Err(e) if conflict(&e) => {
+            (*ledger, *revision) = load(bus).await?;
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Apply `change` to the newest record and write it, again on a lost compare-and-set
 /// (another coordinator's write): nothing a look keeps is lost to a writer that came
 /// between its read and its write.
@@ -185,18 +211,8 @@ async fn commit(
     for _ in 0..8 {
         let mut next = ledger.clone();
         change(&mut next);
-        match save(bus, &next, *revision).await {
-            Ok(r) => {
-                *ledger = next;
-                *revision = r;
-                return Ok(());
-            }
-            Err(e) if conflict(&e) => {
-                let (fresh, r) = load(bus).await?;
-                *ledger = fresh;
-                *revision = r;
-            }
-            Err(e) => return Err(e),
+        if replace_if_current(bus, ledger, revision, next).await? {
+            return Ok(());
         }
     }
     Err(Error::Bus(hgl_ai_bus::BusError::Conflict {
@@ -205,7 +221,7 @@ async fn commit(
     }))
 }
 
-/// A look that must be tried again; any other error ends only the one Ready it came from.
+/// Errors that interrupt the whole look.
 fn transient(e: &Error) -> bool {
     matches!(
         e,
@@ -216,6 +232,25 @@ fn transient(e: &Error) -> bool {
             | Error::LeaseLost(_)
             | Error::Auth(_)
     )
+}
+
+/// A gate read may get no answer, including when checking another PR's
+/// retirement. Keep the claim for `resume` while the cursor and sweep continue.
+fn retry_claim(e: &Error) -> bool {
+    match e {
+        // The HTTP transport reports a failed exchange as "forge request".
+        // A malformed resource also lacks a status, but is not a transport error.
+        Error::Response { what, msg } => match crate::exec::http_status(msg) {
+            Some(status) => matches!(status, 408 | 500..=599),
+            None => what == "forge request",
+        },
+        // The CLI can fail before headers arrive or while reading a 2xx
+        // body. Neither failure gives the gate a complete answer.
+        Error::Command { http_status, .. } => {
+            matches!(http_status, None | Some(200..=299 | 408 | 500..=599))
+        }
+        _ => transient(e),
+    }
 }
 
 /// Serve it beside the coordinator's rounds, until the process ends. `sender` is the seat
@@ -240,7 +275,7 @@ pub async fn look(
     clock: &dyn Clock,
 ) -> Result<()> {
     let deferred = Box::pin(ports.ahead(bus, sender)).await;
-    if s.repos.iter().all(|r| !wants(s, r)) {
+    if s.repos.iter().all(|r| !wants(s, r) && !s.gate_ahead(r)) {
         return Ok(());
     }
     // A lost compare-and-set is another coordinator's write: it has the look, and the
@@ -273,7 +308,7 @@ pub(crate) async fn can_schedule(
     if let Some(entry) = ledger.prs.get(&key(repo, pr)).filter(|e| e.head == head) {
         return Ok(!entry.asked && parse_stamp(&entry.at).is_some_and(|t| now - t <= KEEP));
     }
-    let inbox = [s.coord_seat.clone(), s.controller.clone()];
+    let inbox = s.review_inboxes();
     let mut from = ledger.cursor.max(1);
     loop {
         let (notes, last) = bus.read_page(&inbox, from, PAGE).await?;
@@ -312,7 +347,7 @@ async fn serve(
         sender,
         clock,
     };
-    let inbox = [s.coord_seat.clone(), s.controller.clone()];
+    let inbox = s.review_inboxes();
     let (mut ledger, mut revision) = load(bus).await?;
     loop {
         let from = ledger.cursor.max(1);
@@ -407,20 +442,22 @@ async fn handle<P: Ports>(
     };
     let mut next = ledger.clone();
     next.prs.insert(name.clone(), claim);
-    match save(at.bus, &next, *revision).await {
-        Ok(r) => {
-            *ledger = next;
-            *revision = r;
-        }
-        Err(e) if conflict(&e) => {
-            let (fresh, r) = load(at.bus).await?;
-            *ledger = fresh;
-            *revision = r;
-            return Ok(());
-        }
-        Err(e) => return Err(e),
+    if !replace_if_current(at.bus, ledger, revision, next).await? {
+        return Ok(());
     }
     ask(at, ledger, revision, &name).await
+}
+
+async fn retire_claim(
+    bus: &Bus,
+    ledger: &mut Ledger,
+    revision: &mut u64,
+    name: &str,
+) -> Result<()> {
+    let mut next = ledger.clone();
+    next.prs.remove(name);
+    replace_if_current(bus, ledger, revision, next).await?;
+    Ok(())
 }
 
 /// Ask for the builds of the claim `name` and record that it was asked.
@@ -439,18 +476,13 @@ async fn ask<P: Ports>(
         Ok(asked) => asked,
         Err(e) => {
             // A claim that can ask no more is let go, so a later Ready may try again.
-            if !transient(&e) {
-                let head = claim.head.clone();
-                commit(at.bus, ledger, revision, |l| {
-                    if l.prs.get(name).is_some_and(|e| e.head == head && !e.asked) {
-                        l.prs.remove(name);
-                    }
-                })
-                .await?;
+            if !retry_claim(&e) {
+                retire_claim(at.bus, ledger, revision, name).await?;
             }
             return Err(e);
         }
     };
+    let deferred = builds.deferred.into_inner();
     let names: Vec<String> = states.into_iter().map(|(n, _)| n).collect();
     let reused = builds
         .reused
@@ -458,7 +490,10 @@ async fn ask<P: Ports>(
         .unwrap_or_else(|e| e.into_inner());
     commit(at.bus, ledger, revision, |l| {
         if let Some(e) = l.prs.get_mut(name).filter(|e| e.head == claim.head) {
-            e.asked = true;
+            if e.asked {
+                return;
+            }
+            e.asked = !deferred;
             e.main.clone_from(&main);
             e.reused.clone_from(&reused);
             e.names.clone_from(&names);
@@ -476,18 +511,38 @@ async fn resume<P: Ports>(
     revision: &mut u64,
 ) -> Result<()> {
     let now = at.clock.now();
-    for (name, claim) in ledger.prs.clone() {
+    for name in ledger.prs.keys().cloned().collect::<Vec<_>>() {
+        let Some(claim) = ledger.prs.get(&name) else {
+            continue;
+        };
         let (repo, pr) = split(&name)?;
-        let due = parse_stamp(&claim.at).is_some_and(|t| now - t >= RESUME && now - t <= KEEP);
+        let deferred = !claim.asked && !claim.main.is_empty() && claim.names.is_empty();
+        let due = parse_stamp(&claim.at)
+            .is_some_and(|t| (deferred || now - t >= RESUME) && now - t <= KEEP);
         if claim.asked || !due || !wants(s, repo) {
             continue;
         }
-        // PC-1 again: the pull request may have moved on while the claim waited.
-        let head = at.ports.pull(repo, pr).await?;
-        if !head.open || head.head != claim.head {
+        // This read only saves an unnecessary ask. The gate takes the
+        // queue lease and checks the projection again before admission.
+        if deferred
+            && s.gate_ahead(repo)
+            && super::ahead::defer_ready(at.bus, repo, pr, &claim.head, s.train_allowed(repo))
+                .await?
+        {
             continue;
         }
-        match ask(at, ledger, revision, &name).await {
+        // PC-1 again: the pull request may have moved on while the claim waited.
+        // A failed recheck belongs to this claim just like a failed ask.
+        let result = match at.ports.pull(repo, pr).await {
+            Ok(head) if !head.open => {
+                retire_claim(at.bus, ledger, revision, &name).await?;
+                continue;
+            }
+            Ok(head) if head.head == claim.head => ask(at, ledger, revision, &name).await,
+            Ok(_) => continue,
+            Err(e) => Err(e),
+        };
+        match result {
             Ok(()) => {}
             Err(e) if transient(&e) => return Err(e),
             Err(e) => tracing::info!(repo, pr, "no gate build at Ready: {e}"),
@@ -496,40 +551,69 @@ async fn resume<P: Ports>(
     Ok(())
 }
 
-fn ready_run(d: &Dispatch, run: &hgl_ai_proto::build::Summary) -> bool {
-    d.at_ready
-        && !d.asked_ahead
-        && !d.ahead_priority
+pub(super) fn coordinator_run(
+    d: &Dispatch,
+    attempt: &Attempt,
+    run: &hgl_ai_proto::build::Summary,
+) -> bool {
+    // Ready can publish an interrupted coordinator ahead intent. An
+    // explicit --ahead has an ordinary requester without either tag.
+    matches!(run.status, BuildStatus::Queued | BuildStatus::Running)
+        && !store::cancelling(run)
+        && (!attempt.ahead
+            || run
+                .requester
+                .as_deref()
+                .is_some_and(|r| r.ends_with(", ahead") || r.ends_with(", at Ready")))
         && run.builder_job
         && !run.worktree
+        && run.id == attempt.id
         && d.repo.as_ref() == Some(&run.repo)
-        && run.issue == d.pr
+        && run.issue == Some(attempt.pr)
         && run.head.as_ref() == Some(&d.asked.head)
         && run.base.as_ref() == Some(&d.asked.main)
-        && !run
-            .requester
-            .as_deref()
-            .is_some_and(|r| r.ends_with(", ahead"))
 }
 
-/// Cancel queued and running Ready builds for a superseded head. A closure alone
-/// cancels only queued Ready builds. Found by what the hub
-/// and the forge show now, not by a record of an event, so a build is stopped whoever sent
-/// it and whenever its sender stopped (its dispatch intent is written before the send).
-///
-/// Reads per look: one listing of `gate.build.`, one run read per at-Ready dispatch, one
-/// forge read per pull request with such a build, and a dispatch read, CAS and forge recheck
-/// per cancellation. A cancellation that failed is left for the next look.
-///
-/// A landing's job is never cancelled. A landing takes a pair over by writing the dispatch
-/// marker (`at_ready` false) before it sends, and one that finds the pair's intent unsent
-/// may adopt a queued run its sender left. Fence the dispatch without changing its send
-/// state until the forge confirms the head. For an unsent intent a second CAS then
-/// prevents adoption. A landing that already took over wins that CAS, and one that
-/// follows sees a sent Ready job and asks for its own.
+/// Invalidate any delayed stop before permitting adoption of a restored
+/// pair. Copy the exact bytes so replay can recognize every fence on the
+/// same provisional claim and keep its delivery binding and queue age.
+pub(super) async fn release_retirement(
+    bus: &Bus,
+    pair: &str,
+    d: &mut Dispatch,
+    revision: u64,
+    lock: Option<&super::LandLock>,
+) -> Result<u64> {
+    let Some(attempt) = d.owned() else {
+        return Ok(revision);
+    };
+    let key = hgl_ai_proto::build::run_key(&attempt.id);
+    let Some(raw) = bus.build_get(&key).await? else {
+        return Ok(revision);
+    };
+    let run = serde_json::from_slice::<hgl_ai_proto::build::Summary>(&raw.value)
+        .map_err(|_| invalid("unreadable retiring gate run"))?;
+    if !coordinator_run(d, &attempt, &run) {
+        return Ok(revision);
+    }
+    bus.build_update_revision(&key, &raw.value, raw.revision)
+        .await?;
+    d.retiring = false;
+    save_dispatch(bus, pair, d, revision, lock).await
+}
+
+/// Discover unsettled attempts even after a retry has replaced a dispatch.
+/// Only the current attempt can still be adopted. Its retirement CAS and
+/// landing adoption compete on the same revision, after a fresh forge read.
+/// A crash after retirement leaves the attempt visible for the next look.
 async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
-    // `<repo>#<pr>` to the (dispatch key, head, build id) asked at Ready.
-    type Outstanding = (String, String, String, BuildStatus);
+    type Outstanding = (
+        String,
+        String,
+        Attempt,
+        u64,
+        Option<hgl_ai_proto::build::Summary>,
+    );
     let mut owed: BTreeMap<String, Vec<Outstanding>> = BTreeMap::new();
     for dispatch_key in at.bus.state_keys("gate.build.").await? {
         let Some(e) = at.bus.state_get(&dispatch_key).await? else {
@@ -538,18 +622,20 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
         let Ok(d) = serde_json::from_str::<Dispatch>(&e.value) else {
             continue;
         };
-        let (true, Some(repo), Some(pr)) = (d.at_ready, d.repo.as_deref(), d.pr) else {
+        let Some(repo) = d.repo.as_deref() else {
             continue;
         };
-        if let Ok(Some(run)) = store::run_get(at.bus, &d.asked.id).await
-            && matches!(run.status, BuildStatus::Queued | BuildStatus::Running)
-            && !store::cancelling(&run)
-            && ready_run(&d, &run)
-        {
-            let build = (dispatch_key, d.asked.head, d.asked.id, run.status);
-            let list = owed.entry(key(repo, pr)).or_default();
-            if !list.iter().any(|(_, _, id, _)| *id == build.2) {
-                list.push(build);
+        for attempt in d.previous.iter().cloned().chain(d.owned()) {
+            if let Ok(Some((run, revision))) = store::run_revision(at.bus, &attempt.id).await
+                && coordinator_run(&d, &attempt, &run)
+            {
+                owed.entry(key(repo, attempt.pr)).or_default().push((
+                    dispatch_key.clone(),
+                    d.asked.head.clone(),
+                    attempt,
+                    revision,
+                    (run.status == BuildStatus::Queued).then_some(run),
+                ));
             }
         }
     }
@@ -562,57 +648,85 @@ async fn cancel_obsolete<P: Ports>(at: &Look<'_, P>) -> Result<()> {
                 continue;
             }
         };
-        for (dispatch_key, head, id, status) in builds {
+        for (dispatch_key, head, attempt, revision, queued) in builds {
+            let id = &attempt.id;
             let moved =
                 pull.open && hgl_ai_proto::check_head(&pull.head).is_ok() && pull.head != head;
-            if !moved && (pull.open || status != BuildStatus::Queued) {
+            let matching = pull.open && pull.head == head;
+            if !matching && !moved && (pull.open || attempt.ahead || queued.is_none()) {
                 continue;
             }
-            // Still the build asked at Ready, and fenced against a landing's takeover.
+            // A replacement may have archived this attempt or a landing
+            // may have taken ownership since discovery. Even a matching
+            // head must check for retirement begun during the PR read.
             let Some(e) = at.bus.state_get(&dispatch_key).await? else {
                 continue;
             };
             let Ok(mut d) = serde_json::from_str::<Dispatch>(&e.value) else {
                 continue;
             };
-            if !d.at_ready
-                || d.asked.id != id
+            let active = d.owned().as_ref() == Some(&attempt);
+            if (matching && (!active || !d.retiring))
+                || (!active && !d.previous.contains(&attempt))
                 || d.asked.head != head
                 || d.repo.as_deref() != Some(repo)
-                || d.pr != Some(pr)
             {
                 continue;
             }
-            at.ports.after_read(&id).await;
-            let fence = match save_dispatch(at.bus, &dispatch_key, &d, e.revision, None).await {
-                Ok(revision) => revision,
-                // A landing, or the sender, wrote first: the next look reads it as it is.
-                Err(err) if conflict(&err) => continue,
-                Err(err) => {
-                    tracing::info!(repo, pr, id, "obsolete gate build not fenced: {err}");
-                    continue;
-                }
-            };
+            at.ports.after_read(id).await;
             let result = async {
                 at.ports.before_cancel().await?;
                 let current = at.ports.pull(repo, pr).await?;
                 if current.open != pull.open || current.head != pull.head {
                     return Ok(());
                 }
-                if !d.sent {
-                    // A landing (including an older client) must see a sent
-                    // Ready job. If we die before the run CAS, a resumed
-                    // Ready still checks for the note and sends the same ID.
-                    d.sent = true;
-                    d.recover_send = true;
-                    save_dispatch(at.bus, &dispatch_key, &d, fence, None).await?;
+                if matching {
+                    release_retirement(at.bus, &dispatch_key, &mut d, e.revision, None).await?;
+                    return Ok(());
                 }
-                let reason =
-                    moved.then(|| format!("superseded by a Ready at {}", &pull.head[..12]));
-                store::cancel(at.bus, &id, reason.as_deref(), |run| ready_run(&d, run))
-                    .await
-                    .map(drop)
-                    .map_err(super::store_err)
+                // A sent Ready can be adopted only after a builder claim.
+                // Fence unsent adoption, then compete with the claim on
+                // exactly the queued revision. Never carry a stop across a
+                // successful claim into a recovered or landing-owned run.
+                if !attempt.ahead
+                    && let Some(run) = queued
+                {
+                    if active && !d.sent {
+                        let fenced = Dispatch {
+                            sent: true,
+                            recover_send: true,
+                            ..d.clone()
+                        };
+                        save_dispatch(at.bus, &dispatch_key, &fenced, e.revision, None).await?;
+                    }
+                    return store::cancel_queued_revision(at.bus, run, revision)
+                        .await
+                        .map(drop)
+                        .map_err(super::store_err);
+                }
+                // Reacquire even an interrupted retirement. A concurrent
+                // restoration must defeat either this CAS or the run CAS.
+                if active {
+                    d.retiring = true;
+                    let fence = save_dispatch(at.bus, &dispatch_key, &d, e.revision, None).await?;
+                    // A restored look that finished before this write saw
+                    // no marker to release. Check again with it visible.
+                    let confirmed = at.ports.pull(repo, pr).await?;
+                    if confirmed.open && confirmed.head == head {
+                        release_retirement(at.bus, &dispatch_key, &mut d, fence, None).await?;
+                        return Ok(());
+                    }
+                    if !confirmed.open || confirmed.head != pull.head {
+                        return Ok(());
+                    }
+                }
+                let reason = format!("superseded by a Ready at {}", &pull.head[..12]);
+                store::cancel_checked(at.bus, id, Some(revision), Some(&reason), |run, _| {
+                    std::future::ready(Ok(coordinator_run(&d, &attempt, run)))
+                })
+                .await
+                .map(drop)
+                .map_err(super::store_err)
             }
             .await;
             if let Err(e) = result {
@@ -835,6 +949,35 @@ mod tests {
         n.head = Some(head.into());
         n.created_at = at.into();
         n
+    }
+
+    #[test]
+    fn ready_claims_retry_server_errors_but_release_permanent_responses() {
+        let response = |msg: &str| Error::Response {
+            what: "pull request".into(),
+            msg: msg.into(),
+        };
+        assert!(retry_claim(&response("HTTP 502")));
+        assert!(retry_claim(&response("HTTP 503")));
+        assert!(retry_claim(&response("HTTP 408")));
+        assert!(retry_claim(&Error::RateLimited("HTTP 429".into())));
+        assert!(!retry_claim(&response("HTTP 404 not found")));
+        assert!(!retry_claim(&response("HTTP 422")));
+        assert!(!retry_claim(&response("invalid pull request")));
+    }
+
+    #[test]
+    fn github_ready_claims_retry_without_a_definitive_response() {
+        let command = |http_status| Error::Command {
+            args: "api pulls/7".into(),
+            msg: "gh: upstream (HTTP 502) / not found (HTTP 404)".into(),
+            http_status,
+        };
+        assert!(retry_claim(&command(Some(200))));
+        assert!(retry_claim(&command(Some(502))));
+        assert!(!retry_claim(&command(Some(404))));
+        assert!(retry_claim(&command(Some(408))));
+        assert!(retry_claim(&command(None)));
     }
 
     #[test]

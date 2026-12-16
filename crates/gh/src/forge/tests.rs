@@ -870,6 +870,7 @@ impl Forge for StubForge {
                 LandingAttempt::default(),
             ));
         }
+        checks.check_review().await?;
         guard.check_hold("confirming the landing target").await?;
         let pr = self.landing_pull(target).await?;
         if pr.number != target.number
@@ -892,7 +893,7 @@ impl Forge for StubForge {
                 LandingAttempt::default(),
             ));
         }
-        checks.before_dispatch().await?;
+        checks.before_dispatch(None).await?;
         self.merge_calls.fetch_add(1, Ordering::SeqCst);
         self.write_calls.fetch_add(1, Ordering::SeqCst);
         let sub = match &*self.submit_merge_res.lock().unwrap() {

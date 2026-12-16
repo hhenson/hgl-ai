@@ -46,6 +46,19 @@ impl<F: Fn(&StepSpec, &Path, &Cancel) -> StepRun + Send + Sync> Executor for Scr
     fn prepare(&self, _: &Checkout) -> Result<Workspace, Prep> {
         unreachable!()
     }
+    fn cxx_store(
+        &self,
+        _: &Workspace,
+        repo: &str,
+        url: &str,
+        _: &Cancel,
+    ) -> Option<crate::exec::CxxStore> {
+        let mut store = crate::exec::CxxStore::new(Path::new(url), repo, 1 << 20);
+        store.seed = store
+            .select(&format!("{} {}", "b".repeat(40), "c".repeat(40)))
+            .unwrap();
+        Some(store)
+    }
     fn stage_ccache(
         &self,
         ws: &Workspace,
@@ -326,11 +339,94 @@ fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
     }
 }
 
+#[test]
+fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
+    let recipe = Recipe::parse(include_str!("../../tests/fixtures/ccache.toml")).unwrap();
+    let lane = tempfile::tempdir().unwrap();
+    for (active, fails, seeded) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, false),
+        (false, false, true),
+    ] {
+        let mut b = Build::from_recipe(recipe.clone());
+        b.opts.gate = true;
+        b.opts.sdk_authority = super::SdkAuthority::Current;
+        b.opts.cxx_origin = Some(super::CxxOrigin {
+            url: lane.path().display().to_string(),
+            active,
+        });
+        let cache = b.tmp.path().join("ccache");
+        let ex = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            assert_eq!(step.cxx_seed.is_some(), seeded);
+            assert_eq!(
+                step.env.iter().any(|(k, _)| k == "CCACHE_REMOTE_STORAGE"),
+                seeded
+            );
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join("object"), "data").unwrap();
+            let scratch = step.scratch.as_deref().unwrap();
+            std::fs::create_dir_all(scratch).unwrap();
+            if seeded && step.name == "sdk-sanitize" {
+                // Exactly 16 MiB of hits. Ambiguity must cost no data bytes.
+                let hits = "# ordinary.cpp\ndirect_cache_hit\n".repeat(1 << 19);
+                assert_eq!(hits.len(), 16 << 20);
+                std::fs::write(Path::new(scratch).join("ccache.stats"), hits).unwrap();
+                std::fs::create_dir(Path::new(scratch).join("ccache.stats.ambiguous")).unwrap();
+                return pass();
+            }
+            // A larger per-bypass marker would lose the entire summary,
+            // including the seed, to the 16 MiB log limit.
+            let calls = if seeded && step.name == "runtime-plain" {
+                700_000
+            } else {
+                1
+            };
+            std::fs::write(
+                Path::new(scratch).join("ccache.stats"),
+                "#\0:exp\n".repeat(calls),
+            )
+            .unwrap();
+            if fails && step.name == "sdk-sanitize" {
+                return StepRun {
+                    exit: Some(2),
+                    ..Default::default()
+                };
+            }
+            pass()
+        });
+        let s = b.run::<1>(&ex, &Cancel::default(), |_| {}).summary;
+        assert_eq!(s.status == BuildStatus::Fail, fails);
+        assert_eq!(cache.exists(), !active || fails);
+        if seeded {
+            let stats = s.steps[0].cxx_cache.as_ref().unwrap();
+            assert_eq!(stats.seed.as_deref(), Some("b".repeat(40).as_str()));
+            assert_eq!(stats.uncacheable, 700_000);
+            assert_eq!(stats.breakdown.as_ref().unwrap().explicit_pch, 700_000);
+            let full = s.steps[1].cxx_cache.as_ref().unwrap();
+            assert_eq!(full.seed, stats.seed);
+            assert_eq!((full.hits, full.misses, full.uncacheable), (1 << 19, 0, 0));
+            assert_eq!(full.breakdown, None);
+        }
+        assert_eq!(
+            crate::summary::render(&s).contains(&format!(
+                "ccache 0/0 700000 uncacheable (explicit PCH 700000, implicit PCH 0, other bypass 0, ccache 0) selected seed {}",
+                "b".repeat(40)
+            )),
+            seeded
+        );
+    }
+    crate::exec::CxxStore::new(lane.path(), "demo", 0)
+        .select(&format!("{} {}", "b".repeat(40), "c".repeat(40)))
+        .unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn deps_only_steps_recheck_the_selected_sdk() {
     let b = Build::new(&[("consumer", &["sdk:hgraph-deps"])]);
     let ex = Script(|_: &StepSpec, _: &Path, _: &Cancel| -> StepRun { panic!("step started") });
     let ctx = super::StepContext {
+        seed: None,
         cxx_tools: Default::default(),
         started: tokio::time::Instant::now().into_std(),
         build_stop: &Cancel::default(),
@@ -449,7 +545,7 @@ paths = ['crates/**']
         seen.lock().unwrap().push((step.name.clone(), given));
         pass()
     });
-    for gate in [false, true] {
+    for (gate, gate_rerun) in [(false, false), (true, false), (false, true)] {
         seen.lock().unwrap().clear();
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().display().to_string();
@@ -468,6 +564,7 @@ paths = ['crates/**']
                 full: false,
             },
             gate,
+            gate_rerun,
             log_dir: tmp.path().join("logs"),
             ..Default::default()
         };
@@ -492,7 +589,7 @@ paths = ['crates/**']
                 "HGL_AI_CHANGED_ALL=".to_owned(),
             ]
         };
-        let test = if gate {
+        let test = if gate || gate_rerun {
             empty()
         } else {
             vec![
@@ -510,9 +607,9 @@ paths = ['crates/**']
             "gate {gate}"
         );
         let counts: Vec<_> = s.steps.iter().map(|st| st.changed_paths).collect();
-        let want = if gate { None } else { Some(2) };
+        let want = if gate || gate_rerun { None } else { Some(2) };
         assert_eq!(counts, [None, want, None], "gate {gate}");
-        assert_eq!(s.narrowed(), !gate);
+        assert_eq!(s.narrowed(), !(gate || gate_rerun));
         assert!(!s.ran_full());
     }
 }
@@ -1092,6 +1189,50 @@ fn pooled_build(
 }
 
 #[test]
+fn only_dispatchable_waiters_can_hold_up_other_builds() {
+    for (group, busy, peer_can_start) in [
+        ("default", 0, true), // the backfill takes the waiter's group
+        ("lint", 7, true),    // the backfill takes the last slot
+        ("lint", 0, false),   // the waiter is still first in line
+    ] {
+        let mut host = super::admission::Host::new((12 + busy) << 30, 32, true);
+        let _clock = host.script_clock();
+        let peer = host.build().client(|| {});
+        let mut held = peer.take(8 << 30, false);
+        let mut steps = ["a", "b", "c", "d", "e", "f", "g"]
+            .into_iter()
+            .take(busy as usize)
+            .map(|name| (name, 1, Some(name)))
+            .collect::<Vec<_>>();
+        steps.extend([("large", 8, None), ("backfill", 4, Some(group))]);
+        let build = pooled_build(&host, &steps);
+        let release = Gate::new();
+        let exec = Script(|step: &StepSpec, _: &Path, _: &Cancel| {
+            if step.name.len() == 1 {
+                release.wait();
+            }
+            pass()
+        });
+        let mut observed = None;
+        let result = build.run::<1>(&exec, &Cancel::default(), |s| {
+            if held.is_some() && s.steps.iter().any(|st| st.name == "backfill") {
+                // The large step now fits, but can it actually dispatch?
+                drop(held.take());
+                observed = Some(peer.take(8 << 30, false).is_some());
+                for _ in 0..busy {
+                    release.open();
+                }
+            }
+        });
+        assert_eq!(observed, Some(peer_can_start), "{group}, {busy} busy");
+        assert_eq!(
+            statuses(&result.summary),
+            vec![StepStatus::Pass; steps.len()]
+        );
+    }
+}
+
+#[test]
 fn ready_steps_backfill_and_keep_cargo_groups_exclusive() {
     use super::admission::Host;
     let host = Host::new(12 << 30, 32, true);
@@ -1531,7 +1672,7 @@ fn compiler_gate_starts_eight_groups_before_any_worker_returns() {
     let mut build = Build::from_recipe(super::compiler_recipe());
     build.opts.admission = Some(host.build());
     build.opts.gate = true;
-    // A full PR exercises the native groups and skips the two nightly variants.
+    // A full PR exercises the native groups and skips the nightly variants.
     build.opts.trigger = Trigger::PullRequest {
         base: None,
         full: true,
@@ -1662,18 +1803,43 @@ fn unaudited_steps_are_exclusive_barriers_even_across_distinct_groups() {
 
 #[test]
 fn failure_delivered_in_progress_prevents_the_next_launch() {
-    let mut build = Build::new(&[("fails", &[]), ("prepared", &[])]);
+    check_progress_rollback(
+        Build::new(&[("fails", &[]), ("prepared", &[])]),
+        None,
+        || {},
+    );
+}
+
+#[test]
+fn failure_delivered_in_progress_keeps_the_unlaunched_steps_wait() {
+    let mut host = super::admission::Host::new(2 << 30, 32, true);
+    let time = host.script_clock();
+    let held = host.build().client(|| {}).take(1 << 30, false).unwrap();
+    let build = pooled_build(&host, &[("fails", 1, None), ("prepared", 1, Some("other"))]);
+    check_progress_rollback(build, Some(7000), || {
+        host.wait_for_queued();
+        time(7);
+        drop(held);
+    });
+}
+
+fn check_progress_rollback(
+    mut build: Build,
+    expected_wait: Option<u64>,
+    on_start: impl FnOnce() + Send,
+) {
     build.opts.gate = true;
     let release = Gate::new();
     let delivered = Gate::new();
     let hook = std::sync::Mutex::new(None);
-    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let first = std::sync::Mutex::new(Some(on_start));
     let exec = Script(|step: &StepSpec, _: &Path, cancel: &Cancel| {
         assert_eq!(step.name, "fails");
         let tx = delivered.tx.clone();
         *hook.lock().unwrap() = Some(cancel.hook(move || tx.send(()).unwrap()));
         // Only the retry's failure is final; it fails at once.
-        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        if let Some(on_start) = first.lock().unwrap().take() {
+            on_start();
             release.wait();
         }
         StepRun {
@@ -1681,9 +1847,11 @@ fn failure_delivered_in_progress_prevents_the_next_launch() {
             ..Default::default()
         }
     });
+    let mut published_wait = None;
     let summary = build
         .run::<2>(&exec, &Cancel::default(), |s| {
             if statuses(s) == [StepStatus::Running; 2] {
+                published_wait = s.steps[1].admission_wait_ms;
                 release.open();
                 delivered.wait();
             }
@@ -1692,6 +1860,8 @@ fn failure_delivered_in_progress_prevents_the_next_launch() {
     assert_eq!(statuses(&summary), [StepStatus::Fail, StepStatus::Skipped]);
     assert_eq!(summary.steps[1].reason.as_deref(), Some("earlier failure"));
     assert!(summary.steps[1].start_offset_ms.is_none());
+    assert_eq!(published_wait, expected_wait);
+    assert_eq!(summary.steps[1].admission_wait_ms, published_wait);
 }
 
 #[test]

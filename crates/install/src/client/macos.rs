@@ -405,7 +405,14 @@ pub fn install(
         let log =
             service::system_log_path(crate::Os::MacOs, account.service).expect("macOS daemon log");
         writeln!(script, "check_log {}", log.display()).unwrap();
-        writeln!(logs, "job_log {} {}", account.name, log.display()).unwrap();
+        writeln!(
+            logs,
+            "job_log {} {} {}",
+            account.name,
+            log.display(),
+            account.service.short()
+        )
+        .unwrap();
     }
     for label in [&bridge_label, &builder_label] {
         writeln!(
@@ -959,6 +966,9 @@ mod tests {
     #[test]
     #[cfg(feature = "integration-tests")]
     fn printed_daemons_migrate_login_jobs_and_resume_after_interruption() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
         let dir = crate::sys::fake::canonical_tempdir();
         // A builder's scratch may sit under /Library (mac256: /Library/_hgl-build/...).
         // Keep the fixture there too, so every run exercises the script's rewrite.
@@ -1128,6 +1138,19 @@ mod tests {
         let bridge_log = log_dir.join("bridge.log");
         fs::write(&bridge_log, "previous output").unwrap();
         let builder_log = log_dir.join("builder.log");
+        let builder_group = fixture.join("log-group.builder.log");
+        let check_logs = || {
+            assert_eq!(fs::metadata(&builder_log).unwrap().mode() & 0o7777, 0o640);
+            assert_eq!(fs::read_to_string(&builder_group).unwrap().trim(), "admin");
+            assert_eq!(fs::metadata(&bridge_log).unwrap().mode() & 0o7777, 0o600);
+            assert_eq!(
+                fs::read_to_string(fixture.join("log-group.bridge.log"))
+                    .unwrap()
+                    .trim(),
+                "staff"
+            );
+        };
+        check_logs();
         fs::remove_file(&builder_log).unwrap();
         // A planted link must never make the privileged setup change its target.
         let protected = fixture.join("private-data");
@@ -1243,10 +1266,34 @@ mod tests {
         let first_pid = pid(&a);
         assert_eq!(ready("a"), format!("{first_pid}\n"), "the daemon's PID");
 
+        // Repair the old private log in place while the incumbent still has it open.
+        fs::write(&builder_log, "previous failure").unwrap();
+        fs::write(&builder_group, "staff").unwrap();
+        fs::set_permissions(&builder_log, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut open_log = fs::OpenOptions::new()
+            .append(true)
+            .open(&builder_log)
+            .unwrap();
+        // A failed group change must not grant read access to the old group.
+        let fail_group = fixture.join("fail-chgrp");
+        fs::write(&fail_group, "").unwrap();
+        assert!(!run(&printed(&opts, None)).status.success());
+        assert_eq!(open_log.metadata().unwrap().mode() & 0o7777, 0o600);
+        fs::remove_file(fail_group).unwrap();
+
         // Reinstalling hands over: the second daemon starts, writes its ready file, and
         // only then the first gets SIGHUP and is disabled; it drains, still loaded.
         let reused = run(&printed(&opts, None));
         assert!(reused.status.success(), "{reused:?}");
+        check_logs();
+        assert_eq!(
+            fs::metadata(&builder_log).unwrap().ino(),
+            open_log.metadata().unwrap().ino()
+        );
+        assert_eq!(
+            fs::read_to_string(&builder_log).unwrap(),
+            "previous failure"
+        );
         assert!(
             String::from_utf8_lossy(&reused.stdout)
                 .contains(&format!("builder: handed over to {b}"))
@@ -1361,22 +1408,45 @@ mod tests {
         assert_eq!(fs::read_to_string(&journal).unwrap(), "b\n");
         assert_eq!(file(format!("hup.{a}")), "HUP\nHUP\n");
         assert!(String::from_utf8_lossy(&resumed.stderr).contains("a handover is in progress"));
+
+        let archive = |prefix: &str| {
+            fs::read_dir(&log_dir)
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                .unwrap()
+                .path()
+        };
+        // After the outgoing slot exits, replace the builder account. Its old
+        // descriptor must keep writing only to the private archive.
+        fs::remove_file(fixture.join(format!("system.{a}"))).unwrap();
+        check_logs();
+        let mut replacement = opts.clone();
+        replacement.builder_user = Some("_build2".into());
+        let replaced = run(&printed(&replacement, Some("~/builder.cred")));
+        assert!(replaced.status.success(), "{replaced:?}");
+        assert_ne!(
+            fs::read(fixture.join("uid._build")).unwrap(),
+            fs::read(fixture.join("uid._build2")).unwrap()
+        );
+        let previous = archive("builder.log.previous.");
+        assert_eq!(fs::metadata(&previous).unwrap().mode() & 0o7777, 0o600);
+        open_log.write_all(b" and final output").unwrap();
+        assert_eq!(
+            fs::read_to_string(previous).unwrap(),
+            "previous failure and final output"
+        );
+        assert!(fs::read(&builder_log).unwrap().is_empty());
+        assert_eq!(file("log-owner.builder.log".into()).trim(), "_build2");
+        check_logs();
+
         fs::write(fixture.join("log-owner.bridge.log"), "owner").unwrap();
         opts.builder = false;
         let result = run(&printed(&opts, Some("~/builder.cred")));
         assert!(result.status.success(), "{result:?}");
         assert!(fs::read(&bridge_log).unwrap().is_empty());
-        let archived = fs::read_dir(log_dir)
-            .unwrap()
-            .flatten()
-            .find(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("bridge.log.previous.")
-            })
-            .unwrap();
         assert_eq!(
-            fs::read_to_string(archived.path()).unwrap(),
+            fs::read_to_string(archive("bridge.log.previous.")).unwrap(),
             "previous output"
         );
         assert!(!fixture.join(format!("system.{builder_label}")).exists());

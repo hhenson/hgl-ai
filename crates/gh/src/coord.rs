@@ -28,17 +28,21 @@ use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
 use crate::{Error, Result, Settings, intake, state, store};
 
 mod alerts;
+pub mod build_speed;
 mod conflicts;
 pub(crate) mod fleet_health;
+mod gate_speed;
 mod harvest;
 mod idle;
 pub(crate) mod nightly;
 pub mod operator;
 mod repo_idle;
+pub(crate) mod superseded;
 mod tiers;
 mod unread_ready;
 
 pub use fleet_health::watch as watch_fleet_health;
+pub use gate_speed::retry_confirmed_unsent as retry_gate_speed_report;
 pub use harvest::watch as watch_harvest;
 
 /// The shortest interval between rounds (docs/protocol.md §8).
@@ -653,6 +657,20 @@ where
                     HoldChange::Clear => hold = None,
                     HoldChange::Keep => {}
                 }
+                if scan_error.is_none()
+                    && let Some(b) = bus
+                    && !hold
+                        .as_deref()
+                        .is_some_and(|h| table::hold_active(h, Utc::now()))
+                    && let Err(e) =
+                        Box::pin(superseded::tasks(forge::by_repo(gh, s, b), s, b, &infos)).await
+                {
+                    if matches!(e, Error::RateLimited(_)) {
+                        scan_error = Some(e);
+                    } else {
+                        tracing::warn!("checking superseded task builds: {e}");
+                    }
+                }
                 if let Some(Error::RateLimited(m)) = scan_error {
                     hold = Some(
                         on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, Utc::now(), out).await,
@@ -700,10 +718,7 @@ where
                         "routing",
                         Box::pin(async {
                             let router = routing::Coordinator::new(gh, s, b, judgement);
-                            router
-                                .route_through(&infos, Utc::now(), through?)
-                                .await
-                                .map(|_| ())
+                            router.route_through(&infos, Utc::now(), through?).await
                         })
                         .instrument(
                             tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
@@ -722,7 +737,7 @@ where
                         }
                         Err(e) if o.once => return Err(first_error(operator_error, e)),
                         Err(e) => tracing::warn!("routing review notes: {e}"),
-                        Ok(()) => {}
+                        Ok(_) => {}
                     }
                 }
                 if bus.is_some()

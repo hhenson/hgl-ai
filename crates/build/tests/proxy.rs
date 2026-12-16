@@ -643,6 +643,7 @@ fn windows_checkout_imports_proxy_objects_and_checks_each_stage() {
 
 fn step(name: &str, script: &str, time: Duration) -> StepSpec {
     StepSpec {
+        cxx_seed: None,
         limit_slice: false,
         track_profile: false,
         slice: Default::default(),
@@ -1095,6 +1096,7 @@ async fn receipt(
 fn job(id: &str, head: &str) -> (Note, Seat) {
     let reply = reply_seat(id).unwrap();
     let j = BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),

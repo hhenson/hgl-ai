@@ -291,6 +291,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
     let moved = hgl_ai_build::request::BuildMove {
         through: u64::MAX - 1,
         job: BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -404,9 +405,11 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     let platform = hgl_ai_proto::build::Platform::current().unwrap();
     let parked = hgl_ai_proto::build::BuilderRecord {
         running_version: String::new(),
+        running_commit: None,
         started_at: String::new(),
         pid: None,
         projected_bases: true,
+        measurement_jobs: true,
         recipe_schema: None,
         power: Default::default(),
         label: "parked".into(),
@@ -509,6 +512,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     // A drain retains even a stopped and requeued build. An unreachable active
     // builder still triggers the existing recovery path.
     let job = BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
@@ -743,6 +747,7 @@ async fn a_sent_job_without_a_run_record_fills_a_builders_slot() {
         let job = BuildJob {
             at_ready: false,
             train_base: Vec::new(),
+            measurement: false,
             worktree_trigger: None,
             v: hgl_ai_proto::build::BUILD_VERSION,
             id: id.clone(),
@@ -956,6 +961,66 @@ async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
 #[tokio::test]
 async fn a_missing_sdk_gate_build_is_retried_once_on_a_builder_that_has_it() {
     missing_sdk_retry(None, None).await;
+}
+
+#[tokio::test]
+async fn a_missing_sdk_tag_gate_retry_skips_other_read_only_tags() {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    use hgl_ai_proto::build::{BuildStatus, builder_inbox};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let recipe = "repo = 'demo'\n[[step]]\nname = 'check'\nrun = 'true'\nneeds = ['sdk:hgraph-sdks', 'sdk:hgraph-deps']\n[[step]]\nname = 'runtime'\nrun = 'true'\npaths = ['src/**']\nneeds = ['sdk:runtime']";
+    store::recipe_put(&r.b, recipe, None).await.unwrap();
+    let mut lane = super::train::parked_builder(&r).await;
+    lane.busy = 0;
+    lane.sdks = Some(["hgraph-sdks".into(), "hgraph-deps".into()].into());
+    lane.hgraph_sdk_tags = Some(["1.2.3".into()].into());
+    r.b.builder_put(&lane).await.unwrap();
+    let builds = controller_builds();
+    let request = async || {
+        verdict_state(Some(&r.b), Some(&builds), "demo", 7, r.name, &r.head, &r.m1)
+            .await
+            .unwrap()
+    };
+    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of parked (")));
+    let reason = "sdk:hgraph-sdks: read-only SDK cache lacks tag 1.2.4";
+    let mut run = not_run_before_its_summary(&r, &builds, "parked", reason).await;
+    run.status = BuildStatus::NotRun;
+    run.reason = Some(reason.into());
+    store::run_put(&r.b, &run).await.unwrap();
+    lane.label = "other".into();
+    lane.inbox = builder_inbox("other").unwrap();
+    r.b.builder_put(&lane).await.unwrap();
+    assert!(matches!(request().await, VerdictState::Missing(Some(s)) if s.contains("tag 1.2.4")));
+    // The checkout failed before reporting its path selection. Even an idle
+    // peer with the right tag must cover the possibly selected runtime step.
+    lane.hgraph_sdk_tags = Some(["1.2.4".into()].into());
+    r.b.builder_put(&lane).await.unwrap();
+    assert!(matches!(request().await, VerdictState::Missing(Some(s)) if s.contains("tag 1.2.4")));
+    lane.label = "writer".into();
+    lane.inbox = builder_inbox("writer").unwrap();
+    lane.busy = lane.slots;
+    lane.hgraph_sdk_tags = None;
+    lane.provisions = lane.sdks.clone().unwrap();
+    lane.sdks.as_mut().unwrap().insert("runtime".into());
+    r.b.builder_put(&lane).await.unwrap();
+    assert!(matches!(request().await, VerdictState::Building(s) if s.contains(" of writer (")));
+    let retry = store::runs(&r.b, None, false, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.host == "writer")
+        .unwrap();
+    let id = format!("sdk-retry-{}", retry.id);
+    assert!(
+        r.b.retained_note(Some(&lane.inbox), 1, &id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(!hgl_ai_build::request::automatic(&retry.id, Some(&id)));
 }
 
 /// r22: the same when each build's first not-run step lacks a tool and a later one the
@@ -1359,6 +1424,7 @@ async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair()
         ("20261127-150000-fedcba", Some(r.name.to_owned())),
     ] {
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -1414,6 +1480,7 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
     let b = super::train::parked_builder(&r).await;
     let id = "20261127-150000-c01d00";
     let job = BuildJob {
+        measurement: false,
         worktree_trigger: None,
         at_ready: false,
         train_base: Vec::new(),
@@ -1462,6 +1529,760 @@ async fn a_pending_cold_job_is_not_adopted_by_a_warm_gate_request() {
     assert!(jobs.iter().any(|job| !job.cold));
 }
 
+fn queued_gate_job(r: &GateRig) -> BuildJob {
+    use hgl_ai_proto::build::{BUILD_VERSION, reply_seat};
+    BuildJob {
+        measurement: false,
+        v: BUILD_VERSION,
+        id: "20261201-120000-aaaaaa".into(),
+        repo: "demo".into(),
+        head: r.head.clone(),
+        base: Some(r.m1.clone()),
+        issue: 7,
+        verdict: Some(r.name.into()),
+        at_ready: true,
+        reply_to: reply_seat("20261201-120000-aaaaaa").unwrap(),
+        requester: "controller".into(),
+        notify: None,
+        train_base: vec![],
+        worktree_trigger: None,
+        worktree: false,
+        source: None,
+        steps: None,
+        recipe_rev: None,
+        keep_going: false,
+        full: false,
+        cold: false,
+    }
+}
+
+/// Even a nominally idle lane can stall. Both a held gate and an
+/// undelivered ordinary build are visible before and after the move.
+#[tokio::test]
+async fn queued_gate_reoffer_beats_routine_work_despite_a_free_source_slot() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    use hgl_ai_build_client::fleet_health::{self, Finding};
+    use hgl_ai_proto::build::reply_seat;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let b = &r.b;
+    let sender = settings().coord_seat;
+    let source = idle_holder(&r, &[]).await;
+    let peer = idle_peer(&r, &source, "spare").await;
+    let stamp = "20261201T120000Z";
+    let offered = hgl_ai_proto::parse_stamp(stamp).unwrap();
+    let gate = queued_gate_job(&r);
+    let routine = BuildJob {
+        id: "20261201-120000-bbbbbb".into(),
+        reply_to: reply_seat("20261201-120000-bbbbbb").unwrap(),
+        at_ready: false,
+        verdict: None,
+        ..gate.clone()
+    };
+    let send = async |job: &BuildJob, prefix: &str| {
+        let mut note = request::note(sender.clone(), &source, job).unwrap();
+        note.created_at = stamp.into();
+        b.send_with_id(&note, &format!("{prefix}-build-{}", job.id))
+            .await
+            .unwrap();
+    };
+    let mut queued = request::queued(&gate, &source);
+    queued.started_at = stamp.into();
+    queued.queue_position = Some(1);
+    queued.recipe_rev = Some(r.rev().await);
+    store::run_put(b, &queued).await.unwrap();
+    send(&gate, "train").await;
+    reoffer::sweep_at(b, &sender, offered.timestamp())
+        .await
+        .unwrap();
+    assert_eq!(store::run_get(b, &gate.id).await.unwrap().unwrap(), queued);
+
+    send(&routine, "auto").await;
+    let late = offered + chrono::TimeDelta::minutes(16);
+    let waiting = async || {
+        let snapshot = fleet_health::read(b, late).await.unwrap();
+        fleet_health::evaluate(
+            &Default::default(),
+            Duration::from_secs(3600),
+            &snapshot,
+            late,
+        )
+        .into_iter()
+        .filter_map(|f| match f {
+            Finding::QueuedBuild {
+                build_id, builder, ..
+            } => Some((build_id, builder)),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = waiting().await;
+    assert_eq!(before[&gate.id], source.label);
+    assert_eq!(before[&routine.id], source.label);
+    reoffer::sweep_at(b, &sender, late.timestamp())
+        .await
+        .unwrap();
+    let after = waiting().await;
+    assert_eq!(after[&gate.id], peer.label);
+    assert_eq!(after[&routine.id], source.label);
+    // A new destination gets its own chance, even though the wait
+    // shown by health spans both lanes.
+    idle_peer(&r, &source, "third").await;
+    let moved = b
+        .state_get(&request::move_key(&gate.id))
+        .await
+        .unwrap()
+        .unwrap();
+    reoffer::sweep_at(b, &sender, moved.created).await.unwrap();
+    assert_eq!(waiting().await, after);
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_gate_recovers_between_journal_and_replacement_publication() {
+    use crate::power::reoffer;
+    use hgl_ai_build::request;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = super::train::parked_builder(&r).await;
+    let _ = building(&r, 7).await;
+    let source = request::load(&r.b, old.clone()).await.unwrap();
+    let q = &source.queued[0];
+    let mut peer = idle_peer(&r, &old, "spare").await;
+    peer.busy = 0;
+    r.b.builder_put(&peer).await.unwrap();
+    assert!(reoffer::commit(&r.b, &source, q, &peer, 0).await.unwrap());
+    // Stop after the journal write, before the replacement is published.
+    let key = request::move_key(&q.job.id);
+    let movement = request::movement(&r.b, &q.job.id).await.unwrap().unwrap();
+    r.b.state_put(&key, &serde_json::to_string(&movement).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        r.b.builder_deliveries(&peer.inbox)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let now = chrono::DateTime::from_timestamp(q.offered_at.unwrap() + 960, 0).unwrap();
+    let snapshot = hgl_ai_build::fleet_health::read(&r.b, now).await.unwrap();
+    assert_eq!(snapshot.runs.len(), 1);
+    assert_eq!(snapshot.runs[0].host, peer.label);
+    assert_eq!(snapshot.runs[0].started_at, q.run.started_at);
+
+    let restart = bus(&r.h).await;
+    reoffer::recover(&restart, &settings().coord_seat)
+        .await
+        .unwrap();
+    let moved = request::load(&restart, peer.clone()).await.unwrap();
+    let replacement = &moved.queued[0];
+    let js = async_nats::jetstream::new(async_nats::connect(&r.h.url).await.unwrap());
+    let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+    let published = stream
+        .get_raw_message(replacement.seq)
+        .await
+        .unwrap()
+        .time
+        .unix_timestamp();
+    assert_eq!(replacement.offered_at, Some(published));
+    idle_peer(&r, &peer, "third").await;
+    reoffer::sweep_at(&restart, &settings().coord_seat, published)
+        .await
+        .unwrap();
+    assert_eq!(
+        request::movement(&restart, &q.job.id)
+            .await
+            .unwrap()
+            .unwrap(),
+        movement
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_gate_can_use_spare_slots_during_normal_intake() {
+    use crate::power::reoffer;
+    use hgl_ai_build::request;
+    use hgl_ai_proto::build::{WaitingJobs, reply_seat};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = super::train::parked_builder(&r).await;
+    let _ = building(&r, 7).await;
+    let source = request::load(&r.b, old.clone()).await.unwrap();
+    let q = &source.queued[0];
+    let mut peer = idle_peer(&r, &old, "spare").await;
+    peer.slots = 4;
+    peer.waiting = Some(WaitingJobs {
+        jobs: 1,
+        reason: "starting".into(),
+    });
+    let mut held = q.job.clone();
+    held.id = "20261201-120000-cccccc".into();
+    held.reply_to = reply_seat(&held.id).unwrap();
+    request::send(&r.b, settings().coord_seat, &peer, &held)
+        .await
+        .unwrap();
+    let mut fresh = peer.clone();
+    fresh.waiting.as_mut().unwrap().reason = "cleaning up leftover job directories first".into();
+    r.b.builder_put(&fresh).await.unwrap();
+    assert!(!reoffer::commit(&r.b, &source, q, &peer, 0).await.unwrap());
+    fresh = peer.clone();
+    fresh.busy = 3;
+    r.b.builder_put(&fresh).await.unwrap();
+    assert!(!reoffer::commit(&r.b, &source, q, &peer, 0).await.unwrap());
+    r.b.builder_put(&peer).await.unwrap();
+    assert!(reoffer::commit(&r.b, &source, q, &peer, 0).await.unwrap());
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_shutdown_gate_ages_from_requeue_across_builder_versions() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{fleet_health, request, store};
+    use hgl_ai_proto::build::{BuildStatus, run_key};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = idle_holder(&r, &[]).await;
+    let _ = building(&r, 7).await;
+    let source = request::load(&r.b, old.clone()).await.unwrap();
+    let q = &source.queued[0];
+    let peer = idle_peer(&r, &old, "spare").await;
+    let mut run = q.run.clone();
+    run.status = BuildStatus::Running;
+    run.started_at = "20200101T120000Z".into();
+    store::run_put(&r.b, &run).await.unwrap();
+    // A legacy shutdown leaves started_at unchanged, even across rank updates.
+    run.status = BuildStatus::Queued;
+    run.reason = Some(store::SHUTDOWN_REQUEUE.into());
+    store::run_put(&r.b, &run).await.unwrap();
+    let at =
+        r.b.build_get(&run_key(&run.id))
+            .await
+            .unwrap()
+            .unwrap()
+            .created;
+    run.queue_position = Some(1);
+    store::run_put(&r.b, &run).await.unwrap();
+    let now = chrono::DateTime::from_timestamp(at + 60, 0).unwrap();
+    let snapshot = fleet_health::read(&r.b, now).await.unwrap();
+    assert_eq!(
+        snapshot.runs[0].started_at,
+        hgl_ai_proto::utc_stamp(chrono::DateTime::from_timestamp(at, 0).unwrap())
+    );
+    assert!(
+        fleet_health::evaluate(
+            &Default::default(),
+            Duration::from_secs(3600),
+            &snapshot,
+            now
+        )
+        .iter()
+        .all(|f| !matches!(f, fleet_health::Finding::QueuedBuild { .. }))
+    );
+    reoffer::sweep_at(&r.b, &settings().coord_seat, at + 360)
+        .await
+        .unwrap();
+    assert_eq!(
+        store::run_get(&r.b, &run.id).await.unwrap().unwrap().host,
+        peer.label
+    );
+    assert!(
+        !request::owns_delivery(&r.b, &q.job, &old.label, q.seq)
+            .await
+            .unwrap()
+    );
+    r.stop().await;
+}
+
+async fn dispatch_aged_gate(
+    r: &GateRig,
+    lane: &hgl_ai_proto::build::BuilderRecord,
+) -> (BuildJob, i64) {
+    use hgl_ai_build::request;
+    let gate = queued_gate_job(r);
+    let at =
+        r.b.build_get(&hgl_ai_proto::build::recipe_key("demo"))
+            .await
+            .unwrap()
+            .unwrap()
+            .created;
+    let mut note = request::note(settings().coord_seat, lane, &gate).unwrap();
+    note.created_at =
+        hgl_ai_proto::utc_stamp(chrono::DateTime::from_timestamp(at - 1200, 0).unwrap());
+    r.b.send_with_id(&note, &format!("train-build-{}", gate.id))
+        .await
+        .unwrap();
+    (gate, at)
+}
+
+#[tokio::test]
+async fn queued_fenced_gate_gets_a_fresh_offer_window() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildStatus, run_key};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let source = idle_holder(&r, &[]).await;
+    let peer = idle_peer(&r, &source, "spare").await;
+    let (job, _) = dispatch_aged_gate(&r, &source).await;
+    let mut run = request::queued(&job, &source);
+    run.status = BuildStatus::Running;
+    store::run_put(&r.b, &run).await.unwrap();
+    run.status = BuildStatus::Queued;
+    run.reason = Some("builder step profile fenced: incomplete census".into());
+    run.queue_position = Some(1);
+    store::run_put(&r.b, &run).await.unwrap();
+    let at =
+        r.b.build_get(&run_key(&job.id))
+            .await
+            .unwrap()
+            .unwrap()
+            .created;
+    let sender = settings().coord_seat;
+    reoffer::sweep_at(&r.b, &sender, at + 60).await.unwrap();
+    assert_eq!(
+        store::run_get(&r.b, &job.id).await.unwrap().unwrap().host,
+        source.label
+    );
+    reoffer::sweep_at(&r.b, &sender, at + 360).await.unwrap();
+    assert_eq!(
+        store::run_get(&r.b, &job.id).await.unwrap().unwrap().host,
+        peer.label
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_preserves_one_incident_across_history_trimming() {
+    use crate::coord::fleet_health::{BusHub, KEY_FLEET_HEALTH, check_now};
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::run_key;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let lane = idle_holder(&r, &[]).await;
+    let (job, now) = dispatch_aged_gate(&r, &lane).await;
+    let s = settings();
+    let mut fleet = hgl_ai_config::Fleet::default();
+    fleet
+        .bridge_hosts
+        .insert("fixture".into(), Default::default());
+    let hub = BusHub {
+        bus: &r.b,
+        settings: &s,
+        fleet: &fleet,
+        turn_timeout: Duration::from_secs(3600),
+    };
+    let incident = async || {
+        let entry = r.b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+        let ledger: serde_json::Value = serde_json::from_str(&entry.value).unwrap();
+        ledger["active"][format!("queued-build:{}", job.id)].clone()
+    };
+    check_now(&hub, now).await.unwrap();
+    let first = incident().await;
+    assert!(!first.is_null());
+    let mut run = request::queued(&job, &lane);
+    for rank in 1..=hgl_ai_bus::BUILD_HISTORY + 1 {
+        run.queue_position = Some(rank as u32);
+        store::run_put(&r.b, &run).await.unwrap();
+    }
+    let history = r.b.build_history(&run_key(&job.id)).await.unwrap();
+    assert_eq!(history.len(), hgl_ai_bus::BUILD_HISTORY as usize);
+    let lower = history[0].created;
+    check_now(&hub, lower + 240).await.unwrap();
+    assert_eq!(incident().await, first);
+    check_now(&hub, lower + 960).await.unwrap();
+    assert_eq!(incident().await, first);
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_finds_first_intake_after_heartbeat_expiry() {
+    use hgl_ai_build::fleet_health::{self, Finding};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let lane = idle_holder(&r, &[]).await;
+    let (job, note) = unrecorded_iteration(&r, &lane).await;
+    r.b.builder_del(&lane.label).await.unwrap();
+    let now = hgl_ai_proto::parse_stamp(&note.created_at).unwrap() + chrono::TimeDelta::minutes(16);
+    let snapshot = fleet_health::read(&r.b, now).await.unwrap();
+    assert!(snapshot.builders.is_empty());
+    assert!(
+        matches!(fleet_health::evaluate(&Default::default(), Duration::from_secs(3600), &snapshot, now).as_slice(),
+        [Finding::QueuedBuild { build_id, builder, .. }] if build_id == &job.id && builder == &lane.label)
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_ignores_terminated_wrong_platform_gate_above_ack_floor() {
+    use hgl_ai_build::{
+        fleet_health::{self, Finding},
+        request,
+    };
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let lane = idle_holder(&r, &[]).await;
+    let (job, note) = unrecorded_iteration(&r, &lane).await;
+    let mut gate = queued_gate_job(&r);
+    gate.verdict = Some(if r.name == "linux" { "mac" } else { "linux" }.into());
+    let wrong = request::note(settings().coord_seat, &lane, &gate).unwrap();
+    r.b.send_with_id(&wrong, &format!("train-build-{}", gate.id))
+        .await
+        .unwrap();
+    let mut inbox = r.b.inbox(&lane.inbox).await.unwrap();
+    let held = inbox.fetch(2, Duration::ZERO).await.unwrap();
+    held[1].term().await.unwrap();
+    assert_eq!(r.b.builder_deliveries(&lane.inbox).await.unwrap().len(), 2);
+    let now = hgl_ai_proto::parse_stamp(&note.created_at).unwrap() + chrono::TimeDelta::minutes(16);
+    let snapshot = fleet_health::read(&r.b, now).await.unwrap();
+    assert!(
+        matches!(fleet_health::evaluate(&Default::default(), Duration::from_secs(3600), &snapshot, now).as_slice(),
+        [Finding::QueuedBuild { build_id, .. }] if build_id == &job.id)
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_requires_a_live_delivery() {
+    use hgl_ai_build::{fleet_health, request, store};
+    use hgl_ai_proto::build::reply_seat;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = idle_holder(&r, &[]).await;
+    let _ = building(&r, 7).await;
+    let source = request::load(&r.b, old.clone()).await.unwrap();
+    let q = &source.queued[0];
+    let now = chrono::DateTime::from_timestamp(q.offered_at.unwrap() + 960, 0).unwrap();
+    let mut unsent = q.job.clone();
+    unsent.id = "20261201-120000-dddddd".into();
+    unsent.reply_to = reply_seat(&unsent.id).unwrap();
+    let mut queued = request::queued(&unsent, &old);
+    queued.started_at.clone_from(&q.run.started_at);
+    store::run_put(&r.b, &queued).await.unwrap();
+    let mut late = q.run.clone();
+    late.started_at = hgl_ai_proto::utc_stamp(now);
+    store::run_put(&r.b, &late).await.unwrap();
+    // A live inbox can outlast its heartbeat, and a summary can outlast both.
+    r.b.builder_del(&old.label).await.unwrap();
+    let snapshot = fleet_health::read(&r.b, now).await.unwrap();
+    assert_eq!(snapshot.runs.len(), 1);
+    assert_eq!(snapshot.runs[0].id, q.job.id);
+    assert!(
+        matches!(fleet_health::evaluate(&Default::default(), Duration::from_secs(3600), &snapshot, now).as_slice(),
+        [fleet_health::Finding::QueuedBuild { build_id, .. }] if build_id == &q.job.id)
+    );
+    let js = async_nats::jetstream::new(async_nats::connect(&r.h.url).await.unwrap());
+    let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+    assert!(stream.delete_message(q.seq).await.unwrap());
+    assert!(fleet_health::read(&r.b, now).await.unwrap().runs.is_empty());
+    r.stop().await;
+}
+
+// Halt a health scan on either side of its first run read. The writer
+// commits while the reader is stopped, with no dependence on scheduler timing.
+async fn health_during_move(cut: &str, publish: bool) {
+    use crate::power::reoffer;
+    use hgl_ai_build::{fleet_health, request, store};
+    use hgl_ai_proto::build::run_key;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = super::train::parked_builder(&r).await;
+    let _ = building(&r, 7).await;
+    let first = request::load(&r.b, old.clone()).await.unwrap();
+    store::run_put(&r.b, &first.queued[0].run).await.unwrap();
+    let source = request::load(&r.b, old.clone()).await.unwrap();
+    let q = &source.queued[0];
+    let mut peer = idle_peer(&r, &old, "spare").await;
+    peer.busy = 0;
+    r.b.builder_put(&peer).await.unwrap();
+    let now = chrono::DateTime::from_timestamp(q.offered_at.unwrap() + 960, 0).unwrap();
+    let reader = bus(&r.h).await;
+    let pause = reader.pause_write_fixture(&format!("{cut}:{}", run_key(&q.job.id)), 0);
+    let (snapshot, ()) = tokio::join!(fleet_health::read(&reader, now), async {
+        pause.wait().await;
+        assert!(reoffer::commit(&r.b, &source, q, &peer, 0).await.unwrap());
+        if publish {
+            reoffer::recover(&r.b, &settings().coord_seat)
+                .await
+                .unwrap();
+        }
+        pause.wait().await;
+    });
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.runs.len(), 1);
+    assert!(matches!(
+        fleet_health::evaluate(&Default::default(), Duration::from_secs(3600), &snapshot, now).as_slice(),
+        [fleet_health::Finding::QueuedBuild { builder, build_id, elapsed_secs: 960 }]
+        if builder == &peer.label && build_id == &q.job.id
+    ));
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_follows_a_move_committed_after_the_run_read() {
+    health_during_move("after-read", true).await;
+}
+
+#[tokio::test]
+async fn queued_health_finds_a_new_cursor_with_publication_pending() {
+    health_during_move("before-read", false).await;
+}
+
+#[tokio::test]
+async fn queued_health_does_not_pair_a_claimed_delivery_with_an_old_run() {
+    use hgl_ai_build::{fleet_health, request, store};
+    use hgl_ai_proto::build::{BuildStatus, run_key};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = idle_holder(&r, &[]).await;
+    let _ = building(&r, 7).await;
+    let source = request::load(&r.b, old).await.unwrap();
+    let q = &source.queued[0];
+    store::run_put(&r.b, &q.run).await.unwrap();
+    let key = run_key(&q.job.id);
+    let revision = r.b.build_revision(&key).await.unwrap();
+    let now = chrono::DateTime::from_timestamp(q.offered_at.unwrap() + 960, 0).unwrap();
+    let reader = bus(&r.h).await;
+    let pause = reader.pause_write_fixture(&format!("after-read:{key}"), 0);
+    let (snapshot, ()) = tokio::join!(fleet_health::read(&reader, now), async {
+        pause.wait().await;
+        let mut running = q.run.clone();
+        running.status = BuildStatus::Running;
+        running.started_at = hgl_ai_proto::utc_stamp(now);
+        store::claim_running(&r.b, &running, revision, q.seq)
+            .await
+            .unwrap();
+        pause.wait().await;
+    });
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.runs.len(), 1);
+    assert_eq!(snapshot.runs[0].status, BuildStatus::Running);
+    assert!(
+        fleet_health::evaluate(
+            &Default::default(),
+            Duration::from_secs(3600),
+            &snapshot,
+            now
+        )
+        .is_empty()
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_retry_sees_a_rollback_after_reading_running() {
+    use hgl_ai_build::{fleet_health, request, store};
+    use hgl_ai_proto::build::{BuildStatus, run_key};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = idle_holder(&r, &[]).await;
+    let _ = building(&r, 7).await;
+    let source = request::load(&r.b, old).await.unwrap();
+    let q = &source.queued[0];
+    store::run_put(&r.b, &q.run).await.unwrap();
+    let key = run_key(&q.job.id);
+    let revision = r.b.build_revision(&key).await.unwrap();
+    let now = chrono::DateTime::from_timestamp(q.offered_at.unwrap() + 960, 0).unwrap();
+    let reader = bus(&r.h).await;
+    let target = format!("after-read:{key}");
+    let first = reader.pause_write_fixture(&target, 0);
+    let (snapshot, ()) = tokio::join!(fleet_health::read(&reader, now), async {
+        first.wait().await;
+        let mut running = q.run.clone();
+        running.status = BuildStatus::Running;
+        running.started_at = hgl_ai_proto::utc_stamp(now);
+        let claimed = store::claim_running(&r.b, &running, revision, q.seq)
+            .await
+            .unwrap();
+        // Skip the ownership lookup in the first inbox scan. Stop when
+        // the retry has read the provisional Running revision.
+        let retry = reader.pause_write_fixture(&target, 1);
+        first.wait().await;
+        retry.wait().await;
+        store::rollback_claim(&r.b, &q.run, claimed, q.seq)
+            .await
+            .unwrap();
+        let restored = r.b.build_get(&key).await.unwrap().unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&restored.value).unwrap();
+        assert_eq!(row["stop_delivery"], q.seq);
+        assert_eq!(row["rolled_back_claim"], claimed);
+        retry.wait().await;
+    });
+    let snapshot = snapshot.unwrap();
+    let findings = fleet_health::evaluate(
+        &Default::default(),
+        Duration::from_secs(3600),
+        &snapshot,
+        now,
+    );
+    assert!(
+        matches!(findings.as_slice(),
+        [fleet_health::Finding::QueuedBuild { build_id, elapsed_secs: 960, .. }]
+        if build_id == &q.job.id),
+        "{findings:?}"
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_keeps_an_incident_if_a_claim_rolls_back_during_another_confirmation() {
+    use crate::coord::fleet_health::{BusHub, check_now};
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BuildStatus, run_key};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let lane = idle_holder(&r, &[]).await;
+    unrecorded_iteration(&r, &lane).await;
+    unrecorded_iteration(&r, &lane).await;
+    let source = request::load(&r.b, lane).await.unwrap();
+    let [a, b] = source.queued.as_slice() else {
+        panic!("expected two jobs")
+    };
+    store::run_put(&r.b, &a.run).await.unwrap();
+    store::run_put(&r.b, &b.run).await.unwrap();
+    let now = a.offered_at.unwrap() + 960;
+    let reader = bus(&r.h).await;
+    let s = settings();
+    let mut fleet = hgl_ai_config::Fleet::default();
+    fleet
+        .bridge_hosts
+        .insert("fixture".into(), Default::default());
+    let hub = BusHub {
+        bus: &reader,
+        settings: &s,
+        fleet: &fleet,
+        turn_timeout: Duration::from_secs(3600),
+    };
+    let pages = async || {
+        r.b.read_page(std::slice::from_ref(&s.controller), 1, 50)
+            .await
+            .unwrap()
+            .0
+            .iter()
+            .filter(|n| n.note.body.contains(&a.job.id))
+            .count()
+    };
+    check_now(&hub, now).await.unwrap();
+    assert_eq!(pages().await, 1);
+
+    // Both queued summaries have been read when B's ownership is checked.
+    // Claim both so the retry confirms them in build ID order, A then B.
+    let key = run_key(&b.job.id);
+    let first = reader.pause_write_fixture(&format!("after-read:{key}"), 1);
+    let claim = async |q: &request::Queued| {
+        let mut running = q.run.clone();
+        running.status = BuildStatus::Running;
+        let rev = r.b.build_revision(&run_key(&running.id)).await.unwrap();
+        store::claim_running(&r.b, &running, rev, q.seq)
+            .await
+            .unwrap()
+    };
+    let (result, ()) = tokio::join!(check_now(&hub, now + 1), async {
+        first.wait().await;
+        let claimed = claim(a).await;
+        claim(b).await;
+        // Skip B's retry read. A has been confirmed by B's next read.
+        let second = reader.pause_write_fixture(&format!("before-read:{key}"), 1);
+        first.wait().await;
+        second.wait().await;
+        store::rollback_claim(&r.b, &a.run, claimed, a.seq)
+            .await
+            .unwrap();
+        second.wait().await;
+    });
+    result.unwrap();
+    check_now(&hub, now + 2).await.unwrap();
+    assert_eq!(
+        pages().await,
+        1,
+        "A never started, so its wait is continuous"
+    );
+    store::cancel_queued(&r.b, &a.job.id).await.unwrap();
+    check_now(&hub, now + 3).await.unwrap();
+    let ledger = reader
+        .state_get(crate::coord::fleet_health::KEY_FLEET_HEALTH)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !ledger.value.contains(&a.job.id),
+        "cancellation clears the incident"
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn queued_health_finds_a_first_record_move_after_source_ack() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{fleet_health, request, store};
+    use hgl_ai_proto::build::run_key;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let old = super::train::parked_builder(&r).await;
+    let mut peer = idle_peer(&r, &old, "spare").await;
+    peer.busy = 0;
+    r.b.builder_put(&peer).await.unwrap();
+    let (job, _) = unrecorded_iteration(&r, &old).await;
+    let source = request::load(&r.b, old.clone()).await.unwrap();
+    let q = &source.queued[0];
+    assert_eq!(q.revision, 0);
+    let mut inbox = r.b.inbox(&old.inbox).await.unwrap();
+    let delivery = inbox.fetch(1, Duration::ZERO).await.unwrap().pop().unwrap();
+    assert_eq!(delivery.seq, q.seq);
+    let now = chrono::DateTime::from_timestamp(q.offered_at.unwrap() + 960, 0).unwrap();
+
+    // Reading an unrelated record places the cut after key enumeration
+    // and before the first inbox scan. Neither inbox will have the job.
+    let mut other = q.run.clone();
+    other.id = "20261201-120000-aabbcc".into();
+    store::run_put(&r.b, &other).await.unwrap();
+    let reader = bus(&r.h).await;
+    let pause = reader.pause_write_fixture(&format!("after-read:{}", run_key(&other.id)), 0);
+    let (snapshot, ()) = tokio::join!(fleet_health::read(&reader, now), async {
+        pause.wait().await;
+        assert!(reoffer::commit(&r.b, &source, q, &peer, 0).await.unwrap());
+        delivery.ack().await.unwrap();
+        assert!(r.b.builder_deliveries(&old.inbox).await.unwrap().is_empty());
+        assert!(
+            r.b.builder_deliveries(&peer.inbox)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        pause.wait().await;
+    });
+    let snapshot = snapshot.unwrap();
+    let findings = fleet_health::evaluate(
+        &Default::default(),
+        Duration::from_secs(3600),
+        &snapshot,
+        now,
+    );
+    assert!(
+        matches!(findings.as_slice(),
+        [fleet_health::Finding::QueuedBuild { builder, build_id, elapsed_secs: 960 }]
+        if builder == &peer.label && build_id == &job.id),
+        "{findings:?}"
+    );
+    r.stop().await;
+}
+
 /// A real destination lane and a full source. Restart with the source's
 /// delivery still outstanding, after winning the run CAS and before dispatch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1491,7 +2312,7 @@ async fn queued_gate_reoffer_resumes_and_produces_one_terminal_receipt() {
         .into_iter()
         .find(|l| l.label == "lab1")
         .unwrap();
-    assert!(reoffer::commit(b, &source, q, &peer).await.unwrap());
+    assert!(reoffer::commit(b, &source, q, &peer, 0).await.unwrap());
     assert!(
         b.state_get(&request::move_key(&job.id))
             .await
@@ -1576,7 +2397,7 @@ async fn queued_reoffer_respects_drain_last_slot_pins_and_a_concurrent_claim() {
     b.builder_put(&peer).await.unwrap();
     let key = hgl_ai_build::service::gate_key(&peer.label);
     b.state_put(&key, "drain").await.unwrap();
-    assert!(!reoffer::commit(b, &source, q, &peer).await.unwrap());
+    assert!(!reoffer::commit(b, &source, q, &peer, 0).await.unwrap());
     b.state_put(&key, "").await.unwrap();
     let mut pinned = q.job.clone();
     pinned.id = hgl_ai_proto::build::new_build_id();
@@ -1584,7 +2405,7 @@ async fn queued_reoffer_respects_drain_last_slot_pins_and_a_concurrent_claim() {
     request::send(b, settings().coord_seat.clone(), &peer, &pinned)
         .await
         .unwrap();
-    assert!(!reoffer::commit(b, &source, q, &peer).await.unwrap());
+    assert!(!reoffer::commit(b, &source, q, &peer, 0).await.unwrap());
     let lanes = b.builders().await.unwrap();
     assert_eq!(
         request::queue_depth(b, &lanes).await.unwrap()[&old.platform],
@@ -1616,7 +2437,7 @@ async fn queued_reoffer_respects_drain_last_slot_pins_and_a_concurrent_claim() {
     let mut other = idle_peer(&r, &old, "other").await;
     other.busy = 0;
     b.builder_put(&other).await.unwrap();
-    assert!(!reoffer::commit(b, &source, q, &other).await.unwrap());
+    assert!(!reoffer::commit(b, &source, q, &other, 0).await.unwrap());
     reoffer::sweep(b, &settings().coord_seat).await.unwrap();
     assert_eq!(
         store::run_get(b, &q.job.id).await.unwrap().unwrap().host,
@@ -1635,20 +2456,12 @@ async fn queued_reoffer_respects_drain_last_slot_pins_and_a_concurrent_claim() {
     r.stop().await;
 }
 
-#[tokio::test]
-async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain() {
-    use crate::power::reoffer;
-    use hgl_ai_build::{request, store};
+async fn unrecorded_iteration(
+    r: &GateRig,
+    first: &hgl_ai_proto::build::BuilderRecord,
+) -> (BuildJob, Note) {
+    use hgl_ai_build::request;
     use hgl_ai_proto::build::{new_build_id, reply_seat};
-    let Some(r) = GateRig::start(false).await else {
-        return;
-    };
-    let b = &r.b;
-    let sender = settings().coord_seat;
-    let mut first = super::train::parked_builder(&r).await;
-    let mut peer = idle_peer(&r, &first, "spare").await;
-    peer.busy = 0;
-    b.builder_put(&peer).await.unwrap();
     let id = new_build_id();
     let job = BuildJob {
         v: 1,
@@ -1662,6 +2475,7 @@ async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain(
         base: None,
         verdict: None,
         worktree: false,
+        measurement: false,
         worktree_trigger: None,
         source: None,
         train_base: vec![],
@@ -1672,14 +2486,32 @@ async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain(
         recipe_rev: Some(r.rev().await),
         steps: Some(vec!["check".into()]),
     };
-    let note = request::note(sender.clone(), &first, &job).unwrap();
-    b.send_with_id(&note, &format!("auto-build-{id}"))
+    let note = request::note(settings().coord_seat, first, &job).unwrap();
+    r.b.send_with_id(&note, &format!("auto-build-{id}"))
         .await
         .unwrap();
+    (job, note)
+}
+
+#[tokio::test]
+async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain() {
+    use crate::power::reoffer;
+    use hgl_ai_build::{request, store};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let b = &r.b;
+    let sender = settings().coord_seat;
+    let mut first = super::train::parked_builder(&r).await;
+    let mut peer = idle_peer(&r, &first, "spare").await;
+    peer.busy = 0;
+    b.builder_put(&peer).await.unwrap();
+    let (job, note) = unrecorded_iteration(&r, &first).await;
+    let id = job.id.clone();
     let source = request::load(b, first.clone()).await.unwrap();
     let q = &source.queued[0];
     assert_eq!(q.revision, 0);
-    assert!(reoffer::commit(b, &source, q, &peer).await.unwrap());
+    assert!(reoffer::commit(b, &source, q, &peer, 0).await.unwrap());
     // Simulate stream expiry between the CAS and restart without waiting
     // for retention. Neither inbox now has the job, but the run counts.
     let js = async_nats::jetstream::new(async_nats::connect(&r.h.url).await.unwrap());
@@ -1741,7 +2573,11 @@ async fn queued_reoffer_moves_an_unrecorded_iteration_and_recovers_a_late_drain(
     let mut draining = returned;
     draining.lane.state = "draining".into();
     let latest = &draining.queued[0];
-    assert!(reoffer::commit(b, &draining, latest, &peer).await.unwrap());
+    assert!(
+        reoffer::commit(b, &draining, latest, &peer, 0)
+            .await
+            .unwrap()
+    );
     store::cancel_queued(b, &id).await.unwrap();
     assert!(
         !request::owns_delivery(b, &job, &first.label, latest.seq)

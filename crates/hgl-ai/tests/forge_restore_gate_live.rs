@@ -13,17 +13,16 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use hgl_ai_bus::Bus;
 use hgl_ai_config::{Config, ForgeInstall, RepoGate};
 use hgl_ai_gh::Settings;
 use hgl_ai_gh::exec::{Gh, Output};
 use hgl_ai_gh::gate::{self, Kind as GateKind, Opts, Pr};
 use hgl_ai_install::forge::api::{Client, Req};
-use hgl_ai_install::forge::{backup, product_cmd, provision, reconcile, render, staging};
-use hgl_ai_install::{Env, RealSystem, System, nats};
+use hgl_ai_install::forge::{backup, provision, reconcile, staging};
+use hgl_ai_install::{Env, RealSystem, System};
 use hgl_ai_proto::{Family, Kind, Note, ReceiptKind, ReviewReceipt, Seat, Verdict};
 
-use hgl_ai_test_hub::{HubOptions, TestHub, on_path};
+use hgl_ai_test_hub::on_path;
 
 struct Running(Child);
 impl Drop for Running {
@@ -93,33 +92,9 @@ fn start_forgejo(bin: &Path, data: &Path, port: u16, ini_path: &str) -> Running 
     guard
 }
 
-fn start_nats_hub(root: &Path, conf_path: &Path, store_dir: &Path) -> TestHub {
-    std::fs::create_dir_all(store_dir).unwrap();
-    let _ = std::fs::remove_file(nats::pid_path(store_dir));
-    let conf = nats::render_conf("127.0.0.1", 0, store_dir, &nats::Auth::Token("drilltok"));
-    HubOptions::conf(conf)
-        .dir(root)
-        .conf_path(conf_path)
-        .start()
-}
-
-fn restart_nats_hub(hub: &mut TestHub, store_dir: &Path) {
-    let _ = std::fs::remove_file(nats::pid_path(store_dir));
-    hub.start_same_port();
-}
-
-async fn connect_bus(port: u16) -> Bus {
-    let url = format!("nats://127.0.0.1:{port}");
-    for _ in 0..50 {
-        if let Ok(b) = Bus::connect_url(&url, Some("drilltok".into())).await {
-            return b;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Bus::connect_url(&url, Some("drilltok".into()))
-        .await
-        .unwrap()
-}
+#[path = "../../install/tests/support/forge_drill.rs"]
+mod forge_drill;
+use forge_drill::{connect_bus, restart_nats_hub, start_nats_hub};
 
 struct GateBridgeGh {
     main_sha: String,
@@ -375,67 +350,7 @@ off_host_dir = "{dumps}"
         .unwrap(),
     );
 
-    for d in ["data", "repos", "tokens", "custom/conf", "log", "backup"] {
-        std::fs::create_dir_all(data.join(d)).unwrap();
-    }
-    let secret = |kind: &str| {
-        let out = sys
-            .run(&product_cmd(&f, s, &["generate", "secret", kind]))
-            .unwrap();
-        assert!(out.ok(), "generate secret {kind}: {}", out.detail());
-        out.stdout.trim().to_string()
-    };
-    let secrets = render::Secrets {
-        secret_key: secret("SECRET_KEY"),
-        internal_token: secret("INTERNAL_TOKEN"),
-        jwt_secret: secret("JWT_SECRET"),
-        lfs_jwt_secret: secret("LFS_JWT_SECRET"),
-    };
-    let ini = render::app_ini(&f, s, &secrets).unwrap();
-    let ini_path = render::ini_path(s);
-    std::fs::write(&ini_path, &ini).unwrap();
-    assert!(sys.run(&product_cmd(&f, s, &["migrate"])).unwrap().ok());
-    assert!(
-        sys.run(&product_cmd(
-            &f,
-            s,
-            &[
-                "admin",
-                "user",
-                "create",
-                "--admin",
-                "--username",
-                "fleet",
-                "--email",
-                "fleet@users.invalid",
-                "--random-password",
-                "--must-change-password=false",
-            ],
-        ))
-        .unwrap()
-        .ok()
-    );
-    let admin = sys
-        .run(&product_cmd(
-            &f,
-            s,
-            &[
-                "admin",
-                "user",
-                "generate-access-token",
-                "--username",
-                "fleet",
-                "--token-name",
-                "admin",
-                "--scopes",
-                "all",
-                "--raw",
-            ],
-        ))
-        .unwrap()
-        .stdout
-        .trim()
-        .to_string();
+    let (ini_path, admin) = forge_drill::initialize_forge(&sys, &f, &data);
     sys.write(&PathBuf::from(&s.admin_token_file), admin.as_bytes(), 0o600)
         .unwrap();
 
@@ -717,10 +632,10 @@ off_host_dir = "{dumps}"
     assert_eq!(rec.branch, "recovered/1");
     assert_eq!(rec.head, h1);
 
-    // Record restored authorship for recovered PR so gate evaluates receipt policy cleanly.
+    // Exercise independent-family review with the same Claude reviewer after recovery.
     bus.state_put(
         &format!("authors.one.{}", rec.pr),
-        &format!("task {}\nfamily gpt w19 gpt-5.3\n", rec.pr),
+        &format!("task {}\nfamily gemini w19 gemini-test\n", rec.pr),
     )
     .await
     .unwrap();

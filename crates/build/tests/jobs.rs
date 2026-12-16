@@ -517,6 +517,7 @@ impl Rig {
 
     fn job(&self, id: &str, head: &str) -> BuildJob {
         BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -816,6 +817,10 @@ needs = ['tool:dirname', 'tool:hgl-missing-fixture']
     let mut presence = rig.watch(hgl_ai_proto::KV_STATE, "power.*").await;
     let initial = advertised(&rig, &mut presence, "sh").await;
     assert_eq!(initial.running_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        initial.running_commit.as_deref(),
+        option_env!("HGL_AI_BUILD_COMMIT")
+    );
     assert_eq!(
         initial.recipe_schema,
         Some(hgl_ai_build::preflight::RECIPE_SCHEMA)
@@ -1647,6 +1652,97 @@ async fn an_explicit_cold_gate_verdict_sits_beside_the_warm_one() {
         listed.change_slots.contains(&expected),
         "the cold build preserved the warm slot"
     );
+}
+
+/// Exercise the recorded lane, active recipe lookup, main fetch and receipt
+/// end to end. Pinning even the active revision cannot populate the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires HGL_AI_TEST_CCACHE_ARCHIVE and the recipe compiler"]
+async fn a_pinned_build_cannot_seed_the_next_active_build() {
+    use hgl_ai_proto::build::{EXPLICIT_BUILD_VERSION, Trigger, new_build_id};
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.builder_when("lab1", "builder startup", |_| true).await;
+    let lane = r.root.join("work/builder");
+    let pins = include_str!("fixtures/ccache.toml")
+        .split("[[step]]")
+        .next()
+        .unwrap();
+    let (source, compiler) = if cfg!(target_os = "macos") {
+        ("ccache-macos", "/usr/bin/clang++")
+    } else {
+        ("ccache-linux", "g++-15")
+    };
+    let text = format!(
+        r#"{pins}
+[[step]]
+name = "compile"
+run = '''
+set -e
+echo 'int f() {{return 1;}}' > unit.cpp
+"$CXX" -MD -MF unit.d -c unit.cpp -o unit.o
+test -s unit.o
+'''
+env = {{ CXX = "{compiler}" }}
+cxx_cache = {{ source = "{source}", mode = "plain", direct = true }}
+"#
+    );
+    let recipe = hgl_ai_build::Recipe::parse(&text).unwrap();
+    let hash = &recipe
+        .sources
+        .iter()
+        .find(|s| s.name == source)
+        .unwrap()
+        .sha256;
+    let stage_tool = || {
+        let generation =
+            std::fs::read_to_string(lane.join("generation")).unwrap_or_else(|_| "1".into());
+        let archives = lane.join(format!("sources.{}/archives", generation.trim()));
+        std::fs::create_dir_all(&archives).unwrap();
+        std::fs::copy(
+            std::env::var_os("HGL_AI_TEST_CCACHE_ARCHIVE").unwrap(),
+            archives.join(hash),
+        )
+        .unwrap();
+        generation
+    };
+    let before = stage_tool();
+    let (_, rev) = store::recipe_put(&r.bus, &text, None).await.unwrap();
+    let main = r.heads[1].clone();
+    for (pinned, hits) in [(true, 0), (false, 0), (false, 1)] {
+        if hits == 1 {
+            // A replacement supervisor must still find the active build's
+            // candidate after the generation containing its sources changes.
+            r.halt().await;
+            let (stop, svc) = r.second();
+            r.stop = stop;
+            r.svc = Some(svc);
+            recovery_passes(&r.latest()).await;
+            let after = stage_tool();
+            if cfg!(target_os = "macos") {
+                assert_ne!(before, after);
+            }
+        }
+        let mut job = r.job(&new_build_id(), &main);
+        if pinned {
+            job.v = EXPLICIT_BUILD_VERSION;
+            job.worktree_trigger = Some(Trigger::Manual);
+            job.steps = Some(vec!["compile".into()]);
+            job.recipe_rev = Some(rev);
+        }
+        r.send(&job).await;
+        let summary = r.receipt(&job.id).await;
+        assert_eq!(summary.status, BuildStatus::Pass, "{summary:?}");
+        let stats = summary.steps[0].cxx_cache.as_ref().expect("ccache stats");
+        assert_eq!((stats.hits, stats.misses), (hits, 1 - hits));
+        assert_eq!(stats.breakdown, Some(Default::default()));
+        assert_eq!(stats.seed.as_ref(), (hits == 1).then_some(&main));
+    }
+    r.halt().await;
+    // TempDir cannot remove the sealed payload by itself.
+    let parent = std::fs::File::open(lane).unwrap();
+    hgl_ai_seatbelt::remove_at(&parent, c"cxx-store").unwrap();
 }
 
 /// A proposed recipe removes the required check and claims success. Only an exact
@@ -3777,6 +3873,52 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
     r.stop().await;
 }
 
+#[tokio::test]
+async fn orphan_refusal_is_retained_before_the_builder_acks_out_of_order() {
+    let Some(mut r) = Rig::start().await else {
+        return;
+    };
+    r.halt().await;
+    let older = r.job("20261127-150000-aaaaaa", &r.heads[0]);
+    let job = gate_job(&r, "20261127-150001-bbbbbb", &r.heads[1], mine());
+    let mut orphan = hgl_ai_build::request::queued(&job, &r.lane.record());
+    orphan.status = BuildStatus::Stopped;
+    orphan.reason = Some(store::RESTARTED.into());
+    orphan.ended_at = Some(orphan.started_at.clone());
+    store::run_put(&r.bus, &orphan).await.unwrap();
+    let saved = store::run_revision(&r.bus, &job.id).await.unwrap();
+
+    let mut former = r.bus.inbox(&r.lane.inbox).await.unwrap();
+    r.send(&older).await;
+    send_pr(&r, &job).await;
+    let mut deliveries = former.fetch(2, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(deliveries.len(), 2);
+    let delivery = deliveries.pop().unwrap();
+    let outstanding = deliveries.pop().unwrap();
+    assert_eq!(delivery.note.head.as_deref(), Some(job.head.as_str()));
+    assert_eq!(outstanding.note.head.as_deref(), Some(older.head.as_str()));
+    assert!(outstanding.seq < delivery.seq);
+    delivery.nak(Duration::ZERO).await.unwrap();
+
+    let (stop, svc) = r.second();
+    r.stop = stop;
+    r.svc = Some(svc);
+    let receipt = r.receipt(&job.id).await;
+    assert_eq!(receipt.status, BuildStatus::NotRun);
+    assert_eq!(receipt.reason.as_deref(), Some(store::RESTARTED));
+    let completion = store::completion_result(&r.bus, &r.lane.label, &job, delivery.seq)
+        .await
+        .unwrap();
+    r.halt().await;
+    assert_eq!(r.inbox_counts().await.0, 1);
+    assert!(r.bus.inbox_info(&r.lane.inbox).await.unwrap().ack_floor < delivery.seq);
+    assert_eq!(store::run_revision(&r.bus, &job.id).await.unwrap(), saved);
+    assert_eq!(completion.map(|(summary, _)| summary), Some(receipt));
+
+    outstanding.ack().await.unwrap();
+    assert!(r.bus.inbox_info(&r.lane.inbox).await.unwrap().ack_floor >= delivery.seq);
+}
+
 /// hgl-ai#1699: a build the builder stopped to run again, whose queued write did not land
 /// (the hub still shows it running), is not stopped as `owner restarted` at the next start:
 /// its redelivery claims and runs it.
@@ -3805,6 +3947,114 @@ async fn a_requeued_build_is_run_again_after_a_restart() {
     assert!(
         !dir.join("requeued").exists(),
         "the marker outlived the claim"
+    );
+    r.stop().await;
+}
+
+async fn failed_gate_and_rerun(r: &Rig) -> (BuildJob, BuildJob) {
+    let gate = gate_job(r, "20261214-120000-aaaaaa", &r.heads[1], mine());
+    let recipe = format!(
+        "repo = 'demo'\n[[step]]\nname = 'check'\nmemcap_gb = 1\nrun = 'test \"$HGL_AI_BUILD_ID\" != {}'\n",
+        gate.id
+    );
+    store::recipe_put(&r.bus, &recipe, None).await.unwrap();
+    send_pr(r, &gate).await;
+    assert_eq!(r.receipt(&gate.id).await.status, BuildStatus::Fail);
+    let mut job = gate_job(r, "20261214-120001-bbbbbb", &r.heads[1], mine());
+    job.verdict = None;
+    (gate, job)
+}
+
+#[tokio::test]
+async fn rerun_publication_retries_after_exhausting_index_conflicts() {
+    use hgl_ai_proto::build::{KV_BUILD, RunRecord, completion_delivery_key, run_key};
+    let Some(r) = Rig::start().await else { return };
+    let (gate, job) = failed_gate_and_rerun(&r).await;
+
+    // Compaction reads the newest candidate after observing the index revision.
+    // Refresh that revision at each of the sixteen attempts, then let it settle.
+    let hint = store::rerun::key(&job.repo, job.issue, &gate.id);
+    let ids: Vec<_> = (0..8).map(|n| format!("20261215-110000-{n:06x}")).collect();
+    let target = format!("after-read:{}", run_key(ids.last().unwrap()));
+    let pending = ids.join(" ");
+    r.bus.verdict_put(&hint, &pending).await.unwrap();
+    let mut loss = r.watch_current(KV_BUILD, "completion.loss.lab1").await;
+    let mut pause = r.bus.pause_write_fixture(&target, 0);
+    send_pr(&r, &job).await;
+    let seq = r.last_seq("builder-lab1").await.unwrap();
+    let completion = completion_delivery_key(seq);
+    pause.wait().await;
+    let proof = r.bus.build_revision(&completion).await.unwrap();
+    assert_ne!(proof, 0);
+    for _ in 1..16 {
+        r.bus.verdict_put(&hint, &pending).await.unwrap();
+        let next = r.bus.pause_write_fixture(&target, 0);
+        pause.wait().await;
+        next.wait().await;
+        pause = next;
+    }
+    r.bus.verdict_put(&hint, &pending).await.unwrap();
+    assert!(store::finishing(
+        &store::run_get(&r.bus, &job.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(r.last_seq(job.reply_to.as_str()).await, None);
+    pause.wait().await;
+    let receipt = tokio::select! {
+        receipt = r.receipt(&job.id) => receipt,
+        reason = loss.until("delivery loss", |v| Some(String::from_utf8_lossy(v).into_owned())) => panic!("{reason}"),
+    };
+    assert_eq!(receipt.status, BuildStatus::Pass);
+    let row = r.bus.build_get(&run_key(&job.id)).await.unwrap().unwrap();
+    let record: RunRecord = serde_json::from_slice(&row.value).unwrap();
+    assert_eq!(record.summary, receipt);
+    assert_eq!(record.completion.unwrap().completion_rev, proof);
+    assert!(
+        r.bus
+            .verdict_get(&hint)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .ends_with(&job.id)
+    );
+    r.stop().await;
+}
+
+#[tokio::test]
+async fn a_requeued_gate_rerun_cannot_conclude_an_old_toolchains_admission() {
+    use hgl_ai_build::admit;
+    use hgl_ai_proto::build::{ADMISSION_VERSION, Admission, admission_key};
+    let Some(r) = Rig::start().await else { return };
+    let (gate, job) = failed_gate_and_rerun(&r).await;
+
+    // The previous attempt led an admission under the same recipe before
+    // shutdown. The restarted builder must run this retry independently.
+    let dir = r.lane.logs.join(&job.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("request.json"), serde_json::to_vec(&job).unwrap()).unwrap();
+    std::fs::write(dir.join("requeued"), b"").unwrap();
+    let old = Admission {
+        v: ADMISSION_VERSION,
+        identity: "previous toolchain".into(),
+        leader: job.id.clone(),
+        label: "lab1".into(),
+        admitted_at: "20261214T120000Z".into(),
+        until: "20261214T130000Z".into(),
+        ended: None,
+    };
+    let key = admission_key(&old.identity);
+    let bytes = serde_json::to_vec(&old).unwrap();
+    r.bus.build_put(&key, &bytes).await.unwrap();
+    admit::save_lead(&dir, &key, recipe_rev(&r).await).unwrap();
+    send_pr(&r, &job).await;
+    let pass = r.receipt(&job.id).await;
+    assert_eq!(pass.status, BuildStatus::Pass, "{pass:?}");
+    assert_eq!(admit::bound_lead(&dir, &pass), None);
+    assert_eq!(r.bus.build_get(&key).await.unwrap().unwrap().value, bytes);
+    let hint = store::rerun::key(&job.repo, job.issue, &gate.id);
+    assert_eq!(
+        r.bus.verdict_get(&hint).await.unwrap().unwrap().value,
+        job.id
     );
     r.stop().await;
 }
@@ -5346,7 +5596,7 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     r.send(&hit).await;
     assert_eq!(r.receipt(&hit.id).await.reused.unwrap().from, first.id);
 
-    // A gate requested at Ready yields its place to later ordinary work.
+    // Later ordinary work and its subscribers stay behind the Ready gate.
     let mut ready = gate_job(&r, "20261211-120006-111111", &r.heads[1], mine());
     ready.at_ready = true;
     let mut ready_run = r.watch_run(&ready.id).await;
@@ -5380,27 +5630,27 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
         let lp = queued(&r, &leader.id).await;
         assert!(
             lp.as_ref()
-                .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID"))),
-            "leader not ranked first: {lp:?}"
+                .is_some_and(|p| p.0 == 2 && (!handover || p.1.contains("outgoing PID"))),
+            "leader not ranked second: {lp:?}"
         );
         let fp = queued(&r, &follower.id).await;
         assert!(
             fp.as_ref().is_some_and(|p| {
-                p.0 == 1 && p.1.contains(&leader.id) && (!handover || p.1.contains("outgoing PID"))
+                p.0 == 2 && p.1.contains(&leader.id) && (!handover || p.1.contains("outgoing PID"))
             }),
-            "follower not attached at rank 1: {fp:?}"
+            "follower not attached at rank 2: {fp:?}"
         );
         let op = queued(&r, &other.id).await;
         assert!(
             op.as_ref()
-                .is_some_and(|p| p.0 == 2 && (!handover || p.1.contains("outgoing PID"))),
-            "other not ranked second: {op:?}"
+                .is_some_and(|p| p.0 == 3 && (!handover || p.1.contains("outgoing PID"))),
+            "other not ranked third: {op:?}"
         );
         let rp = queued(&r, &ready.id).await;
         assert!(
             rp.as_ref()
-                .is_some_and(|p| p.0 == 3 && (!handover || p.1.contains("outgoing PID"))),
-            "ready gate not ranked third: {rp:?}"
+                .is_some_and(|p| p.0 == 1 && (!handover || p.1.contains("outgoing PID"))),
+            "ready gate not ranked first: {rp:?}"
         );
         let w = waiting(&r).await;
         assert!(
@@ -5411,19 +5661,16 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     };
     let what = "the repeat took a queue place";
     leader_run
-        .run(what, |s| expect_queued(s, 1, false).then_some(()))
+        .run(what, |s| expect_queued(s, 2, false).then_some(()))
         .await;
     follower_run
         .run(what, |s| {
-            (expect_queued(s, 1, false)
+            (expect_queued(s, 2, false)
                 && s.reason.as_deref().is_some_and(|w| w.contains(&leader.id)))
             .then_some(())
         })
         .await;
     other_run
-        .run(what, |s| expect_queued(s, 2, false).then_some(()))
-        .await;
-    ready_run
         .run(what, |s| expect_queued(s, 3, false).then_some(()))
         .await;
     host.builder(what, |b| {
@@ -5439,20 +5686,20 @@ async fn admission_precedes_queue_rank_and_slot_selection() {
     let _ = r.hup.send(true);
     let what = "the incoming builder did not restore the queue";
     leader_run
-        .run(what, |s| expect_queued(s, 1, true).then_some(()))
+        .run(what, |s| expect_queued(s, 2, true).then_some(()))
         .await;
     follower_run
         .run(what, |s| {
-            (expect_queued(s, 1, true)
+            (expect_queued(s, 2, true)
                 && s.reason.as_deref().is_some_and(|w| w.contains(&leader.id)))
             .then_some(())
         })
         .await;
     other_run
-        .run(what, |s| expect_queued(s, 2, true).then_some(()))
+        .run(what, |s| expect_queued(s, 3, true).then_some(()))
         .await;
     ready_run
-        .run(what, |s| expect_queued(s, 3, true).then_some(()))
+        .run(what, |s| expect_queued(s, 1, true).then_some(()))
         .await;
     host.builder(what, |b| {
         b.waiting
@@ -5803,7 +6050,10 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     let pause = r
         .bus
         .pause_write_fixture(&hgl_ai_proto::build::run_key(&j.id), 0);
-    r.send(&j).await;
+    let mut note =
+        hgl_ai_build::request::note(Seat::new("w1").unwrap(), &r.lane.record(), &j).unwrap();
+    note.created_at = "20261212T120002Z".into();
+    r.bus.send(&note).await.unwrap();
     tokio::time::timeout(Duration::from_secs(60), pause.wait())
         .await
         .unwrap();
@@ -5842,6 +6092,23 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     );
     assert!(marks(&r).is_empty());
 
+    let check_wait = async |bus: &Bus| {
+        use hgl_ai_build::fleet_health::{self, Finding};
+        let now = hgl_ai_proto::parse_stamp("20261212T121602Z").unwrap();
+        let snapshot = fleet_health::read(bus, now).await.unwrap();
+        let findings = fleet_health::evaluate(
+            &Default::default(),
+            Duration::from_secs(3600),
+            &snapshot,
+            now,
+        );
+        assert!(findings.iter().any(|finding| matches!(
+            finding,
+            Finding::QueuedBuild { build_id, elapsed_secs: 960, .. } if build_id == &j.id
+        )));
+    };
+    check_wait(&r.bus).await;
+
     // Restart with the hub record captured before rollback and the real
     // on-disk marker. The stopped lane returns the same pending delivery.
     r.halt().await;
@@ -5856,6 +6123,7 @@ async fn a_drain_during_the_running_claim_keeps_the_job_queued() {
     )
     .await;
     assert!(marks(&r).is_empty());
+    check_wait(&r.bus).await;
     r.bus.state_del(&gate).await.unwrap();
     let result = r.receipt(&j.id).await;
     assert_eq!(result.status, BuildStatus::Pass);

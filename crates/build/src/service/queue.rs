@@ -138,6 +138,7 @@ impl Queue {
                         &self.settings,
                         &h.job,
                         &self.starting,
+                        h.d.seq,
                         retries_left,
                     )
                     .await;
@@ -339,7 +340,7 @@ impl Queue {
                 let submission = if replay {
                     Submission::default()
                 } else {
-                    submit(bus, lane, settings, &job, starting, SUBMIT_RETRIES).await
+                    submit(bus, lane, settings, &job, starting, d.seq, SUBMIT_RETRIES).await
                 };
                 // A redelivery of a held job replaces it: the newer delivery is live.
                 held.insert(

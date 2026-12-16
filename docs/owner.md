@@ -298,23 +298,35 @@ repository per day.
 - The Queue tab shows the open ready-labelled issues without a forge assignee and
   live implementor seats without a running turn or current implementation tree.
   When the latest backlog reading still shows unassigned issues, the coordinator
-  alerts the controller at 30 minutes of observed seat idleness and posts an
-  owner status report at 60 minutes. Seats in `[github.implementor_pool] exclude`
-  raise no idle alert. Alerts wait during `hold` or `drain`.
+  sends the controller one note when the nonempty set of seats idle for at least
+  30 minutes changes and posts an owner status report per seat at 60 minutes.
+  Dispatch holds and `[github.implementor_pool] exclude` remove seats from idle
+  alerts. Alerts wait during the forge rate-limit hold or `drain`.
   The console viewer needs read access to `HGL_STATE/dispatch.idle`.
 - `caps` holds the coordinator observation time, cadence, note cursor, pending assignments
   and per-repository limits, counts, tasks without PRs and PR heads with reasons.
-  Clean PRs waiting for a gate or landing free capacity (ROLE-26). The controller
-  policy and idle report show totals at observation time. After two intervals the
-  row expires. Only the coordinator writes it. Reload the hub grants on upgrade.
-  `pick-worker` and `assign` include subsequent assignments and recheck the
-  capped repository's open PRs and mutable Land evidence. The publishing CLI,
-  bridge or sequence responder holds `lock.dispatch.assign` through broker
-  acknowledgement. A caller timeout can leave a publish in flight.
-  Each implementor holds one task until clean by default. Set `max_active` and
-  `free_when` (`ready`, `clean` or `closed`) in `[github.implementor_pool]`.
-  `--second-task REASON` overrides the seat limit independently of `--over-cap`.
-  The decision log records both reasons together as an attempt before publication.
+  The current implementation excludes clean and exempt PRs from its capacity
+  total. Its published count and idle report can therefore show room despite a
+  full policy cap; they are not full-lifecycle admission authority. Enforcement
+  and corrected reporting remain pending #2268. Until verified deployed, the
+  controller reconciles all unlanded work and concrete exceptions itself.
+  ROLE-26 requires each feature to retain capacity through landing, including
+  clean review and gate waits. Balance intake against actual landings and
+  downstream capacity. Stack on Ready to expose conflicts early; withdraw items
+  requiring fundamental rework, record why, retain their slots, restack successors
+  and block dependents. Re-entry needs a new canonical Ready at the corrected head.
+  After two intervals the row expires. Only the coordinator writes it. Reload hub
+  grants on upgrade. `pick-worker` and `assign` include subsequent assignments and
+  recheck open PRs and mutable Land evidence under the current implementation.
+  The publishing CLI, bridge or sequence responder holds `lock.dispatch.assign`
+  through broker acknowledgement. A timeout can leave a publish in flight.
+  Configure `max_active` and explicit `free_when = "closed"` in
+  `[github.implementor_pool]` to retain tasks through landing. The current code
+  default remains `clean`; #2268 tracks the default, legacy settings and deployment.
+  Early seat release does not authorize admission against occupied repository
+  slots. `--second-task REASON` overrides the seat limit independently of
+  `--over-cap`; both require the concrete current landing-blocker justification
+  under ROLE-26. The decision log records both reasons before publication.
 - On each complete PR observation the coordinator checks each repository in
   `[fleet.open_prs]`. Below cap, a free implementor in the configured pool starts
   a repository incident. Optional `[fleet.intake_seats]` entries narrow the pool
@@ -433,7 +445,12 @@ since the epoch; the tick itself without one), and the periodic report for it st
 **Owner-only.** The controller escalates `[fleet] owner_only` and never does it.
 Default: specification and language rulings, release tags, force-merges of
 owner-authored PRs (prepare the exact command), installs and credentials, budget and
-mode changes, and deploys that need host sudo (the operator session's).
+mode changes, and manual deploys that need host sudo (the operator session's).
+After [hub deployment setup](install-profiles.md#hub-deployment) the dedicated
+account handles routine landed updates. The controller can trigger a check
+and receives failure notices. A failed rollback or unverified restoration
+leaves `HGL_MANAGEMENT/deploy` broken. The operator retains bootstrap, grant
+reloads, unit changes and recovery. The deployer never restarts the hub.
 
 **Fleet policy.** `[fleet]` holds what has no other home; the policy also renders
 `[github.implementor_pool]`, `[github.review_pools]`, the gates' family rules and
@@ -539,16 +556,40 @@ build-host = "operator maintenance"
 A builder reports repeated restarts when its managed slot reports at least two
 systemd automatic restarts or at least three launchd launches. The latter count
 includes manually started launches. Bridge drain duration and builder counters
-become available when their services publish the new heartbeat fields. Overdue
-builds use `[limits] turn_timeout` from the command's configuration. A bridge
-whose heartbeat has expired appears as missing.
+become available when their services publish the new heartbeat fields. A local
+foreground build with a retained recipe revision is overdue after twice the
+longest step time limit for its platform. Other builds use `[limits] turn_timeout`.
+A bridge whose heartbeat has expired appears as missing.
 
 The coordinator also runs this check on each `fleet-health` tick (five minutes) and
 sends the controller one `[coord] Priority:` note per new fault, naming the host,
-builder or build and its evidence. It stays silent for that fault until a tick no
-longer finds it; a return is a new fault. Faults seen so far are in `coord.fleet-health`,
-so a redelivered tick or a restart repeats nothing. A failed send retries the tick.
-The coordinator needs the same `[fleet.bridge_hosts]` and `[limits] turn_timeout`.
+builder or build and its evidence. Configure `[fleet.bridge_hosts]` to enable
+ordinary fleet alerts during rollout. Without an inventory or an explicit
+recipe-threshold opt-in, the coordinator reports nightly faults and still
+recovers previously admitted overdue incidents. An overdue build incident stays
+open while the same build ID is running on the original host. It stays open
+after recipe eviction, including below the fallback threshold. A tick
+clears the incident when the run settles. Faults seen so far are in
+`coord.fleet-health`, so a redelivered tick or a restart suppresses repeat notes.
+A returning fault gets a new note once its earlier incident has cleared.
+A failed send retries the tick. A pending overdue alert keeps its original
+evidence and note ID for retry.
+The coordinator uses `[fleet.bridge_hosts]` for bridge coverage and
+`[limits] turn_timeout` for scheduled build alerts by default. The shared
+`coord.fleet-health` ledger carries the publish reservation across coordinator
+handoffs. The separate `coord.fleet-health-overdue` recovery ledger keeps the
+original note identity and overdue evidence until settlement, even if the
+shared entry is temporarily missing. An in-flight shared reservation supplies
+the broker ID for both publishers.
+
+Deploy the retention-capable coordinator with
+`[fleet] foreground_recipe_alerts` omitted first. Keep its configured turn
+timeout during that rollout. Once that release is available as the rollback
+target, set `foreground_recipe_alerts = true` to use pinned recipe thresholds
+for scheduled alerts. Use the retention-capable target for rollback after
+activation. It keeps early incidents even with recipe thresholds disabled.
+The read-only `hgl-ai fleet health` command uses the recipe threshold when
+available.
 Registering the five-minute schedule is a separate deployment step (hgl-ai#1424); the
 controller's r10 checks stay until scheduled delivery is verified end to end.
 

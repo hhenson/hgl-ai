@@ -18,7 +18,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::time::DelayQueue;
 
-use hgl_ai_bridge::bus::{BuildDelivery, BusApi, DeliveryApi, InboxApi, LeaseApi};
+use hgl_ai_bridge::bus::{
+    BuildDelivery, BusApi, CheckoutBus, CompletionBus, DeliveryApi, EventBus, HistoryBus, HostBus,
+    InboxApi, InboxBus, LeaseApi, LeaseBus, NoteBus, PromptBus, StateRead, TaskBus,
+};
 use hgl_ai_bridge::disk::DiskProbe;
 
 /// JetStream's `max_deliver` of an inbox (docs/protocol.md §3): unlimited.
@@ -178,7 +181,7 @@ struct Inner {
     turns: Mutex<Vec<hgl_ai_proto::turns::TurnRecord>>,
     usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
-    /// Hub events published through [`BusApi::publish_event`], with their sequence and
+    /// Hub events published through [`EventBus::publish_event`], with their sequence and
     /// publish time.
     events_published: Mutex<Vec<(u64, chrono::DateTime<chrono::Utc>, hgl_ai_proto::Event)>>,
     /// The event stream's next sequence.
@@ -198,6 +201,7 @@ struct Inner {
     tree_scans: AtomicU64,
     tree_read_down: AtomicBool,
     tree_put_down: AtomicBool,
+    tree_del_down: AtomicBool,
     state_down: AtomicBool,
     /// Remaining `state_get` failures by key.
     state_get_failures: Mutex<HashMap<String, u64>>,
@@ -224,6 +228,7 @@ struct Inner {
     ended_put_attempts: AtomicU64,
     ended_read_delay: Mutex<Duration>,
     ended_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    ended_read_held: tokio::sync::Notify,
     /// The next inbox fetch panics.
     inbox_broken: AtomicBool,
     /// Lease refreshes and takes fail as if the hub did not answer.
@@ -921,6 +926,11 @@ impl FakeBus {
         self.0.tree_put_down.store(down, Ordering::SeqCst);
     }
     #[cfg(feature = "integration-tests")]
+    pub fn set_tree_del_down(&self, down: bool) {
+        self.0.tree_del_down.store(down, Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "integration-tests")]
     pub fn tree_scans(&self) -> u64 {
         self.0.tree_scans.load(Ordering::SeqCst)
     }
@@ -1014,6 +1024,11 @@ impl FakeBus {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         *g(&self.0.ended_gate) = Some(gate.clone());
         gate
+    }
+
+    #[cfg(feature = "integration-tests")]
+    pub async fn ended_read_held(&self) {
+        self.0.ended_read_held.notified().await;
     }
 
     #[cfg(feature = "integration-tests")]
@@ -1118,34 +1133,13 @@ impl Registry for FakeBus {
     }
 }
 
-impl BusApi for FakeBus {
+impl InboxBus for FakeBus {
     type Inbox = FakeInbox;
     type Delivery = FakeDelivery;
-    type Lease = FakeLease;
-
-    fn soft_limit_applied(&self, warning: &str) {
-        g(&self.0.answered).insert(warning.to_owned());
-        self.0.changed.notify_waiters();
-    }
-
     fn delivery_queued(&self, seq: u64) {
         g(&self.0.admitted).insert(seq);
         self.0.changed.notify_waiters();
     }
-
-    fn seat_lease_stop(&self, seat: &Seat, finished: bool) {
-        let mut stops = g(&self.0.lease_stops);
-        if finished {
-            if let Some((_, end)) = stops.get_mut(seat) {
-                end.get_or_insert_with(tokio::time::Instant::now);
-            }
-        } else {
-            stops
-                .entry(seat.clone())
-                .or_insert_with(|| (tokio::time::Instant::now(), None));
-        }
-    }
-
     async fn inbox(&self, seat: &Seat) -> Result<FakeInbox> {
         Ok(FakeInbox {
             bus: self.clone(),
@@ -1157,10 +1151,6 @@ impl BusApi for FakeBus {
     }
     async fn screen_delivery(&self, log: &hgl_ai_proto::screen::ScreenLog) -> Result<()> {
         g(&self.0.decisions).push(log.clone());
-        Ok(())
-    }
-    async fn screen_turn(&self, trigger: Kind, seq: u64) -> Result<()> {
-        g(&self.0.controller_turns).push((trigger, seq));
         Ok(())
     }
     async fn inbox_held(&self, seat: &Seat, rec: &hgl_ai_bus::InboxHeld) -> Result<()> {
@@ -1508,6 +1498,167 @@ impl BusApi for FakeBus {
             ReceiptCheck::Invalid(why) => BuildDelivery::Rejected(why),
         })
     }
+    async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
+        note.validate().map_err(BusError::Proto)?;
+        g(&self.0.sent_id_calls).push((id.to_string(), note.clone()));
+        if let Some(n) = g(&self.0.send_failures)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "send failed".into(),
+            });
+        }
+        if g(&self.0.sent_ids).insert(id.to_string()) {
+            let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            g(&self.0.sent).push(note.clone());
+            self.0.changed.notify_waiters();
+            g(&self.0.retained_notes).push((
+                note.recipient.clone(),
+                note.subject(),
+                seq,
+                id.to_string(),
+            ));
+            self.0.watch.bump();
+        }
+        if let Some(n) = g(&self.0.send_lost_replies)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "send reply lost".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl LeaseBus for FakeBus {
+    type Lease = FakeLease;
+    fn seat_lease_stop(&self, seat: &Seat, finished: bool) {
+        let mut stops = g(&self.0.lease_stops);
+        if finished {
+            if let Some((_, end)) = stops.get_mut(seat) {
+                end.get_or_insert_with(tokio::time::Instant::now);
+            }
+        } else {
+            stops
+                .entry(seat.clone())
+                .or_insert_with(|| (tokio::time::Instant::now(), None));
+        }
+    }
+    async fn lease_max_age(&self) -> Result<Duration> {
+        Ok(match self.0.lease_max_age_ms.load(Ordering::SeqCst) {
+            0 => hgl_ai_bus::LOCKS_MAX_AGE,
+            ms => Duration::from_millis(ms),
+        })
+    }
+    async fn lock_acquire(&self, name: &str, holder: &str) -> Result<FakeLease> {
+        self.take_lease(name, holder, None)
+    }
+    async fn lock_take_over(&self, name: &str, holder: &str, stale: &str) -> Result<FakeLease> {
+        self.take_lease(name, holder, Some(stale))
+    }
+}
+
+impl CheckoutBus for FakeBus {
+    async fn deregister_generation(
+        &self,
+        key: &str,
+        tree: &hgl_ai_bus::power::DisplacedTree,
+    ) -> Result<()> {
+        if self.0.tree_del_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        let mut trees = g(&self.0.trees);
+        if trees
+            .get(key)
+            .is_some_and(|record| hgl_ai_bus::power::DisplacedTree::from(record) == *tree)
+        {
+            trees.remove(key);
+        }
+        drop(trees);
+        self.0.watch.bump();
+        Ok(())
+    }
+
+    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
+        if self.0.tree_read_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        Ok(g(&self.0.trees).get(key).cloned())
+    }
+}
+
+impl StateRead for FakeBus {
+    async fn state_get(&self, key: &str) -> Result<Option<String>> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        let mut failures = g(&self.0.state_get_failures);
+        if let Some(remaining) = failures.get_mut(key)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            return Err(no_responders());
+        }
+        drop(failures);
+        Ok(g(&self.0.state).get(key).cloned())
+    }
+}
+
+impl PromptBus for FakeBus {
+    async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
+        Ok(g(&self.0.precheck_rules).clone())
+    }
+    async fn hosts(&self) -> Result<Vec<HostRecord>> {
+        let hosts = g(&self.0.hosts);
+        let mut latest: BTreeMap<String, HostRecord> = BTreeMap::new();
+        for h in hosts.iter() {
+            latest.insert(h.key(), h.clone());
+        }
+        Ok(latest.into_values().collect())
+    }
+}
+
+impl EventBus for FakeBus {
+    fn soft_limit_applied(&self, warning: &str) {
+        g(&self.0.answered).insert(warning.to_owned());
+        self.0.changed.notify_waiters();
+    }
+    async fn publish_event(&self, event: &hgl_ai_proto::Event) -> Result<()> {
+        event.check().map_err(|e| BusError::Nats(e.to_string()))?;
+        if take_one(&self.0.event_publish_hangs) {
+            std::future::pending::<()>().await;
+        }
+        if take_one(&self.0.event_publish_failures) {
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "event publish failed".into(),
+            });
+        }
+        let mut ids = g(&self.0.published_ids);
+        if !ids.insert(event.id.clone()) {
+            return Ok(());
+        }
+        let seq = self.0.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        g(&self.0.events_published).push((seq, chrono::Utc::now(), event.clone()));
+        self.0.changed.notify_waiters();
+        if take_one(&self.0.event_publish_lost_replies) {
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "event publish reply lost".into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl NoteBus for FakeBus {
     async fn send(&self, note: &Note) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
         if let Some(n) = g(&self.0.send_failures)
@@ -1546,90 +1697,80 @@ impl BusApi for FakeBus {
             duplicate: false,
         })
     }
-    async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
-        note.validate().map_err(BusError::Proto)?;
-        g(&self.0.sent_id_calls).push((id.to_string(), note.clone()));
-        if let Some(n) = g(&self.0.send_failures)
-            .get_mut(&note.kind)
-            .filter(|n| **n > 0)
-        {
-            *n -= 1;
-            return Err(BusError::Unreachable {
-                url: "fake".into(),
-                reason: "send failed".into(),
-            });
-        }
-        if g(&self.0.sent_ids).insert(id.to_string()) {
-            let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
-            g(&self.0.sent).push(note.clone());
-            self.0.changed.notify_waiters();
-            g(&self.0.retained_notes).push((
-                note.recipient.clone(),
-                note.subject(),
-                seq,
-                id.to_string(),
-            ));
-            self.0.watch.bump();
-        }
-        if let Some(n) = g(&self.0.send_lost_replies)
-            .get_mut(&note.kind)
-            .filter(|n| **n > 0)
-        {
-            *n -= 1;
-            return Err(BusError::Unreachable {
-                url: "fake".into(),
-                reason: "send reply lost".into(),
-            });
-        }
+}
+
+impl CompletionBus for FakeBus {
+    async fn screen_turn(&self, trigger: Kind, seq: u64) -> Result<()> {
+        g(&self.0.controller_turns).push((trigger, seq));
         Ok(())
     }
-    async fn publish_event(&self, event: &hgl_ai_proto::Event) -> Result<()> {
-        event.check().map_err(|e| BusError::Nats(e.to_string()))?;
-        if take_one(&self.0.event_publish_hangs) {
-            std::future::pending::<()>().await;
-        }
-        if take_one(&self.0.event_publish_failures) {
-            return Err(BusError::Unreachable {
-                url: "fake".into(),
-                reason: "event publish failed".into(),
-            });
-        }
-        let mut ids = g(&self.0.published_ids);
-        if !ids.insert(event.id.clone()) {
-            return Ok(());
-        }
-        let seq = self.0.event_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        g(&self.0.events_published).push((seq, chrono::Utc::now(), event.clone()));
-        self.0.changed.notify_waiters();
-        if take_one(&self.0.event_publish_lost_replies) {
-            return Err(BusError::Unreachable {
-                url: "fake".into(),
-                reason: "event publish reply lost".into(),
-            });
-        }
+    async fn provider_turn(&self, event: &ProviderTurnUsage, _turn_id: &str) -> Result<()> {
+        g(&self.0.provider_turns).push(event.clone());
         Ok(())
     }
-    async fn state_get(&self, key: &str) -> Result<Option<String>> {
-        if self.0.state_down.load(Ordering::SeqCst) {
+    async fn turn_put(&self, rec: &hgl_ai_proto::turns::TurnRecord) -> Result<()> {
+        rec.validate().map_err(BusError::Nats)?;
+        g(&self.0.turns).push(rec.clone());
+        Ok(())
+    }
+}
+
+impl TaskBus for FakeBus {
+    async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {
+        if self.0.tree_put_down.load(Ordering::SeqCst) {
             return Err(no_responders());
         }
-        let mut failures = g(&self.0.state_get_failures);
-        if let Some(remaining) = failures.get_mut(key)
-            && *remaining > 0
+        if let Some(rec) = g(&self.0.trees).get_mut(&observed.key())
+            && rec.seq == observed.seq
+            && rec.created_at == observed.created_at
         {
-            *remaining -= 1;
-            return Err(no_responders());
+            rec.assign_done_seq = rec.assign_done_seq.max(Some(seq));
         }
-        drop(failures);
-        Ok(g(&self.0.state).get(key).cloned())
-    }
-    async fn state_put(&self, key: &str, value: &str) -> Result<()> {
-        if self.0.state_down.load(Ordering::SeqCst) {
-            return Err(no_responders());
-        }
-        g(&self.0.state).insert(key.into(), value.into());
+        self.0.watch.bump();
         Ok(())
     }
+    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+        self.ended_up(&self.0.ended_reads_down)?;
+        Ok(self.completed_assignment(seat, task))
+    }
+    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        self.ended_up(&self.0.ended_writes_down)?;
+        let mut e = g(&self.0.ended);
+        let v = e
+            .entry(format!("{}.assign", ended_key(seat, task)))
+            .or_insert(seq);
+        *v = (*v).max(seq);
+        drop(e);
+        self.0.watch.bump();
+        Ok(())
+    }
+    async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
+        let gate = g(&self.0.ended_gate).clone();
+        if let Some(gate) = gate {
+            self.0.ended_read_held.notify_one();
+            gate.acquire().await.unwrap().forget();
+        }
+        let delay = *g(&self.0.ended_read_delay);
+        if !delay.is_zero() {
+            self.reply_after(delay).await.unwrap();
+        }
+        self.ended_up(&self.0.ended_reads_down)?;
+        Ok(g(&self.0.ended).get(&ended_key(seat, task)).copied())
+    }
+    async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        self.0.ended_put_attempts.fetch_add(1, Ordering::SeqCst);
+        self.0.watch.bump();
+        self.ended_up(&self.0.ended_writes_down)?;
+        let mut e = g(&self.0.ended);
+        let v = e.entry(ended_key(seat, task)).or_insert(seq);
+        *v = (*v).max(seq);
+        drop(e);
+        self.0.watch.bump();
+        Ok(())
+    }
+}
+
+impl HistoryBus for FakeBus {
     async fn history_events(
         &self,
         filter: &str,
@@ -1660,9 +1801,16 @@ impl BusApi for FakeBus {
             .find(|(seq, _, event)| *seq > after && event.kind.subject() == filter)
             .cloned())
     }
-    async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
-        Ok(g(&self.0.precheck_rules).clone())
+    async fn state_put(&self, key: &str, value: &str) -> Result<()> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
+        g(&self.0.state).insert(key.into(), value.into());
+        Ok(())
     }
+}
+
+impl HostBus for FakeBus {
     async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         g(&self.0.hosts).push(rec.clone());
         self.0.changed.notify_waiters();
@@ -1713,31 +1861,8 @@ impl BusApi for FakeBus {
             .find(|h| h.seats.iter().any(|s| &s.seat == seat))
             .map(|h| h.host.clone()))
     }
-    async fn lease_max_age(&self) -> Result<Duration> {
-        Ok(match self.0.lease_max_age_ms.load(Ordering::SeqCst) {
-            0 => hgl_ai_bus::LOCKS_MAX_AGE,
-            ms => Duration::from_millis(ms),
-        })
-    }
-    async fn hosts(&self) -> Result<Vec<HostRecord>> {
-        let hosts = g(&self.0.hosts);
-        let mut latest: BTreeMap<String, HostRecord> = BTreeMap::new();
-        for h in hosts.iter() {
-            latest.insert(h.key(), h.clone());
-        }
-        Ok(latest.into_values().collect())
-    }
     async fn usage_put(&self, rec: UsageRecord) -> Result<()> {
         g(&self.0.usage).push(rec);
-        Ok(())
-    }
-    async fn provider_turn(&self, event: &ProviderTurnUsage, _turn_id: &str) -> Result<()> {
-        g(&self.0.provider_turns).push(event.clone());
-        Ok(())
-    }
-    async fn turn_put(&self, rec: &hgl_ai_proto::turns::TurnRecord) -> Result<()> {
-        rec.validate().map_err(BusError::Nats)?;
-        g(&self.0.turns).push(rec.clone());
         Ok(())
     }
     async fn quota_refusal(&self, event: &QuotaRefusal, turn_id: &str) -> Result<()> {
@@ -1746,69 +1871,9 @@ impl BusApi for FakeBus {
             .await;
         Ok(())
     }
-    async fn lock_acquire(&self, name: &str, holder: &str) -> Result<FakeLease> {
-        self.take_lease(name, holder, None)
-    }
-    async fn lock_take_over(&self, name: &str, holder: &str, stale: &str) -> Result<FakeLease> {
-        self.take_lease(name, holder, Some(stale))
-    }
-    async fn tree_record(&self, key: &str) -> Result<Option<TreeRecord>> {
-        if self.0.tree_read_down.load(Ordering::SeqCst) {
-            return Err(no_responders());
-        }
-        Ok(g(&self.0.trees).get(key).cloned())
-    }
-    async fn repair_tree_assignment(&self, observed: &TreeRecord, seq: u64) -> Result<()> {
-        if self.0.tree_put_down.load(Ordering::SeqCst) {
-            return Err(no_responders());
-        }
-        if let Some(rec) = g(&self.0.trees).get_mut(&observed.key())
-            && rec.seq == observed.seq
-            && rec.created_at == observed.created_at
-        {
-            rec.assign_done_seq = rec.assign_done_seq.max(Some(seq));
-        }
-        self.0.watch.bump();
-        Ok(())
-    }
-    async fn assign_done_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
-        self.ended_up(&self.0.ended_reads_down)?;
-        Ok(self.completed_assignment(seat, task))
-    }
-    async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
-        self.ended_up(&self.0.ended_writes_down)?;
-        let mut e = g(&self.0.ended);
-        let v = e
-            .entry(format!("{}.assign", ended_key(seat, task)))
-            .or_insert(seq);
-        *v = (*v).max(seq);
-        drop(e);
-        self.0.watch.bump();
-        Ok(())
-    }
-    async fn ended_get(&self, seat: &Seat, task: &TaskKey) -> Result<Option<u64>> {
-        let gate = g(&self.0.ended_gate).clone();
-        if let Some(gate) = gate {
-            gate.acquire().await.unwrap().forget();
-        }
-        let delay = *g(&self.0.ended_read_delay);
-        if !delay.is_zero() {
-            self.reply_after(delay).await.unwrap();
-        }
-        self.ended_up(&self.0.ended_reads_down)?;
-        Ok(g(&self.0.ended).get(&ended_key(seat, task)).copied())
-    }
-    async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
-        self.0.ended_put_attempts.fetch_add(1, Ordering::SeqCst);
-        self.ended_up(&self.0.ended_writes_down)?;
-        let mut e = g(&self.0.ended);
-        let v = e.entry(ended_key(seat, task)).or_insert(seq);
-        *v = (*v).max(seq);
-        drop(e);
-        self.0.watch.bump();
-        Ok(())
-    }
 }
+
+impl BusApi for FakeBus {}
 
 fn no_responders() -> BusError {
     BusError::Nats("HGL_LOCKS: no responders".into())
@@ -1967,6 +2032,7 @@ impl DeliveryApi for FakeDelivery {
     }
     async fn ack(&self) -> Result<()> {
         g(&self.bus.0.last_ack_attempt).insert(self.seq, self.delivered);
+        self.bus.0.watch.bump();
         if let Some(n) = g(&self.bus.0.ack_failures)
             .get_mut(&self.seq)
             .filter(|n| **n > 0)

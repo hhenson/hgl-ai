@@ -188,8 +188,7 @@ impl HostedChecks {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoGate {
-    /// A merge needs a clean review receipt (docs/protocol.md PROTO-19) for the exact head,
-    /// from a model family other than the author's (docs/roles.md ROLE-11). Default `true`.
+    /// Require the review receipts in docs/roles.md ROLE-11 (PROTO-19). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub review_receipt: bool,
     /// Reserved for GPT waivers. Enabling requires the batch review implementation.
@@ -265,6 +264,9 @@ pub struct RepoGate {
     /// Repositories in `github.spec_repos` require `owner_bar = true` to opt in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coordinator_lands: bool,
+    /// Let the lander service handle Land asks for this repository.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lander_serves: bool,
     /// Labels that prevent the coordinator from landing a pull request.
     #[serde(
         default = "default_auto_land_block_labels",
@@ -362,6 +364,7 @@ impl Default for RepoGate {
             relax_required: Vec::new(),
             relax_optional: Vec::new(),
             coordinator_lands: false,
+            lander_serves: false,
             auto_land_block_labels: default_auto_land_block_labels(),
             train: false,
             train_wait_minutes: default_train_wait_minutes(),
@@ -659,6 +662,11 @@ pub fn validate_gates(
         ));
     }
     for (repo, gate) in gates {
+        if gate.lander_serves && (gate.train || gate.coordinator_lands) {
+            return Err(format!(
+                "github.gate.{repo}: lander_serves conflicts with train and coordinator_lands"
+            ));
+        }
         // hgl-ai#2062 part 2 must account for every waived landing before opt-in.
         if gate.gpt_review_waiver {
             return Err(format!(
@@ -677,14 +685,14 @@ pub fn validate_gates(
         }
     }
     match gates.iter().find(|(repo, gate)| {
-        (gate.coordinator_lands || gate.train)
+        (gate.coordinator_lands || gate.train || gate.lander_serves)
             && !gate.owner_bar
             && spec_repos
                 .iter()
                 .any(|spec| spec.eq_ignore_ascii_case(repo))
     }) {
         Some((repo, _)) => Err(format!(
-            "github.gate.{repo}: coordinator_lands and train require owner_bar = true for specification repositories"
+            "github.gate.{repo}: coordinator_lands, train and lander_serves require owner_bar = true for specification repositories"
         )),
         None => Ok(()),
     }
@@ -1034,15 +1042,31 @@ tier3 = []"#,
     }
 
     #[test]
+    fn lander_is_opt_in_and_exclusive() {
+        assert!(gates().values().all(|g| !g.lander_serves));
+        for other in ["", "train = true", "coordinator_lands = true"] {
+            let gate = toml::from_str(&format!("lander_serves = true\n{other}")).unwrap();
+            let result = validate_gates(&BTreeMap::from([("demo".into(), gate)]), &[]);
+            assert_eq!(result.is_ok(), other.is_empty());
+        }
+    }
+
+    #[test]
     fn spec_repo_landing_options_require_owner_bar() {
         let spec_repos = ["another-spec".into()];
         validate_gates(&gates(), &spec_repos).unwrap();
-        for (coordinator_lands, train) in [(true, false), (false, true), (true, true)] {
+        for (coordinator_lands, train, lander_serves) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
             let mut entries = BTreeMap::from([(
                 "another-spec".into(),
                 RepoGate {
                     coordinator_lands,
                     train,
+                    lander_serves,
                     ..RepoGate::default()
                 },
             )]);

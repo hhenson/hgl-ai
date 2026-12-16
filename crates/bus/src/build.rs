@@ -56,6 +56,16 @@ pub struct BuildEntry {
     pub created: i64,
 }
 
+/// A replacement preserves the dispatch stamp but has its own JetStream publication time.
+pub struct BuildDelivery {
+    pub seq: u64,
+    pub sender: Seat,
+    pub job: BuildJob,
+    pub dispatched_at: String,
+    pub published_at: i64,
+    pub msg_id: Option<String>,
+}
+
 /// Queue and running work for both the CLI and console. A recorded build
 /// supersedes every delivery of the same ID, including during a handoff.
 #[derive(Default)]
@@ -75,7 +85,12 @@ impl Bus {
     pub async fn build_get(&self, key: &str) -> Result<Option<BuildEntry>> {
         check_kv_key(key)?;
         let store = self.build_store().await?;
-        Ok(live_entry_at(store, &self.url, key).await?.map(entry))
+        #[cfg(feature = "integration-tests")]
+        self.before_write(&format!("before-read:{key}")).await;
+        let value = live_entry_at(store, &self.url, key).await?.map(entry);
+        #[cfg(feature = "integration-tests")]
+        self.before_write(&format!("after-read:{key}")).await;
+        Ok(value)
     }
 
     /// Observe the current run and subsequent changes without a read/subscribe gap.
@@ -124,6 +139,8 @@ impl Bus {
     /// The value of `key` at `revision`, if that revision is still kept and is a write.
     pub async fn build_get_revision(&self, key: &str, revision: u64) -> Result<Option<BuildEntry>> {
         check_kv_key(key)?;
+        #[cfg(feature = "integration-tests")]
+        self.before_write(&format!("before-revision:{key}")).await;
         let store = self.build_store().await?;
         // Ask for this subject so a revision belonging to another key never enters
         // the client (or its diagnostics).
@@ -370,10 +387,40 @@ impl Bus {
         Ok(distinct_run_keys(keys))
     }
 
+    /// Watch the current record and subsequent heartbeats of a non-sleeping test
+    /// builder. The live CLI fixtures use one account for the KV push consumer.
+    #[cfg(feature = "integration-tests")]
+    pub async fn wait_builder(
+        &self,
+        label: &str,
+        matches: impl Fn(&BuilderRecord) -> bool,
+    ) -> Result<()> {
+        let key = builder_key(label);
+        check_kv_key(&key)?;
+        let store = self.store(&self.hosts, KV_HOSTS).await?;
+        let mut updates = store
+            .watch_with_history(&key)
+            .await
+            .map_err(|e| nats("watching builder", e))?;
+        while let Some(update) = updates
+            .try_next()
+            .await
+            .map_err(|e| nats("reading builder", e))?
+        {
+            if update.operation == kv::Operation::Put {
+                let record: BuilderRecord = serde_json::from_slice(&update.value)
+                    .map_err(|_| BusError::Undecodable { key: key.clone() })?;
+                if record.label == label && matches(&record) {
+                    return Ok(());
+                }
+            }
+        }
+        Err(nats("watching builder", "watch ended"))
+    }
+
     /// Write `HGL_HOSTS/builder.<label>`; it expires like a host record.
     pub async fn builder_put(&self, rec: &BuilderRecord) -> Result<()> {
-        let store = self.store(&self.hosts, KV_HOSTS).await?;
-        super::put_json(store, &builder_key(&rec.label), rec).await
+        self.put_heartbeat(&builder_key(&rec.label), rec).await
     }
 
     /// Remove a builder record (a builder stopping or retiring).
@@ -427,18 +474,64 @@ impl Bus {
             .builder_inbox_jobs(inbox, false)
             .await?
             .into_iter()
-            .map(|(_, job, stamp)| (job, stamp))
+            .map(|d| (d.job, d.dispatched_at))
             .collect())
     }
 
-    /// All lanes count, including sleeping, comparison and retired builders.
+    /// Builder inboxes with retained notes, even after their heartbeats expire.
+    pub async fn retained_builder_inboxes(&self) -> Result<BTreeMap<String, Seat>> {
+        let stream = self
+            .js
+            .get_stream_no_info(STREAM_NOTES)
+            .await
+            .map_err(|e| nats("opening the notes stream", e))?;
+        let prefix = format!("{}.", hgl_ai_proto::SUBJECT_PREFIX);
+        let info = self.api_subject(&format!("STREAM.INFO.{STREAM_NOTES}"));
+        self.guarded(&info, async {
+            let mut subjects = stream
+                .info_with_subjects(format!("{prefix}*"))
+                .await
+                .map_err(|e| nats("listing builder inboxes", e))?;
+            let mut inboxes = BTreeMap::new();
+            while let Some((subject, _)) = subjects
+                .try_next()
+                .await
+                .map_err(|e| nats("listing builder inboxes", e))?
+            {
+                if let Some(name) = subject.strip_prefix(&prefix)
+                    && let Ok(inbox) = Seat::new(name)
+                    && let Some(label) = hgl_ai_proto::build::builder_label(&inbox)
+                {
+                    inboxes.insert(label.to_owned(), inbox);
+                }
+            }
+            Ok(inboxes)
+        })
+        .await
+    }
+
+    /// Pending and delivered requests, excluding expired notes. The ACK
+    /// floor is conservative, so callers must reconcile with run records.
+    pub async fn builder_deliveries(&self, inbox: &Seat) -> Result<Vec<BuildDelivery>> {
+        self.builder_inbox_jobs(inbox, true).await
+    }
+
     /// Include pulled jobs waiting for their first record. A trimmed run keeps
     /// a revision, and a move can outlive its run in the handoff journal.
-    pub async fn build_activity(&self, builders: &[BuilderRecord]) -> Result<BuildActivity> {
-        const FETCH_CONCURRENCY: usize = 16;
+    /// Reconcile against the run scan afterwards so a concurrent claim wins.
+    pub async fn unrecorded_builds(
+        &self,
+        builders: &[BuilderRecord],
+    ) -> Result<BTreeMap<String, (String, BuildJob, String)>> {
         let mut pending = BTreeMap::new();
         for b in builders {
-            for (seq, job, stamp) in self.builder_inbox_jobs(&b.inbox, true).await? {
+            for BuildDelivery {
+                seq,
+                job,
+                dispatched_at: stamp,
+                ..
+            } in self.builder_deliveries(&b.inbox).await?
+            {
                 if self.build_revision(&run_key(&job.id)).await? == 0
                     && self
                         .build_movement(&job.id)
@@ -449,6 +542,13 @@ impl Bus {
                 }
             }
         }
+        Ok(pending)
+    }
+
+    /// All lanes count, including sleeping, comparison and retired builders.
+    pub async fn build_activity(&self, builders: &[BuilderRecord]) -> Result<BuildActivity> {
+        const FETCH_CONCURRENCY: usize = 16;
+        let mut pending = self.unrecorded_builds(builders).await?;
         // Read the runs last, so a claim or move during the inbox scan
         // takes precedence. The visible list limit does not limit this scan.
         let mut activity = BuildActivity::default();
@@ -490,15 +590,18 @@ impl Bus {
             .builder_inbox_jobs(inbox, true)
             .await?
             .into_iter()
-            .filter_map(|(_, job, _)| job.worktree.then_some(job.id))
+            .filter_map(|d| d.job.worktree.then_some(d.job.id))
             .collect())
     }
 
+    /// Read build deliveries with sequence, submission time and verified sender. Including
+    /// delivered jobs starts at the acknowledgement floor, so check the run
+    /// and delivery owner before acting on a job.
     async fn builder_inbox_jobs(
         &self,
         inbox: &Seat,
         include_delivered: bool,
-    ) -> Result<Vec<(u64, BuildJob, String)>> {
+    ) -> Result<Vec<BuildDelivery>> {
         let (stream, info) = self.inbox_consumer(inbox).await?;
         let mut seq = match info {
             Some(i) if include_delivered && i.num_ack_pending > 0 => {
@@ -542,7 +645,17 @@ impl Bus {
                 && let Ok(job) = serde_json::from_str::<BuildJob>(&note.body)
                 && job.check(&note).is_ok()
             {
-                jobs.push((msg.sequence, job, note.created_at));
+                jobs.push(BuildDelivery {
+                    seq: msg.sequence,
+                    sender: note.sender,
+                    job,
+                    dispatched_at: note.created_at,
+                    published_at: msg.time.unix_timestamp(),
+                    msg_id: msg
+                        .headers
+                        .get(async_nats::header::NATS_MESSAGE_ID)
+                        .map(|v| v.as_str().to_owned()),
+                });
             }
         }
         Ok(jobs)
@@ -611,13 +724,14 @@ impl Bus {
             }
             if let Some(m) = earliest {
                 let subject = m.subject.to_string();
-                match self.intake.parse(
+                match self.intake.parse_with_provenance(
+                    false,
                     &subject,
                     &m.payload,
                     Some(&m.headers),
                     m.time.unix_timestamp(),
                 ) {
-                    Ok(note) => {
+                    Ok((note, signed_sender)) => {
                         let id = m
                             .headers
                             .get(async_nats::header::NATS_MESSAGE_ID)
@@ -628,6 +742,7 @@ impl Bus {
                                 subject,
                                 msg_id: id.clone(),
                                 note,
+                                signed_sender,
                             },
                             id,
                         )));
@@ -676,9 +791,10 @@ impl Bus {
             match stream.get_last_raw_message_by_subject(&subject).await {
                 Ok(m) if m.sequence > after => {
                     let stored_subject = m.subject.to_string();
-                    let note = self
+                    let (note, signed_sender) = self
                         .intake
-                        .parse(
+                        .parse_with_provenance(
+                            false,
                             &stored_subject,
                             &m.payload,
                             Some(&m.headers),
@@ -695,6 +811,7 @@ impl Bus {
                             subject: stored_subject,
                             msg_id: id.clone(),
                             note,
+                            signed_sender,
                         },
                         id,
                     )));
@@ -730,22 +847,26 @@ impl Bus {
         struct Pending {
             handoff: Option<BuildMove>,
         }
+        let malformed = |reason| BusError::InvalidBuildMovement {
+            id: id.to_owned(),
+            reason,
+        };
         let pending = self
             .build_get(&run_key(id))
             .await?
             .map(|e| serde_json::from_slice::<Pending>(&e.value))
             .transpose()
-            .map_err(|_| BusError::Nats("invalid build summary".into()))?
+            .map_err(|_| malformed("invalid run record"))?
             .and_then(|p| p.handoff);
-        let saved = self
-            .state_get(&move_key(id))
-            .await?
-            .map(|e| serde_json::from_str::<BuildMove>(&e.value))
+        let (saved, _) = self.state_last_bytes(&move_key(id)).await?;
+        let saved = saved
+            .as_deref()
+            .map(serde_json::from_slice::<BuildMove>)
             .transpose()
-            .map_err(|_| BusError::Nats("invalid build handoff".into()))?;
+            .map_err(|_| malformed("invalid handoff journal"))?;
         let latest = saved.into_iter().chain(pending).max_by_key(|m| m.through);
         if latest.as_ref().is_some_and(|m| m.job.id != id) {
-            return Err(BusError::Nats("build handoff id mismatch".into()));
+            return Err(malformed("handoff build id mismatch"));
         }
         Ok(latest)
     }
@@ -785,14 +906,16 @@ impl Bus {
             ));
         }
         if reply.subject == note.recipient.build_recovery_subject() {
-            if note.sender != *self.coord_seat()
-                || note.sender.is_reserved()
-                || is_build_address(&note.sender)
+            let Some(coord) = self.coord_seat() else {
+                return Ok(ReceiptCheck::Invalid(
+                    "build-recovery notes require a valid github.coord_seat".into(),
+                ));
+            };
+            if note.sender != *coord || note.sender.is_reserved() || is_build_address(&note.sender)
             {
                 return Ok(ReceiptCheck::Invalid(format!(
                     "build-recovery sender {} is not coordinator {}",
-                    note.sender,
-                    self.coord_seat()
+                    note.sender, coord
                 )));
             }
             let recovery: BuildRecovery = match serde_json::from_str(note.body.trim()) {
@@ -812,7 +935,7 @@ impl Bus {
                     return Ok(validate_build_recovery_expired(
                         reply,
                         effective_msg_id,
-                        self.coord_seat(),
+                        coord,
                         expected_id,
                         movement.as_ref(),
                     ));
@@ -833,7 +956,7 @@ impl Bus {
                     return Ok(validate_build_recovery_completion_ref(
                         reply,
                         effective_msg_id,
-                        self.coord_seat(),
+                        coord,
                         expected_id,
                         movement.as_ref(),
                         run_at_rev.as_ref().map(|e| e.value.as_slice()),
@@ -1292,10 +1415,9 @@ mod tests {
     use crate::StreamNote;
     use hgl_ai_proto::Kind;
     use hgl_ai_proto::build::{
-        BUILD_COMPLETION_VERSION, BUILD_RECOVERY_VERSION, BUILD_VERSION, BuildJob, BuildStatus,
-        CompletionProvenance, Platform, Tests, builder_inbox,
+        BUILD_COMPLETION_VERSION, BUILD_RECOVERY_VERSION, BuildJob, BuildStatus,
+        CompletionProvenance, builder_inbox,
     };
-    use std::collections::BTreeMap;
 
     #[test]
     fn updated_run_seen_across_batches_is_sampled_once() {
@@ -1308,71 +1430,11 @@ mod tests {
     }
 
     fn sample_job(id: &str, notify: Option<&str>) -> BuildJob {
-        BuildJob {
-            worktree_trigger: None,
-            at_ready: false,
-            v: BUILD_VERSION,
-            id: id.into(),
-            repo: "hgl-ai".into(),
-            head: "a".repeat(40),
-            base: Some("main".into()),
-            train_base: Vec::new(),
-            issue: 1383,
-            steps: None,
-            recipe_rev: Some(1),
-            keep_going: false,
-            cold: false,
-            worktree: false,
-            source: None,
-            verdict: None,
-            full: false,
-            reply_to: reply_seat(id).unwrap(),
-            notify: notify.map(|s| Seat::new(s).unwrap()),
-            requester: "w18".into(),
-        }
+        crate::build_fixture::job(id, "hgl-ai", "w18", notify)
     }
 
     fn sample_summary(job: &BuildJob, host: &str, status: BuildStatus) -> Summary {
-        Summary {
-            reused: None,
-            builder_job: true,
-            slot: None,
-            worktree: job.worktree,
-            reoffered_from: None,
-            queued_ms: None,
-            queue_position: None,
-            source_head: None,
-            checkout_sha: None,
-            tree: None,
-            v: BUILD_VERSION,
-            id: job.id.clone(),
-            repo: job.repo.clone(),
-            head: Some(job.head.clone()),
-            base: job.base.clone(),
-            base_sha: None,
-            dirty: false,
-            host: host.into(),
-            platform: Platform::Linux,
-            executor: "local".into(),
-            proxy: None,
-            requester: Some(job.requester.clone()),
-            issue: None,
-            status,
-            reason: None,
-            not_run_cause: None,
-            recipe_rev: job.recipe_rev,
-            started_at: "20261207T120000Z".into(),
-            ended_at: Some("20261207T120100Z".into()),
-            wall_ms: 500,
-            log_dir: "logs".into(),
-            steps: vec![],
-            total_steps: None,
-            errors: vec![],
-            errors_total: 0,
-            tests: Tests::default(),
-            warnings_total: 0,
-            warnings: BTreeMap::new(),
-        }
+        crate::build_fixture::summary(job, host, status, 500)
     }
 
     #[test]

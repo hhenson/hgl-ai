@@ -203,6 +203,8 @@ pub enum Target {
     Feed { stream: String, consumer: String },
     /// Pull from and acknowledge a pre-provisioned consumer with fixed filters.
     ProvisionedFeed { stream: String, consumer: String },
+    /// Direct lookup of the last message on a scoped stream subject.
+    LastForSubject { stream: String, subject: String },
     /// A stream read by sequence only, through no consumer.
     BySequence(String),
     /// Publishing on `subject` (with wildcards), into whichever stream holds it.
@@ -1028,6 +1030,11 @@ mod tests {
             );
             let writes_runbook = role == Role::Lander;
             assert_eq!(
+                deny.iter().any(|d| d.ends_with(hgl_ai_proto::LANDER_KEYS)),
+                role != Role::Lander,
+                "{account}"
+            );
+            assert_eq!(
                 deny.iter().any(|d| d.ends_with("controller.runbook")),
                 !writes_runbook,
                 "{account}"
@@ -1141,6 +1148,7 @@ mod tests {
             [
                 "$KV.HGL_STATE.controller.runbook".into(),
                 "$KV.HGL_STATE.controller.runbook.>".into(),
+                "$KV.HGL_STATE.controller.runbook.lander.>".into(),
                 // FORGE-5's finding records (hgl-ai#833).
                 "$KV.HGL_STATE.forge.findings.>".into(),
             ],
@@ -1215,11 +1223,14 @@ mod tests {
             "$KV.HGL_STATE.caps".into(),
             // The operator inbox snapshot suppresses owner pages (hgl-ai#2110).
             "$KV.HGL_STATE.coord.operator".into(),
+            "$KV.HGL_STATE.coord.task-heads".into(),
+            "$KV.HGL_STATE.coord.gate-speed.>".into(),
             "hgl.events.decision-routing".into(),
             "hgl.events.not-run".into(),
             "hgl.events.question".into(),
             "hgl.events.stall".into(),
             "hgl.events.usage".into(),
+            "hgl.gate-speed.page".into(),
             "hgl.notes.build-recovery.*".into(),
             // The sequence responder's claims and recorded blocks (hgl-ai#1466).
             "$KV.HGL_STATE.sequence.>".into(),
@@ -1251,6 +1262,7 @@ mod tests {
                 "$KV.HGL_CAPS.>",
                 "$KV.HGL_CONSOLE.>",
                 "$KV.HGL_LOCKS.sequence-start.*",
+                "$KV.HGL_STATE.console.gate-speed.v2",
                 "$KV.HGL_STATE.decisions.log",
                 "$KV.HGL_STATE.schedule.>",
                 "$KV.HGL_STATE.sequence.>",
@@ -2333,6 +2345,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gate_speed_grants_authenticate_page_state_and_console_readiness() {
+        let permits = |allow: &[String], deny: &[String], subject: &str| {
+            allow.iter().any(|pattern| nats_match(pattern, subject))
+                && !deny.iter().any(|pattern| nats_match(pattern, subject))
+        };
+        for (subject, writer) in [
+            (hgl_ai_proto::GATE_SPEED_PAGE.to_owned(), Role::Coord),
+            (format!("$KV.{KV_STATE}.coord.gate-speed.lift"), Role::Coord),
+            (
+                format!("$KV.{KV_STATE}.coord.gate-speed.report.example"),
+                Role::Coord,
+            ),
+            (
+                format!("$KV.{KV_STATE}.{}", hgl_ai_proto::GATE_SPEED_CONSOLE),
+                Role::Console,
+            ),
+            (
+                format!(
+                    "$JS.API.CONSUMER.MSG.NEXT.{STREAM_OWNER}.{}",
+                    hgl_ai_proto::GATE_SPEED_FEED
+                ),
+                Role::Console,
+            ),
+        ] {
+            for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
+                let p = permissions(role).unwrap();
+                assert_eq!(
+                    permits(&p.publish_allow, &p.publish_deny, &subject),
+                    role == writer,
+                    "single-account {role} {subject}"
+                );
+                let allowed: Vec<_> = role_services(role)
+                    .into_iter()
+                    .map(|s| local_subject(&s.subject))
+                    .collect();
+                assert_eq!(
+                    permits(&allowed, &publish_deny(role), &local_subject(&subject)),
+                    role == writer,
+                    "role account {role} {subject}"
+                );
+            }
+        }
+    }
+
     /// hgl-ai#1362 (B2c.1): additive receipt and completion grants across every non-Admin
     /// role, both rendered account exports/imports and single-account permissions, with no
     /// wildcard coverage for any other role and all ordinary note/build grants preserved.
@@ -2444,6 +2501,21 @@ mod tests {
                     | Role::Console
             );
             assert_eq!(allows_hub(probe_ordinary_note), notes_writer, "{role}");
+            for subject in [
+                "hgl.notes.deploy.w1",
+                "$JS.API.DIRECT.GET.HGL_NOTES.hgl.notes.deploy.w1",
+            ] {
+                assert_eq!(
+                    allows_hub(subject),
+                    role == Role::Host,
+                    "{role} hub {subject}"
+                );
+                assert_eq!(
+                    allows_local(subject),
+                    role == Role::Host,
+                    "{role} local {subject}"
+                );
+            }
             let run_writer = matches!(
                 role,
                 Role::Seat

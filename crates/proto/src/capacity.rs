@@ -79,6 +79,9 @@ pub struct Pull {
 pub struct Release {
     pub authors: Vec<crate::Family>,
     pub skipped_verdicts: bool,
+    /// Absent in older snapshots. A GPT release must name its review rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simple: Option<bool>,
 }
 
 impl Row {

@@ -50,6 +50,7 @@ pub mod holder;
 mod inbox_release;
 mod inbox_wait;
 mod kv_read;
+mod landing;
 pub mod privilege;
 mod reader;
 pub mod scheduler;
@@ -82,7 +83,7 @@ pub use tick::{
     BusTickSource, ScriptedClock, TickClock, TickDelivery, TickMessage, TickMode, TickSource,
     TickSubscriber, UtcClock,
 };
-pub use usage::UsagePut;
+pub use usage::{UsageProfile, UsagePut};
 
 use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy, pull};
 use async_nats::jetstream::{self, AckKind, context::Publish, kv, stream};
@@ -104,10 +105,13 @@ use kv_read::keys;
 use reader::READER_IDLE;
 
 mod build;
+#[cfg(test)]
+#[path = "../../proto/tests/support/build.rs"]
+mod build_fixture;
 pub use build::{
-    BUILD_HISTORY, BuildActivity, current_legacy_receipt, validate_build_recovery_completion_ref,
-    validate_build_recovery_expired, validate_legacy_ordinary_receipt,
-    validate_protected_builder_receipt_delivery,
+    BUILD_HISTORY, BuildActivity, BuildDelivery, BuildEntry, current_legacy_receipt,
+    validate_build_recovery_completion_ref, validate_build_recovery_expired,
+    validate_legacy_ordinary_receipt, validate_protected_builder_receipt_delivery,
 };
 mod builder;
 mod builder_role;
@@ -173,6 +177,8 @@ pub enum BusError {
     /// are what is wrong (unlike a store failure).
     #[error("state {key} is not UTF-8")]
     Undecodable { key: String },
+    #[error("invalid build movement for {id}: {reason}")]
+    InvalidBuildMovement { id: String, reason: &'static str },
     #[error("{0}")]
     Nats(String),
 }
@@ -253,9 +259,16 @@ pub struct StreamNote {
     /// The `Nats-Msg-Id` header stored with the note, if any.
     pub msg_id: Option<String>,
     pub note: Note,
+    signed_sender: bool,
 }
 
 impl StreamNote {
+    /// Whether intake verified the signature against the configured sender
+    /// key, directly or through the coordinator's signed forwarding record.
+    pub fn signed_sender(&self) -> bool {
+        self.signed_sender
+    }
+
     pub fn new(seq: u64, note: Note) -> Self {
         let subject = note.subject();
         Self {
@@ -263,6 +276,7 @@ impl StreamNote {
             subject,
             msg_id: None,
             note,
+            signed_sender: false,
         }
     }
 
@@ -272,6 +286,7 @@ impl StreamNote {
             subject,
             msg_id,
             note,
+            signed_sender: false,
         }
     }
 }
@@ -409,6 +424,7 @@ pub struct Bus {
     cred_role: Option<String>,
     note_sender: Option<Seat>,
     note_signer: Option<Box<nkeys::KeyPair>>,
+    bridge_signer: Option<Box<nkeys::KeyPair>>,
     /// Dedicated `controller-bridge` hub connection for durable release decisions (hgl-ai#764).
     release_authority: Option<Arc<Bus>>,
     /// Isolated Ed25519 signer for durable release decisions on legacy shared-token hubs (hgl-ai#764).
@@ -449,10 +465,9 @@ pub struct Bus {
 
 mod connect;
 mod hosts;
-pub use hosts::Registry;
-pub use hosts::TreeEntry;
+pub use hosts::{DeployCheck, Registry, TreeEntry};
 mod leases;
-pub use leases::{LeaseTiming, LockSnapshot};
+pub use leases::{LeaseTiming, LockSnapshot, QueueWrite};
 pub use state::StateWatch;
 pub mod main_node;
 mod note_auth;
@@ -585,6 +600,7 @@ impl Bus {
             cred_role,
             note_sender,
             note_signer,
+            bridge_signer: None,
             release_authority: None,
             release_signer: None,
             previous_release: None,
@@ -683,8 +699,8 @@ impl Bus {
         self.note_sender.as_ref()
     }
 
-    /// The configured coordinator seat accepted on `hgl.notes.build-recovery.*`.
-    pub fn coord_seat(&self) -> &Seat {
+    /// The coordinator accepted on `hgl.notes.build-recovery.*`, if configured with valid syntax.
+    pub fn coord_seat(&self) -> Option<&Seat> {
         self.intake.coord()
     }
 
@@ -900,6 +916,7 @@ impl Bus {
             seat.screen_subject(),
             seat.builder_subject(),
             seat.build_recovery_subject(),
+            seat.deploy_subject(),
             Seat::broadcast().subject(),
         ];
         if let Some(controller) = controller {
@@ -908,6 +925,7 @@ impl Bus {
                 controller.owner_subject(),
                 controller.builder_subject(),
                 controller.build_recovery_subject(),
+                controller.deploy_subject(),
             ]);
         }
         let stream = self
@@ -1290,18 +1308,20 @@ async fn take_read(
             continue;
         }
         let subject = msg.subject.to_string();
-        match intake.parse(
+        match intake.parse_with_provenance(
+            false,
             &subject,
             &msg.payload,
             msg.headers.as_ref(),
             info.published.unix_timestamp(),
         ) {
-            Ok(note) => out.push((
+            Ok((note, signed_sender)) => out.push((
                 StreamNote {
                     seq,
                     subject,
                     msg_id: id.clone(),
                     note,
+                    signed_sender,
                 },
                 id,
             )),
@@ -1357,7 +1377,11 @@ fn encode_note(note: &Note) -> Result<Vec<u8>> {
 ///   and a valid `BuildRecovery` envelope (hgl-ai#1383).
 /// - Ordinary `hgl.notes.<recipient>` rejects `owner` and `screen` and retains prior
 ///   compatibility behavior for other senders until B2c.5.
-fn parse_note(subject: &str, payload: &[u8], coord: &Seat) -> std::result::Result<Note, String> {
+fn parse_note(
+    subject: &str,
+    payload: &[u8],
+    coord: Option<&Seat>,
+) -> std::result::Result<Note, String> {
     parse_delivery_note(subject, payload, false, coord)
 }
 
@@ -1365,7 +1389,7 @@ fn parse_delivery_note(
     subject: &str,
     payload: &[u8],
     allow_unknown: bool,
-    coord: &Seat,
+    coord: Option<&Seat>,
 ) -> std::result::Result<Note, String> {
     if payload.len() > MAX_NOTE_BYTES {
         return Err(format!(
@@ -1422,6 +1446,7 @@ fn parse_delivery_note(
                 note.recipient
             ));
         }
+        let coord = coord.ok_or("build-recovery notes require a valid github.coord_seat")?;
         if note.sender != *coord
             || note.sender.is_reserved()
             || hgl_ai_proto::build::is_build_address(&note.sender)
@@ -1441,6 +1466,15 @@ fn parse_delivery_note(
             serde_json::from_str(note.body.trim())
                 .map_err(|_| format!("invalid build-recovery payload on {subject}"))?;
         recovery.check(&note)?;
+        return Ok(note);
+    }
+    if subject == note.recipient.deploy_subject() {
+        if note.recipient.is_broadcast()
+            || note.sender.as_str() != hgl_ai_proto::host::DEPLOY_SCHEDULE
+            || note.kind != hgl_ai_proto::Kind::Note
+        {
+            return Err(format!("invalid deploy alert on {subject}"));
+        }
         return Ok(note);
     }
     if note.kind == hgl_ai_proto::Kind::Unknown {
@@ -1664,7 +1698,7 @@ fn check_state_key(key: &str) -> Result<()> {
 }
 
 /// NATS KV key rules: `[-/_=.a-zA-Z0-9]`, no empty dot-separated token.
-fn check_kv_key(key: &str) -> Result<()> {
+pub fn check_kv_key(key: &str) -> Result<()> {
     let chars_ok = key
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "-/_=.".contains(c));
@@ -1749,29 +1783,36 @@ mod tests {
         let got = parse_note(
             "hgl.notes.claude",
             &serde_json::to_vec(&n).unwrap(),
-            &coord(),
+            Some(&coord()),
         )
         .unwrap();
         assert_eq!(got, n);
         let b = note("all");
-        assert!(parse_note("hgl.notes.all", &serde_json::to_vec(&b).unwrap(), &coord()).is_ok());
+        assert!(
+            parse_note(
+                "hgl.notes.all",
+                &serde_json::to_vec(&b).unwrap(),
+                Some(&coord())
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn parse_rejects_malformed_payloads() {
         assert!(
-            parse_note("hgl.notes.claude", b"not json", &coord())
+            parse_note("hgl.notes.claude", b"not json", Some(&coord()))
                 .unwrap_err()
                 .starts_with("not a note")
         );
-        assert!(parse_note("hgl.notes.claude", br#"{"v":1}"#, &coord()).is_err());
+        assert!(parse_note("hgl.notes.claude", br#"{"v":1}"#, Some(&coord())).is_err());
         let mut n = note("claude");
         n.body = " \n".into();
         assert!(
             parse_note(
                 "hgl.notes.claude",
                 &serde_json::to_vec(&n).unwrap(),
-                &coord()
+                Some(&coord())
             )
             .unwrap_err()
             .contains("empty body")
@@ -1782,21 +1823,25 @@ mod tests {
             parse_note(
                 "hgl.notes.claude",
                 &serde_json::to_vec(&r).unwrap(),
-                &coord()
+                Some(&coord())
             )
             .unwrap_err()
             .contains("head")
         );
         let n = note("claude");
-        let err =
-            parse_note("hgl.notes.w2", &serde_json::to_vec(&n).unwrap(), &coord()).unwrap_err();
+        let err = parse_note(
+            "hgl.notes.w2",
+            &serde_json::to_vec(&n).unwrap(),
+            Some(&coord()),
+        )
+        .unwrap_err();
         assert!(err.contains("does not match"), "{err}");
         let mut big = note("claude");
         big.body = "x".repeat(MAX_NOTE_BYTES);
         let err = parse_note(
             "hgl.notes.claude",
             &serde_json::to_vec(&big).unwrap(),
-            &coord(),
+            Some(&coord()),
         )
         .unwrap_err();
         assert!(err.contains("byte limit"), "{err}");
@@ -1809,17 +1854,17 @@ mod tests {
         n.kind = Kind::Answer;
         let bytes = serde_json::to_vec(&n).unwrap();
         assert_eq!(
-            parse_note("hgl.notes.owner.claude", &bytes, &coord())
+            parse_note("hgl.notes.owner.claude", &bytes, Some(&coord()))
                 .unwrap()
                 .sender,
             Seat::owner()
         );
-        let err = parse_note("hgl.notes.claude", &bytes, &coord()).unwrap_err();
+        let err = parse_note("hgl.notes.claude", &bytes, Some(&coord())).unwrap_err();
         assert!(err.contains("only from the console"), "{err}");
         let agent = serde_json::to_vec(&note("claude")).unwrap();
-        let err = parse_note("hgl.notes.owner.claude", &agent, &coord()).unwrap_err();
+        let err = parse_note("hgl.notes.owner.claude", &agent, Some(&coord())).unwrap_err();
         assert!(err.contains("only from the console"), "{err}");
-        let err = parse_note("hgl.notes.owner.w2", &bytes, &coord()).unwrap_err();
+        let err = parse_note("hgl.notes.owner.w2", &bytes, Some(&coord())).unwrap_err();
         assert!(err.contains("only from the console"), "{err}");
     }
 

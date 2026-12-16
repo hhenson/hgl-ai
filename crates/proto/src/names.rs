@@ -27,9 +27,29 @@ pub const KV_STATE: &str = "HGL_STATE";
 /// The controller's decision log in `HGL_STATE` (OWN-8).
 pub const KEY_DECISIONS: &str = "decisions.log";
 
+/// Under the existing lander-only grant even before a grants reload. Runbook
+/// history is confined to the sibling r<N> keys.
+pub const LANDER_KEYS: &str = "controller.runbook.lander.>";
+pub const LANDER_HEARTBEAT: &str = "controller.runbook.lander.heartbeat";
+pub const LANDER_ASK_PREFIX: &str = "controller.runbook.lander.ask.";
+pub const LANDER_SUBMISSION_PREFIX: &str = "controller.runbook.lander.submission.";
+
 /// The coordinator's operator inbox snapshot (hgl-ai#2110). It suppresses
 /// owner pages, so only the coordinator writes it.
 pub const KEY_COORD_OPERATOR: &str = "coord.operator";
+/// The coordinator's hourly cursor, forge outbox, and freeze-lift ledger.
+pub const GATE_SPEED_KEYS: &str = "coord.gate-speed.>";
+/// Coordinator-authenticated page in the owner stream.
+pub const GATE_SPEED_PAGE: &str = "hgl.gate-speed.page";
+/// Dedicated owner stream consumer for freeze-lift notifications.
+pub const GATE_SPEED_FEED: &str = "gate-speed-console";
+/// Console-only heartbeat once the upgraded owner feed is open.
+pub const GATE_SPEED_CONSOLE: &str = "console.gate-speed.v2";
+/// The protected feed is available and urgent delivery awaits a configured channel.
+pub const GATE_SPEED_NO_CHANNEL: &str = "no-notification-channel";
+
+/// Evidence for stopping task builds of replaced PR heads. Only the coordinator writes it.
+pub const KEY_COORD_TASK_HEADS: &str = "coord.task-heads";
 
 /// Keys in `KV_STATE` holding the forge providers' finding records (FORGE-5): one per review
 /// thread, written by the bridges and the coordinator, read by no caller of the port.
@@ -196,6 +216,24 @@ pub const RESERVED_SEATS: [&str; 5] = [BROADCAST, OWNER, CONSOLE, SCREEN, PRECHE
 /// A repository argument as the lower-case name used by configuration.
 pub fn repo_key(repo: &str) -> String {
     repo.to_ascii_lowercase()
+}
+
+/// A bare repository name usable in a task directory and a dot-separated hub key.
+pub fn check_task_repo(repo: &str) -> Result<(), crate::ProtoError> {
+    if repo.is_empty()
+        || repo.len() > 100
+        || repo.starts_with('.')
+        || repo.ends_with('.')
+        || repo.contains("..")
+        || !repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(crate::ProtoError::Note(
+            "invalid repository name: use a bare repository name such as hgl-ai".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Stable `Nats-Msg-Id` for a dead-letter notice about `seq` on `seat` (hgl-ai#764).

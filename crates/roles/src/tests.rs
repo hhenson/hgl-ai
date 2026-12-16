@@ -39,7 +39,14 @@ fn seat(s: &str) -> Seat {
     Seat::new(s).unwrap()
 }
 
+/// Replace only agent execution. The real turn still resolves the binding, builds
+/// argv and commits the task file, bus record and delivery outcome.
+pub(crate) type Launcher = Arc<
+    dyn Fn(&hgl_ai_seats::proc::CmdSpec, Runtime, bool) -> hgl_ai_seats::TurnOutput + Send + Sync,
+>;
+
 struct H {
+    launcher: Option<Launcher>,
     _dir: tempfile::TempDir,
     root: PathBuf,
     git: Git,
@@ -58,6 +65,8 @@ struct H {
     #[cfg(feature = "integration-tests")]
     asked: Arc<std::sync::Mutex<Vec<u64>>>,
     title: Arc<dyn crate::IssueTitle + Send + Sync>,
+    pulls: Arc<dyn crate::TaskPulls>,
+    ready: Arc<dyn crate::ReadyLookup>,
     /// Pull requests as GitHub would answer; one not here is unknown.
     prs: Arc<FakePulls>,
 }
@@ -290,6 +299,7 @@ fn harness() -> H {
             .unwrap_or_else(|| Err("gh: Could not resolve to an issue".into()))
     });
     let h = H {
+        launcher: None,
         _dir: dir,
         root,
         git,
@@ -306,6 +316,8 @@ fn harness() -> H {
         #[cfg(feature = "integration-tests")]
         asked,
         title,
+        pulls: Arc::new(hgl_ai_tree::stale::Unknown),
+        ready: Arc::new(hgl_ai_tree::stale::Unknown),
         prs: Arc::default(),
     };
     for rt in ["claude", "codex", "agy"] {
@@ -468,11 +480,15 @@ esac"#,
             closed: Arc::new(|_: &str, _: u64, _: bool| None),
             pr: self.prs.clone(),
             title: self.title.clone(),
+            pulls: self.pulls.clone(),
+            ready: self.ready.clone(),
         };
+        let mut service = Service::new(trees, deps);
+        Arc::get_mut(&mut service).unwrap().launcher = self.launcher.clone();
         Bridge::new(
             cfg.clone(),
             bus,
-            Service::new(trees, deps),
+            service,
             self.disk.clone(),
             self.opts.clone(),
         )
@@ -586,14 +602,28 @@ async fn stop_after_fetch(
     h.await.unwrap().unwrap();
 }
 
-/// `FileLock::turn_patiently` under paused Tokio time: poll while advancing the clock, so
+/// Hold a file outside the tree open and locked in a separate process until
+/// the test closes its pipe. A successful exit proves cleanup left it alone.
+#[cfg(feature = "integration-tests")]
+fn unrelated_holder(path: &Path) -> std::process::Child {
+    let file = std::fs::File::options().write(true).open(path).unwrap();
+    file.try_lock().unwrap();
+    std::process::Command::new("/bin/cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(file)
+        .spawn()
+        .unwrap()
+}
+
+/// `FileLock::turn` under paused Tokio time: poll while advancing the clock, so
 /// a lock the bridge holds between retries is taken without the patient retries hanging
 /// on unfired timer sleeps.
 #[cfg(feature = "integration-tests")]
 async fn turn_lock_paused(path: &std::path::Path) -> FileLock {
     let mut advanced = Duration::ZERO;
     loop {
-        if let Some(l) = FileLock::turn(path).unwrap() {
+        if let Some(l) = FileLock::try_turn(path.parent().unwrap().parent().unwrap(), path).unwrap()
+        {
             return l;
         }
         assert!(

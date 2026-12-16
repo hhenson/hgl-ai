@@ -132,6 +132,7 @@ async fn a_lane_serves_only_as_a_builder_user() {
         ));
         let id = "20261206-120000-aaaaaa";
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -210,6 +211,7 @@ async fn request_send_succeeds_without_a_seat_run_write_grant() {
             .unwrap();
         let id = "20261207-120000-aaaaaa";
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -457,6 +459,7 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
             .unwrap();
         let id = "20261207-120001-bbbbbb";
         let job = BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: false,
             train_base: Vec::new(),
@@ -502,26 +505,38 @@ async fn ordinary_build_and_run_grants_stay_compatible_with_additive_rules() {
         // Exercise the operator's CAS and the builder's subscription with
         // the deployed role boundaries, including an already pending stop.
         let mut active = recorded.clone();
-        active.id = "20261207-120002-bbbbbb".into();
+        active.requester = Some("hub, ahead".into());
         active.status = BuildStatus::Running;
         active.ended_at = None;
         let owner = hub.bus("lab1-builder").await;
         let mut active_job = job.clone();
-        active_job.id.clone_from(&active.id);
-        active_job.reply_to = reply_seat(&active.id).unwrap();
-        assert!(
-            store::run_put_claimed(&owner, &active, &active_job, 1)
+        active_job.requester = "hub, ahead".into();
+        for (who, id, reason) in [
+            ("console", "20261207-120002-bbbbbb", "cancelled by ops"),
+            (
+                "hub-controller",
+                "20261207-120003-bbbbbb",
+                "cancelled by controller",
+            ),
+        ] {
+            active.id = id.into();
+            active_job.id = id.into();
+            active_job.reply_to = reply_seat(id).unwrap();
+            assert!(
+                store::run_put_claimed(&owner, &active, &active_job, 1)
+                    .await
+                    .unwrap()
+            );
+            let caller = hub.bus(who).await;
+            let requested = store::cancel(&caller, &active.id, Some(reason), |_| true)
                 .await
-                .unwrap()
-        );
-        let console = hub.bus("console").await;
-        let requested = store::cancel(&console, &active.id, Some("cancelled by ops"), |_| true)
-            .await
-            .unwrap();
-        assert_eq!(
-            owner.wait_run(&active.id, store::cancelling).await.unwrap(),
-            requested
-        );
+                .unwrap();
+            assert_eq!(store::stop_reason(&requested), Some(reason));
+            assert_eq!(
+                owner.wait_run(&active.id, store::cancelling).await.unwrap(),
+                requested
+            );
+        }
 
         // The younger build cannot start until all three replays settle.
         for (job, seq, valid) in replays {
@@ -608,72 +623,19 @@ async fn interrupted_receipts(
     replays
 }
 
+#[path = "../../../proto/tests/support/build.rs"]
+mod build_fixture;
+
 fn b2c2_job(id: &str, repo: &str, notify: Option<&str>) -> BuildJob {
-    BuildJob {
-        worktree_trigger: None,
-        at_ready: false,
-        train_base: Vec::new(),
-        v: BUILD_VERSION,
-        id: id.into(),
-        repo: repo.into(),
-        head: "a".repeat(40),
-        base: Some("main".into()),
-        issue: 1383,
-        steps: None,
-        recipe_rev: Some(1),
-        keep_going: false,
-        cold: false,
-        worktree: false,
-        source: None,
-        verdict: None,
-        full: false,
-        reply_to: reply_seat(id).unwrap(),
-        notify: notify.map(seat),
-        requester: "build-1".into(),
-    }
+    build_fixture::job(id, repo, "build-1", notify)
 }
 
 fn b2c2_summary(job: &BuildJob, host: &str, status: BuildStatus) -> hgl_ai_proto::build::Summary {
-    hgl_ai_proto::build::Summary {
-        reused: None,
-        builder_job: true,
-        slot: None,
-        worktree: job.worktree,
-        reoffered_from: None,
-        queued_ms: None,
-        queue_position: None,
-        source_head: None,
-        checkout_sha: None,
-        tree: None,
-        v: BUILD_VERSION,
-        id: job.id.clone(),
-        repo: job.repo.clone(),
-        head: Some(job.head.clone()),
-        base: job.base.clone(),
-        base_sha: None,
-        dirty: false,
-        host: host.into(),
-        platform: hgl_ai_proto::build::Platform::Linux,
-        executor: "local".into(),
-        proxy: None,
-        requester: Some(job.requester.clone()),
-        issue: None,
-        status,
-        reason: (status == BuildStatus::NotRun).then(|| "builder slept past grace".into()),
-        not_run_cause: None,
-        recipe_rev: job.recipe_rev,
-        started_at: "20261207T120000Z".into(),
-        ended_at: Some("20261207T120100Z".into()),
-        wall_ms: 420,
-        log_dir: "logs".into(),
-        steps: vec![],
-        total_steps: None,
-        errors: vec![],
-        errors_total: 0,
-        tests: Default::default(),
-        warnings_total: 0,
-        warnings: Default::default(),
+    let mut summary = build_fixture::summary(job, host, status, 420);
+    if status == BuildStatus::NotRun {
+        summary.reason = Some("builder slept past grace".into());
     }
+    summary
 }
 
 async fn publish_js_note(

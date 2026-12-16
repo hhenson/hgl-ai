@@ -193,7 +193,7 @@ async fn a_lost_landing_lock_stops_the_landing() {
     let o = land::LandOpts::default();
     let r = land::merge_locked(&gh, &s, &a, "alpha", 7, HEAD, &o, &held).await;
     assert!(
-        matches!(&r, Err(Error::LeaseLost(m)) if m.contains("stopped before `gh api repos/hhenson/alpha/pulls/7`")),
+        matches!(&r, Err(Error::LeaseLost(m)) if m.contains("stopped before `gh api --include -- repos/hhenson/alpha/pulls/7`")),
         "{:?}",
         r.err()
     );

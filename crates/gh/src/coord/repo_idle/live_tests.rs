@@ -397,7 +397,7 @@ async fn clean_capacity_requires_stable_main_and_pull_through_the_land_reads() {
     bus.tree_put(
         &serde_json::from_value(json!({
             "host":"test","seat":"worker","task":task,"seq":1,"path":"unused",
-            "branch":"work","created_at":"20260401T080000Z","families":["gpt"]
+            "branch":"work","created_at":"20260401T080000Z","families":["kimi"]
         }))
         .unwrap(),
     )
@@ -407,7 +407,7 @@ async fn clean_capacity_requires_stable_main_and_pull_through_the_land_reads() {
         "observed":chrono::Utc::now().timestamp(),"cadence_secs":300,"through":1,"pending":[],
         "repos":{"demo":{"main":main,"cap":1,"count":0,"tasks":[],"pulls":[{
             "number":7,"head":head,"branch":"work","draft":false,"ready":true,"clean":true,
-            "exempt":false,"reason":"clean","release":{"authors":["gpt"],"skipped_verdicts":false}
+            "exempt":false,"reason":"clean","release":{"authors":["kimi"],"skipped_verdicts":false}
         }]}}
     });
     // The seat check also has to read a later repository. Even its final

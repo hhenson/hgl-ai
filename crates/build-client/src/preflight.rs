@@ -1,7 +1,9 @@
 //! Recipe compatibility with live builders.
 
 mod readers;
-pub use readers::{OldReader, RECIPE_SCHEMA, check_readers, reader_diagnostics, reader_version};
+pub use readers::{
+    OldReader, RECIPE_SCHEMA, check_readers, reader_diagnostics, reader_gaps, reader_version,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 

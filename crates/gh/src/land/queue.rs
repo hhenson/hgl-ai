@@ -20,6 +20,8 @@ pub const OVERDUE_AFTER: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandAsk {
+    /// Notes stream incarnation. Empty only for an unpublished or offline ask.
+    pub stream: String,
     pub repo: String,
     pub pr: u64,
     pub head: String,
@@ -30,6 +32,7 @@ pub struct LandAsk {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PendingLandAsk {
+    pub stream: String,
     pub repo: String,
     pub pr: u64,
     pub head: String,
@@ -43,12 +46,13 @@ pub struct PendingLandAsk {
 impl PendingLandAsk {
     pub fn line(&self) -> String {
         format!(
-            "{}#{} at {} age {} (ask seq {}): {}",
+            "{}#{} at {} age {} (ask seq {}, stream {}): {}",
             self.repo,
             self.pr,
             self.head,
             format_age(self.age_seconds),
             self.seq,
+            self.stream,
             super::status_line(&self.body)
         )
     }
@@ -99,6 +103,7 @@ pub(crate) fn ask(note: &Note, controller: &Seat, operator: &Seat) -> Option<Lan
         return None;
     }
     Some(LandAsk {
+        stream: String::new(),
         repo,
         pr,
         head,
@@ -186,7 +191,7 @@ pub fn fold(
     operator: &Seat,
 ) -> Vec<LandAsk> {
     let mut open = BTreeMap::new();
-    apply(&mut open, notes, controller, operator);
+    apply(&mut open, notes, controller, operator, "");
     sorted(open)
 }
 
@@ -195,6 +200,7 @@ fn apply(
     notes: impl IntoIterator<Item = StreamNote>,
     controller: &Seat,
     operator: &Seat,
+    stream: &str,
 ) {
     for StreamNote { seq, note, .. } in notes {
         if let Some((repo, pr, head)) = landed(&note, controller) {
@@ -221,6 +227,7 @@ fn apply(
         let Some(mut new) = ask(&note, controller, operator) else {
             continue;
         };
+        new.stream = stream.into();
         new.seq = seq;
         match open.get_mut(&key(&new.repo, new.pr)) {
             Some(current) if current.head == new.head => {
@@ -243,8 +250,9 @@ fn sorted(open: BTreeMap<(String, u64), LandAsk>) -> Vec<LandAsk> {
 
 /// Read the retained operator and broadcast notes without spending an inbox delivery.
 pub async fn history(bus: &Bus, settings: &Settings) -> Result<Vec<LandAsk>> {
+    let (stream, _) = bus.notes_tail().await?;
     let mut open = BTreeMap::new();
-    read_into(bus, settings, &mut open, 1, u64::MAX).await?;
+    read_into(bus, settings, &stream, &mut open, 1, u64::MAX).await?;
     Ok(sorted(open))
 }
 
@@ -262,12 +270,37 @@ pub(crate) struct History {
 /// One refreshed view of the open asks.
 pub(crate) struct Refreshed {
     pub stream: String,
+    pub first: u64,
     pub asks: Vec<LandAsk>,
     /// False if the broker reported unread notes after the last page.
     pub caught_up: bool,
 }
 
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    pub(crate) static BEFORE_ASK_READ: std::cell::Cell<Option<futures::future::BoxFuture<'static, ()>>>;
+}
+
 impl History {
+    pub(super) fn position(self) -> (String, u64) {
+        (self.stream, self.through)
+    }
+
+    /// Recheck an already folded trigger without replaying the entire inbox
+    /// under the landing lease. Include the original ask in the replay.
+    pub(super) fn from_ask(stream: String, seq: u64) -> Self {
+        Self {
+            stream,
+            through: seq.saturating_sub(1),
+            #[cfg(all(test, feature = "integration-tests"))]
+            before_read: BEFORE_ASK_READ
+                .try_with(std::cell::Cell::take)
+                .ok()
+                .flatten(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) async fn refresh(&mut self, bus: &Bus, settings: &Settings) -> Result<Refreshed> {
         let (stream, first, last) = bus.notes_window().await?;
         if self.stream != stream || self.open.values().any(|ask| ask.seq < first) {
@@ -283,21 +316,15 @@ impl History {
             }
             // Commit only a complete read. A failed read must not apply a partial withdrawal.
             let mut open = self.open.clone();
-            let through = read_into(bus, settings, &mut open, self.through + 1, last).await?;
-            // Each page opens the stream by name. Even an empty page can
-            // come from a replacement stream with unrelated sequences.
-            let (current, tail) = bus.notes_tail().await?;
-            if current != stream {
-                return Err(Error::Invalid(
-                    "notes stream changed while reading Land asks".into(),
-                ));
-            }
+            let (through, tail) =
+                read_into(bus, settings, &stream, &mut open, self.through + 1, last).await?;
             self.open = open;
             self.through = through;
             caught_up = through >= tail;
         }
         Ok(Refreshed {
             stream,
+            first,
             asks: sorted(self.open.clone()),
             caught_up,
         })
@@ -307,24 +334,34 @@ impl History {
 async fn read_into(
     bus: &Bus,
     settings: &Settings,
+    stream: &str,
     open: &mut BTreeMap<(String, u64), LandAsk>,
     mut from: u64,
     through: u64,
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
     let operator = Seat::new("operator").expect("valid operator seat");
     let subjects = vec![operator.subject(), Seat::broadcast().subject()];
-    loop {
+    let read_through = loop {
         let (page, last) = bus
             .read_subjects_page(subjects.clone(), from, PAGE, None)
             .await?;
         // The sampled tail bounds pagination. Keep controls that arrived
         // beyond it in the same page and advance past them exactly once.
-        apply(open, page, &settings.controller, &operator);
+        apply(open, page, &settings.controller, &operator, stream);
         match last {
             Some(last) if last >= from && last < through => from = last + 1,
-            _ => return Ok(through.max(last.unwrap_or_default())),
+            _ => break through.max(last.unwrap_or_default()),
         }
+    };
+    // Each page opens the stream by name. Never pair the projection with
+    // sequences from another incarnation, even across an empty final page.
+    let (current, tail) = bus.notes_tail().await?;
+    if current != stream {
+        return Err(Error::Invalid(
+            "notes stream changed while reading Land asks".into(),
+        ));
     }
+    Ok((read_through, tail))
 }
 
 fn current(ask: &LandAsk, pr: &forge::PullSource) -> bool {
@@ -403,6 +440,7 @@ pub fn at(asks: Vec<LandAsk>, now: DateTime<Utc>) -> Vec<PendingLandAsk> {
             let asked_at = parse_stamp(&ask.asked_at).unwrap_or(DateTime::UNIX_EPOCH);
             let age_seconds = (now - asked_at).num_seconds().max(0) as u64;
             PendingLandAsk {
+                stream: ask.stream,
                 repo: ask.repo,
                 pr: ask.pr,
                 head: ask.head,
@@ -422,12 +460,13 @@ pub fn status_warning(asks: &[PendingLandAsk]) -> Option<String> {
         .filter(|ask| ask.overdue)
         .map(|ask| {
             format!(
-                "{}#{} at {} ({}, ask seq {})",
+                "{}#{} at {} ({}, ask seq {}, stream {})",
                 ask.repo,
                 ask.pr,
                 super::short(&ask.head),
                 format_age(ask.age_seconds),
-                ask.seq
+                ask.seq,
+                ask.stream
             )
         })
         .collect();
@@ -647,10 +686,12 @@ mod tests {
         assert!(missing(&Error::Command {
             args: "api repos/operator/alpha/pulls/13".into(),
             msg: "gh: Not Found (HTTP 404)".into(),
+            http_status: Some(404),
         }));
         assert!(!missing(&Error::Command {
             args: "api repos/operator/alpha/pulls/13".into(),
             msg: "gh: Server Error (HTTP 502)".into(),
+            http_status: Some(502),
         }));
         let ask = fold(vec![ask_note(1, A)], &controller(), &operator()).remove(0);
         let error = read_error(

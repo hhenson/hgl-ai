@@ -278,10 +278,14 @@ fn build_bridge(
     importer: Option<Arc<dyn hgl_ai_roles::ReviewImporter>>,
 ) -> anyhow::Result<Arc<Bridge<Bus>>> {
     let trees = Trees::new(cfg, Git::default())?;
+    let lookup = Arc::new(GhTitle::new(cfg));
+    let cleanup = Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended));
     let deps = Deps {
-        closed: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
-        pr: Arc::new(super::tree::GhClosed::new(cfg, GhLaunch::Unattended)),
-        title: Arc::new(GhTitle::new(cfg)),
+        closed: cleanup.clone(),
+        pr: cleanup,
+        title: lookup.clone(),
+        pulls: lookup.clone(),
+        ready: lookup,
     };
     let mut opts = Options::from_config(cfg);
     opts.require_seatbelt = require_seatbelt || importer.is_some();
@@ -293,7 +297,13 @@ fn build_bridge(
             trees,
             deps,
             importer,
-            Some(super::note::bridge_assignment),
+            Some(hgl_ai_roles::NotePublishers {
+                assign: super::note::bridge_assignment,
+                stage_review: |seat, request| Box::pin(super::gh::stage_review(seat, request)),
+                route_review: |g, note| {
+                    hgl_ai_gh::routing::redirect(g, note, &[]).map_err(|e| e.to_string())
+                },
+            }),
             Some(Arc::new(super::land::LandGuard(cfg.clone()))),
         ),
         Arc::new(Statvfs),
@@ -324,6 +334,52 @@ fn write_launchd_ready(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+// Provision only in the confined service domain. Same-uid turns must
+// transition out of that domain on exec (see install-profiles).
+#[cfg(target_os = "linux")]
+fn service_signer(bus: Bus) -> anyhow::Result<Bus> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Some(path) = std::env::var_os("HGL_AI_BRIDGE_SIGNER_FILE") else {
+        return Ok(bus);
+    };
+    let path = PathBuf::from(path);
+    anyhow::ensure!(
+        path.is_absolute(),
+        "bridge signing credential must be absolute"
+    );
+    // SAFETY: PR_SET_DUMPABLE takes an integer flag and no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.uid() == 0 && meta.mode() & 0o037 == 0 && meta.len() <= 128,
+        "expected a protected root-owned bridge signing credential"
+    );
+    // Refuse the usual shared-uid setup unless the exec transition
+    // actually hides this file. Also rehearse from a real turn before
+    // enabling deployment. An individual probe cannot certify host policy.
+    let denied = std::process::Command::new("/usr/bin/test")
+        .env_clear()
+        .args(["!", "-r"])
+        .arg(&path)
+        .status()?
+        .success();
+    let current = std::fs::symlink_metadata(&path)?;
+    anyhow::ensure!(
+        denied && current.dev() == meta.dev() && current.ino() == meta.ino(),
+        "bridge signing credential must be isolated from child processes"
+    );
+    let mut seed = String::new();
+    file.take(129).read_to_string(&mut seed)?;
+    Ok(bus.with_bridge_signer(seed.trim())?)
+}
+
 async fn serve_seats(
     ctx: &Ctx,
     a: RunArgs,
@@ -347,6 +403,8 @@ async fn serve_seats(
     // (hgl-ai#176, hgl-ai#1136); any other bridge drains and restarts in place.
     let mut successor = if a.systemd_notify {
         let sys = super::server::real_system(ctx)?;
+        #[cfg(target_os = "linux")]
+        hgl_ai_install::service::standby::serve(&sys, hgl_ai_install::service::Service::Bridge);
         let pid = std::process::id();
         let start: Successor = Box::new(move || {
             hgl_ai_install::service::hand_over_bridge(&sys, pid).map_err(Into::into)
@@ -362,6 +420,12 @@ async fn serve_seats(
         let cfg = ctx.load_config()?;
         super::client::require_legacy_mode(&cfg)?;
         let bus = connect_seat_bus(&cfg, &a.seats).await?;
+        #[cfg(target_os = "linux")]
+        let bus = if a.systemd_notify {
+            service_signer(bus)?
+        } else {
+            bus
+        };
         let importer = review_recipe::Publisher::connect(&cfg, &bus).await?;
         let bridge = build_bridge(ctx, &cfg, bus, a.require_seatbelt, importer)?;
         let seats = bridge.select(&a.seats)?;
@@ -822,7 +886,7 @@ impl GhTitle {
         };
         GhTitle {
             gh,
-            settings: Settings::from_config(cfg).map_err(|e| e.to_string()),
+            settings: Settings::for_task_reads(cfg).map_err(|e| e.to_string()),
             rt: tokio::runtime::Handle::current(),
         }
     }
@@ -852,7 +916,9 @@ impl IssueTitle for GhTitle {
     fn issue_title(&self, repo: &str, issue: u64) -> std::result::Result<String, String> {
         self.lookup(repo, async |forge, _| issue_title(forge, repo, issue).await)
     }
+}
 
+impl hgl_ai_roles::TaskPulls for GhTitle {
     fn branch_merged(&self, repo: &str, branch: &str) -> std::result::Result<bool, String> {
         self.lookup(repo, async |forge, owner| {
             merged_branch(forge, owner, repo, branch).await
@@ -889,7 +955,9 @@ impl IssueTitle for GhTitle {
             branch_pr_head(forge, owner, repo, branch, BranchPulls::Open, None).await
         })
     }
+}
 
+impl hgl_ai_roles::ReadyLookup for GhTitle {
     fn posted_ready(
         &self,
         repo: &str,
@@ -990,6 +1058,25 @@ mod tests {
         std::fs::write(&journal, "switch b\n").unwrap();
         assert!(retired_launchd_slot(Slot::A, &journal));
         assert!(!retired_launchd_slot(Slot::B, &journal));
+    }
+
+    #[tokio::test]
+    async fn bridge_task_reads_load_with_invalid_coordinator_syntax() {
+        let mut cfg = Config::new("worker");
+        cfg.github.coord_seat = "bad seat".into();
+        cfg.github.repos = vec!["demo".into()];
+        cfg.github.review_pools.insert(
+            "demo".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![Seat::new("reviewer").unwrap()],
+                ..Default::default()
+            },
+        );
+        assert!(cfg.github.routes_notes("demo"));
+        assert!(Settings::from_config(&cfg).is_err());
+        let reads = GhTitle::new(&cfg).settings.unwrap();
+        assert!(reads.review_pools.is_empty());
+        assert_eq!(reads.owner_for("demo"), cfg.github.owner);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1679,8 +1766,9 @@ mod tests {
     /// with its own token. An unreadable GitHub token file, which fails every GitHub-served
     /// lookup, plays no part, and no `gh` is run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_forge_served_lookup_needs_no_github_credential() {
+    async fn forge_task_reads_survive_invalid_ready_routing_and_missing_github_credentials() {
         use hgl_ai_gh::forge::{ForgeProvider, ResolvedRepo, RoleCredential};
+        use hgl_ai_roles::ReadyLookup as _;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1702,14 +1790,19 @@ mod tests {
                     log.lock()
                         .unwrap()
                         .push(head.split(' ').nth(1).unwrap_or_default().to_owned());
-                    // A pull request listing is empty; an issue is the one issue.
-                    let body = if head.contains("/pulls") {
+                    let body = if head.contains("/pulls?state=open") {
+                        r#"[{"number":8,"head":{"ref":"codex/q7-ready","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/alpha"}}}]"#
+                    } else if head.contains("/issues/8/comments") {
+                        r#"[{"id":1,"user":{"login":"bot"},"created_at":"2026-12-13T01:00:00Z","body":"[codex] (w1) Ready: alpha#8 at aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]"#
+                    } else if head.contains("/pulls") {
                         "[]"
                     } else {
                         r#"{"number":7,"state":"open","title":"Forge title"}"#
                     };
                     let total = if body == "[]" {
                         "X-Total-Count: 0\r\n"
+                    } else if body.starts_with('[') {
+                        "X-Total-Count: 1\r\n"
                     } else {
                         ""
                     };
@@ -1732,7 +1825,27 @@ mod tests {
         }
         let mut cfg = Config::new("h");
         cfg.github.owner = "o".into();
-        let mut settings = Settings::from_config(&cfg).unwrap();
+        cfg.github.note_authors.push("bot".into());
+        cfg.github.repos.push("alpha".into());
+        cfg.github.review_pools.insert(
+            "alpha".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![Seat::new("r1").unwrap()],
+                ..Default::default()
+            },
+        );
+        cfg.github.coord_seat.clone_from(&cfg.github.controller);
+        assert!(
+            cfg.github
+                .review_destination("alpha", &cfg.controller().unwrap())
+                .is_err()
+        );
+        assert!(Settings::from_config(&cfg).is_err());
+        // Use the bridge constructor with the bad typed route, substituting only
+        // the loopback transport and credentials for the forge reads.
+        let mut t = GhTitle::new(&cfg);
+        t.gh = Err("token file unreadable".into());
+        let settings = t.settings.as_mut().unwrap();
         settings.resolved_repos.insert(
             settings.repo_name("alpha"),
             ResolvedRepo::new(
@@ -1752,11 +1865,6 @@ mod tests {
                 landing_token_file: None,
             },
         );
-        let t = GhTitle {
-            gh: Err("token file unreadable".into()),
-            settings: Ok(settings),
-            rt: tokio::runtime::Handle::current(),
-        };
         let t = Arc::new(t);
         let (forge_side, github_side) = (t.clone(), t);
         let got = tokio::task::spawn_blocking({
@@ -1772,16 +1880,27 @@ mod tests {
         );
         // The rest of a task's startup lookups (hgl-ai#1738): each reaches the forge's port
         // and answers, where the unreadable GitHub credential would have failed it.
-        let rest = tokio::task::spawn_blocking(move || {
+        let (rest, ready) = tokio::task::spawn_blocking(move || {
+            use hgl_ai_roles::TaskPulls as _;
             (
-                forge_side.branch_merged("alpha", "codex/q7-fix"),
-                forge_side.open_branch_head("alpha", "codex/q7-fix"),
-                forge_side.task_pr("alpha", 7),
+                (
+                    forge_side.branch_merged("alpha", "codex/q7-fix"),
+                    forge_side.open_branch_head("alpha", "codex/q7-fix"),
+                    forge_side.task_pr("alpha", 7),
+                ),
+                forge_side.posted_ready("alpha", "codex/q7-ready", &"a".repeat(40), "w1"),
             )
         })
         .await
         .unwrap();
         assert_eq!(rest, (Ok(false), Ok(None), Ok(None)));
+        assert_eq!(
+            ready.unwrap(),
+            Some(PostedReady {
+                pr: 8,
+                head: "a".repeat(40)
+            })
+        );
         assert!(seen.lock().unwrap().len() > 1, "{:?}", seen.lock().unwrap());
         // A GitHub-served repository still reports its credential failure.
         let got = tokio::task::spawn_blocking(move || github_side.issue_title("beta", 7))

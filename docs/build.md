@@ -95,14 +95,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   rather than new `StepSelection` variants so older summary readers ignore it safely.
   Because `Step` uses `#[serde(deny_unknown_fields)]`, an older `hgl-ai` cannot parse a
   recipe with `on`: deploy the updated binary to all builders, controller, lander, and
-  reader hosts before activating an `on` recipe on the hub. If an older lander or
-  commit-scoped hook merges a PR introducing `on` before upgrade, `repo_config::activate`
-  (`gh land`) or `hgl-ai build recipe activate` rejects `unknown field 'on'` after the
-  merge, leaving the prior hub recipe active (`gh land` returns `PARTIAL`; `build recipe
-  check` reports drift). Do not retry the partial landing or re-run `activate` until the
-  new binary is deployed everywhere; once upgraded, retry `hgl-ai gh land` or run
-  `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>` and confirm with
-  `hgl-ai build recipe check`.
+  reader hosts before activating an `on` recipe on the hub. If the lander itself
+  cannot parse the file, `gh land` returns `PARTIAL`. Upgrade the lander and retry
+  the landing. If only the builders lack support, the landing defers activation
+  as described below.
 - A recipe may declare generated files and the step that checks them, next to the
   steps: `[[generated]]` with `step = "conformance-map"` and
   `paths = ["tests/conformance/rule-map.json"]` (exact repository-relative files, no
@@ -150,6 +146,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   `test` paths include each of these, so one alone selects the step. The step log's `test selection:` line gives the choice;
   `hgl-ai-ci test-workspace --plan` prints it without running (`HGL_AI_CHANGED_ALL`
   defaults to `HGL_AI_CHANGED_PATHS` there).
+  Git and process fixtures use the same selection. `test-workspace --fixture-skips`
+  lists unaffected packages once per step. A missing offer or failed plan runs
+  every command. Each timing line names the package, target and elapsed seconds,
+  including compilation and failed attempts.
   The names come from reading the sources, not from proof: a miss surfaces at the gate.
 - `test-schedule` lists the default and `integration-tests` workspace cases on
   nightly and release builds or on request with
@@ -203,10 +203,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   over 60 s, where the Linux step runs, as in a seat's turn sandbox, leaves its step *not run* with that
   error and stops no other step (hgl-ai#1842).
 - For `sdk:hgraph-sdks`, configure both `hgraph-sdks` and `hgraph-deps`.
-  The native builder account needs write access to the SDK directory, its
+  To provision, the native builder account needs write access to the SDK directory, its
   parent and the dependency prefix. A missing prefix needs micromamba on PATH.
-  At first start the builder marks whole existing installations once.
-  `builder list` shows marked tags as of the latest builder heartbeat.
+  At first start the builder marks existing installations once if it can write.
+  A read-only cache serves tags with matching stamps and markers. A private
+  staging directory that the builder cannot enter disables provisioning
+  but leaves those tags available. On first start with a legacy read-only
+  cache the builder keeps matching stamps in memory and rechecks them at use.
+  Restart after granting write access to persist markers and provision new tags.
+  `builder list` shows the tags and flags read-only caches at the latest heartbeat.
   Remove `HGL_HGRAPH_SDK` and `HGL_HGRAPH_DEPS` from service drop-ins.
   Builder steps discard inherited values before applying the recipe environment.
   - Only the active recipe authorizes provisioning. `HGL_HGRAPH_TAG_FILE`
@@ -297,6 +302,36 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   even when they use different tool archives. Repository and mode namespaces
   separate their objects. Each build starts fresh, including in a warm slot.
 
+  A native lane also keeps up to `[builder] cxx_cache_gib` GiB of seeds and
+  candidates (default 96, zero disables reads and collection). After all
+  selected cache steps pass, the supervisor moves the build's cache out of
+  the job and records the pre-step tree. It rejects links, special files
+  and caches that ccache trimmed during the build. On macOS, steps with
+  tracked profiles drain before publication. With session cleanup alone,
+  the supervisor makes private APFS clones of the checked files so an
+  open writer cannot change them. If cloning fails it skips publication.
+  Only active-recipe builds qualify. A worktree or `--recipe-rev` run,
+  including a review import, cannot contribute a candidate.
+  A cache the supervisor does not take stays in the job for ordinary slot cleanup.
+
+  Before steps start, the supervisor fetches forge `main` through the lane's
+  checkout transport. A matching tree on its first-parent history advances
+  the seed only to a newer commit. The step summary names the selected
+  seed even if all compiler calls bypass ccache.
+  ccache reads this seed through its read-only file backend and stores hits
+  in the fresh cache too. A failed lookup leaves ordinary compilation available.
+  Eviction starts with the oldest candidates and skips all active readers.
+
+  The supervisor keeps `builder/cxx-store` across lane takeovers. An
+  incompatible index starts empty. An unindexed entry that is still in
+  use or cannot be removed consumes the whole collection budget until a
+  sweep reclaims it. Existing seeds remain readable. A profiled macOS step
+  gets read-only access to its selected seed's `cache` directory alone,
+  outside its work and cache grants. Each publication uses a fresh random
+  directory name so a surviving process's grant cannot reach a later cache.
+  On native Linux, steps run as the store owner, so another change's step
+  can write the store as it can the SDK prefix (hgl-ai#2175).
+
   CMake uses `CMAKE_CXX_COMPILER_LAUNCHER`. Add `direct = true` for drivers
   invoking the step's `CXX` directly. GCC keys also cover the resolved
   front end and assembler.
@@ -304,6 +339,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   The launcher preserves semantic paths and the compiler's exit status.
   A step reports hits over cacheable calls alongside the uncacheable count,
   including bypassed objects, independently of Cargo freshness.
+  When the log reconciles, `cxx_cache.breakdown` splits that count into
+  `explicit_pch`, `implicit_pch`, `other_bypass` and the `ccache` remainder.
+  Explicit requests include `-include-pch`, a forced PCH file or the compiler
+  recipe's `-Winvalid-pch` with `-include`. They do not prove a PCH loaded.
+  Only a positive GCC preprocessing marker counts as implicit. A plain forced
+  include or inconclusive probe counts as another bypass. Opaque arguments
+  such as response files leave the breakdown unknown and keep the aggregate
+  counts. Missing breakdowns are unknown, including on older summaries.
+  No compiler arguments or paths are reported in these counts.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
   `CARGO_TARGET_DIR` and `TMPDIR`. Local task runs reuse one Cargo target and intermediate
   directory per checkout path and selected toolchain, across commits and dirty edits.
@@ -332,10 +376,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     dist. Scans share `checks`. The filtered role image builds in `role-image`.
   - Integration invocations in the default group share Cargo fingerprints,
     including forge and CLI tests. Hub steps keep their own group. Each command
-    still builds its own targets with its original features and filters. No
+    builds its own targets with the requested features and filters. No
     command needs an earlier step's output. Live fixtures keep private servers,
     ports, accounts and stores. Only `build_cli` redirects both Cargo directories
-    to the ignored checkout target. The other layout uses the default group.
+    to the ignored checkout target. Both layouts run every `build_cli` case.
   - Only the musl step writes the release directory. No other step consumes it.
     All steps retain their individual names for `--steps`.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
@@ -369,7 +413,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   allow activation.
   Retired, stale awake and power-expired records do not block; sleeping lanes within grace
   still count.
-  Every changed pending recipe is checked before the first write. The `--allow-missing`
+  Every changed pending recipe is checked before the first write. If a live builder
+  cannot read a field or reports a required tool missing, `gh land` leaves all
+  recipes at their previous revisions. The landing finishes and its `landed` notes
+  and comment name each deferred recipe and the reason. Upgrade the builders or
+  install the tools, run `hgl-ai build recipe activate <SOURCE_REPO> <MERGE_SHA>`
+  and confirm with `hgl-ai build recipe check`. No landing retry is needed.
+  Forge read, parse and compare-and-set failures still leave the landing `PARTIAL`.
+  A refusal on retry also keeps the landing `PARTIAL` if recipe writes have
+  started or an older landing record cannot rule them out. Fix the builder
+  and retry the landing to finish the set.
+  Standalone activation and import still refuse incompatible recipes. The `--allow-missing`
   override accepts missing tools with a warning. Confirming identical active
   bytes does not re-gate a landing retry after either override. Review imports do not activate and
   need no override. `builder list` and `doctor`
@@ -451,8 +505,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   SHA is the full head of open PR N in the source repository, or an earlier commit of
   its branch that the source's `main` lacks. A controller, lander or
   admin credential stores it directly. A seat credential, such as the controller's
-  tree-less turn, hands it to the landing helper (`landing_via_sudo`). Only review
-  revisions: activation stays with `build recipe activate` after the merge. The command
+  tree-less turn, hands it to the landing helper (`landing_via_sudo`). In a controller
+  turn the authenticated bridge supplies the seat, checks the host install profile
+  and invokes the helper outside the turn's sandbox. Upgrade the bridge with the CLI.
+  If staging reports an indeterminate outcome, check the review revisions for the
+  importing seat, target repository, source repository, PR and full head before
+  retrying. A lost reply can follow a successful write.
+  Activation stays with `build recipe activate` after the merge. The command
   returns a revision in `review-recipe.<repo>`, whose first line records the importing
   seat (`# imported-by: SEAT`). A revision read from a commit records its full head on
   the next line (`# head: SHA`), and the PR after it when one was named (`# pr: N`).
@@ -502,8 +561,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     (hgl-ai#1928). The sender and the gate say why a builder was chosen: explicit choice,
     free capacity or queue fallback, its load, and the slot holder.
   - The coordinator checks queued jobs on its recovery pass (hgl-ai#1931).
-    It considers ordinary and landing jobs before at-Ready jobs, then follows
-    publication order. A free peer of the same platform must meet the recipe,
+    It considers landing gates first, then Ready and ahead gates, then ordinary
+    jobs, in publication order within each class. After five minutes on a lane,
+    a queued gate can move even if its rank fits the advertised free slots.
+    A shutdown retry ages from the recorded requeue. A replacement gets
+    five minutes from its JetStream publication, including after recovery.
+    A peer starting held jobs can still accept work in its remaining slots.
+    A free peer of the same platform must meet the recipe,
     SDK, tool and projected-base constraints. The coordinator leaves shared
     admission ranks together. Explicit pins, host-local snapshots and unmarked
     older CLI requests stay on their builder.
@@ -521,7 +585,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     and the console. The build list, builder list, fleet health and console
     show queue depth by platform. Each queued ID counts once, including
     requests awaiting intake. `builder list --json` reports `platform_queued`
-    on each row. Fleet health JSON keeps its findings-only format.
+    on each row. Fleet health reports each build queued over 15 minutes,
+    including requests awaiting intake. It requires an outstanding delivery
+    or a committed handoff with a matching recovery record. A move keeps
+    the same incident and wait.
   - Builders also advertise their `[builder.sdk]` key names, not paths (hgl-ai#1690;
     `builder list` shows them and the installed SDK tags at the last probe).
     The sender, `build compare` and the gate place a job only
@@ -532,9 +599,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     before that preference. Gate requests use an older builder that reports no
     keys only when none advertises them. With none, the request is
     refused at submit time naming the missing key. A build that
-    still does not run for a missing SDK (on any step) is asked again once, on another
-    builder that advertises every key of the steps that build selected: by the gate, and by a waiting `build run --platform` without
-    `--builder`; a detached or in-turn request gets the not-run receipt. The gate records
+    still does not run for a missing SDK during preparation or on any step
+    gets one retry from the gate or a waiting `build run --platform` without
+    `--builder`. A detached or in-turn request gets the not-run receipt.
+    The new builder must advertise every SDK key the selected steps need.
+    Without step results it must cover every SDK the plan could select.
+    If a read-only cache lacks the tag selected at checkout, the retry stays
+    on a peer that advertises the tag or provisioning. The gate records
     the retry with its request, so the retry's own missing SDK is the verdict for any gate
     client, and acts on a not-run only once its final summary is written. Without that
     summary (its builder gone, or its record), the retry needs every key the job may need,
@@ -582,8 +653,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   a day after the notes retention period. Changed gitlinks and dirty submodules
   are refused. The builder verifies all checked-out pins recursively. Ordinary `request::send` does not write `HGL_BUILD/run.<id>`; the builder
   does (hgl-ai#1530). It takes the jobs in its inbox as they arrive, up to 64 beyond its
-  running builds. It ranks manual and landing jobs before at-Ready jobs, then by stream
-  sequence within each class. Identical waiting jobs share one place (BUILD-26).
+  running builds. It ranks held jobs in the same order as the coordinator.
+  Identical waiting jobs share one place (BUILD-26).
   Each waiting job shows as `queued` with `queue_position` (1 next) and
   why it waits in `reason`, e.g. `3/3 slots busy` or, during a handover, `3/3 slots
   busy, 2 by outgoing PID N`; `build status` and `build list` show it, and the builder record's `waiting`
@@ -641,9 +712,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   the job ID even when all 64 places are taken. Its position appears in `build status`
   once the lane pulls it. The coordinator/lander comparison path still records
   its queued run before sending.
-  Every builder job's summary has `queued_ms`, from its note's stamp (whole seconds) to the
-  start of execution; the builder record's `queue` and `hgl-ai builder list` show the last,
-  mean and longest wait of its last 32 jobs.
+  A builder job's `queued_ms` measures the wait from dispatch or the latest
+  requeue to this start. The hub's transition back to queued establishes
+  the retry time even when an older builder kept the previous start stamp.
+  Trimmed history gives a lower bound. An unknown wait is omitted.
+  The builder record's `queue` and `hgl-ai builder list` show the last, mean and
+  longest wait of the last 32 measured starts.
   - The job is a `build` note to `builder-<label>` at the exact head (optionally `--base`
     to merge onto). The builder checks it out in the change's build slot (below), or under
     `<work_root>/builder/jobs/` without one, from its clone in `clones/<repo>`
@@ -660,13 +734,18 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     of the reservation and live cgroup RSS until completion. Only expected
     growth above RSS reduces `MemAvailable`. Admission reads local and peer
     RSS before and after `MemAvailable` and credits the smaller observation.
-    Smaller requests may pass a
-    blocked step until it has waited `step_backfill_seconds` (default 120).
+    Smaller requests may pass a blocked step until it has waited
+    `step_backfill_seconds` (default 120). If a sibling takes its Cargo
+    group or the build's last worker slot, the step leaves the pool queue.
+    It rejoins at the tail when eligible again, retaining time already
+    spent waiting toward the backfill bound. Other ready steps keep
+    their positions and deadlines.
     A minimum charge above the pool maximum yields `not-run`.
     Launched steps report `start_offset_ms` from build start. For Windows
     payloads sent on stdin, both offset and duration start at the bootstrap
     acknowledgement. A missing acknowledgement leaves no offset. Pooled steps
-    also report `admission_wait_ms` from first capacity request to dispatch.
+    also report `admission_wait_ms`, summed over eligible capacity waits,
+    including time acquiring the pool lock before joining the queue.
     A host OOM below the step limit stops the build as `not-run` with
     reason `host out of memory`. A recorded OOM kill needs local OOM evidence
     in the scope or step slice to count as a cap failure. A handled nested
@@ -689,8 +768,15 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     Matching `.usage.pool.<pid>.<n>` files let peers credit resident memory
     and count assigned jobs. Missing or inconsistent details give no credit.
     A pool worker updates these details after launch so registration cannot
-    delay supervision. Each pool publishes its oldest wait and backfill deadline in `.wait.pool.<pid>.<n>`
-    on the same host monotonic clock, so handover preserves the age bound.
+    delay supervision. Each pool publishes its head's join time and backfill
+    deadline in `.wait.pool.<pid>.<n>` on the host monotonic clock. Later
+    requests with earlier deadlines publish their own pairs alongside it
+    in `.deadlines.pool.<pid>.<n>`. A leading newline in the head file marks
+    this requirement. The writer truncates the head and writes the marker,
+    then the supplemental file, then the head pair. Readers wait on a partial
+    head. Older builders read only the pair and write it without the marker,
+    so a reused path cannot claim a previous writer's supplemental file.
+    While outgoing steps drain, the ledger wake retries failed queue updates.
     The ledger fails closed: each check and write is made under the registry's
     `.gate`, a reservation counts only once written, and a gate, directory, read or
     parse error, or a held file with no byte count, admits no step until it clears. A
@@ -798,6 +884,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     is reconciled. Until the pass succeeds the record's `reason` (shown by `builder list`)
     says what is left. The requester can run `hgl-ai build cancel ID` on its
     own builder jobs. A controller or console hub credential can cancel any job.
+    Select it for the command with `HGL_AI_HUB_CREDENTIAL`. A controller
+    seat running with the ordinary seat credential can cancel only its own.
     A queued job becomes `not-run` atomically. If the builder claimed it first,
     the command records the request and caller on `run.<id>`. A builder advertises
     running stops on each claim and progress write with `stop_delivery`. During
@@ -854,6 +942,54 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   reported day. It flags incomplete or unavailable data and omits recommendations
   in that case. It recommends moving a step to the integration tier above 5%
   with at least 20 runs.
+
+  `hgl-ai build speed [--since 1h] [--json]` reports Linux and macOS gate
+  wall times for `[github.release].repo` and the automation repository.
+  It joins retained `build list` summaries to their gate requests and counts
+  executions that finished with pass or fail. Each row shows count, median,
+  nearest-rank p90, and hosts for the requested and preceding equal windows.
+  Windows include their end and exclude their start.
+
+  The coordinator's `gate-speed` hub schedule posts the completed UTC hour
+  to hgl-ai#1794. It waits for gate builds already running at the cutoff to
+  publish their terminal records. After an outage it resumes unevaluated UTC
+  hours in order, independently of forge posting. The outbox retries prepared
+  reports and explicit refusals, including rate limits. An ambiguous write stays
+  pending while reconciliation checks bounded batches for its marker and original
+  writer. Forgejo reads use one-day timestamp ranges. Reconciliation saves its
+  position and settles a match as soon as it sees one.
+  After verifying the original sender stopped before dispatch or the forge
+  definitively refused the write, requeue it with `hgl-ai build speed
+  --retry-report YYYYMMDDTHH0000Z --confirmed-unsent` using the coordinator credential.
+  The command checks from the original attempt and leaves the report pending if
+  it cannot verify the full range within eight reads. For GitHub, the command
+  requests up to 100 comments per page. It uses overlapping offset pages and
+  checks that each page contains the previous page's last comment. A scan
+  that follows a next link also needs a valid previous link on its final
+  page before it can rearm a resend. Any last link on that page must point
+  to the page itself. Earlier links that advertised more rows still count
+  toward coverage. A full page without an explicit last link requires
+  another overlapping read. A marker found on any page still settles the report.
+  Windows outside carry-in archive retention, trimmed carry-ins, legacy samples,
+  and unreadable or missing inputs produce partial coverage in the table and
+  JSON. An orphan can publish a saved result while its delivery is still
+  recoverable. A builder refusal bound to the delivery can settle report
+  coverage even while older deliveries hold back the inbox's ACK floor.
+  Settled or expired deliveries and unreadable handoff records make the
+  affected coverage partial and allow later hours to advance.
+
+  The first fully covered hour with authenticated builder completions and a release
+  repository median strictly under 15 minutes on both platforms pages the owner.
+  Provision the `gate-speed` tick consumer and the protected owner feed, reload
+  hub grants, and upgrade the console before enabling the example schedule.
+  The upgraded console reports the status of its dedicated page feed. Configure
+  at least one notification channel. The feed keeps a page pending until a
+  channel accepts it, including across a console rollback. A failed checkpoint
+  retries in the same process without notifying again. A crash between channel
+  acceptance and the checkpoint can still replay the page on channels without
+  idempotency. The coordinator keeps the one-time page record under
+  `coord.gate-speed.lift`. During the reviewed rollout, verify a live report
+  comment in Forge and confirm receipt through the configured owner channel.
 
   Upgrade all recipe readers, including builders, landers and clients, before
   activating a recipe with `flakes`. Older readers reject the unknown field.
@@ -920,6 +1056,19 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `running` or `not-run` (compare-and-set on the key's revision). A build of anything
     else, a bogus head or a skewed clock writes another key, so nothing displaces a
     verdict the gate reads. Build ids order nothing; they only need to be unique.
+  - After a failed gate, rerun with `build run REPO --platform PLATFORM --issue PR
+    --head HEAD --base BASE --builder LABEL`, optionally `--cold` (hgl-ai#2190).
+    During rollout select a builder updated for #2190. An older builder can
+    pass without publishing rerun evidence. Use the failed job's PR and exact
+    base SHA. For a projected base the builder reconstructs the recorded train
+    and verifies its SHA. A retry runs every PR-applicable step's whole suite.
+    A verified pass on the same head, base, tree, recipe revision and
+    platform supersedes the failure only if its builder delivery sequence
+    exceeds the failed verdict's delivery. A job requested earlier can count
+    after a re-offer. If the gate itself moves to a later delivery, rerun
+    after that delivery. Explicit step lists, narrowed tests and cached
+    answers cannot count. The original verdict stays in its key. Cite the passing ID on
+    `Builds:`. The gate and Land report both IDs.
   - A recipe update needs new verdicts: the gate reads the current revision's key, so a
     pass under an older recipe no longer counts.
   - The same tree keeps its verdict (hgl-ai#600). With the exact key empty, the gate,
@@ -942,7 +1091,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     missed two minutes of heartbeats. A macOS builder using the builder-step profile
     checks its Cargo cache offline before running a gate checkout with a root
     `Cargo.lock`. A cache miss or a network-denied dependency fetch yields `not-run`.
-    The gate retries on another builder. A code failure remains final for its pair.
+    The gate retries on another builder. A code failure needs an explicit rerun.
   - Verdict keys go on facts, never on a note's word (notes are not authenticated,
     hgl-ai#16). On a `landed` or `closed` note, a builder asks the forge for the pull
     request's state. Once the forge confirms a merge or closure, the builder purges the PR's
@@ -956,31 +1105,54 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `at_ready`. `HGL_STATE/coord.atready` claims the head by compare-and-set before the
     ask, so a redelivered Ready, two coordinators or a restart start one build (PC-10,
     PC-11). A Ready older than 6 h is left to the controller. Each look checks
-    the forge for each PR with a queued or running Ready dispatch. A new PR
-    head cancels the coordinator's Ready jobs for the old head. A running one
+    the forge for each PR with a queued or running Ready or coordinator
+    ahead dispatch. A new PR head cancels both kinds of job for the old
+    head without waiting for a new Ready. A running one
     ends `stopped` with reason `superseded by a Ready at <12-digit head>`.
     A stopped gate writes `not-run` with its reason. A gate that still needs
     the verdict asks again. A change to main alone leaves the job in place.
-    A closure still cancels only queued Ready jobs. A landing marks its dispatch
-    `at_ready` false before sending. The coordinator checks the dispatch revision
-    with a compare-and-set before cancellation, so a takeover wins or the landing
-    asks for its own job. After that fence the coordinator rechecks the PR
-    head and open state before each stop. If either changes, an unsent job
-    remains recoverable under its original ID. If the coordinator exits between
-    blocking adoption and stopping the run, `recover_send` tells the next Ready
-    attempt to check for the note and send it if missing.
-    A builder starts the jobs it holds that are not `at_ready`
-    first, so a landing's build is never behind one asked at Ready; a landing that finds
+    A closure still cancels only queued Ready jobs here. A queued Ready stop
+    applies only to the observed run revision. A builder claim wins against
+    that stop and the next look checks the running job afresh. For a running
+    Ready or an ahead job, the coordinator confirms the PR head and open state
+    and marks the attempt `retiring` by compare-and-set. A landing either takes
+    ownership first, including while paused for sleep, or asks for its own job.
+    A retry carries earlier unsettled coordinator attempts and their PRs in the
+    same dispatch write. The next look can finish their stops after a crash.
+    If the original head returns before the stop commits, the coordinator
+    advances the run revision to invalidate delayed stops before it releases
+    retirement. Upgrade gate writers before the coordinator. A dispatch with
+    a retirement or earlier attempts uses `fenced_sent` in place of `sent`
+    so older writers reject it and cannot adopt the job or discard history.
+    For an interrupted, unsent Ready at a restored head,
+    `recover_send` tells the next Ready to send the original note if missing.
+    A builder starts held landing gates before `at_ready` gates. A landing that finds
     the pair's build queued as `at_ready` cancels it and asks as its own, and waits for
     one already started. A `fail` of a build goes to the Ready's author as one note
     with the summary, at once. What a landing requires does not change: the verdict is keyed by
     head, `main` and recipe revision, and a pass counts only by that key or by the same
     tree (hgl-ai#600).
+  - Each coordinator round also checks full task builds sent to a builder
+    by the current implementor. `HGL_STATE/coord.task-heads` records a job
+    only when its head matches the unique open PR on its registered branch.
+    A later round confirms the replacement head with the forge and rechecks
+    the submitter, branch and delivery before stopping that job. Reoffers and
+    sleep handoffs trace back to the original delivery. A concurrent run
+    write defers the stop until the next round confirms the head. Heads never
+    observed on the PR, worktree snapshots and named-step runs are left alone.
+    The receipt keeps the task number. `build run --measurement` on a pushed
+    build requests a separate execution that survives pushes. These jobs
+    use version 6. For detached measurements specify `--platform auto` or
+    a platform explicitly. Placement, retries, reoffers and sleep handoffs
+    require a builder heartbeat advertising `measurement_jobs`. Without one
+    the client refuses the request before publishing and sleep expiry reports
+    `not-run`.
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` and
     `hgl-ai build gate REPO --ahead PR... [--wait]` print the coordinator's landing
     order and cite its builds. A subset must follow that order. A reversed list
     asks for nothing. Each PR outside the queue gets a reason and an independent
-    check on current `main`. A single open draft also checks on `main`.
+    check on current `main`, except for a head explicitly dropped from the train.
+    A single open draft also checks on `main`.
     Pin a PR as `PR@HEAD` with `--ahead`. `--wait` includes queue refreshes and
     time waiting for an eligible builder slot. It checks every 30 s up
     to `--timeout` (default 2h). Exit 0 all pass, 1 failed or did
@@ -988,20 +1160,34 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     With `[github.gate.<repo>] ahead = false`, a single request asks on `main`
     and `--ahead` projects the supplied order up to the first conflict or invalid PR,
     cancelling obsolete queued jobs and listing superseded running ones.
-  - **Clean queue** (hgl-ai#2057, #2072). With `ahead` enabled, only the coordinator
-    projects PRs passing Land items 1–4 and 6–7. Unblocked PRs keep their
-    recorded places. A changed head keeps its place only for the same projected
-    tree. Holds remove a PR. New and returning PRs join at the back, breaking
-    simultaneous ties by PR number. A PR waits outside until its open
-    predecessors can join, including siblings that win a shared-history tie
-    and a lower-numbered pull request at the same commit.
-    A newly discovered predecessor missing from a queued car's prefix ejects
-    that dependent car. For shared unlanded history, projection and landing
-    break cycles by fewest open tips contained,
-    then lowest PR number. On each Ready watcher pass the coordinator fills
+    An explicit check of a held PR still honors its supplied head pin.
+  - **Clean queue** (hgl-ai#2057, #2072, #2274). With `ahead` enabled, only the coordinator
+    projects PRs passing Land items 1–4 and 6–7. Holds remove a PR. The coordinator
+    takes eligible PRs in `train.order.<repo>` order, skipping unavailable PRs.
+    Unlisted PRs keep their recorded places. A changed head keeps an unlisted
+    place only for the same projected tree. New and returning unlisted PRs join
+    at the back, breaking simultaneous ties by PR number.
+    A PR waits for its open ancestors. For shared unlanded history, projection
+    and landing choose among tips whose ancestors have been placed, using
+    train order then lowest PR number. Land retries once if the order changes
+    during the target and peer scan. With both modes enabled, admitted train
+    heads keep the order established by the train, including its fixed front.
+    An explicit drop excludes that head from projection, landing and the
+    batch peer list until readmission or a head change.
+    Its strict descendants still wait for it. Neither the withdrawn tip nor
+    those descendants can block a divergent peer on shared history alone.
+    A legacy drop without a recorded head cannot exclude a specific revision.
+    Train writers hold the gate queue lease from protected prefix selection
+    through commit. A successor settles an interrupted edit before admission.
+    Manual gates wait for the coordinator to
+    refresh a projection made before an edit. On each Ready watcher pass the coordinator fills
     free builder slots in that order, even for one clean PR or an unchanged
     queue (hgl-ai#2111). Queued deliveries count against capacity before the
     next heartbeat. Trains and clean queues share a lease per platform.
+    A Ready deferred to a projected head remains pending. When the queue
+    releases the head, Ready can immediately ask for a standalone build on
+    current main or retire the claim if the PR has closed. An unreadable
+    order defers Ready only in the affected repository.
     Ready and manual requests share the queue lease. Each closes prior
     JetStream publish positions before scanning jobs and reserves a position
     before its final lease check. A delayed send cannot cross the next scan.
@@ -1635,10 +1821,14 @@ Activate the recipe and enable the compiler schedule before landing the
 compiler test split. Verify both platforms dispatch and run `test-full`
 and `sdk-full` (`macos-sdk-full` on macOS). These steps replace `test`
 and the plain SDK sample on nightly and release builds. Older checkouts
-already run the full suite without the new flags. The runtime sanitizer
-build, its ctest and the SDK sanitizer also run on PRs touching native
-inputs. Check both a runtime change and a parser-only change against the
-PR base when verifying the rollout.
+already run the full suite without the new flags. On PRs touching native
+inputs, the runtime sanitizer build and ctest run alongside the SDK
+sanitizer sample from `gate.txt`. Nightly and release builds replace that
+sample with `sdk-sanitize-full` (`macos-sdk-sanitize-full` on macOS).
+Sanitized macOS Core runs on PR changes to native generation or Core inputs,
+including parser sources, and on all other triggers. Check a runtime change,
+a gate list edit and a parser-only change against the PR base when verifying
+rollout.
 
 ### Earlier builder timer proposal (hgl-ai#766, superseded)
 

@@ -13,6 +13,13 @@ command:
 cargo install --locked --git https://github.com/hhenson/hgl-ai hgl-ai
 ```
 
+## Identifying a build
+
+Set `HGL_AI_BUILD_COMMIT` to the source commit’s 40 hex digits when building.
+`hgl-ai --version` appends the first 12 in parentheses. The bridge, builder
+and host agent report all 40 as `running_commit` beside `running_version`.
+Without the variable, the version line stays unchanged and the field is absent.
+
 ## Service identities
 
 Copy [the install profile](../crates/config/examples/install.toml) to
@@ -117,6 +124,227 @@ Its `github tier labels` check probes the configured credential's access on
 If tier processing fails, the controller receives a note and `coord.tiers` records
 the Ready head, timestamp and failure reason. The coordinator retries on later rounds.
 
+### Hub deploy (Linux, systemd)
+
+One-time operator bootstrap from a reviewed, protected checkout. Stop hand
+deploys first. Save the old helper and its sudoers fragment privately for
+bootstrap recovery. Check for other grants to either account. Require GNU
+coreutils, util-linux with PID and mount namespaces, jq, sudo and systemd.
+The installed D1 binary and
+every listed helper must already be regular root-owned executables (0755).
+
+Prepare an absolute root-owned profile under a root-only writer path. Use
+one directive per line, no quoting or spaces in paths. Substitute the host's
+identities and paths. Include the server once and a service row for every
+other account/config pair, including all seat and builder accounts.
+
+```text
+deploy_user DEPLOY_LOGIN
+operator OPERATOR_LOGIN
+home ABSOLUTE_PRIVATE_HOME
+stage ABSOLUTE_PRIVATE_STAGE
+server SERVER_LOGIN ABSOLUTE_CONFIG
+service SEAT_LOGIN ABSOLUTE_CONFIG
+service BUILDER_LOGIN ABSOLUTE_CONFIG
+file /usr/local/bin/hgl-ai
+file /usr/local/libexec/hgl-approve-and-merge
+```
+
+For each `landing train REPO` doctor check, add
+`train SERVICE_LOGIN LANDER_LOGIN REPO`. Use the listed service account
+and the install profile's lander. Omit these rows where trains are off.
+Candidate probes cannot gain privileges. Verify, check and post-install
+verification separately run the installed read-only `--check-train` crossing
+as that caller. A train failure without a configured probe blocks deployment.
+
+Choose a fresh dedicated login and two separate directories with existing,
+root-controlled parents. Keep the stage and the helper's state directory
+under `/var/lib` on the same executable filesystem for hard links.
+Other permitted files are `/usr/local/bin/hgl-buildwatch` and
+`/usr/local/bin/hgl-builder-step` where installed. Never list the root
+helper itself. The separate profile keeps older `install.toml` readers working.
+
+Use a stamped bootstrap with `host verify-deploy` before verification. This
+cut needs the matching D2 helper and sudoers update as a host step. Keep the
+unit disabled during setup and rehearse on an isolated installation first.
+
+```sh
+sudo packaging/hub-deploy/install.sh install "$PROFILE"
+sudo packaging/hub-deploy/install.sh configure
+sudo packaging/hub-deploy/install.sh verify
+```
+
+1. Install creates the account, private directories, helper and
+   `/etc/hgl-ai/deploy.conf`. Configure snapshots the installed set, replaces
+   `/etc/sudoers.d/hgl-ai-deploy` and installs the disabled D3 unit. Only
+   the operator gets scheduler start, stop and restart. Retire the old stage.
+2. Verify checks the protected paths, negative write tests, unit, policy
+   and deploy login's noninteractive status. Inspect the printed sudo list
+   for exactly the four helper verbs. Only `status` and `check` also accept
+   the literal `--supervised` prefix. Only `install` also accepts
+   `--reserved`. Compare the installed stamp with the
+   known live commit. On failure keep deployment off, correct the bootstrap
+   or restore the saved files as root and recheck with `visudo -c`.
+3. Before enabling the unit, provision D3's private Rust toolchain,
+   read-only Forge access and host-role configuration in the new home, and
+   complete the authorized grants reload after L1 and D3. Verify a private
+   fetch of main. No credential is copied from an operator, seat or builder.
+
+Timed recovery runs `sudo -n /usr/local/sbin/hgl-ai-deploy --supervised status`
+or `--supervised check`. This requires Bash, Linux PID namespaces and sudo
+that passes the deployer's Unix socket through stdin. The helper refuses
+missing supervision before locking. The supervisor runs the same fixed verb
+with null input. Closing the socket stops the namespace and releases the lock.
+
+`install.sh verify` holds the lock and sends pipe input through sudo for
+both supervised forms. Each must refuse the missing socket before reporting
+busy. Under that same lock, `--reserved install` must refuse null input
+and reach busy with the locked executable on stdin. After releasing the
+lock it checks ordinary status and runs the installed
+`hgl-ai host verify-deploy` as the deploy login. That read-only probe requires
+the supervision marker and clean status through the daemon's native runner.
+It needs no hub credential and never repairs debt. If sudo intercepts stdin
+(for example, for input logging), keep deployment off. Rehearse expiry,
+pipe closure and lock reacquisition on the isolated host before enabling.
+
+D3 passes its exclusively locked executable through sudo stdin to
+`--reserved install`. The helper checks the inode and lock, then keeps
+the descriptor open even if the caller expires. In the isolated installed
+policy rehearsal, pause the helper before rename and let the caller time
+out. Check that both handovers remain blocked and the record remains
+`installing`. Resume the helper. Check that a shared lock succeeds after
+helper exit or on the new inode after rename, then verify journal recovery.
+Leave deployment off if the descriptor is replaced or lost.
+
+D3 alone selects Forge main. Run `sudo -n /usr/local/sbin/hgl-ai-deploy VERB`.
+`status` reports `installed SHORT`, `previous SHORT` (initially `none`),
+one `artifact BASENAME` per selected file and the journal tail. Stage each
+basename under `HGL_AI_DEPLOY_STAGE` from that build (binary, up to 512 MiB)
+or its `packaging/` tree (scripts, up to 1 MiB each). Private recorders check
+train, review, merge and stale-release arguments, watcher startup with and
+without a watermark and builder UID, environment and recipe arguments.
+Resolve D1's 12 hex digits uniquely in the clone. Compare
+`check`'s final `checked SHORT over SHORT` with the target and baseline before
+`install`. A new check invalidates the old one. Each account's doctor failure
+names and counts must introduce no regression. Stage edits after check have
+no effect. The helper syncs both sets and the journal before publishing
+the transaction, then syncs each file and its directory across the rename.
+For `incomplete install` or `incomplete rollback`, run `rollback` to finish
+restoring the saved set.
+
+After install or rollback the installed binary runs `server user apply
+--dry-run` as the server account. Failure here comes **after** the file
+change. A nonzero status reporting `grants-owed`, `grants-failed`,
+`landing-owed` or `landing-failed` calls for `check` to retry verification
+without a file swap. Success prints `verified installed` and gives no
+install approval. Read status again. Alert on failure or roll back a
+failed install. Grant changes still require
+an authorized `server user apply` and verification as that account.
+D3 verifies daemon commits and handles failed health checks. No routine
+deploy edits units or sudoers or restarts the hub.
+
+### Hub deployment
+
+Use the disabled unit and private account above. Install a stamped D3 build
+first. In that account's private configuration set `host` to the shared
+bridge and local builder label. Configure the hub URL, credential path,
+controller and Forge inventory for this repository. Give Git read-only
+access to the final clone URL. Deployment rejects Git URL rewrites and
+HTTP redirects. Install Rust, Cargo, chrt, ionice and busctl.
+
+Keep deployment disabled until both slots and the rollback build pass
+these checks. In `[hub_deploy]`, pin `builder_key` to the local builder's
+public user NKey. Use that key for every lane served by the unit and
+keep its seed private to this builder. Generate an
+independent service NKey for the bridge and pin its public V key as
+`bridge_key`. Never reuse the seat seed. Rotate the corresponding pin
+when replacing either key.
+
+* For both systemd bridge slots set `HGL_AI_BRIDGE_SIGNER_FILE` to the
+  absolute path of the service seed in a root-controlled directory.
+  Use a root-owned regular file with mode 0440. The variable contains
+  only the path. Ordinary turns share the bridge login. File mode and
+  a user unit alone cannot isolate this key.
+* Require a kernel-enforced service domain that only the managed bridge
+  can enter. For example, use mandatory access control with a transition
+  to an unprivileged domain on child exec. Deny turns access to the seed,
+  bridge process memory, service configuration and the privileged launch
+  path. The bridge refuses signing if a child read-access probe succeeds.
+  From a real ordinary turn verify that opening the file fails and the
+  shared seat key cannot establish readiness. Without this boundary leave
+  the signer unconfigured and deployment off.
+* Run the deployer, both A/B pairs and any manual handovers from the same
+  installed executable. Check the bootstrap and rollback versions implement
+  the handover lock. Rehearse a busy sibling lane and a simultaneous manual
+  handover. A busy pair must defer deployment. The deployer exclusively locks
+  the current executable through the switch. Unit managers share that lock
+  and reopen the path after D2 replaces the file by rename. Direct systemd
+  changes and other copies of the executable bypass this coordination.
+  Stop deployment before using them.
+* Keep each pair in one systemd user slice on cgroup v2. From the deploy
+  login verify read access to the signed PIDs' `/proc/PID/cgroup` and both
+  slots' `cgroup.events` under `/sys/fs/cgroup`. Check the old PID before
+  the successor's first heartbeat. If both groups are populated, even
+  after the manual handover command returns, the next deploy must defer.
+* For both slots of each pair, set `HGL_AI_DEPLOY_UID` to the numeric
+  deploy UID in the service environment. Require the same Linux network
+  namespace and a user manager supporting `ListUnitsByNames`. Each signed
+  service checks its own selection file and both units via
+  `busctl --user --json=short`. The deployer needs no user bus access.
+  Rehearse a queued start with an empty standby after the manager caller
+  exits. Check both services defer until the journal selects the running
+  slot, the other is inactive and both job IDs are zero. Verify this on
+  bootstrap and rollback builds before enabling deployment.
+* Bootstrap stamped signing builds on the builder and bridge. In scratch,
+  verify fresh signed readiness for the installed commit, the successor
+  and the restored commit after rollback. Repeat after key or policy
+  changes. The deployer requires baseline proof before it builds.
+
+Set both flags in `[hub_deploy]` explicitly. Use `slack = true` for the
+Slack adapter and `lander = true` when the lander is serving. Coordinator,
+console and scheduler are always checked. Allow read-only access to their
+system bus start timestamps and running states.
+
+1. Register `deploy_CONTROLLER` (replace CONTROLLER with the controller seat)
+   with role `host`. Keep its NKey private to this account. Apply the reviewed
+   L1 and D3 grants together as the server user. Run `hgl-ai init` as admin
+   to provision the tick durable. Verify the grants and a private main fetch.
+   Provision direct reads on `HGL_NOTES` and refresh the controller inbox
+   filter before the first alert. Verify delivery and lookup on
+   `hgl.notes.deploy.CONTROLLER` and denial of ordinary notes, other
+   controllers, generic direct reads and stream sequence reads.
+2. The controller registers `hgl-ai schedule add hub-deploy --every 5m`.
+   Enable the unit only after the helper verification and a scratch refusal
+   and rollback rehearsal. Check `hgl-ai --version` against landed main.
+3. Check `HGL_MANAGEMENT/deploy` after each of the first three landings.
+   Record landing and ready times, the version and heartbeat commits, unit
+   starts, and completion of a concurrent turn and gate. Compare five
+   overlapping and five separate Linux gates on one recipe and one Mac
+   before and after. A five-minute readiness failure starts rollback.
+4. On restart a pending alert is checked against the last stored alert
+   for this controller. Missing proof leaves its ID in `unconfirmed`.
+   This is the failed commit for an attempted deployment. A baseline or
+   capacity fault has a separate ID and records its cause in `reason`.
+   Check the controller's inbox and the recorded failure reason, then
+   reconcile manually. The daemon never repeats an ambiguous send.
+5. On `broken`, stop the deploy unit, inspect helper status, complete the
+   recovery above and verify every daemon. Preserve the failure history.
+   As admin, after checking the installed full commit, update the record
+   at its observed revision to idle with that commit and no pending work
+   before re-enabling the unit.
+6. The deployer reserves 8 KiB of the 1 MiB record before new work for
+   transaction state, alerts and broker headers. At capacity it saves
+   `broken` and alerts the controller. Keep the unit off while reconciling
+   unconfirmed alerts. Archive the record before clearing reconciled IDs
+   or shortening failure descriptions. Preserve every failed commit and
+   its cause. Use the typed reader for capacity stops. A legacy write can
+   fill the entire 1 MiB without leaving room for a revision header.
+   When the stop and its header would exceed that limit, the writer
+   prefixes the record with `J` and packs the first 32 KiB of compact
+   JSON into 512 blocks of 63 bytes. Each block represents 64 JSON
+   bytes as base-224 digits offset by 32. The remaining JSON is unchanged.
+   The reader also accepts earlier `P`, `C`, `U` and `broken_full` stops.
+
 ### Auto-land: owner setup
 
 1. Create the dedicated service account named by `lander_user` in the install
@@ -185,7 +413,7 @@ Set `train = true` for each train repository.
 
 For hgl-ai on Forgejo use the [landing gate](../examples/forge-landing.toml)
 in all three configurations. Keep the train and coordinator landing off.
-The controller runs `hgl-ai gh land hgl-ai PR HEAD` one PR at a time.
+Follow the [lander service handover](#lander-service) for Land asks.
 The [recipe](../recipes/hgl-ai.toml) supplies this FORGE-5 coverage.
 
 | Required check | Builder verdicts | Recipe steps |
@@ -364,6 +592,211 @@ pre-Ready author builds stay with the author. The cursor is on the hub.
 The server user's own commands run with `sudo -u hgl-ai env HOME=/var/lib/hgl-ai
 hgl-ai ...` (`server user add`, `doctor`).
 
+### Lander service
+
+**First handover only — hgl-ai (#2153).** The operator retains responsibility
+through acceptance. Keep every switch off during preparation. These checks
+use landed L1 (#2253). Confirm them against reviewed L2 (#2281) before
+enablement. Owner-authored merges, tags and publication stay with the owner.
+The restricted `sudo` helper remains an exception path after an exclusive
+handoff. Never run it alongside the service. The controller needs no new
+credential or grant.
+
+**Reviewed bootstrap.** After L2 lands, the authorized operator records
+the following on #2148. Keep secrets and private paths out of the record.
+
+1. Verify the root-owned helper and `/usr/local/bin/hgl-ai` against the landed
+   build's artifact digest and full `HGL_AI_BUILD_COMMIT`. Check the version
+   prefix too. Verify the dedicated `lander_user`, private home and restricted
+   `landing.toml` from [owner setup](#auto-land-owner-setup). Set `hub.token_file`
+   to the private `lander` NKey file. Check the public key against the
+   hub registry. Configure the actual Forgejo profile, distinct ordinary
+   service read token, non-admin lander credential and remote backup mirror.
+2. Review `hgl-ai server install --print-root-steps`. Apply the reviewed
+   system install, reload the generated grants and verify the hub accepted
+   them. Confirm admin `hgl-ai init` applied per-message TTL support to
+   `HGL_STATE`. Check the hub account audit, including lander-only writes and
+   coordinator reads for `controller.runbook.lander.>`. A declared credential
+   role alone cannot prove live grants. From the intended hub inventory
+   record the creation times in Unix nanoseconds of the locks, state and
+   Notes streams. Record SHA-256 of the configured broker URL and each
+   role's public NKey (exact strings without a trailing newline).
+3. The Linux system install creates `hgl-ai-lander.service` only with the
+   landing configuration. It preserves an existing unit and leaves activation
+   to the operator. Inspect `systemctl cat hgl-ai-lander.service`, including
+   overrides. Require the reviewed executable and configuration, installed
+   account, no hub credential override and `Restart=on-failure`. Verify
+   disabled and inactive before the first switch.
+
+On Linux, `server stop` stops the installed lander before the hub.
+`server start` leaves lander startup to the operator. Both `server uninstall`
+and `server uninstall --purge` disable, stop and remove the lander unit
+before removing the hub. Complete the handback below before uninstalling.
+
+**Exclusive switch.** Stop new asks. Reconcile or withdraw open asks and
+finish outstanding journals and notifications under the sole current runner.
+Save fresh `hgl-ai --json land pending` output showing no hgl-ai asks on
+#2148. Check the same controller identity in each configuration. Disable the operator's
+`forge-land.sh` path for hgl-ai and verify it has drained **before** switching
+the repository on. The script takes no service lease. With **all runners
+stopped** (including the unit, train, timers and coordinator landing) and the
+switch still off, run the following as the lander and save the result on #2148.
+
+```sh
+hgl-ai --config /etc/hgl-ai/landing.toml doctor --landing-released hgl-ai
+```
+
+Keep hgl-ai listed in `github.repos`. Compare the installed user, private
+lander key fingerprint, broker fingerprint and all three stream identities
+to the recorded baseline in both directions. Require `lock.land.hgl-ai`
+absent in `HGL_LOCKS`, no retained `landing.hgl-ai.<pr>` and no ask with
+`active`, `owed` or `repair_move` set for hgl-ai. The doctor also requires
+no open ask in retained Notes, even if `land pending` filters out a moved
+or closed head. Reconcile or explicitly withdraw such asks by their original
+sequence and head. Any mismatch, failed read or invalid service record
+blocks handover.
+
+**Interrupted dispatch.** A free lease, empty queue, withdrawal or missing
+stage cannot rule out an accepted push. Preserve the PR journal (including
+`closed_stage`), ask and `primary_merge` evidence. A stop for a submitted
+push must match the issuing store and revision in `submission_id`. A lost
+reply or reused revision proves nothing. Keep the script off for service
+recovery under exclusive control. Follow the [landing protocol](protocol.md)
+and repeat the stopped-runner check. Never clear records to pass it.
+
+Set `lander_serves = true` only in `[github.gate.hgl-ai]`, with `train` and
+`coordinator_lands` false. List hgl-ai in `github.repos`. Stop this single-repo
+exercise if hgl-ai is a pin source for another repository. Pin sync can
+also land a wrapper PR. Before any later source opt-in, complete exclusive
+handover of its `github.wrapper` first. The wrapper needs its own listing,
+service opt-in, primary and mirror checks and verified protection. Keep it
+served until every served source that can update it has been handed back.
+
+Match the complete gate map across the landing, controller, coordinator and
+authorized protection check configurations. Reload affected readers. Run the
+following read-only checks with the reviewed binary and each role's actual
+configuration.
+Stop on any failure or differing served list, target hash (API, owner,
+repository and Git push URL), lander identity, build commit or gate digest.
+Compare the repository ID returned to the administrator and to the lander.
+Both must read the expected `full_name` and the exact configured HTTP(S)
+`clone_url` from the working forge's repository API. The service repeats
+this check on its loaded settings before processing asks.
+
+| Check | Required evidence |
+| --- | --- |
+| `doctor --landing protection` as the existing Forge administrator | GET main protection on the working forge for each served repository. Push and both allowlist switches on, push and merge users each exactly the configured lander, both team lists empty, deploy-key pushes off and administrators bound. |
+| `doctor --landing preflight` as the installed lander | Fixed landing config, lander hub role and heartbeat key readable, authenticated distinct non-admin Forge identities, profile reads main, isolated landing Git workspace reads mirror `refs/heads/main` without global or system Git config or credential helpers. Compare those SHAs with forge main. |
+| `doctor --landing lander` as the installed lander | Repeat preflight and require active system unit under that account, matching MainPID, InvocationID and full running commit, no heartbeat errors, `last_round` age 0–120 seconds and matching gate digest, loaded targets and staging mirror routes. |
+| `doctor --landing coord` as the running coordinator with its own hub key | Same fresh heartbeat and running commit, SHA-256 of the full JSON gate map matches `gate_digest`, no competing runner in the served tables. |
+
+The #2153 inventory has **both the lander and owner** in both user lists.
+This fails the protection check. Resolve the owner entry on #2153 before
+starting. Do not use `--fix`, change protection or give the service an admin
+token. The lander cannot read the protection API. The administrator's check
+is a separate cutover prerequisite. An operator SSH result cannot establish
+lander access. Run the lander checks through the authorized host procedure
+with the unit's environment. No general account command grant is assumed.
+
+**Runtime evidence on #2148.** L1 requires an enabled repository. Keep the
+queue empty and all asks paused through these checks.
+
+1. After protection and preflight pass, confirm no unfinished work. Save the
+   preflight's HGL_STATE store identity and prior revision and UTC write time
+   for `controller.runbook.lander.heartbeat`, or its confirmed absence in
+   that store. Stop on a read error.
+2. Start the unit without enabling it at boot. Save the `ExecStartPre`
+   journal evidence from the actual service user. Record the UTC process
+   start, active PID and invocation from `systemctl show hgl-ai-lander.service`
+   (`ExecMainStartTimestamp`, `MainPID` and `InvocationID`).
+3. Require both `doctor --landing lander` and `doctor --landing coord` to
+   pass on a fresh heartbeat **published after that start**. Both doctors
+   check that the hub write and `last_round` are each 0–120 seconds old.
+   Compare each role's key and broker fingerprints and the three stream
+   identities with the baseline. Require the same new revision in both outputs
+   (higher than any prior revision), both times after start and matching
+   `MainPID` and `InvocationID`. Verify the heartbeat's `targets` map covers
+   exactly the intended served set with the checked Git routes. The lander
+   doctor compares the heartbeat's `mirrors` map with the SHA-256 of each
+   exact mirror URL it probed. A route change requires restart and new
+   evidence even when both mirrors have identical main. If the revision
+   changes between checks, capture a consistent pair again. Recheck that
+   start, PID and invocation are unchanged. Save both outputs with the agreed full commit
+   and gate digest. A restart invalidates this evidence. Keep fixture and
+   ordinary traffic paused until the checks pass.
+
+**Per-ask evidence on #2148.** Record the refusal fixture and each eligible
+landing separately. From the authenticated Notes entry and, while open,
+`hgl-ai --json land pending`, bind `controller.runbook.lander.ask.<stream>.<seq>`
+and its contents to the exact Notes stream incarnation, sequence, repository,
+PR and full head. Save `first_check`, `last_check`, base, tree, state, reason
+and before/after evidence for each ask. The heartbeat proves only service
+health.
+
+1. Use a fresh open, non-owner hgl-ai fixture with no clean receipt,
+   review carry or saved Sol approval. Keep review intake paused for it. Confirm
+   `land check` item 2 fails or is missing. For this authorized negative
+   rehearsal alone, send an authenticated `Land: hgl-ai#PR head SHA` note to
+   `operator` with valid protected `Builds:` citations. Never weaken a gate.
+   Require `controller.runbook.lander.ask.<stream>.<seq>` to report `refused`
+   for the missing receipt and one reason note across a recheck. Record
+   `refused_since` for this episode. It survives rechecks, reason changes
+   and restarts. A new episode or reissued ask starts its own clock. For
+   legacy records wait for a confirmed recheck. Expect one notice per
+   distinct refusal reason per ask. Require no landing writes.
+   Compare PR state and comments,
+   main and staging refs on both hosts, hub main, landing journal, active
+   recipe, pins, `landed.log` and landed notifications with the baseline.
+   Withdraw the exact ask and verify it left `land pending` before proceeding.
+
+   Fixture body for the controller's authenticated `note` to `operator`,
+   substituting the actual identifiers. Address the envelope to hgl-ai and
+   the PR number with the same full head. Record the returned sequence.
+
+   ```text
+   Land: hgl-ai#PR head SHA
+   Builds: linux LINUX_ID, macos MACOS_ID
+   #2153 refusal fixture. Missing clean receipt. Operator runner disabled.
+   ```
+
+   Withdraw with `Land update: hgl-ai#PR head SHA. Land ask SEQ is withdrawn.`
+   A publication refusal alone does not prove the service refused the ask.
+
+2. Use one eligible PR. Capture exact-head receipts, applicable sign-off,
+   current forge base, merge tree, active recipe revision and protected Linux
+   and macOS verdict IDs. Require `hgl-ai land check hgl-ai PR HEAD` exit 0
+   and `hgl-ai land verify-builds hgl-ai PR HEAD BUILD...`. Send the normal
+   authenticated ask. Verify its `landed` result, merged head and tree,
+   identical forge, hub and mirror main SHA, completed journal, recipe and
+   pins, and no open ask. After another round require one ledger entry and
+   one landed notification per intended recipient. Count the task broadcast
+   separately from review cleanup when the PR and task numbers differ.
+   Retain the per-ask evidence for L3 (#2154).
+3. **Rollback drill.** Pause asks for all served repositories. Reconcile
+   or withdraw open asks and drain partial work and notifications under
+   the sole service runner. Save fresh `hgl-ai --json land pending` output
+   showing an empty queue for these repositories. Switch hgl-ai off in
+   every copy and stop the unit **even if other repositories remain**.
+   Verify inactive, no old process and all other runners stopped. Disable
+   the unit at boot if this was the last repository. Save a fresh
+   `doctor --landing-released hgl-ai` result on #2148 with the same lander
+   configuration, identity and hub checks as above. Require lease release
+   and no outstanding asks or recovery work before proceeding. The release
+   check also refuses a wrapper still reachable by a served pin source.
+
+   Reload the affected readers. If other repositories remain, repeat
+   protection and preflight for the reduced set, start the unit and repeat
+   both runtime checks in the empty queue window. Require a new invocation
+   with exactly the remaining targets, excluding hgl-ai, and the new gate
+   digest. Only then resume and verify the operator runner for hgl-ai.
+   Repeat the exclusive switch before enabling the accepted unit at boot.
+4. Exercise 24 hours with owner and operator disconnected. Record a normal
+   landing, a refused or failed action and its recovery or alert, controller
+   deployment of the landed commit, service health and the reviewed Mac
+   config, drain, idle restart and resume (#2036). Keep L4 early asks
+   (#2156) blocked through live acceptance and a day of service landings.
+   Repeat the handover separately for any later repository.
+
 ### Landing train timer
 
 Linux. A systemd user timer per repository with a train, so landing runs
@@ -541,7 +974,7 @@ hgl-ai server user ...`).
 | `review-recipe` | `HGL_BUILD/review-recipe.*` on the role-account layout, for supervised macOS bridges |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, judgement requests in `HGL_PRECHECK_REQUESTS`, and `hgl.notes.build-recovery.*`. Reads `HGL_TURNS` and reads `HGL_MANAGEMENT` by key on the role-account layout. Cannot publish host orders. |
 | `host-restart` | Publishes `hgl.host.*.restart` and reads `HGL_MANAGEMENT` by key on the role-account layout. No seat rights. |
-| `host` | One provisioned consumer `HGL_ORDERS/host-LABEL`, writes to `HGL_MANAGEMENT/host.LABEL` and `host.LABEL.result.ID`, its inbox and two canary reads |
+| `host` | LABEL-host has `HGL_ORDERS/host-LABEL` and writes `HGL_MANAGEMENT/host.LABEL` and `host.LABEL.result.ID`. The separate deploy_CONTROLLER has only the hub-deploy tick feed, deploy record, heartbeat reads and notes to CONTROLLER. Both have private inboxes and canary reads. |
 | `builder` | a seat's, the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15), `hgl.notes.builder.*`, and `HGL_BUILD/completion.>`; a builder starts only as this role (BUILD-16) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `HGL_BUILD/run.*` (build cancellation), `decisions.log`, the capability table `HGL_CAPS` and ordered task plans. Reads `HGL_TURNS`, and `HGL_SCREEN/rule.>` by key (no log or intake record, no stream info, no consumer; writes none). |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
@@ -1128,8 +1561,11 @@ hgl-ai client install --hub nats://<hub>:4222 --host <label> \
 Run the reviewed script as the same owner, or repeat the command without
 `--print-root-steps` and confirm. It removes the owner's bridge and builder
 LaunchAgents, unloads their jobs, verifies UIDs and admin membership,
-creates each role's configured work directory as that user, and prepares each
-job's log file (owned by its role, mode 0600) in a root-owned directory.
+creates each role's configured work directory as that user, and prepares the
+role-owned logs in a root-owned directory. The bridge log stays private (0600).
+Members of the macOS `admin` group can read the builder log (0640) without
+`sudo`. Rerun `client install` to update an existing builder log in place
+when the builder account is unchanged.
 It then loads root-owned plists with explicit `UserName` and private `HOME`.
 For existing accounts, the installer uses the registered home directory.
 New role homes use the configured path, mode 0700, under a root-owned parent. A new account takes the first

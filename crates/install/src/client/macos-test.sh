@@ -16,6 +16,7 @@ id() {
         -u:_build) [ -f "$fixture/user._build" ] && {
             if [ -f "$fixture/uid._build" ]; then cat "$fixture/uid._build"; else echo 521; fi
         } ;;
+        -u:_build2) [ -f "$fixture/user._build2" ] && cat "$fixture/uid._build2" ;;
         -Gn:*) if [ -e "$fixture/admin" ]; then echo "staff admin"; else echo staff; fi ;;
         *) return 1 ;;
     esac
@@ -129,11 +130,13 @@ launchctl() {
             svc=${key##*.}; svc=${svc%-next}
             log=$fixture/Library/Logs/hgl-ai/$svc.log
             role=$(plutil -extract UserName raw -o - "$3")
+            mode=600
+            if [ "$svc" = builder ]; then mode=640; fi
             # launchctl can load the job successfully even when launchd cannot
             # open its output and the job exits EX_CONFIG.
             if ! { [ -f "$log" ] && [ ! -L "$log" ] &&
                 [ "$(cat "$fixture/log-owner.$svc.log")" = "$role" ] &&
-                [ -n "$(find "$log" -prune -perm 600)" ]; }; then
+                [ -n "$(find "$log" -prune -perm "$mode")" ]; }; then
                 echo 'last exit code = 78' > "$fixture/system.$key"
                 return 0
             fi
@@ -194,6 +197,10 @@ sudo() {
                 *) return 1 ;;
             esac ;;
         chmod) if [ "$2" != -N ]; then "$@"; fi ;;
+        chgrp)
+            [ -n "$(find "$3" -prune -perm 600)" ] || return 1
+            [ ! -e "$fixture/fail-chgrp" ] || return 1
+            echo "$2" > "$fixture/log-group.${3##*/}" ;;
         install)
             for last in "$@"; do :; done
             if [ "$2" = -d ]; then
@@ -202,6 +209,7 @@ sudo() {
                 [ "$2" = -o ] && [ "$4" = -m ] && [ "$6" = /dev/null ] || return 1
                 install -m "$5" /dev/null "$last"
                 echo "$3" > "$fixture/log-owner.${last##*/}"
+                echo staff > "$fixture/log-group.${last##*/}"
             fi ;;
         *) "$@" ;;
     esac

@@ -345,13 +345,14 @@ fn stamp_ready(note: &mut Note, task_dir: Option<&Path>) -> anyhow::Result<bool>
 
 async fn check_retry_ready(
     gh: &impl hgl_ai_gh::exec::Gh,
-    settings: &hgl_ai_gh::Settings,
+    cfg: &hgl_ai_config::Config,
     note: &Note,
 ) -> anyhow::Result<()> {
     let Some(repo) = note.repo.as_deref().filter(|_| note.issue != 0) else {
         bail!("Ready without a task tree needs --repo and the open pull request number as --issue");
     };
-    let pr = hgl_ai_gh::gate::fetch_pr(gh, settings, repo, note.issue)
+    let settings = hgl_ai_gh::Settings::for_task_reads(cfg)?;
+    let pr = hgl_ai_gh::gate::fetch_pr(gh, &settings, repo, note.issue)
         .await
         .map_err(|_| anyhow::anyhow!("could not verify the open pull request for Ready"))?;
     if pr.state != "open" {
@@ -389,6 +390,7 @@ fn receipt_review_task(sender: &Seat, task_dir: &Path) -> anyhow::Result<Vec<Tas
 struct TurnSend {
     endpoint: String,
     token: String,
+    routes_ready: bool,
     seat: Seat,
     task_dir: PathBuf,
     task: Option<hgl_ai_tree::TaskFile>,
@@ -437,6 +439,7 @@ impl TurnSend {
         Ok(Some(TurnSend {
             endpoint,
             token,
+            routes_ready: var(hgl_ai_bridge::note_send::ROUTES_READY_ENV).as_deref() == Some("1"),
             seat,
             task_dir,
             task,
@@ -485,6 +488,10 @@ impl TurnSend {
 
     fn in_task_turn(&self) -> bool {
         self.task.is_some()
+    }
+
+    fn bridge_routes(&self, kind: Kind) -> bool {
+        kind == Kind::Ready && self.in_task_turn() && self.routes_ready
     }
 }
 
@@ -664,7 +671,7 @@ async fn send(ctx: &Ctx, mut a: SendArgs) -> anyhow::Result<i32> {
 }
 
 /// Inside a bridge turn the bridge stamps the sender, the task and the head and publishes;
-/// the tool keeps the routing and target checks and submits the draft (hgl-ai#475).
+/// the tool checks the target and submits the draft (hgl-ai#475).
 async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
     let (repo, mut issue) = turn.task_headers(&a);
@@ -696,16 +703,20 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
         && std::env::var("HGL_AI_ROLE").as_deref() == Ok("implementor")
         && !turn.in_task_turn();
     if retry_ready {
-        let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
         let gh = super::gh::configured_gh(&cfg, hgl_ai_gh::exec::GhLaunch::Operator)?;
-        check_retry_ready(&gh, &settings, &note).await?;
+        check_retry_ready(&gh, &cfg, &note).await?;
     }
     let review_task = if note.kind == Kind::Receipt {
         receipt_review_task(&note.sender, &turn.task_dir)?
     } else {
         Vec::new()
     };
-    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
+    // A task Ready uses the bridge's checked destination for the whole turn.
+    // Inbox sends and turns launched by older bridges still route here.
+    if !turn.bridge_routes(note.kind) {
+        hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
+    }
+    note.check_send()?;
     if note.priority == NotePriority::High || note.kind == Kind::Review {
         let bus = Bus::connect(&cfg).await?;
         check_target(&cfg, &bus, &note).await?;
@@ -814,9 +825,8 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
     note.validate()?;
     let cfg = ctx.load_config()?;
     if retry_ready {
-        let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
         let gh = super::gh::configured_gh(&cfg, hgl_ai_gh::exec::GhLaunch::Operator)?;
-        check_retry_ready(&gh, &settings, &note).await?;
+        check_retry_ready(&gh, &cfg, &note).await?;
     }
     let review_task = if note.kind == Kind::Receipt
         && let Some(dir) = task_dir
@@ -826,6 +836,7 @@ async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Resu
         Vec::new()
     };
     hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &review_task)?;
+    note.check_send()?;
     let bus = Bus::connect(&cfg).await?;
     stamp_review(&cfg, &bus, &mut note).await?;
     note.validate()?;
@@ -1022,16 +1033,12 @@ impl SeatLease {
                  by a bridge or interactively, never both (--force to override)"
             )
         };
-        let lease = match bus.lock_acquire(&key, me).await {
-            Ok(l) => l,
-            Err(BusError::Held { holder: h, .. }) if holder::dead_own(&h, host, id) => {
-                eprintln!("taking over the seat lease {key} from {h}, which is gone");
-                match bus.lock_take_over(&key, me, &h).await {
-                    Ok(l) => l,
-                    Err(BusError::Held { holder, since, .. }) => return Err(held(holder, since)),
-                    Err(e) => return Err(e.into()),
-                }
-            }
+        let lease = match hgl_ai_bridge::take_seat_lease(bus, &key, me, host, id, |stale| {
+            eprintln!("taking over the seat lease {key} from {stale}, which is gone");
+        })
+        .await
+        {
+            Ok(lease) => lease,
             Err(BusError::Held { holder, since, .. }) => return Err(held(holder, since)),
             Err(e) => return Err(e.into()),
         };
@@ -1425,27 +1432,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = hgl_ai_config::Config::new("test");
         cfg.github.owner = "test".into();
-        let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
-        let mut note = Note::new(seat("w4"), seat("coord"), Kind::Ready, "[codex] Ready");
+        cfg.github.coord_seat = "bad seat".into();
+        cfg.github.repos = vec!["alpha".into()];
+        let mut note = Note::new(
+            seat("w4"),
+            cfg.controller().unwrap(),
+            Kind::Ready,
+            "[codex] Ready",
+        );
         note.repo = Some("alpha".into());
         note.issue = 981;
         note.head = Some("a".repeat(40));
         for task_dir in [None, Some(dir.path())] {
             assert!(!stamp_ready(&mut note, task_dir).unwrap());
-            check_retry_ready(&PrReply("open"), &settings, &note)
+            check_retry_ready(&PrReply("open"), &cfg, &note)
                 .await
                 .unwrap();
+            hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &[]).unwrap();
+            assert_eq!(note.recipient, cfg.controller().unwrap());
             assert!(note.ready_authors.is_none());
             note.validate().unwrap();
         }
         assert!(
-            check_retry_ready(&PrReply("closed"), &settings, &note)
+            check_retry_ready(&PrReply("closed"), &cfg, &note)
                 .await
                 .is_err()
         );
+        cfg.github.review_pools.insert(
+            "alpha".into(),
+            hgl_ai_config::ReviewPool {
+                seats: vec![seat("r1")],
+                ..Default::default()
+            },
+        );
+        note.repo = Some("Alpha".into());
+        assert!(hgl_ai_gh::routing::redirect(&cfg.github, &mut note, &[]).is_err());
         note.issue = 0;
         assert!(
-            check_retry_ready(&PrReply("open"), &settings, &note)
+            check_retry_ready(&PrReply("open"), &cfg, &note)
                 .await
                 .is_err()
         );
@@ -1541,12 +1565,14 @@ mod tests {
         let turn = TurnSend {
             endpoint: "127.0.0.1:1".into(),
             token: "token".into(),
+            routes_ready: true,
             seat: seat("w1"),
             task_dir: dir.path().to_path_buf(),
             task: None,
         };
         assert_eq!(turn.task_headers(&a), (Some("claimed".into()), 9));
         assert!(!turn.in_task_turn());
+        assert!(!turn.bridge_routes(Kind::Ready));
         let assigned = "c".repeat(40);
         let task: hgl_ai_tree::TaskFile = serde_json::from_value(serde_json::json!({
             "seat": "r1", "repo": "demo", "issue": 4, "review": true,
@@ -1561,8 +1587,15 @@ mod tests {
         };
         assert_eq!(turn.task_headers(&a), (Some("demo".into()), 4));
         assert!(turn.in_task_turn());
+        assert!(turn.bridge_routes(Kind::Ready));
+        assert!(!turn.bridge_routes(Kind::Receipt));
         // The reviewer's head is the assigned one, never the merge tree's.
         assert_eq!(turn.head(Kind::Receipt, None).unwrap(), Some(assigned));
+        let legacy = TurnSend {
+            routes_ready: false,
+            ..turn
+        };
+        assert!(!legacy.bridge_routes(Kind::Ready));
     }
 
     #[test]

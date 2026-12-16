@@ -4,6 +4,7 @@ use super::*;
 use anyhow::Context as _;
 use hgl_ai_config::forge_install::ForgeRole;
 use hgl_ai_install::LANDING_HELPER as HELPER;
+use hgl_ai_proto::build::PrRecipe;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::process::Stdio;
@@ -12,7 +13,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant;
 
-const MAX_HELPER_TIME: Duration = Duration::from_secs(18 * 60);
+use land::service::MAX_HELPER_TIME;
 const TERM_GRACE: Duration = Duration::from_secs(10);
 
 struct Signals {
@@ -161,7 +162,7 @@ pub(super) async fn run(
 /// the recipe target, pull request, head, seat and optional source repository.
 pub(crate) fn review_recipe_helper(
     lander: &str,
-    request: &hgl_ai_gh::review_recipe::PrRecipe,
+    request: &PrRecipe,
     seat: &hgl_ai_proto::Seat,
 ) -> tokio::process::Command {
     let mut cmd = sudo_helper(lander);
@@ -176,6 +177,52 @@ pub(crate) fn review_recipe_helper(
         cmd.arg(source_repo);
     }
     cmd
+}
+
+/// The controller's bridge runs outside the turn's user namespace. Only the
+/// host's checked profile can select the account for this fixed helper.
+pub(crate) async fn stage_review(seat: Seat, request: PrRecipe) -> Result<u64, String> {
+    use hgl_ai_bridge::note_send::{indeterminate_review, refusal};
+
+    check_target(&request.repo, request.pr, &request.head).map_err(|e| e.to_string())?;
+    if let Some(source) = &request.source_repo {
+        check_repo(source).map_err(|e| e.to_string())?;
+    }
+    let profile = hgl_ai_config::install::InstallProfile::load().map_err(|e| e.to_string())?;
+    let helper = review_recipe_helper(&profile.lander_user, &request, &seat)
+        .env_clear()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("running the review recipe helper: {e}"))?;
+    // Once started, the helper can lose the hub acknowledgement or exit
+    // after publishing but before writing a complete receipt.
+    let output = helper
+        .wait_with_output()
+        .await
+        .map_err(indeterminate_review)?;
+    if !output.status.success() {
+        return Err(indeterminate_review(format!(
+            "review recipe helper {}: {}",
+            output.status,
+            refusal(String::from_utf8_lossy(&output.stderr))
+        )));
+    }
+    review_revision(&request, &output.stdout)
+        .ok_or_else(|| indeterminate_review("unexpected review recipe helper response"))
+}
+
+// The installed helper prints the same receipt as a direct PR import.
+fn review_revision(request: &PrRecipe, stdout: &[u8]) -> Option<u64> {
+    let PrRecipe { repo, pr, head, .. } = request;
+    std::str::from_utf8(stdout)
+        .ok()?
+        .trim()
+        .strip_prefix(&format!("review-recipe.{repo} revision "))?
+        .strip_suffix(&format!(" (#{pr} at {head})"))?
+        .parse()
+        .ok()
+        .filter(|revision| *revision > 0)
 }
 
 fn sudo_helper(lander: &str) -> tokio::process::Command {
@@ -415,7 +462,7 @@ fn decode(
     Ok(request)
 }
 
-/// Only the helper may bind the installed lander's credential, and only to the
+/// Bind the installed lander's credential only to the
 /// authorized target. Neither the profile's read token nor a GitHub merge token
 /// grants a Forgejo landing.
 fn bind_landing_credentials(
@@ -466,18 +513,79 @@ fn bind_operation_credentials(
     operation: &Operation,
 ) -> anyhow::Result<()> {
     let (repo, _, _) = operation.target();
-    bind_landing_credentials(cfg, s, repo)?;
     let sync_pins = match operation {
         Operation::Land(a) => !a.no_pins,
         Operation::TrainFront(_) => true,
         Operation::Once(_) => false,
     };
+    bind_targets(cfg, s, repo, sync_pins)
+}
+
+fn bind_targets(
+    cfg: &hgl_ai_config::Config,
+    s: &mut Settings,
+    repo: &str,
+    sync_pins: bool,
+) -> anyhow::Result<()> {
+    bind_landing_credentials(cfg, s, repo)?;
     if sync_pins && s.pin_sources().contains(&repo) {
         let wrapper = s.wrapper.clone();
         authorize_repo(cfg, &wrapper)?;
         bind_landing_credentials(cfg, s, &wrapper)?;
     }
     Ok(())
+}
+
+fn service_settings(cfg: &hgl_ai_config::Config) -> anyhow::Result<(Settings, Vec<String>)> {
+    let mut s = Settings::from_config(cfg)?;
+    let repos: Vec<_> = s.lander_repos()?.into_iter().map(str::to_owned).collect();
+    anyhow::ensure!(
+        !repos.is_empty(),
+        "land serve needs an enabled repository in github.repos"
+    );
+    for repo in &repos {
+        authorize_repo(cfg, repo)?;
+        land::service::check_provider(&s, repo).map_err(lift)?;
+        // Pin wrappers must have their own opt-in and pass this same loop.
+        bind_landing_credentials(cfg, &mut s, repo)?;
+    }
+    Ok((s, repos))
+}
+
+pub(crate) async fn serve_landings(ctx: &Ctx) -> anyhow::Result<i32> {
+    use hgl_ai_bus::upgrade;
+    let cfg = ctx.load_config()?;
+    let (mut s, repos) = service_settings(&cfg)?;
+    s.landing_host_id = Some(landing_host_id(&cfg)?);
+    let mut signals = Signals::install()?;
+    let mut replaced = upgrade::watch_binary();
+    let mut clients = std::collections::BTreeMap::new();
+    for repo in repos {
+        let target = hgl_ai_install::doctor::lander::service_target(&cfg, &s, &repo).await;
+        anyhow::ensure!(
+            target.level == hgl_ai_install::doctor::Level::Ok,
+            "{}",
+            target.line()
+        );
+        let gh = repo_gh_checked(&cfg, &s, &repo, GhLaunch::Unattended).await?;
+        clients.insert(repo, gh.for_landing(&s));
+    }
+    let bus = Arc::new(Bus::connect(&cfg).await?);
+    let mut service = land::service::Service::new(&s, &bus, clients).map_err(lift)?;
+    let (result, release) = lock::drain_on_exit(bus.clone(), TERM_GRACE / 2, async {
+        tokio::select! {
+            _ = signals.term.recv() => Ok(EXIT_OK),
+            _ = signals.interrupt.recv() => Ok(EXIT_OK),
+            _ = signals.hangup.recv() => Ok(EXIT_OK),
+            result = upgrade::until_stopped(upgrade::work(), Box::pin(service.run()),
+                upgrade::fired(&mut replaced)) => match result {
+                    Some(res) => res.map(|()| EXIT_OK).map_err(lift),
+                    None => Ok(upgrade::EXIT_RESTART),
+                }
+        }
+    })
+    .await;
+    helper_result(result, release)
 }
 
 pub(super) async fn receive(
@@ -788,6 +896,35 @@ other = "/nonexistent/other.token"
     }
 
     #[test]
+    fn service_binds_only_listed_opt_ins_under_the_installed_lander() {
+        let mut cfg = forgejo_config();
+        assert!(service_settings(&cfg).is_err());
+        cfg.github
+            .gate
+            .entry("alpha".into())
+            .or_default()
+            .lander_serves = true;
+        cfg.github
+            .gate
+            .entry("absent".into())
+            .or_default()
+            .lander_serves = true;
+        let (s, repos) = service_settings(&cfg).unwrap();
+        assert_eq!(repos, ["alpha"]);
+        assert!(s.role_credential_for("alpha").landing_token_file.is_some());
+        assert!(s.role_credential_for("beta").landing_token_file.is_none());
+        cfg.github.landing_via_sudo = true;
+        assert!(service_settings(&cfg).is_err());
+        cfg.github.landing_via_sudo = false;
+        cfg.github
+            .gate
+            .entry("beta".into())
+            .or_default()
+            .lander_serves = true;
+        assert!(service_settings(&cfg).is_err());
+    }
+
+    #[test]
     fn forgejo_receiver_binds_only_its_installed_lander_to_the_target() {
         let mut cfg = forgejo_config();
         assert!(cfg.github.token_file.is_none() && cfg.github.merge_token_file.is_none());
@@ -848,6 +985,30 @@ other = "/nonexistent/other.token"
                 Some("/nonexistent/lander.token".into())
             );
         }
+        cfg.github
+            .gate
+            .entry("alpha".into())
+            .or_default()
+            .lander_serves = true;
+        assert!(service_settings(&cfg).is_err(), "unserved pin wrapper");
+        cfg.github
+            .gate
+            .entry("wrapper".into())
+            .or_default()
+            .lander_serves = true;
+        let (service, repos) = service_settings(&cfg).unwrap();
+        assert_eq!(repos, ["alpha", "wrapper"]);
+        assert!(
+            service
+                .role_credential_for("wrapper")
+                .landing_token_file
+                .is_some()
+        );
+        cfg.github.gate.get_mut("wrapper").unwrap().lander_serves = false;
+        assert!(
+            service_settings(&cfg).is_err(),
+            "wrapper removed before its source"
+        );
         assert!(s.role_credential_for("beta").landing_token_file.is_none());
         let mut no_pins = land();
         no_pins.no_pins = true;
@@ -873,6 +1034,19 @@ other = "/nonexistent/other.token"
         cfg.github.merge_token_file = Some("/nonexistent/merge.token".into());
         assert!(check(&cfg).is_err());
         cfg.github.token_file = Some("/nonexistent/github.token".into());
+        check(&cfg).unwrap();
+        cfg.github
+            .gate
+            .entry("alpha".into())
+            .or_default()
+            .lander_serves = true;
+        assert!(
+            service_settings(&cfg)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("GitHub")
+        );
         check(&cfg).unwrap();
         cfg.github.landing_via_sudo = true;
         assert!(check(&cfg).is_err());
@@ -983,6 +1157,27 @@ other = "/nonexistent/other.token"
     }
 
     #[test]
+    fn review_helper_receipt_must_match_the_request() {
+        let request = PrRecipe {
+            repo: "demo".into(),
+            source_repo: None,
+            pr: 7,
+            head: HEAD.into(),
+        };
+        let receipt = format!("review-recipe.demo revision 42 (#7 at {HEAD})\n");
+        assert_eq!(review_revision(&request, receipt.as_bytes()), Some(42));
+        for wrong in [
+            receipt.replace(HEAD, MAIN),
+            receipt.replace("#7", "#8"),
+            receipt.replace("demo", "other"),
+            receipt.replace("42", "0"),
+            receipt.repeat(2),
+        ] {
+            assert_eq!(review_revision(&request, wrong.as_bytes()), None);
+        }
+    }
+
+    #[test]
     fn a_review_recipe_request_can_name_a_separate_recipe_source() {
         let mut request = hgl_ai_gh::review_recipe::PrRecipe {
             repo: "hgl-ai".into(),
@@ -1074,6 +1269,7 @@ other = "/nonexistent/other.token"
             Error::Command {
                 args: "private-marker".into(),
                 msg: "private-marker".into(),
+                http_status: None,
             },
             Error::Response {
                 what: "private-marker".into(),

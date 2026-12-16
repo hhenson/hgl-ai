@@ -24,14 +24,18 @@ pub struct Deps {
     pub closed: Arc<dyn IsClosed + Send + Sync>,
     pub pr: Arc<dyn hgl_ai_tree::clean::GitHubPulls + Send + Sync>,
     pub title: Arc<dyn IssueTitle + Send + Sync>,
+    pub pulls: Arc<dyn crate::TaskPulls>,
+    pub ready: Arc<dyn crate::ReadyLookup>,
 }
 
 pub struct Service {
+    #[cfg(test)]
+    pub(crate) launcher: Option<crate::tests::Launcher>,
     pub(crate) trees: Arc<Trees>,
     pub(crate) deps: Deps,
     pub(crate) disk_alert: DiskWatcher,
     review_importer: Option<Arc<dyn crate::ReviewImporter>>,
-    assignments: Option<crate::AssignmentPublisher>,
+    publishers: Option<crate::NotePublishers>,
     land_check: Option<Arc<dyn crate::LandCheck>>,
 }
 
@@ -44,14 +48,16 @@ impl Service {
         trees: Trees,
         deps: Deps,
         review_importer: Option<Arc<dyn crate::ReviewImporter>>,
-        assignments: Option<crate::AssignmentPublisher>,
+        publishers: Option<crate::NotePublishers>,
         land_check: Option<Arc<dyn crate::LandCheck>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(test)]
+            launcher: None,
             trees: Arc::new(trees),
             deps,
             review_importer,
-            assignments,
+            publishers,
             land_check,
             disk_alert: DiskWatcher::default(),
         })
@@ -71,16 +77,43 @@ impl<B: BusApi> RoleService<B> for Service {
         self.trees.existing(seat, task, review)
     }
 
-    fn assignment_file(
+    fn audit_tasks(&self, seat: &Seat) -> hgl_ai_bridge::Result<Vec<TaskKey>> {
+        let dir = self
+            .trees
+            .layout()
+            .seat_dir(seat)
+            .map_err(|e| hgl_ai_bridge::BridgeError::Tree(Box::new(e)))?;
+        let io = |e| hgl_ai_bridge::BridgeError::Tree(Box::new(e));
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io(e)),
+        };
+        let mut tasks = Vec::new();
+        for entry in entries {
+            let name = entry.map_err(io)?.file_name();
+            if let Some((task, true)) = name
+                .to_str()
+                .and_then(hgl_ai_tree::layout::parse_task_dir_name)
+                && task.issue & hgl_ai_proto::WIDE_REVIEW_BIT != 0
+            {
+                tasks.push(task);
+            }
+        }
+        Ok(tasks)
+    }
+
+    fn task_file(
         &self,
         seat: &Seat,
         task: &TaskKey,
+        review: bool,
     ) -> hgl_ai_bridge::Result<Option<TaskFile>> {
         let tree_error = |e| hgl_ai_bridge::BridgeError::Tree(Box::new(e));
         let dir = self
             .trees
             .layout()
-            .task_dir(seat, task, false)
+            .task_dir(seat, task, review)
             .map_err(tree_error)?;
         match hgl_ai_tree::read_task(&dir) {
             Ok(file) => Ok(Some(file)),
@@ -137,18 +170,27 @@ impl<B: BusApi> RoleService<B> for Service {
                 .layout()
                 .task_dir(&seat, &task, review)
                 .map_err(|e| e.to_string())?;
-            let guard = crate::cleanup::removal_lock(&dir).await?;
-            if guard.is_some() {
-                crate::cleanup::stop_tree_runs(host, &seat, &dir).await?;
+            // An end can name a tree this seat never had. Without a tree the
+            // dispatch checks have identified no stray for this name.
+            if !dir.try_exists().map_err(|e| e.to_string())? {
+                return Ok(None);
             }
+            let guard = crate::cleanup::removal_lock(
+                self.trees.layout().root(),
+                &dir,
+                host.options().kill_grace,
+            )
+            .await?;
+            crate::cleanup::stop_tree_runs(host, &seat, &dir).await?;
             let trees = self.trees.clone();
             tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                trees.remove(&seat, &task, review)
+                guard.clear().map_err(|e| e.to_string())?;
+                trees
+                    .remove(&seat, &task, review)
+                    .map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| format!("removal panicked: {e}"))?
-            .map_err(|e| e.to_string())
         }
         .boxed()
     }
@@ -173,6 +215,8 @@ impl<B: BusApi> RoleService<B> for Service {
     fn turn<'a>(&'a self, host: &'a Bridge<B>, job: Job) -> BoxFuture<'a, TurnOut> {
         async move {
             turn::Execution {
+                #[cfg(test)]
+                launcher: self.launcher.as_ref(),
                 host,
                 cfg: host.config(),
                 opts: host.options(),
@@ -180,7 +224,7 @@ impl<B: BusApi> RoleService<B> for Service {
                 trees: &self.trees,
                 deps: &self.deps,
                 review_importer: self.review_importer.as_deref(),
-                assignments: self.assignments,
+                publishers: self.publishers,
                 land_check: self.land_check.clone(),
             }
             .turn(job)

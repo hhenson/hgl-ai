@@ -51,7 +51,12 @@ impl std::fmt::Display for ClassifiedError {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("`gh {args}` failed: {msg}")]
-    Command { args: String, msg: String },
+    Command {
+        args: String,
+        msg: String,
+        /// Response status, with the CLI diagnostic as a fallback for headerless runs.
+        http_status: Option<u16>,
+    },
     #[error("GitHub API rate limit reached: {0}")]
     RateLimited(String),
     #[error("GraphQL reserve reached during discovery, retry after {}", .0.reset_at)]
@@ -62,6 +67,12 @@ pub enum Error {
     /// A delegated landing stopped at its gate (CLI exit 3).
     #[error("{0}")]
     LandingStopped(String),
+    /// The forge moved main, but still owes the mirror or acknowledgement.
+    #[error("{0}")]
+    LandingIncomplete(String),
+    /// Both mains advanced, but the pull request acquired a new, unreviewed head.
+    #[error("{0}")]
+    LandingHeadMoved(String),
     /// The landing lock expired or was taken while held; the landing stopped.
     #[error("{0}")]
     LeaseLost(String),
@@ -231,6 +242,12 @@ pub struct Settings {
     pub idle_intake_minutes: std::num::NonZeroU32,
     pub intake_seats: BTreeMap<String, std::collections::BTreeSet<Seat>>,
     pub implementor_pool: hgl_ai_config::ImplementorPool,
+    /// Weekly all-models usage limit per profile (`[profile.<name>] rotation_limit`,
+    /// hgl-ai#2188): implementor seats on that profile leave rotation at or over it.
+    pub rotation_limits: BTreeMap<String, u8>,
+    /// Primary profile configured for each local seat, used when a live seat record
+    /// omits its profile.
+    pub seat_profiles: BTreeMap<Seat, String>,
     pub models: BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels>,
     pub pins: Vec<Pin>,
     pub pin_title: String,
@@ -304,6 +321,16 @@ fn repo_credentials(
 
 impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
+        Self::load(cfg, Some(cfg.github.routing_coordinator()?))
+    }
+
+    /// Task checkout and standing-comment reads do not route notes. Keep their
+    /// forge configuration usable independently of the typed Ready destination.
+    pub fn for_task_reads(cfg: &Config) -> Result<Settings> {
+        Self::load(cfg, None)
+    }
+
+    fn load(cfg: &Config, coordinator: Option<Seat>) -> Result<Settings> {
         let g = &cfg.github;
         g.validate_repo_names().map_err(invalid)?;
         if let Some(release) = &cfg.release {
@@ -347,24 +374,12 @@ impl Settings {
             .map(|s| s.binding.runtime.to_string())
             .unwrap_or_else(|| "claude".to_string());
         let controller = cfg.controller()?;
-        let coord_seat = Seat::new(g.coord_seat.clone())?;
-        if g.repos.iter().any(|repo| g.routes_notes(repo))
-            && (coord_seat.is_reserved() || coord_seat == controller)
-        {
-            return Err(invalid(
-                "github.coord_seat must be a separate seat for review routing",
-            ));
-        }
-        for (repo, pool) in &g.review_pools {
-            if pool
-                .all_seats()
-                .any(|seat| seat.is_reserved() || *seat == controller || *seat == coord_seat)
-            {
-                return Err(invalid(format!(
-                    "github.review_pools.{repo}: give reviewer seats"
-                )));
-            }
-        }
+        let review_pools = if coordinator.is_some() {
+            g.review_pools.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let coord_seat = coordinator.unwrap_or_else(|| controller.clone());
         let resolved_repos: BTreeMap<String, forge::ResolvedRepo> = cfg
             .resolve_forge_repos()
             .map_err(|e| invalid(e.to_string()))?
@@ -433,7 +448,7 @@ impl Settings {
             hold_below: g.hold_below,
             queue_priority: g.queue_priority.clone(),
             work_labels: g.work_labels.clone(),
-            review_pools: g.review_pools.clone(),
+            review_pools,
             spec_repos: g.spec_repos.clone(),
             global_paths: g.global_paths.clone(),
             hygiene_files: regexes("github.hygiene_files", &g.hygiene_files)?,
@@ -445,6 +460,24 @@ impl Settings {
             idle_intake_minutes: cfg.fleet.idle_intake_minutes,
             intake_seats: cfg.fleet.intake_seats.clone(),
             implementor_pool: g.implementor_pool.clone(),
+            rotation_limits: cfg
+                .profile
+                .iter()
+                .filter_map(|(name, profile)| {
+                    profile.rotation_limit.map(|limit| (name.clone(), limit))
+                })
+                .collect(),
+            seat_profiles: cfg
+                .seats
+                .iter()
+                .filter(|seat| seat.role == hgl_ai_proto::Role::Implementor)
+                .filter_map(|seat| {
+                    seat.binding
+                        .profile
+                        .as_ref()
+                        .map(|profile| (seat.name.clone(), profile.clone()))
+                })
+                .collect(),
             models: cfg.models.clone(),
             pins: g.pins.clone(),
             pin_title: g.pin_title.clone(),
@@ -460,6 +493,25 @@ impl Settings {
             data_dir: cfg.data_dir()?,
             api_retry: Duration::from_secs(2),
         })
+    }
+
+    /// Manual deployments may have no separate coordinator inbox.
+    pub fn review_coordinator(&self) -> Option<&Seat> {
+        (self.coord_seat != self.controller && !self.coord_seat.is_reserved())
+            .then_some(&self.coord_seat)
+    }
+
+    pub fn is_review_inbox(&self, recipient: &Seat) -> bool {
+        recipient == &self.controller || Some(recipient) == self.review_coordinator()
+    }
+
+    /// Review history spans both destinations across changes in routing and sender pools.
+    pub fn review_inboxes(&self) -> Vec<Seat> {
+        let mut seats = vec![self.controller.clone()];
+        if let Some(coord) = self.review_coordinator() {
+            seats.push(coord.clone());
+        }
+        seats
     }
 
     pub fn work_labels(&self, repo: &str) -> &WorkLabels {
@@ -634,11 +686,41 @@ impl Settings {
         out
     }
 
+    /// All repositories the service can land, including indirect pin landings.
+    /// Never extend an opt-in to the wrapper implicitly. The operator takes no lease.
+    pub fn lander_repos(&self) -> Result<Vec<&str>> {
+        let mut served = Vec::new();
+        for repo in &self.repos {
+            if let Some(gate) = self.gates.get(repo).filter(|g| g.lander_serves) {
+                if gate.train || gate.coordinator_lands {
+                    return Err(invalid(format!("competing landing runner for {repo}")));
+                }
+                served.push(repo.as_str());
+            }
+        }
+        if !served.contains(&self.wrapper.as_str())
+            && let Some(source) = self.pin_sources().into_iter().find(|r| served.contains(r))
+        {
+            return Err(invalid(format!(
+                "pin source {source} requires exclusive landing service for wrapper {}",
+                self.wrapper
+            )));
+        }
+        Ok(served)
+    }
+
     /// The second host's mirror of `repo`, where its landings are staged (FORGE-15).
     pub fn landing_mirror(&self, repo: &str) -> Option<&str> {
         self.landing_mirrors
             .get(&self.repo_name(repo))
             .map(String::as_str)
+    }
+
+    /// Identify the exact staging URL without publishing it in hub state.
+    pub fn landing_mirror_digest(&self, repo: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        self.landing_mirror(repo)
+            .map(|url| hex::encode(Sha256::digest(url.as_bytes())))
     }
 
     /// The private role credential reference for `repo`.

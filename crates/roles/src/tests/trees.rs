@@ -64,9 +64,32 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
             closed: Arc::new(|_: &str, _: u64, _: bool| None),
             pr: h.prs.clone(),
             title: h.title.clone(),
+            pulls: h.pulls.clone(),
+            ready: h.ready.clone(),
         },
     );
-    let path = dir.join(hgl_ai_bridge::lock::TURN_LOCK);
+    // Confinement alone accepts an in-root link. Salvage must not take
+    // the target seat's lock for a displaced record under another name.
+    let alias = Seat::new("w2").unwrap();
+    let linked = h.work().join(alias.as_str());
+    std::os::unix::fs::symlink(dir.parent().unwrap(), &linked).unwrap();
+    let mut displaced = generation.clone();
+    displaced.seat = alias.clone();
+    let error = roles
+        .salvage(&bridge, &alias, &displaced)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("must be a real directory"),
+        "{error}"
+    );
+    std::fs::remove_file(linked).unwrap();
+    let path = FileLock::try_turn(&h.work(), &dir)
+        .unwrap()
+        .unwrap()
+        .path()
+        .to_owned();
+    std::fs::remove_file(&path).unwrap();
     let unrelated = h.root.join("unrelated");
     std::fs::write(&unrelated, "keep this file").unwrap();
     std::os::unix::fs::symlink(&unrelated, &path).unwrap();
@@ -82,7 +105,7 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
         "{refused}"
     );
     assert_eq!(
-        std::fs::read_to_string(unrelated).unwrap(),
+        std::fs::read_to_string(&unrelated).unwrap(),
         "keep this file"
     );
     assert!(log(&proved).join("pid").is_file());
@@ -117,9 +140,32 @@ async fn salvage_reconciles_each_build_before_resuming_a_displaced_removal() {
     );
 
     std::fs::write(log(&unproved).join("pid"), i32::MAX.to_string()).unwrap();
-    std::fs::remove_file(&path).unwrap();
+    // Stop after reconciliation at the clone lock. The prompt must already
+    // be gone, and the displaced record must still make the retry possible.
+    let clone_lock = path.parent().unwrap().join("demo.lock");
+    std::fs::remove_file(&clone_lock).unwrap();
+    std::fs::create_dir(&clone_lock).unwrap();
+    let error = roles
+        .salvage(&bridge, &seat, &generation)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("sleep salvage failed"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert!(dir.join(hgl_ai_tree::REMOVING_FILE).is_file());
+    std::fs::remove_dir(&clone_lock).unwrap();
+    let mut other = unrelated_holder(&unrelated);
+    std::os::unix::fs::symlink(&unrelated, dir.join("turn.lock")).unwrap();
     roles.salvage(&bridge, &seat, &generation).await.unwrap();
+    assert!(other.wait().unwrap().success());
     assert!(!dir.exists());
+    assert_eq!(std::fs::read(path).unwrap(), b"");
+    assert_eq!(
+        std::fs::read_to_string(unrelated).unwrap(),
+        "keep this file"
+    );
     assert_eq!(
         store::run_get(bus, &unproved.id)
             .await
@@ -515,6 +561,444 @@ async fn assign_then_sendback_resumes_then_landed_cleans_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_wide_review_retires_only_its_audit_tree() {
+    let h = harness();
+    let head = h
+        .git
+        .run(&h.seed, ["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_owned();
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let (tx, j) = h.start(&["r1"]);
+    let mut request = note(Kind::Review, "r1", 5, "[coord] Review demo#5");
+    request.sender = seat("coord");
+    request.head = Some(head);
+    let seq = h.bus.push("r1", request.clone());
+    assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+    let audit = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+    request.issue = audit;
+    request.body = "[coord] Wide Astra review of five Sol-only landings in demo".into();
+    let seq = h.bus.push("r1", request);
+    assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+    assert_eq!(h.calls("claude").len(), 2);
+    assert!(!h.work().join(format!("r1/demo-{audit}-review")).exists());
+    assert!(
+        !h.bus
+            .trees()
+            .contains_key(&format!("build-1.r1.demo-{audit}-review"))
+    );
+    assert!(h.work().join("r1/demo-5-review").exists());
+    assert!(h.bus.trees().contains_key("build-1.r1.demo-5-review"));
+    stop(tx, j).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_waits_for_a_valid_coordinator_before_start_or_replay() {
+    for completed in [false, true] {
+        let h = harness();
+        let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
+        h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+        let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+        let mut wide = note(
+            Kind::Review,
+            "r1",
+            issue,
+            "[coord] Wide Astra review of five Sol-only landings in demo",
+        );
+        wide.sender = seat("coord");
+        wide.head = Some(head.trim().to_owned());
+        let dir = h.work().join(format!("r1/demo-{issue}-review"));
+        let key = format!("build-1.r1.demo-{issue}-review");
+        let seq = h.bus.push("r1", wide.clone());
+        if completed {
+            h.bus.fail_ack(seq, 1);
+            let (tx, j) = h.start(&["r1"]);
+            h.bus
+                .wait_until(|| h.bus.last_ack_attempt(seq).is_some())
+                .await;
+            stop(tx, j).await;
+            assert_eq!(h.bus.ended("r1", "demo", issue), Some(seq));
+            assert!(h.bus.events(seq).is_empty());
+            assert_eq!(h.calls("claude").len(), 1);
+            assert!(!dir.exists());
+            assert!(!h.bus.trees().contains_key(&key));
+            h.bus.redeliver("r1", seq, wide);
+        }
+
+        let mut invalid = h.cfg.clone();
+        invalid.github.coord_seat = "bad seat".into();
+        let (tx, j) = h.start_with(&invalid, &["r1"]);
+        // A later ordinary review on the same seat can finish while the audit is held.
+        let mut ordinary = note(Kind::Review, "r1", 5, "Review demo#5");
+        ordinary.head = Some(head.trim().to_owned());
+        let ordinary_seq = h.bus.push("r1", ordinary);
+        assert_eq!(h.bus.wait_settled(ordinary_seq).await, [Ev::Ack]);
+        stop(tx, j).await;
+        assert_eq!(h.bus.events(seq), [Ev::Nak(h.opts.nak_delay)]);
+        assert_eq!(h.bus.ended("r1", "demo", issue), completed.then_some(seq));
+        assert_eq!(h.calls("claude").len(), 1 + usize::from(completed));
+        assert!(!dir.exists());
+        assert!(!h.bus.trees().contains_key(&key));
+
+        // Shutdown returns the held delivery. After reloading fixed settings,
+        // it can run for the first time or settle from its durable end.
+        let (tx, j) = h.start(&["r1"]);
+        h.bus
+            .wait_until(|| h.bus.events(seq).contains(&Ev::Ack))
+            .await;
+        stop(tx, j).await;
+        assert_eq!(h.bus.ended("r1", "demo", issue), Some(seq));
+        assert_eq!(h.calls("claude").len(), 2);
+        assert!(!dir.exists());
+        assert!(!h.bus.trees().contains_key(&key));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_restarts_after_either_completion_write_and_before_ack() {
+    for journal_blocked in [true, false] {
+        let h = harness();
+        let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
+        h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+        let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+        let mut request = note(
+            Kind::Review,
+            "r1",
+            issue,
+            "[coord] Wide Astra review of five Sol-only landings in demo",
+        );
+        request.sender = seat("coord");
+        request.head = Some(head.trim().to_owned());
+        let journal = h.root.join("data/bridge/cleanup/r1.json");
+        let obstruction = journal.with_extension("json.tmp");
+        if journal_blocked {
+            std::fs::create_dir_all(&obstruction).unwrap();
+        } else {
+            h.bus.ended_down(false, true);
+        }
+        let (tx, j) = h.start(&["r1"]);
+        let seq = h.bus.push("r1", request.clone());
+        h.bus.wait_until(|| h.bus.ended_put_attempts() > 0).await;
+        stop(tx, j).await;
+        assert_eq!(h.calls("claude").len(), 1);
+        assert_eq!(
+            h.bus.ended("r1", "demo", issue),
+            journal_blocked.then_some(seq)
+        );
+        assert_eq!(journal.exists(), !journal_blocked);
+        assert_eq!(h.bus.last_ack_attempt(seq), None);
+        let dir = h.work().join(format!("r1/demo-{issue}-review"));
+        assert!(dir.join("task.json").is_file());
+
+        // The held delivery returns to the inbox on shutdown. Exercise both
+        // restart paths, then lose the ACK after the cleanup journal clears.
+        if journal_blocked {
+            std::fs::remove_dir(&obstruction).unwrap();
+        }
+        h.bus.ended_down(false, false);
+        h.bus.fail_ack(seq, 1);
+        let (tx, j) = h.start(&["r1"]);
+        h.bus
+            .wait_until(|| h.bus.last_ack_attempt(seq).is_some())
+            .await;
+        stop(tx, j).await;
+        assert_eq!(h.bus.ended("r1", "demo", issue), Some(seq));
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), "[]");
+        assert!(!dir.exists());
+        assert!(h.bus.trees().is_empty());
+
+        h.bus.redeliver("r1", seq, request);
+        let (tx, j) = h.start(&["r1"]);
+        h.bus
+            .wait_until(|| h.bus.events(seq).contains(&Ev::Ack))
+            .await;
+        stop(tx, j).await;
+        assert_eq!(h.calls("claude").len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_recovers_completion_without_the_first_hosts_journal() {
+    wide_review_handover(AuditFault::End).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_retires_the_original_after_failed_journal() {
+    wide_review_handover(AuditFault::Journal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_recovers_from_the_marked_registration_alone() {
+    wide_review_handover(AuditFault::Both).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_keeps_the_generation_when_task_json_is_unreadable() {
+    wide_review_handover(AuditFault::TaskFile).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wide_review_handover_retries_cleanup_when_the_missing_task_file_returns() {
+    wide_review_handover(AuditFault::MissingTaskFile).await;
+}
+
+enum AuditFault {
+    End,
+    Journal,
+    Both,
+    TaskFile,
+    MissingTaskFile,
+}
+
+async fn wide_review_handover(fault: AuditFault) {
+    let h = harness();
+    let head = h.git.run(&h.seed, ["rev-parse", "HEAD"]).unwrap();
+    let journal_blocked = matches!(fault, AuditFault::Journal | AuditFault::Both);
+    let end_blocked = matches!(fault, AuditFault::End | AuditFault::Both);
+    let unreadable = matches!(fault, AuditFault::TaskFile | AuditFault::MissingTaskFile);
+    let damage = match fault {
+        AuditFault::TaskFile => {
+            "mv ../task.json ../saved.json && printf broken > ../task.json || exit 1"
+        }
+        AuditFault::MissingTaskFile => "mv ../task.json ../saved.json || exit 1",
+        _ => "",
+    };
+    h.script(
+        "claude",
+        &format!("{damage}\ncat '{}'", fixture("claude-ok.jsonl")),
+    );
+    let issue = hgl_ai_proto::WIDE_REVIEW_BIT | 5;
+    let mut review = note(
+        Kind::Review,
+        "r1",
+        issue,
+        "[coord] Wide Astra review of five Sol-only landings in demo",
+    );
+    review.sender = seat("coord");
+    review.head = Some(head.trim().to_owned());
+    let key = format!("build-1.r1.demo-{issue}-review");
+    let dir = h.work().join(format!("r1/demo-{issue}-review"));
+    let journal = h.root.join("data/bridge/cleanup/r1.json");
+    let obstruction = journal.with_extension("json.tmp");
+    if journal_blocked {
+        std::fs::create_dir_all(&obstruction).unwrap();
+    }
+    h.bus.ended_down(false, end_blocked);
+    let seq = h.bus.push("r1", review.clone());
+    if unreadable {
+        // Cleanup can remain pending in the original host's journal. Lose
+        // the ACK so the successor must resolve the same delivery.
+        h.bus.fail_ack(seq, 1);
+    }
+    let (tx, j) = h.start(&["r1"]);
+    h.bus.wait_until(|| h.bus.ended_put_attempts() > 0).await;
+    stop(tx, j).await;
+    assert_eq!(
+        h.bus.ended("r1", "demo", issue),
+        (!end_blocked).then_some(seq)
+    );
+    assert_eq!(journal.exists(), !journal_blocked);
+    match fault {
+        AuditFault::MissingTaskFile => assert!(!dir.join("task.json").exists()),
+        AuditFault::TaskFile => assert_eq!(
+            std::fs::read_to_string(dir.join("task.json")).unwrap(),
+            "broken"
+        ),
+        _ => assert!(dir.join("task.json").is_file()),
+    }
+    if unreadable {
+        assert!(h.bus.last_ack_attempt(seq).is_some());
+        assert!(!h.bus.events(seq).contains(&Ev::Ack));
+        h.bus.redeliver("r1", seq, review);
+    } else {
+        assert_eq!(h.bus.last_ack_attempt(seq), None);
+    }
+
+    // The same service redelivers to the seat on a new host. Only the
+    // first host has the worktree and can retire its registration.
+    let other = h.other_host("build-2");
+    h.bus.ended_down(false, false);
+    let pending_end = matches!(fault, AuditFault::Both).then(|| h.bus.hold_ended_reads());
+    let (tx, j) = h.start_with(&other, &["r1"]);
+    let original = if let Some(reads) = pending_end {
+        // The successor holds the lease but has not yet seen the end.
+        // Let the original host recover its journal before either can
+        // act on the shared marker.
+        h.bus.ended_read_held().await;
+        std::fs::remove_dir(&obstruction).unwrap();
+        let original = h.start(&["r1"]);
+        h.bus.ended_read_held().await;
+        assert!(journal.exists());
+        assert_eq!(h.bus.ended("r1", "demo", issue), None);
+        assert_eq!(h.bus.trees()[&key].assign_done_seq, Some(seq));
+        reads.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        Some(original)
+    } else {
+        None
+    };
+    h.bus
+        .wait_until(|| h.bus.events(seq).contains(&Ev::Ack))
+        .await;
+    let successor = if matches!(fault, AuditFault::End) {
+        stop(tx, j).await;
+        None
+    } else {
+        Some((tx, j, h.bus.lease_holder("seat.r1").unwrap()))
+    };
+    assert_eq!(h.bus.ended("r1", "demo", issue), Some(seq));
+    assert_eq!(h.calls("claude").len(), 1);
+    assert!(!h.root.join("build-2/data/bridge/cleanup/r1.json").exists());
+    assert!(
+        !h.root
+            .join(format!("build-2/work/r1/demo-{issue}-review"))
+            .exists()
+    );
+    let (tx, j) = original.unwrap_or_else(|| {
+        if unreadable {
+            let pending: Vec<serde_json::Value> =
+                serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+            assert_eq!(pending.len(), 1, "cleanup still owed after successor ACK");
+            assert_eq!(pending[0]["end"], seq);
+            assert_eq!(
+                pending[0]["audit"],
+                serde_json::to_value(hgl_ai_bus::power::DisplacedTree::from(&h.bus.trees()[&key]))
+                    .unwrap()
+            );
+            assert!(dir.join("src/.git").exists());
+        }
+        assert_eq!(
+            h.bus.trees()[&key].assign_done_seq,
+            Some(seq),
+            "the original generation must still owe cleanup after the successor ACK"
+        );
+        if journal_blocked {
+            std::fs::remove_dir(&obstruction).unwrap();
+        }
+        if unreadable {
+            std::fs::rename(dir.join("saved.json"), dir.join("task.json")).unwrap();
+        }
+        h.start(&["r1"])
+    });
+    h.bus.wait_until(|| !h.bus.trees().contains_key(&key)).await;
+    stop(tx, j).await;
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read_to_string(journal).unwrap(), "[]");
+    assert_eq!(h.calls("claude").len(), 1);
+    if let Some((tx, j, holder)) = successor {
+        assert!(holder.starts_with("build-2 "));
+        assert_eq!(h.bus.lease_holder("seat.r1"), Some(holder));
+        stop(tx, j).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_deregistration_requires_an_exact_readable_hub_generation() {
+    use hgl_ai_bridge::bus::CheckoutBus;
+    use hgl_ai_bus::{Bus, power::DisplacedTree};
+    let hub = hgl_ai_test_hub::TestHub::start();
+    let bus = Bus::connect_url(hub.url(), None).await.unwrap();
+    bus.provision().await.unwrap();
+    let mut record: hgl_ai_proto::TreeRecord = serde_json::from_value(serde_json::json!({
+        "host":"test", "seat":"r1", "task":{"repo":"demo","issue":hgl_ai_proto::WIDE_REVIEW_BIT | 5},
+        "review":true, "path":"tree", "created_at":"20261215T010203Z", "seq":9
+    })).unwrap();
+    let original = DisplacedTree::from(&record);
+    let key = record.key();
+    let js = async_nats::jetstream::new(async_nats::connect(hub.url()).await.unwrap());
+    let kv = js.get_key_value(hgl_ai_proto::KV_TREES).await.unwrap();
+    kv.put(&key, "{".into()).await.unwrap();
+    assert!(bus.deregister_generation(&key, &original).await.is_err());
+    record.seq = Some(10);
+    bus.tree_put(&record).await.unwrap();
+    bus.deregister_generation(&key, &original).await.unwrap();
+    assert_eq!(bus.tree_entry(&key).await.unwrap().unwrap().record, record);
+    bus.deregister_generation(&key, &DisplacedTree::from(&record))
+        .await
+        .unwrap();
+    assert!(bus.tree_entry(&key).await.unwrap().is_none());
+    bus.deregister_generation(&key, &original).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_deregistration_survives_restart_and_preserves_a_replacement() {
+    use hgl_ai_bus::Registry;
+    let h = harness();
+    let head = h
+        .git
+        .run(&h.seed, ["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_owned();
+    h.script("claude", &format!("cat '{}'", fixture("claude-ok.jsonl")));
+    let name = seat("r1");
+    let trees = trees_of(&h.cfg, h.git.clone());
+    let journal = h.root.join("data/bridge/cleanup/r1.json");
+    let pending = || {
+        serde_json::from_slice::<Vec<serde_json::Value>>(&std::fs::read(&journal).unwrap()).unwrap()
+    };
+    let task = |pr: u64| TaskKey {
+        repo: "demo".into(),
+        issue: hgl_ai_proto::WIDE_REVIEW_BIT | pr,
+    };
+    let key = |pr| hgl_ai_proto::tree_key(&h.cfg.host, &name, &task(pr), true);
+
+    h.bus.set_tree_del_down(true);
+    let (tx, j) = h.start(&["r1"]);
+    for pr in [5, 10] {
+        let mut request = note(
+            Kind::Review,
+            "r1",
+            task(pr).issue,
+            "[coord] Wide Astra review of five Sol-only landings in demo",
+        );
+        request.sender = seat("coord");
+        request.head = Some(head.clone());
+        let seq = h.bus.push("r1", request);
+        assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+        assert!(trees.existing(&name, &task(pr), true).is_none());
+        assert_eq!(h.bus.trees()[&key(pr)].seq, Some(seq));
+    }
+    stop(tx, j).await;
+    assert_eq!(pending().len(), 2);
+
+    // The first key is reused at the same head while the bridge is down.
+    trees
+        .create(
+            &name,
+            &task(5),
+            &hgl_ai_tree::Create::Review {
+                head,
+                base: None,
+                stamp: None,
+            },
+        )
+        .unwrap();
+    let dir = trees.existing(&name, &task(5), true).unwrap();
+    let mut replacement = hgl_ai_tree::read_task(&dir).unwrap();
+    replacement.seq = Some(1000);
+    hgl_ai_tree::write_task(&dir, &replacement).unwrap();
+    h.bus
+        .tree_put(&trees.record(&dir, &replacement, 0))
+        .await
+        .unwrap();
+    // The second removal lost its last marker before the final rmdir failed.
+    // The journal still identifies the exact registration to delete.
+    let partial = trees.layout().task_dir(&name, &task(10), true).unwrap();
+    std::fs::create_dir(&partial).unwrap();
+    h.bus.set_tree_del_down(false);
+    let (tx, j) = h.start(&["r1"]);
+    h.bus
+        .wait_until(|| !h.bus.trees().contains_key(&key(10)))
+        .await;
+    stop(tx, j).await;
+    assert!(pending().is_empty());
+    assert_eq!(h.bus.trees()[&key(5)].seq, replacement.seq);
+    assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, replacement.seq);
+    assert_eq!(h.calls("claude").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn review_runs_in_a_detached_merge_and_landed_removes_it() {
     let h = harness();
     h.git
@@ -672,10 +1156,7 @@ async fn turn_does_not_adopt_other_task_or_unrelated_pushed_branches() {
         old: String,
         head: String,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -698,7 +1179,7 @@ async fn turn_does_not_adopt_other_task_or_unrelated_pushed_branches() {
             .unwrap()
             .trim()
             .to_string();
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             old: file.branch.clone().unwrap(),
             head,
         });
@@ -737,10 +1218,7 @@ async fn adopts_open_task_pr_even_when_old_branch_is_not_merged() {
         merged: bool,
         head: Option<String>,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(self.merged)
         }
@@ -770,7 +1248,7 @@ async fn adopts_open_task_pr_even_when_old_branch_is_not_merged() {
     h.git.run(&src, ["checkout", "-b", branch]).unwrap();
     let head = commit(&h.git, &src, "work", "work", "work");
     h.git.run(&src, ["push", "origin", branch]).unwrap();
-    h.title = Arc::new(Proof {
+    h.pulls = Arc::new(Proof {
         merged: false,
         head: Some(head),
     });
@@ -796,10 +1274,7 @@ async fn follows_the_checkout_to_its_task_branch_once_the_registered_branch_merg
         old: String,
         merged: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, branch: &str) -> Result<bool, String> {
             Ok(self.merged && branch == self.old)
         }
@@ -827,7 +1302,7 @@ async fn follows_the_checkout_to_its_task_branch_once_the_registered_branch_merg
         if pushed {
             h.git.run(&src, ["push", "origin", branch]).unwrap();
         }
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             old: before.branch.clone().unwrap(),
             merged,
         });
@@ -866,10 +1341,7 @@ async fn refuses_adoption_without_task_pr_proof() {
         merged: bool,
         open: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(self.merged)
         }
@@ -889,7 +1361,7 @@ async fn refuses_adoption_without_task_pr_proof() {
         h.git
             .run(&dir.join("src"), ["checkout", "-b", "codex/q231-new"])
             .unwrap();
-        h.title = Arc::new(Proof { merged, open });
+        h.pulls = Arc::new(Proof { merged, open });
         let (tx, j) = h.start(&["w1"]);
         let n = h.bus.push("w1", note(Kind::Note, "w1", 231, "Continue"));
         eventually("mismatch blocked", || {
@@ -910,10 +1382,7 @@ async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
     struct Proof {
         fail_merged: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             if self.fail_merged {
                 Err("unavailable".into())
@@ -939,7 +1408,7 @@ async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
             .run(&src, ["checkout", "-b", "codex/q231-new"])
             .unwrap();
         std::fs::write(src.join("untracked"), "keep").unwrap();
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             fail_merged: case == 0,
         });
         if case == 2 {
@@ -971,10 +1440,7 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
         head: String,
         old_open: bool,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -987,6 +1453,7 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
     }
     for at_end in [false, true] {
         let mut h = harness();
+        h.cfg.turns.seats.push(seat("w1"));
         h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 231, "Old"));
@@ -1001,7 +1468,7 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
             .unwrap()
             .trim()
             .to_string();
-        h.title = Arc::new(Proof {
+        h.pulls = Arc::new(Proof {
             old: before.branch.clone().unwrap(),
             head,
             old_open: true,
@@ -1041,8 +1508,23 @@ async fn unproven_task_branch_is_registered_only_by_the_turn_that_pushed_it() {
         } else {
             before.branch.clone()
         };
-        assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().branch, want);
-        assert_eq!(h.bus.trees()["build-1.w1.demo-231"].branch, want);
+        let local = hgl_ai_tree::read_task(&dir).unwrap();
+        let registry = h.bus.trees();
+        let registered = &registry["build-1.w1.demo-231"].branch;
+        assert_eq!(
+            (&local.branch, registered, h.bus.failed_events()),
+            (&want, &want, vec![]),
+            "checkout={:?}, pushed={:?}, events={:?}, turns={:?}",
+            h.git.run(&src, ["branch", "--show-current"]),
+            h.git
+                .run(&src, ["ls-remote", "origin", "refs/heads/codex/q231-new"]),
+            h.bus.events(n),
+            h.bus
+                .turns()
+                .iter()
+                .map(|r| (&r.outcome, &r.error))
+                .collect::<Vec<_>>()
+        );
         stop(tx, j).await;
     }
 }
@@ -1052,10 +1534,7 @@ async fn turn_end_adoption_publishes_measured_size() {
     struct Proof {
         head: String,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -1084,7 +1563,7 @@ async fn turn_end_adoption_publishes_measured_size() {
         .unwrap()
         .trim()
         .to_string();
-    h.title = Arc::new(Proof { head });
+    h.pulls = Arc::new(Proof { head });
     h.script(
         "codex",
         &format!(
@@ -1106,10 +1585,7 @@ async fn stale_open_pr_head_is_refused_before_and_after_turn() {
     struct Proof {
         observed: String,
     }
-    impl crate::IssueTitle for Proof {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Err("unknown".into())
-        }
+    impl crate::TaskPulls for Proof {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
@@ -1148,7 +1624,7 @@ async fn stale_open_pr_head_is_refused_before_and_after_turn() {
         h.git
             .run(&h.seed, ["push", "origin", "codex/q231-new"])
             .unwrap();
-        h.title = Arc::new(Proof { observed });
+        h.pulls = Arc::new(Proof { observed });
         if at_end {
             h.script(
                 "codex",
@@ -1200,10 +1676,7 @@ async fn assignment_keyed_to_pr_uses_its_head_branch() {
     struct Pr {
         head: String,
     }
-    impl crate::IssueTitle for Pr {
-        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
-            Ok("fallback".into())
-        }
+    impl crate::TaskPulls for Pr {
         fn task_pr(&self, _: &str, issue: u64) -> Result<Option<(String, String)>, String> {
             Ok((issue == 50).then(|| ("claude/spec-place-assignment".into(), self.head.clone())))
         }
@@ -1216,7 +1689,7 @@ async fn assignment_keyed_to_pr_uses_its_head_branch() {
     h.git
         .run(&h.seed, ["push", "origin", "claude/spec-place-assignment"])
         .unwrap();
-    h.title = Arc::new(Pr { head: head.clone() });
+    h.pulls = Arc::new(Pr { head: head.clone() });
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let (tx, j) = h.start(&["w1"]);
     let n = h.bus.push(
@@ -1365,7 +1838,7 @@ async fn a_review_set_waits_while_another_process_holds_a_members_tree() {
     }))
     .unwrap();
     hgl_ai_tree::write_task(&held_dir, &earlier).unwrap();
-    let held = turn_lock_paused(&held_dir.join(hgl_ai_bridge::lock::TURN_LOCK)).await;
+    let held = turn_lock_paused(&held_dir).await;
     let (tx, j) = h.start(&["r1"]);
     let notes = set_reviews(&[(5, &a_head), (6, &b_head)]);
     let a = h.bus.push("r1", notes[0].clone());

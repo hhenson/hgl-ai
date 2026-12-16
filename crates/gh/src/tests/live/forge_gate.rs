@@ -33,14 +33,14 @@ impl Gh for NoGh {
 
 /// A smart-HTTP Git remote serving one bare repository through `git http-backend`. A
 /// request whose `Authorization` is not `expected` gets 401; each request's value is kept.
-struct GitHttp {
-    url: String,
+pub(crate) struct GitHttp {
+    pub(crate) url: String,
     seen: Arc<Mutex<Vec<Option<String>>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl GitHttp {
-    async fn serve(bare: &std::path::Path, path: &str, expected: String) -> Self {
+    pub(crate) async fn serve(bare: &std::path::Path, path: &str, expected: String) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/{path}", listener.local_addr().unwrap());
         let root = bare.parent().unwrap().to_path_buf();
@@ -811,7 +811,7 @@ async fn forgejo_generated_carry_and_proof_fetch_with_profile_header() {
     });
 
     // Author family (Gpt) for PR #9 and a clean review receipt (Claude) at `reviewed`.
-    r.b.state_put(&crate::authors::key("demo", 9), "family gpt\ntask 9\n")
+    r.b.state_put(&crate::authors::key("demo", 9), "family kimi\ntask 9\n")
         .await
         .unwrap();
 
@@ -1059,10 +1059,10 @@ async fn trial_e_receipt_carry_repo_reuses_same_tree_verdict_over_authenticated_
     });
 
     register_pr_author(&r.b, "hgl-ai").await;
-    crate::authors::record(&r.b, "hgl-ai", 980, [980], [Family::Gpt])
+    crate::authors::record(&r.b, "hgl-ai", 980, [980], [Family::Kimi])
         .await
         .unwrap();
-    crate::authors::record(&r.b, "hgl-ai", 7, [980], [Family::Gpt])
+    crate::authors::record(&r.b, "hgl-ai", 7, [980], [Family::Kimi])
         .await
         .unwrap();
 

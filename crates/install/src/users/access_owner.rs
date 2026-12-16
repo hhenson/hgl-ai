@@ -14,6 +14,10 @@ pub(super) fn rows() -> Vec<Row> {
             [W, W, W, No, No, No, No, No, No],
         ),
         row(
+            subj(hgl_ai_proto::GATE_SPEED_PAGE.into()),
+            [No, W, No, No, No, No, No, No, No],
+        ),
+        row(
             subj(format!("{OWNER_PREFIX}.thread.*")),
             [No, No, No, W, No, No, No, No, No],
         ),
@@ -33,6 +37,13 @@ pub(super) fn rows() -> Vec<Row> {
             Target::Feed {
                 stream: STREAM_OWNER.into(),
                 consumer: CONSOLE_FEED.into(),
+            },
+            [No, No, No, R, No, No, No, No, No],
+        ),
+        row(
+            Target::ProvisionedFeed {
+                stream: STREAM_OWNER.into(),
+                consumer: hgl_ai_proto::GATE_SPEED_FEED.into(),
             },
             [No, No, No, R, No, No, No, No, No],
         ),

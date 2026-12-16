@@ -1,5 +1,72 @@
 use super::*;
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_legacy_link_cannot_redirect_the_next_turn_prompt() {
+    let h = harness();
+    let outside = h.root.join("outside");
+    std::fs::write(&outside, "unchanged").unwrap();
+    h.script(
+        "codex",
+        &format!(
+            r#"
+if [ "$n" = 1 ]; then
+    ln -sf '{}' "$HGL_AI_TASK_DIR/turn.lock" || exit 1
+fi
+cat '{}'
+"#,
+            outside.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let first = h.bus.push("w1", note(Kind::Assign, "w1", 7, "first turn"));
+    assert_eq!(h.bus.wait_settled(first).await, [Ev::Ack]);
+    let dir = h.work().join("w1/demo-7");
+    assert_eq!(std::fs::read_link(dir.join("turn.lock")).unwrap(), outside);
+    let next = h
+        .bus
+        .push("w1", note(Kind::Question, "w1", 7, "second prompt"));
+    assert_eq!(h.bus.wait_settled(next).await, [Ev::Ack]);
+    stop(tx, j).await;
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "unchanged");
+    assert!(h.calls("codex")[1].stdin.contains("second prompt"));
+}
+
+fn scripted_output(runtime: Runtime, capture: bool, lines: &str) -> hgl_ai_seats::TurnOutput {
+    use hgl_ai_seats::{
+        adapter::{Parser, capture::Capture},
+        proc::{Ended, Run},
+    };
+    let mut parser = Parser::new(runtime);
+    let mut captured = Capture::new(runtime, capture);
+    for line in lines.lines() {
+        parser.line(line);
+        captured.line(line);
+    }
+    hgl_ai_seats::TurnOutput {
+        run: Run {
+            ended: Ended::Exited(0),
+            stderr_tail: String::new(),
+            long_lines: 0,
+            reaped: true,
+        },
+        parsed: parser.finish(true, ""),
+        captured: captured.finish(),
+    }
+}
+
+fn codex_ok() -> Launcher {
+    Arc::new(|_, runtime, capture| {
+        assert_eq!(runtime, Runtime::Codex);
+        scripted_output(
+            runtime,
+            capture,
+            include_str!("../../../seats/fixtures/codex-ok.jsonl"),
+        )
+    })
+}
+
 #[tokio::test(start_paused = true)]
 async fn pinned_launch_and_recorded_author_use_the_same_family() {
     let mut h = harness();
@@ -14,17 +81,28 @@ async fn pinned_launch_and_recorded_author_use_the_same_family() {
     assert!(h.cfg.validate().is_err());
     h.cfg.seats[0].binding.family = Some(Family::Claude);
     h.cfg.validate().unwrap();
-    h.script("agy", &format!("cat '{}'", fixture("agy-ok.jsonl")));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let launched = calls.clone();
+    h.launcher = Some(Arc::new(move |spec, runtime, capture| {
+        assert_eq!(runtime, Runtime::Agy);
+        assert!(spec.program.ends_with("agy"));
+        launched.lock().unwrap().push(spec.args.clone());
+        scripted_output(
+            runtime,
+            capture,
+            include_str!("../../../seats/fixtures/agy-ok.jsonl"),
+        )
+    }));
     let (tx, j) = h.start(&["w1"]);
     let seq = h
         .bus
         .push("w1", note(Kind::Assign, "w1", 14, "Pinned model"));
-    paused_until("assignment completed", || h.bus.events(seq) == [Ev::Ack]).await;
-    let calls = h.calls("agy");
+    assert_eq!(h.bus.wait_settled(seq).await, [Ev::Ack]);
+    stop_after_fetch(tx, j).await;
+    let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert!(
         calls[0]
-            .args
             .windows(2)
             .any(|a| a == ["--model", "claude-test-frontier-high"])
     );
@@ -34,7 +112,6 @@ async fn pinned_launch_and_recorded_author_use_the_same_family() {
         h.bus.trees()["build-1.w1.demo-14"].families,
         [Family::Claude]
     );
-    stop_paused(tx, j).await;
 }
 
 /// hgl-ai#728 phase 3/4: a captured seat's turn publishes one record with its trigger,
@@ -108,39 +185,39 @@ async fn a_captured_turn_publishes_one_merged_record() {
 
 /// A captured turn whose runtime exposed no thinking publishes the honest `none` state
 /// rather than omitting the field.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_captured_turn_without_thinking_says_none() {
     let mut h = harness();
     h.cfg.seats[0].role = Role::Architect;
     h.cfg.validate().unwrap();
-    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    h.launcher = Some(codex_ok());
     let (tx, j) = h.start(&["w1"]);
     let id = h.bus.push(
         "w1",
         note(Kind::Question, "w1", 6, "[claude] Question: why?"),
     );
-    eventually("turn acked", || h.bus.events(id) == [Ev::Ack]).await;
+    assert_eq!(h.bus.wait_settled(id).await, [Ev::Ack]);
     let turns = h.bus.turns();
     assert_eq!(turns.len(), 1, "{turns:?}");
     let thinking = turns[0].thinking.as_ref().expect("thinking state");
     assert_eq!(thinking.kind, "none");
     assert!(thinking.text.is_empty());
-    stop(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 /// A seat outside the capture scope publishes nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn an_uncaptured_seat_publishes_no_record() {
-    let h = harness();
-    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let mut h = harness();
+    h.launcher = Some(codex_ok());
     let (tx, j) = h.start(&["w1"]);
     let id = h.bus.push(
         "w1",
         note(Kind::Question, "w1", 6, "[claude] Question: why?"),
     );
-    eventually("turn acked", || h.bus.events(id) == [Ev::Ack]).await;
+    assert_eq!(h.bus.wait_settled(id).await, [Ev::Ack]);
     assert!(h.bus.turns().is_empty());
-    stop(tx, j).await;
+    stop_after_fetch(tx, j).await;
 }
 
 #[cfg(feature = "integration-tests")]
@@ -212,7 +289,7 @@ async fn a_hang_is_killed_and_turns_never_overlap() {
     for p in pids() {
         assert!(!alive(p), "{p} outlived the first turn");
     }
-    let lock = FileLock::turn(&h.work().join("w1/demo-6/turn.lock"))
+    let lock = FileLock::try_turn(&h.work(), &h.work().join("w1/demo-6"))
         .unwrap()
         .expect("no process from the first turn still holds its turn lock");
     drop(lock);
@@ -247,7 +324,7 @@ async fn a_held_turn_lock_defers_the_turn() {
         note(Kind::Assign, "w1", 7, "[claude] Assign: demo#7 Seven"),
     );
     paused_until("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let held = turn_lock_paused(&h.work().join("w1/demo-7/turn.lock")).await;
+    let held = turn_lock_paused(&h.work().join("w1/demo-7")).await;
     let q = h.bus.push(
         "w1",
         note(Kind::Question, "w1", 7, "[claude] Question: why?"),
@@ -1111,7 +1188,7 @@ async fn a_turn_that_cannot_run_is_never_shown_running() {
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     let inbox = h.work().join("w1/_inbox");
     std::fs::create_dir_all(&inbox).unwrap();
-    let held = hgl_ai_bridge::lock::FileLock::turn(&inbox.join(hgl_ai_bridge::lock::TURN_LOCK))
+    let held = hgl_ai_bridge::lock::FileLock::try_turn(&h.work(), &inbox)
         .unwrap()
         .expect("the inbox's turn lock, held here");
     let (tx, j) = h.start(&["w1"]);
@@ -1377,10 +1454,7 @@ async fn a_turn_that_posts_ready_on_pr_without_note_fails_naming_send() {
             }
         }
     }
-    impl crate::IssueTitle for ReadyOnPr {
-        fn issue_title(&self, _: &str, issue: u64) -> Result<String, String> {
-            Ok(format!("issue-{issue}"))
-        }
+    impl crate::ReadyLookup for ReadyOnPr {
         fn posted_ready(
             &self,
             _: &str,
@@ -1411,7 +1485,8 @@ async fn a_turn_that_posts_ready_on_pr_without_note_fails_naming_send() {
     };
     let send_via_endpoint = |to: &str, kind: &str, body: &str| {
         format!(
-            r#"bash -c 'exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
+            r#"bash -c 'test "$HGL_AI_NOTE_ROUTES_READY" = 1 || exit 1
+exec 3<>"/dev/tcp/${{HGL_AI_NOTE_ENDPOINT%:*}}/${{HGL_AI_NOTE_ENDPOINT#*:}}" || exit 1
 printf "{{\"token\":\"%s\",\"draft\":{{\"to\":\"{to}\",\"kind\":\"{kind}\",\"body\":\"{body}\"}}}}\n" "$HGL_AI_NOTE_TOKEN" >&3
 read -r reply <&3; case $reply in *\"ok\"*) ;; *) echo "$reply" >&2; exit 1;; esac'"#
         )
@@ -1442,7 +1517,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         h.cfg.seats[0].binding = h.cfg.seats[1].binding.clone();
         h.cfg.seats[0].fallback.clear();
         h.script("claude", &push_and("claude-ok.jsonl"));
@@ -1493,14 +1568,16 @@ read -r _reply <&3 || true'"#
         );
     };
 
-    // 2. Matching hub-acknowledged sends succeed on a routed repo (`coord_seat = coord`,
-    //    `controller = claude`): routed typed `Kind::Ready` to `coord` AND forge `Kind::Note`
-    //    opening with `Ready:` to `claude` (controller).
-    for (to, kind) in [("coord", "ready"), ("claude", "note")] {
+    // 2. Typed Ready routes to the coordinator. Forge text to the controller
+    //    still confirms the handoff when the automatic route is invalid.
+    for (to, kind) in [("claude", "ready"), ("claude", "note")] {
         let mut h = harness();
         enable_routing(&mut h.cfg);
+        if kind == "note" {
+            h.cfg.github.coord_seat = "bad seat".into();
+        }
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let script = format!(
             "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && {} && cat '{}'",
@@ -1515,6 +1592,16 @@ read -r _reply <&3 || true'"#
             h.bus.failed_events().is_empty(),
             "matching {kind} to {to} must pass: {:?}",
             h.bus.failed_events()
+        );
+        let sent = h
+            .bus
+            .sent()
+            .into_iter()
+            .find(|n| n.body.contains("Ready: demo#1943"))
+            .unwrap();
+        assert_eq!(
+            sent.recipient.as_str(),
+            if kind == "ready" { "coord" } else { "claude" }
         );
         assert_eq!(asked.lock().unwrap().len(), 1);
         stop(tx, j).await;
@@ -1576,6 +1663,9 @@ read -r _reply <&3 || true'"#
         };
         for expect_pass in [true, false] {
             let mut h = harness();
+            // No local pool. Even a draft naming this configured address must
+            // reach the controller and confirm there, never broadcast.
+            h.cfg.github.coord_seat = "all".into();
             let tok = h.work().join("forgejo-alt.tok");
             let legacy_owner = configure_mixed(&mut h.cfg, &tok);
             let body = if expect_pass {
@@ -1584,17 +1674,24 @@ read -r _reply <&3 || true'"#
                 format!("[codex] Ready: {legacy_owner}/demo#1943")
             };
             let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-            h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+            h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
             let script = format!(
                 "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
                  git push -q origin HEAD && {} && cat '{}'",
-                send_via_endpoint("claude", "ready", &body),
+                send_via_endpoint("all", "ready", &body),
                 fixture("codex-ok.jsonl")
             );
             h.script("codex", &script);
             let (tx, j) = h.start(&["w1"]);
             let a = h.bus.push("w1", note(Kind::Assign, "w1", 1951, "Work"));
             assert_eq!(h.bus.wait_settled(a).await, [Ev::Ack]);
+            let sent = h
+                .bus
+                .sent()
+                .into_iter()
+                .find(|n| n.kind == Kind::Ready)
+                .unwrap();
+            assert_eq!(sent.recipient.as_str(), "claude");
             if expect_pass {
                 assert!(
                     h.bus.failed_events().is_empty(),
@@ -1625,7 +1722,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let script = format!(
             "echo a > work.txt && git add work.txt && {GIT_COMMIT} -m a && \
              git push -q origin HEAD && {} && \
@@ -1663,17 +1760,17 @@ read -r _reply <&3 || true'"#
     }
 
     // 3b. Mismatched PR (`demo#9999`), foreign repo (`other#17`), and wrong recipient
-    //     (`Kind::Ready` to controller `claude` instead of routed `coord`) all fail with
+    //     (`Kind::Ready` to an unrelated seat) all fail with
     //     zero synthetic sends.
     for (to, body) in [
         ("coord", "[codex] Ready: demo#9999"),
         ("coord", "[codex] Ready: other#17"),
-        ("claude", "[codex] Ready: demo#1943"),
+        ("w2", "[codex] Ready: demo#1943"),
     ] {
         let mut h = harness();
         enable_routing(&mut h.cfg);
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let script = format!(
             "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && {} && cat '{}'",
@@ -1722,7 +1819,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         h.bus.fail_sends(Kind::Ready, 1);
         let script = format!(
             "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
@@ -1767,7 +1864,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::none(asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::none(asked.clone()));
         h.script("codex", &push_and("codex-ok.jsonl"));
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 1946, "Work"));
@@ -1784,7 +1881,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::none(asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::none(asked.clone()));
         h.script("codex", &push_and("codex-ok.jsonl"));
         let (tx, j) = h.start(&["w1"]);
         // Seed the pushed branch cleanly before the follow-up turn.
@@ -1850,7 +1947,7 @@ read -r _reply <&3 || true'"#
     {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::standing(1943, asked.clone()));
         let break_remote = format!(
             "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && git remote set-url origin /nonexistent-remote-1945 && \
@@ -1880,7 +1977,7 @@ read -r _reply <&3 || true'"#
     ] {
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        h.title = Arc::new(ReadyOnPr::err(err_msg, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::err(err_msg, asked.clone()));
         h.script("codex", &push_and("codex-ok.jsonl"));
         let (tx, j) = h.start(&["w1"]);
         let a = h.bus.push("w1", note(Kind::Assign, "w1", 1949, "Work"));
@@ -1923,7 +2020,7 @@ read -r _reply <&3 || true'"#
         let mut h = harness();
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ambig = "multiple open PRs on this branch at this head (demo#1943, demo#1944)";
-        h.title = Arc::new(ReadyOnPr::err(ambig, asked.clone()));
+        h.ready = Arc::new(ReadyOnPr::err(ambig, asked.clone()));
         let script = format!(
             "echo done > work.txt && git add work.txt && {GIT_COMMIT} -m work && \
              git push -q origin HEAD && {} && cat '{}'",

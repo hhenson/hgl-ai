@@ -223,7 +223,7 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
         if let Some(c) = &st.cache {
             let _ = write!(line, " Cargo cache {c}");
         }
-        if let Some(c) = st.cxx_cache {
+        if let Some(c) = &st.cxx_cache {
             let hits = u64::from(c.hits);
             let total = hits + u64::from(c.misses);
             let _ = write!(line, " ccache {hits}/{total}");
@@ -232,6 +232,16 @@ fn render_at(s: &Summary, width: usize, shown: usize) -> String {
             }
             if c.uncacheable != 0 {
                 let _ = write!(line, " {} uncacheable", c.uncacheable);
+                if let Some(b) = &c.breakdown {
+                    let _ = write!(
+                        line,
+                        " (explicit PCH {}, implicit PCH {}, other bypass {}, ccache {})",
+                        b.explicit_pch, b.implicit_pch, b.other_bypass, b.ccache
+                    );
+                }
+            }
+            if let Some(commit) = &c.seed {
+                let _ = write!(line, " selected seed {commit}");
             }
         }
         if let Some(e) = st.exit.filter(|e| *e != 0) {

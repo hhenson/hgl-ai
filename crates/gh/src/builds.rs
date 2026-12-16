@@ -23,8 +23,9 @@ use sha2::{Digest, Sha256};
 
 pub mod ahead;
 pub mod at_ready;
+pub(crate) mod rerun;
 
-use crate::{Error, Result, lock::LandLock};
+use crate::{Error, Result, lock::LandLock, store_err};
 
 /// One local build verdict as the gate reads it, for this head on this `main` under the
 /// current recipe.
@@ -60,12 +61,24 @@ struct Asked {
     /// is made once (hgl-ai#1690).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sdk_retried: bool,
+    /// The tag learned at checkout, retained across dispatch recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sdk_tag: Option<String>,
     /// Why `builder` was chosen (hgl-ai#1928).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     why: String,
 }
 
 impl Asked {
+    fn message_id(&self) -> String {
+        // Queue re-offers know the recipe keys but not the checkout's tag.
+        if self.sdk_tag.is_some() {
+            format!("sdk-retry-{}", self.id)
+        } else {
+            format!("train-build-{}", self.id)
+        }
+    }
+
     /// The request as a gate reports it.
     fn report(&self) -> String {
         format!("asked {} of {}{}", self.id, self.builder, self.because())
@@ -80,15 +93,31 @@ impl Asked {
     }
 }
 
+/// Ownership at the instant an attempt leaves the shared dispatch. An
+/// expired verdict or heartbeat is not proof that the builder has stopped.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Attempt {
+    id: String,
+    pr: u64,
+    ahead: bool,
+}
+
 /// Dispatch intent shared across commands. Older train slots omit the originating
 /// PR and verdict name, which are implicit in their key.
 #[derive(Clone, Serialize, Deserialize)]
 struct Dispatch {
     asked: Asked,
+    /// A stop won against landing adoption. No new landing may join it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retiring: bool,
+    /// Earlier coordinator attempts of this exact pair, with their own PR.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<Attempt>,
     /// Main-only manual requests have no queue record to hold the tree
     /// before checkout. This is a scheduling hint, never a verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tree: Option<String>,
+    #[serde(alias = "fenced_sent")]
     sent: bool,
     /// Cancellation fenced an unsent Ready job against landing adoption.
     /// Until the run is cancelled a Ready retry must still verify delivery.
@@ -114,6 +143,32 @@ struct Dispatch {
     /// could not be told apart when a build is found by its dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repo: Option<String>,
+}
+
+impl Dispatch {
+    fn owned(&self) -> Option<Attempt> {
+        if !self.asked_ahead && (!self.at_ready || self.ahead_priority) {
+            return None;
+        }
+        Some(Attempt {
+            id: self.asked.id.clone(),
+            pr: self.pr?,
+            ahead: self.asked_ahead,
+        })
+    }
+
+    /// Carry ownership through the same CAS as the replacement. A landing
+    /// that wins first clears ownership, forcing the writer to read again.
+    async fn outstanding(&self, bus: &Bus) -> Vec<Attempt> {
+        let mut previous = Vec::new();
+        for attempt in self.previous.iter().cloned().chain(self.owned()) {
+            if !matches!(store::run_get(bus, &attempt.id).await, Ok(Some(run)) if run.status.is_final())
+            {
+                previous.push(attempt);
+            }
+        }
+        previous
+    }
 }
 
 /// A hold prevents reconstructing projected bases from Git. The dispatch
@@ -183,6 +238,8 @@ pub struct GateBuilds {
     asked: Arc<Mutex<BTreeMap<String, Asked>>>,
     /// Each verdict in one Ready claim can join a different live job.
     reused: Mutex<BTreeMap<String, VerdictSource>>,
+    /// A projected head can leave the queue before its first dispatch.
+    deferred: std::sync::atomic::AtomicBool,
     ahead: Option<Vec<String>>,
     /// Automatic projections share the last free slot across repositories.
     spare_only: bool,
@@ -190,9 +247,33 @@ pub struct GateBuilds {
     at_ready: bool,
 }
 
+/// A retirement may have won the dispatch after the caller read the PR.
+/// Only the forge can confirm that the original head is current again.
+pub(crate) trait OpenHead: Sync {
+    fn open_head<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> futures::future::BoxFuture<'a, Result<Option<String>>>;
+}
+
+impl<F: crate::forge::Forge> OpenHead for F {
+    fn open_head<'a>(
+        &'a self,
+        repo: &'a str,
+        pr: u64,
+    ) -> futures::future::BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let pull = self.fetch_pr(repo, pr).await?;
+            Ok((!pull.merged && pull.state == "open").then_some(pull.head))
+        })
+    }
+}
+
 /// What one verdict needs: the gate's pull request, name, head, `main` and the recipe
 /// revision on the hub.
 struct Want<'a> {
+    forge: Option<&'a dyn OpenHead>,
     repo: &'a str,
     pr: u64,
     name: &'a str,
@@ -239,6 +320,7 @@ impl GateBuilds {
             requester: requester.into(),
             asked: Arc::default(),
             reused: Mutex::default(),
+            deferred: Default::default(),
             ahead: None,
             spare_only: false,
             at_ready: false,
@@ -277,6 +359,7 @@ impl GateBuilds {
 
     fn job(&self, w: &Want<'_>, id: &str) -> Result<BuildJob> {
         Ok(BuildJob {
+            measurement: false,
             worktree_trigger: None,
             at_ready: self.at_ready,
             train_base: self.ahead.clone().unwrap_or_default(),
@@ -307,13 +390,14 @@ impl GateBuilds {
         w: &Want<'_>,
         requests: Requests<'_>,
         builder: &BuilderRecord,
-        id: &str,
+        asked: &Asked,
         recovering: bool,
         at_ready: bool,
     ) -> Result<bool> {
         let (_, lock) = requests.publisher();
+        let id = asked.id.as_str();
         hgl_ai_proto::build::check_build_id(id)?;
-        let msg_id = format!("train-build-{id}");
+        let msg_id = asked.message_id();
         if recovering
             && bus
                 .retained_note(Some(&builder.inbox), 1, &msg_id)
@@ -354,7 +438,10 @@ impl GateBuilds {
                 Err(e) => return Err(store_err(e)),
             }
         }
-        if matches!(requests, Requests::Ready(..) | Requests::Manual(..)) {
+        if matches!(
+            requests,
+            Requests::Ready(..) | Requests::Manual(..) | Requests::Ahead(..)
+        ) {
             // Reserve *before* confirming. The next owner's pre-scan marker
             // closes this position even if we stall inside the send. An
             // unrelated note also conflicts, so try_verdict_for re-reads
@@ -380,13 +467,6 @@ async fn confirm_dispatch(bus: &Bus, lock: Option<&LandLock>) -> Result<()> {
         ));
     }
     lock.confirm("train build request").await
-}
-
-fn store_err(e: hgl_ai_build_client::store::StoreError) -> Error {
-    match e {
-        hgl_ai_build_client::store::StoreError::Bus(b) => Error::Bus(b),
-        other => Error::Invalid(other.to_string()),
-    }
 }
 
 /// Builder `label` serves: its record is on the hub (it expires two minutes after its last
@@ -571,7 +651,20 @@ async fn tree_verdicts(
             && v.tree.is_some()
             && verdict_key(w.repo, w.pr, w.name, &v.head, &v.main, w.recipe) == key
         {
-            found.push((raw, v));
+            let pair = Want {
+                head: &v.head,
+                main: &v.main,
+                ..*w
+            };
+            if let Some(r) = Box::pin(rerun::replacement(bus, &pair, &v)).await? {
+                // An ordinary rerun clears its own failure only. It cannot
+                // supply a gate verdict for another projection of this tree.
+                if key == own {
+                    found.push((r.pass.render(), r.pass));
+                }
+            } else {
+                found.push((raw, v));
+            }
         }
     }
     Ok(found)
@@ -592,42 +685,23 @@ fn reuse(found: &[(String, VerdictValue)], tree: &str) -> Option<VerdictState> {
 
 /// The value in `key`: its text and what it says.
 async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<VerdictValue>)> {
-    let current = bus.verdict_get(key).await?;
-    let raw = current
-        .as_ref()
-        .map(|e| e.value.trim().to_string())
-        .unwrap_or_default();
-    let v = Box::pin(hgl_ai_build_client::store::effective_verdict(bus, &raw))
+    let (raw, value) = Box::pin(read_recorded(bus, key, w)).await?;
+    if let Some(v) = &value
+        && let Some(r) = Box::pin(rerun::replacement(bus, w, v)).await?
+    {
+        return Ok((r.pass.render(), Some(r.pass)));
+    }
+    Ok((raw, value))
+}
+
+async fn read_recorded(
+    bus: &Bus,
+    key: &str,
+    w: &Want<'_>,
+) -> Result<(String, Option<VerdictValue>)> {
+    store::read_recorded(bus, key, w.head, w.main)
         .await
-        .map_err(store_err)?;
-    if judged(&raw, &v, w).is_some() {
-        return Ok((raw, v));
-    }
-    if let Some(legacy) = bus.state_get(key).await? {
-        let text = legacy.value.trim().to_string();
-        let parsed = Box::pin(hgl_ai_build_client::store::effective_verdict(bus, &text))
-            .await
-            .map_err(store_err)?;
-        // A displaced verdict retains only the pending build ID. It cannot
-        // shadow the active builder's running bound or not-run reason in the other bucket.
-        let rank = |v: Option<&VerdictValue>| {
-            v.filter(|v| v.is_for(w.head, w.main))
-                .map(|v| v.builder.is_some())
-        };
-        let legacy_rank = rank(parsed.as_ref());
-        let current_rank = rank(v.as_ref());
-        if judged(&text, &parsed, w).is_some()
-            || legacy_rank > current_rank
-            || (legacy_rank.is_some()
-                && legacy_rank == current_rank
-                && current
-                    .as_ref()
-                    .is_none_or(|e| legacy.created_nanos > e.created_nanos))
-        {
-            return Ok((text, parsed));
-        }
-    }
-    Ok((raw, v))
+        .map_err(store_err)
 }
 
 /// Follow the original request across builder handoffs, including a displaced
@@ -637,7 +711,7 @@ async fn observed_build<'a>(
     origin: &Want<'_>,
     dispatch: Option<&'a Dispatch>,
     value: Option<&'a VerdictValue>,
-) -> Result<Option<(&'a str, String, bool)>> {
+) -> Result<Option<Placement<'a>>> {
     let Some(id) = dispatch
         .map(|d| d.asked.id.as_str())
         .or_else(|| value?.id.as_deref())
@@ -655,6 +729,11 @@ async fn observed_build<'a>(
         && m.job.issue == origin.pr
         && m.job.recipe_rev.is_none_or(|rev| rev == origin.recipe)
     {
+        // A handoff can displace the saved verdict after effective_verdict
+        // checked it. A demoted verdict already has no builder or deadline.
+        let displaced_verdict = value.is_some_and(|v| {
+            v.id.as_deref() == Some(id) && v.builder.is_some() && !m.owns_verdict(v)
+        });
         let label = match m.to.or(m.from) {
             Some(label) => Some(label),
             None => store::run_get(bus, id)
@@ -663,12 +742,57 @@ async fn observed_build<'a>(
                 .filter(|s| s.status == BuildStatus::NotRun)
                 .map(|s| s.host),
         };
-        return Ok(label.map(|label| (id, label, true)));
+        return Ok(label.map(|label| Placement {
+            id,
+            label,
+            through: Some(m.through),
+            displaced_verdict,
+        }));
     }
     Ok(dispatch
         .map(|d| &d.asked.builder)
         .or_else(|| value?.builder.as_ref())
-        .map(|label| (id, label.clone(), false)))
+        .map(|label| Placement {
+            id,
+            label: label.clone(),
+            through: None,
+            displaced_verdict: false,
+        }))
+}
+
+#[derive(PartialEq, Eq)]
+struct Placement<'a> {
+    id: &'a str,
+    label: String,
+    // A later delivery can return to the same builder.
+    through: Option<u64>,
+    displaced_verdict: bool,
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+#[derive(Default)]
+pub(crate) struct ReadPause {
+    pub reached: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+type PauseOnce = std::cell::Cell<Option<Arc<ReadPause>>>;
+
+#[cfg(all(test, feature = "integration-tests"))]
+tokio::task_local! {
+    pub(crate) static AFTER_VERDICT: PauseOnce;
+    pub(crate) static WRITER_AFTER_VERDICT: PauseOnce;
+    pub(crate) static AFTER_PLACEMENT: PauseOnce;
+    pub(crate) static AFTER_SUMMARY: PauseOnce;
+}
+
+#[cfg(all(test, feature = "integration-tests"))]
+async fn pause_read(point: &'static tokio::task::LocalKey<PauseOnce>) {
+    if let Ok(Some(pause)) = point.try_with(std::cell::Cell::take) {
+        pause.reached.notify_one();
+        pause.resume.notified().await;
+    }
 }
 
 /// A verdict as the console shows it: `pass`, `fail`, `queued`, `building`, `not run` or
@@ -705,6 +829,7 @@ pub(crate) async fn observe(
         return Ok(Observed::missing());
     };
     let w = Want {
+        forge: None,
         repo,
         pr,
         name,
@@ -765,7 +890,7 @@ pub(crate) async fn observe(
         ours.as_ref(),
     ))
     .await?
-    .map(|(id, label, _)| (id.to_owned(), label));
+    .map(|p| (p.id.to_owned(), p.label));
     let of = |state: &'static str, asked: Option<(String, String)>| {
         let (job, builder) = asked.unzip();
         Observed {
@@ -890,10 +1015,25 @@ pub async fn verdict_state(
 /// [`verdict_state`] for a gate that may act. With `trees`, a `pass` of the tree that would
 /// land counts before any build is asked (hgl-ai#600).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn verdict_state_with(
+pub(crate) fn verdict_state_with(
     bus: Option<&Bus>,
     requests: Requests<'_>,
     trees: Option<&LandingTrees>,
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+) -> impl Future<Output = Result<VerdictState>> {
+    verdict_state_checked(bus, requests, trees, None, repo, pr, name, head, main)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verdict_state_checked(
+    bus: Option<&Bus>,
+    requests: Requests<'_>,
+    trees: Option<&LandingTrees>,
+    forge: Option<&dyn OpenHead>,
     repo: &str,
     pr: u64,
     name: &str,
@@ -920,6 +1060,7 @@ pub(crate) async fn verdict_state_with(
         ))));
     };
     let w = Want {
+        forge,
         repo,
         pr,
         name,
@@ -1064,6 +1205,8 @@ async fn pending_legacy(
                     continue;
                 }
                 return Ok(Some(Dispatch {
+                    previous: Vec::new(),
+                    retiring: false,
                     tree: None,
                     asked: Asked {
                         head: w.head.into(),
@@ -1073,6 +1216,7 @@ async fn pending_legacy(
                         builder: builder.label.clone(),
                         asks: 1,
                         sdk_retried: false,
+                        sdk_tag: None,
                         why: String::new(),
                     },
                     sent: true,
@@ -1165,6 +1309,73 @@ async fn committed(
     .map_err(store_err)
 }
 
+async fn take_over(
+    bus: &Bus,
+    pair: &str,
+    mut taken: Dispatch,
+    revision: u64,
+    lock: Option<&LandLock>,
+    queued: bool,
+) -> Result<VerdictState> {
+    // A queued low-priority delivery competes with the stop on the run,
+    // even during sleep. A landing re-asks it at landing priority. If the
+    // builder claimed it first, re-read and adopt the running dispatch.
+    if queued && (taken.at_ready && taken.sent || taken.ahead_priority) {
+        match store::cancel_queued(bus, &taken.asked.id).await {
+            Ok(_)
+            | Err(
+                store::StoreError::Other(_) | store::StoreError::Bus(BusError::Conflict { .. }),
+            ) => {}
+            Err(e) => return Err(store_err(e)),
+        }
+    } else {
+        taken.asked_ahead = false;
+        // The retained delivery still has low priority if requeued.
+        taken.ahead_priority = true;
+        taken.at_ready = false;
+        save_dispatch(bus, pair, &taken, revision, lock).await?;
+    }
+    // Re-read the run and dispatch before joining.
+    Err(Error::Bus(BusError::Conflict {
+        key: pair.into(),
+        expected: revision,
+    }))
+}
+
+/// Read the shared request or its legacy train slot. Only the publisher
+/// in resolve can release a retirement at the returned revision.
+async fn dispatch_for(
+    bus: &Bus,
+    w: &Want<'_>,
+    pair: &str,
+) -> Result<(Option<(Dispatch, hgl_ai_bus::StateEntry)>, u64)> {
+    let (source, revision) = match bus.state_get(pair).await? {
+        Some(entry) => {
+            let revision = entry.revision;
+            (Some(entry), revision)
+        }
+        None => (bus.state_get(&w.train_slot()).await?, 0),
+    };
+    let Some(entry) = source else {
+        return Ok((None, revision));
+    };
+    let d = serde_json::from_str(&entry.value)
+        .map_err(|_| Error::Invalid("unreadable gate build request".into()))?;
+    Ok((Some((d, entry)), revision))
+}
+
+fn dispatch_origin<'a>(w: &Want<'a>, dispatch: Option<&'a Dispatch>) -> Result<Want<'a>> {
+    let origin = Want {
+        pr: dispatch.and_then(|d| d.pr).unwrap_or(w.pr),
+        name: dispatch.and_then(|d| d.name.as_deref()).unwrap_or(w.name),
+        ..*w
+    };
+    if verdict_platform(origin.name) != verdict_platform(w.name) {
+        return Err(Error::Invalid("gate build request changed platform".into()));
+    }
+    Ok(origin)
+}
+
 async fn resolve(
     bus: &Bus,
     requests: Requests<'_>,
@@ -1179,39 +1390,44 @@ async fn resolve(
     // refusal is terminal for refill, including a race with dispatch.
     let inspect = matches!(requests, Requests::InspectAhead | Requests::RefillStatus(_));
     let refill = inspect || matches!(requests, Requests::Ahead(b, _) if b.spare_only);
-    let entry = bus.state_get(pair).await?;
-    let revision = entry.as_ref().map_or(0, |e| e.revision);
-    let legacy;
-    let source = if entry.is_none() {
-        legacy = bus.state_get(&w.train_slot()).await?;
-        legacy.as_ref()
-    } else {
-        entry.as_ref()
-    };
+    let (source, mut revision) = dispatch_for(bus, w, pair).await?;
     let mut dispatch = None;
-    if let Some(e) = source {
-        let d: Dispatch = serde_json::from_str(&e.value)
-            .map_err(|_| Error::Invalid("unreadable gate build request".into()))?;
+    if let Some((mut d, e)) = source {
         let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
         if w.matches(&d.asked) && (d.exhausted || e.created > cutoff) {
+            // The pair is shared. Before any publisher can archive a retiring
+            // attempt, recheck its originating PR at this dispatch revision.
+            if d.retiring
+                && builds.is_some()
+                && d.repo.as_deref() == Some(w.repo)
+                && let Some(origin_pr) = d.pr
+            {
+                let Some(forge) = w.forge else {
+                    return Ok(VerdictState::Missing(Some(format!(
+                        "waiting for PR #{origin_pr} before restoring {}",
+                        d.asked.id
+                    ))));
+                };
+                if forge.open_head(w.repo, origin_pr).await?.as_deref() == Some(w.head) {
+                    revision =
+                        at_ready::release_retirement(bus, pair, &mut d, revision, lock).await?;
+                } else if origin_pr == w.pr {
+                    // A stale request for the origin must defer. A different
+                    // PR can still replace a genuinely superseded attempt.
+                    return Ok(VerdictState::Missing(Some(format!(
+                        "waiting for a current PR head before restoring {}",
+                        d.asked.id
+                    ))));
+                }
+            }
             dispatch = Some(d);
         }
     }
     let builders = live_builders(bus).await?;
-    if value.is_none() && dispatch.is_none() && entry.is_none() {
+    if value.is_none() && dispatch.is_none() && revision == 0 {
         dispatch = pending_legacy(bus, w, &builders).await?;
     }
-    let origin = Want {
-        pr: dispatch.as_ref().and_then(|d| d.pr).unwrap_or(w.pr),
-        name: dispatch
-            .as_ref()
-            .and_then(|d| d.name.as_deref())
-            .unwrap_or(w.name),
-        ..*w
-    };
-    if verdict_platform(origin.name) != verdict_platform(w.name) {
-        return Err(Error::Invalid("gate build request changed platform".into()));
-    }
+    let origin = dispatch_origin(w, dispatch.as_ref())?;
     if origin.pr != w.pr || origin.name != w.name {
         let (raw, original) = read(bus, &origin.key(), &origin).await?;
         if let Some(result) = judged(&raw, &original, &origin) {
@@ -1224,45 +1440,94 @@ async fn resolve(
     }
     let value = value.as_ref();
     let a = dispatch.as_ref().map(|d| &d.asked);
-    let observed = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
-    let moved = observed.as_ref().is_some_and(|(_, _, moved)| *moved);
-    let observed = observed
-        .as_ref()
-        .map(|(id, label, _)| (*id, label.as_str()));
-    let run = match observed {
-        Some((id, label)) => store::run_get(bus, id)
+    #[cfg(all(test, feature = "integration-tests"))]
+    if matches!(requests, Requests::Train(Some(_))) {
+        pause_read(&WRITER_AFTER_VERDICT).await;
+    }
+    #[cfg(all(test, feature = "integration-tests"))]
+    pause_read(&AFTER_VERDICT).await;
+    let placement = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
+    #[cfg(all(test, feature = "integration-tests"))]
+    pause_read(&AFTER_PLACEMENT).await;
+    let run = match &placement {
+        Some(p) => store::run_get(bus, p.id)
             .await
             .map_err(store_err)?
             .filter(|s| {
                 s.repo == w.repo
                     && s.head.as_deref() == Some(w.head)
                     && s.base.as_deref() == Some(w.main)
-                    && s.host == label
             }),
         None => None,
     };
+    #[cfg(all(test, feature = "integration-tests"))]
+    pause_read(&AFTER_SUMMARY).await;
+    let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
+    let expired = ours.is_some_and(|v| v.expired(&utc_now_stamp()));
+    // A destination can register and claim this ID after the writer
+    // sampled builders. Check its heartbeat before exhausting the pair.
+    let missing_destination = matches!(requests, Requests::Train(Some(_)))
+        && placement.as_ref().zip(run.as_ref()).is_some_and(|(p, s)| {
+            p.through.is_some()
+                && s.host == p.label
+                && s.status == BuildStatus::Running
+                && !alive(&builders, &p.label)
+        });
+    let builders = if missing_destination {
+        live_builders(bus).await?
+    } else {
+        builders
+    };
+    if train && let Some(p) = &placement {
+        // A handoff can race any of these reads, even back to the same host.
+        let recheck =
+            missing_destination || expired || run.as_ref().is_some_and(|s| s.host != p.label);
+        if p.displaced_verdict
+            || recheck
+                && Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?
+                    != placement
+        {
+            return Err(Error::Bus(BusError::Conflict {
+                key: pair.into(),
+                expected: revision,
+            }));
+        }
+    }
+    let run = run.filter(|s| placement.as_ref().is_some_and(|p| p.label == s.host));
+    let retiring = dispatch.as_ref().is_some_and(|d| d.retiring);
+    let recoverable_retirement = retiring
+        && dispatch.as_ref().zip(run.as_ref()).is_some_and(|(d, run)| {
+            d.owned()
+                .is_some_and(|a| at_ready::coordinator_run(d, &a, run))
+        });
     let builds = builds.filter(|_| {
         !matches!(requests, Requests::Manual(..))
+            || retiring
             || run.as_ref().is_some_and(|r| r.status.is_final())
             || !dispatch
                 .as_ref()
                 .is_some_and(|d| d.asked_ahead || d.ahead_priority)
     });
     let memory = builds.and_then(|b| b.asked(w));
-    let ours = value.filter(|v| a.is_none_or(|a| v.id.as_deref() == Some(&a.id)));
-    let now = utc_now_stamp();
     let mut avoid = None;
     let mut lost = None;
     let mut attempts = a.map_or(0, |a| a.asks);
     let mut sdk_retried = a.is_some_and(|a| a.sdk_retried);
+    let mut sdk_tag = a.and_then(|a| a.sdk_tag.clone());
     // The keys of the steps a build that lacked an SDK selected, for its one retry.
     let mut lacked = std::collections::BTreeSet::new();
     let mut lacked_run = None;
-    if let Some((id, label)) = observed {
+    if let Some(p) = &placement {
+        let (id, label) = (p.id, p.label.as_str());
+        let moved = p.through.is_some();
+        let queued = run
+            .as_ref()
+            .is_some_and(|s| s.status == BuildStatus::Queued);
         // The builder writes its verdict before its final run record: a caller that can
         // ask again acts on a not-run once that summary says which steps lacked what,
         // while its builder lives (hgl-ai#1690 r22). A read-only one reads it as before.
-        if builds.is_some()
+        if !retiring
+            && builds.is_some()
             && ours.is_some_and(|v| v.word == VerdictWord::NotRun)
             && run.as_ref().is_some_and(|s| !s.status.is_final())
             && alive(&builders, label)
@@ -1283,7 +1548,11 @@ async fn resolve(
             .as_ref()
             .is_some_and(|s| matches!(s.status, BuildStatus::NotRun | BuildStatus::Stopped))
             || ours.is_some_and(|v| v.word == VerdictWord::NotRun);
-        if refused {
+        // Any PR sharing this pair can wait for the train writer to check
+        // the originating PR's head. Only that writer can adopt the run.
+        if retiring && !(recoverable_retirement && matches!(requests, Requests::Train(None))) {
+            lost = Some(format!("{id} on {label} is retiring"));
+        } else if refused {
             let reason = reason.unwrap_or_else(|| "no reason given".into());
             // The final step data, when written: a stale builder's `Running` record or an
             // absent one shows neither which steps ran nor which lacked what (r22).
@@ -1309,6 +1578,7 @@ async fn resolve(
                 _ if !sdk_retried && !sdk_missing.is_empty() => {
                     avoid = Some(label);
                     sdk_retried = true;
+                    sdk_tag = request::missing_hgraph_tag(&reason).map(str::to_owned);
                     lacked = sdk_missing;
                     lacked_run = done.cloned();
                 }
@@ -1333,8 +1603,17 @@ async fn resolve(
                 .iter()
                 .any(|b| b.label == label && !b.power.awake())
         {
+            // A sleeping builder can resume or hand off this very ID.
+            // A landing must own it before waiting through the grace period.
+            if let Some(d) = &dispatch
+                && (d.asked_ahead || d.at_ready)
+                && !matches!(requests, Requests::Manual(..))
+                && builds.is_some_and(|b| !b.at_ready)
+            {
+                return take_over(bus, pair, d.clone(), revision, lock, queued).await;
+            }
             return Ok(VerdictState::Building(format!("paused {id} on {label}")));
-        } else if ours.is_some_and(|v| v.expired(&now)) {
+        } else if expired {
             lost = Some(format!("{id} on {label} ran past its bound"));
         } else if run.as_ref().is_some_and(|s| s.status.is_final()) {
             // A final verdict is published before the summary. Re-read across the race.
@@ -1374,38 +1653,12 @@ async fn resolve(
             // started is cancelled and asked again as the landing's, ahead of them in the
             // builder's queue. One that has started is waited for as it is.
             // Unsent Ready intents can be adopted in place (hgl-ai#1809).
-            if (d.at_ready && d.sent || d.ahead_priority)
+            if (d.at_ready && d.sent || d.asked_ahead || d.ahead_priority && queued)
                 && builds.is_some_and(|b| !b.at_ready)
-                && run
-                    .as_ref()
-                    .is_some_and(|s| s.status == BuildStatus::Queued)
             {
-                return match store::cancel_queued(bus, id).await {
-                    // Read again: a cancelled run is lost and the landing asks; one the
-                    // builder claimed first runs and the landing waits for it.
-                    Ok(_)
-                    | Err(
-                        store::StoreError::Other(_)
-                        | store::StoreError::Bus(BusError::Conflict { .. }),
-                    ) => Err(Error::Bus(BusError::Conflict {
-                        key: pair.to_string(),
-                        expected: revision,
-                    })),
-                    Err(e) => Err(store_err(e)),
-                };
+                return take_over(bus, pair, d.clone(), revision, lock, queued).await;
             }
-            if d.asked_ahead && builds.is_some_and(|b| !b.at_ready) {
-                // A landing takes ownership by CAS against a queue replacement.
-                let mut taken = dispatch.expect("observed request");
-                taken.asked_ahead = false;
-                save_dispatch(bus, pair, &taken, revision, lock).await?;
-                return Err(Error::Bus(BusError::Conflict {
-                    key: pair.into(),
-                    expected: revision,
-                }));
-            }
-            // A running job already proves delivery. A landing waits for
-            // it without taking over the coordinator's dispatch.
+            // A running job already proves delivery.
             let unsent = !d.sent
                 || d.recover_send
                     && run
@@ -1451,7 +1704,7 @@ async fn resolve(
                     revision = save_dispatch(bus, pair, &d, revision, lock).await?;
                 }
                 if !builds
-                    .dispatch(bus, &origin, requests, builder, id, true, at_ready)
+                    .dispatch(bus, &origin, requests, builder, &d.asked, true, at_ready)
                     .await?
                 {
                     return Ok(VerdictState::Missing(Some(format!(
@@ -1464,7 +1717,7 @@ async fn resolve(
                 if d.ahead_priority
                     && !at_ready
                     && let Some(delivery) = bus
-                        .retained_note(Some(&builder.inbox), 1, &format!("train-build-{id}"))
+                        .retained_note(Some(&builder.inbox), 1, &d.asked.message_id())
                         .await?
                 {
                     let job: BuildJob = serde_json::from_str(&delivery.note.body)
@@ -1484,6 +1737,8 @@ async fn resolve(
                     // Promote a legacy request before attaching. Its original PR
                     // remains the source of the builder-authored verdict.
                     let promoted = Dispatch {
+                        previous: d.previous.clone(),
+                        retiring: d.retiring,
                         tree: d.tree.clone(),
                         asked: d.asked.clone(),
                         sent: true,
@@ -1530,7 +1785,10 @@ async fn resolve(
     // alternating cache misses must not start a new budget on every look.
     let count_attempts = train || refill || memory.is_some();
     if attempts >= MAX_ASKS && count_attempts {
+        // Refuse a peer while the origin is away. Its head can still
+        // return before the stop commits, so keep the shared attempt live.
         if lock.is_some()
+            && !recoverable_retirement
             && let Some(d) = &mut dispatch
         {
             d.exhausted = true;
@@ -1576,6 +1834,10 @@ async fn resolve(
         Some(stored) => request::sdk_needs(&stored.recipe, platform, &builds.job(w, &id)?),
         None => Default::default(),
     };
+    if let Some(tag) = &sdk_tag {
+        lacked.insert("hgraph-sdks".into());
+        live.retain(|b| request::serves_hgraph_tag(b, tag));
+    }
     let lacked_any = !lacked.is_empty();
     let live = if lacked.is_empty() {
         live
@@ -1584,7 +1846,7 @@ async fn resolve(
         // build selected (r22): its builder compared the paths. Without its final
         // summary, every key the job may need: a builder that serves any selection.
         match (&recipe, &lacked_run) {
-            (Some(stored), Some(done)) => {
+            (Some(stored), Some(done)) if !done.steps.is_empty() => {
                 lacked.extend(request::summary_sdk_needs(&stored.recipe, done));
             }
             _ => lacked.extend(needs.all()),
@@ -1604,7 +1866,9 @@ async fn resolve(
         }
     };
     let Some(builder) = chosen else {
-        let why = if lacked_any {
+        let why = if let Some(tag) = &sdk_tag {
+            format!("no other live {platform} builder can serve sdk:hgraph-sdks tag {tag}")
+        } else if lacked_any {
             format!(
                 "no other live {platform} builder advertises sdk:{}",
                 needs
@@ -1637,9 +1901,15 @@ async fn resolve(
         builder: builder.label.clone(),
         asks: if count_attempts { attempts + 1 } else { 1 },
         sdk_retried,
+        sdk_tag,
         why,
     };
     let mut d = Dispatch {
+        retiring: false,
+        previous: match &dispatch {
+            Some(old) => old.outstanding(bus).await,
+            None => Vec::new(),
+        },
         asked: a.clone(),
         tree: match requests {
             Requests::Manual(_, _, tree) => Some(tree.into()),
@@ -1657,7 +1927,7 @@ async fn resolve(
     };
     let revision = save_dispatch(bus, pair, &d, revision, lock).await?;
     builds
-        .dispatch(bus, w, requests, &builder, &a.id, false, builds.at_ready)
+        .dispatch(bus, w, requests, &builder, &a, false, builds.at_ready)
         .await?;
     d.sent = true;
     save_dispatch(bus, pair, &d, revision, lock).await?;
@@ -1681,13 +1951,14 @@ async fn save_dispatch(
     lock: Option<&LandLock>,
 ) -> Result<u64> {
     confirm_dispatch(bus, lock).await?;
-    Ok(bus
-        .state_update(
-            key,
-            &serde_json::to_string(d).expect("dispatch encodes"),
-            revision,
-        )
-        .await?)
+    // Pre-retirement writers require a boolean "sent". Fail closed on
+    // protected pairs so they cannot adopt a retiring ID or erase history.
+    let mut value = serde_json::to_value(d).expect("dispatch encodes");
+    if d.retiring || !d.previous.is_empty() {
+        value["fenced_sent"] = value["sent"].take();
+        value.as_object_mut().unwrap().remove("sent");
+    }
+    Ok(bus.state_update(key, &value.to_string(), revision).await?)
 }
 
 /// `hgl-ai build gate`: every local build verdict `repo#pr` needs, for its head on the
@@ -1726,7 +1997,9 @@ pub async fn gate<G: crate::exec::Gh>(
         None
     };
     let result = async {
-        let p = crate::gate::fetch_pr(gh, s, repo, pr).await?;
+        use crate::forge::Forge as _;
+        let forge = crate::forge::for_repo(gh, s, repo)?;
+        let p = forge.fetch_pr(repo, pr).await?;
         if p.merged || p.state != "open" {
             return Err(Error::Invalid(format!("{repo} #{pr} is not open")));
         }
@@ -1748,16 +2021,22 @@ pub async fn gate<G: crate::exec::Gh>(
         }
         let trees = LandingTrees::for_repo(s, repo, gh.git_read_token());
         if let Some(lock) = &lock {
-            let forge = crate::forge::for_repo(gh, s, repo)?;
             let request = ahead::Replacement::new(bus, repo, builds, lock, rules.verdicts).await?;
+            if ahead::defer_ready(bus, repo, pr, &p.head, s.train_allowed(repo)).await? {
+                builds
+                    .deferred
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return Ok((p.head, main, out));
+            }
             let states = Box::pin(request.ready(&forge, &trees, pr, &p.head, &main)).await?;
             return Ok((p.head, main, states));
         }
         for name in rules.verdicts {
-            let st = verdict_state_with(
+            let st = verdict_state_checked(
                 Some(bus),
                 Requests::Landing(Some(builds)),
                 Some(&trees),
+                Some(&forge),
                 repo,
                 pr,
                 &name,
@@ -1813,6 +2092,7 @@ mod tests {
         let builds = GateBuilds::new(Seat::new("controller").unwrap(), "test");
         let (head, main) = ("1".repeat(40), "2".repeat(40));
         let w = Want {
+            forge: None,
             repo: "demo",
             pr: 7,
             name: "linux",

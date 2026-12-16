@@ -293,6 +293,63 @@ async fn withdrawal_beyond_the_sampled_tail_prevents_paging() {
 }
 
 #[tokio::test]
+async fn reused_sequence_in_a_new_stream_has_its_own_projection_and_page() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let fx = current();
+    let now = start() + TimeDelta::minutes(31);
+    let mut history = History::default();
+    let mut first = None;
+    for replace in [false, true] {
+        if replace {
+            let js = async_nats::jetstream::new(async_nats::connect(&h.url).await.unwrap());
+            let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+            js.delete_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+            js.create_stream(stream.cached_info().config.clone())
+                .await
+                .unwrap();
+        }
+        let seq = bus.send(&ask("alpha")).await.unwrap().seq;
+        let (stream, _) = bus.notes_tail().await.unwrap();
+        check_with(&bus, &fx, now, &mut history).await.unwrap();
+        let saved = snapshot(&bus).await;
+        assert_eq!(saved.stream, stream);
+        assert_eq!(saved.open[0].seq, seq);
+        assert!(saved.open[0].alerted);
+        let page = bus
+            .owner_event_last(&status_subject())
+            .await
+            .unwrap()
+            .unwrap();
+        check(&bus, &fx, now).await.unwrap();
+        assert_eq!(
+            bus.owner_event_last(&status_subject())
+                .await
+                .unwrap()
+                .unwrap()
+                .seq,
+            page.seq
+        );
+        let pending = land::queue::at(land::queue::history(&bus, &fx.s).await.unwrap(), now);
+        assert_eq!(pending[0].seq, seq);
+        assert_eq!(json!(&pending[0])["stream"], stream);
+        let identity = format!("ask seq {seq}, stream {stream}");
+        assert!(pending[0].line().contains(&identity));
+        assert!(
+            land::queue::status_warning(&pending)
+                .unwrap()
+                .contains(&identity)
+        );
+        if let Some((old, original, alert)) = first {
+            assert_ne!(stream, old);
+            assert_eq!(seq, original);
+            assert_ne!(page.seq, alert);
+        }
+        first = Some((stream, seq, page.seq));
+    }
+}
+
+#[tokio::test]
 async fn replacing_the_notes_stream_during_final_refresh_prevents_paging() {
     let Some(h) = hub() else { return };
     let bus = bus(&h).await;
@@ -515,4 +572,240 @@ pub(super) fn refuse_delivery(h: &Hub) {
         &config.to_string(),
     );
     assert!(!reply.contains("\"error\""), "{reply}");
+}
+
+#[tokio::test]
+async fn a_duplicate_land_ask_keeps_its_sol_approval() {
+    use crate::gate::policy::SolApproval;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let fx = current();
+    let key = SolApproval::key("alpha", 7);
+    let original = SolApproval {
+        main: "a".repeat(40),
+        head: HEAD.into(),
+        reviewer: "r2".into(),
+        model: "gpt-6.2-sol".into(),
+    };
+    SolApproval::record(&b, "alpha", 7, 0, Some(original))
+        .await
+        .unwrap();
+    let before = b.state_get(&key).await.unwrap().unwrap();
+    b.send(&ask("alpha")).await.unwrap();
+    let open = crate::land::queue::history(&b, &fx.s).await.unwrap();
+    let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+    fx.run(crate::land::check::record_ask_review(
+        &forge,
+        &fx.s,
+        &b,
+        &open[0],
+        Some(&"a".repeat(40)),
+    ))
+    .await
+    .unwrap();
+    let after = b.state_get(&key).await.unwrap().unwrap();
+    assert_eq!(after.value, before.value);
+    assert_eq!(after.revision, before.revision);
+
+    // A second duplicate captured M1, but M2 won and published its new
+    // citations before the duplicate read the open queue.
+    let mut replacement: SolApproval = serde_json::from_str(&after.value).unwrap();
+    replacement.main = "b".repeat(40);
+    SolApproval::record(&b, "alpha", 7, after.revision, Some(replacement))
+        .await
+        .unwrap();
+    let mut newest = ask("alpha");
+    newest.body.push_str("\nBuilds: 123abc");
+    b.send(&newest).await.unwrap();
+    let result = fx
+        .run(land::check::record_ask_review_at(
+            &forge,
+            &fx.s,
+            &b,
+            &open[0],
+            Some(&"a".repeat(40)),
+            Some(after),
+        ))
+        .await;
+    assert!(result.unwrap_err().to_string().contains("approval changed"));
+    let queued = land::queue::history(&b, &fx.s).await.unwrap();
+    assert_eq!(queued[0].body, newest.body);
+}
+
+#[tokio::test]
+async fn a_reissued_land_ask_rechecks_sol_on_the_verified_new_main() {
+    use crate::gate::policy::SolApproval;
+    use crate::testutil::forgejo::git::Repos;
+    use tokio::sync::oneshot;
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    review_host(&b, &[("r1", "reviewer", "gpt", "gpt-6.2-sol")]).await;
+    let git = Repos::new();
+    let head = git.head(7);
+    let first = "d".repeat(40);
+    let remote = super::git_http::GitHttp::start(git.forge.clone()).await;
+    let fx = Fixture::with_clone_url("alpha", &remote.url);
+    fx.api.set(|r| {
+        r.main = git.base.clone();
+        r.pull(7, &head);
+        r.change_file(7, "src/lib.rs", "", "new line");
+        r.issue(980);
+    });
+    crate::authors::record(&b, "alpha", 7, [980], [hgl_ai_proto::Family::Gpt])
+        .await
+        .unwrap();
+    let mut body = crate::testutil::json("receipt.json");
+    body["head"] = head.clone().into();
+    body["main"] = git.base.clone().into();
+    body["family"] = "gpt".into();
+    body["model"] = "gpt-6.2-sol".into();
+    let mut receipt = Note::new(
+        Seat::new("r1").unwrap(),
+        fx.s.controller.clone(),
+        Kind::Receipt,
+        body.to_string(),
+    );
+    receipt.repo = Some("alpha".into());
+    receipt.issue = 7;
+    receipt.head = Some(head.clone());
+    receipt.receipt_identity = Some((
+        hgl_ai_proto::Role::Reviewer,
+        "gpt".into(),
+        "gpt-6.2-sol".into(),
+    ));
+    b.send(&receipt).await.unwrap();
+    let mut approval = SolApproval {
+        main: first.clone(),
+        head: head.clone(),
+        reviewer: "r1".into(),
+        model: "gpt-6.2-sol".into(),
+    };
+    SolApproval::record(&b, "alpha", 7, 0, Some(approval.clone()))
+        .await
+        .unwrap();
+    b.send(&control(
+        "alpha",
+        &format!("Land: alpha#7 head {head} onto main {first}"),
+    ))
+    .await
+    .unwrap();
+    let mut ask = crate::land::queue::history(&b, &fx.s)
+        .await
+        .unwrap()
+        .remove(0);
+    ask.body = format!("Land: alpha#7 head {head} onto main {}", git.base);
+    fx.run(async {
+        let forge = crate::forge::for_repo(&fx.gh, &fx.s, "alpha").unwrap();
+        let key = SolApproval::key("alpha", 7);
+        let before = b.state_get(&key).await.unwrap().unwrap();
+        fx.api
+            .on(Method::Get, "pulls", 1, Hook::Fail(Reply::new(502, "{}")));
+        let inconclusive = Box::pin(land::check::record_ask_review(
+            &forge,
+            &fx.s,
+            &b,
+            &ask,
+            Some(&git.base),
+        ))
+        .await;
+        assert!(
+            inconclusive
+                .unwrap_err()
+                .to_string()
+                .contains("Land verification changed")
+        );
+        assert_eq!(
+            before.revision,
+            b.state_get(&key).await.unwrap().unwrap().revision
+        );
+        register_author(&b, "alpha", hgl_ai_proto::Family::Gpt).await;
+        let mut tree = b.trees().await.unwrap().pop().unwrap();
+        tree.seat = receipt.sender.clone();
+        b.tree_put(&tree).await.unwrap();
+        let self_review = Box::pin(land::check::check(
+            &forge,
+            &fx.s,
+            &b,
+            "alpha",
+            7,
+            Some(&head),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            self_review.lines[1].status,
+            land::check::Status::Missing,
+            "{}",
+            self_review.text()
+        );
+        b.tree_del(&tree.key()).await.unwrap();
+        // Pause the first replacement after it read main over Git. Let the
+        // next base win and publish its ask before the first one resumes.
+        let (arrived, held) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        fx.api
+            .on(Method::Get, "issues/980", 3, Hook::Hold(arrived, wait));
+        let replace = async |ask: &land::queue::LandAsk, base: &str| {
+            Box::pin(land::check::record_ask_review(
+                &forge,
+                &fx.s,
+                &b,
+                ask,
+                Some(base),
+            ))
+            .await
+        };
+        let mut delayed = Box::pin(replace(&ask, &git.base));
+        tokio::select! {
+            result = &mut delayed => panic!("missed the issue read: {result:?}"),
+            arrived = held => arrived.unwrap(),
+        }
+        let main = git.advance_main();
+        fx.api.set(|r| {
+            r.commit(&main, &git.base);
+            r.main = main.clone();
+        });
+        let mut newest = ask.clone();
+        newest.body = format!("Land: alpha#7 head {head} onto main {main}");
+        let report = Box::pin(land::check::check(
+            &forge,
+            &fx.s,
+            &b,
+            "alpha",
+            7,
+            Some(&head),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(report.main.as_ref(), Some(&main), "{}", report.text());
+        assert_eq!(
+            report.lines[7].status,
+            land::check::Status::Missing,
+            "{}",
+            report.text()
+        );
+        replace(&newest, &main).await.unwrap();
+        b.send(&control("alpha", &newest.body)).await.unwrap();
+        resume.send(()).unwrap();
+        assert!(matches!(
+            delayed.await,
+            Err(crate::Error::Bus(hgl_ai_bus::BusError::Conflict { .. }))
+        ));
+        let retry = replace(&ask, &git.base).await.unwrap_err();
+        assert!(retry.to_string().contains("main changed"), "{retry}");
+        replace(&newest, &main).await.unwrap();
+        let saved = b
+            .state_get(&SolApproval::key("alpha", 7))
+            .await
+            .unwrap()
+            .unwrap();
+        approval.main = main;
+        assert_eq!(
+            saved.value,
+            serde_json::to_string(&approval).unwrap(),
+            "{}",
+            report.text()
+        );
+    })
+    .await;
 }

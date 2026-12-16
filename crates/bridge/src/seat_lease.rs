@@ -1,5 +1,24 @@
 use super::*;
 
+/// Caller holds the local seat lock. Both bridge and interactive receivers may take
+/// over a crashed process's lease only on the same host, fencing on its exact holder.
+pub async fn take_seat_lease<B: bus::LeaseBus>(
+    bus: &B,
+    key: &str,
+    holder: &str,
+    host: &str,
+    host_id: &str,
+    taking_over: impl FnOnce(&str),
+) -> hgl_ai_bus::Result<B::Lease> {
+    match bus.lock_acquire(key, holder).await {
+        Err(BusError::Held { holder: stale, .. }) if holder::dead_own(&stale, host, host_id) => {
+            taking_over(&stale);
+            bus.lock_take_over(key, holder, &stale).await
+        }
+        result => result,
+    }
+}
+
 impl<B: BusApi> Bridge<B> {
     /// Take the seat: the seat lock on this host, then the hub lease `seat.<seat>` with no
     /// other host's bridge advertising the seat (PROTO-6). Waits, saying why once, while
@@ -8,6 +27,7 @@ impl<B: BusApi> Bridge<B> {
         &self,
         seat: &Arc<SeatRt>,
         path: &std::path::Path,
+        data: &std::path::Path,
         control: &mut SeatControl,
     ) -> Option<FileLock> {
         let key = seat_lock_key(seat.name());
@@ -64,6 +84,11 @@ impl<B: BusApi> Bridge<B> {
                         }
                     },
                     Err(BusError::Held { holder, since, .. }) => {
+                        // We hold this host's file lock. The successor owns
+                        // delivery and acknowledgement, but cannot retire a
+                        // checkout on this host.
+                        seat.load_cleanup(data);
+                        self.retire_ended_audits(seat).await;
                         format!("the seat lease {key} is held by {holder} since {since}")
                     }
                     Err(e) => format!("taking the seat lease {key}: {e}"),
@@ -127,15 +152,9 @@ impl<B: BusApi> Bridge<B> {
         key: &str,
         holder: &str,
     ) -> hgl_ai_bus::Result<B::Lease> {
-        match self.bus.lock_acquire(key, holder).await {
-            Err(BusError::Held { holder: h, .. })
-                if holder::dead_own(&h, &self.cfg.host, &self.host_id) =>
-            {
-                tracing::warn!(target: "hgl_ai_bridge", lease = key, stale = %h, "taking over the seat lease of a holder of this host that is gone");
-                self.bus.lock_take_over(key, holder, &h).await
-            }
-            r => r,
-        }
+        take_seat_lease(&self.bus, key, holder, &self.cfg.host, &self.host_id, |stale| {
+            tracing::warn!(target: "hgl_ai_bridge", lease = key, stale = %stale, "taking over the seat lease of a holder of this host that is gone");
+        }).await
     }
 
     /// Refresh every held seat lease (with the heartbeat), all at once: a round takes at
