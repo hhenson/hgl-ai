@@ -99,7 +99,7 @@ impl NeonFirst {
         &self,
         prior: &Self,
         receipts: &[crate::gate::SeenReceipt],
-        eligible: &[crate::gate::SeenReceipt],
+        refreshed: Option<&[crate::gate::SeenReceipt]>,
     ) -> bool {
         self.revision == prior.revision
             && receipts.iter().all(|seen| {
@@ -107,7 +107,7 @@ impl NeonFirst {
                 r.verdict != Verdict::Clean
                     || !prior.eligible(&r.head, seen.source_seq, &seen.sender, r.family, &r.model)
                     || (self.eligible(&r.head, seen.source_seq, &seen.sender, r.family, &r.model)
-                        && eligible.contains(seen))
+                        && refreshed.is_none_or(|eligible| eligible.contains(seen)))
             })
     }
 

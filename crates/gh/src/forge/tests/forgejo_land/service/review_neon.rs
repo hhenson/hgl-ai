@@ -205,17 +205,22 @@ async fn neon_routed_copy_cannot_claim_an_unrelated_approved_sequence() {
 
 #[tokio::test]
 async fn neon_dispatch_rechecks_the_ruling_and_astra_binding_after_recording_the_push() {
-    use crate::land::check::dispatch_fixture::AFTER_START_PUSH;
+    use crate::land::check::dispatch_fixture::{AFTER_DISPATCH_READS, AFTER_START_PUSH};
     use std::sync::Arc;
     use tokio::sync::Barrier;
 
-    for change in ["answer", "effort"] {
+    for (point, change) in [
+        (&AFTER_START_PUSH, "answer"),
+        (&AFTER_START_PUSH, "effort"),
+        (&AFTER_DISPATCH_READS, "answer"),
+        (&AFTER_DISPATCH_READS, "effort"),
+    ] {
         let mut r = Box::pin(Rig::new()).await;
         approved_first(&mut r).await;
         r.review(&r.head, ASTRA).await;
         r.ask().await;
         let barrier = Arc::new(Barrier::new(2));
-        let mut pass = Box::pin(AFTER_START_PUSH.scope(barrier.clone(), r.round()));
+        let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
         tokio::select! {
             _ = &mut pass => panic!("missed dispatch: {:?}", r.records().await),
             _ = barrier.wait() => {}

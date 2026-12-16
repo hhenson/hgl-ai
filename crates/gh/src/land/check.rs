@@ -2365,6 +2365,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static BEFORE_GUARD: Arc<Barrier>;
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
+        pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
     }
 
@@ -2433,6 +2434,16 @@ pub(crate) async fn before_dispatch<F: Forge>(
     }
     guard.check("dispatching the checked Land ask").await?;
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
+    #[cfg(all(test, feature = "integration-tests"))]
+    dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
+    if let Some(review) = review.filter(|r| r.facts.neon.is_some()) {
+        if !Box::pin(review.neon_current(bus, repo)).await? {
+            return Err(Error::LandingStopped(
+                "Neon authorization changed at dispatch".into(),
+            ));
+        }
+        guard.check("dispatching the checked Land ask").await?;
+    }
     let (stream, first, last) = bus.notes_window().await?;
     if (stream, last) != confirmed || !(first..=last).contains(&ask.seq) {
         return Err(Error::LandingStopped(

@@ -3249,6 +3249,21 @@ pub(crate) struct DispatchReview<'a> {
 }
 
 impl DispatchReview<'_> {
+    /// Check mutable hub inputs once more after the last Forge read. The
+    /// caller fences the already verified receipt set with the Notes window.
+    pub async fn neon_current(&self, bus: &Bus, repo: &str) -> Result<bool> {
+        let f = self.facts;
+        let Some(prior) = &f.neon else {
+            return Ok(true);
+        };
+        let Some(Ok(receipts)) = &f.receipts else {
+            return Ok(false);
+        };
+        let now =
+            policy::NeonFirst::read(bus, self.settings, repo, f.pr.number, &f.pr.head).await?;
+        Ok(now.is_some_and(|now| now.still_covers(prior, receipts, None)))
+    }
+
     pub async fn confirm(
         &self,
         forge: &impl Forge,
@@ -3285,7 +3300,7 @@ impl DispatchReview<'_> {
                 (None, None) => true,
                 (Some(prior), Some(now)) => f.receipts.as_ref().is_some_and(|read| {
                     read.as_ref()
-                        .is_ok_and(|old| now.still_covers(prior, old, &eligible))
+                        .is_ok_and(|old| now.still_covers(prior, old, Some(&eligible)))
                 }),
                 _ => false,
             };
