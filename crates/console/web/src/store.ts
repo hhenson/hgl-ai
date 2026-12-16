@@ -2,6 +2,7 @@
 // derived from them, and the listeners each table's grid registers. A change to a value
 // becomes, per table, one transaction of the rows that changed (by row id).
 
+import type { BuildersSnapshot, RunningBuildInfo } from "./api";
 import { diffRows, isEmpty, type Row, type Transaction } from "./diff";
 import type { ForgeLinks } from "./forge";
 import { parseBacklog } from "./parse";
@@ -53,6 +54,9 @@ export class Store {
   private hostsWritten = new Map<string, number>();
   private hostsRevisions = new Map<string, number>();
   private runRevisions = new Map<string, number>();
+  /** Expired jobs and any later HTTP progress still ahead of the watch.
+   *  An empty active list supplies no revision to settle one of these jobs. */
+  private observedRuns = new Map<string, RunningBuildInfo>();
   /** When each `HGL_STATE` key was written, on the hub's clock. */
   private stateWritten = new Map<string, number>();
   /** This page's clock minus the hub's, as live writes show it (the smallest gap seen). */
@@ -64,20 +68,48 @@ export class Store {
     private now: () => number = Date.now,
     /** How long changes gather before the tables are derived again. */
     private delayMs = 50,
-  ) {}
+  ) {
+    if (ctx.buildersSnapshot) this.observeRuns(ctx.buildersSnapshot);
+  }
+
+  private observeRuns(snapshot: BuildersSnapshot): void {
+    const active = [...snapshot.queued, ...snapshot.builders.flatMap(b => b.running)];
+    for (const run of [...(snapshot.stale_runs ?? []), ...active]) {
+      const key = `run.${run.id}`;
+      const previous = this.observedRuns.get(key)?.revision ?? 0;
+      if (!run.revision || run.revision < (this.runRevisions.get(key) ?? 0)) continue;
+      // Only expiry needs to survive an empty refresh. Once fenced, accept
+      // newer HTTP progress for this job until its watch catches up.
+      if (run.revision < previous) continue;
+      if (run.status !== "stale" && (!previous || run.revision === previous)) continue;
+      this.observedRuns.set(key, run);
+    }
+  }
 
   /** A value put (`value`) or deleted (`null`); `written` is when the hub stored it, and
    *  `live` whether it arrived as it happened (not while a watch caught up). */
   put(bucket: Bucket, key: string, value: string | null, written?: number, live = false, revision?: number): void {
+    // Even a delayed replay proves the key was present during catch-up.
+    for (const s of this.syncing.values()) {
+      if (s.source.bucket === bucket && covers(s.source.key, key)) s.seen.add(key);
+    }
+    if (bucket === "HGL_BUILD" && key.startsWith("run.")) {
+      const previous = this.runRevisions.get(key);
+      if (previous !== undefined && (revision === undefined || revision <= previous)) return;
+      if (revision !== undefined) {
+        this.runRevisions.set(key, revision);
+        const observed = this.observedRuns.get(key);
+        if (observed?.revision && (revision > observed.revision ||
+            (revision === observed.revision && observed.status !== "stale"))) {
+          this.observedRuns.delete(key);
+        }
+      }
+    }
     if (value === null) this.raw[bucket].delete(key);
     else this.raw[bucket].set(key, value);
     if (bucket === "HGL_HOSTS") {
       if (value === null || revision === undefined) this.hostsRevisions.delete(key);
       else this.hostsRevisions.set(key, revision);
-    }
-    if (bucket === "HGL_BUILD" && key.startsWith("run.")) {
-      if (value === null || revision === undefined) this.runRevisions.delete(key);
-      else this.runRevisions.set(key, revision);
     }
     if (written !== undefined) {
       if (live) {
@@ -92,10 +124,6 @@ export class Store {
     if (bucket === "HGL_STATE") {
       if (value === null || written === undefined) this.stateWritten.delete(key);
       else this.stateWritten.set(key, written);
-    }
-    // Any watch covering the key catches up: an exact key, or `train.*` for a train.
-    for (const s of this.syncing.values()) {
-      if (s.source.bucket === bucket && covers(s.source.key, key)) s.seen.add(key);
     }
     this.meta = { ...this.meta, updated: this.now() };
     this.schedule();
@@ -127,6 +155,7 @@ export class Store {
   }
 
   setContext(ctx: Partial<Omit<Context, "now" | "hostsAt" | "hostsRevisions">>): void {
+    if (ctx.buildersSnapshot) this.observeRuns(ctx.buildersSnapshot);
     this.ctx = { ...this.ctx, ...ctx };
     this.schedule();
   }
@@ -144,7 +173,22 @@ export class Store {
     const skew = this.skew ?? 0;
     const hostsAt = new Map([...this.hostsWritten].map(([k, t]) => [k, t + skew]));
     const trainAt = new Map([...this.stateWritten].filter(([k]) => k.startsWith("train.")).map(([k, t]) => [k, t + skew]));
-    const next = derive(this.raw, { ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions, runRevisions: this.runRevisions, trainAt });
+    // All tables see one job value, including history and delivery before the
+    // first watch event. Keep the actual watch payload separate from HTTP.
+    let raw = this.raw;
+    if (this.observedRuns.size) {
+      const runs = new Map(raw.HGL_BUILD);
+      for (const [key, run] of this.observedRuns) {
+        // Keep history counters only from the very same revision.
+        let detail;
+        if (this.runRevisions.get(key) === run.revision) {
+          try { detail = JSON.parse(runs.get(key) ?? "null"); } catch { /* use the HTTP projection */ }
+        }
+        runs.set(key, JSON.stringify({ ...detail, ...run }));
+      }
+      raw = { ...raw, HGL_BUILD: runs };
+    }
+    const next = derive(raw, { ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions, trainAt });
     for (const t of TABLES) {
       const tx = diffRows(this.rows_[t.id], next[t.id]);
       this.rows_[t.id] = next[t.id];

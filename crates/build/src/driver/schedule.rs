@@ -177,6 +177,7 @@ impl<'a> Schedule<'a> {
     fn dispatch(&mut self, index: usize, permit: Option<Permit>) -> Dispatch {
         let slot = &mut self.slots[index];
         let (mut spec, mut st) = slot.prepared.take().expect("prepared step");
+        st.time_limit_secs = Some(spec.time.as_secs());
         if let Some(permit) = &permit {
             st.admission_wait_ms = Some(permit.waited.as_millis() as u64);
             let cmake = super::capacity::bound_jobs(permit.jobs, &mut spec.env);

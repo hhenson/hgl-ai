@@ -414,7 +414,6 @@ export interface Context {
    *  a watch nothing, so an older record is dropped here. */
   hostsAt?: Map<string, number>;
   hostsRevisions?: Map<string, number>;
-  runRevisions?: Map<string, number>;
   /** Resolved public per-repository link metadata (from the console's API). */
   forgeLinks?: ForgeLinks;
   workLabels?: Session["work_labels"];
@@ -460,16 +459,16 @@ function jobRun(b: PipelineBuild, p: Scheduled, runs: Map<string, string>): Json
     run.head === p.head && run.base === p.base ? run : null;
 }
 
-function runStatus(run: Json, sleepingBuilders: Set<string>, staleRuns: Set<string>): string {
-  if (["running", "queued"].includes(run.status) && sleepingBuilders.has(run.host)) return "paused";
-  return run.status === "running" && staleRuns.has(run.id) ? "stale" : run.status;
+function runStatus(run: Json, sleepingBuilders: Set<string>, sleepingHosts: Set<string>): string {
+  const sleeping = sleepingBuilders.has(run.host) || (!run.builder_job && sleepingHosts.has(run.host));
+  return sleeping && ["running", "queued", "stale"].includes(run.status) ? "paused" : run.status;
 }
 
-function liveBuild(b: PipelineBuild, p: Scheduled, runs: Map<string, string>, sleepingBuilders: Set<string>, staleRuns: Set<string>): PipelineBuild {
+function liveBuild(b: PipelineBuild, p: Scheduled, runs: Map<string, string>, sleepingBuilders: Set<string>, sleepingHosts: Set<string>): PipelineBuild {
   if (b.state !== "queued" && b.state !== "building") return b;
   const run = jobRun(b, p, runs);
   if (!run) return b.builder && sleepingBuilders.has(b.builder) ? { ...b, state: "paused" } : b;
-  const state = ({ queued: "queued", running: "building", stale: "stale", paused: "paused", pass: "pass", fail: "fail", "not-run": "not run", stopped: "not run" } as Record<string, string>)[runStatus(run, sleepingBuilders, staleRuns)];
+  const state = ({ queued: "queued", running: "building", stale: "stale", paused: "paused", pass: "pass", fail: "fail", "not-run": "not run", stopped: "not run" } as Record<string, string>)[runStatus(run, sleepingBuilders, sleepingHosts)];
   return state ? { ...b, state } : b;
 }
 
@@ -645,6 +644,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const records = new Map<string, Json>();
   const rawBuilders = new Map<string, Json>();
   const sleepingBuilders = new Set<string>();
+  const sleepingHosts = new Set<string>();
   for (const key of sortedKeys(raw.HGL_HOSTS)) {
     const at = ctx.hostsAt?.get(key);
     if (at !== undefined && ctx.now - at > ctx.hostsTtlMs) continue;
@@ -674,6 +674,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       rawBuilders.set(v.label, v);
       continue;
     }
+    if (power !== "awake") sleepingHosts.add(v.host);
     const seats = (v.seats ?? []) as Json[];
     const bridge = v.bridge as Json | undefined;
     const host = {
@@ -700,11 +701,6 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   }
 
   // Merge active builds from live `HGL_BUILD/run.*` watches and server `buildersSnapshot`.
-  // A later watch update is fresh progress, even before the next HTTP refresh.
-  const staleRuns = new Set<string>();
-  for (const [id, revision] of Object.entries(ctx.buildersSnapshot?.stale_runs ?? {})) {
-    if ((ctx.runRevisions?.get(`run.${id}`) ?? 0) <= revision) staleRuns.add(id);
-  }
   const snapRunsById = new Map<string, RunningBuildInfo>();
   if (ctx.buildersSnapshot) {
     for (const b of ctx.buildersSnapshot.builders) {
@@ -718,7 +714,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     if (!key.startsWith("run.")) continue;
     const s = json(rawVal);
     if (!s || typeof s.id !== "string") continue;
-    const status = s.status === "queued" ? s.status : runStatus(s, sleepingBuilders, staleRuns);
+    const status = s.status === "queued" ? s.status : runStatus(s, sleepingBuilders, sleepingHosts);
     if (!["running", "paused", "queued"].includes(status)) {
       finishedRunIds.add(s.id);
       continue;
@@ -759,14 +755,14 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       status,
       started_at: s.started_at ?? snap?.started_at ?? "",
       requester: typeof s.requester === "string" ? s.requester : (snap?.requester ?? null),
-      current_step: currentStep,
-      step_index: stepIndex,
+      current_step: currentStep ?? s.current_step ?? null,
+      step_index: s.step_index ?? stepIndex,
       total_steps: typeof s.total_steps === "number" ? s.total_steps : (snap?.total_steps ?? null),
     });
   }
   for (const [id, snap] of snapRunsById) {
     if (!activeRunsById.has(id) && !finishedRunIds.has(id)) {
-      const status = sleepingBuilders.has(snap.host) && snap.status === "running" ? "paused" : snap.status;
+      const status = snap.status === "queued" ? snap.status : runStatus(snap, sleepingBuilders, sleepingHosts);
       activeRunsById.set(id, { ...snap, status });
     }
   }
@@ -1168,7 +1164,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const typical = [...groups.values()].flat().some((p) => p.car && p.builds.length) ? typicalDurations(raw.HGL_BUILD) : new Map<string, number>();
   for (const rows of groups.values()) {
     for (const p of rows) {
-      const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD, sleepingBuilders, staleRuns));
+      const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD, sleepingBuilders, sleepingHosts));
       const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
       const issue = prTask.get(`${p.repo}#${p.pr}`);
       const train = trains.get(p.repo) ?? { ahead: [], remaining: 0 };
@@ -1232,7 +1228,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       head: (s.head ?? "").slice(0, 8),
       host: s.host,
       platform: s.platform,
-      status: runStatus(s, sleepingBuilders, staleRuns),
+      status: runStatus(s, sleepingBuilders, sleepingHosts),
       placement: typeof s.reoffered_from === "string" && /^[a-z0-9_-]{1,32}$/.test(s.reoffered_from)
         ? `Re-offered from ${s.reoffered_from} for free capacity` : null,
       started: opt(s.started_at),

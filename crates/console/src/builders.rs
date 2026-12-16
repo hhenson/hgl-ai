@@ -33,6 +33,9 @@ const FETCH_CONCURRENCY: usize = 16;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunningBuildOut {
     pub id: String,
+    /// Inbox-only deliveries have no run revision yet.
+    pub revision: Option<u64>,
+    pub builder_job: bool,
     pub repo: String,
     pub issue: Option<u64>,
     pub pr: Option<u64>,
@@ -78,8 +81,8 @@ pub struct BuilderOut {
 pub struct BuildersResponse {
     pub builders: Vec<BuilderOut>,
     pub queued: Vec<RunningBuildOut>,
-    /// Exclude these revisions when merging the browser's independent run watch.
-    pub stale_runs: BTreeMap<String, u64>,
+    /// Carry the exact job identity even before the browser's run watch catches up.
+    pub stale_runs: Vec<RunningBuildOut>,
 }
 
 fn count_recipe_steps(recipe: &Recipe, platform: Platform) -> Option<u32> {
@@ -108,7 +111,7 @@ async fn run_recipe<'a>(
 
 // Every parallel step shares this progress write. Keep the run while any step
 // could still be in budget, including when its limit is unknown.
-fn stale_step(run: &ActiveRun, recipe: &Recipe, sleeping: bool, now: i64) -> bool {
+fn stale_step(run: &ActiveRun, recipe: Option<&Recipe>, sleeping: bool, now: i64) -> bool {
     let s = &run.summary;
     if s.status != BuildStatus::Running || sleeping || now <= run.updated_at {
         return false;
@@ -121,11 +124,17 @@ fn stale_step(run: &ActiveRun, recipe: &Recipe, sleeping: bool, now: i64) -> boo
         .peekable();
     active.peek().is_some()
         && active.all(|st| {
-            recipe
-                .steps
-                .iter()
-                .find(|step| step.name == st.name && step.applies(s.platform))
-                .is_some_and(|step| elapsed > step.time_limit().as_secs())
+            // Only legacy steps need a recipe lookup. Without a pin the active
+            // hub recipe is a best estimate, never an override for --recipe FILE.
+            st.time_limit_secs
+                .or_else(|| {
+                    recipe?
+                        .steps
+                        .iter()
+                        .find(|step| step.name == st.name && step.applies(s.platform))
+                        .map(|step| step.time_limit().as_secs())
+                })
+                .is_some_and(|limit| elapsed > limit)
         })
 }
 
@@ -290,6 +299,8 @@ fn project_run(
     };
     let mut out = RunningBuildOut {
         id: single_line(&s.id, 80),
+        revision: None,
+        builder_job: s.builder_job,
         repo: single_line(&s.repo, 120),
         issue: s.issue.filter(|&n| n > 0),
         pr: None,
@@ -318,6 +329,8 @@ fn project_pending(
 ) -> RunningBuildOut {
     let mut out = RunningBuildOut {
         id: single_line(&job.id, 80),
+        revision: None,
+        builder_job: true,
         repo: single_line(&job.repo, 120),
         issue: (job.issue > 0).then_some(job.issue),
         pr: None,
@@ -346,6 +359,14 @@ fn power_label(p: &hgl_ai_proto::Power) -> &'static str {
 }
 
 async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
+    snapshot_at(bus, app, chrono::Utc::now().timestamp()).await
+}
+
+async fn snapshot_at(
+    bus: &Bus,
+    app: &App,
+    now: i64,
+) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
     let builders: Vec<BuilderRecord> = bus.builders().await?;
     let activity = bus.build_activity(&builders).await?;
 
@@ -373,26 +394,45 @@ async fn snapshot(bus: &Bus, app: &App) -> Result<BuildersResponse, hgl_ai_bus::
         }
     }
 
+    // A foreground command runs on the bridge host, which may have no builder.
+    let mut sleeping_hosts = BTreeSet::new();
+    if activity.runs.iter().any(|r| !r.summary.builder_job) {
+        for host in bus.hosts().await? {
+            if !host.power.awake() {
+                sleeping_hosts.insert(host.host);
+            }
+        }
+    }
+
     let mut recipe_cache = HashMap::new();
     let mut running_by_builder: HashMap<String, Vec<RunningBuildOut>> = HashMap::new();
     let mut queued = Vec::new();
     let mut queued_counts: HashMap<String, u64> = HashMap::new();
-    let now = chrono::Utc::now().timestamp();
-    let mut stale_runs = BTreeMap::new();
+    let mut stale_runs = Vec::new();
     for run in &activity.runs {
         let s = &run.summary;
-        let sleeping = sleeping_labels.contains(&s.host);
-        let mut total_steps = s.total_steps;
-        if s.status != BuildStatus::Queued
-            && let Some(recipe) = run_recipe(bus, &mut recipe_cache, s).await
+        let sleeping = sleeping_labels.contains(&s.host)
+            || (!s.builder_job && sleeping_hosts.contains(&s.host));
+        let needs_limit = s
+            .steps
+            .iter()
+            .any(|st| st.status == StepStatus::Running && st.time_limit_secs.is_none());
+        let recipe = if s.status != BuildStatus::Queued && (s.total_steps.is_none() || needs_limit)
         {
-            if stale_step(run, recipe, sleeping, now) {
-                stale_runs.insert(s.id.clone(), run.revision);
-                continue;
-            }
-            total_steps = total_steps.or_else(|| count_recipe_steps(recipe, s.platform));
+            run_recipe(bus, &mut recipe_cache, s).await
+        } else {
+            None
+        };
+        let total_steps = s
+            .total_steps
+            .or_else(|| count_recipe_steps(recipe?, s.platform));
+        let mut projected = project_run(s, &lookups, &trees, total_steps, sleeping);
+        projected.revision = Some(run.revision);
+        if stale_step(run, recipe, sleeping, now) {
+            projected.status = "stale".into();
+            stale_runs.push(projected);
+            continue;
         }
-        let projected = project_run(s, &lookups, &trees, total_steps, sleeping);
         if s.status == BuildStatus::Queued {
             *queued_counts.entry(s.host.clone()).or_insert(0) += 1;
             queued.push(projected);
@@ -561,28 +601,84 @@ time = "1s"
             updated_at: 10_000,
         };
         run.summary.total_steps = Some(3);
-        assert!(!stale_step(&run, &recipe, false, 9_999));
-        assert!(!stale_step(&run, &recipe, false, 10_600));
-        assert!(stale_step(&run, &recipe, false, 10_601));
-        assert!(!stale_step(&run, &recipe, true, 10_601));
+        assert!(!stale_step(&run, Some(&recipe), false, 9_999));
+        assert!(!stale_step(&run, Some(&recipe), false, 10_600));
+        assert!(stale_step(&run, Some(&recipe), false, 10_601));
+        assert!(!stale_step(&run, Some(&recipe), true, 10_601));
         for status in [
             BuildStatus::Paused,
             BuildStatus::Queued,
             BuildStatus::Stopped,
         ] {
             run.summary.status = status;
-            assert!(!stale_step(&run, &recipe, false, 10_601));
+            assert!(!stale_step(&run, Some(&recipe), false, 10_601));
         }
         run.summary.status = BuildStatus::Running;
         run.summary
             .steps
             .push(StepSummary::new("lint", StepStatus::Running));
-        assert!(!stale_step(&run, &recipe, false, 13_600));
-        assert!(stale_step(&run, &recipe, false, 13_601));
+        assert!(!stale_step(&run, Some(&recipe), false, 13_600));
+        assert!(stale_step(&run, Some(&recipe), false, 13_601));
         run.summary.steps[2].name = "other".into();
-        assert!(!stale_step(&run, &recipe, false, 13_601));
+        assert!(!stale_step(&run, Some(&recipe), false, 13_601));
         run.summary.steps.clear();
-        assert!(!stale_step(&run, &recipe, false, 13_601));
+        assert!(!stale_step(&run, Some(&recipe), false, 13_601));
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn foreground_expiry_respects_file_limits_and_bridge_power_without_a_lane() {
+        let hub = hgl_ai_test_hub::TestHub::start();
+        let bus = Bus::connect_url(hub.url(), None).await.unwrap();
+        bus.provision().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = hgl_ai_config::Config::new("hub");
+        cfg.paths.data_dir = dir.path().display().to_string();
+        cfg.console = Some(hgl_ai_config::Console {
+            url: "https://console.example.com".into(),
+            ..Default::default()
+        });
+        let app = App::new(cfg).unwrap();
+        let recipe = b"repo='hgl-ai'\n[[step]]\nname='test'\nrun='check'\ntime='1m'";
+        bus.build_put("recipe.hgl-ai", recipe).await.unwrap();
+        let mut s = base_summary("20261207-180001-bbbbbb");
+        s.host = "lab".into();
+        s.builder_job = false;
+        s.recipe_rev = None;
+        let key = hgl_ai_proto::build::run_key(&s.id);
+        bus.build_put(&key, &serde_json::to_vec(&s).unwrap())
+            .await
+            .unwrap();
+        let legacy = bus.build_get(&key).await.unwrap().unwrap();
+        let stale = snapshot_at(&bus, &app, legacy.created + 61).await.unwrap();
+        assert_eq!(stale.stale_runs[0].revision, Some(legacy.revision));
+
+        s.steps[1].time_limit_secs = Some(3600);
+        bus.build_put(&key, &serde_json::to_vec(&s).unwrap())
+            .await
+            .unwrap();
+        let file = bus.build_get(&key).await.unwrap().unwrap();
+        let deadline = file.created + 3600;
+        let in_budget = snapshot_at(&bus, &app, deadline).await.unwrap();
+        assert!(in_budget.stale_runs.is_empty());
+        let expired = snapshot_at(&bus, &app, deadline + 1).await.unwrap();
+        assert_eq!(expired.stale_runs[0].revision, Some(file.revision));
+        assert_eq!(expired.stale_runs[0].head, s.head);
+        assert_eq!(expired.stale_runs[0].status, "stale");
+        bus.host_put(
+            &serde_json::from_value(json!({
+                "host": "lab", "seats": [], "memcap_gb": 8, "work_root_free_gb": 100,
+                "updated_at": s.started_at,
+                "power": {"state": "sleeping", "since": deadline, "grace_until": deadline + 600}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let sleeping = snapshot_at(&bus, &app, deadline + 1).await.unwrap();
+        assert!(sleeping.builders.is_empty());
+        assert!(sleeping.stale_runs.is_empty());
+        assert_eq!(bus.build_revision(&key).await.unwrap(), file.revision);
     }
 
     #[cfg(feature = "integration-tests")]
@@ -605,8 +701,8 @@ time = "1s"
         let pinned = run_recipe(&bus, &mut cache, &run.summary).await.unwrap();
         let written = bus.build_get(&key).await.unwrap().unwrap().created;
         assert_eq!(run.revision, rev);
-        assert!(!stale_step(&run, pinned, false, written + 60));
-        assert!(stale_step(&run, pinned, false, written + 61));
+        assert!(!stale_step(&run, Some(pinned), false, written + 60));
+        assert!(stale_step(&run, Some(pinned), false, written + 61));
         assert_eq!(bus.build_revision(&key).await.unwrap(), rev);
     }
 

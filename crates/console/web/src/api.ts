@@ -317,6 +317,8 @@ export function triggerSchedule(csrf: string, name: string) {
 
 export interface RunningBuildInfo {
   id: string;
+  revision?: number | null;
+  builder_job?: boolean;
   repo: string;
   issue: number | null;
   pr: number | null;
@@ -358,8 +360,8 @@ export interface BuilderTelemetry {
 export interface BuildersSnapshot {
   builders: BuilderTelemetry[];
   queued: RunningBuildInfo[];
-  /** Run ID to the last hub revision past its active step limits. */
-  stale_runs?: Record<string, number>;
+  /** Expired run revisions with the job identity needed before watch catch-up. */
+  stale_runs?: RunningBuildInfo[];
 }
 
 export const getBuildersTelemetry = () => request<BuildersSnapshot>("/api/telemetry/builders");

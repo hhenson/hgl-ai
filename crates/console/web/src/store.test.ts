@@ -574,34 +574,93 @@ describe("builders and seat waiting telemetry", () => {
     });
   });
 
-  it("keeps an expired step out of live running lists until a newer write", () => {
+  it("pauses foreground work on a sleeping bridge without a builder lane", () => {
+    const { s } = store();
+    s.put("HGL_STATE", "power", JSON.stringify([{ bridge: { host: "lab1", power: { state: "sleeping" } } }]));
+    const run = { id: "job", repo: "alpha", host: "lab1", platform: "linux", status: "running" };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW, false, 7);
+    s.flush();
+    expect(s.rows("builders")).toEqual([]);
+    expect(s.rows("runs")[0].status).toBe("paused");
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...run, builder_job: true }), NOW, true, 8);
+    s.flush();
+    expect(s.rows("runs")[0].status).toBe("running");
+  });
+
+  it("keeps an expired step out of all active views across refresh and watch catch-up", () => {
     const { s } = store();
     s.put("HGL_HOSTS", "builder.lab1", JSON.stringify({ label: "lab1", platform: "linux" }));
-    const run = {
+    const job = {
       id: "job", repo: "alpha", host: "lab1", platform: "linux", head: "abcd", base: "main",
-      status: "running", started_at: "20261127T095500Z", steps: [{ name: "test", status: "running" }],
+      builder_job: true, started_at: "20261127T095500Z",
     };
-    s.put("HGL_STATE", "prs", `# car\t${JSON.stringify({
-      repo: "alpha", pr: 42, position: 1, car: true, head: "abcd", base: "main", state: "waiting for build", since: run.started_at,
+    const run = { ...job, status: "running", wall_ms: 7000, steps: [{ name: "test", status: "running" }] };
+    const car = (base: string) => `# car\t${JSON.stringify({
+      repo: "alpha", pr: 42, position: 1, car: true, head: "abcd", base, state: "waiting for build", since: run.started_at,
       builds: [{ platform: "linux", state: "building", builder: "lab1", job: "job" }],
-    })}\n`);
+    })}\n`;
+    const expired = {
+      ...job, status: "stale", revision: 11, issue: null, pr: 42, title: null,
+      requester: null, current_step: "test", step_index: 1, total_steps: 2,
+    };
+    const snapshot = { builders: [], queued: [], stale_runs: [expired] };
+    const expectStale = () => {
+      s.flush();
+      expect(s.rows("builders")[0]).toMatchObject({ running: [], queue_depth: 0 });
+      expect(s.rows("runs")[0].status).toBe("stale");
+      expect(s.rows("scheduled")[0].state).toBe("build stale on linux");
+    };
+    s.put("HGL_STATE", "prs", car("another-base"));
+    s.setContext({ buildersSnapshot: snapshot });
+    s.flush();
+    expect(s.rows("scheduled")[0].state).toBe("building on linux");
+    s.put("HGL_STATE", "prs", car("main"));
+    expectStale(); // no watch event yet
+    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...run, status: "queued" }), NOW, false, 10);
+    expectStale();
     s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW - 300_000, false, 11);
-    s.setContext({ buildersSnapshot: { builders: [], queued: [], stale_runs: { job: 11 } } });
-    s.flush();
-    expect(s.rows("builders")[0].running).toEqual([]);
-    expect(s.rows("runs")[0].status).toBe("stale");
-    expect(s.rows("scheduled")[0].state).toBe("build stale on linux");
+    s.setContext({ buildersSnapshot: null });
+    expectStale();
+    s.setContext({ buildersSnapshot: { builders: [], queued: [], stale_runs: [] } });
+    expectStale(); // the terminal write is still in flight
+    expect(s.rows("runs")[0].wall_s).toBe(7);
+    s.resync({ bucket: "HGL_BUILD" });
+    s.synced({ bucket: "HGL_BUILD" });
+    expectStale();
 
-    s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW, true, 12);
+    const fresh = { ...expired, revision: 12, current_step: "next", status: "running" };
+    s.setContext({ buildersSnapshot: { queued: [], builders: [{
+      label: "lab1", platform: "linux", arch: "x86_64", executor: "local", proxy: null,
+      state: "active", advertised_state: "active", reachable: true, power: "awake", reason: null,
+      busy: 1, slots: 1, queue_depth: 0, free_gb: null, toolchains: {}, updated_at: job.started_at,
+      running: [fresh],
+    }] } });
+    s.setContext({ buildersSnapshot: snapshot }); // older HTTP replay
     s.flush();
-    expect(s.rows("builders")[0].running).toMatchObject([{ id: "job", status: "running" }]);
-    expect(s.rows("runs")[0].status).toBe("running");
+    expect(s.rows("scheduled")[0].state).toBe("building on linux");
+    expect(s.rows("builders")[0].running).toMatchObject([{ step_text: expect.stringContaining("next") }]);
+    const progress = { ...run, wall_ms: 9000, steps: [{ name: "next", status: "running" }] };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(progress), NOW, true, 12);
+    s.resync({ bucket: "HGL_BUILD" });
+    s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW - 300_000, false, 11);
+    s.synced({ bucket: "HGL_BUILD" });
+    s.setContext({ buildersSnapshot: snapshot });
+    s.flush();
+    expect(s.rows("builders")[0].running).toMatchObject([{ id: "job", status: "running", step_text: expect.stringContaining("next") }]);
+    expect(s.rows("runs")[0]).toMatchObject({ status: "running", wall_s: 9 });
     expect(s.rows("scheduled")[0].state).toBe("building on linux");
 
-    s.put("HGL_BUILD", "run.job", JSON.stringify({ ...run, status: "stopped" }), NOW, true, 13);
+    s.setContext({ buildersSnapshot: { ...snapshot, stale_runs: [{ ...fresh, status: "stale" }] } });
+    expectStale();
+    s.setContext({ buildersSnapshot: { builders: [], queued: [] } });
+    expectStale();
+    const timeout = { ...run, status: "fail", steps: [{ name: "next", status: "fail", limit: "time" }] };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(timeout), NOW, true, 13);
+    s.put("HGL_BUILD", "run.job", JSON.stringify(progress), NOW, false, 12);
     s.flush();
     expect(s.rows("builders")[0].running).toEqual([]);
-    expect(s.rows("runs")[0].status).toBe("stopped");
+    expect(s.rows("runs")[0].status).toBe("fail");
+    expect(s.rows("scheduled")[0].state).toBe("build failed on linux");
   });
 
   it("projects builders with nested running builds, queue depth and legacy compatibility", () => {

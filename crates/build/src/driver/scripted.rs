@@ -239,6 +239,25 @@ impl Build {
 }
 
 #[test]
+fn unpinned_progress_carries_the_invocation_timeout() {
+    let mut build = Build::new(&[("test", &[])]);
+    build.recipe.steps[0].time = Some("2h".into());
+    let exec = Script(|spec: &StepSpec, _: &Path, _: &Cancel| {
+        assert_eq!(spec.time.as_secs(), 7200);
+        pass()
+    });
+    let mut observed = false;
+    build.run::<1>(&exec, &Cancel::default(), |s| {
+        if statuses(s) == [StepStatus::Running] {
+            assert_eq!(s.recipe_rev, None);
+            assert_eq!(s.steps[0].time_limit_secs, Some(7200));
+            observed = true;
+        }
+    });
+    assert!(observed);
+}
+
+#[test]
 fn ccache_counts_only_its_step_and_skips_provisioning_for_cold_and_nightly() {
     let recipe = Recipe::parse(include_str!("../../tests/fixtures/ccache.toml")).unwrap();
     let shared = &recipe.steps[0];
