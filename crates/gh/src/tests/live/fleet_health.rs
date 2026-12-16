@@ -145,14 +145,34 @@ time = "5m"
 
 #[tokio::test]
 async fn a_pending_overdue_alert_survives_recipe_eviction_and_a_failed_final_save() {
+    use std::collections::BTreeMap;
+
     use hgl_ai_build_client::store;
     use hgl_ai_proto::build::{BuildStatus, Summary};
     use hgl_ai_proto::timer::secs_to_stamp;
 
+    // The previous binary rejects unknown fields at both levels.
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousLedger {
+        #[serde(default)]
+        nightly_through: i64,
+        next: u64,
+        active: BTreeMap<String, PreviousFault>,
+    }
+
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousFault {
+        note_id: String,
+        since: String,
+        notified: bool,
+    }
+
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let s = settings();
-    let fleet = Fleet::default();
+    let fleet = policy(&["host-b"]);
     let hub = BusHub {
         bus: &b,
         settings: &s,
@@ -171,6 +191,14 @@ async fn a_pending_overdue_alert_survives_recipe_eviction_and_a_failed_final_sav
     }))
     .unwrap();
     store::run_put(&b, &run).await.unwrap();
+    check_now(&hub, start + 10).await.unwrap();
+    let load_active = async |b: &Bus| {
+        let state = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
+        let ledger: PreviousLedger = serde_json::from_str(&state.value).unwrap();
+        serde_json::to_value(ledger).unwrap()["active"].clone()
+    };
+    let bridge_fault = load_active(&b).await["missing-bridge:host-b"].clone();
+    assert_eq!(bridge_fault["notified"], true);
 
     // Stop the first coordinator after the initial ledger save, before note submission.
     let subject = s.controller.subject();
@@ -179,14 +207,11 @@ async fn a_pending_overdue_alert_survives_recipe_eviction_and_a_failed_final_sav
         _ = publish.wait() => {}
         result = check_now(&hub, start + 81) => panic!("expected a pending send, got {result:?}"),
     }
-    assert!(controller_notes(&b, &s).await.is_empty());
+    assert_eq!(controller_notes(&b, &s).await.len(), 1);
     let key = format!("overdue-build:mac-a:{id}");
-    let load_fault = async |b: &Bus| {
-        let state = b.state_get(KEY_FLEET_HEALTH).await.unwrap().unwrap();
-        let ledger: serde_json::Value = serde_json::from_str(&state.value).unwrap();
-        ledger["active"][&key].clone()
-    };
-    let pending = load_fault(&b).await;
+    let saved = load_active(&b).await;
+    assert_eq!(saved["missing-bridge:host-b"], bridge_fault);
+    let pending = &saved[&key];
     let note_id = pending["note_id"].as_str().unwrap();
     assert_eq!(pending["notified"], false);
     for _ in 0..hgl_ai_bus::BUILD_HISTORY {
@@ -210,10 +235,9 @@ async fn a_pending_overdue_alert_survives_recipe_eviction_and_a_failed_final_sav
         result = &mut retry => panic!("expected a final save, got {result:?}"),
     }
     let notes = controller_notes(&b, &s).await;
-    assert_eq!(notes.len(), 1);
-    assert!(notes[0].body.contains(&format!(
-        "build {id} on mac-a has been running for 81s (threshold 80s)"
-    )));
+    assert_eq!(notes.len(), 2);
+    let original = format!("build {id} on mac-a has been running for 81s (threshold 80s)");
+    assert!(notes.iter().any(|note| note.body.contains(&original)));
     assert!(
         b.retained_note(Some(&s.controller), 1, note_id)
             .await
@@ -226,7 +250,7 @@ async fn a_pending_overdue_alert_survives_recipe_eviction_and_a_failed_final_sav
         .unwrap();
     let (result, _) = tokio::join!(retry, save.wait());
     assert!(result.is_err());
-    assert_eq!(load_fault(&b).await, pending);
+    assert_eq!(load_active(&b).await, saved);
 
     // The next restart finds the retained note and marks the original incident delivered.
     let peer = bus(&h).await;
@@ -236,15 +260,17 @@ async fn a_pending_overdue_alert_survives_recipe_eviction_and_a_failed_final_sav
         result = check_now(&restarted, start + 601) => result.unwrap(),
         _ = publish.wait() => panic!("attempted to republish a retained note"),
     }
-    let delivered = load_fault(&b).await;
+    let delivered = &load_active(&b).await[&key];
     assert_eq!(delivered["note_id"], note_id);
     assert_eq!(delivered["notified"], true);
 
     run.status = BuildStatus::Pass;
     store::run_put(&b, &run).await.unwrap();
     check_now(&restarted, start + 900).await.unwrap();
-    assert!(load_fault(&b).await.is_null());
-    assert_eq!(controller_notes(&b, &s).await.len(), 1);
+    let settled = load_active(&b).await;
+    assert!(settled[&key].is_null());
+    assert_eq!(settled["missing-bridge:host-b"], bridge_fault);
+    assert_eq!(controller_notes(&b, &s).await.len(), 2);
 }
 
 #[tokio::test]

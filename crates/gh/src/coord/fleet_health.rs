@@ -25,6 +25,7 @@ use crate::{Error, Result, Settings, invalid};
 
 /// `HGL_STATE` key of the faults already seen.
 pub const KEY_FLEET_HEALTH: &str = "coord.fleet-health";
+const OVERDUE_EVIDENCE: &str = "-overdue-";
 const RETRY: Duration = Duration::from_secs(5);
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -68,9 +69,22 @@ struct Fault {
     since: String,
     /// The controller has the note.
     notified: bool,
-    /// Evidence for retrying an overdue alert if its recipe disappears.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_overdue_body: Option<String>,
+}
+
+impl Fault {
+    /// Older coordinators treat the note ID as opaque. Encode only the two
+    /// numbers needed to reconstruct the original finding alongside the ID.
+    fn overdue_finding(&self, key: &str) -> Option<Finding> {
+        let (host, build_id) = key.strip_prefix("overdue-build:")?.rsplit_once(':')?;
+        let (_, evidence) = self.note_id.rsplit_once(OVERDUE_EVIDENCE)?;
+        let (elapsed, timeout) = evidence.split_once('-')?;
+        Some(Finding::OverdueBuild {
+            builder: host.to_owned(),
+            build_id: build_id.to_owned(),
+            elapsed_secs: elapsed.parse().ok()?,
+            timeout_secs: timeout.parse().ok()?,
+        })
+    }
 }
 
 /// What a round needs of the hub, so scripted ticks and fixtures run without one.
@@ -87,7 +101,7 @@ trait Hub {
     async fn save(&self, ledger: &Ledger, revision: u64) -> Result<u64>;
     /// The controller already holds the note with this id.
     async fn sent(&self, note_id: &str) -> Result<bool>;
-    async fn send(&self, note_id: &str, text: String) -> Result<()>;
+    async fn send(&self, note_id: &str, finding: &Finding, since: &str) -> Result<()>;
 }
 
 pub(crate) struct BusHub<'a> {
@@ -158,12 +172,12 @@ impl Hub for BusHub<'_> {
             .is_some())
     }
 
-    async fn send(&self, note_id: &str, text: String) -> Result<()> {
+    async fn send(&self, note_id: &str, finding: &Finding, since: &str) -> Result<()> {
         let note = Note::new(
             self.settings.coord_seat.clone(),
             self.settings.controller.clone(),
             Kind::Note,
-            text,
+            body(finding, since),
         );
         self.bus.send_with_id(&note, note_id).await?;
         Ok(())
@@ -205,6 +219,14 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
     for (key, finding) in &current {
         if !ledger.active.contains_key(key) {
             let note_id = format!("fleet-health-{since}-{}", ledger.next);
+            let note_id = match finding {
+                Finding::OverdueBuild {
+                    elapsed_secs,
+                    timeout_secs,
+                    ..
+                } => format!("{note_id}{OVERDUE_EVIDENCE}{elapsed_secs}-{timeout_secs}"),
+                _ => note_id,
+            };
             ledger.next += 1;
             ledger.active.insert(
                 key.clone(),
@@ -212,8 +234,6 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
                     note_id,
                     since: since.clone(),
                     notified: false,
-                    pending_overdue_body: matches!(finding, Finding::OverdueBuild { .. })
-                        .then(|| body(finding, &since)),
                 },
             );
             changed = true;
@@ -229,17 +249,14 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
         if fault.notified {
             continue;
         }
-        let Some(text) = fault
-            .pending_overdue_body
-            .clone()
-            .or_else(|| current.get(key).map(|finding| body(finding, &fault.since)))
-        else {
+        let original = fault.overdue_finding(key);
+        let Some(finding) = original.as_ref().or_else(|| current.get(key).copied()) else {
             // A retained incident can have no current finding to send.
             continue;
         };
         let result = async {
             if !hub.sent(&fault.note_id).await? {
-                hub.send(&fault.note_id, text).await?;
+                hub.send(&fault.note_id, finding, &fault.since).await?;
             }
             Ok::<_, Error>(())
         }
@@ -247,7 +264,6 @@ async fn round<H: Hub>(hub: &H, now: DateTime<Utc>) -> Result<()> {
         match result {
             Ok(()) => {
                 fault.notified = true;
-                fault.pending_overdue_body = None;
                 delivered = true;
             }
             Err(e) => {

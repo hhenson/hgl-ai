@@ -106,12 +106,14 @@ impl Hub for Fake {
             .any(|(id, _)| id == note_id))
     }
 
-    async fn send(&self, note_id: &str, text: String) -> Result<()> {
+    async fn send(&self, note_id: &str, finding: &Finding, since: &str) -> Result<()> {
         let mut world = self.0.lock().unwrap();
         if world.fail_send {
             return Err(invalid("hub unreachable"));
         }
-        world.notes.push((note_id.to_string(), text));
+        world
+            .notes
+            .push((note_id.to_string(), body(finding, since)));
         Ok(())
     }
 }
