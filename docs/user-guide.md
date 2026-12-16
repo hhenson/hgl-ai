@@ -400,10 +400,23 @@ look with `hgl-ai schedule trigger hub-deploy`. Only a descendant of the install
 commit can advance. A newer landing during the build invalidates the candidate.
 
 The helper compares configuration and doctor results before installation.
+After saving install intent, the deployer reads Forge main again and hands
+the checked candidate to the helper only if it still matches. This last
+read sets the cutoff. The deployer holds the stage lock and the helper
+locks its journal, verifies the checked snapshot and switches the files.
+Neither lock blocks Forge landings. A landing after the cutoff, including
+during the switch, is eligible on the next tick after verification.
+
 The daemons then restart themselves. Outgoing bridge and builder processes
-finish their work. The hub stays up. If verification fails, the deployer
+finish their work. Their signed heartbeats must match the pinned keys,
+host and commit and be fresh since the switch. The hub stays up.
+If verification fails, the deployer
 restores the previous set and verifies it. Check `HGL_MANAGEMENT/deploy` for
 the installed commit, work in progress, stage seconds and failed commits.
+After a restart, a pre-switch intent with the original installation still
+intact requires a fresh build and check. The deployer retries unreadable
+helper status for up to 150 seconds and requires both journal stamps to
+resolve uniquely before rollback.
 Each failed commit is skipped on future ticks. A `broken` record stops
 deployment until the operator verifies and repairs the installation.
 

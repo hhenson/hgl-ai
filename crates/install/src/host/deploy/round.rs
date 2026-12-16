@@ -21,7 +21,19 @@ impl<J: Journal> Deployer<'_, J> {
                 .failed
                 .get(sha)
                 .ok_or_else(|| other("missing deploy failure"))?;
-            self.hub.alert(sha, why).await?;
+            // A crash after publication can outlast broker deduplication.
+            // Close the one authorized position before allowing a fresh one.
+            let delivered = match &self.record.alert_position {
+                Some(at) => self.hub.delivered(sha, at).await?,
+                None => false,
+            };
+            if !delivered {
+                let (at, ticket) = self.hub.reserve().await?;
+                self.record.alert_position = Some(at);
+                self.hub.save(&self.record).await?;
+                self.hub.alert(sha, why, &ticket).await?;
+            }
+            self.record.alert_position = None;
             self.record.pending = None;
             self.hub.save(&self.record).await?;
         }
@@ -77,23 +89,29 @@ impl<J: Journal> Deployer<'_, J> {
         let since = self.record.since_us;
         let elapsed = self.hub.now().saturating_sub(since).max(0) as u64;
         let budget = Duration::from_secs(300).saturating_sub(Duration::from_micros(elapsed));
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tokio::time::timeout(budget, async {
-            loop {
-                heartbeat.tick().await;
-                if self.hub.daemons(sha, since).await.unwrap_or(false)
-                    && self.local.started(Service::Coord, switched)
-                    && self.local.started(Service::Console, switched)
-                    && self.local.started(Service::Scheduler, switched)
-                    && (!self.services.slack || self.local.started(Service::Slack, switched))
-                {
-                    return;
-                }
-            }
+        wait_for_evidence(budget, Duration::from_secs(10), || async {
+            (self
+                .hub
+                .daemons(sha, since.max(switched))
+                .await
+                .unwrap_or(false)
+                && self.local.started(Service::Coord, switched)
+                && self.local.started(Service::Console, switched)
+                && self.local.started(Service::Scheduler, switched)
+                && (!self.services.slack || self.local.started(Service::Slack, switched)))
+            .then_some(())
         })
         .await
-        .is_ok()
+        .is_some()
+    }
+
+    // A dying probe can retain D2's lock for its full 120-second timeout.
+    // Retry observations only. Never repeat install or rollback on a read error.
+    async fn inspect(&self) -> Option<Inspection> {
+        wait_for_evidence(Duration::from_secs(150), Duration::from_secs(5), || async {
+            self.local.inspect().ok()
+        })
+        .await
     }
 
     async fn restore(&mut self, already_restored: bool) -> Result<()> {
@@ -104,7 +122,7 @@ impl<J: Journal> Deployer<'_, J> {
             }
             self.local.apply(Verb::Rollback);
         }
-        let Ok(Inspection::Complete(s)) = self.local.inspect() else {
+        let Some(Inspection::Complete(s)) = self.inspect().await else {
             self.record.installed = None;
             return self.finish(Some("rollback status failed"), true).await;
         };
@@ -129,17 +147,18 @@ impl<J: Journal> Deployer<'_, J> {
             .await
     }
 
-    async fn reconcile(&mut self) -> Result<()> {
+    async fn reconcile(&mut self, just_invoked: bool) -> Result<()> {
         let (main, base) = self.change()?;
         let reverting = matches!(self.record.state, State::RollingBack | State::Restoring);
-        match self.local.inspect() {
-            Ok(Inspection::Incomplete { candidate, prior })
-                if main.starts_with(&candidate) && base.starts_with(&prior) =>
+        match self.inspect().await {
+            Some(Inspection::Incomplete { candidate, prior })
+                if self.local.resolve(&candidate).is_ok_and(|sha| sha == main)
+                    && self.local.resolve(&prior).is_ok_and(|sha| sha == base) =>
             {
                 self.record.installed = None;
                 self.record.reason = Some("incomplete transaction".into());
             }
-            Ok(Inspection::Complete(s)) if self.pair(&s, &main, &base) => {
+            Some(Inspection::Complete(s)) if self.pair(&s, &main, &base) => {
                 self.record.installed = Some(main.clone());
                 if !reverting && !s.owed {
                     if self.record.state != State::Verifying {
@@ -153,15 +172,25 @@ impl<J: Journal> Deployer<'_, J> {
                     self.record.reason = Some("installed checks failed".into());
                 }
             }
-            Ok(Inspection::Complete(s)) if reverting && self.pair(&s, &base, &main) => {
+            Some(Inspection::Complete(s)) if reverting && self.pair(&s, &base, &main) => {
                 return self.restore(true).await;
             }
-            Ok(Inspection::Complete(s))
-                if self.record.state == State::Installing
-                    && !s.owed
-                    && self.local.resolve(&s.installed)? == base =>
+            Some(Inspection::Complete(s))
+                if matches!(
+                    self.record.state,
+                    State::Building | State::Checking | State::Installing
+                ) && !s.owed
+                    && self
+                        .local
+                        .resolve(&s.installed)
+                        .is_ok_and(|sha| sha == base) =>
             {
-                return self.finish(Some("install did not commit"), false).await;
+                // An observed failed invocation is conclusive. A persisted
+                // intent alone is not. Discard its ticket and rebuild next tick.
+                self.record.installed = Some(base);
+                return self
+                    .finish(just_invoked.then_some("install did not commit"), false)
+                    .await;
             }
             _ => {
                 self.record.installed = None;
@@ -177,11 +206,7 @@ impl<J: Journal> Deployer<'_, J> {
         self.notify().await?;
         match self.record.state {
             State::Idle | State::Broken => Ok(()),
-            // No ticket survives the process that requested it.
-            State::Building | State::Checking => {
-                self.finish(Some("build or check interrupted"), false).await
-            }
-            _ => self.reconcile().await,
+            _ => self.reconcile(false).await,
         }
     }
 
@@ -198,7 +223,11 @@ impl<J: Journal> Deployer<'_, J> {
             return self.recover().await;
         }
         let main = self.local.fetch()?;
-        let s = match self.local.inspect()? {
+        let s = match self
+            .inspect()
+            .await
+            .ok_or_else(|| other("deploy status unavailable"))?
+        {
             Inspection::Complete(s) => s,
             Inspection::Incomplete { candidate, prior } => {
                 self.record.work = Some(self.local.resolve(&candidate)?);
@@ -261,9 +290,37 @@ impl<J: Journal> Deployer<'_, J> {
             return self.finish(Some("stamp changed after check"), false).await;
         }
         self.enter(State::Installing).await?;
+        // The final advertisement orders this handoff against landings.
+        // No journal write or other await separates it from invoking D2.
+        match self.local.still_main(&main) {
+            Ok(true) => {}
+            latest => {
+                self.finish(None, false).await?;
+                return latest.map(drop);
+            }
+        }
         // The helper may have switched slots even on a nonzero exit. Its
         // journal and installed verification, never the exit alone, decide.
         self.local.apply(Verb::Install);
-        self.reconcile().await
+        self.reconcile(true).await
     }
+}
+
+async fn wait_for_evidence<T, F: Future<Output = Option<T>>>(
+    budget: Duration,
+    every: Duration,
+    mut observe: impl FnMut() -> F,
+) -> Option<T> {
+    let mut retry = tokio::time::interval(every);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::time::timeout(budget, async {
+        loop {
+            retry.tick().await;
+            if let Some(result) = observe().await {
+                return result;
+            }
+        }
+    })
+    .await
+    .ok()
 }

@@ -217,7 +217,14 @@ Use the disabled unit and private account above. Install a stamped D3 build
 first. In that account's private configuration set `host` to the shared
 bridge and local builder label. Configure the hub URL, credential path,
 controller and Forge inventory for this repository. Give Git read-only
-access to its clone URL and install Rust, Cargo, chrt, ionice and busctl.
+access to the final clone URL. Deployment rejects Git URL rewrites and
+HTTP redirects. Install Rust, Cargo, chrt, ionice and busctl.
+In `[hub_deploy]`, pin `builder_key` and `bridge_key` to the distinct
+public user NKeys from the local builder and bridge registrations.
+Keep each private credential exclusive to that daemon. Bootstrap both
+with a stamped build that signs heartbeats before enabling deployment.
+Verify the same support in the rollback version. A key rotation requires
+updating the corresponding pin before the next deployment.
 Set both flags in `[hub_deploy]` explicitly. Use `slack = true` for the
 Slack adapter and `lander = true` when the lander is serving. Coordinator,
 console and scheduler are always checked. Allow read-only access to their
@@ -227,6 +234,10 @@ system bus start timestamps and running states.
    with role `host`. Keep its NKey private to this account. Apply the reviewed
    L1 and D3 grants together as the server user. Run `hgl-ai init` as admin
    to provision the tick durable. Verify the grants and a private main fetch.
+   Alert recovery requires stream metadata and message reads by sequence
+   on `HGL_NOTES` and permission to publish the `hgl.notes._fence` marker.
+   A sequence lookup can read any retained note. The deploy user can send
+   notes only to the configured controller and cannot pull its inbox.
 2. The controller registers `hgl-ai schedule add hub-deploy --every 5m`.
    Enable the unit only after the helper verification and a scratch refusal
    and rollback rehearsal. Check `hgl-ai --version` against landed main.
@@ -235,7 +246,10 @@ system bus start timestamps and running states.
    starts, and completion of a concurrent turn and gate. Compare five
    overlapping and five separate Linux gates on one recipe and one Mac
    before and after. A five-minute readiness failure starts rollback.
-4. On `broken`, stop the deploy unit, inspect helper status, complete the
+4. If an alert stays pending, preserve the recorded stream and position.
+   On restart the deployer checks that exact position before resending.
+   Missing history requires operator reconciliation.
+5. On `broken`, stop the deploy unit, inspect helper status, complete the
    recovery above and verify every daemon. Preserve the failure history.
    As admin, after checking the installed full commit, update the record
    at its observed revision to idle with that commit and no pending work

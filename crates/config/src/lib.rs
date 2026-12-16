@@ -123,10 +123,12 @@ impl Power {
     }
 }
 
-/// Additional daemons present on the hub host. Both choices are explicit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The hub host pins the credentials that sign its local daemon heartbeats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HubDeploy {
+    pub bridge_key: String,
+    pub builder_key: String,
     pub slack: bool,
     pub lander: bool,
 }
@@ -1461,6 +1463,21 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.controller.validate()?;
+        if let Some(deploy) = &self.hub_deploy
+            && (deploy.builder_key == deploy.bridge_key
+                || [&deploy.builder_key, &deploy.bridge_key]
+                    .into_iter()
+                    .any(|public| {
+                        !nkeys::KeyPair::from_public_key(public).is_ok_and(|key| {
+                            key.key_pair_type() == nkeys::KeyPairType::User
+                                && key.public_key() == *public
+                        })
+                    }))
+        {
+            return Err(ConfigError::Invalid(
+                "hub_deploy requires distinct public user NKeys for builder and bridge".into(),
+            ));
+        }
         if let Some(keys) = &self.host_keys {
             for public in keys.install.iter().chain(&keys.restart) {
                 if !public.starts_with('U')
@@ -2144,6 +2161,33 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deploy_requires_two_distinct_public_daemon_keys() {
+        let mut cfg = Config::new("lab");
+        let builder = nkeys::KeyPair::new_user();
+        cfg.hub_deploy = Some(HubDeploy {
+            builder_key: builder.public_key(),
+            bridge_key: nkeys::KeyPair::new_user().public_key(),
+            lander: false,
+            slack: false,
+        });
+        cfg.validate().unwrap();
+        for bad in [
+            builder.public_key(),
+            builder.seed().unwrap(),
+            nkeys::KeyPair::new_account().public_key(),
+            String::new(),
+        ] {
+            cfg.hub_deploy.as_mut().unwrap().bridge_key = bad;
+            assert!(
+                cfg.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("hub_deploy")
+            );
+        }
+    }
 
     #[test]
     fn host_keys_must_be_public_user_keys_on_only_one_list() {

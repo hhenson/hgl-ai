@@ -144,6 +144,13 @@ pub enum DeployState {
     Broken,
 }
 
+/// The only HGL_NOTES position at which this pending alert could be stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertPosition {
+    pub stream_created: String,
+    pub after: u64,
+}
+
 /// HGL_MANAGEMENT/deploy. The last round is a protocol UTC stamp. The
 /// current stage's start is in Unix microseconds for systemd comparison.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +164,8 @@ pub struct DeployRecord {
     pub seconds: std::collections::BTreeMap<String, u64>,
     pub since_us: i64,
     pub pending: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_position: Option<AlertPosition>,
     pub reason: Option<String>,
 }
 

@@ -275,6 +275,36 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
             .unwrap()
             .duplicate
     );
+    let ticket = deploy.reserve_note_position().await.unwrap();
+    deploy
+        .send_with_id_after(&note, "deploy/reserved", &ticket)
+        .await
+        .unwrap();
+    assert_eq!(
+        deploy
+            .close_note_position(
+                Some(&ticket.stream_created),
+                ticket.after,
+                &seat("chief"),
+                "deploy/reserved"
+            )
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    let unsent = deploy.reserve_note_position().await.unwrap();
+    assert_eq!(
+        deploy
+            .close_note_position(
+                Some(&unsent.stream_created),
+                unsent.after,
+                &seat("chief"),
+                "deploy/unsent"
+            )
+            .await
+            .unwrap(),
+        Some(false)
+    );
     let sha = "a".repeat(40);
     let store = hub.admin_js().await.get_key_value(KV_HOSTS).await.unwrap();
     let builder = json!({
@@ -298,15 +328,51 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
         )
         .await
         .unwrap();
-    assert!(!deploy.deploy_daemons("lab", &sha, 0, true).await.unwrap());
+    let lane = hub.bus("lab1-builder").await;
+    let agent = hub.bus("build-1").await;
+    let unrelated = hub.bus("lab2").await;
+    let services = hgl_ai_config::HubDeploy {
+        builder_key: lane.nkey_public().unwrap(),
+        bridge_key: agent.nkey_public().unwrap(),
+        lander: true,
+        slack: false,
+    };
+    let ready = || deploy.deploy_daemons("lab", &sha, 0, &services);
+    // Even fresh, correctly shaped records written by admin lack daemon proof.
+    let mut no_lander = services.clone();
+    no_lander.lander = false;
+    assert!(
+        !deploy
+            .deploy_daemons("lab", &sha, 0, &no_lander)
+            .await
+            .unwrap()
+    );
+    let lane_record = serde_json::from_value(builder).unwrap();
+    let bridge_record = serde_json::from_value(bridge).unwrap();
+    lane.builder_put(&lane_record).await.unwrap();
+    agent.host_put(&bridge_record).await.unwrap();
+    assert!(
+        deploy
+            .deploy_daemons("lab", &sha, 0, &no_lander)
+            .await
+            .unwrap()
+    );
+    assert!(!ready().await.unwrap());
     admin
         .state_put(LANDER_HEARTBEAT, &json!({"running_commit":sha}).to_string())
         .await
         .unwrap();
-    assert!(deploy.deploy_daemons("lab", &sha, 0, true).await.unwrap());
+    assert!(ready().await.unwrap());
+    unrelated.builder_put(&lane_record).await.unwrap();
+    assert!(!ready().await.unwrap());
+    lane.builder_put(&lane_record).await.unwrap();
+    unrelated.host_put(&bridge_record).await.unwrap();
+    assert!(!ready().await.unwrap());
+    agent.host_put(&bridge_record).await.unwrap();
+    assert!(ready().await.unwrap());
     assert!(
         !deploy
-            .deploy_daemons("lab", &sha, i64::MAX, true)
+            .deploy_daemons("lab", &sha, i64::MAX, &services)
             .await
             .unwrap()
     );
@@ -319,6 +385,8 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
             local_subject(&format!("$KV.{BUCKET}.{DEPLOY_KEY}")),
             local_subject("$JS.API.CONSUMER.INFO.HGL_EVENTS.ev-hub-deploy"),
             "hgl.notes.chief".into(),
+            "hgl.notes._fence".into(),
+            local_subject("$JS.API.STREAM.MSG.GET.HGL_NOTES"),
         ],
     )
     .await;
@@ -332,6 +400,7 @@ async fn deploy_has_one_record_one_tick_feed_and_one_note_recipient() {
             local_subject("$JS.API.CONSUMER.INFO.HGL_ORDERS.host-alpha"),
             local_subject("$KV.HGL_STATE.main"),
             "hgl.notes.other".into(),
+            local_subject("$JS.API.CONSUMER.MSG.NEXT.HGL_NOTES.chief"),
         ],
     )
     .await;

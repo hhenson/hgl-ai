@@ -147,23 +147,56 @@ impl Local<'_> {
             .timeout(Duration::from_secs(120))
     }
 
+    fn remote(&self, args: &[&str]) -> Result<String> {
+        // Git also honors url.*.insteadOf before opening a connection. A
+        // private config may supply credentials, never a different repository.
+        let effective = success(
+            self.sys,
+            self.git(&["ls-remote", "--get-url", "--", &self.url]),
+        )?;
+        if effective.trim_end() != self.url {
+            return Err(other("deployment Forge URL was rewritten"));
+        }
+        success(
+            self.sys,
+            self.git(args)
+                .env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", "http.followRedirects")
+                .env("GIT_CONFIG_VALUE_0", "false")
+                .env(
+                    "GIT_CONFIG_KEY_1",
+                    format!("http.{}.followRedirects", self.url),
+                )
+                .env("GIT_CONFIG_VALUE_1", "false"),
+        )
+    }
+
+    pub fn still_main(&self, main: &str) -> Result<bool> {
+        let advertised = self.remote(&[
+            "ls-remote",
+            "--refs",
+            "--exit-code",
+            "--",
+            &self.url,
+            "refs/heads/main",
+        ])?;
+        Ok(advertised.trim_end() == format!("{main}\trefs/heads/main"))
+    }
+
     pub fn fetch(&self) -> Result<String> {
         self.sys.mkdir(&self.src).map_err(io_at(&self.src))?;
         if !self.sys.exists(&self.src.join(".git")) {
             success(self.sys, self.git(&["init", "--quiet"]))?;
         }
-        success(
-            self.sys,
-            self.git(&[
-                "fetch",
-                "--no-tags",
-                "--no-recurse-submodules",
-                "--quiet",
-                "--",
-                &self.url,
-                "+refs/heads/main:refs/remotes/origin/main",
-            ]),
-        )?;
+        self.remote(&[
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--quiet",
+            "--",
+            &self.url,
+            "+refs/heads/main:refs/remotes/origin/main",
+        ])?;
         let sha = success(
             self.sys,
             self.git(&["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]),
@@ -284,7 +317,11 @@ impl Local<'_> {
             self.sys,
             Cmd::new("/usr/bin/sudo")
                 .args(["-n", "/usr/local/sbin/hgl-ai-deploy", arg])
-                .timeout(Duration::from_secs(600)),
+                .timeout(Duration::from_secs(if matches!(verb, Verb::Status) {
+                    15
+                } else {
+                    600
+                })),
         )
     }
 

@@ -18,8 +18,8 @@ const CHECK: CountCheck = CountCheck {
 const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
     (
         "crates/install/src/host/deploy/round.rs",
-        "healthy",
-        "bounded post-install or rollback daemon readiness",
+        "wait_for_evidence",
+        "bounded deployment journal and daemon readiness checks",
     ),
     // Heartbeats
     (

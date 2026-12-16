@@ -35,6 +35,10 @@ fn deploy_rows(controller: &str) -> Vec<Row> {
             },
             R,
         ),
+        // Confirm an ambiguous alert publish at its reserved sequence without
+        // granting inbox, consumer creation or acknowledgement access.
+        own(Target::BySequence(hgl_ai_proto::STREAM_NOTES.into()), R),
+        own(subj(format!("{SUBJECT_PREFIX}._fence")), W),
         own(subj(format!("{SUBJECT_PREFIX}.{controller}")), W),
     ]
 }

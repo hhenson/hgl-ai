@@ -1,6 +1,9 @@
 use super::*;
 use crate::{Output, sys::fake::Fake};
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 const BASE: &str = "1111111111111111111111111111111111111111";
 const MAIN: &str = "2222222222222222222222222222222222222222";
@@ -13,6 +16,9 @@ struct Memory {
     observed: RefCell<Vec<String>>,
     unhealthy: bool,
     conflict: Option<State>,
+    on_install: Option<Rc<Cell<bool>>>,
+    saved: Record,
+    lose_clear: bool,
 }
 
 impl Journal for Memory {
@@ -23,10 +29,38 @@ impl Journal for Memory {
         if self.conflict == Some(r.state) {
             return Err(other("conflict"));
         }
+        if r.state == State::Installing
+            && let Some(landed) = &self.on_install
+        {
+            landed.set(true);
+        }
+        if self.lose_clear && r.pending.is_none() && self.saved.pending.is_some() {
+            return Err(other("lost final save"));
+        }
+        self.saved = r.clone();
         self.states.push(r.state);
         Ok(())
     }
-    async fn alert(&self, sha: &str, why: &str) -> Result<()> {
+    type Ticket = u64;
+    async fn reserve(&self) -> Result<(AlertPosition, Self::Ticket)> {
+        let after = self.notices.borrow().len() as u64;
+        Ok((
+            AlertPosition {
+                stream_created: "notes".into(),
+                after,
+            },
+            after,
+        ))
+    }
+    async fn delivered(&self, sha: &str, at: &AlertPosition) -> Result<bool> {
+        Ok(self
+            .notices
+            .borrow()
+            .get(at.after as usize)
+            .is_some_and(|n| n.starts_with(sha)))
+    }
+    async fn alert(&self, sha: &str, why: &str, ticket: &Self::Ticket) -> Result<()> {
+        assert_eq!(*ticket, self.notices.borrow().len() as u64);
         self.notices.borrow_mut().push(format!("{sha} {why}"));
         Ok(())
     }
@@ -44,6 +78,12 @@ struct Scenario {
     no_build: bool,
     unrelated: bool,
     advanced: bool,
+    landed: Rc<Cell<bool>>,
+    redirect: bool,
+    rewritten: bool,
+    busy: Cell<usize>,
+    after_rollback: bool,
+    ambiguous_prior: bool,
     ambiguous: bool,
     incomplete: Option<&'static str>,
     owed: bool,
@@ -62,7 +102,30 @@ fn reply(
     let args = &cmd.args;
     match cmd.program.as_str() {
         "/usr/bin/git" => match args[0].as_str() {
+            "ls-remote" if args[1] == "--get-url" => {
+                Output::success(if s.rewritten { "elsewhere" } else { "fixture" })
+            }
+            "ls-remote" => {
+                assert_eq!(args.last().unwrap(), "refs/heads/main");
+                assert!(
+                    cmd.env
+                        .contains(&("GIT_CONFIG_VALUE_0".into(), "false".into()))
+                );
+                let current = if s.landed.get() { NEXT } else { MAIN };
+                Output::success(format!("{current}\trefs/heads/main\n"))
+            }
             "fetch" => {
+                assert!(args.contains(&"fixture".into()));
+                if s.redirect
+                    && cmd
+                        .env
+                        .contains(&("GIT_CONFIG_KEY_0".into(), "http.followRedirects".into()))
+                    && cmd
+                        .env
+                        .contains(&("GIT_CONFIG_VALUE_0".into(), "false".into()))
+                {
+                    return Output::failure(128, "redirect to descendant refused");
+                }
                 assert_eq!(
                     args.last().unwrap(),
                     "+refs/heads/main:refs/remotes/origin/main"
@@ -76,8 +139,11 @@ fn reply(
                     MAIN
                 })
             }
+            "rev-parse" if args[1].ends_with(&BASE[..12]) && s.ambiguous_prior => {
+                Output::success(format!("{BASE}\n{}{}", &BASE[..12], &NEXT[12..]))
+            }
             "rev-parse" if args[1].ends_with(&MAIN[..12]) && s.ambiguous => {
-                Output::success(format!("{MAIN}\n{NEXT}"))
+                Output::success(format!("{MAIN}\n{}{}", &MAIN[..12], &NEXT[12..]))
             }
             "rev-parse" => Output::success(if args[1].ends_with(&BASE[..12]) {
                 BASE
@@ -141,6 +207,12 @@ fn reply(
             assert_eq!(args.len(), 3);
             match args[2].as_str() {
                 "status" => {
+                    if s.busy.get() > 0
+                        && (!s.after_rollback || (switched.get() && !installed.get()))
+                    {
+                        s.busy.set(s.busy.get() - 1);
+                        return Output::failure(1, "deploy: busy");
+                    }
                     if let Some(phase) = incomplete.get() {
                         let mut out = Output::failure(
                             1,
@@ -222,6 +294,8 @@ fn fixture(sys: &Fake, s: Scenario) -> Deployer<'_, Memory> {
         hub: Memory::default(),
         record: Record::default(),
         services: HubDeploy {
+            builder_key: String::new(),
+            bridge_key: String::new(),
             slack: true,
             lander: true,
         },
@@ -439,4 +513,229 @@ async fn restart_after_each_file_switch_only_verifies_the_active_set() {
             usize::from(rollback)
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redirect_or_rewrite_cannot_select_even_a_descendant() {
+    for redirect in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let sys = Fake::new(d.path(), Os::Linux);
+        let mut f = fixture(
+            &sys,
+            Scenario {
+                redirect,
+                rewritten: !redirect,
+                ..Default::default()
+            },
+        );
+        assert!(f.round().await.is_err());
+        assert!(
+            !sys.runs()
+                .iter()
+                .any(|s| s.starts_with("/usr/bin/chrt") || s.ends_with(" install"))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn landing_during_the_install_intent_invalidates_the_ticket() {
+    let d = tempfile::tempdir().unwrap();
+    let sys = Fake::new(d.path(), Os::Linux);
+    let scenario = Scenario::default();
+    let landed = scenario.landed.clone();
+    let mut f = fixture(&sys, scenario);
+    f.hub.on_install = Some(landed.clone());
+    f.round().await.unwrap();
+    assert!(landed.get());
+    assert_eq!(f.record.state, State::Idle);
+    assert!(f.record.failed.is_empty());
+    assert!(!sys.runs().iter().any(|s| s.ends_with(" install")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_over_the_baseline_discards_the_ticket_and_rechecks() {
+    for state in [State::Building, State::Checking, State::Installing] {
+        let d = tempfile::tempdir().unwrap();
+        let sys = Fake::new(d.path(), Os::Linux);
+        let mut f = fixture(&sys, Scenario::default());
+        f.record.state = state;
+        f.record.prior = Some(BASE.into());
+        f.record.work = Some(MAIN.into());
+        f.recover().await.unwrap();
+        assert_eq!(f.record.state, State::Idle);
+        assert_eq!(f.record.installed.as_deref(), Some(BASE));
+        assert!(f.record.failed.is_empty());
+        assert!(!sys.runs().iter().any(|s| s.ends_with(" install")));
+        f.round().await.unwrap();
+        assert_eq!(f.record.installed.as_deref(), Some(MAIN));
+        assert!(sys.runs().iter().any(|s| s.starts_with("/usr/bin/chrt")));
+        assert!(sys.runs().iter().any(|s| s.ends_with(" check")));
+        assert!(f.hub.notices.borrow().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn busy_status_can_clear_before_or_after_rollback_but_has_a_limit() {
+    for (attempts, after_rollback) in [
+        (2, false),
+        (2, true),
+        (usize::MAX, false),
+        (usize::MAX, true),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let sys = Fake::new(d.path(), Os::Linux);
+        let mut f = fixture(
+            &sys,
+            Scenario {
+                busy: Cell::new(attempts),
+                after_rollback,
+                incomplete: Some("install"),
+                ..Default::default()
+            },
+        );
+        f.record.state = State::Installing;
+        f.record.prior = Some(BASE.into());
+        f.record.work = Some(MAIN.into());
+        f.recover().await.unwrap();
+        let stuck = attempts == usize::MAX;
+        assert_eq!(
+            f.record.state,
+            if stuck { State::Broken } else { State::Idle }
+        );
+        assert_eq!(f.record.installed.as_deref(), (!stuck).then_some(BASE));
+        assert_eq!(
+            sys.runs()
+                .iter()
+                .filter(|s| s.ends_with(" rollback"))
+                .count(),
+            usize::from(!stuck || after_rollback)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ambiguous_incomplete_slot_never_authorizes_rollback() {
+    for ambiguous in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let sys = Fake::new(d.path(), Os::Linux);
+        let mut f = fixture(
+            &sys,
+            Scenario {
+                ambiguous,
+                ambiguous_prior: !ambiguous,
+                incomplete: Some("install"),
+                ..Default::default()
+            },
+        );
+        f.record.state = State::Installing;
+        f.record.prior = Some(BASE.into());
+        f.record.work = Some(MAIN.into());
+        f.recover().await.unwrap();
+        assert_eq!(f.record.state, State::Broken);
+        assert!(!sys.runs().iter().any(|s| s.ends_with(" rollback")));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_alert_survives_restart_past_broker_deduplication() {
+    let d = tempfile::tempdir().unwrap();
+    let sys = Fake::new(d.path(), Os::Linux);
+    let mut f = fixture(
+        &sys,
+        Scenario {
+            no_build: true,
+            ..Default::default()
+        },
+    );
+    f.hub.lose_clear = true;
+    assert!(f.round().await.is_err());
+    assert_eq!(f.hub.notices.borrow().len(), 1);
+    f.record = f.hub.saved.clone();
+    assert!(f.record.alert_position.is_some());
+    tokio::time::advance(Duration::from_secs(25 * 3600)).await;
+    f.hub.lose_clear = false;
+    f.recover().await.unwrap();
+    assert_eq!(f.hub.notices.borrow().len(), 1);
+    assert!(f.hub.saved.pending.is_none());
+    assert!(f.hub.saved.alert_position.is_none());
+}
+
+#[cfg(all(feature = "integration-tests", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn git_refuses_a_redirect_to_a_real_descendant_on_fetch_and_handoff() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let d = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("/usr/bin/git")
+            .current_dir(d.path())
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "--allow-empty", "-qm", "baseline"]);
+    git(&["commit", "--allow-empty", "-qm", "descendant"]);
+    let main = git(&["rev-parse", "HEAD"]);
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", server.local_addr().unwrap());
+    let refs = format!("{main}\trefs/heads/main\n");
+    let http = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = server.accept().await {
+            let mut input = BufReader::new(&mut socket);
+            let mut request = String::new();
+            input.read_line(&mut request).await.unwrap();
+            let mut line = String::new();
+            while input.read_line(&mut line).await.unwrap() != 0 && line != "\r\n" {
+                line.clear();
+            }
+            let (response, body) = if request.starts_with("GET /configured/") {
+                (
+                    "302 Found\r\nLocation: /other/info/refs?service=git-upload-pack",
+                    "",
+                )
+            } else if request.starts_with("GET /other/info/refs") {
+                ("200 OK", refs.as_str())
+            } else {
+                ("200 OK", "ref: refs/heads/main\n")
+            };
+            let reply = format!(
+                "HTTP/1.1 {response}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let sys = crate::RealSystem::new(crate::sys::fake::env(d.path(), Os::Linux));
+    let mut local = Local {
+        sys: &sys,
+        stage: d.path().join("stage"),
+        src: d.path().into(),
+        target: d.path().join("target"),
+        url: format!("{origin}/other"),
+    };
+    assert!(
+        local
+            .descends(&git(&["rev-parse", "HEAD^"]), &main)
+            .unwrap()
+    );
+    assert!(local.still_main(&main).unwrap());
+    assert_eq!(local.fetch().unwrap(), main);
+    local.url = format!("{origin}/configured");
+    assert!(local.fetch().is_err());
+    assert!(local.still_main(&main).is_err());
+    http.abort();
 }

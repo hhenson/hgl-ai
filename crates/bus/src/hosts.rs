@@ -62,8 +62,7 @@ impl Bus {
                 "main node cannot declare sleep capability or park work".into(),
             ));
         }
-        let store = self.store(&self.hosts, KV_HOSTS).await?;
-        put_json(store, &rec.key(), rec).await
+        self.put_heartbeat(&rec.key(), rec).await
     }
 
     /// Remove a host record before it expires (a bridge shutting down).
@@ -381,7 +380,86 @@ impl Registry for crate::Bus {
     }
 }
 
+const HEARTBEAT_SIGNATURE: &str = "Hgl-Heartbeat-Signature";
+
+fn heartbeat_bytes(key: &str, issued: i64, payload: &[u8]) -> Vec<u8> {
+    [
+        b"hgl-ai heartbeat v1\0".as_slice(),
+        key.as_bytes(),
+        b"\0",
+        &issued.to_be_bytes(),
+        payload,
+    ]
+    .concat()
+}
+
+// The bucket has other writers. Neither its last-write timestamp nor the
+// record's label authenticates the writer. Bind the exact key and the time
+// of signing so an old record copied back after a switch is insufficient.
+fn authentic(
+    message: &jetstream::message::StreamMessage,
+    key: &str,
+    public: &str,
+    since_us: i64,
+    now: i64,
+) -> bool {
+    let Some((stamp, signature)) = message
+        .headers
+        .get(HEARTBEAT_SIGNATURE)
+        .and_then(|v| v.as_str().split_once('.'))
+    else {
+        return false;
+    };
+    let Ok(issued) = stamp.parse::<i64>() else {
+        return false;
+    };
+    if issued < since_us
+        || issued > now
+        || now.abs_diff(issued) >= HOSTS_TTL.as_micros() as u64
+        || signature.len() != 128
+    {
+        return false;
+    }
+    let (Ok(signer), Ok(sig)) = (
+        nkeys::KeyPair::from_public_key(public),
+        hex::decode(signature),
+    ) else {
+        return false;
+    };
+    signer
+        .verify(&heartbeat_bytes(key, issued, &message.payload), &sig)
+        .is_ok()
+}
+
 impl Bus {
+    /// Preserve the ordinary KV payload and the legacy shared-token path.
+    /// Only the deployer requires the signed header from an NKey publisher.
+    pub(super) async fn put_heartbeat<T: Serialize>(&self, key: &str, rec: &T) -> Result<()> {
+        let store = self.store(&self.hosts, KV_HOSTS).await?;
+        let Some(signer) = &self.note_signer else {
+            return put_json(store, key, rec).await;
+        };
+        check_kv_key(key)?;
+        let payload = serde_json::to_vec(rec).map_err(|e| nats("encoding heartbeat", e))?;
+        let issued = chrono::Utc::now().timestamp_micros();
+        let sig = signer
+            .sign(&heartbeat_bytes(key, issued, &payload))
+            .map_err(|_| BusError::Nats("cannot sign heartbeat".into()))?;
+        let publish = Publish::build()
+            .header(
+                HEARTBEAT_SIGNATURE,
+                format!("{issued}.{}", hex::encode(sig)),
+            )
+            .payload(payload.into());
+        self.js
+            .send_publish(self.kv_subject(KV_HOSTS, key), publish)
+            .await
+            .map_err(|e| nats("writing heartbeat", e))?
+            .await
+            .map_err(|e| nats("confirming heartbeat", e))?;
+        Ok(())
+    }
+
     /// The deployer has one management key and no bucket-wide read grant.
     pub async fn deploy_record(&self) -> Result<(Option<hgl_ai_proto::host::DeployRecord>, u64)> {
         use hgl_ai_proto::host::{BUCKET, DEPLOY_KEY};
@@ -420,7 +498,7 @@ impl Bus {
         host: &str,
         sha: &str,
         since_us: i64,
-        lander: bool,
+        services: &hgl_ai_config::HubDeploy,
     ) -> Result<bool> {
         use hgl_ai_proto::{
             LANDER_HEARTBEAT,
@@ -435,6 +513,17 @@ impl Bus {
         let Some(msg) = kv.get(&key).await?.filter(&fresh) else {
             return Ok(false);
         };
+        if services.builder_key == services.bridge_key
+            || !authentic(
+                &msg,
+                &key,
+                &services.builder_key,
+                since_us,
+                chrono::Utc::now().timestamp_micros(),
+            )
+        {
+            return Ok(false);
+        }
         let rec: BuilderRecord =
             serde_json::from_slice(&msg.payload).map_err(|e| nats("builder heartbeat", e))?;
         if rec.label != host
@@ -444,7 +533,7 @@ impl Bus {
         {
             return Ok(false);
         }
-        if lander {
+        if services.lander {
             let Some(msg) = kv
                 .with_bucket(KV_STATE)
                 .get(LANDER_HEARTBEAT)
@@ -479,6 +568,15 @@ impl Bus {
             else {
                 continue;
             };
+            if !authentic(
+                &msg,
+                key,
+                &services.bridge_key,
+                since_us,
+                chrono::Utc::now().timestamp_micros(),
+            ) {
+                continue;
+            }
             let rec: HostRecord =
                 serde_json::from_slice(&msg.payload).map_err(|e| nats("bridge heartbeat", e))?;
             if rec.host == host
@@ -493,5 +591,38 @@ impl Bus {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_proof_binds_the_slot_the_bytes_and_the_switch() {
+        let key = "builder.lab";
+        let user = nkeys::KeyPair::new_user();
+        let public = user.public_key();
+        let issued = 500;
+        let bytes = b"active";
+        let signature = user.sign(&heartbeat_bytes(key, issued, bytes)).unwrap();
+        let mut message = jetstream::message::StreamMessage {
+            headers: async_nats::HeaderMap::new(),
+            subject: key.into(),
+            sequence: 1,
+            payload: bytes::Bytes::from_static(bytes),
+            time: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        message.headers.insert(
+            HEARTBEAT_SIGNATURE,
+            format!("{issued}.{}", hex::encode(signature)),
+        );
+        assert!(authentic(&message, key, &public, 490, 510));
+        assert!(!authentic(&message, "builder.other", &public, 490, 510));
+        assert!(!authentic(&message, key, &public, 501, 510));
+        assert!(!authentic(&message, key, &public, 490, 499));
+        assert!(!authentic(&message, key, &public, 490, 200_000_000));
+        message.payload = "changed".into();
+        assert!(!authentic(&message, key, &public, 490, 510));
     }
 }

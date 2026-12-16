@@ -15,12 +15,15 @@ use hgl_ai_proto::{Kind, Note, Seat, host::DEPLOY_SCHEDULE};
 use crate::{Os, Result, System, io_at, other, service::Service};
 use local::{Inspection, Local, Status, Verb};
 
-use hgl_ai_proto::host::{DeployRecord as Record, DeployState as State};
+use hgl_ai_proto::host::{AlertPosition, DeployRecord as Record, DeployState as State};
 
 trait Journal {
     fn now(&self) -> i64;
     async fn save(&mut self, record: &Record) -> Result<()>;
-    async fn alert(&self, sha: &str, why: &str) -> Result<()>;
+    type Ticket;
+    async fn reserve(&self) -> Result<(AlertPosition, Self::Ticket)>;
+    async fn delivered(&self, sha: &str, at: &AlertPosition) -> Result<bool>;
+    async fn alert(&self, sha: &str, why: &str, ticket: &Self::Ticket) -> Result<()>;
     async fn daemons(&self, sha: &str, since_us: i64) -> Result<bool>;
 }
 
@@ -28,7 +31,7 @@ struct Hub<'a> {
     bus: &'a Bus,
     host: &'a str,
     controller: Seat,
-    lander: bool,
+    services: &'a HubDeploy,
     revision: u64,
 }
 
@@ -40,7 +43,29 @@ impl Journal for Hub<'_> {
         self.revision = self.bus.deploy_replace(record, self.revision).await?;
         Ok(())
     }
-    async fn alert(&self, sha: &str, why: &str) -> Result<()> {
+    type Ticket = hgl_ai_bus::NotePosition;
+    async fn reserve(&self) -> Result<(AlertPosition, Self::Ticket)> {
+        let ticket = self.bus.reserve_note_position().await?;
+        Ok((
+            AlertPosition {
+                stream_created: ticket.stream_created.clone(),
+                after: ticket.after,
+            },
+            ticket,
+        ))
+    }
+    async fn delivered(&self, sha: &str, at: &AlertPosition) -> Result<bool> {
+        self.bus
+            .close_note_position(
+                Some(&at.stream_created),
+                at.after,
+                &self.controller,
+                &format!("hub-deploy/{sha}"),
+            )
+            .await?
+            .ok_or_else(|| other("deploy alert history unavailable"))
+    }
+    async fn alert(&self, sha: &str, why: &str, ticket: &Self::Ticket) -> Result<()> {
         let note = Note::new(
             Seat::new(DEPLOY_SCHEDULE).expect("service name"),
             self.controller.clone(),
@@ -48,14 +73,14 @@ impl Journal for Hub<'_> {
             format!("Hub deploy {sha} failed ({why}). See HGL_MANAGEMENT/deploy."),
         );
         self.bus
-            .send_with_id(&note, &format!("hub-deploy/{sha}"))
+            .send_with_id_after(&note, &format!("hub-deploy/{sha}"), ticket)
             .await?;
         Ok(())
     }
     async fn daemons(&self, sha: &str, since_us: i64) -> Result<bool> {
         Ok(self
             .bus
-            .deploy_daemons(self.host, sha, since_us, self.lander)
+            .deploy_daemons(self.host, sha, since_us, self.services)
             .await?)
     }
 }
@@ -80,6 +105,7 @@ pub async fn run(cfg: &Config, cred: Option<Credential>, sys: &dyn System) -> Re
     }
     let services = cfg
         .hub_deploy
+        .as_ref()
         .ok_or_else(|| other("missing [hub_deploy]"))?;
     let stage = std::env::var_os("HGL_AI_DEPLOY_STAGE")
         .map(PathBuf::from)
@@ -108,14 +134,14 @@ pub async fn run(cfg: &Config, cred: Option<Credential>, sys: &dyn System) -> Re
         bus: &bus,
         host: &cfg.host,
         controller: cfg.controller()?,
-        lander: services.lander,
+        services,
         revision,
     };
     let mut deployer = Deployer {
         local,
         hub,
         record: record.unwrap_or_default(),
-        services,
+        services: services.clone(),
     };
     // Finish an interrupted change even if the scheduler is down.
     Box::pin(deployer.recover()).await?;
