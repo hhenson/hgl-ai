@@ -14,6 +14,7 @@ use hgl_ai_install::{
 use hgl_ai_proto::{Kind as NoteKind, Note, Seat, build::verdict_key};
 use std::collections::BTreeMap;
 
+mod owner;
 mod reconciliation;
 
 const SOL: (&str, &str) = ("r1", "gpt-6.2-sol");
@@ -27,6 +28,8 @@ struct Rig {
     lander: Bus,
     admin: hgl_ai_bus::Credential,
     coord: String,
+    console: String,
+    builder: String,
     _hub: Hub,
     _http: GitHttp,
     head: String,
@@ -48,6 +51,8 @@ impl Rig {
         let worker = users.issue("worker", Role::Seat, false).unwrap();
         let landing = users.issue("lander", Role::Lander, false).unwrap();
         let coord = users.issue("coord", Role::Coord, false).unwrap();
+        let console = users.issue("console", Role::Console, false).unwrap();
+        let builder = users.issue("builder", Role::Builder, false).unwrap();
         let auth = if accounts {
             Auth::Accounts(&users)
         } else {
@@ -113,6 +118,8 @@ impl Rig {
             lander,
             admin: hgl_ai_bus::parse_credential(&admin).unwrap().unwrap(),
             coord,
+            console,
+            builder,
             _hub: hub,
             _http: http,
             head,
@@ -143,7 +150,12 @@ impl Rig {
         self.review_for(7, head, reviewer).await;
     }
 
-    async fn review_for(&self, pr: u64, head: &str, (seat, model): (&str, &str)) {
+    async fn review_for(&self, pr: u64, head: &str, reviewer: (&str, &str)) {
+        self.review_at(pr, head, &self.fx.repos.base, reviewer)
+            .await;
+    }
+
+    async fn review_at(&self, pr: u64, head: &str, main: &str, (seat, model): (&str, &str)) {
         let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
         receipt.repo = self.fx.repo.into();
         receipt.pr = pr;
@@ -151,7 +163,7 @@ impl Rig {
         receipt.family = hgl_ai_proto::Family::Gpt;
         receipt.model = model.into();
         receipt.head = head.into();
-        receipt.main = self.fx.repos.base.clone();
+        receipt.main = main.into();
         let mut note = Note::new(
             receipt.reviewer.clone(),
             self.s.controller.clone(),
@@ -292,6 +304,10 @@ impl Rig {
     }
 
     async fn assert_once(&self) {
+        self.assert_once_for(&[7]).await;
+    }
+
+    async fn assert_once_for(&self, issues: &[u64]) {
         let main = assert_landed_once(&self.fx, 7, &self.fx.repos.base);
         assert_eq!(self.fx.repos.landings(), 1);
         assert_eq!(
@@ -318,8 +334,9 @@ impl Rig {
             notes
                 .iter()
                 .filter(|m| m.note.kind == NoteKind::Landed)
-                .count(),
-            1
+                .map(|m| m.note.issue)
+                .collect::<Vec<_>>(),
+            issues
         );
         assert_eq!(self.records().await[0]["state"], "landed");
     }

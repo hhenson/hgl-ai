@@ -94,6 +94,10 @@ struct GateLandingChecks<'a, F> {
 }
 
 impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
+    fn expected_tree(&self) -> Option<&str> {
+        self.checked_ask.as_ref()?.1.expected_tree()
+    }
+
     async fn check_stack(&self) -> Result<Option<String>> {
         let checked = Guarded::new(self.forge, self.guard);
         let preference = match self.guard.bus() {

@@ -15,6 +15,8 @@ pub(super) enum State {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Box<super::super::owner::Authority>>,
     pub stream: String,
     pub seq: u64,
     pub repo: String,
@@ -88,6 +90,7 @@ impl Record {
 
     pub fn new(ask: &LandAsk, now: DateTime<Utc>) -> Self {
         Self {
+            owner: ask.owner.clone(),
             stream: ask.stream.clone(),
             seq: ask.seq,
             repo: ask.repo.clone(),
@@ -114,7 +117,8 @@ impl Record {
     }
 
     pub fn matches(&self, ask: &LandAsk) -> bool {
-        self.stream == ask.stream
+        self.owner == ask.owner
+            && self.stream == ask.stream
             && self.seq == ask.seq
             && self.repo == ask.repo
             && self.pr == ask.pr
@@ -123,6 +127,7 @@ impl Record {
 
     pub fn done(&self) -> bool {
         matches!(self.state, State::Closed | State::Landed | State::HeadMoved)
+            || (self.owner.is_some() && self.state == State::Refused)
     }
 
     pub fn outstanding(&self) -> bool {
@@ -135,6 +140,7 @@ impl Record {
             let saved: Self = serde_json::from_str(&entry.value)
                 .map_err(|_| crate::invalid("invalid lander record"))?;
             if saved.key() != self.key()
+                || saved.owner != self.owner
                 || saved.repo != self.repo
                 || saved.pr != self.pr
                 || saved.head != self.head

@@ -415,12 +415,19 @@ fn each_removed_prerequisite_is_named() {
         let mut f = base.clone();
         f.pull.as_mut().unwrap().author = Some("HHenson".into());
         refused(&f, 7, Status::Fails, &format!("{at} the owner's"));
+        let authorized = |facts: &Facts| {
+            report_with_owner(facts, &Ok(Vec::new()), &shared(&c.repo), Some(Ok(())))
+        };
+        assert_eq!(line(&authorized(&f), 7).status, Status::Holds);
+        f.owner_question = Ok(Some("an owner question is open".into()));
+        assert_eq!(line(&authorized(&f), 7).status, Status::Fails);
 
         let mut f = base.clone();
         f.owner_question = Ok(Some("an owner question is open".into()));
         refused(&f, 7, Status::Fails, &format!("{at} owner question"));
 
         let ask = |head: &str| LandAsk {
+            owner: None,
             stream: "1".into(),
             repo: repo_key(&c.repo),
             pr: c.pr,

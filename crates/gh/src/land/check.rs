@@ -132,6 +132,8 @@ pub struct Report {
     pub lines: Vec<Line>,
     #[serde(skip)]
     sol: Option<policy::SolApproval>,
+    #[serde(skip)]
+    pub(super) owner_review: Option<[u8; 32]>,
 }
 
 impl Report {
@@ -154,7 +156,7 @@ impl Report {
 }
 
 /// A typed review receipt, as the gate reads it (PROTO-19), with its stream sequence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Review {
     pub seq: u64,
     pub reviewer: String,
@@ -168,7 +170,7 @@ pub struct Review {
 
 /// An architect's sign-off: a typed `signoff` receipt, or a note whose first line is
 /// `Signoff: REPO#PR`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Signed {
     /// Only a bound architect receipt can carry to a different head.
     pub typed: bool,
@@ -180,7 +182,7 @@ pub struct Signed {
 
 /// An architect's note whose first line is `Findings:`, `Signoff withheld:` or
 /// `Sign-off withheld:`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Objection {
     pub seq: u64,
     pub seat: String,
@@ -188,7 +190,7 @@ pub struct Objection {
 }
 
 /// What the controller's notes hold for one pull request.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Evidence {
     /// Unparseable review records must not turn an older clean into free capacity.
     pub unread: Vec<Option<String>>,
@@ -355,11 +357,31 @@ pub fn evidence(
     controller: &Seat,
     seats: &Seats,
 ) -> BTreeMap<(String, u64), Evidence> {
+    scoped_evidence(notes, owner, controller, seats, None)
+}
+
+fn scoped_evidence(
+    notes: impl IntoIterator<Item = StreamNote>,
+    owner: &str,
+    controller: &Seat,
+    seats: &Seats,
+    exact: Option<&super::owner::Target>,
+) -> BTreeMap<(String, u64), Evidence> {
     let mut out: BTreeMap<(String, u64), Evidence> = BTreeMap::new();
     for item in notes {
         let seq = item.seq;
         let note = &item.note;
         if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
+            // Keep findings and objections. No clean receipt on another
+            // head or reviewed main may carry into the owner decision.
+            if let Some(t) = exact
+                && r.pr == t.pr
+                && repo_key(&r.repo) == t.repo
+                && r.verdict == Verdict::Clean
+                && (r.head != t.head || r.main != t.main)
+            {
+                continue;
+            }
             let entry = out.entry((repo_key(&r.repo), r.pr)).or_default();
             let head = r.head.to_ascii_lowercase();
             match r.kind {
@@ -1250,13 +1272,14 @@ fn merges_line(f: &Facts) -> Line {
 }
 
 fn holds_line(f: &Facts, shared: &Shared) -> Line {
-    holds_status(&f.pull, &f.owner_question, shared)
+    holds_status(&f.pull, &f.owner_question, shared, false)
 }
 
 fn holds_status(
     pull: &Read<LandPull>,
     owner_question: &Read<Option<String>>,
     shared: &Shared,
+    owner_request: bool,
 ) -> Line {
     let mut fails = Vec::new();
     let mut missing = Vec::new();
@@ -1276,8 +1299,11 @@ fn holds_status(
             }
             match &p.author {
                 None => missing.push("author not read".into()),
-                Some(a) if a.eq_ignore_ascii_case(&shared.owner) => {
+                Some(a) if a.eq_ignore_ascii_case(&shared.owner) && !owner_request => {
                     fails.push(format!("the owner ({a}) wrote it"));
+                }
+                Some(a) if owner_request && !a.eq_ignore_ascii_case(&shared.owner) => {
+                    fails.push("owner request for a non-owner pull request".into());
                 }
                 Some(a) => held.push(format!("author {a}")),
             }
@@ -1484,8 +1510,32 @@ pub fn ready(f: &Facts, shared: &Shared) -> bool {
 
 /// The full report: 1 to 8 for `f`, and 9 over the repository's other open pull requests.
 pub fn report(f: &Facts, others: &Read<Vec<Facts>>, shared: &Shared) -> Report {
+    report_with_owner(f, others, shared, None)
+}
+
+fn report_with_owner(
+    f: &Facts,
+    others: &Read<Vec<Facts>>,
+    shared: &Shared,
+    owner: Option<Read<()>>,
+) -> Report {
     let required = f.rest.needs_receipt(shared.receipt);
     let (mut lines, _, selected) = decision(f, shared, required);
+    // Only this target may replace the author refusal. Peer and ordinary
+    // reports always use the original rule, including the batch decision.
+    let mut owner_review = None;
+    if let Some(validation) = owner {
+        lines[6] = match validation {
+            Ok(()) if required => {
+                if let (Ok(pull), Ok(authors)) = (&f.pull, &f.authors) {
+                    owner_review = Some(review_digest(pull, authors, f.simple, &f.evidence));
+                }
+                holds_status(&f.pull, &f.owner_question, shared, true)
+            }
+            Ok(()) => Line::new(7, Status::Fails, "owner request requires review"),
+            Err(reason) => Line::new(7, Status::Fails, reason),
+        };
+    }
     let mut ready_too = Vec::new();
     lines.push(match others {
         Err(e) => Line::new(
@@ -1580,6 +1630,7 @@ pub fn report(f: &Facts, others: &Read<Vec<Facts>>, shared: &Shared) -> Report {
             })
         });
     Report {
+        owner_review,
         sol,
         repo: f.repo.clone(),
         pr: f.pr,
@@ -1651,6 +1702,15 @@ pub(crate) async fn read_evidence(
     s: &Settings,
     seats: &Seats,
 ) -> Result<BTreeMap<(String, u64), Evidence>> {
+    read_scoped_evidence(bus, s, seats, None).await
+}
+
+async fn read_scoped_evidence(
+    bus: &Bus,
+    s: &Settings,
+    seats: &Seats,
+    exact: Option<&super::owner::Target>,
+) -> Result<BTreeMap<(String, u64), Evidence>> {
     let read = s.review_inboxes();
     let mut notes = Vec::new();
     let mut from = 1;
@@ -1662,7 +1722,13 @@ pub(crate) async fn read_evidence(
             None => break,
         }
     }
-    Ok(evidence(notes, &s.owner, &s.controller, seats))
+    Ok(scoped_evidence(
+        notes,
+        exact.map_or(&s.owner, |t| s.owner_for(&t.repo)),
+        &s.controller,
+        seats,
+        exact,
+    ))
 }
 
 /// The live hosts that serve the given seat.
@@ -2345,6 +2411,60 @@ pub(crate) mod dispatch_fixture {
     }
 }
 
+// Head, base, tree and gate settings are fixed throughout an attempt. Bind
+// the mutable review inputs (including objections and sign-off) to the
+// exact decision without fetching Git history again under the push fence.
+fn review_digest(p: &LandPull, authors: &[Family], simple: bool, evidence: &Evidence) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let data = serde_json::to_vec(&(&p.branch, &p.labels, authors, simple, evidence))
+        .expect("review evidence encodes");
+    Sha256::digest(data).into()
+}
+
+async fn current_review(
+    forge: &impl Forge,
+    s: &Settings,
+    bus: &Bus,
+    work: &super::owner::Registration,
+    p: &LandPull,
+    hosts: &[HostRecord],
+) -> Result<Option<[u8; 32]>> {
+    let t = &work.target;
+    if !Box::pin(work.matches(forge, s, p)).await? || !crate::authors::registered(bus, t).await? {
+        return Ok(None);
+    }
+    let bound = crate::authors::bound(bus, &t.repo, t.pr, &p.branch, None).await?;
+    let simple = policy::gpt(&bound.families)
+        && Box::pin(policy::simple(
+            forge,
+            s,
+            &t.repo,
+            t.pr,
+            &bound.tasks,
+            Some(&t.main),
+            &t.head,
+        ))
+        .await?;
+    let mut evidence = Box::pin(read_scoped_evidence(
+        bus,
+        s,
+        &Seats::from_hosts(hosts),
+        Some(t),
+    ))
+    .await?
+    .remove(&(t.repo.clone(), t.pr))
+    .unwrap_or_default();
+    evidence
+        .reviews
+        .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
+    let list = Box::pin(forge.review_threads(&t.repo, t.pr)).await?;
+    let threads = crate::gate::unresolved_threads(&list, &s.review_bot);
+    if threads.other > 0 || threads.bot_at(&t.head) > 0 || !Box::pin(t.protected(bus, s)).await? {
+        return Ok(None);
+    }
+    Ok(Some(review_digest(p, &bound.families, simple, &evidence)))
+}
+
 /// Repeat items 1 and 7 after staging, using the same label and host scope.
 pub(crate) async fn before_dispatch<F: Forge>(
     forge: &F,
@@ -2361,12 +2481,11 @@ pub(crate) async fn before_dispatch<F: Forge>(
     let forge = crate::forge::Guarded::new(forge, guard);
     let repo = &target.repo;
     let rules = s.gate_rules(repo);
-    let pull = Ok(forge.land_pull(repo, target.number).await?);
-    let question = read_question(&forge, s, bus, repo, &rules, &pull).await;
-    let confirmed = ask
-        .confirm(s, bus, repo, target.number, &target.head, main)
-        .await?;
-    let hosts = bus.hosts().await?;
+    let mut pull = Ok(Box::pin(forge.land_pull(repo, target.number)).await?);
+    let mut question = Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await;
+    let (confirmed, owner) =
+        Box::pin(ask.confirm(s, bus, repo, target.number, &target.head, main)).await?;
+    let mut hosts = bus.hosts().await?;
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::BEFORE_GUARD).await;
     guard.check("dispatching the checked Land ask").await?;
@@ -2386,16 +2505,36 @@ pub(crate) async fn before_dispatch<F: Forge>(
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
     guard.check("dispatching the checked Land ask").await?;
+    if let Some(a) = &owner {
+        let fresh = Box::pin(forge.land_pull(repo, target.number)).await?;
+        hosts = bus.hosts().await?;
+        let review = Box::pin(current_review(&forge, s, bus, &a.work, &fresh, &hosts)).await?;
+        if review.is_none()
+            || review != ask.owner_review
+            || Box::pin(forge.land_pull(repo, target.number)).await? != fresh
+        {
+            return Err(Error::LandingStopped(
+                "owner landing protection changed".into(),
+            ));
+        }
+        pull = Ok(fresh);
+        question = Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await;
+    }
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     let (stream, first, last) = bus.notes_window().await?;
-    if (stream, last) != confirmed || !(first..=last).contains(&ask.seq) {
+    if (stream, last) != confirmed
+        || !(first..=last).contains(&ask.seq)
+        || ask
+            .owner
+            .is_some_and(|(registration, _)| registration < first)
+    {
         return Err(Error::LandingStopped(
             "Notes changed before dispatch".into(),
         ));
     }
     for line in [
         pull_status(&pull, Some(&target.head)),
-        holds_status(&pull, &question, &shared),
+        holds_status(&pull, &question, &shared, owner.is_some()),
     ] {
         if line.status != Status::Holds {
             return Err(Error::LandingStopped(line.text()));
@@ -2625,6 +2764,7 @@ async fn scan(
 ) -> Result<(Report, Option<&'static str>)> {
     let asked = asked.map(str::to_ascii_lowercase);
     let rules = s.gate_rules(repo);
+    let owner = target.as_ref().and_then(|_| asks.first()?.owner.clone());
     let hosts = bus.hosts().await?;
     let shared = shared_facts(bus, s, repo, &rules, &hosts, asks).await?;
     // Reuse the service's acknowledgement read. A second pull read here
@@ -2634,7 +2774,13 @@ async fn scan(
         None => forge.land_pull(repo, pr).await?,
     };
     let open = forge.open_pr_heads(repo).await.map_err(|e| reason(&e));
-    let evidence = read_evidence(bus, s, &Seats::from_hosts(&hosts)).await?;
+    let evidence = read_scoped_evidence(
+        bus,
+        s,
+        &Seats::from_hosts(&hosts),
+        owner.as_ref().map(|a| &a.work.target),
+    )
+    .await?;
 
     let url = s.clone_url_for(repo);
     let auth = crate::forge::fetch_auth(forge.git_read_token(), s, repo);
@@ -2671,6 +2817,35 @@ async fn scan(
             (main, git)
         }
     };
+    let validation = if let Some(a) = owner {
+        let t = &a.work.target;
+        let exact_tree = match &git {
+            Ok(dir) if main.as_ref() == Ok(&t.main) => {
+                history::merge_tree(dir.path(), &t.main, &t.head).await?
+                    == Prediction::Clean(t.tree.clone())
+            }
+            _ => false,
+        };
+        Some(
+            if bus.credential_role() != Some("lander")
+                || t.repo != repo
+                || t.pr != pr
+                || asked.as_ref() != Some(&t.head)
+                || !a.work.matches(forge, s, &target).await?
+                || !crate::authors::registered(bus, t).await?
+            {
+                Err("owner attribution or task missing".into())
+            } else if !exact_tree {
+                Err("owner request base or tree changed".into())
+            } else if !t.protected(bus, s).await? {
+                Err("owner request requires exact protected Linux and macOS passes".into())
+            } else {
+                Ok(())
+            },
+        )
+    } else {
+        None
+    };
     let gather = Gather {
         preference,
         forge,
@@ -2683,9 +2858,7 @@ async fn scan(
         evidence: &evidence,
         rules,
     };
-    let facts = gather
-        .facts(pr, asked, Ok(target), FactsScope::Land)
-        .await?;
+    let facts = Box::pin(gather.facts(pr, asked, Ok(target), FactsScope::Land)).await?;
     let others = match open {
         Err(e) => Err(e),
         Ok(open) if open.len() >= OPEN_LIST_PAGE => Err(format!(
@@ -2697,9 +2870,7 @@ async fn scan(
             for other in open.iter().filter(|o| o.number != pr) {
                 let pull = gather.pull(other.number).await;
                 others.push(
-                    gather
-                        .facts(other.number, None, pull, FactsScope::Land)
-                        .await?,
+                    Box::pin(gather.facts(other.number, None, pull, FactsScope::Land)).await?,
                 );
             }
             Ok(others)
@@ -2741,7 +2912,10 @@ async fn scan(
         })
         .or_else(|| others.is_err().then_some("forge pull list"))
         .or_else(|| shared.holds.is_err().then_some("hub"));
-    Ok((report(&facts, &others, &shared), unread))
+    Ok((
+        report_with_owner(&facts, &others, &shared, validation),
+        unread,
+    ))
 }
 
 #[cfg(test)]

@@ -52,6 +52,7 @@ impl Bus {
         let verdicts = self.store(&self.verdicts, KV_VERDICTS).await?;
         let mut subjects: Vec<_> = inboxes.iter().map(Seat::subject).collect();
         subjects.push(Seat::new("operator").expect("operator").subject());
+        subjects.push(Seat::new("lander").expect("lander").owner_subject());
         subjects.push(Seat::broadcast().subject());
         subjects.sort();
         subjects.dedup();

@@ -13,6 +13,7 @@
 pub mod check;
 pub mod citations;
 pub(crate) mod history;
+pub mod owner;
 pub mod queue;
 pub mod service;
 

@@ -1,5 +1,5 @@
-//! Land asks trigger the delegated operation. Neither a note nor a service
-//! checkpoint supplies landing options, a base, or evidence for the gate.
+//! Ordinary Land asks trigger the delegated operation. The separate owner
+//! request pins its inputs. Neither path can supply a gate verdict.
 use super::*;
 use crate::exec::GhCli;
 use crate::progress::SubmissionId;
@@ -98,6 +98,8 @@ async fn stopped(bus: &Bus, repo: &str, stage: &progress::Staged) -> Result<bool
 /// Revalidate the trigger after staging, just before committing to dispatch.
 #[derive(Debug, Clone, Copy)]
 pub struct CheckedAsk {
+    pub(super) owner_review: Option<[u8; 32]>,
+    pub(super) owner: Option<(u64, [u8; 40])>,
     head: [u8; 40],
     main: [u8; 40],
     stream: i128,
@@ -105,6 +107,12 @@ pub struct CheckedAsk {
 }
 
 impl CheckedAsk {
+    pub(crate) fn expected_tree(&self) -> Option<&str> {
+        self.owner
+            .as_ref()
+            .map(|(_, tree)| std::str::from_utf8(tree).expect("validated SHA"))
+    }
+
     pub(crate) fn key(self) -> String {
         record::key(&self.stream.to_string(), self.seq)
     }
@@ -122,22 +130,38 @@ impl CheckedAsk {
         pr: u64,
         head: &str,
         main: &str,
-    ) -> Result<(String, u64)> {
+    ) -> Result<((String, u64), Option<Box<owner::Authority>>)> {
         let stream = self.stream.to_string();
         let mut history = queue::History::from_ask(stream.clone(), self.seq);
-        let view = history.refresh(bus, s).await?;
+        let view = if self.owner.is_some() {
+            history.service_view(bus, s).await?
+        } else {
+            history.refresh(bus, s).await?
+        };
+        let ask = view
+            .asks
+            .into_iter()
+            .find(|a| a.seq == self.seq && a.repo == repo && a.pr == pr && a.head == head)
+            .ok_or_else(|| Error::LandingStopped("Land ask withdrawn".into()))?;
         if self.head != head.as_bytes()
             || self.main != main.as_bytes()
             || !view.caught_up
             || view.stream != stream
-            || !view
-                .asks
-                .iter()
-                .any(|a| a.seq == self.seq && a.repo == repo && a.pr == pr && a.head == head)
+            || ask
+                .owner
+                .as_ref()
+                .map(|a| (a.registration, a.work.target.tree.as_str()))
+                != self
+                    .owner
+                    .map(|(seq, _)| (seq, self.expected_tree().expect("owner tree")))
+            || ask
+                .owner
+                .as_ref()
+                .is_some_and(|a| a.work.target.main != main)
         {
             return Err(Error::LandingStopped("Land ask changed".into()));
         }
-        Ok(history.position())
+        Ok((history.position(), ask.owner))
     }
 }
 
@@ -165,21 +189,30 @@ pub async fn recovery_pending(bus: &Bus, settings: &Settings, repo: &str) -> Res
     if !bus.landing_prs(repo).await?.is_empty() {
         return Ok(true);
     }
+    let mut finished = BTreeMap::new();
     for (key, _, value) in bus.landing_records().await? {
         let record = Record::decode(&key, &value)?;
         if record.repo == repo && record.outstanding() {
             return Ok(true);
+        }
+        if record.repo == repo && record.owner.is_some() && record.done() {
+            finished.insert(key, record);
         }
     }
     // An unprocessed ask has no record. Refused and waiting asks can
     // become eligible without another note. Require explicit withdrawal
     // even if a forge read would hide an ask from `land pending`.
     let mut history = queue::History::default();
-    let view = history.refresh(bus, settings).await?;
+    let view = history.service_view(bus, settings).await?;
     if !view.caught_up || bus.notes_tail().await? != history.position() {
         return Err(crate::invalid("Land ask history changed during handover"));
     }
-    Ok(view.asks.iter().any(|ask| ask.repo == repo))
+    Ok(view.asks.iter().any(|ask| {
+        ask.repo == repo
+            && !finished
+                .get(&record::key(&ask.stream, ask.seq))
+                .is_some_and(|r| r.matches(ask))
+    }))
 }
 
 type Errors = BTreeSet<&'static str>;
@@ -318,7 +351,7 @@ impl<'a> Service<'a> {
         errors: &mut Errors,
     ) -> Batches {
         let mut batches = Batches::new();
-        let Ok(view) = history.refresh(self.bus, self.s).await else {
+        let Ok(view) = Box::pin(history.service_view(self.bus, self.s)).await else {
             errors.insert("fold");
             return batches;
         };
@@ -342,7 +375,11 @@ impl<'a> Service<'a> {
                 errors.insert("lander records");
                 continue;
             };
-            if (r.stream != view.stream || r.seq < view.first) && !r.outstanding() {
+            // Preserve the owner's authorization and outcome past Notes retention.
+            if r.owner.is_none()
+                && (r.stream != view.stream || r.seq < view.first)
+                && !r.outstanding()
+            {
                 // Delete only the inactive revision in this snapshot.
                 if self.bus.retire_landing_record(&key, rev).await.is_err() {
                     errors.insert("hub");
@@ -432,7 +469,7 @@ struct Attempt<'a> {
 }
 
 enum Preflight {
-    Eligible,
+    Eligible(Option<[u8; 32]>),
     Acknowledged,
     Deferred,
 }
@@ -576,10 +613,15 @@ impl Attempt<'_> {
         }
         r.main = report.main.clone();
         if let Some((state, why)) = deferral(&report) {
+            let state = if trigger.owner.is_some() {
+                State::Refused
+            } else {
+                state
+            };
             r.finish(s, bus, now(), state, &why).await?;
             return Ok(Preflight::Deferred);
         }
-        Ok(Preflight::Eligible)
+        Ok(Preflight::Eligible(report.owner_review))
     }
 
     async fn locked(
@@ -717,9 +759,10 @@ impl Attempt<'_> {
                 Err(e) => return Err(e),
             }
         }
+        let mut owner_review = None;
         if let Some(trigger) = ask {
             match Box::pin(self.fresh_preflight(&forge, r, trigger, resume)).await? {
-                Preflight::Eligible => {}
+                Preflight::Eligible(review) => owner_review = review,
                 Preflight::Acknowledged => ask = None,
                 Preflight::Deferred => return Ok(()),
             }
@@ -757,6 +800,18 @@ impl Attempt<'_> {
         r.save(bus).await?;
         let checked_ask = if ask.is_some() {
             Some(CheckedAsk {
+                owner_review,
+                owner: r.owner.as_ref().map(|a| {
+                    (
+                        a.registration,
+                        a.work
+                            .target
+                            .tree
+                            .as_bytes()
+                            .try_into()
+                            .expect("validated tree"),
+                    )
+                }),
                 head: r.head.as_bytes().try_into().expect("validated SHA"),
                 main: main.as_bytes().try_into().expect("validated SHA"),
                 stream: r
@@ -778,6 +833,7 @@ impl Attempt<'_> {
             checked_ask,
         };
         let opts = LandOpts {
+            closes: r.owner.as_ref().map(|a| a.work.target.task),
             gate: Opts {
                 pinned_main: Some(main.as_bytes().try_into().expect("validated SHA")),
                 checked_ask,
