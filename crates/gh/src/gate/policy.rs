@@ -133,11 +133,12 @@ pub(crate) enum Model {
 impl Model {
     /// Recognition at the gate does not put Neon in the automatic GPT review pool.
     pub fn receipt(family: Family, model: &str) -> Option<Self> {
-        if family == Family::Gemini && model == "gemini-4-neon" {
-            Some(Self::Neon)
-        } else {
-            Self::parse(family, model)
+        if family == Family::Gemini {
+            let version = model.strip_prefix("gemini-")?.strip_suffix("-neon")?;
+            return (!version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+                .then_some(Self::Neon);
         }
+        Self::parse(family, model)
     }
 
     pub fn serves(self, hosts: &[hgl_ai_proto::HostRecord], seat: &hgl_ai_proto::Seat) -> bool {

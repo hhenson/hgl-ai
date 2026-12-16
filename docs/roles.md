@@ -473,8 +473,8 @@ In practice:
     ROLE-11, a clean Sol receipt triggers Astra (r5, r6, r18). Manual pools use
     the same order. No Gemini review is required.
   - One reviewed `[github.gate.<repo>.neon_first]` entry can substitute Gemini
-    `gemini-4-neon` for Sol on GPT work (#2324). Set `pr`, full `head`, controller
-    question `thread` and verbatim `owner_answer` only after reviewing the owner's
+    Neon for Sol on GPT work (#2324). Set `pr`, full `head`, exact Neon `model`,
+    controller question `thread` and verbatim `owner_answer` only after reviewing the owner's
     explicit authorization for that head. The gate checks the console's answered
     question for that PR, full head in question or context, and exact free-text
     answer. A new head needs its own authorization. A distinct, later Astra

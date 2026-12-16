@@ -12,6 +12,7 @@ fn grant(r: &Rig) -> NeonFirst {
     NeonFirst {
         pr: 7,
         head: r.head.clone(),
+        model: MODEL.into(),
         thread: THREAD.into(),
         owner_answer: ANSWER.into(),
     }
@@ -108,6 +109,10 @@ async fn neon_first_requires_the_reviewed_head_and_console_answer_at_both_gates(
         }),
         Some(NeonFirst {
             owner_answer: "Neon".into(),
+            ..authorized.clone()
+        }),
+        Some(NeonFirst {
+            model: "gemini-4-carbon".into(),
             ..authorized.clone()
         }),
     ] {

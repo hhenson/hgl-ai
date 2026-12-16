@@ -189,6 +189,7 @@ impl HostedChecks {
 pub struct NeonFirst {
     pub pr: u64,
     pub head: String,
+    pub model: String,
     pub thread: String,
     pub owner_answer: String,
 }

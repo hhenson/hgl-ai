@@ -13,6 +13,7 @@ use crate::{Result, Settings};
 #[derive(Debug, Clone)]
 pub(crate) struct NeonFirst {
     head: String,
+    model: String,
     pub thread: String,
     finals: BTreeMap<String, String>,
 }
@@ -35,6 +36,7 @@ impl NeonFirst {
         if grant.pr != pr
             || grant.head != head
             || check_head(head).is_err()
+            || Model::receipt(Family::Gemini, &grant.model) != Some(Model::Neon)
             || !grant.thread.starts_with("q-")
             || hgl_ai_owner::check_id(&grant.thread).is_err()
         {
@@ -49,6 +51,7 @@ impl NeonFirst {
         let hosts = bus.dispatch_hosts(chrono::Utc::now()).await?;
         Ok(Some(Self {
             head: head.into(),
+            model: grant.model.clone(),
             thread: grant.thread.clone(),
             finals: high_astra(&hosts),
         }))
@@ -57,7 +60,7 @@ impl NeonFirst {
     pub(super) fn eligible(&self, head: &str, reviewer: &str, family: Family, model: &str) -> bool {
         self.head == head
             && match Model::receipt(family, model) {
-                Some(Model::Neon) => true,
+                Some(Model::Neon) => self.model == model,
                 Some(Model::Astra) => self.finals.get(reviewer).is_some_and(|m| m == model),
                 _ => false,
             }
@@ -125,6 +128,7 @@ mod tests {
         let grant = Grant {
             pr: 7,
             head: HEAD.into(),
+            model: NEON.into(),
             thread: "q-1234abcd".into(),
             owner_answer: "Use AGY Neon for this review".into(),
         };
@@ -157,6 +161,7 @@ mod tests {
     fn neon_first_is_exact_distinct_and_never_sol_only() {
         let approval = NeonFirst {
             head: HEAD.into(),
+            model: NEON.into(),
             thread: "q-1234abcd".into(),
             finals: BTreeMap::from([("r2".into(), ASTRA.into())]),
         };
@@ -179,6 +184,7 @@ mod tests {
         for rejected in [
             judge(Family::Gemini, NEON, "r2", true),
             judge(Family::Gpt, NEON, "r1", true),
+            judge(Family::Gemini, "gemini-5-neon", "r1", true),
             judge(Family::Gemini, "gemini-4-carbon", "r1", true),
             judge(Family::Gemini, NEON, "r1", false),
         ] {
