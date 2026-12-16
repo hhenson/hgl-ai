@@ -326,16 +326,18 @@ repository per day.
   Use a current PR or unpaired task number in this repository. The dispatcher
   attests to the fault and remedy. Priority and preferences grant no exception.
   Both reasons enter `decisions.log` before publication. Count admitted fixes.
-- Keep the feature intake pause through owner-controlled activation. After
-  deploying the coordinator and dispatchers and publishing the runbook, compare
-  `hgl-ai state get caps` and `hgl-ai gh pick-worker --json REPO ISSUE` on a
-  matching profile against open forge PRs by author and live assignments.
-  Match by PR number or local branch. Verify unpaired issue states directly.
-  In hgl-ai, closed #1762 and #2248 must be absent even with trees registered.
-  Check a clean wait at cap, withdrawal, corrected Ready and one landing.
-  Require fresh review and gate evidence on affected trees. Report worker
-  totals, owner PRs, landed work over the interval and concrete exceptions.
-  Keep reconciling manually until the owner verifies deployment.
+- For #2268 keep feature intake paused. Until verified handover the operator
+  deploys through the existing reviewed management path. The controller verifies
+  a fresh `hgl-ai state get caps` row and `hgl-ai gh pick-worker --json REPO ISSUE`
+  counts and refusals against the forge and live assignments. Match by PR number
+  or local branch and verify unpaired issue states directly.
+  At cursor 104192 the old hgl-ai count was 18/8. Exclude four owner PRs and
+  closed #1762, include clean #2281 and #2230, and expect 15/8 (four worker PRs
+  plus eleven unpaired assignments). Recalculate against current work on deploy.
+  Closed #1762 and #2248 must be absent even with trees registered. Verify refusal
+  at cap through withdrawal and corrected Ready, then one release per landing.
+  Require fresh review and gate evidence on affected trees. Reconcile manually
+  until the controller verifies the live results.
 - On each complete PR observation the coordinator checks each repository in
   `[fleet.open_prs]`. Below cap, a free implementor in the configured pool starts
   a repository incident. Optional `[fleet.intake_seats]` entries narrow the pool

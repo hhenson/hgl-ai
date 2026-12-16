@@ -323,10 +323,8 @@ pub fn render(cfg: &crate::Config) -> String {
         );
     }
     s.push_str(
-        "- ROLE-26 (#2268) holds each worker slot through landing or explicit closure, \
-         including clean and withdrawn work. Respect intake pauses. Report held work and caps, \
-         owner PRs separately, actual landings this interval and justified exceptions. \
-         Only current landing fixes may use --over-cap or --second-task, each with \
+        "- Report held work and caps, owner PRs separately, actual landings this interval \
+         and justified exceptions. For --over-cap and --second-task use \
          'landing general | current fault | concrete fix' or 'landing #N | current blocker | concrete fix'.\n",
     );
     let pool = &cfg.github.implementor_pool;
