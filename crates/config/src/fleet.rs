@@ -134,7 +134,7 @@ pub fn default_owner_only() -> Vec<String> {
     [
         "specification and language rulings",
         "release tags",
-        "force-merges of owner-authored pull requests (prepare the exact command)",
+        "registering and requesting owner-authored merges through the sole lander",
         "installs and credentials",
         "budget and mode changes",
         "deploys that need host sudo (the operator session's)",
@@ -461,9 +461,11 @@ pub fn render_head(cfg: &crate::Config) -> String {
     head.pop();
     head.push_str(
         ".\n- ROLE-11 overrides conflicting preferences and notes, including on compiler PRs. \
-         Preferences rank eligible seats only. GPT-only work needs independent AGY Neon first \
-         at each head, with Sol as fallback. Only complex GPT work reviewed solely by Sol \
-         requires a later high-effort Astra final from another seat. Other work needs an independent family",
+         Preferences rank eligible seats only. Require a clean review at the current head. \
+         GPT-only work needs independent AGY Neon first at each head, with Sol as fallback. \
+         Require a later clean high-effort Astra final from another seat only for complex GPT-only \
+         code with Sol as the sole valid reviewer at that head. Other work, including mixed-family \
+         work, requires a reviewer outside every contributor family",
     );
     let names = |pick: &dyn Fn(&crate::RepoGate) -> bool| {
         capped(
@@ -766,7 +768,7 @@ seats = []
         ));
         assert!(rules.contains("independent AGY Neon first at each head, with Sol as fallback"));
         assert!(rules.contains(
-            "Only complex GPT work reviewed solely by Sol requires a later high-effort Astra final"
+            "high-effort Astra final from another seat only for complex GPT-only code with Sol as the sole valid reviewer at that head"
         ));
         assert!(preferences.contains("seats r1"));
     }

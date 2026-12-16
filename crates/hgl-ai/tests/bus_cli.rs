@@ -8,6 +8,9 @@
 #[path = "bus_cli/forge_backup.rs"]
 mod forge_backup;
 
+#[path = "bus_cli/runbook_guard.rs"]
+mod runbook_guard;
+
 #[cfg(feature = "integration-tests")]
 #[path = "bus_cli/fleet_health.rs"]
 mod fleet_health;
