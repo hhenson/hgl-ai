@@ -87,9 +87,9 @@ hgl-ai gh approve|sendback REPO PR HEAD --body-file F   one forge comment, then 
 hgl-ai build run REPO --platform P --head SHA --base main --issue PR [--detach]
                                         run a recipe build of the head merged onto forge main
                                         (non-verdict; use `build gate` for BUILD-15 verdicts)
-hgl-ai build gate REPO PR               check the queue position or build on main outside the queue
+hgl-ai build gate REPO PR               can dispatch on main outside the queue (see Controller step 1)
 hgl-ai build gate REPO --ahead PR... [--wait]
-                                        pin PR@HEAD in delivery order (see Controller step 1)
+                                        pin PR@HEAD for readmission or manual projection
 hgl-ai build recipe history|export REPO the recipe revisions; the newest one's text
 hgl-ai gh batch open REPO PR@HEAD ... --with-clean REASON
                                         a landing batch of clean PRs; records the exception
@@ -143,8 +143,9 @@ Use the JSON body below for `receipt`.
   including review-clean and build/gate/landing waits. The controller balances new
   implementation against landings and downstream capacity. Only recorded fixes
   for a current general or specific landing blocker may exceed caps. On Ready,
-  stack PRs in delivery order and resolve conflicts early; preserve exact-head
-  review and exact-tree gate requirements. This supersedes early slot release.
+  stack PRs in delivery order and resolve conflicts early. The controller updates
+  `train.order.<repo>` through `hgl-ai gh train order REPO` on Ready, withdrawal
+  and reorder (runbook, Stack on Ready). Record exact heads separately.
   If integration requires fundamental rework, remove the item from the landing
   stack and return it for correction while retaining its work slot. Restack affected
   successors, block dependent items and refresh affected evidence. On a new
@@ -244,15 +245,29 @@ the exact head on current forge `main`:
    With `ahead` enabled, wait for an ordinary clean successor's projection.
    An out-of-queue request can start a standalone build. For a successor,
    request standalone checks only if `coord.ahead.<repo>` shows a projected
-   gate failure still awaiting readmission. First verify a later clean receipt
-   at the exact head and confirm current forge `main`. Ask for missing checks
-   on that head merged onto `main` alone with `hgl-ai build gate REPO --ahead PR@HEAD`
+   gate failure still awaiting readmission. Before requesting or retrying,
+   verify withdrawal and dependency holds are resolved and no other hold remains.
+   Verify a later clean receipt at the exact head and confirm current forge
+   `main`. Ask only for missing checks on that head merged onto `main` alone
+   with `hgl-ai build gate REPO --ahead PR@HEAD`
    (one pin), even with `at_ready` disabled. Recheck the head, main and tree
    before counting those passes.
-   For delivery, including after readmission, verify the selected position,
-   prefix heads and exact tree. Wait for that projection with `ahead` enabled.
-   With it disabled, supply the full verified prefix in order. Pin each head
-   with `hgl-ai build gate REPO --ahead PR@HEAD...`. Use `hgl-ai build gate REPO PR`
+   A stored standalone `fail` persists. For a retryable fault, retain passing
+   platforms and follow BUILD-15 in `docs/build.md`. Rerun the failed platform
+   with `hgl-ai build run REPO --platform PLATFORM --issue PR --head HEAD --base BASE --builder LABEL`
+   using the failed job's exact base SHA, a builder supporting #2190 and all
+   applicable steps without filters.
+   Require gate-confirmed supersession with authenticated completions for both
+   jobs and a later builder delivery passing on the same PR, head, base, tree,
+   recipe and platform. Cite the passing ID for that pair only.
+   For delivery, including after readmission or supersession, verify the selected
+   position, prefix heads and exact delivery tree. With `ahead` enabled, verify
+   `coord.ahead.<repo>` consumed the current order, train and queue revisions
+   as in Stack on Ready. Follow matching jobs read-only with `hgl-ai build list`
+   and `hgl-ai build status ID`. Never poll delivery with `build gate`, even
+   pinned. A changed projection can dispatch on main alone. Wait if unsettled.
+   With `ahead` disabled, supply the full verified prefix in order using
+   `hgl-ai build gate REPO --ahead PR@HEAD...` or use `hgl-ai build gate REPO PR`
    for independent clean PRs on `main`. In both phases reuse matching passes
    and pending builds for the same tree, platform and active recipe. Skip local
    verdicts only when every changed path matches `verdicts_skip_paths`.

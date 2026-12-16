@@ -193,9 +193,11 @@ In practice:
   brings up to date can keep its parent's receipt if the merge only brings in
   changes from `main` in unrelated files and outside global paths.
   The actual head must pass ROLE-20.
-  Before each hgl-ai landing, the controller runs `hgl-ai build gate REPO PR` (or
-  `hgl-ai build gate REPO --ahead PR...` for queued clean pull requests) so the
-  builders judge the repository's applicable BUILD-15 verdicts (linux and macOS for
+  With `ahead` enabled, the controller follows the coordinator's delivery jobs
+  read-only. A `build gate` poll can dispatch a standalone build if the queue
+  changes. The [receipt procedure](../skill/controller-runbook.md) covers
+  ejection recovery with `ahead` enabled and manual projection with it disabled.
+  Before landing, verify the applicable BUILD-15 verdicts (Linux and macOS for
   hgl-ai, unless every changed path matches `verdicts_skip_paths`) on a trial merge
   of the exact head onto current forge `main` under the current recipe.
   The forge runs no hosted checks; these local gate verdicts are the pull request's
@@ -372,8 +374,10 @@ In practice:
   "The other thing we were doing is stacking prs as they were marked as ready
   to ensure that the merge conflicts could be handled as soon as possible."
   On Ready, add the PR to the repository's linear delivery stack on current main
-  and its predecessor. Record the order and exact heads. Surface conflicts then
-  and route focused resolution to the author; refresh affected successors when a
+  and its predecessor. Record exact heads and maintain `train.order.<repo>` with
+  `hgl-ai gh train order` on entry, withdrawal and reorder. Verify the coordinator
+  consumed that revision before relying on its projection. Surface conflicts then
+  and route focused resolution to the author. Refresh affected successors when a
   predecessor changes or lands. Each unlanded element retains its work slot.
   Gate each element at its final restacked tree; avoid independent full gates for
   colliding branches that still need restacking. Apply ROLE-11 to carry eligibility
@@ -384,11 +388,13 @@ In practice:
   Record the withdrawal, reason, exact head and dependent successors so later
   sweeps cannot reuse the old Ready. Withdraw any asks that include its work,
   including dependent or batch asks. Keep withdrawn items and blocked dependents
-  out of landing and batch candidates. It retains its work slot. Restack affected
-  successors without the item. Successors
-  that depend on it remain blocked. Invalidate affected stack-tree evidence. After
-  correction, re-enter only on a new canonical Ready at the corrected exact head
-  with the required review and gates. Independent items may proceed on their corrected stack trees.
+  out of landing and batch candidates. Retain the item's work slot. Restack
+  successors without it, keep dependents blocked and invalidate affected evidence.
+  On a new canonical Ready at the corrected head, verify the restack and resolve
+  direct and transitive dependencies. Clear only resolved withdrawal holds for
+  projection, preserving other holds. Land and batch selection require exact-head
+  ROLE-11 reviews and exact-tree BUILD-15 protection. Independent items may
+  proceed on their corrected stack trees.
 - **Endorsed behaviour is recorded (owner 2026-12-11).** When the owner approves of
   something a role did, as well as when he corrects one, the seat that hears it
   records it for every role: a rule in this file (or the role's runbook) with the
