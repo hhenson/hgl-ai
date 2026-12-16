@@ -345,10 +345,10 @@ docs/roles.md	gemini-4-neon	1	deployment	Operator guidance embeds a deployment v
 docs/roles.md	gpt-6-luna	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	gpt-6.2-astra	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	gpt-6.2-sol	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/roles.md	hgl-compiler	3	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+docs/roles.md	hgl-compiler	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	hgl_core	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	hgl_spec	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/roles.md	hgraph	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
+docs/roles.md	hgraph	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/roles.md	r1	1	protocol	r1 is an existing quoted protocol/documentation example in docs/roles.md, not a deployment route
 docs/roles.md	triage	1	protocol	triage is a protocol role or documentation label in docs/roles.md; only routing identities are deployment settings
 docs/roles.md	w1	1	protocol	w1 is an existing quoted protocol/documentation example in docs/roles.md, not a deployment route
