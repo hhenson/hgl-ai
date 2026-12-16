@@ -15,18 +15,20 @@ read hgl-ai's `docs/install.md` and `docs/release-back-install.md`.
 1. Check that the intended PRs are merged. Record landed Forge main, its
    tree, pinned shared sources, and the candidate version. Read both the
    actual public tags and the published package versions before settling
-   the version. Hgraph uses the bare version tag. Repositories that take
-   their version from a landed manifest need that version change landed
-   first.
-2. Reuse matching checks and record what each one covered. For hgraph
-   0.9.36 (#2185), Windows CPython 3.12 covered exact-tree local smoke.
+   the version. The C++ runtime uses the bare version tag. Repositories
+   that take their version from a landed manifest need that version
+   change landed first.
+2. Reuse matching checks and record what each one covered. For the C++
+   runtime's 0.9.36 cut (issue #2185 in that repository), Windows CPython
+   3.12 covered exact-tree local smoke.
    Keep native, applicable sanitizer, audit, packaging, install and consumer,
    docs and performance evidence under the release contract. Check hosted
    CPython 3.12, 3.13 and 3.14 on supported wheel platforms.
 3. For downstream work, identify the dependency release and its SDK or
-   source provenance. Hgraph publication comes before incorporating its
-   release in hgl-compiler. Verify the installed SDK/source identity
-   before using it in compiler builds, examples, and the release README.
+   source provenance. Publication of the C++ runtime comes before
+   incorporating its release in the compiler repository. Verify the
+   installed SDK/source identity before using it in compiler builds,
+   examples, and the release README.
 
 ## Sync, tag, and publish
 
@@ -40,14 +42,14 @@ read hgl-ai's `docs/install.md` and `docs/release-back-install.md`.
   and Forge public refs, before tagging. Never use direct sync here.
 - For direct sync use the owner-authorized full-history helper. Include
   required shared repositories before a wrapper that pins them. Inspect
-  the helper and dry run. For the direct hgraph cut use sync-only
+  the helper and dry run. For the direct C++ runtime cut use sync-only
   `github-sync.sh` and separate owner tagging.
-- Before the owner tags hgraph, verify applicable native, distribution and
-  docs results at the exact public SHA (d920dd2b for 0.9.36). Tag only that
-  verified commit. Reuse artifacts only from a successful exact-SHA push
-  run with the required unexpired artifacts. Confirm the shared version,
-  wheels and source distributions for core, Kafka, analytics, persistence
-  and web.
+- Before the owner tags the C++ runtime, verify applicable native,
+  distribution and docs results at the exact public SHA (d920dd2b for
+  0.9.36). Tag only that verified commit. Reuse artifacts only from a
+  successful exact-SHA push run with the required unexpired artifacts.
+  Confirm the shared version, wheels and source distributions for core,
+  Kafka, analytics, persistence and web.
 - If a tag or run already exists, reconcile the exact SHA, artifacts, and
   publication state before resuming. A mismatched tag, divergent public
   tree, or uncertain partial publication requires the repository's
