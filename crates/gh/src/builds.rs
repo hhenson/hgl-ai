@@ -1071,10 +1071,22 @@ pub(crate) async fn verdict_state_checked(
     verdict_for(bus, requests, trees, &w).await
 }
 
+/// A repeated pass with identical text is still a different authorization.
+/// Retain the selected pair, its source revisions and any builder handoff.
+#[derive(PartialEq, Eq)]
+pub(crate) struct DispatchPass {
+    pub raw: String,
+    current: Option<u64>,
+    legacy: Option<u64>,
+    rerun: Option<u64>,
+    run: Option<u64>,
+    movement: Option<u64>,
+}
+
 /// An authorized push needs a recorded pass under its pinned recipe.
 /// A missing or displaced verdict stops dispatch immediately, before the
 /// scheduling path tries to diagnose outstanding work or find a builder.
-pub(crate) async fn still_passed(
+pub(crate) async fn dispatch_pass(
     bus: &Bus,
     trees: &LandingTrees,
     repo: &str,
@@ -1082,7 +1094,7 @@ pub(crate) async fn still_passed(
     name: &str,
     pair: (&str, &str),
     recipe: u64,
-) -> Result<bool> {
+) -> Result<DispatchPass> {
     let (head, main) = pair;
     let w = Want {
         forge: None,
@@ -1094,7 +1106,64 @@ pub(crate) async fn still_passed(
         recipe,
     };
     let (decision, _) = Box::pin(recorded_decision(bus, Some(trees), &w)).await?;
-    Ok(matches!(decision, Some(VerdictState::Pass(_))))
+    let stopped = || Error::LandingStopped(format!("{name} protection changed at review dispatch"));
+    let Some(VerdictState::Pass(raw)) = decision else {
+        return Err(stopped());
+    };
+    let pass = VerdictValue::parse(&raw)
+        .filter(|v| v.recipe.is_none_or(|rev| rev == recipe))
+        .ok_or_else(stopped)?;
+    // Same-tree reuse may select a different head/main pair. Bind its
+    // actual verdict key, keeping the ordinary mirror and rerun rules.
+    let key = verdict_key(repo, pr, name, &pass.head, &pass.main, recipe);
+    let current = Box::pin(bus.verdict_get(&key)).await?;
+    let legacy = if current.as_ref().is_some_and(|e| e.value.trim() == raw) {
+        None
+    } else {
+        Box::pin(bus.state_get(&key)).await?
+    };
+    let mut rerun = None;
+    if ![current.as_ref(), legacy.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|e| e.value.trim() == raw)
+    {
+        // A verified rerun replaces a failure without modifying its row.
+        let (_, Some(failure)) = Box::pin(read_recorded(bus, &key, &w)).await? else {
+            return Err(stopped());
+        };
+        let failed = failure
+            .id
+            .filter(|_| failure.word == VerdictWord::Fail)
+            .ok_or_else(stopped)?;
+        let hint = store::rerun::key(repo, pr, &failed);
+        rerun = Some(
+            Box::pin(bus.verdict_get(&hint))
+                .await?
+                .ok_or_else(stopped)?
+                .revision,
+        );
+    }
+    let mut proof = DispatchPass {
+        raw,
+        current: current.map(|e| e.revision),
+        legacy: legacy.map(|e| e.revision),
+        rerun,
+        run: None,
+        movement: None,
+    };
+    if let Some(id) = pass
+        .id
+        .filter(|id| hgl_ai_proto::build::check_build_id(id).is_ok())
+    {
+        proof.run = Some(Box::pin(bus.build_revision(&hgl_ai_proto::build::run_key(&id))).await?);
+        proof.movement = Some(
+            Box::pin(bus.state_last_bytes(&hgl_ai_proto::build::move_key(&id)))
+                .await?
+                .1,
+        );
+    }
+    Ok(proof)
 }
 
 async fn recorded_decision(

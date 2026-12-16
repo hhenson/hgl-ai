@@ -93,6 +93,17 @@ impl VerifiedReviews {
         Ok((!reviews.is_empty()).then_some(Self { reviews }))
     }
 
+    /// The signed originals are pinned by the Notes window. Their live
+    /// reviewer assignments can still change independently.
+    pub(crate) fn served_by(&self, hosts: &[hgl_ai_proto::HostRecord]) -> bool {
+        let seats = Seats::from_hosts(hosts);
+        self.reviews.values().all(|r| {
+            seats.live_reviewer(r)
+                && Model::receipt(r.family, &r.model)
+                    .is_some_and(|m| m.serves_stage(hosts, &r.reviewer))
+        })
+    }
+
     pub fn stage(
         &self,
         seq: u64,

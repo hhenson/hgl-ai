@@ -3306,7 +3306,7 @@ impl DispatchReview<'_> {
 
     /// Reuse read-only landing verdicts, including handoffs and same-tree
     /// proof. The caller fences the verified receipt set with the Notes window.
-    pub async fn review_current(
+    pub async fn review_passes(
         &self,
         forge: &impl Forge,
         bus: &Bus,
@@ -3314,12 +3314,13 @@ impl DispatchReview<'_> {
         main: &str,
         required: &[String],
         revision: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<Vec<crate::builds::DispatchPass>> {
         let pr = &self.facts.pr;
         let trees =
             crate::builds::LandingTrees::for_repo(self.settings, repo, forge.git_read_token());
+        let mut passes = Vec::new();
         for name in required {
-            if !Box::pin(crate::builds::still_passed(
+            let pass = Box::pin(crate::builds::dispatch_pass(
                 bus,
                 &trees,
                 repo,
@@ -3328,13 +3329,28 @@ impl DispatchReview<'_> {
                 (&pr.head, main),
                 revision.ok_or_else(|| Error::LandingStopped("missing build recipe".into()))?,
             ))
-            .await?
-            {
+            .await?;
+            if self.facts.verdicts.as_ref().is_some_and(|states| {
+                !states.iter().any(|(n, state)| {
+                    n == name && matches!(state,VerdictState::Pass(raw) if raw == &pass.raw)
+                })
+            }) {
                 return Err(Error::LandingStopped(format!(
-                    "{name} protection changed at review dispatch"
+                    "{name} pass changed since gate"
                 )));
             }
+            passes.push(pass);
         }
+        Ok(passes)
+    }
+
+    pub async fn review_current(
+        &self,
+        forge: &impl Forge,
+        bus: &Bus,
+        repo: &str,
+        main: &str,
+    ) -> Result<()> {
         match Box::pin(self.confirm(forge, bus, repo, main)).await {
             Ok(_) => Ok(()),
             Err(Error::Invalid(reason)) => Err(Error::LandingStopped(reason)),

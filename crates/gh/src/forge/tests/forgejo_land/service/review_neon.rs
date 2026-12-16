@@ -233,9 +233,6 @@ async fn neon_dispatch_rechecks_reviewer_bindings_and_contributors() {
     use crate::land::check::dispatch_fixture::{
         AFTER_DISPATCH_READS, AFTER_REVIEW_CHECKS, AFTER_START_PUSH, REVIEW_GUARD_COMPLETE,
     };
-    use std::sync::Arc;
-    use tokio::sync::Barrier;
-
     for (point, change) in [
         (&AFTER_REVIEW_CHECKS, "global hold"),
         (&AFTER_REVIEW_CHECKS, "mode"),
@@ -266,83 +263,230 @@ async fn neon_dispatch_rechecks_reviewer_bindings_and_contributors() {
         (&AFTER_DISPATCH_READS, "thread"),
         (&AFTER_DISPATCH_READS, "r3"),
     ] {
-        let mut r = Box::pin(Rig::new()).await;
-        if matches!(change, "effort" | "sol role") || change == ASTRA.0 {
-            r.receipt(&r.head).await;
-        } else {
-            approved_first(&mut r).await;
-        }
-        r.ask().await;
-        let barrier = Arc::new(Barrier::new(2));
-        let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
-        tokio::select! {
-            _ = &mut pass => panic!("missed dispatch: {:?}", r.records().await),
-            _ = barrier.wait() => {}
-        }
-        if change == "findings" {
-            review_round(&r, ASTRA, Family::Gpt, Verdict::Findings, "later finding").await;
-        } else if change == "global hold" {
-            r.b.state_put("hold", "2100-01-01T00:00:00Z").await.unwrap();
-        } else if change == "controller host" {
-            let mut host = r.b.hosts().await.unwrap().pop().unwrap();
-            let mut controller = host.seats[0].clone();
-            controller.seat = r.s.controller.clone();
-            host.seats.push(controller);
-            r.b.host_put(&host).await.unwrap();
-        } else if change == "recipe" {
-            let (_, revision) = hgl_ai_build::store::recipe_put(
-                &r.b,
-                "repo = 'alpha'\n[[step]]\nname = 'changed'\nrun = 'true'\n",
-                None,
+        Box::pin(review_change(point, change)).await;
+    }
+}
+
+#[tokio::test]
+async fn final_dispatch_keeps_the_selected_review_and_builds_current() {
+    use crate::land::check::dispatch_fixture::AFTER_REVIEW_CHECKS;
+    for change in [
+        "unchanged",
+        "unchanged final",
+        "head",
+        "macos",
+        "handoff",
+        "run handoff",
+        "runtime",
+        "neon role",
+        "r3",
+        "sol role",
+        "effort",
+        ASTRA.0,
+        "verdict",
+        "rewrite",
+        "recipe",
+        "label",
+        "thread",
+        "unrelated",
+    ] {
+        Box::pin(review_change(&AFTER_REVIEW_CHECKS, change)).await;
+    }
+}
+
+#[tokio::test]
+async fn lease_refresh_cannot_outlive_its_review_evidence() {
+    use crate::land::check::dispatch_fixture::BEFORE_REVIEW_LEASE_REFRESH;
+    for change in [
+        "unchanged",
+        "unrelated",
+        "unchanged standard",
+        "reclassified",
+        "neon role",
+        "r3",
+        "effort",
+        "rewrite",
+        "recipe",
+        "label",
+        "thread",
+        "mode",
+        "hold",
+        "findings",
+    ] {
+        Box::pin(review_change(&BEFORE_REVIEW_LEASE_REFRESH, change)).await;
+    }
+}
+
+async fn review_change(
+    point: &'static tokio::task::LocalKey<std::sync::Arc<tokio::sync::Barrier>>,
+    change: &str,
+) {
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    let mut r = Box::pin(Rig::new()).await;
+    if matches!(change, "unchanged standard" | "reclassified") {
+        r.b.state_put(&crate::authors::key("alpha", 7), "task 42\nfamily gpt\n")
+            .await
+            .unwrap();
+        r.fx.fake
+            .set(|s| s.set_labels(42, &["complexity:standard"]));
+        r.review(&r.head, SOL).await;
+    } else if matches!(change, "effort" | "sol role" | "unchanged final") || change == ASTRA.0 {
+        r.receipt(&r.head).await;
+    } else {
+        approved_first(&mut r).await;
+    }
+    const BUILD: &str = "20261215-101010-abc123";
+    let mac = verdict_key("alpha", 7, "macos", &r.head, &r.fx.repos.base, r.rev);
+    if matches!(
+        change,
+        "unchanged" | "unchanged final" | "macos" | "handoff" | "run handoff"
+    ) {
+        r.s.gates
+            .get_mut("alpha")
+            .unwrap()
+            .verdicts
+            .push("macos".into());
+        r.b.verdict_put(
+            &mac,
+            &format!(
+                "{} {} pass {BUILD} builder r{}",
+                r.head, r.fx.repos.base, r.rev
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    r.ask().await;
+    let barrier = Arc::new(Barrier::new(2));
+    let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed dispatch: {:?}", r.records().await),
+        _ = barrier.wait() => {}
+    }
+    if matches!(
+        change,
+        "unchanged" | "unchanged final" | "unchanged standard"
+    ) {
+        // Control with the same dispatch pause.
+    } else if change == "reclassified" {
+        r.fx.fake.set(|s| s.set_labels(42, &["complexity:complex"]));
+    } else if change == "head" {
+        r.fx.repos.push_to_pull(7);
+    } else if change == "macos" {
+        r.b.verdict_put(&mac, &format!("{} {} fail", r.head, r.fx.repos.base))
+            .await
+            .unwrap();
+    } else if matches!(change, "handoff" | "run handoff") {
+        use hgl_ai_proto::build::{BUILD_VERSION, move_key, reply_seat, run_key};
+        let movement = json!({
+            "through": 1, "from": "builder", "to": "replacement",
+            "job": {
+                "v": BUILD_VERSION, "id": BUILD, "repo": "alpha", "issue": 7,
+                "head": r.head, "base": r.fx.repos.base, "recipe_rev": r.rev, "verdict": "macos",
+                "reply_to": reply_seat(BUILD).unwrap(), "requester": "controller"
+            }
+        });
+        if change == "run handoff" {
+            r.b.build_put(
+                &run_key(BUILD),
+                &serde_json::to_vec(&json!({"handoff": movement})).unwrap(),
             )
             .await
             .unwrap();
-            assert_ne!(revision, r.rev);
-        } else if change == "verdict" {
-            r.verdict(&r.fx.repos.base, "fail").await;
-        } else if change == "thread" {
-            r.fx.fake.thread(7, "r5");
-        } else if change == "hold" {
-            r.hold_dispatch_for(&r.s.controller).await;
-        } else if change == "label" {
-            r.fx.fake.set(|s| s.set_labels(7, &["hold"]));
-        } else if change == "mode" {
-            r.b.state_put("mode", "drain").await.unwrap();
-        } else if change == "effort" || change == "runtime" {
-            let mut host = r.b.hosts().await.unwrap().pop().unwrap();
-            if change == "effort" {
-                host.seats[1].effort = Some("low".into());
-            } else {
-                host.seats[0].runtime = hgl_ai_proto::Runtime::Codex;
-            }
-            r.b.host_put(&host).await.unwrap();
-        } else if matches!(change, "neon role" | "sol role") {
-            let mut host = r.b.hosts().await.unwrap().pop().unwrap();
-            host.seats[0].role = SeatRole::Implementor;
-            r.b.host_put(&host).await.unwrap();
         } else {
-            // A coordinator round can add a reviewer to the task ledger
-            // without a new note or any change to the author families.
-            let tree = serde_json::from_value(json!({
-                "host":"lab1", "seat":change, "task":{"repo":"alpha","issue":7},
-                "path":"fixture", "families":["gpt"], "created_at":"20261201T000000Z"
-            }))
-            .unwrap();
-            let coord =
-                Bus::connect_with(r.b.url(), hgl_ai_bus::parse_credential(&r.coord).unwrap())
-                    .await
-                    .unwrap();
-            crate::authors::record_round(&coord, &[], &[tree])
+            r.b.state_put(&move_key(BUILD), &movement.to_string())
                 .await
                 .unwrap();
         }
-        tokio::join!(barrier.wait(), pass);
-        assert_eq!(r.fx.repos.main(), r.fx.repos.base, "{change}");
-        assert_eq!(r.fx.repos.mirror_main(), r.fx.repos.base);
-        assert_eq!(r.fx.fake.merged(7), None);
-        assert!(logged(&r.b, 7).await.is_empty());
-        assert_eq!(r.records().await[0]["state"], "waiting");
+        assert!(r.lander.build_movement(BUILD).await.unwrap().is_some());
+    } else if change == "unrelated" {
+        r.b.state_put("unrelated", "updated").await.unwrap();
+        let host = r.b.hosts().await.unwrap().pop().unwrap();
+        r.b.host_put(&host).await.unwrap();
+    } else if change == "rewrite" {
+        r.verdict(&r.fx.repos.base, "fail").await;
+        r.verdict(&r.fx.repos.base, "pass").await;
+    } else if change == "findings" {
+        review_round(&r, ASTRA, Family::Gpt, Verdict::Findings, "later finding").await;
+    } else if change == "global hold" {
+        r.b.state_put("hold", "2100-01-01T00:00:00Z").await.unwrap();
+    } else if change == "controller host" {
+        let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+        let mut controller = host.seats[0].clone();
+        controller.seat = r.s.controller.clone();
+        host.seats.push(controller);
+        r.b.host_put(&host).await.unwrap();
+    } else if change == "recipe" {
+        let (_, revision) = hgl_ai_build::store::recipe_put(
+            &r.b,
+            "repo = 'alpha'\n[[step]]\nname = 'changed'\nrun = 'true'\n",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_ne!(revision, r.rev);
+    } else if change == "verdict" {
+        r.verdict(&r.fx.repos.base, "fail").await;
+    } else if change == "thread" {
+        r.fx.fake.thread(7, "r5");
+    } else if change == "hold" {
+        r.hold_dispatch_for(&r.s.controller).await;
+    } else if change == "label" {
+        r.fx.fake.set(|s| s.set_labels(7, &["hold"]));
+    } else if change == "mode" {
+        r.b.state_put("mode", "drain").await.unwrap();
+    } else if change == "effort" || change == "runtime" {
+        let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+        if change == "effort" {
+            host.seats[1].effort = Some("low".into());
+        } else {
+            host.seats[0].runtime = hgl_ai_proto::Runtime::Codex;
+        }
+        r.b.host_put(&host).await.unwrap();
+    } else if matches!(change, "neon role" | "sol role") {
+        let mut host = r.b.hosts().await.unwrap().pop().unwrap();
+        host.seats[0].role = SeatRole::Implementor;
+        r.b.host_put(&host).await.unwrap();
+    } else {
+        // A coordinator round can add a reviewer to the task ledger
+        // without a new note or any change to the author families.
+        let tree = serde_json::from_value(json!({
+            "host":"lab1", "seat":change, "task":{"repo":"alpha","issue":7},
+            "path":"fixture", "families":["gpt"], "created_at":"20261201T000000Z"
+        }))
+        .unwrap();
+        let coord = Bus::connect_with(r.b.url(), hgl_ai_bus::parse_credential(&r.coord).unwrap())
+            .await
+            .unwrap();
+        crate::authors::record_round(&coord, &[], &[tree])
+            .await
+            .unwrap();
     }
+    tokio::join!(barrier.wait(), pass);
+    if matches!(
+        change,
+        "unchanged" | "unchanged final" | "unchanged standard" | "unrelated"
+    ) {
+        r.round().await;
+        r.assert_once().await;
+        return;
+    }
+    assert_eq!(r.fx.repos.main(), r.fx.repos.base, "{change}");
+    assert_eq!(r.fx.repos.mirror_main(), r.fx.repos.base);
+    assert_eq!(r.fx.fake.merged(7), None);
+    assert!(logged(&r.b, 7).await.is_empty());
+    assert_eq!(r.records().await[0]["state"], "waiting");
+    assert!(r.fx.repos.staged(7).is_some());
+    assert_eq!(r.fx.repos.landings(), 0);
+    assert!(
+        r.b.read_page(&[Seat::broadcast()], 1, 100)
+            .await
+            .unwrap()
+            .0
+            .iter()
+            .all(|m| m.note.kind != NoteKind::Landed)
+    );
 }
 
 #[tokio::test]

@@ -634,16 +634,17 @@ async fn read_back_of_the_exact_sha_on_release_is_not_an_acknowledgement() {
 
 #[tokio::test]
 async fn takeover_during_final_read_after_fresh_pushes_leaves_the_mark_to_the_successor() {
-    use crate::land::check::dispatch_fixture::AFTER_REVIEW_CHECKS;
+    use crate::land::check::dispatch_fixture::BEFORE_PRIMARY_CONFIRMATION;
     let r = Rig::new().await;
     r.receipt(&r.head).await;
     r.ask().await;
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
-    let mut pass = Box::pin(AFTER_REVIEW_CHECKS.scope(barrier.clone(), r.round()));
+    let mut pass = Box::pin(BEFORE_PRIMARY_CONFIRMATION.scope(barrier.clone(), r.round()));
     tokio::select! {
         _ = &mut pass => panic!("missed dispatch"),
         _ = barrier.wait() => {}
     }
+    assert_ne!(r.fx.repos.main(), r.fx.repos.base);
     let (held, resume) = r.hold_pull_read(1);
     tokio::select! {
         _ = &mut pass => panic!("missed final PR read"),

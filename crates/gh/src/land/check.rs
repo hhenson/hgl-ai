@@ -2377,6 +2377,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
         pub(crate) static REVIEW_GUARD_COMPLETE: Arc<Barrier>;
         pub(crate) static AFTER_REVIEW_CHECKS: Arc<Barrier>;
+        pub(crate) static BEFORE_REVIEW_LEASE_REFRESH: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
     }
 
@@ -2419,11 +2420,12 @@ pub(crate) async fn before_dispatch<F: Forge>(
     let scoped_review = if let Some(review) = review.filter(|r| {
         matches!(&r.facts.authors, Some(Ok(a)) if policy::gpt(a)) && r.facts.receipts.is_some()
     }) {
-        let required = Box::pin(review.review_requirements(&forge, repo, main)).await?;
-        let revision = Box::pin(review_recipe(bus, repo, &required)).await?;
-        let live = bus.dispatch_hosts(chrono::Utc::now()).await?;
-        let scope = Box::pin(shared_facts(bus, s, repo, &rules, &live, Vec::new())).await?;
-        Some((review, required, revision, Box::new(scope)))
+        Some(
+            Box::pin(review_dispatch::ReviewDispatch::capture(
+                review, &forge, bus, repo, main,
+            ))
+            .await?,
+        )
     } else {
         None
     };
@@ -2442,60 +2444,12 @@ pub(crate) async fn before_dispatch<F: Forge>(
     #[cfg(all(test, feature = "integration-tests"))]
     dispatch_fixture::pause(&dispatch_fixture::AFTER_START_PUSH).await;
     guard.check("dispatching the checked Land ask").await?;
-    let hosts = if let Some((review, required, revision, scope)) = scoped_review {
-        // Leave the common hold and Notes reads after the last review checks.
-        // A changed reviewer binding need not advance Notes.
-        Box::pin(async {
-            #[cfg(all(test, feature = "integration-tests"))]
-            dispatch_fixture::pause(&dispatch_fixture::AFTER_DISPATCH_READS).await;
-            guard.check("dispatching the checked Land ask").await?;
-            #[cfg(all(test, feature = "integration-tests"))]
-            dispatch_fixture::pause(&dispatch_fixture::REVIEW_GUARD_COMPLETE).await;
-            // Recheck the Forge state and review evidence under the final guard.
-            if Ok(Box::pin(forge.land_pull(repo, target.number)).await?) != pull
-                || Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await != question
-            {
-                return Err(Error::LandingStopped(
-                    "Reviewed pull or owner question changed at dispatch".into(),
-                ));
-            }
-            Box::pin(review.review_threads(&forge, repo)).await?;
-            // A new recipe invalidates the entire set of platform passes.
-            // Leave a new evaluation to the next landing round.
-            if Box::pin(review_recipe(bus, repo, &required)).await? != revision {
-                return Err(Error::LandingStopped(
-                    "build recipe changed at dispatch".into(),
-                ));
-            }
-            Box::pin(review.review_current(&forge, bus, repo, main, &required, revision)).await?;
-            if Box::pin(review_recipe(bus, repo, &required)).await? != revision {
-                return Err(Error::LandingStopped(
-                    "build recipe changed at dispatch".into(),
-                ));
-            }
-            #[cfg(all(test, feature = "integration-tests"))]
-            dispatch_fixture::pause(&dispatch_fixture::AFTER_REVIEW_CHECKS).await;
-            let latest = bus.dispatch_hosts(chrono::Utc::now()).await?;
-            let checked = Box::pin(shared_facts(bus, s, repo, &rules, &latest, Vec::new())).await?;
-            if checked.mode != scope.mode
-                || checked.holds != scope.holds
-                || checked.controller_hosts != scope.controller_hosts
-            {
-                return Err(Error::LandingStopped(
-                    "review dispatch scope changed".into(),
-                ));
-            }
-            // The lease check below does not read the global Forge hold.
-            guard.check_hold("dispatching the checked Land ask").await?;
-            Ok(latest)
-        })
-        .await?
-    } else {
-        hosts
-    };
-    let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
+    let scoped_hosts = scoped_review
+        .as_ref()
+        .map_or(hosts.as_slice(), |r| r.hosts.as_slice());
+    let shared = Box::pin(shared_facts(bus, s, repo, &rules, scoped_hosts, Vec::new())).await?;
     let (stream, first, last) = bus.notes_window().await?;
-    if (stream, last) != confirmed || !(first..=last).contains(&ask.seq) {
+    if stream != confirmed.0 || last != confirmed.1 || !(first..=last).contains(&ask.seq) {
         return Err(Error::LandingStopped(
             "Notes changed before dispatch".into(),
         ));
@@ -2508,19 +2462,14 @@ pub(crate) async fn before_dispatch<F: Forge>(
             return Err(Error::LandingStopped(line.text()));
         }
     }
-    guard.confirm_lock("dispatching the checked Land ask").await
+    if let Some(dispatch) = scoped_review {
+        Box::pin(dispatch.finish(&forge, guard, &pull, &question, (stream, first, last))).await
+    } else {
+        guard.confirm_lock("dispatching the checked Land ask").await
+    }
 }
 
-async fn review_recipe(bus: &Bus, repo: &str, required: &[String]) -> Result<Option<u64>> {
-    if required.is_empty() {
-        return Ok(None);
-    }
-    let recipe = bus
-        .build_get(&hgl_ai_proto::build::recipe_key(repo))
-        .await?
-        .ok_or_else(|| Error::LandingStopped("missing build recipe at dispatch".into()))?;
-    Ok(Some(recipe.revision))
-}
+mod review_dispatch;
 
 async fn shared_facts(
     bus: &Bus,
