@@ -293,6 +293,7 @@ pub(crate) async fn authors(
     Ok(bound(bus, repo, pr, branch, closes).await?.families)
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Authorship {
     pub seats: BTreeSet<String>,
     pub families: Vec<Family>,

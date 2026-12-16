@@ -2429,12 +2429,12 @@ async fn current_review(
     work: &super::owner::Registration,
     p: &LandPull,
     hosts: &[HostRecord],
+    bound: &crate::authors::Authorship,
 ) -> Result<Option<[u8; 32]>> {
     let t = &work.target;
     if !Box::pin(work.matches(forge, s, p)).await? || !crate::authors::registered(bus, t).await? {
         return Ok(None);
     }
-    let bound = crate::authors::bound(bus, &t.repo, t.pr, &p.branch, None).await?;
     let simple = policy::gpt(&bound.families)
         && Box::pin(policy::simple(
             forge,
@@ -2509,7 +2509,13 @@ pub(crate) async fn before_dispatch<F: Forge>(
     if let Some(a) = &owner {
         let fresh = Box::pin(forge.land_pull(repo, target.number)).await?;
         hosts = bus.hosts().await?;
-        let review = Box::pin(current_review(&forge, s, bus, &a.work, &fresh, &hosts)).await?;
+        let branch = fresh.branch.clone();
+        let authors = || crate::authors::bound(bus, repo, target.number, &branch, None);
+        let bound = Box::pin(authors()).await?;
+        let review = Box::pin(current_review(
+            &forge, s, bus, &a.work, &fresh, &hosts, &bound,
+        ))
+        .await?;
         if review.is_none()
             || review != ask.owner_review
             || Box::pin(forge.land_pull(repo, target.number)).await? != fresh
@@ -2526,6 +2532,11 @@ pub(crate) async fn before_dispatch<F: Forge>(
             return Err(Error::LandingStopped(
                 "owner build protection changed".into(),
             ));
+        }
+        // A coordinator round can add a reviewer to a task ledger without
+        // advancing Notes or changing the set of author families.
+        if Box::pin(authors()).await? != bound {
+            return Err(Error::LandingStopped("owner authorship changed".into()));
         }
     }
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;

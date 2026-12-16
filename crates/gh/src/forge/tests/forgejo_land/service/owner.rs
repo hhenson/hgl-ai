@@ -484,14 +484,29 @@ async fn owner_request_refuses_stale_and_incomplete_evidence_before_staging() {
 
 #[tokio::test]
 async fn final_owner_pull_read_cannot_outlive_build_protection_or_a_forge_hold() {
-    use crate::land::check::dispatch_fixture::AFTER_START_PUSH;
-    for change in [
+    Box::pin(changes_during_final_pull(&[
         "linux",
         "macos",
         "recipe",
         "displaced builder",
         "forge hold",
-    ] {
+    ]))
+    .await;
+}
+
+#[tokio::test]
+async fn final_owner_pull_read_rechecks_sol_independence() {
+    Box::pin(changes_during_final_pull(&[SOL.0])).await;
+}
+
+#[tokio::test]
+async fn final_owner_pull_read_rechecks_astra_independence() {
+    Box::pin(changes_during_final_pull(&[ASTRA.0])).await;
+}
+
+async fn changes_during_final_pull(changes: &[&str]) {
+    use crate::land::check::dispatch_fixture::AFTER_START_PUSH;
+    for &change in changes {
         let (r, t) = Box::pin(Rig::owner_pr(false)).await;
         let seq = Box::pin(r.register(&t)).await;
         r.protect(&t, "linux").await;
@@ -515,6 +530,24 @@ async fn final_owner_pull_read_cannot_outlive_build_protection_or_a_forge_hold()
             result = held => result.unwrap(),
         }
         match change {
+            seat if seat == SOL.0 || seat == ASTRA.0 => {
+                // Record a same-family contributor without publishing a note.
+                let tree = serde_json::from_value(json!({
+                    "host": "test", "seat": seat, "review": false,
+                    "task": {"repo": t.repo, "issue": t.task},
+                    "path": "tree", "created_at": "20261216T000000Z",
+                    "families": [t.family],
+                }))
+                .unwrap();
+                crate::authors::record_round(&r.credential(&r.coord).await, &[], &[tree])
+                    .await
+                    .unwrap();
+                let bound = crate::authors::bound(&r.lander, &t.repo, t.pr, "", None)
+                    .await
+                    .unwrap();
+                assert!(bound.seats.contains(seat));
+                assert_eq!(bound.families, [t.family]);
+            }
             "forge hold" => {
                 r.b.state_put(crate::guard::KEY_HOLD, "stop").await.unwrap();
             }
@@ -561,8 +594,8 @@ async fn final_owner_pull_read_cannot_outlive_build_protection_or_a_forge_hold()
         }
         resume.send(()).unwrap();
         dispatch.await;
-        assert!(r.fx.repos.staged(7).is_some());
         r.untouched().await;
+        assert!(r.fx.repos.staged(7).is_some());
         Box::pin(r.round()).await;
         r.untouched().await;
     }
