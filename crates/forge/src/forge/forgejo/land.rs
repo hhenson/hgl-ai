@@ -44,6 +44,9 @@ use crate::forge::{
 use crate::guard::Guard;
 use crate::{Error, Result, invalid};
 
+#[cfg(all(test, feature = "integration-tests"))]
+mod tests;
+
 /// The refusal for a head or `main` that is not the one the gate passed (PC-1).
 pub(super) const CHANGED: &str = "pull request or main changed after the gate";
 
@@ -235,7 +238,7 @@ impl ForgejoForge<'_> {
         })?;
         let token = self.landing_token()?;
         Ok(Remotes {
-            ws: GitWorkspace::new().await?,
+            ws: GitWorkspace::for_landing().await?,
             forge: GitEndpoint {
                 url: self.resolved.clone_url.clone(),
                 auth: basic_git_auth(&token),

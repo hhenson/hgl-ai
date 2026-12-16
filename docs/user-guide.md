@@ -234,14 +234,15 @@ Phone push (ntfy), Slack webhook or email for urgent questions. See
 
 #### Auto-land
 
-Lets the controller merge through a locked-down helper that holds your merge
-token. Agents never see the token. Follow
-[auto-land setup](install-profiles.md#auto-land-owner-setup). Without it, the
-operator merges on the forge on the controller's Land ask. Each repository's landing train needs one
-runner to run without an operator: a
-[train timer](install-profiles.md#landing-train-timer), or the coordinator
-where `coordinator_lands` opts in, never both. Before the first helper landing, set the repository's rules as in
-[landing gates](owner.md#landing-gates).
+The controller sends a Land ask when the [gates](owner.md#landing-gates)
+pass. On a [served repository](install-profiles.md#lander-service) the lander
+service checks it again and lands it. A refusal note explains what to fix.
+Use `hgl-ai land pending` to see open asks. The controller never waits for
+the operator there. The operator handles the remaining manual repositories.
+
+Choose one runner per repository. Keep the [restricted helper](install-profiles.md#auto-land-owner-setup)
+for exceptions. A [train timer](install-profiles.md#landing-train-timer)
+or `coordinator_lands` also needs exclusive control.
 
 ## Daily use
 
@@ -357,7 +358,7 @@ flowchart LR
 | Implementation | Implementor | A `codex/` branch and a pull request. |
 | Ready | Implementor | A `Ready` comment with the exact commit, and `pr-ready`. |
 | Review | A reviewer of another model family | A `tier-N` label and review comments. Findings come back as `Sent back`. |
-| Landing | Controller, the gate and the operator | The controller's Land ask, the operator's merge on the forge, and a `Landed` comment. Configured submodule pins are updated where needed; `projects.toml` entries are not pin-bumped. The task's directory is removed. |
+| Landing | Controller and designated lander | The controller's Land ask, a service or operator merge on the forge, and a `Landed` comment. Configured submodule pins are updated where needed; `projects.toml` entries are not pin-bumped. The task's directory is removed. |
 | Deploy | Controller | For `hgl-ai` itself only. See below. |
 
 What you decide: priorities, `needs-owner` questions, and release tags. On

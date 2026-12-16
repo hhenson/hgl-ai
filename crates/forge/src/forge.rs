@@ -68,6 +68,18 @@ pub struct ResolvedRepo {
 }
 
 impl ResolvedRepo {
+    /// Compare the protected API repository and the actual Git push route
+    /// across service and doctor configurations without publishing URLs.
+    pub fn landing_route(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for field in [&self.api_base, &self.owner, &self.repo, &self.clone_url] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        hex::encode(hash.finalize())
+    }
+
     /// Construct a normalized resolved repository profile.
     pub fn new(
         repo: impl Into<String>,
