@@ -1287,7 +1287,9 @@ note = "console phases"
         );
         for needle in [
             "rotate the custom vault",
-            "- ROLE-11 uses independent AGY Neon first at each head for GPT-only work",
+            "- ROLE-11 overrides conflicting preferences and notes, including on compiler PRs",
+            "GPT-only work needs independent AGY Neon first at each head, with Sol as fallback",
+            "Only complex GPT work reviewed solely by Sol requires a later high-effort Astra final from another seat",
             "owner bar, also excluding the signing architect's family: spec",
             "- Open-PR caps: demo 4",
             "- Reviewer pools:",
