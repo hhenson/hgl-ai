@@ -137,6 +137,13 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
             (&["-o", "-include-pch"], "oth"),
             (&["-MF", "-include-pch"], "oth"),
             (&["-I", "-include-pch"], "oth"),
+            (&["-iframework", "-include-pch"], "oth"),
+            (&["-iprefix", "-include-pch"], "oth"),
+            (&["-iwithprefix", "-include-pch"], "oth"),
+            (&["-iwithprefixbefore", "-include-pch"], "oth"),
+            (&["-index-store-path", "-include-pch"], "oth"),
+            (&["-include-pch=ordinary.h"], "oth"),
+            (&["-include", "-pch=ordinary.h"], "oth"),
             (&["-o", "-Wp,-include-pch,force.pch"], "oth"),
             (&["-Wp,-include,ordinary.h"], "oth"),
             (&["-Wp,-dependency-file,-include-pch,-MT,ordinary.o"], "oth"),
@@ -151,6 +158,9 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
             ),
             (&["-Wp,-dependency-file,,-include-pch,force.pch"], "oth"),
             (&["-Wp,-MD,-include-pch"], "oth"),
+            (&["-Wp,,-MD,-include-pch"], "oth"),
+            (&["-Wp,,,-MMD,-include-pch"], "oth"),
+            (&["-Wp,,-include-pch,force.pch"], "exp"),
             (&["@flags.rsp"], "unk"),
             (&["-Xclang", "-unknown", "-Xclang", "-include-pch"], "unk"),
             (
@@ -222,6 +232,61 @@ fn explicit_pch_requests_are_distinct_from_other_flag_bypasses() {
             fs::remove_file(&log).unwrap();
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires Apple Clang"]
+fn apple_paths_depfiles_and_forced_includes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let out = replay_shell()
+        .current_dir(&root)
+        .env("CXX", publish(&root).unwrap())
+        .env("HGL_AI_REAL_CXX", "/usr/bin/clang++")
+        .env("HGL_AI_CXX_HOST", "macos")
+        .env("HGL_AI_CCACHE", "/usr/bin/false")
+        .env("CCACHE_STATSLOG", root.join(LOG))
+        .arg("-ec")
+        .arg(
+            r#"
+            mkdir -p ./-include-pch/Example.framework/Headers
+            echo '#define EXAMPLE 17' > ./-include-pch/Example.framework/Headers/X.h
+            echo '#include <Example/X.h>' > framework.cpp
+            echo 'static_assert(EXAMPLE == 17, "missing framework");' >> framework.cpp
+            if "$HGL_AI_REAL_CXX" -c framework.cpp 2>/dev/null; then exit 1; fi
+            "$CXX" -c framework.cpp -iframework -include-pch
+            echo 'int ordinary;' > ordinary.cpp
+            for opt in -iprefix -iwithprefix -iwithprefixbefore -index-store-path; do
+                "$CXX" -c ordinary.cpp "$opt" -include-pch
+            done
+            mkdir deps
+            cd deps
+            for opt in -MD -MMD; do
+                for empty in '' ',' ',,'; do
+                    "$CXX" -c ../ordinary.cpp "-Wp,$empty$opt,-include-pch"
+                    grep -q '^ordinary.o:' ./-include-pch
+                    mv ./-include-pch "deps$opt$empty.d"
+                done
+            done
+            echo '#define VALUE 17' > ./-pch=ordinary.h
+            echo 'static_assert(VALUE == 17, "missing header");' > unit.cpp
+            "$CXX" -c unit.cpp -include-pch=ordinary.h -o joined.o
+            "$CXX" -c unit.cpp -include -pch=ordinary.h -o separate.o
+            cmp joined.o separate.o
+            "$CXX" -x c++-header ./-pch=ordinary.h -o force.pch
+            "$CXX" -c unit.cpp -include-pch force.pch
+        "#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = fs::read_to_string(root.join(LOG)).unwrap();
+    assert_eq!(log, format!("{}#\0:exp\n", "#\0:oth\n".repeat(13)));
 }
 
 #[cfg(target_os = "macos")]
@@ -421,7 +486,7 @@ fn cross_job_objects_follow_compiler_inputs() {
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            let stats = parse(&fs::read(work.join(LOG)).unwrap());
+            let stats = stats(&ws, work.to_str().unwrap()).unwrap();
             assert_eq!((stats.hits, stats.misses, stats.uncacheable), (0, 1, 1));
             assert_eq!(stats.breakdown, None);
         }
@@ -613,6 +678,33 @@ fn stats_logs_share_the_cutoff_and_reject_links() {
     fs::write(&raw, log).unwrap();
     let counts = stats(&ws, path).unwrap();
     assert_eq!((counts.misses, counts.uncacheable), (1, 1));
+    #[cfg(target_os = "macos")]
+    {
+        // The cache stand-in writes nothing. Only the launcher sees this
+        // ambiguous output name, with both logs already at the shared cap.
+        let status = Command::new(publish(&root).unwrap())
+            .current_dir(&root)
+            .env_clear()
+            .env("HGL_AI_CXX_HOST", "macos")
+            .env("HGL_AI_CCACHE", "/usr/bin/true")
+            .env("CCACHE_STATSLOG", &raw)
+            .args([
+                "/usr/bin/clang++",
+                "-c",
+                "ordinary.cpp",
+                "-o",
+                "result\n# out.o",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let flagged = stats(&ws, path).expect("ambiguity must not exceed the cutoff");
+        assert_eq!(
+            (flagged.hits, flagged.misses, flagged.uncacheable),
+            (0, 1, 1)
+        );
+        assert_eq!(flagged.breakdown, None);
+    }
     fs::OpenOptions::new()
         .append(true)
         .open(&literal)
@@ -622,6 +714,13 @@ fn stats_logs_share_the_cutoff_and_reject_links() {
     assert_eq!(stats(&ws, path), None);
     fs::remove_file(&literal).unwrap();
     fs::write(&raw, b"# ordinary.cpp\ncache_miss\n").unwrap();
+    let warning = root.join("ccache.stats.ambiguous");
+    #[cfg(target_os = "macos")]
+    fs::remove_dir(&warning).unwrap();
+    std::os::unix::fs::symlink("missing", &warning).unwrap();
+    let flagged = stats(&ws, path).unwrap();
+    assert_eq!(flagged.misses, 1);
+    assert_eq!(flagged.breakdown, None);
     std::os::unix::fs::symlink(&raw, &literal).unwrap();
     assert_eq!(stats(&ws, path), None);
 }

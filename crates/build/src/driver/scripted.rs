@@ -367,6 +367,14 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
             std::fs::write(cache.join("object"), "data").unwrap();
             let scratch = step.scratch.as_deref().unwrap();
             std::fs::create_dir_all(scratch).unwrap();
+            if seeded && step.name == "sdk-sanitize" {
+                // Exactly 16 MiB of hits. Ambiguity must cost no data bytes.
+                let hits = "# ordinary.cpp\ndirect_cache_hit\n".repeat(1 << 19);
+                assert_eq!(hits.len(), 16 << 20);
+                std::fs::write(Path::new(scratch).join("ccache.stats"), hits).unwrap();
+                std::fs::create_dir(Path::new(scratch).join("ccache.stats.ambiguous")).unwrap();
+                return pass();
+            }
             // A larger per-bypass marker would lose the entire summary,
             // including the seed, to the 16 MiB log limit.
             let calls = if seeded && step.name == "runtime-plain" {
@@ -395,10 +403,14 @@ fn only_an_active_build_passing_every_selected_cache_step_can_seed() {
             assert_eq!(stats.seed.as_deref(), Some("b".repeat(40).as_str()));
             assert_eq!(stats.uncacheable, 700_000);
             assert_eq!(stats.breakdown.as_ref().unwrap().explicit_pch, 700_000);
+            let full = s.steps[1].cxx_cache.as_ref().unwrap();
+            assert_eq!(full.seed, stats.seed);
+            assert_eq!((full.hits, full.misses, full.uncacheable), (1 << 19, 0, 0));
+            assert_eq!(full.breakdown, None);
         }
         assert_eq!(
             crate::summary::render(&s).contains(&format!(
-                "ccache 0/0 1 uncacheable (explicit PCH 1, implicit PCH 0, other bypass 0, ccache 0) selected seed {}",
+                "ccache 0/0 700000 uncacheable (explicit PCH 700000, implicit PCH 0, other bypass 0, ccache 0) selected seed {}",
                 "b".repeat(40)
             )),
             seeded

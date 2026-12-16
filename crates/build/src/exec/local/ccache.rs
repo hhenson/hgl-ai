@@ -199,7 +199,19 @@ pub(crate) fn stats(ws: &Workspace, scratch: &str) -> Option<CxxStats> {
         *log = Some(bytes);
     }
     let [raw, literal] = logs;
-    (raw.is_some() || literal.is_some()).then(|| parse_logs(raw.as_deref(), literal.as_deref()))
+    if raw.is_none() && literal.is_none() {
+        return None;
+    }
+    let mut stats = parse_logs(raw.as_deref(), literal.as_deref());
+    // Only confirmed absence permits attribution. Never follow a substituted
+    // link or charge this step-wide warning against the two data logs.
+    if !matches!(
+        statat(&dir, "ccache.stats.ambiguous", AtFlags::SYMLINK_NOFOLLOW),
+        Err(Errno::NOENT)
+    ) {
+        stats.breakdown = None;
+    }
+    Some(stats)
 }
 
 // ccache 4.14.4 statistics.cpp marks these call outcomes FLAG_UNCACHEABLE
@@ -294,8 +306,7 @@ fn parse_records(
         .unwrap_or(bytes)
         .split(|&b| b == b'\n')
     {
-        // The launcher saw a possible record boundary in an argument.
-        // Keep the legacy counters without counting this warning as a call.
+        // Older launchers wrote their warning inline. It is not a call.
         if line == b"#\0:amb" {
             complete = false;
             continue;

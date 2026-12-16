@@ -29,7 +29,7 @@ bypass() {
 # first. The generated Ninja rule pairs -Winvalid-pch with -include.
 # A forced include alone does not establish a PCH request.
 explicit_pch() {
-    local arg part warn_pch=false forced_include=false forwarded=false
+    local arg part first warn_pch=false forced_include=false forwarded=false
     local -a cpp=() clang=() parts
     # The driver expands response files even in operand positions. Never
     # guess their contents or read a compiler input a second time.
@@ -54,17 +54,24 @@ explicit_pch() {
         case "$arg" in
             --) set -- ;;
             -o|-MF|-MT|-MQ|-MJ|-D|-U|-I|-F|-B|-x|-isystem|-iquote|-idirafter|-imacros|-isysroot|--sysroot|-target|-arch|-Xassembler|-Xlinker|-stdlib++-isystem|-serialize-diagnostics|\
+            -iframework|-iframeworkwithsysroot|-iprefix|-iwithprefix|-iwithprefixbefore|-iwithsysroot|-isystem-after|-cxx-isystem|-ivfsoverlay|-vfsoverlay|-ivfsstatcache|\
+            -index-store-path|-index-unit-output-path|-working-directory|-L|-T|-dsym-dir|-dumpdir|-fmodules-user-build-path|-module-dependency-dir|-gen-cdb-fragment-path|-iapinotes-modules|-iapinotes-path|\
             -dependency-file|-dependency-dot|-header-include-file|-serialize-diagnostic-file|-main-file-name|-triple|-target-cpu|-target-feature|-resource-dir|\
             -fdebug-compilation-dir|-fcoverage-compilation-dir|-fmodule-name|-fmodule-map-file|-ferror-limit|-mllvm)
                 shift || return 2 ;;
             -Wp,*)
                 [[ $forwarded == false && $arg != *$'\n'* ]] || return 2
                 IFS=, read -r -a parts <<< "${arg#-Wp,}"
-                # Clang translates -Wp,-[M]MD,file to dependency output
-                # and skips empty fields in comma-separated arguments.
-                case ${parts[0]} in -MD|-MMD) continue ;; esac
+                # Clang drops empty fields before translating a leading
+                # -MD or -MMD and its filename to dependency output.
+                first=true
                 for part in "${parts[@]}"; do
-                    [[ -z $part ]] || cpp+=("$part")
+                    [[ -n $part ]] || continue
+                    if [[ $first == true ]]; then
+                        case "$part" in -MD|-MMD) break ;; esac
+                        first=false
+                    fi
+                    cpp+=("$part")
                 done ;;
             -Xclang)
                 [[ $forwarded == false ]] || return 2
@@ -74,7 +81,8 @@ explicit_pch() {
                 [[ $forwarded == false ]] || return 2
                 cpp+=("$1")
                 shift || return 1 ;;
-            -include-pch|-include-pch=*|-include*.pch|-include*.gch) return 0 ;;
+            # Clang parses -include-pch=name as -include with file -pch=name.
+            -include-pch|-include*.pch|-include*.gch) return 0 ;;
             -Winvalid-pch) warn_pch=true ;;
             -include)
                 case "$1" in *.pch|*.gch) return 0 ;; esac
@@ -177,8 +185,9 @@ fi
 
 # ccache writes filenames verbatim. Flag a possible embedded record header
 # before it becomes indistinguishable from two complete calls in the log.
-if [[ $ambiguous == true ]]; then
-    printf '#\0:amb\n' >> "$CCACHE_STATSLOG" || :
+if [[ $ambiguous == true && -n ${CCACHE_STATSLOG:-} ]]; then
+    # A single flag costs no log bytes, even at the shared cutoff.
+    /bin/mkdir "$CCACHE_STATSLOG.ambiguous" 2>/dev/null || :
 elif [[ $saw_bypass == true && -n ${CCACHE_STATSLOG:-} ]]; then
     # Only these calls can disambiguate their own "# bypass" header.
     # Leave unrelated records, including direct ccache calls, in the main log.
