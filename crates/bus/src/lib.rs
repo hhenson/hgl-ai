@@ -1210,16 +1210,11 @@ impl Inbox {
     async fn accept(
         &self,
         msg: jetstream::Message,
-        stream_created: i128,
+        generation: &mut Option<i128>,
     ) -> Result<Option<Delivery>> {
         let info = msg
             .info()
             .map_err(|e| nats("reading message metadata", e))?;
-        if info.published.unix_timestamp_nanos() < stream_created {
-            return Err(BusError::Nats(
-                "notes stream changed during delivery".into(),
-            ));
-        }
         let seq = info.stream_sequence;
         if self.seat.is_screen()
             && shadow_start(&self.consumer.cached_info().config).is_some_and(|start| seq <= start)
@@ -1250,23 +1245,47 @@ impl Inbox {
             msg.headers.as_ref(),
             info.published.unix_timestamp(),
         ) {
-            Ok(note) => Ok(Some(Delivery {
-                stream_created,
-                seq,
-                delivered,
-                subject,
-                msg_id,
-                note,
-                published_at: chrono::DateTime::from_timestamp(
-                    info.published.unix_timestamp(),
-                    info.published.nanosecond(),
-                )
-                .expect("JetStream timestamp is in range"),
-                handle: Some(Handle {
-                    msg,
-                    client: self.client.clone(),
-                }),
-            })),
+            Ok(note) => {
+                // Only marker writers need stream metadata. In particular the
+                // screen consumes a shadow inbox with no stream-info grant.
+                let mut stream_created = 0;
+                if !self.seat.is_screen()
+                    && (note.kind == hgl_ai_proto::Kind::Assign || note.kind.ends_task())
+                {
+                    // One pull batch belongs to one consumer on one stream.
+                    if generation.is_none() {
+                        let stream = self
+                            .js
+                            .get_stream(STREAM_NOTES)
+                            .await
+                            .map_err(|e| missing(STREAM_NOTES, e))?;
+                        *generation = Some(stream.cached_info().created.unix_timestamp_nanos());
+                    }
+                    stream_created = generation.unwrap();
+                    if info.published.unix_timestamp_nanos() < stream_created {
+                        return Err(BusError::Nats(
+                            "notes stream changed during delivery".into(),
+                        ));
+                    }
+                }
+                Ok(Some(Delivery {
+                    stream_created,
+                    seq,
+                    delivered,
+                    subject,
+                    msg_id,
+                    note,
+                    published_at: chrono::DateTime::from_timestamp(
+                        info.published.unix_timestamp(),
+                        info.published.nanosecond(),
+                    )
+                    .expect("JetStream timestamp is in range"),
+                    handle: Some(Handle {
+                        msg,
+                        client: self.client.clone(),
+                    }),
+                }))
+            }
             Err(reason) => {
                 if self.seat.is_screen() {
                     tracing::warn!(seq, "terminating malformed screen intake");

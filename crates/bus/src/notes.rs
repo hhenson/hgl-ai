@@ -826,22 +826,7 @@ impl Inbox {
             } else {
                 None
             };
-            // One pull batch belongs to one consumer on one stream. Capture
-            // the generation before any delivery can start changing trees.
-            let stream_created = match generation {
-                Some(start) => start,
-                None => {
-                    let stream = self
-                        .js
-                        .get_stream(STREAM_NOTES)
-                        .await
-                        .map_err(|e| missing(STREAM_NOTES, e))?;
-                    let start = stream.cached_info().created.unix_timestamp_nanos();
-                    generation = Some(start);
-                    start
-                }
-            };
-            if let Some(d) = self.accept(msg, stream_created).await? {
+            if let Some(d) = self.accept(msg, &mut generation).await? {
                 out.push(d);
             }
             if let Some((seq, delivered)) = startup_info {
@@ -853,6 +838,7 @@ impl Inbox {
 }
 
 impl Delivery {
+    /// Marker position for a bridge assignment or end. Other deliveries have no stream binding.
     pub fn stamp(&self) -> DeliveryStamp {
         DeliveryStamp {
             seq: self.seq,
