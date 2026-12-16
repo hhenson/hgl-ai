@@ -2,7 +2,7 @@
 // derived from the hub's buckets. A row's `id` is the KV key where one key is one row,
 // and a stable id from the value otherwise (`alpha#12` in `prs`).
 
-import type { BuildersSnapshot, RunningBuildInfo, Session } from "./api";
+import type { BuildersSnapshot, PowerObservation, RunningBuildInfo, Session } from "./api";
 import type { Row } from "./diff";
 import { forgeLinks, type ForgeLinks } from "./forge";
 import { capabilityRows } from "./capabilities";
@@ -414,8 +414,8 @@ export interface Context {
    *  a watch nothing, so an older record is dropped here. */
   hostsAt?: Map<string, number>;
   hostsRevisions?: Map<string, number>;
-  /** Page-local observation order when heartbeat timestamps tie. */
-  powerOrder?: { hosts: ReadonlyMap<string, number>; state: number; http: number };
+  /** Fallback for older producers lacking a common source revision. */
+  powerOrder?: { hosts: ReadonlyMap<string, number>; state: ReadonlyMap<string, number>; http: number };
   /** Highest run revision seen, including deletions without a corresponding row. */
   runRevisions?: ReadonlyMap<string, number>;
   /** Resolved public per-repository link metadata (from the console's API). */
@@ -463,8 +463,31 @@ function jobRun(b: PipelineBuild, p: Scheduled, runs: Map<string, string>): Json
     run.head === p.head && run.base === p.base ? run : null;
 }
 
+/** Key the aggregate by the same identities used by the direct host watch. */
+export function powerMembers(value?: string): Map<string, Json> {
+  const members = new Map<string, Json>();
+  const durable = json(value ?? "");
+  if (Array.isArray(durable)) {
+    for (const member of durable) {
+      const h = member?.bridge;
+      if (h) members.set(h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
+      if (member?.builder) members.set(`builder.${member.builder.label}`, member.builder);
+    }
+  }
+  return members;
+}
+
 function preferHeartbeat(live: Json, snapshot: Json, watchWinsTie: boolean): boolean {
   if (!live || !snapshot) return !!live;
+  const a: PowerObservation | undefined = live.power_observation;
+  const b: PowerObservation | undefined = snapshot.power_observation;
+  if (a && b && a.source === b.source) {
+    if (a.revision !== b.revision) return a.revision > b.revision;
+    // The TTL can elapse at the same durable revision. A wake always writes
+    // a new revision, even if its heartbeat stamp is the same second.
+    if (a.source === "power" && b.source === "power" && a.effective_at !== b.effective_at)
+      return a.effective_at > b.effective_at;
+  }
   const written = stampMs(live.updated_at) ?? 0;
   const observed = stampMs(snapshot.updated_at) ?? 0;
   return written > observed || (written === observed && watchWinsTie);
@@ -662,29 +685,24 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const at = ctx.hostsAt?.get(key);
     if (at !== undefined && ctx.now - at > ctx.hostsTtlMs) continue;
     const v = json(raw.HGL_HOSTS.get(key)!);
-    if (v) records.set(key, v);
+    const revision = ctx.hostsRevisions?.get(key);
+    if (!v || typeof v !== "object") continue;
+    if (revision !== undefined) v.power_observation = { source: "hosts", revision };
+    records.set(key, v);
   }
-  const durable = json(state("power"));
-  const overlayPower = (key: string, member: Json) => {
+  for (const [key, member] of powerMembers(state("power"))) {
+    if (member.main_node && !member.bridge) {
+      const peers = [...records].filter(([, other]) => other.host === member.host);
+      if (peers.length) {
+        for (const [k, other] of peers) records.set(k, { ...other, main_node: true, portable: other.portable || member.portable });
+        continue;
+      }
+    }
     const prior = records.get(key);
-    const order = ctx.powerOrder?.state ?? 0;
-    if (prior && preferHeartbeat(prior, member, (watchOrder.get(key) ?? 0) > order)) return;
+    const order = ctx.powerOrder?.state.get(key) ?? 0;
+    if (prior && preferHeartbeat(prior, member, (watchOrder.get(key) ?? 0) > order)) continue;
     records.set(key, member);
     watchOrder.set(key, order);
-  };
-  if (Array.isArray(durable)) {
-    for (const member of durable) {
-      const h = member?.bridge;
-      if (h) {
-        const peers = h.main_node && !h.bridge ? [...records].filter(([, other]) => other.host === h.host) : [];
-        if (peers.length) {
-          for (const [key, other] of peers) records.set(key, { ...other, main_node: true, portable: other.portable || h.portable });
-        } else {
-          overlayPower(h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
-        }
-      }
-      if (member?.builder) overlayPower(`builder.${member.builder.label}`, member.builder);
-    }
   }
   const bridges = new Map(Object.entries(ctx.buildersSnapshot?.bridge_power ?? {}));
   // Older responses express bridge sleep only as a paused foreground run
@@ -695,7 +713,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       for (const r of b.running) {
         if (r.builder_job || r.status !== "paused" || (r.revision ?? 0) < (ctx.runRevisions?.get(`run.${r.id}`) ?? 0)) continue;
         const awake = [...records].some(([key, v]) => v.host === r.host && (v.power?.state ?? "awake") === "awake" &&
-          (!stampMs(v.updated_at) || preferHeartbeat(v, b, watchWinsTie(key))));
+          (!stampMs(v.updated_at) || preferHeartbeat(v, { updated_at: b.updated_at }, watchWinsTie(key))));
         if (!awake) sleepingHosts.add(r.host);
       }
     }
@@ -723,7 +741,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         host,
         power,
         seat: s,
-        revision: ctx.hostsRevisions?.get(key),
+        revision: v.power_observation?.source === "hosts" ? v.power_observation.revision : undefined,
         written: at ?? stampMs(v.updated_at) ?? 0,
       });
     }

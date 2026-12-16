@@ -54,7 +54,10 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
   const viewer = useQuery({ queryKey: ["viewer"], queryFn: getViewer, enabled: sessionValid, staleTime: Infinity, gcTime: Infinity });
   const builders = useQuery({
     queryKey: ["telemetry-builders"],
-    queryFn: getBuildersTelemetry,
+    queryFn: async () => {
+      const requestOrder = store.beginBuildersRequest();
+      return { ...await getBuildersTelemetry(), requestOrder };
+    },
     enabled: sessionValid,
     refetchInterval: 5_000,
     refetchIntervalInBackground: true,
@@ -87,10 +90,10 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
       ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, forgeLinks: d.forge_links, githubRepos: d.github_repos ?? [], workLabels: d.work_labels } : {}),
     });
   }, [store, session]);
-  // Only a builder refresh can advance the HTTP side of a heartbeat tie.
+  // Remounts see the original request order, even across a watch reconnect.
   useEffect(() => {
-    store.setContext({ buildersSnapshot: builders.isError ? null : builders.data ?? null });
-  }, [store, builders.data, builders.dataUpdatedAt, builders.isError]);
+    store.setContext({ buildersSnapshot: builders.isError ? null : builders.data ?? null }, builders.data?.requestOrder);
+  }, [store, builders.data, builders.isError]);
   useEffect(() => {
     if (!sessionValid || !viewer.data) return;
     const close = start(viewer.data, store);

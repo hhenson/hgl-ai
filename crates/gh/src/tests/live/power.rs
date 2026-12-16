@@ -505,10 +505,19 @@ async fn public_power_projection_bounds_diagnostics_and_omits_private_claims() {
     bus.power_event("test", p, PowerEvent::Heartbeat)
         .await
         .unwrap();
-    crate::power::reconcile(&bus, &settings(), chrono::Utc::now().timestamp())
+    let entry = bus.power_entries().await.unwrap().pop().unwrap();
+    crate::power::reconcile(&bus, &settings(), entry.written)
         .await
         .unwrap();
     let raw = bus.state_get("power").await.unwrap().unwrap().value;
+    let projected = |text: &str| {
+        serde_json::from_str::<serde_json::Value>(text).unwrap()[0]["builder"]["power_observation"]
+            .clone()
+    };
+    assert_eq!(
+        projected(&raw),
+        json!({"source":"power", "revision":entry.revision, "effective_at":entry.written})
+    );
     assert!(!raw.contains(&lease.record().token));
     assert!(!raw.contains("test holder") && !raw.contains(&"x".repeat(40)));
     let public: Vec<ServiceRecord> = serde_json::from_str(&raw).unwrap();
@@ -517,6 +526,29 @@ async fn public_power_projection_bounds_diagnostics_and_omits_private_claims() {
     };
     let why = b.reason.as_deref().unwrap();
     assert!(why.len() <= 256 && why.contains("[redacted]") && !why.contains('\n'));
+    let asleep = entry.written + hgl_ai_bus::HOSTS_TTL.as_secs() as i64;
+    crate::power::reconcile(&bus, &settings(), asleep + 1)
+        .await
+        .unwrap();
+    let projection = bus.state_get("power").await.unwrap().unwrap();
+    let mut observations = Default::default();
+    let lanes = bus
+        .observed_builders(asleep, &mut observations)
+        .await
+        .unwrap();
+    assert!(matches!(lanes[0].power, Power::PresumedAsleep { .. }));
+    assert_eq!(
+        projected(&projection.value),
+        json!(observations["builder.mobile"])
+    );
+    assert_eq!(projected(&projection.value)["effective_at"], asleep);
+    crate::power::reconcile(&bus, &settings(), asleep + 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.state_get("power").await.unwrap().unwrap().revision,
+        projection.revision
+    );
 }
 
 #[tokio::test]

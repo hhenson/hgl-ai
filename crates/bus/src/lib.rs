@@ -1615,7 +1615,7 @@ async fn put_json<T: Serialize>(store: &kv::Store, key: &str, rec: &T) -> Result
 /// Every live value of a JSON bucket, ordered by key. A value that does not
 /// parse is logged and skipped.
 async fn list_json<T: DeserializeOwned>(bus: &Bus, store: &kv::Store) -> Result<Vec<T>> {
-    list_json_where(bus, store, |_| true).await
+    list_json_where(bus, store, |_| true, |_, _| {}).await
 }
 
 /// Every live value, failing the read if any record is unreadable.
@@ -1646,6 +1646,7 @@ async fn list_json_where<T: DeserializeOwned>(
     bus: &Bus,
     store: &kv::Store,
     keep: impl Fn(&str) -> bool,
+    mut observed: impl FnMut(String, u64),
 ) -> Result<Vec<T>> {
     let names = keys(bus, store, keep).await?;
     let mut out = Vec::with_capacity(names.len());
@@ -1654,7 +1655,10 @@ async fn list_json_where<T: DeserializeOwned>(
             continue;
         };
         match serde_json::from_slice(&e.value) {
-            Ok(v) => out.push(v),
+            Ok(v) => {
+                observed(key, e.revision);
+                out.push(v);
+            }
             Err(err) => tracing::warn!(key, "skipping an unreadable record: {err}"),
         }
     }

@@ -611,6 +611,13 @@ async fn telemetry_builders_reads_bus_builders_and_build_records() {
     let builders = v["builders"].as_array().unwrap();
     assert_eq!(builders.len(), 3);
     assert_eq!(builders[0]["label"], "linux192");
+    assert_eq!(builders[0]["power_observation"]["source"], "hosts");
+    assert!(
+        builders[0]["power_observation"]["revision"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     assert_eq!(builders[0]["state"], "active");
     assert_eq!(builders[0]["busy"], 1);
     assert_eq!(builders[0]["slots"], 7);

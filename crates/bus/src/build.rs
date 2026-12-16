@@ -442,14 +442,40 @@ impl Bus {
 
     /// Every live builder record, ordered by label.
     pub async fn builders(&self) -> Result<Vec<BuilderRecord>> {
+        self.read_builders(None, None).await
+    }
+
+    /// Collect the source revisions in the same read as the console's rows.
+    pub async fn observed_builders(
+        &self,
+        now: i64,
+        observations: &mut super::power::PowerObservations,
+    ) -> Result<Vec<BuilderRecord>> {
+        self.read_builders(Some(now), Some(observations)).await
+    }
+
+    async fn read_builders(
+        &self,
+        now: Option<i64>,
+        mut observations: Option<&mut super::power::PowerObservations>,
+    ) -> Result<Vec<BuilderRecord>> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
-        let mut records: Vec<BuilderRecord> = list_json_where(self, store, is_builder_key).await?;
-        let now = chrono::Utc::now().timestamp();
+        let mut records: Vec<BuilderRecord> = list_json_where(
+            self,
+            store,
+            is_builder_key,
+            super::power::observe_hosts(observations.as_deref_mut()),
+        )
+        .await?;
+        let now = now.unwrap_or_else(|| chrono::Utc::now().timestamp());
         for entry in Box::pin(self.power_entries()).await? {
             if entry.presence.released {
                 continue;
             }
             if let super::power::ServiceRecord::Builder(b) = entry.advertised(now) {
+                if let Some(obs) = observations.as_deref_mut() {
+                    obs.insert(builder_key(&b.label), entry.observation(now));
+                }
                 records.push(*b);
             }
         }

@@ -104,7 +104,17 @@ impl Bus {
     /// Every live host record, ordered by host label (builder records are apart:
     /// [`Bus::builders`]).
     pub async fn hosts(&self) -> Result<Vec<HostRecord>> {
-        self.read_hosts(chrono::Utc::now().timestamp(), false).await
+        self.read_hosts(chrono::Utc::now().timestamp(), false, None)
+            .await
+    }
+
+    /// Collect the source revisions in the same read as the console's rows.
+    pub async fn observed_hosts(
+        &self,
+        now: i64,
+        observations: &mut power::PowerObservations,
+    ) -> Result<Vec<HostRecord>> {
+        self.read_hosts(now, false, Some(observations)).await
     }
 
     /// Read presence for a dispatch decision, failing if a bridge record is unreadable.
@@ -112,22 +122,36 @@ impl Bus {
         &self,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<HostRecord>> {
-        self.read_hosts(now.timestamp(), true).await
+        self.read_hosts(now.timestamp(), true, None).await
     }
 
-    async fn read_hosts(&self, now: i64, strict: bool) -> Result<Vec<HostRecord>> {
+    async fn read_hosts(
+        &self,
+        now: i64,
+        strict: bool,
+        mut observations: Option<&mut power::PowerObservations>,
+    ) -> Result<Vec<HostRecord>> {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
         let is_host = |key: &str| !build::is_builder_key(key);
         let mut hosts: Vec<HostRecord> = if strict {
             list_json_strict_where(self, store, is_host).await?
         } else {
-            list_json_where(self, store, is_host).await?
+            list_json_where(
+                self,
+                store,
+                is_host,
+                power::observe_hosts(observations.as_deref_mut()),
+            )
+            .await?
         };
         for entry in Box::pin(self.power_entries()).await? {
             if entry.presence.released {
                 continue;
             }
             if let power::ServiceRecord::Bridge(h) = entry.advertised(now) {
+                if let Some(obs) = observations.as_deref_mut() {
+                    obs.insert(h.key(), entry.observation(now));
+                }
                 hosts.push(*h);
             }
         }

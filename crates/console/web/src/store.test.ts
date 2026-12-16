@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import type { BuildersSnapshot, PowerObservation } from "./api";
 import type { Transaction } from "./diff";
 import { columnDefs, LinkedText } from "./Grid";
 import { Store } from "./store";
@@ -622,6 +623,42 @@ describe("builders and seat waiting telemetry", () => {
     expect(s.rows("scheduled")[0].state).toBe(`${state} on linux`);
   }
 
+  function powerFixture(kind: string) {
+    const s = withTrain();
+    const updated_at = "20261128T085812Z";
+    const lane = kind === "builder";
+    const run = { ...job, builder_job: lane, status: "running" };
+    s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW, false, 12);
+    const key = lane ? `builder.${job.host}` : job.host;
+    const member = (state: string) => ({ updated_at, power: { state }, ...(lane ? { label: job.host } : { host: job.host }) });
+    const hosts = (state: string | null, revision: number) =>
+      s.put("HGL_HOSTS", key, state === null ? null : JSON.stringify(member(state)), NOW, true, revision);
+    const durable = (state: string, revision: number, power_observation?: PowerObservation, other = "awake") => {
+      s.put("HGL_STATE", "power", JSON.stringify([
+        { [kind]: { ...member(state), power_observation } },
+        { builder: { label: "other", power: { state: other } } },
+      ]), NOW, true, revision);
+    };
+    const capture = (power: string, power_observation?: PowerObservation): { buildersSnapshot: BuildersSnapshot } => {
+      const builder = progressSnapshot(12, "test").builders[0];
+      builder.updated_at = updated_at;
+      builder.power = lane ? power : "awake";
+      builder.running[0].builder_job = lane;
+      builder.running[0].status = power === "awake" ? "running" : "paused";
+      return { buildersSnapshot: {
+        queued: [], builders: [{ ...builder, power_observation: lane ? power_observation : undefined }],
+        bridge_power: lane ? {} : { lab1: { host: job.host, power, updated_at, power_observation } },
+      } };
+    };
+    const check = (power: string) => {
+      expectJob(s, power === "awake" ? "running" : "paused");
+      expect(s.rows(lane ? "builders" : "hosts")[0].power).toBe(power);
+    };
+    return { s, hosts, durable, capture, check };
+  }
+
+  const reservation = (revision: number, effective_at = 1000): PowerObservation => ({ source: "power", revision, effective_at });
+
   it.each([
     ["bridge", "sleeping", "power"],
     ["builder", "sleeping", "power"],
@@ -629,31 +666,10 @@ describe("builders and seat waiting telemetry", () => {
     ["bridge", "presumed-asleep", "hosts"],
     ["builder", "sleeping", "hosts"],
   ])("orders %s %s and wake against the %s watch at one timestamp and run revision", (kind, sleep, source) => {
-    const s = withTrain();
-    const updated_at = "20261128T085812Z";
-    const lane = kind === "builder";
-    const run = { ...job, builder_job: lane, status: "running" };
-    s.put("HGL_BUILD", "run.job", JSON.stringify(run), NOW, false, 12);
-    const watch = (state: string, revision: number) => {
-      const member = { updated_at, power: { state }, ...(lane ? { label: job.host } : { host: job.host }) };
-      if (source === "power") s.put("HGL_STATE", "power", JSON.stringify([{ [kind]: member }]), NOW, true, revision);
-      else s.put("HGL_HOSTS", lane ? `builder.${job.host}` : job.host, JSON.stringify(member), NOW, true, revision);
-    };
-    const project = (power: string) => {
-      const builder = progressSnapshot(12, "test").builders[0];
-      builder.updated_at = updated_at;
-      builder.power = lane ? power : "awake";
-      builder.running[0].builder_job = lane;
-      builder.running[0].status = power === "awake" ? "running" : "paused";
-      s.setContext({ buildersSnapshot: {
-        queued: [], builders: [builder],
-        bridge_power: lane ? {} : { lab1: { host: job.host, power, updated_at } },
-      } });
-    };
-    const check = (power: string) => {
-      expectJob(s, power === "awake" ? "running" : "paused");
-      expect(s.rows(lane ? "builders" : "hosts")[0].power).toBe(power);
-    };
+    const { s, hosts, durable, capture, check } = powerFixture(kind);
+    const watch = (state: string, revision: number) => source === "power"
+      ? durable(state, revision, reservation(revision - 1)) : hosts(state, revision);
+    const project = (state: string) => s.setContext(capture(state));
     watch("awake", 20);
     project(sleep);
     check(sleep);
@@ -668,6 +684,83 @@ describe("builders and seat waiting telemetry", () => {
     check("awake");
     watch(sleep, 21);
     check("awake");
+  });
+
+  describe.each(["bridge", "builder"])("%s source ordering", kind => {
+    it("ignores a delayed pre-wake HTTP observation from either bucket", () => {
+      for (const source of ["hosts", "power"] as const) {
+        const { s, hosts, durable, capture, check } = powerFixture(kind);
+        const beforeWake = capture("sleeping", source === "hosts" ? { source, revision: 20 } : reservation(20));
+        if (source === "hosts") hosts("awake", 21);
+        else durable("awake", 32, reservation(21));
+        s.setContext(beforeWake);
+        check("awake");
+      }
+    });
+
+    it("does not promote unchanged sleep when another member changes", () => {
+      const { s, durable, capture, check } = powerFixture(kind);
+      durable("sleeping", 30);
+      s.setContext(capture("awake"));
+      check("awake");
+      durable("sleeping", 31, undefined, "sleeping");
+      check("awake");
+    });
+
+    it("keeps the original observation when remount submits cached HTTP again", () => {
+      const { s, hosts, capture, check } = powerFixture(kind);
+      const cached = capture("sleeping");
+      s.setContext(cached);
+      hosts("awake", 21);
+      check("awake");
+      s.setContext(cached);
+      check("awake");
+    });
+
+    it("orders legacy HTTP at request start and remembers the request across remounts", () => {
+      const { s, hosts, capture, check } = powerFixture(kind);
+      const order = s.beginBuildersRequest();
+      hosts("awake", 21);
+      s.setContext(capture("sleeping"), order);
+      check("awake");
+      const refresh = s.beginBuildersRequest();
+      s.setContext(capture("sleeping"), refresh);
+      check("sleeping");
+      hosts("awake", 22);
+      s.setContext(capture("sleeping"), refresh);
+      check("awake");
+    });
+
+    it("fences delayed PUTs through purge and empty reconnect", () => {
+      const { s, hosts, capture, check } = powerFixture(kind);
+      hosts("sleeping", 20);
+      hosts(null, 21);
+      s.resync({ bucket: "HGL_HOSTS" });
+      s.synced({ bucket: "HGL_HOSTS" });
+      s.setContext(capture("awake"));
+      hosts("sleeping", 20);
+      expectJob(s, "running");
+      hosts("awake", 22);
+      check("awake");
+      s.resync({ bucket: "HGL_HOSTS" });
+      s.synced({ bucket: "HGL_HOSTS" });
+      hosts("sleeping", 20);
+      expectJob(s, "running");
+    });
+
+    it("orders presumed sleep by its effective time until a new reservation write", () => {
+      const { s, durable, capture, check } = powerFixture(kind);
+      durable("awake", 30, reservation(20));
+      s.setContext(capture("presumed-asleep", reservation(20, 1120)));
+      check("presumed-asleep");
+      durable("awake", 31, reservation(20), "sleeping");
+      check("presumed-asleep");
+      durable("presumed-asleep", 32, reservation(20, 1120));
+      s.setContext(capture("awake", reservation(20)));
+      check("presumed-asleep");
+      s.setContext(capture("awake", reservation(33, 1121)));
+      check("awake");
+    });
   });
 
   it("uses the builder row's newest power evidence for expiry in every view", () => {

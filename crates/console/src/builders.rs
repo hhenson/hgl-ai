@@ -11,7 +11,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use hgl_ai_build_client::{Recipe, store::recipe_get};
-use hgl_ai_bus::{ActiveRun, Bus};
+use hgl_ai_bus::{ActiveRun, Bus, power::PowerObservation};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, Platform, RemoteBoot, RestartWindow, StepStatus, Summary,
 };
@@ -68,6 +68,7 @@ pub struct BuilderOut {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_window: Option<RestartWindow>,
     pub power: String,
+    pub power_observation: Option<PowerObservation>,
     pub busy: u32,
     pub slots: u32,
     pub queue_depth: u64,
@@ -81,6 +82,7 @@ pub struct BuilderOut {
 pub struct BridgePower {
     pub host: String,
     pub power: String,
+    pub power_observation: Option<PowerObservation>,
     pub updated_at: String,
 }
 
@@ -376,7 +378,8 @@ async fn snapshot_at(
     app: &App,
     now: i64,
 ) -> Result<BuildersResponse, hgl_ai_bus::BusError> {
-    let builders: Vec<BuilderRecord> = bus.builders().await?;
+    let mut observations = BTreeMap::new();
+    let builders = bus.observed_builders(now, &mut observations).await?;
     let activity = bus.build_activity(&builders).await?;
 
     let prs_text = bus
@@ -413,7 +416,7 @@ async fn snapshot_at(
     let mut sleeping_hosts = BTreeSet::new();
     let mut bridge_power = BTreeMap::new();
     if !foreground_hosts.is_empty() {
-        for host in bus.hosts().await? {
+        for host in bus.observed_hosts(now, &mut observations).await? {
             if !foreground_hosts.contains(&host.host) {
                 continue;
             }
@@ -422,6 +425,7 @@ async fn snapshot_at(
                 BridgePower {
                     host: single_line(&host.host, 80),
                     power: power_label(&host.power).into(),
+                    power_observation: observations.get(&host.key()).copied(),
                     updated_at: single_line(&host.updated_at, 40),
                 },
             );
@@ -514,6 +518,9 @@ async fn snapshot_at(
             remote_boot: b.remote_boot,
             restart_window: b.restart_window,
             power: power_label(&b.power).to_string(),
+            power_observation: observations
+                .get(&hgl_ai_proto::build::builder_key(&b.label))
+                .copied(),
             busy: b.busy,
             slots: b.slots,
             queue_depth,
@@ -723,6 +730,10 @@ time = "1s"
         assert!(sleeping.builders.is_empty());
         assert!(sleeping.stale_runs.is_empty());
         assert_eq!(sleeping.bridge_power["lab"].power, "sleeping");
+        assert!(matches!(
+            sleeping.bridge_power["lab"].power_observation,
+            Some(PowerObservation::Hosts { revision: 1.. })
+        ));
         assert_eq!(sleeping.bridge_power["lab"].updated_at, s.started_at);
         assert_eq!(bus.build_revision(&key).await.unwrap(), file.revision);
     }

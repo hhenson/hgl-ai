@@ -6,7 +6,7 @@ import type { BuildersSnapshot, RunningBuildInfo } from "./api";
 import { diffRows, isEmpty, type Row, type Transaction } from "./diff";
 import type { ForgeLinks } from "./forge";
 import { parseBacklog } from "./parse";
-import { type Bucket, type Context, derive, emptyRaw, notes, type Raw, type Source, type TabNote, TABLES, TABS } from "./tables";
+import { type Bucket, type Context, derive, emptyRaw, notes, powerMembers, type Raw, type Source, type TabNote, TABLES, TABS } from "./tables";
 
 export type Connection = "connecting" | "connected" | "reconnecting" | "disconnected" | "failed";
 
@@ -53,11 +53,11 @@ export class Store {
   /** When each `HGL_HOSTS` key was written, on the hub's clock. */
   private hostsWritten = new Map<string, number>();
   private hostsRevisions = new Map<string, number>();
-  // Revisions order each watch separately. Break heartbeat timestamp ties
-  // across the watches and HTTP by the order we observed them on this page.
+  // Older producers omit source revisions. Order those observations at the
+  // start of the HTTP read and only when a watch member actually changes.
   private powerSequence = 0;
   private powerRevision?: number;
-  private powerOrder = { hosts: new Map<string, number>(), state: 0, http: 0 };
+  private powerOrder = { hosts: new Map<string, number>(), state: new Map<string, number>(), http: 0 };
   /** Highest revision from either feed, even after purge or empty catch-up. */
   private runRevisions = new Map<string, number>();
   /** HTTP projections at that revision. A watch at the same revision adds detail. */
@@ -74,7 +74,10 @@ export class Store {
     /** How long changes gather before the tables are derived again. */
     private delayMs = 50,
   ) {
-    if (ctx.buildersSnapshot) this.observeRuns(ctx.buildersSnapshot);
+    if (ctx.buildersSnapshot) {
+      this.powerOrder.http = ++this.powerSequence;
+      this.observeRuns(ctx.buildersSnapshot);
+    }
   }
 
   private acceptRun(key: string, revision: number): boolean {
@@ -88,8 +91,11 @@ export class Store {
     return true;
   }
 
+  beginBuildersRequest(): number {
+    return ++this.powerSequence;
+  }
+
   private observeRuns(snapshot: BuildersSnapshot): void {
-    this.powerOrder.http = ++this.powerSequence;
     const seen = new Set<string>();
     const active = [...snapshot.queued, ...snapshot.builders.flatMap(b => b.running)];
     for (const run of [...(snapshot.stale_runs ?? []), ...active]) {
@@ -121,16 +127,25 @@ export class Store {
     }
     if (bucket === "HGL_STATE" && key === "power") {
       if (revision !== undefined && this.powerRevision !== undefined && revision <= this.powerRevision) return;
-      this.powerRevision = revision;
-      this.powerOrder.state = ++this.powerSequence;
+      if (revision !== undefined) this.powerRevision = revision;
+      const previous = powerMembers(this.raw.HGL_STATE.get(key));
+      const orders = new Map<string, number>();
+      for (const [id, member] of powerMembers(value ?? undefined)) {
+        const prior = this.powerOrder.state.get(id);
+        const old = previous.get(id);
+        const unchanged = prior !== undefined && old && old.updated_at === member.updated_at &&
+          JSON.stringify(old.power) === JSON.stringify(member.power) &&
+          JSON.stringify(old.power_observation) === JSON.stringify(member.power_observation);
+        orders.set(id, unchanged ? prior : ++this.powerSequence);
+      }
+      this.powerOrder.state = orders;
     }
     if (bucket === "HGL_HOSTS") {
       const prior = this.hostsRevisions.get(key);
       if (revision !== undefined && prior !== undefined && revision <= prior) return;
       if (value === null) this.powerOrder.hosts.delete(key);
       else this.powerOrder.hosts.set(key, ++this.powerSequence);
-      if (value === null || revision === undefined) this.hostsRevisions.delete(key);
-      else this.hostsRevisions.set(key, revision);
+      if (revision !== undefined) this.hostsRevisions.set(key, revision);
     }
     if (value === null) this.raw[bucket].delete(key);
     else this.raw[bucket].set(key, value);
@@ -169,17 +184,26 @@ export class Store {
       raw.delete(k);
       if (source.bucket === "HGL_HOSTS") {
         this.hostsWritten.delete(k);
-        this.hostsRevisions.delete(k);
         this.powerOrder.hosts.delete(k);
       }
-      if (source.bucket === "HGL_STATE" && k === "power") this.powerRevision = undefined;
+      if (source.bucket === "HGL_STATE" && k === "power") this.powerOrder.state.clear();
       if (source.bucket === "HGL_STATE") this.stateWritten.delete(k);
     }
     this.schedule();
   }
 
-  setContext(ctx: Partial<Omit<Context, "now" | "hostsAt" | "hostsRevisions">>): void {
-    if ("buildersSnapshot" in ctx) this.observeRuns(ctx.buildersSnapshot ?? { builders: [], queued: [] });
+  setContext(ctx: Partial<Omit<Context, "now" | "hostsAt" | "hostsRevisions">>, requestOrder?: number): void {
+    if ("buildersSnapshot" in ctx) {
+      const snapshot = ctx.buildersSnapshot;
+      const cached = requestOrder === undefined ? snapshot === this.ctx.buildersSnapshot : requestOrder <= this.powerOrder.http;
+      if (snapshot && cached) {
+        // A cached query may be submitted again when Telemetry remounts.
+        ctx = { ...ctx, buildersSnapshot: this.ctx.buildersSnapshot };
+      } else {
+        if (snapshot) this.powerOrder.http = requestOrder ?? ++this.powerSequence;
+        this.observeRuns(snapshot ?? { builders: [], queued: [] });
+      }
+    }
     this.ctx = { ...this.ctx, ...ctx };
     this.schedule();
   }

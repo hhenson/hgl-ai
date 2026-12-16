@@ -1412,6 +1412,11 @@ bridge and each builder lane writes its own incarnation in file-backed
 acquisitions it owns. A renewal records its preceding worklist so even a late
 write, timed by JetStream, leaves the original work available for recovery. The console reads the coordinator’s public `power`
 projection. Legacy advertisements with no power field read as `awake`.
+The projection and builder telemetry expose each member’s `power_observation`.
+Compare revisions within one source (`hosts` for a direct heartbeat or `power`
+for a reservation). At the same reservation revision, `effective_at` advances
+from the hub write time to the heartbeat expiry in Unix seconds when the
+service becomes presumed asleep. An unrelated member update leaves it unchanged.
 
 A sleep notification records `sleeping`. A heartbeat gap of two minutes on
 a capable service yields `presumed-asleep` from the last hub write. Both carry
