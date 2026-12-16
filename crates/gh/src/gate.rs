@@ -3269,15 +3269,13 @@ pub(crate) struct DispatchReview<'a> {
 }
 
 impl DispatchReview<'_> {
-    /// Reuse the gate's read-only verdict evaluation for this exact pair.
-    /// This includes path skips, builder handoffs and same-tree proof.
-    pub async fn neon_protected(
+    /// Finish the Forge reads once. Path skips depend only on this exact pair.
+    pub async fn neon_requirements(
         &self,
         forge: &impl Forge,
-        bus: &Bus,
         repo: &str,
         main: &str,
-    ) -> Result<bool> {
+    ) -> Result<Vec<String>> {
         let pr = &self.facts.pr;
         let rules = self.settings.gate_rules(repo);
         let skip = Box::pin(skip_local_verdicts_with_forge(
@@ -3291,14 +3289,27 @@ impl DispatchReview<'_> {
         let list = Box::pin(forge.review_threads(repo, pr.number)).await?;
         let threads = unresolved_threads(&list, &self.settings.review_bot);
         if threads.at_landing(&pr.head, selected_carried_ancestors(self.facts)) != 0 {
-            return Ok(false);
+            return Err(Error::LandingStopped(
+                "unresolved review at Neon dispatch".into(),
+            ));
         }
-        if skip {
-            return Ok(true);
-        }
+        Ok(if skip { Vec::new() } else { rules.verdicts })
+    }
+
+    /// Reuse read-only landing verdicts, including handoffs and same-tree
+    /// proof. The caller fences the verified receipt set with the Notes window.
+    pub async fn neon_current(
+        &self,
+        forge: &impl Forge,
+        bus: &Bus,
+        repo: &str,
+        main: &str,
+        required: &[String],
+    ) -> Result<()> {
+        let pr = &self.facts.pr;
         let trees =
             crate::builds::LandingTrees::for_repo(self.settings, repo, forge.git_read_token());
-        for name in &rules.verdicts {
+        for name in required {
             let state = Box::pin(crate::builds::verdict_state_with(
                 Some(bus),
                 Requests::Landing(None),
@@ -3311,28 +3322,25 @@ impl DispatchReview<'_> {
             ))
             .await?;
             if !matches!(state, VerdictState::Pass(_)) {
-                return Ok(false);
+                return Err(Error::LandingStopped(format!(
+                    "{name} protection changed at Neon dispatch"
+                )));
             }
         }
-        Ok(true)
-    }
-
-    /// Check mutable hub inputs once more after the last Forge read. The
-    /// caller fences the already verified receipt set with the Notes window.
-    pub async fn neon_current(&self, bus: &Bus, repo: &str) -> Result<bool> {
         let f = self.facts;
-        let Some(prior) = &f.neon else {
-            return Ok(true);
-        };
-        let (Some(Ok(receipts)), Some(Ok(authors))) = (&f.receipts, &f.authors) else {
-            return Ok(false);
+        let (Some(prior), Some(Ok(receipts)), Some(Ok(authors))) =
+            (&f.neon, &f.receipts, &f.authors)
+        else {
+            return Err(Error::LandingStopped("missing Neon review evidence".into()));
         };
         // A coordinator ledger update can make either reviewer a contributor
         // without changing the author families or advancing the Notes stream.
         let bound =
             crate::authors::bound(bus, repo, f.pr.number, &f.pr.branch, self.closes).await?;
         if bound.families != *authors || bound.seats != f.author_seats {
-            return Ok(false);
+            return Err(Error::LandingStopped(
+                "Neon authorship changed at dispatch".into(),
+            ));
         }
         let now = Box::pin(policy::NeonFirst::read(
             bus,
@@ -3343,7 +3351,12 @@ impl DispatchReview<'_> {
             clean_at_head(receipts, &f.pr.head),
         ))
         .await?;
-        Ok(now.is_some_and(|now| now.still_covers(prior, receipts, None)))
+        if !now.is_some_and(|now| now.still_covers(prior, receipts, None)) {
+            return Err(Error::LandingStopped(
+                "Neon authorization changed at dispatch".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn confirm(

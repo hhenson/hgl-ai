@@ -2384,6 +2384,7 @@ pub(crate) mod dispatch_fixture {
         pub(crate) static BEFORE_HOLDS: Arc<Barrier>;
         pub(crate) static AFTER_START_PUSH: Arc<Barrier>;
         pub(crate) static AFTER_DISPATCH_READS: Arc<Barrier>;
+        pub(crate) static AFTER_NEON_SCOPE: Arc<Barrier>;
         pub(crate) static BEFORE_PRIMARY_CONFIRMATION: Arc<Barrier>;
     }
 
@@ -2459,18 +2460,36 @@ pub(crate) async fn before_dispatch<F: Forge>(
     let shared = if let Some(review) = review.filter(|r| r.facts.neon.is_some()) {
         if Ok(Box::pin(forge.land_pull(repo, target.number)).await?) != pull
             || Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await != question
-            || !Box::pin(review.neon_protected(&forge, bus, repo, main)).await?
-            || !Box::pin(review.neon_current(bus, repo)).await?
         {
             return Err(Error::LandingStopped(
-                "Neon authorization or protection changed at dispatch".into(),
+                "Neon pull or owner question changed at dispatch".into(),
             ));
         }
+        let required = Box::pin(review.neon_requirements(&forge, repo, main)).await?;
+        // Bracket the scoped hold decision with the mutable proof. Neither
+        // contributor attribution nor a revoked platform pass advances Notes.
+        let verify = || Box::pin(review.neon_current(&forge, bus, repo, main, &required));
+        let scope = || {
+            Box::pin(async {
+                let live = bus.hosts().await?;
+                shared_facts(bus, s, repo, &rules, &live, Vec::new()).await
+            })
+        };
+        verify().await?;
+        let checked = scope().await?;
         guard.check("dispatching the checked Land ask").await?;
-        // Refresh controller hosts, mode and scoped dispatch holds after
-        // all asynchronous review validation.
-        let live = bus.hosts().await?;
-        Box::pin(shared_facts(bus, s, repo, &rules, &live, Vec::new())).await?
+        #[cfg(all(test, feature = "integration-tests"))]
+        dispatch_fixture::pause(&dispatch_fixture::AFTER_NEON_SCOPE).await;
+        verify().await?;
+        // Keep the controller scope stable through the closing proof.
+        let latest = scope().await?;
+        if latest.mode != checked.mode
+            || latest.holds != checked.holds
+            || latest.controller_hosts != checked.controller_hosts
+        {
+            return Err(Error::LandingStopped("Neon dispatch scope changed".into()));
+        }
+        checked
     } else {
         shared
     };
