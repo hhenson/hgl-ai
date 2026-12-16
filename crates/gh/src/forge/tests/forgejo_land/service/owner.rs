@@ -1,6 +1,8 @@
 use super::*;
 use crate::land::owner::{self, Action, Target};
 
+const LINUX_BUILD: &str = "20261215-101010-abc123";
+
 impl Rig {
     async fn credential(&self, key: &str) -> Bus {
         Bus::connect_with(self.b.url(), hgl_ai_bus::parse_credential(key).unwrap())
@@ -47,6 +49,11 @@ impl Rig {
 
     async fn register(&self, t: &Target) -> u64 {
         let seq = self.command(t, Action::Register).await.unwrap();
+        Box::pin(self.record_through(seq)).await;
+        seq
+    }
+
+    async fn record_through(&self, seq: u64) {
         let coord = self.credential(&self.coord).await;
         let gh = crate::exec::GhCli::no_github();
         forge::test_transport::CURRENT
@@ -61,7 +68,6 @@ impl Rig {
             )
             .await
             .unwrap();
-        seq
     }
 
     async fn replay_request(&self, request: u64) {
@@ -86,12 +92,17 @@ impl Rig {
     }
 
     async fn protect(&self, t: &Target, platform: &str) {
+        let build = if platform == "linux" {
+            LINUX_BUILD
+        } else {
+            "20261215-101011-abc456"
+        };
         self.credential(&self.builder)
             .await
             .verdict_put(
                 &verdict_key(&t.repo, t.pr, platform, &t.head, &t.main, self.rev),
                 &format!(
-                    "{} {} pass 20261215-101010-abc123 builder r{} tree={}",
+                    "{} {} pass {build} builder r{} tree={}",
                     t.head, t.main, self.rev, t.tree
                 ),
             )
@@ -113,6 +124,71 @@ impl Rig {
                 .is_none()
         );
         assert!(self.b.build_keys("run.").await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn registration_must_still_be_current_after_forge_verification() {
+    for change in [
+        "withdrawn before read",
+        "withdrawn during read",
+        "replaced",
+        "identical replacement",
+    ] {
+        let (r, t) = Box::pin(Rig::owner_pr(false)).await;
+        let first = r.command(&t, Action::Register).await.unwrap();
+        let before = r.b.state_get("authors.alpha.7").await.unwrap().unwrap();
+        let mut replacement = t.clone();
+        let mut next = None;
+        if change == "withdrawn before read" {
+            r.command(&t, Action::Withdraw(first)).await.unwrap();
+            Box::pin(r.record_through(first)).await;
+        } else {
+            let (held, resume) = r.hold_pull_read(1);
+            let mut record = Box::pin(r.record_through(first));
+            tokio::select! {
+                _ = &mut record => panic!("missed registration verification"),
+                result = held => result.unwrap(),
+            }
+            if change == "withdrawn during read" {
+                r.command(&t, Action::Withdraw(first)).await.unwrap();
+            } else {
+                if change == "replaced" {
+                    replacement.author = Seat::new("other").unwrap();
+                }
+                next = Some(r.command(&replacement, Action::Register).await.unwrap());
+            }
+            resume.send(()).unwrap();
+            record.await;
+        }
+        assert_eq!(
+            r.b.state_get("authors.alpha.7").await.unwrap().unwrap(),
+            before,
+            "{change}"
+        );
+        assert!(
+            r.b.state_get("authors.alpha.42").await.unwrap().is_none(),
+            "{change}"
+        );
+        assert!(r.command(&t, Action::Request(first)).await.is_err());
+        let next = match next {
+            Some(seq) => seq,
+            None => r.command(&replacement, Action::Register).await.unwrap(),
+        };
+        assert!(next > first);
+        Box::pin(r.record_through(next)).await;
+        assert!(
+            crate::authors::registered(&r.b, &replacement)
+                .await
+                .unwrap()
+        );
+        if change == "replaced" {
+            assert!(!crate::authors::registered(&r.b, &t).await.unwrap());
+        }
+        r.command(&replacement, Action::Request(next))
+            .await
+            .unwrap();
+        r.untouched().await;
     }
 }
 
@@ -403,6 +479,92 @@ async fn owner_request_refuses_stale_and_incomplete_evidence_before_staging() {
                 "{case} {record}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn final_owner_pull_read_cannot_outlive_build_protection_or_a_forge_hold() {
+    use crate::land::check::dispatch_fixture::AFTER_START_PUSH;
+    for change in [
+        "linux",
+        "macos",
+        "recipe",
+        "displaced builder",
+        "forge hold",
+    ] {
+        let (r, t) = Box::pin(Rig::owner_pr(false)).await;
+        let seq = Box::pin(r.register(&t)).await;
+        r.protect(&t, "linux").await;
+        r.protect(&t, "macos").await;
+        r.receipt(&t.head).await;
+        r.command(&t, Action::Request(seq)).await.unwrap();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut pass = Box::pin(AFTER_START_PUSH.scope(barrier.clone(), r.round()));
+        tokio::select! {
+            _ = &mut pass => panic!("missed dispatch for {change}"),
+            _ = barrier.wait() => {}
+        }
+        // After submission the owner path reads the pull on each side of
+        // review verification. Stop inside the second read, past its guard.
+        let (held, resume) = r.hold_pull_read(2);
+        let mut dispatch = Box::pin(async {
+            tokio::join!(barrier.wait(), pass);
+        });
+        tokio::select! {
+            _ = &mut dispatch => panic!("missed final pull for {change}"),
+            result = held => result.unwrap(),
+        }
+        match change {
+            "forge hold" => {
+                r.b.state_put(crate::guard::KEY_HOLD, "stop").await.unwrap();
+            }
+            "recipe" => {
+                let (_, rev) = hgl_ai_build::store::recipe_put(
+                    &r.b,
+                    "repo = 'alpha'\n[[step]]\nname = 'changed'\nrun = 'true'\n",
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_ne!(rev, r.rev);
+            }
+            "displaced builder" => {
+                // The stored verdict still says pass, but this builder lost the job.
+                use hgl_ai_proto::build::{BUILD_VERSION, move_key, reply_seat};
+                let movement = json!({
+                    "through": 1, "from": "builder", "to": "replacement",
+                    "job": {
+                        "v": BUILD_VERSION, "id": LINUX_BUILD, "repo": t.repo, "issue": t.pr,
+                        "head": t.head, "base": t.main, "recipe_rev": r.rev, "verdict": "linux",
+                        "reply_to": reply_seat(LINUX_BUILD).unwrap(), "requester": "controller"
+                    }
+                });
+                r.b.state_put(&move_key(LINUX_BUILD), &movement.to_string())
+                    .await
+                    .unwrap();
+                assert!(
+                    r.lander
+                        .build_movement(LINUX_BUILD)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            platform => {
+                let key = verdict_key(&t.repo, t.pr, platform, &t.head, &t.main, r.rev);
+                r.credential(&r.builder)
+                    .await
+                    .verdict_put(&key, &format!("{} {} fail", t.head, t.main))
+                    .await
+                    .unwrap();
+            }
+        }
+        resume.send(()).unwrap();
+        dispatch.await;
+        assert!(r.fx.repos.staged(7).is_some());
+        r.untouched().await;
+        Box::pin(r.round()).await;
+        r.untouched().await;
     }
 }
 

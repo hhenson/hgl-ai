@@ -248,7 +248,18 @@ pub async fn publish(
     n.repo = Some(t.repo);
     n.issue = t.pr;
     n.head = Some(t.head);
-    Ok(bus.send(&n).await?.seq)
+    let id = publication_id(&n, action);
+    Ok(bus.send_with_id(&n, &id).await?.seq)
+}
+
+fn publication_id(note: &Note, action: Action) -> String {
+    // Two registrations of identical work are different owner decisions,
+    // even within one Note timestamp. Requests and withdrawals name their
+    // registration and keep the normal content-based deduplication.
+    match action {
+        Action::Register => format!("owner-register/{}", hgl_ai_bus::holder::random_id()),
+        _ => note.msg_id(),
+    }
 }
 
 pub(super) async fn requests(
@@ -264,11 +275,7 @@ pub(super) async fn requests(
         .collect())
 }
 
-pub(crate) async fn registrations(
-    s: &Settings,
-    bus: &Bus,
-    through: u64,
-) -> Result<Vec<Registration>> {
+pub(crate) async fn registrations(s: &Settings, bus: &Bus, through: u64) -> Result<Vec<Authority>> {
     if !s.repos.iter().any(|repo| super::service::serves(s, repo)) {
         return Ok(Vec::new());
     }
@@ -276,9 +283,26 @@ pub(crate) async fn registrations(
     Ok(entries(bus, s, &stream, through)
         .await?
         .into_iter()
-        .map(|e| e.authority.work)
-        .filter(|work| super::service::serves(s, &work.target.repo))
+        .map(|e| e.authority)
+        .filter(|a| super::service::serves(s, &a.work.target.repo))
         .collect())
+}
+
+impl Authority {
+    /// The coordinator's cutoff is only for discovery. A replacement can
+    /// name identical work, so compare the sequence and stream as well.
+    pub(crate) async fn active(&self, s: &Settings, bus: &Bus) -> Result<bool> {
+        let (stream, last) = bus.notes_tail().await?;
+        if stream != self.work.stream {
+            return Ok(false);
+        }
+        let current = entries(bus, s, &stream, last).await?;
+        let (now, first, through) = bus.notes_window().await?;
+        Ok(now == stream
+            && through == last
+            && first <= self.registration
+            && current.iter().any(|e| &e.authority == self))
+    }
 }
 
 impl Registration {
@@ -355,5 +379,21 @@ impl Target {
             .await
             .map_err(crate::store_err)?
             .is_some_and(|r| r.revision == recipe.revision))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identical_registrations_in_one_second_have_distinct_publication_ids() {
+        let mut note = Note::new(Seat::owner(), recipient(), NoteKind::Note, "same target");
+        note.created_at = "20261216T000000Z".into();
+        let id = |action| publication_id(&note, action);
+        assert_ne!(id(Action::Register), id(Action::Register));
+        for action in [Action::Request(7), Action::Withdraw(7)] {
+            assert_eq!(id(action), note.msg_id());
+        }
     }
 }

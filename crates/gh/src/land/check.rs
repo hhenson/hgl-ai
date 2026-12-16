@@ -372,9 +372,10 @@ fn scoped_evidence(
         let seq = item.seq;
         let note = &item.note;
         if let Some(r) = crate::gate::bound_receipt(owner, note, note.recipient == *controller) {
-            // Keep findings and objections. No clean receipt on another
-            // head or reviewed main may carry into the owner decision.
+            // Only clean reviews require this exact pair. Architect
+            // sign-offs retain their own head and verified carry rules.
             if let Some(t) = exact
+                && r.kind == ReceiptKind::Review
                 && r.pr == t.pr
                 && repo_key(&r.repo) == t.repo
                 && r.verdict == Verdict::Clean
@@ -2459,7 +2460,7 @@ async fn current_review(
         .retain(|r| !r.clean || !bound.seats.contains(&r.reviewer));
     let list = Box::pin(forge.review_threads(&t.repo, t.pr)).await?;
     let threads = crate::gate::unresolved_threads(&list, &s.review_bot);
-    if threads.other > 0 || threads.bot_at(&t.head) > 0 || !Box::pin(t.protected(bus, s)).await? {
+    if threads.other > 0 || threads.bot_at(&t.head) > 0 {
         return Ok(None);
     }
     Ok(Some(review_digest(p, &bound.families, simple, &evidence)))
@@ -2519,6 +2520,13 @@ pub(crate) async fn before_dispatch<F: Forge>(
         }
         pull = Ok(fresh);
         question = Box::pin(read_question(&forge, s, bus, repo, &rules, &pull)).await;
+        // Neither a changed recipe nor a demoted verdict advances Notes.
+        // Check both platforms after the last Forge read.
+        if !Box::pin(a.work.target.protected(bus, s)).await? {
+            return Err(Error::LandingStopped(
+                "owner build protection changed".into(),
+            ));
+        }
     }
     let shared = shared_facts(bus, s, repo, &rules, &hosts, Vec::new()).await?;
     let (stream, first, last) = bus.notes_window().await?;
@@ -2540,7 +2548,12 @@ pub(crate) async fn before_dispatch<F: Forge>(
             return Err(Error::LandingStopped(line.text()));
         }
     }
-    guard.confirm_lock("dispatching the checked Land ask").await
+    let step = "dispatching the checked Land ask";
+    if owner.is_some() {
+        guard.check(step).await
+    } else {
+        guard.confirm_lock(step).await
+    }
 }
 
 async fn shared_facts(

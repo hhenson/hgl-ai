@@ -129,6 +129,18 @@ pub(crate) async fn record(
 
 /// Union facts into a ledger, retrying compare-and-set conflicts. No other operation writes it.
 async fn union(bus: &Bus, repo: &str, pr: u64, facts: &Ledger) -> Result<()> {
+    union_if_current(bus, repo, pr, facts, None)
+        .await
+        .map(|_| ())
+}
+
+async fn union_if_current(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    facts: &Ledger,
+    owner: Option<(&crate::Settings, &crate::land::owner::Authority)>,
+) -> Result<bool> {
     let key = key(repo, pr);
     for _ in 0..RECORD_ATTEMPTS {
         let (mut ledger, revision) = match bus.state_get(&key).await? {
@@ -147,10 +159,17 @@ async fn union(bus: &Bus, repo: &str, pr: u64, facts: &Ledger) -> Result<()> {
             .family_details
             .extend(facts.family_details.iter().cloned());
         if ledger == before {
-            return Ok(());
+            return Ok(true);
+        }
+        // Recheck after Forge verification and before each durable write,
+        // including retries after another writer changed the ledger.
+        if let Some((s, authority)) = owner
+            && !Box::pin(authority.active(s, bus)).await?
+        {
+            return Ok(false);
         }
         match bus.state_update(&key, &ledger.render(), revision).await {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(true),
             Err(BusError::Conflict { .. }) => continue,
             Err(error) => return Err(error.into()),
         }
@@ -220,25 +239,33 @@ pub(crate) async fn record_owner_requests<F: crate::forge::Forge>(
     bus: &Bus,
     through: u64,
 ) -> Result<()> {
-    for work in crate::land::owner::registrations(s, bus, through).await? {
+    for authority in crate::land::owner::registrations(s, bus, through).await? {
+        let work = &authority.work;
         let t = &work.target;
         if !registered(bus, t).await?
             && Box::pin(work.verified(&forge_for(&t.repo)?, s, bus)).await?
         {
-            register(bus, t).await?;
+            register(bus, s, &authority).await?;
         }
     }
     Ok(())
 }
 
-async fn register(bus: &Bus, t: &crate::land::owner::Target) -> Result<()> {
+async fn register(
+    bus: &Bus,
+    s: &crate::Settings,
+    authority: &crate::land::owner::Authority,
+) -> Result<()> {
+    let t = &authority.work.target;
     let mut facts = Ledger::default();
     facts.tasks.insert(t.task);
     facts.contributor(t.author.as_str(), [t.family]);
     // Publish the PR binding last so an interrupted registration cannot
     // declare completion before the task carries the contributor.
-    union(bus, &t.repo, t.task, &facts).await?;
-    union(bus, &t.repo, t.pr, &facts).await
+    if union_if_current(bus, &t.repo, t.task, &facts, Some((s, authority))).await? {
+        union_if_current(bus, &t.repo, t.pr, &facts, Some((s, authority))).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn registered(bus: &Bus, t: &crate::land::owner::Target) -> Result<bool> {

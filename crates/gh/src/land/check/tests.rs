@@ -675,6 +675,54 @@ fn merge_only(r: &Recorded, c: &Case) -> Facts {
 }
 
 #[test]
+fn exact_owner_reviews_preserve_typed_signoff_and_require_proof_to_carry_it() {
+    let r = merge_cases();
+    let c = case(&r, "hgl_core", 430);
+    let mut f = merge_only(&r, c);
+    let parent = f.main_merge().unwrap().parent.clone();
+    let target = crate::land::owner::Target {
+        repo: c.repo.clone(),
+        pr: c.pr,
+        head: OTHER.into(),
+        main: c.main.clone(),
+        tree: "a".repeat(40),
+        task: 421,
+        author: Seat::owner(),
+        family: Family::Claude,
+    };
+    for review in &mut f.evidence.reviews {
+        review.head = target.head.clone();
+    }
+    let controller = Seat::new(&r.controller).unwrap();
+    for at in [&target.head, &parent] {
+        let mut signed = note("architect", "", Some(at));
+        signed.note.kind = Kind::Receipt;
+        signed.note.body = serde_json::json!({
+            "kind": "signoff", "repo": c.repo, "pr": c.pr, "head": at,
+            "main": "b".repeat(40), "reviewer": "architect", "family": "claude",
+            "model": "fixture", "verdict": "clean", "evidence": "reviewed before main advanced",
+        })
+        .to_string();
+        let mut candidate = f.clone();
+        candidate.evidence.signoffs =
+            scoped_evidence([signed], &r.owner, &controller, &seats(c), Some(&target))
+                .remove(&(c.repo.clone(), c.pr))
+                .unwrap_or_default()
+                .signoffs;
+        assert_eq!(line(&alone(&candidate), 3).status, Status::Holds);
+        candidate.carry = Ok(None);
+        assert_eq!(
+            line(&alone(&candidate), 3).status,
+            if at == &parent {
+                Status::Missing
+            } else {
+                Status::Holds
+            }
+        );
+    }
+}
+
+#[test]
 fn recorded_asks_and_their_merge_only_variants() {
     let r = merge_cases();
     assert_eq!(r.cases.len(), 3);
