@@ -170,6 +170,9 @@ pub struct SeatTurn {
     /// HGL_NOTES generation of this admission, captured on delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_stream: Option<i128>,
+    /// Latest Assign or Sendback in this turn. Ordinary notes only advance through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_seq: Option<u64>,
     /// Last inbox sequence admitted to this turn. Sleep recovery leaves later work queued.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through: Option<u64>,

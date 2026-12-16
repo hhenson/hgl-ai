@@ -1172,6 +1172,8 @@ async fn the_host_record_shows_the_running_turn() {
         })
     );
     assert!(!t.review);
+    assert_eq!(t.handoff_seq, Some(a));
+    assert_eq!(t.through, Some(a));
     assert!(hgl_ai_proto::parse_stamp(&t.started_at).is_some(), "{t:?}");
     std::fs::write(&release, "").unwrap();
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;

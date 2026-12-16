@@ -1279,6 +1279,7 @@ impl Inbox {
                     )
                     .expect("JetStream timestamp is in range"),
                     handle: Some(Handle {
+                        js: self.js.clone(),
                         msg,
                         client: self.client.clone(),
                     }),
@@ -1540,6 +1541,7 @@ fn parse_delivery_note(
 }
 
 struct Handle {
+    js: jetstream::Context,
     msg: jetstream::Message,
     client: async_nats::Client,
 }

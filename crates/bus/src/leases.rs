@@ -16,6 +16,48 @@ impl StoredEnd {
     }
 }
 
+/// A headerless completion is evidence only while we can still prove the
+/// stream interval. Read the marker first, then verify that the delivery's
+/// stream is still live. Bind just that revision before settling the inbox.
+pub(super) async fn bind_completion(
+    js: &jetstream::Context,
+    seat: &Seat,
+    task: &TaskKey,
+    delivery: DeliveryStamp,
+) -> Result<()> {
+    let key = format!("{}.assign", ended_key(seat, task));
+    let store = js
+        .get_key_value(KV_ENDED)
+        .await
+        .map_err(|e| missing(KV_ENDED, e))?;
+    let Some(entry) = live_entry(&store, &key).await? else {
+        return Ok(());
+    };
+    let Ok(mut marker) = serde_json::from_slice::<StoredEnd>(&entry.value) else {
+        return Ok(());
+    };
+    if marker.stream.is_some()
+        || marker.record.seq != delivery.seq
+        || entry.created.unix_timestamp_nanos() < delivery.stream_created
+    {
+        return Ok(());
+    }
+    let stream = js
+        .get_stream(STREAM_NOTES)
+        .await
+        .map_err(|e| missing(STREAM_NOTES, e))?;
+    if stream.cached_info().created.unix_timestamp_nanos() != delivery.stream_created {
+        return Ok(());
+    }
+    marker.stream = Some(delivery.stream_created);
+    let bytes = serde_json::to_vec(&marker).map_err(|e| nats("encoding completion", e))?;
+    match store.update(&key, bytes.into(), entry.revision).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => Ok(()),
+        Err(e) => Err(nats("binding assignment completion", e)),
+    }
+}
+
 /// Seat and builder lease timing, from `HGL_LOCKS`' `max_age` (PROTO-6): written every `every`
 /// (the heartbeat, or a sixth of `max_age` when that is shorter), each attempt bounded by
 /// `every`. A lease not refreshed for `deadline` (half of `max_age`) stops its holder
@@ -360,26 +402,19 @@ impl Bus {
             .map(|(r, at)| (r.record.seq, at)))
     }
 
-    /// A legacy completion has only its KV timestamp. Bound that evidence
-    /// by the known stream interval, never approximate an explicit generation.
+    /// Across replacement only an identified generation is evidence.
+    /// A timestamp between two observations can span unseen streams.
     pub async fn completed_in_stream(
         &self,
         seat: &Seat,
         task: &TaskKey,
         seq: u64,
-        start: i128,
-        until: i128,
+        stream: i128,
     ) -> Result<bool> {
         Ok(self
             .end_record(format!("{}.assign", ended_key(seat, task)))
             .await?
-            .is_some_and(|(r, at)| {
-                r.record.seq == seq
-                    && match r.stream {
-                        Some(stream) => stream == start,
-                        None => (start..until).contains(&at),
-                    }
-            }))
+            .is_some_and(|(r, _)| r.record.seq == seq && r.stream == Some(stream)))
     }
 
     async fn end_record(&self, key: String) -> Result<Option<(StoredEnd, i128)>> {
@@ -400,14 +435,16 @@ impl Bus {
     /// `seq` (compare-and-set: an end at a later sequence already recorded stands). Returns
     /// the sequence recorded now.
     pub async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<u64> {
-        Box::pin(self.admission_write(self.advance_end_record(ended_key(seat, task), seq, None)))
-            .await
+        Box::pin(self.admission_write(KV_ENDED, |commit| {
+            self.advance_end_record(ended_key(seat, task), seq, None, Some(commit))
+        }))
+        .await
     }
 
     /// A completion survives a handover during registry repair and expires
     /// with the same margin over note retention as a task end.
     pub async fn assign_done_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<u64> {
-        self.advance_end_record(format!("{}.assign", ended_key(seat, task)), seq, None)
+        self.advance_end_record(format!("{}.assign", ended_key(seat, task)), seq, None, None)
             .await
     }
 
@@ -418,11 +455,14 @@ impl Bus {
         task: &TaskKey,
         delivery: DeliveryStamp,
     ) -> Result<u64> {
-        Box::pin(self.admission_write(self.advance_end_record(
-            ended_key(seat, task),
-            delivery.seq,
-            Some(delivery.stream_created),
-        )))
+        Box::pin(self.admission_write(KV_ENDED, |commit| {
+            self.advance_end_record(
+                ended_key(seat, task),
+                delivery.seq,
+                Some(delivery.stream_created),
+                Some(commit),
+            )
+        }))
         .await
     }
 
@@ -437,11 +477,18 @@ impl Bus {
             format!("{}.assign", ended_key(seat, task)),
             delivery.seq,
             Some(delivery.stream_created),
+            None,
         )
         .await
     }
 
-    async fn advance_end_record(&self, key: String, seq: u64, origin: Option<i128>) -> Result<u64> {
+    async fn advance_end_record(
+        &self,
+        key: String,
+        seq: u64,
+        origin: Option<i128>,
+        commit: Option<notes::AdmissionCommit>,
+    ) -> Result<u64> {
         check_kv_key(&key)?;
         let store = self.store(&self.ended, KV_ENDED).await?;
         // A late first write still ends the original generation. Compare its
@@ -478,6 +525,10 @@ impl Bus {
                 {
                     return Ok(h.record.seq);
                 }
+            }
+            if let Some(commit) = commit {
+                commit.write(self, &key, &value).await?;
+                return Ok(seq);
             }
             let done = match &entry {
                 Some(e) => store

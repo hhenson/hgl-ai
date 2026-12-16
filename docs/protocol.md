@@ -853,8 +853,10 @@ standing Ready while it is retained.
   `closed` still reach every seat that has a tree, PROTO-14).
   For admission, `notes_stream` in the task file, tree and active turn records
   the creation time of the delivery's notes stream in Unix nanoseconds.
-  Compare the stream first, then the handoff or turn sequence. Preserve the
-  origin on republication and remap host keys in `notes_streams` on relabel.
+  Compare the stream first, then the handoff sequence. The turn's `through`
+  cursor includes ordinary follow-ups. Only an `assign` or `sendback` advances
+  `handoff_seq` and proves ownership. Preserve the origin on republication and
+  remap host keys in `notes_streams` even when relabel resumes after source removal.
 - **PROTO-17 — Failover.** A seat may list fallback bindings. A quota refusal
   is known from the CLI's structured output (an error event or result and its
   status), never from text on stderr. On one, the bridge holds the notes and
@@ -1333,9 +1335,11 @@ sequence with the same format, retention and compare-and-set rule. It leaves the
 task open. A successor uses it to finish a pending tree registration after
 handover. Upgrade all bridges that can serve a seat before relying on this
 recovery during a registry outage. When recovering a queued assignment across
-stream replacement, match both stream and sequence. For legacy completion
-records without `stream`, require the matching sequence and a KV write within
-the old stream's interval.
+stream replacement, match both stream and sequence. Before acknowledging an
+assignment, bind a legacy completion with the same sequence to the delivery's
+stream only if the KV write falls after stream creation and that stream still
+exists at verification. A timestamp alone cannot prove the generation once
+the stream has been replaced.
 
 ## 9. Host record
 

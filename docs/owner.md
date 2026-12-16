@@ -328,9 +328,12 @@ repository per day.
   The publishing CLI, bridge or sequence responder holds `lock.dispatch.assign`
   through broker acknowledgement. A timeout can leave a publish in flight.
   Capacity and task-end writers take `lock.dispatch.commit` and invalidate
-  any outstanding assignment position before updating KV. Dispatch reserves
-  that position, checks for an active writer and rechecks the capacity revision
-  and any matching end. If the broker rejects a stale position, retry admission.
+  any outstanding assignment position before updating KV. The broker checks
+  the writer's reserved sequence and message ID in the target bucket. Dispatch
+  reserves its note position and advances the internal `_dispatch.commit`
+  markers in `HGL_STATE` and `HGL_ENDED` before checking the lease, capacity
+  revision and matching end. This fences delayed writes even after lease loss.
+  Only an explicit rejection of the reserved position permits automatic retry.
   Upgrade the coordinator, bridges and publishers together before relying on
   this check.
   Set `max_active` (default 1) in `[github.implementor_pool]`. The default

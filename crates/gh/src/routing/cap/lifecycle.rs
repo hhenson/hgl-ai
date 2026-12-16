@@ -43,7 +43,7 @@ pub(super) async fn restore(bus: &Bus, stream: &str) -> Result<(Vec<Assignment>,
         // from that stream, and never compare its cursor with the new one.
         if a.in_flight
             && !bus
-                .completed_in_stream(&a.seat, &a.task, a.seq, origin, start)
+                .completed_in_stream(&a.seat, &a.task, a.seq, origin)
                 .await?
         {
             continue;
@@ -175,12 +175,16 @@ pub(in crate::routing) async fn registered(
             let Some(task) = turn.task.as_ref().filter(|t| matches(t)) else {
                 continue;
             };
+            // The cursor includes ordinary follow-ups. Only a delivered
+            // Assign or Sendback can establish a new owner. Older bridges
+            // have no explicit handoff field, so corroborate their cursor
+            // against the retained note in the same stream.
             let id = capacity::turn_id(&key, &seat.seat, turn);
             let origin = registration(
                 bus,
                 &seat.seat,
                 task,
-                turn.through,
+                turn.handoff_seq.or(turn.through),
                 start,
                 previous.registrations.get(&id),
                 async {
@@ -192,10 +196,26 @@ pub(in crate::routing) async fn registered(
             )
             .await?;
             origins.insert(id, origin.map(|s| s.to_string()));
-            if let Some(stream) = origin {
-                observe(task, &seat.seat, (stream, turn.through.unwrap_or(0)));
-            } else {
+            let Some(stream) = origin else {
                 seat.turn = None;
+                continue;
+            };
+            if turn.handoff_seq.is_none()
+                && stream == start
+                && let Some(seq) = turn.through
+                && bus.handoff_at(&seat.seat, task, seq, stream).await?
+            {
+                turn.handoff_seq = Some(seq);
+                let handoff_id = capacity::turn_id(&key, &seat.seat, turn);
+                if previous.registrations.get(&handoff_id) == Some(&None) {
+                    origins.insert(handoff_id, None);
+                    seat.turn = None;
+                    continue;
+                }
+                origins.insert(handoff_id, Some(stream.to_string()));
+            }
+            if let Some(seq) = turn.handoff_seq {
+                observe(task, &seat.seat, (stream, seq));
             }
         }
     }
@@ -222,13 +242,13 @@ pub(in crate::routing) async fn registered(
                 continue;
             };
             let id = capacity::turn_id(&key, &seat.seat, turn);
-            let (position, winner) = &newest[task];
-            if *winner != seat.seat
-                && *position
-                    > (
-                        origin(&origins, &id).unwrap_or(0),
-                        turn.through.unwrap_or(0),
-                    )
+            // A lone active turn still signals a busy seat to the picker.
+            // It cannot displace a proven owner or grant a resend exemption.
+            if let Some((position, winner)) = newest.get(task)
+                && *winner != seat.seat
+                && turn
+                    .handoff_seq
+                    .is_none_or(|seq| *position > (origin(&origins, &id).unwrap_or(0), seq))
             {
                 origins.insert(id, None);
                 seat.turn = None;

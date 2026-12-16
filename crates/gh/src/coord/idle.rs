@@ -484,6 +484,7 @@ mod tests {
         let w1 = host.seats[0].seat.clone();
         assert_eq!(snapshot.seats.keys().collect::<Vec<_>>(), [&w1]);
         host.seats[0].turn = Some(SeatTurn {
+            handoff_seq: None,
             notes_stream: None,
             through: None,
             task: None,

@@ -313,6 +313,7 @@ impl TurnMark {
         seat: &Arc<SeatRt>,
         target: &Target,
         notes_stream: Option<i128>,
+        handoff_seq: Option<u64>,
         through: Option<u64>,
         runbook: Option<hgl_ai_proto::turns::TurnRunbook>,
         beat: &Arc<tokio::sync::Notify>,
@@ -324,6 +325,7 @@ impl TurnMark {
         };
         let turn = SeatTurn {
             notes_stream,
+            handoff_seq,
             through,
             task,
             review,
@@ -593,10 +595,19 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         target: &Target,
         notes_stream: Option<i128>,
+        handoff_seq: Option<u64>,
         through: Option<u64>,
         runbook: Option<hgl_ai_proto::turns::TurnRunbook>,
     ) -> TurnMark {
-        TurnMark::new(seat, target, notes_stream, through, runbook, &self.beat_now)
+        TurnMark::new(
+            seat,
+            target,
+            notes_stream,
+            handoff_seq,
+            through,
+            runbook,
+            &self.beat_now,
+        )
     }
 
     fn plan(&self, seat: &SeatRt, note: &Note) -> turn::Plan {

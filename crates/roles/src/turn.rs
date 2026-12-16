@@ -400,6 +400,7 @@ impl<B: BusApi> LaunchHost for Bridge<B> {
             &job.seat,
             &job.target,
             job.notes_stream,
+            newest_handoff(&job.notes),
             job.notes.iter().map(|n| n.0).max(),
             draft.runbook.clone(),
         );

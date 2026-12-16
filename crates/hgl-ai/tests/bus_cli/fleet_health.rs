@@ -120,6 +120,7 @@ async fn fleet_health_cli_reports_an_idle_seat_holding_an_owner_priority_task() 
     // A running turn, a recent turn, a closed or deprioritized parent, or a covering hold:
     // no exception.
     let running = SeatTurn {
+        handoff_seq: None,
         notes_stream: None,
         through: Some(3),
         task: Some(tree.task.clone()),

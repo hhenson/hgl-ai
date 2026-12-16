@@ -67,6 +67,18 @@ pub fn tree_id(t: &crate::TreeRecord) -> String {
 }
 
 pub fn turn_id(host: &str, seat: &Seat, turn: &crate::SeatTurn) -> String {
+    if let Some(seq) = turn.handoff_seq {
+        return serde_json::to_string(&(
+            "turn",
+            host,
+            seat,
+            &turn.task,
+            &turn.started_at,
+            turn.notes_stream,
+            seq,
+        ))
+        .unwrap();
+    }
     if let Some(stream) = turn.notes_stream {
         return serde_json::to_string(&("turn", host, seat, &turn.task, &turn.started_at, stream))
             .unwrap();

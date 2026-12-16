@@ -3,6 +3,39 @@ use super::*;
 const ADMISSION_WRITE: &str = "lock.dispatch.commit";
 const ASSIGNMENT_FENCE: &str = "assignment-fence/";
 
+/// A single use predecessor in the bucket being changed. A dispatcher
+/// closes both buckets before trusting its final capacity and end reads.
+pub(super) struct AdmissionCommit {
+    bucket: &'static str,
+    sequence: u64,
+    id: String,
+}
+
+impl AdmissionCommit {
+    pub(super) async fn write(self, bus: &Bus, key: &str, value: &[u8]) -> Result<u64> {
+        let write = if value.is_empty() {
+            fence::KvWrite::Purge { marker_ttl: None }
+        } else {
+            fence::KvWrite::Put(value)
+        };
+        #[cfg(feature = "integration-tests")]
+        bus.before_write(&format!("commit:{key}")).await;
+        bus.publish_fenced_kv(
+            self.bucket,
+            key,
+            write,
+            fence::FenceCondition::Stream {
+                stream: self.bucket,
+                token: self.sequence,
+                incarnation: None,
+                expected_last_msg_id: Some(&self.id),
+            },
+            None,
+        )
+        .await
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum NoteFence<'a> {
     Subject(u64),
@@ -106,18 +139,48 @@ impl Bus {
     /// the predecessor even if a sequence publisher stalls after those reads.
     pub async fn reserve_assignment_position(&self) -> Result<NotePosition> {
         let position = self.reserve_position(ASSIGNMENT_FENCE).await?;
+        // Even if the writer lost its lease or its reply, its KV request
+        // cannot arrive after these markers and still satisfy the broker.
+        self.commit_position(KV_ENDED).await?;
+        self.commit_position(KV_STATE).await?;
         if self.lock_get(ADMISSION_WRITE).await?.is_some() {
             return Err(BusError::Nats("admission state is changing".into()));
         }
         Ok(position)
     }
 
-    pub(super) async fn admission_write<T>(
+    async fn commit_position(&self, bucket: &'static str) -> Result<AdmissionCommit> {
+        let subject = self.kv_subject(bucket, "_dispatch.commit");
+        let id = lease_token();
+        let marker = Publish::build()
+            .message_id(&id)
+            .header("KV-Operation", "PURGE")
+            .header("Nats-Rollup", "sub");
+        let sequence = self
+            .guarded(&subject, async {
+                self.js
+                    .send_publish(subject.clone(), marker)
+                    .await
+                    .map_err(|e| publish_error(&subject, e))?
+                    .await
+                    .map(|ack| ack.sequence)
+                    .map_err(|e| publish_error(&subject, e))
+            })
+            .await?;
+        Ok(AdmissionCommit {
+            bucket,
+            sequence,
+            id,
+        })
+    }
+
+    pub(super) async fn admission_write<T, F: Future<Output = Result<T>>>(
         &self,
-        write: impl Future<Output = Result<T>>,
+        bucket: &'static str,
+        mut write: impl FnMut(AdmissionCommit) -> F,
     ) -> Result<T> {
         for attempt in 0..APPEND_ATTEMPTS {
-            let lease = match Box::pin(self.lock_acquire(ADMISSION_WRITE, "admission")).await {
+            let mut lease = match Box::pin(self.lock_acquire(ADMISSION_WRITE, "admission")).await {
                 Ok(lease) => lease,
                 Err(BusError::Held { .. }) => {
                     tokio::time::sleep(backoff(attempt)).await;
@@ -126,25 +189,22 @@ impl Bus {
                 Err(e) => return Err(e),
             };
             let result = async {
-                let stream = self
-                    .js
-                    .get_stream(STREAM_NOTES)
-                    .await
-                    .map_err(|e| missing(STREAM_NOTES, e))?;
-                let tail = stream.cached_info().state.last_sequence;
-                if tail != 0
-                    && self
-                        .stream_raw(STREAM_NOTES, &stream, tail, None)
-                        .await?
-                        .is_none_or(|m| {
-                            m.headers
-                                .get(async_nats::header::NATS_MESSAGE_ID)
-                                .is_some_and(|id| id.as_str().starts_with(ASSIGNMENT_FENCE))
-                        })
-                {
-                    self.reserve_note_position().await?;
+                for _ in 0..APPEND_ATTEMPTS {
+                    // Reserve before checking the lease and invalidating the
+                    // notes position. Losing either predecessor forces a fresh
+                    // read, including the original KV precondition.
+                    let commit = self.commit_position(bucket).await?;
+                    lease.refresh().await?;
+                    self.invalidate_assignment().await?;
+                    match write(commit).await {
+                        Err(BusError::Fenced { .. }) => continue,
+                        other => return other,
+                    }
                 }
-                write.await
+                Err(BusError::Conflict {
+                    key: bucket.into(),
+                    expected: 0,
+                })
             }
             .await;
             lease.release().await?;
@@ -154,6 +214,28 @@ impl Bus {
             key: ADMISSION_WRITE.into(),
             expected: 0,
         })
+    }
+
+    async fn invalidate_assignment(&self) -> Result<()> {
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?;
+        let tail = stream.cached_info().state.last_sequence;
+        if tail != 0
+            && self
+                .stream_raw(STREAM_NOTES, &stream, tail, None)
+                .await?
+                .is_none_or(|m| {
+                    m.headers
+                        .get(async_nats::header::NATS_MESSAGE_ID)
+                        .is_some_and(|id| id.as_str().starts_with(ASSIGNMENT_FENCE))
+                })
+        {
+            self.reserve_note_position().await?;
+        }
+        Ok(())
     }
 
     async fn reserve_position(&self, prefix: &str) -> Result<NotePosition> {
@@ -284,6 +366,41 @@ impl Bus {
                 .get(async_nats::header::NATS_MESSAGE_ID)
                 .is_some_and(|header| header.as_str() == format!("hub-deploy/{id}"))
             && parse_delivery_note(&subject, &msg.payload, false, None).is_ok())
+    }
+
+    /// Corroborate a legacy turn cursor without opening an inbox or
+    /// comparing a replacement stream's sequence with the original one.
+    pub async fn handoff_at(
+        &self,
+        seat: &Seat,
+        task: &TaskKey,
+        seq: u64,
+        origin: i128,
+    ) -> Result<bool> {
+        if seq == 0 {
+            return Ok(false);
+        }
+        let stream = self
+            .js
+            .get_stream(STREAM_NOTES)
+            .await
+            .map_err(|e| missing(STREAM_NOTES, e))?;
+        if stream.cached_info().created.unix_timestamp_nanos() != origin {
+            return Ok(false);
+        }
+        let Some(m) = self.stream_raw(STREAM_NOTES, &stream, seq, None).await? else {
+            return Ok(false);
+        };
+        let matches =
+            parse_note(m.subject.as_str(), &m.payload, self.coord_seat()).is_ok_and(|note| {
+                note.recipient == *seat
+                    && note.task().as_ref() == Some(task)
+                    && matches!(
+                        note.kind,
+                        hgl_ai_proto::Kind::Assign | hgl_ai_proto::Kind::Sendback
+                    )
+            });
+        Ok(matches && self.notes_tail().await?.0 == origin.to_string())
     }
 
     /// Inspect an exact stream position. `None` is missing history, distinct from
@@ -939,6 +1056,19 @@ impl Delivery {
 
     /// Acknowledge, and wait for the hub to confirm it.
     pub async fn ack(&self) -> Result<()> {
+        if self.note.kind == hgl_ai_proto::Kind::Assign
+            && self.stream_created > 0
+            && let Some(handle) = &self.handle
+            && let Some(task) = self.note.task()
+        {
+            Box::pin(leases::bind_completion(
+                &handle.js,
+                &self.note.recipient,
+                &task,
+                self.stamp(),
+            ))
+            .await?;
+        }
         match &self.handle {
             Some(h) => h
                 .msg

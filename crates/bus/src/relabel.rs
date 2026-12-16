@@ -3,7 +3,7 @@
 use super::*;
 
 struct TreeMove {
-    source: kv::Entry,
+    source: Option<kv::Entry>,
     target: String,
     value: serde_json::Value,
     destination: Destination,
@@ -52,7 +52,7 @@ impl Bus {
             let Some(entry) = live_entry(store, &key).await? else {
                 continue;
             };
-            let mut from: TreeRecord = serde_json::from_slice(&entry.value)
+            let from: TreeRecord = serde_json::from_slice(&entry.value)
                 .map_err(|_| nats("reading tree", format!("{key} is unreadable")))?;
             if from.host != old || from.key() != key {
                 return Err(nats(
@@ -64,25 +64,8 @@ impl Bus {
                 serde_json::from_slice(&entry.value).map_err(|e| nats("reading tree", e))?;
             value["host"] = new.into();
             let target = format!("{new}{}", &key[old.len()..]);
-            let old_id = hgl_ai_proto::capacity::tree_id(&from);
-            from.host = new.into();
             let old_copy = value.clone();
-            if let Some(origins) = value
-                .get_mut("notes_streams")
-                .and_then(|v| v.as_object_mut())
-                && let Some(stream) = origins.remove(&old_id)
-            {
-                let new_id = hgl_ai_proto::capacity::tree_id(&from);
-                if origins
-                    .insert(new_id, stream.clone())
-                    .is_some_and(|s| s != stream)
-                {
-                    return Err(nats(
-                        "moving tree",
-                        format!("{key} has conflicting stream origins"),
-                    ));
-                }
-            }
+            remap_origin(&mut value, from, old, new)?;
             let destination = match live_entry(store, &target).await? {
                 None => Destination::Create,
                 Some(e) if resuming && same_value(&e, &value) => Destination::Copied,
@@ -96,11 +79,42 @@ impl Bus {
                 }
             };
             moves.push(TreeMove {
-                source: entry,
+                source: Some(entry),
                 target,
                 value,
                 destination,
             });
+        }
+        // The old implementation could retire the source before the
+        // migration journal was cleared. Repair only a provable old key,
+        // and compare the exact inspected revision when applying the plan.
+        if resuming {
+            for key in target {
+                if moves.iter().any(|m| m.target == key) {
+                    continue;
+                }
+                let Some(entry) = live_entry(store, &key).await? else {
+                    continue;
+                };
+                let tree: TreeRecord = serde_json::from_slice(&entry.value)
+                    .map_err(|e| nats("reading destination tree", e))?;
+                if tree.host != new || tree.key() != key {
+                    return Err(nats(
+                        "reading tree",
+                        format!("{key} does not match its record"),
+                    ));
+                }
+                let mut value = serde_json::from_slice(&entry.value)
+                    .map_err(|e| nats("reading destination tree", e))?;
+                if remap_origin(&mut value, tree, old, new)? {
+                    moves.push(TreeMove {
+                        source: None,
+                        target: key,
+                        value,
+                        destination: Destination::Repair(entry.revision),
+                    });
+                }
+            }
         }
         Ok(TreeRelabel { store, moves })
     }
@@ -152,6 +166,35 @@ impl Bus {
     }
 }
 
+fn remap_origin(
+    value: &mut serde_json::Value,
+    mut tree: TreeRecord,
+    old: &str,
+    new: &str,
+) -> Result<bool> {
+    let Some(origins) = value
+        .get_mut("notes_streams")
+        .and_then(|v| v.as_object_mut())
+    else {
+        return Ok(false);
+    };
+    tree.host = old.into();
+    let Some(stream) = origins.remove(&hgl_ai_proto::capacity::tree_id(&tree)) else {
+        return Ok(false);
+    };
+    tree.host = new.into();
+    if origins
+        .insert(hgl_ai_proto::capacity::tree_id(&tree), stream.clone())
+        .is_some_and(|s| s != stream)
+    {
+        return Err(nats(
+            "moving tree",
+            format!("{} has conflicting stream origins", tree.key()),
+        ));
+    }
+    Ok(true)
+}
+
 fn same_value(entry: &kv::Entry, value: &serde_json::Value) -> bool {
     serde_json::from_slice::<serde_json::Value>(&entry.value)
         .as_ref()
@@ -163,7 +206,7 @@ impl TreeRelabel<'_> {
     pub fn keys(&self) -> impl Iterator<Item = (&str, &str)> {
         self.moves
             .iter()
-            .map(|m| (m.source.key.as_str(), m.target.as_str()))
+            .filter_map(|m| Some((m.source.as_ref()?.key.as_str(), m.target.as_str())))
     }
 
     pub async fn apply(self) -> Result<()> {
@@ -192,7 +235,9 @@ impl TreeRelabel<'_> {
             {
                 return Err(nats("moving tree", format!("{} changed", m.target)));
             }
-            purge(self.store, &m.source).await?;
+            if let Some(source) = m.source {
+                purge(self.store, &source).await?;
+            }
         }
         Ok(())
     }

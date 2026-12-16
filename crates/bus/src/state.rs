@@ -62,6 +62,13 @@ impl Bus {
     }
 }
 
+#[derive(Clone, Copy)]
+enum StateCondition {
+    Any,
+    Absent,
+    Revision(u64),
+}
+
 impl Bus {
     /// Creation time of the current HGL_STATE stream in Unix nanoseconds,
     /// read fresh. A replacement bucket can reuse the same KV revisions.
@@ -119,14 +126,41 @@ impl Bus {
         ))
     }
 
-    async fn write_state<T>(&self, key: &str, write: impl Future<Output = Result<T>>) -> Result<T> {
-        let subject = self.kv_subject(KV_STATE, key);
-        let guarded = self.guarded(&subject, write);
-        if key == hgl_ai_proto::capacity::KEY {
-            Box::pin(self.admission_write(guarded)).await
-        } else {
-            guarded.await
+    async fn write_state(
+        &self,
+        key: &str,
+        value: &str,
+        condition: StateCondition,
+        write: impl Future<Output = Result<u64>>,
+    ) -> Result<u64> {
+        if key != hgl_ai_proto::capacity::KEY {
+            return self.guarded(&self.kv_subject(KV_STATE, key), write).await;
         }
+        Box::pin(self.admission_write(KV_STATE, |commit| async move {
+            // The bucket predecessor covers every change since this read,
+            // including deletion or a new dispatch after lease loss.
+            if !matches!(condition, StateCondition::Any) {
+                let (entry, revision) = self.state_last_entry(key).await?;
+                match condition {
+                    StateCondition::Absent if entry.is_some() => {
+                        return Err(BusError::Conflict {
+                            key: key.into(),
+                            expected: 0,
+                        });
+                    }
+                    StateCondition::Revision(expected) if revision != expected => {
+                        return Err(BusError::Conflict {
+                            key: key.into(),
+                            expected,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let revision = commit.write(self, key, value.as_bytes()).await?;
+            Ok(if value.is_empty() { 0 } else { revision })
+        }))
+        .await
     }
 
     /// Write `value` to `key` only if the newest message of the key is still `revision`
@@ -144,7 +178,7 @@ impl Bus {
         let store = self.store(&self.state, KV_STATE).await?;
         #[cfg(feature = "integration-tests")]
         self.before_write(key).await;
-        self.write_state(key, async {
+        self.write_state(key, value, StateCondition::Revision(revision), async {
             store
                 .update(key, value.as_bytes().to_vec().into(), revision)
                 .await
@@ -170,7 +204,7 @@ impl Bus {
         check_state_key(key)?;
         check_value_size(key, value.len())?;
         let store = self.store(&self.state, KV_STATE).await?;
-        self.write_state(key, async {
+        self.write_state(key, value, StateCondition::Any, async {
             store
                 .put(key, value.as_bytes().to_vec().into())
                 .await
@@ -190,7 +224,7 @@ impl Bus {
         }
         check_value_size(key, value.len())?;
         let store = self.store(&self.state, KV_STATE).await?;
-        self.write_state(key, async {
+        self.write_state(key, value, StateCondition::Absent, async {
             store
                 .create(key, value.as_bytes().to_vec().into())
                 .await
@@ -230,19 +264,24 @@ impl Bus {
             },
             _ => nats(&format!("writing state {key}"), e),
         };
-        self.write_state(key, async {
-            if value.is_empty() {
+        self.write_state(
+            key,
+            value,
+            StateCondition::Revision(expected_revision),
+            async {
+                if value.is_empty() {
+                    store
+                        .purge_expect_revision(key, Some(expected_revision))
+                        .await
+                        .map_err(conflict)?;
+                    return Ok(0);
+                }
                 store
-                    .purge_expect_revision(key, Some(expected_revision))
+                    .update(key, value.as_bytes().to_vec().into(), expected_revision)
                     .await
-                    .map_err(conflict)?;
-                return Ok(0);
-            }
-            store
-                .update(key, value.as_bytes().to_vec().into(), expected_revision)
-                .await
-                .map_err(conflict)
-        })
+                    .map_err(conflict)
+            },
+        )
         .await
     }
 
@@ -293,13 +332,15 @@ impl Bus {
     pub async fn state_del(&self, key: &str) -> Result<()> {
         check_state_key(key)?;
         let store = self.store(&self.state, KV_STATE).await?;
-        self.write_state(key, async {
+        self.write_state(key, "", StateCondition::Any, async {
             store
                 .purge(key)
                 .await
+                .map(|()| 0)
                 .map_err(|e| nats(&format!("deleting state {key}"), e))
         })
         .await
+        .map(drop)
     }
 
     /// Each later write, delete or purge of an `HGL_STATE` key matching one of `keys`

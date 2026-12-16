@@ -226,7 +226,9 @@ impl Work {
                 }
                 let id = capacity::turn_id(&host.key(), &seat.seat, turn);
                 let origin = lifecycle::origin(&registered.origins, &id).unwrap_or(start);
-                let seq = turn.through.unwrap_or(0);
+                let Some(seq) = turn.handoff_seq else {
+                    continue;
+                };
                 if let Some(a) = queued.iter_mut().find(|a| {
                     &a.task == task
                         && a.seat == seat.seat
@@ -1660,18 +1662,19 @@ async fn assignment<F: Forge>(
                 .iter()
                 .filter(|s| s.seat == note.recipient)
                 .filter_map(|s| s.turn.as_ref())
-                .find(|t| !t.review && t.task.as_ref() == Some(&task))
+                .find(|t| !t.review && t.task.as_ref() == Some(&task) && t.handoff_seq.is_some())
             {
                 let id = capacity::turn_id(&host.key(), &note.recipient, turn);
                 let origin = lifecycle::origin(&registered.origins, &id)
                     .unwrap_or(lifecycle::created(&stream)?);
                 return Ok(Preflight::Resend(Reservation {
                     registration: Some(id),
-                    position: (origin, turn.through.unwrap_or(0)),
+                    position: (origin, turn.handoff_seq.unwrap_or(0)),
                 }));
             }
         }
-        return Ok(Preflight::Refused("assignment reservation changed".into()));
+        // Ordinary activity alone grants no exemption. Look for a durable
+        // admission before applying the normal pause and capacity checks.
     }
     if !implementor(hosts, &note.recipient) {
         return Ok(Preflight::Exempt);
