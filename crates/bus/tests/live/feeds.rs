@@ -1,4 +1,5 @@
 use super::*;
+use hgl_ai_proto::{GATE_SPEED_FEED, GATE_SPEED_PAGE};
 
 async fn owner_history_and_durable_feeds(layout: Layout) {
     let Some(hub) = Hub::start(layout) else {
@@ -10,7 +11,16 @@ async fn owner_history_and_durable_feeds(layout: Layout) {
     let slack = hub.as_role(HubRole::Slack).await;
     let client = hub.admin_client().await;
     let admin = jetstream::new(client.clone());
-    let mut stream = admin.get_stream(STREAM_OWNER).await.unwrap();
+    let stream = admin.get_stream(STREAM_OWNER).await.unwrap();
+    let provisioned: Vec<_> = stream.consumer_names().map(|r| r.unwrap()).collect().await;
+    assert_eq!(provisioned, [GATE_SPEED_FEED]);
+    let gate_speed = stream.consumer_info(GATE_SPEED_FEED).await.unwrap();
+    assert_eq!(
+        gate_speed.config.durable_name.as_deref(),
+        Some(GATE_SPEED_FEED)
+    );
+    assert_eq!(gate_speed.config.filter_subject, GATE_SPEED_PAGE);
+    assert!(gate_speed.config.filter_subjects.is_empty());
     let epoch = chrono::DateTime::UNIX_EPOCH;
     let status = "hgl.console.status";
     assert!(
@@ -153,7 +163,11 @@ async fn owner_history_and_durable_feeds(layout: Layout) {
         .await
         .unwrap();
     assert_eq!(window, [first, reply]);
-    assert_eq!(stream.info().await.unwrap().state.consumer_count, 0);
+    let after_history: Vec<_> = stream.consumer_names().map(|r| r.unwrap()).collect().await;
+    assert_eq!(
+        after_history, provisioned,
+        "history reads must leave the consumer set intact"
+    );
 
     let mut owner_feed = console
         .owner_feed("console", vec!["hgl.console.>".into()])
