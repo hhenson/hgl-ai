@@ -1427,8 +1427,11 @@ hgl-ai client install --hub nats://<hub>:4222 --host <label> \
 Run the reviewed script as the same owner, or repeat the command without
 `--print-root-steps` and confirm. It removes the owner's bridge and builder
 LaunchAgents, unloads their jobs, verifies UIDs and admin membership,
-creates each role's configured work directory as that user, and prepares each
-job's log file (owned by its role, mode 0600) in a root-owned directory.
+creates each role's configured work directory as that user, and prepares the
+role-owned logs in a root-owned directory. The bridge log stays private (0600).
+Members of the macOS `admin` group can read the builder log (0640) without
+`sudo`. Rerun `client install` to update an existing builder log in place
+when the builder account is unchanged.
 It then loads root-owned plists with explicit `UserName` and private `HOME`.
 For existing accounts, the installer uses the registered home directory.
 New role homes use the configured path, mode 0700, under a root-owned parent. A new account takes the first

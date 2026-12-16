@@ -139,20 +139,28 @@ check_log() {
 }
 
 job_log() {
-    role=$1 log=$2
+    role=$1 log=$2 service=$3
     check_log "$log"
     if [ -e "$log" ]; then
         sudo chmod -N "$log"
         sudo chmod 0600 "$log"
         old_uid=$(stat -f %u "$log")
         new_uid=$(id -u "$role")
-        if [ "$old_uid" = "$new_uid" ]; then return; fi
-        # The previous account may still have this inode open. Preserve its
-        # output but give the new account a fresh file.
-        previous=$(sudo mktemp "$log.previous.XXXXXX")
-        sudo mv -f "$log" "$previous"
+        if [ "$old_uid" != "$new_uid" ]; then
+            # The previous account may still have this inode open. Preserve its
+            # output but give the new account a fresh file.
+            previous=$(sudo mktemp "$log.previous.XXXXXX")
+            sudo mv -f "$log" "$previous"
+        fi
     fi
-    sudo install -o "$role" -m 0600 /dev/null "$log"
+    if [ ! -e "$log" ]; then
+        sudo install -o "$role" -m 0600 /dev/null "$log"
+    fi
+    if [ "$service" = builder ]; then
+        # Keep the log private until its group is correct, including on upgrade.
+        sudo chgrp admin "$log"
+        sudo chmod 0640 "$log"
+    fi
 }
 
 # Replace a root-owned file with stdin. Only root can replace the staging file.

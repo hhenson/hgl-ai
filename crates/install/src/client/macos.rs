@@ -405,7 +405,14 @@ pub fn install(
         let log =
             service::system_log_path(crate::Os::MacOs, account.service).expect("macOS daemon log");
         writeln!(script, "check_log {}", log.display()).unwrap();
-        writeln!(logs, "job_log {} {}", account.name, log.display()).unwrap();
+        writeln!(
+            logs,
+            "job_log {} {} {}",
+            account.name,
+            log.display(),
+            account.service.short()
+        )
+        .unwrap();
     }
     for label in [&bridge_label, &builder_label] {
         writeln!(
@@ -959,6 +966,8 @@ mod tests {
     #[test]
     #[cfg(feature = "integration-tests")]
     fn printed_daemons_migrate_login_jobs_and_resume_after_interruption() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
         let dir = crate::sys::fake::canonical_tempdir();
         // A builder's scratch may sit under /Library (mac256: /Library/_hgl-build/...).
         // Keep the fixture there too, so every run exercises the script's rewrite.
@@ -1128,6 +1137,19 @@ mod tests {
         let bridge_log = log_dir.join("bridge.log");
         fs::write(&bridge_log, "previous output").unwrap();
         let builder_log = log_dir.join("builder.log");
+        let builder_group = fixture.join("log-group.builder.log");
+        let check_logs = || {
+            assert_eq!(fs::metadata(&builder_log).unwrap().mode() & 0o7777, 0o640);
+            assert_eq!(fs::read_to_string(&builder_group).unwrap().trim(), "admin");
+            assert_eq!(fs::metadata(&bridge_log).unwrap().mode() & 0o7777, 0o600);
+            assert_eq!(
+                fs::read_to_string(fixture.join("log-group.bridge.log"))
+                    .unwrap()
+                    .trim(),
+                "staff"
+            );
+        };
+        check_logs();
         fs::remove_file(&builder_log).unwrap();
         // A planted link must never make the privileged setup change its target.
         let protected = fixture.join("private-data");
@@ -1243,10 +1265,31 @@ mod tests {
         let first_pid = pid(&a);
         assert_eq!(ready("a"), format!("{first_pid}\n"), "the daemon's PID");
 
+        // Repair the old private log in place while the incumbent still has it open.
+        fs::write(&builder_log, "previous failure").unwrap();
+        fs::write(&builder_group, "staff").unwrap();
+        fs::set_permissions(&builder_log, fs::Permissions::from_mode(0o600)).unwrap();
+        let open_log = fs::File::open(&builder_log).unwrap();
+        // A failed group change must not grant read access to the old group.
+        let fail_group = fixture.join("fail-chgrp");
+        fs::write(&fail_group, "").unwrap();
+        assert!(!run(&printed(&opts, None)).status.success());
+        assert_eq!(open_log.metadata().unwrap().mode() & 0o7777, 0o600);
+        fs::remove_file(fail_group).unwrap();
+
         // Reinstalling hands over: the second daemon starts, writes its ready file, and
         // only then the first gets SIGHUP and is disabled; it drains, still loaded.
         let reused = run(&printed(&opts, None));
         assert!(reused.status.success(), "{reused:?}");
+        check_logs();
+        assert_eq!(
+            fs::metadata(&builder_log).unwrap().ino(),
+            open_log.metadata().unwrap().ino()
+        );
+        assert_eq!(
+            fs::read_to_string(&builder_log).unwrap(),
+            "previous failure"
+        );
         assert!(
             String::from_utf8_lossy(&reused.stdout)
                 .contains(&format!("builder: handed over to {b}"))

@@ -270,6 +270,7 @@ pub fn system_log_path(os: Os, s: Service) -> Option<PathBuf> {
 pub fn system_log_hint(os: Os, s: Service) -> String {
     match os {
         Os::Linux => format!("`journalctl -u {}`", s.unit()),
+        Os::MacOs if s == Service::Builder => format!("`tail {DAEMON_LOG_DIR}/{}.log`", s.short()),
         Os::MacOs => format!("`sudo tail {DAEMON_LOG_DIR}/{}.log`", s.short()),
     }
 }
@@ -1623,6 +1624,10 @@ WantedBy=default.target
         assert_eq!(
             system_log_hint(Os::MacOs, Service::Coord),
             "`sudo tail /Library/Logs/hgl-ai/coord.log`"
+        );
+        assert_eq!(
+            system_log_hint(Os::MacOs, Service::Builder),
+            format!("`tail {DAEMON_LOG_DIR}/builder.log`")
         );
     }
 
