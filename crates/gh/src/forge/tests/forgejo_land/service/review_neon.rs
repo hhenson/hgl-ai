@@ -353,6 +353,52 @@ async fn review_change(
 ) {
     use std::sync::Arc;
     use tokio::sync::Barrier;
+    // Keep setup, mutation and read-back futures off the service poll stack.
+    // Only the barrier and the suspended round span the change.
+    let r = Box::pin(prepare_review(change)).await;
+    let barrier = Arc::new(Barrier::new(2));
+    let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
+    tokio::select! {
+        _ = &mut pass => panic!("missed dispatch: {:?}", Box::pin(r.records()).await),
+        _ = barrier.wait() => {}
+    }
+    Box::pin(change_evidence(&r, change)).await;
+    tokio::join!(barrier.wait(), pass);
+    Box::pin(check_dispatch(&r, change)).await;
+}
+
+const BUILD: &str = "20261215-101010-abc123";
+
+fn mac_verdict(r: &Rig, change: &str) -> (u64, &'static str, String) {
+    let (origin, platform) = if change.starts_with("shared ") {
+        (8, "mac")
+    } else {
+        (7, "macos")
+    };
+    let key = verdict_key("alpha", origin, platform, &r.head, &r.fx.repos.base, r.rev);
+    (origin, platform, key)
+}
+
+async fn shared_dispatch(r: &Rig, pr: u64) {
+    use sha2::{Digest, Sha256};
+    let pair = Sha256::digest(format!(
+        "alpha {} {} r{} macos",
+        r.head, r.fx.repos.base, r.rev
+    ));
+    let intent = json!({
+        "asked": {"head": r.head, "main": r.fx.repos.base, "recipe": r.rev,
+                  "id": BUILD, "builder": "builder", "asks": 1},
+        "sent": true, "repo": "alpha", "pr": pr, "name": "mac"
+    });
+    r.b.state_put(
+        &format!("gate.build.{}", hex::encode(&pair[..16])),
+        &intent.to_string(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn prepare_review(change: &str) -> Box<Rig> {
     let mut r = Box::pin(Rig::new()).await;
     if matches!(change, "unchanged standard" | "reclassified") {
         r.b.state_put(&crate::authors::key("alpha", 7), "task 42\nfamily gpt\n")
@@ -366,30 +412,10 @@ async fn review_change(
     } else {
         approved_first(&mut r).await;
     }
-    const BUILD: &str = "20261215-101010-abc123";
     let shared = change.starts_with("shared ");
-    let (origin, platform) = if shared { (8, "mac") } else { (7, "macos") };
-    let mac = verdict_key("alpha", origin, platform, &r.head, &r.fx.repos.base, r.rev);
-    let shared_dispatch = async |pr: u64| {
-        use sha2::{Digest, Sha256};
-        let pair = Sha256::digest(format!(
-            "alpha {} {} r{} macos",
-            r.head, r.fx.repos.base, r.rev
-        ));
-        let intent = json!({
-            "asked": {"head": r.head, "main": r.fx.repos.base, "recipe": r.rev,
-                      "id": BUILD, "builder": "builder", "asks": 1},
-            "sent": true, "repo": "alpha", "pr": pr, "name": "mac"
-        });
-        r.b.state_put(
-            &format!("gate.build.{}", hex::encode(&pair[..16])),
-            &intent.to_string(),
-        )
-        .await
-        .unwrap();
-    };
+    let (origin, _, mac) = mac_verdict(&r, change);
     if shared {
-        Box::pin(shared_dispatch(origin)).await;
+        Box::pin(shared_dispatch(&r, origin)).await;
     }
     if shared
         || matches!(
@@ -442,12 +468,11 @@ async fn review_change(
         });
     }
     r.ask().await;
-    let barrier = Arc::new(Barrier::new(2));
-    let mut pass = Box::pin(point.scope(barrier.clone(), r.round()));
-    tokio::select! {
-        _ = &mut pass => panic!("missed dispatch: {:?}", r.records().await),
-        _ = barrier.wait() => {}
-    }
+    Box::new(r)
+}
+
+async fn change_evidence(r: &Rig, change: &str) {
+    let (origin, platform, mac) = mac_verdict(r, change);
     if change.starts_with("hosted ") {
         r.fx.fake.set(|s| {
             let statuses = s.statuses.get_mut(&r.head).unwrap();
@@ -478,7 +503,7 @@ async fn review_change(
         if change == "shared origin" {
             let other = verdict_key("alpha", 9, platform, &r.head, &r.fx.repos.base, r.rev);
             r.b.verdict_put(&other, &old).await.unwrap();
-            Box::pin(shared_dispatch(9)).await;
+            Box::pin(shared_dispatch(r, 9)).await;
         } else {
             r.b.verdict_put(&mac, &old).await.unwrap();
         }
@@ -521,7 +546,7 @@ async fn review_change(
         r.verdict(&r.fx.repos.base, "fail").await;
         r.verdict(&r.fx.repos.base, "pass").await;
     } else if change == "findings" {
-        review_round(&r, ASTRA, Family::Gpt, Verdict::Findings, "later finding").await;
+        review_round(r, ASTRA, Family::Gpt, Verdict::Findings, "later finding").await;
     } else if change == "global hold" {
         r.b.state_put("hold", "2100-01-01T00:00:00Z").await.unwrap();
     } else if change == "controller host" {
@@ -576,7 +601,9 @@ async fn review_change(
             .await
             .unwrap();
     }
-    tokio::join!(barrier.wait(), pass);
+}
+
+async fn check_dispatch(r: &Rig, change: &str) {
     if matches!(
         change,
         "unchanged"
